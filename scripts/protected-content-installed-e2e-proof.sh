@@ -312,6 +312,28 @@ PHASE=""
 SERVICES=(custody-a custody-b custody-c)
 CONTAINER_READY_PATH=/home/custody/.local/share/elastos/run/provider-host.ready.json
 
+# The provider role the custody-host containers were started in, resolved
+# exactly the way deploy/custody-host/docker-compose.yml resolves it
+# (`command: ["--role", "${CUSTODY_HOST_ROLE:-storage}"]`). Two roles ship,
+# and which one is running decides what this driver may assert:
+#
+#   storage  custody + chain + availability + ipfs. The three containers ARE
+#            the deployment's remote content replicas, so the 3-replica
+#            availability contract and the replica-loss drill below are
+#            meaningful proofs.
+#   custody  custody + chain only -- entrypoint.sh's own default, because
+#            key-share custody and release is the custody provider's whole
+#            job and it never reads ciphertext. Such a node runs no kubo and
+#            holds no replica, so this deployment has NO remote replica
+#            holder and nothing here can prove content availability.
+#
+# Previously the availability and replica-loss phases simply assumed the
+# storage role. They still require it -- coverage is unchanged in the default
+# configuration -- but they now say so up front, through
+# require_replica_holding_custody_nodes, instead of failing further in with a
+# "replicas>=3" message that names the symptom rather than the cause.
+CUSTODY_HOST_ROLE="${CUSTODY_HOST_ROLE:-storage}"
+
 # Restore stack for the drill/negative phases (Important 4 in the fix
 # round): every docker_stop_service call and every negative_tamper
 # byte-flip pushes its own inverse action here (parallel arrays -- bash 3.2
@@ -1377,6 +1399,29 @@ assert_content_status_healthy() {
     log "content status for $cid healthy: replicas=$replicas live_multi_peer_proof=$live"
 }
 
+# Gate for the phases that can only prove anything when the custody-host
+# containers are also the deployment's content replicas -- i.e. when they
+# were started in the 'storage' role (see CUSTODY_HOST_ROLE up top).
+#
+# This does not narrow coverage: in the default configuration every caller
+# proceeds exactly as before. It replaces an unstated assumption with a
+# named prerequisite, so a custody-only stack fails on the real cause
+# instead of on a downstream "replicas>=3" assertion.
+require_replica_holding_custody_nodes() {
+    local phase="$1"
+    case "$CUSTODY_HOST_ROLE" in
+    storage)
+        log "$phase: custody-host role is 'storage' -- the 3 containers hold the remote replicas, so the availability contract below is theirs to satisfy"
+        ;;
+    custody)
+        fail "the $phase phase proves content availability against the custody-host containers, but CUSTODY_HOST_ROLE=custody starts them with the custody + chain planes only (no kubo, no availability plane -- entrypoint.sh's role block), so they hold no replica and the 3-replica contract cannot be met by anything in this deployment. Bring the stack up in the storage role (docker-compose.yml's default) and re-run: CUSTODY_HOST_ROLE=storage deploy/custody-host/up.sh up"
+        ;;
+    *)
+        fail "CUSTODY_HOST_ROLE must be 'storage' or 'custody' (got '$CUSTODY_HOST_ROLE'); it has to name the same role deploy/custody-host/docker-compose.yml passed to these containers as --role"
+        ;;
+    esac
+}
+
 # --- provision phase ------------------------------------------------------
 
 verify_install_state() {
@@ -1734,13 +1779,13 @@ dial_proof_one() {
         DIAL_PROOF_DETAIL="$out"
         return 0
     fi
-    if printf '%s' "$out" | grep -Eq "$DENIAL_RE"; then
+    if printf '%s' "$out" | grep -E "$DENIAL_RE" >/dev/null; then
         log "dial proof $did -> pass (signed denial, dial+dispatch proven): $out"
         DIAL_PROOF_RESULT="pass:denial"
         DIAL_PROOF_DETAIL="$out"
         return 0
     fi
-    if printf '%s' "$out" | grep -Eq "$CONNECT_FAIL_RE"; then
+    if printf '%s' "$out" | grep -E "$CONNECT_FAIL_RE" >/dev/null; then
         fail "dial proof for $did did not reach the peer (connection-level failure): $out ; diagnostic: $ELASTOS_BIN node status --peer $did --json"
     fi
     fail "dial proof for $did returned an unrecognized error (treating as failure -- neither a known signed denial nor a known connect failure): $out ; diagnostic: $ELASTOS_BIN node status --peer $did --json"
@@ -1765,15 +1810,23 @@ except Exception:
     providers_ok="$(printf '%s' "$out" | python3 -c '
 import json
 import sys
+
+role = sys.argv[1]
 try:
     d = json.load(sys.stdin)
     providers = set(d.get("providers", []))
-    expected = {"custody-provider", "availability-provider", "ipfs-provider"}
+    # entrypoint.sh: both roles run custody + chain (a committee member
+    # settles every release through its own chain rights evidence); only the
+    # storage role adds the content plane on top. A replica there is proven
+    # by its own local pin, so no external availability plane runs.
+    expected = {"custody-provider", "chain-provider"}
+    if role == "storage":
+        expected |= {"ipfs-provider"}
     print("true" if expected.issubset(providers) else "false")
 except Exception:
     print("false")
-' 2>/dev/null || echo false)"
-    [ "$providers_ok" = "true" ] || fail "$svc ready receipt is missing an expected provider; diagnostic: docker compose -f '$COMPOSE_FILE' exec -T $svc cat $CONTAINER_READY_PATH"
+' "$CUSTODY_HOST_ROLE" 2>/dev/null || echo false)"
+    [ "$providers_ok" = "true" ] || fail "$svc ready receipt is missing a provider the '$CUSTODY_HOST_ROLE' role must host; diagnostic: docker compose -f '$COMPOSE_FILE' exec -T $svc cat $CONTAINER_READY_PATH"
     READY_RECEIPT_JSON="$out"
     log "$svc ready receipt ok: $out"
 }
@@ -2523,6 +2576,8 @@ print(json.dumps({
 # --- availability phase --------------------------------------------------
 
 phase_availability() {
+    CURRENT_STEP="require_replica_holding_custody_nodes"
+    require_replica_holding_custody_nodes availability
     CURRENT_STEP="check_git_clean"
     check_git_clean
     CURRENT_STEP="resolve_cid"
@@ -2542,14 +2597,17 @@ phase_availability() {
 import json
 import sys
 
-(commit, tree, clean, cid, status_json, ok) = sys.argv[1:7]
+(commit, tree, clean, cid, status_json, custody_host_role, ok) = sys.argv[1:8]
 print(json.dumps({
     "ok": json.loads(ok),
     "git": {"commit": commit, "tree": tree, "clean": json.loads(clean)},
     "cid": cid,
+    # Which nodes the replicas were proven on: only the storage role makes
+    # the custody-host containers replica holders at all.
+    "custody_host_role": custody_host_role,
     "content_status": json.loads(status_json),
 }))
-' "$GIT_COMMIT" "$GIT_TREE" "$GIT_CLEAN" "$CID" "$CONTENT_STATUS_JSON" "$ok")"
+' "$GIT_COMMIT" "$GIT_TREE" "$GIT_CLEAN" "$CID" "$CONTENT_STATUS_JSON" "$CUSTODY_HOST_ROLE" "$ok")"
     write_receipt_block availability "$block_json"
 
     log "availability phase complete: cid=$CID"
@@ -2809,7 +2867,7 @@ print(json.dumps({
 
 docker_service_ps_json() {
     local svc="$1"
-    docker compose -f "$COMPOSE_FILE" ps --format json "$svc" 2>/dev/null | head -1 || true
+    docker compose -f "$COMPOSE_FILE" ps --format json "$svc" 2>/dev/null | sed -n 1p || true
 }
 
 phase_drill_custody() {
@@ -2849,7 +2907,7 @@ phase_drill_custody() {
     # Fail-closed below quorum is the negative phase's two-nodes-down case.
     local attempt1_first_json="$CURL_BODY" attempt1_first_status="$PROVIDER_STATUS"
     if [ "$PROVIDER_STATUS" != "ok" ]; then
-        if ! printf '%s' "$CURL_BODY" | grep -Fq "$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE"; then
+        if ! printf '%s' "$CURL_BODY" | grep -F "$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE" >/dev/null; then
             docker_start_service custody-b
             fail "drill-custody attempt 1 (custody-b stopped) failed with an unexpected message (expected ok or '$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE'): $CURL_BODY"
         fi
@@ -2952,15 +3010,22 @@ print(json.dumps({
 #
 # Uses custody-a (distinct from drill-custody's custody-b) as the stopped
 # replica-holding container -- an arbitrary but documented choice, since
-# each of the 3 SERVICES containers also runs availability-provider/
-# ipfs-provider alongside custody-provider (preflight's ready-receipt
-# check). The degraded-buy assertion uses the DENIAL principal (a fresh,
+# each of the 3 SERVICES containers also runs ipfs-provider alongside
+# custody-provider (preflight's ready-receipt check).
+#
+# That last clause is true only in the 'storage' role, which is exactly what
+# this drill needs and why it now says so explicitly:
+# require_replica_holding_custody_nodes below. A custody-only stack runs no
+# kubo on any node, so stopping one removes no replica and the drill would
+# be proving nothing. The degraded-buy assertion uses the DENIAL principal (a fresh,
 # not-yet-purchasing principal) rather than the buyer: a second buy() call
 # from an already-Complete purchase returns its terminal response before
 # ever touching availability (protected_content_runtime.rs), so only a
 # FRESH purchase attempt actually exercises the fresh-availability check
 # this drill is proving.
 phase_drill_replica() {
+    CURRENT_STEP="require_replica_holding_custody_nodes"
+    require_replica_holding_custody_nodes drill-replica
     CURRENT_STEP="check_git_clean"
     check_git_clean
     CURRENT_STEP="resolve_mint_id"
@@ -3022,9 +3087,9 @@ phase_drill_replica() {
     # request is deliberately never approved here, so that pending answer is
     # the third admissible (recorded) outcome.
     if [ "$PROVIDER_STATUS" != "ok" ] \
-        && ! printf '%s' "$CURL_BODY" | grep -Fq "$RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE" \
-        && ! printf '%s' "$CURL_BODY" | grep -Fq "$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE" \
-        && ! printf '%s' "$CURL_BODY" | grep -Fq "pending exact Wallet or Chain settlement"; then
+        && ! printf '%s' "$CURL_BODY" | grep -F "$RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE" >/dev/null \
+        && ! printf '%s' "$CURL_BODY" | grep -F "$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE" >/dev/null \
+        && ! printf '%s' "$CURL_BODY" | grep -F "pending exact Wallet or Chain settlement" >/dev/null; then
         docker_start_service custody-a
         fail "buy while degraded failed with an unexpected message (expected ok, pending settlement, '$RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE' or '$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE'): $CURL_BODY"
     fi
@@ -3050,7 +3115,7 @@ phase_drill_replica() {
         fi
         log "open_viewer while degraded served on the surviving replicas (recorded): $degraded_open_json"
     else
-        if ! printf '%s' "$CURL_BODY" | grep -Fq "$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE"; then
+        if ! printf '%s' "$CURL_BODY" | grep -F "$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE" >/dev/null; then
             docker_start_service custody-a
             fail "open_viewer while degraded failed with an unexpected message (expected ok or '$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE'): $CURL_BODY"
         fi
@@ -3093,12 +3158,15 @@ import json
 import sys
 
 (commit, tree, clean, cid, mint_id, degraded_json, degraded_buy_json,
- degraded_open_json, repair_json, healed_status_json, healed_open_json, ok) = sys.argv[1:13]
+ degraded_open_json, repair_json, healed_status_json, healed_open_json,
+ custody_host_role, ok) = sys.argv[1:14]
 print(json.dumps({
     "ok": json.loads(ok),
     "git": {"commit": commit, "tree": tree, "clean": json.loads(clean)},
     "cid": cid,
     "mint_id": mint_id,
+    # The stopped container removes a replica only in the storage role.
+    "custody_host_role": custody_host_role,
     "degraded_content_status": json.loads(degraded_json),
     "degraded_buy_failed": json.loads(degraded_buy_json) if degraded_buy_json.strip().startswith("{") else degraded_buy_json,
     "degraded_open_failed": json.loads(degraded_open_json) if degraded_open_json.strip().startswith("{") else degraded_open_json,
@@ -3108,7 +3176,8 @@ print(json.dumps({
 }))
 ' \
         "$GIT_COMMIT" "$GIT_TREE" "$GIT_CLEAN" "$CID" "$MINT_ID" "$degraded_json" "$degraded_buy_json" \
-        "$degraded_open_json" "$repair_json" "$CONTENT_STATUS_JSON" "$healed_open_json" "$ok")"
+        "$degraded_open_json" "$repair_json" "$CONTENT_STATUS_JSON" "$healed_open_json" \
+        "$CUSTODY_HOST_ROLE" "$ok")"
     write_receipt_block drill_replica "$block_json"
 
     log "drill-replica phase complete: degraded buy/open recorded, repair-worker healed, status healthy, open succeeds"
@@ -3137,7 +3206,7 @@ negative_below_quorum() {
     # protected_content_runtime.rs:5559/5677) is the path that fails here,
     # not the decrypt-share path drill-custody's single-node-loss case
     # might also hit.
-    if ! printf '%s' "$body" | grep -Fq "$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE"; then
+    if ! printf '%s' "$body" | grep -F "$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE" >/dev/null; then
         fail "open_viewer failed below quorum, but not with the expected message ('$RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE'): $body"
     fi
     log "open_viewer correctly failed closed below quorum: $body"
@@ -3154,7 +3223,7 @@ negative_denial() {
     if [ "$PROVIDER_STATUS" = "ok" ]; then
         fail "open_viewer unexpectedly succeeded for the denial principal, who never purchased: $CURL_BODY"
     fi
-    if ! printf '%s' "$CURL_BODY" | grep -Fq "$RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE"; then
+    if ! printf '%s' "$CURL_BODY" | grep -F "$RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE" >/dev/null; then
         fail "open_viewer failed for the denial principal but not with RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE ('$RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE'): $CURL_BODY"
     fi
     log "open_viewer correctly denied the non-purchasing principal: $CURL_BODY"
@@ -3202,8 +3271,8 @@ negative_foreign() {
     # denied "before purchase" (confirmed live); a principal with its own
     # purchase but a foreign handle hits the session gate instead. Both are
     # specific fail-closed answers.
-    if ! printf '%s' "$foreign_json" | grep -Fq "$RUNTIME_CUSTODY_VIEWER_SESSION_UNAVAILABLE_MESSAGE" \
-        && ! printf '%s' "$foreign_json" | grep -Fq "$RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE"; then
+    if ! printf '%s' "$foreign_json" | grep -F "$RUNTIME_CUSTODY_VIEWER_SESSION_UNAVAILABLE_MESSAGE" >/dev/null \
+        && ! printf '%s' "$foreign_json" | grep -F "$RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE" >/dev/null; then
         fail "read_viewer correctly denied cross-principal access, but not with an expected message ('$RUNTIME_CUSTODY_VIEWER_SESSION_UNAVAILABLE_MESSAGE' or '$RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE'): $foreign_json"
     fi
     log "read_viewer correctly denied cross-principal access to another principal's viewer session: $foreign_json"
@@ -3239,7 +3308,7 @@ negative_stale() {
     if [ "$PROVIDER_STATUS" = "ok" ]; then
         fail "read_viewer unexpectedly succeeded replaying a captured op (same token/handle) after close_viewer already settled the session: $CURL_BODY"
     fi
-    if ! printf '%s' "$CURL_BODY" | grep -Fq "$RUNTIME_CUSTODY_VIEWER_SESSION_UNAVAILABLE_MESSAGE"; then
+    if ! printf '%s' "$CURL_BODY" | grep -F "$RUNTIME_CUSTODY_VIEWER_SESSION_UNAVAILABLE_MESSAGE" >/dev/null; then
         fail "post-close read_viewer replay failed as expected, but not with the expected message ('$RUNTIME_CUSTODY_VIEWER_SESSION_UNAVAILABLE_MESSAGE'): $CURL_BODY"
     fi
     log "read_viewer correctly rejected a stale replay after close_viewer settled the session: $CURL_BODY"
@@ -3261,13 +3330,9 @@ find_tamper_target() {
     # integrity actually rides on, and this journey provisions exactly one
     # mint, so its share is the newest file there. $cid is kept for the log.
     log "+ docker compose -f '$COMPOSE_FILE' exec -T $svc ls -t .../node-shares (newest custody share; cid=$cid)"
-    # `|| true` at the end (matching docker_service_ps_json's existing
-    # idiom in this file) so `head -1` closing the pipe early can never
-    # SIGPIPE the `docker exec find` stage into a spurious failure under
-    # `set -o pipefail` (minor 13 in the fix round) -- fails in the safe
-    # direction either way (empty TAMPER_TARGET aborts before tampering),
-    # this just removes an avoidable flake.
-    TAMPER_TARGET="$(docker compose -f "$COMPOSE_FILE" exec -T "$svc" sh -c 'd=/home/custody/.local/share/elastos/protected-content/custody-provider/inactive/data/node-shares; ls -t "$d" 2>/dev/null | grep -vE "^\\.|\\.lock$|\\.tmp$" | head -1 | sed "s|^|$d/|"' 2>/dev/null | head -1 | tr -d '\r' || true)"
+    # Read both streams fully before selecting their first line. Keep discovery
+    # best-effort; an empty TAMPER_TARGET aborts before tampering.
+    TAMPER_TARGET="$(docker compose -f "$COMPOSE_FILE" exec -T "$svc" sh -c 'd=/home/custody/.local/share/elastos/protected-content/custody-provider/inactive/data/node-shares; ls -t "$d" 2>/dev/null | grep -vE "^\\.|\\.lock$|\\.tmp$" | sed -n 1p | sed "s|^|$d/|"' 2>/dev/null | sed -n 1p | tr -d '\r' || true)"
 }
 
 negative_tamper() {
@@ -3336,7 +3401,7 @@ with open(sys.argv[2], "wb") as handle:
             provider_call object close_viewer "$player_token" "$tamper_close_body"
         fi
         log "open_viewer served on the intact 2-of-3 with one byte of $svc's custody share tampered (recorded): $tamper_json"
-    elif printf '%s' "$tamper_json" | grep -Fq "$RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE"; then
+    elif printf '%s' "$tamper_json" | grep -F "$RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE" >/dev/null; then
         log "open_viewer failed closed with one byte of $svc's custody share tampered (recorded): $tamper_json"
     else
         fail "open_viewer after tampering one byte of $TAMPER_TARGET on $svc answered neither ok (2-of-3) nor '$RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE': $tamper_json"

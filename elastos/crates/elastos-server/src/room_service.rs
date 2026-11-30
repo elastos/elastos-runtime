@@ -379,6 +379,9 @@ pub struct RoomTransportView {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community_joined: Option<bool>,
+    /// Runtime state is independent of designer-controlled display text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_state: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -826,7 +829,10 @@ impl RoomSessionAuthorization {
                 &self.session_id,
                 now,
             )
-            .map_err(|_| anyhow::anyhow!("invalid or expired session authority"))?;
+            .map_err(|err| {
+                tracing::warn!(error = %err, "invalid or expired session authority");
+                anyhow::anyhow!("invalid or expired session authority")
+            })?;
             if grant.principal_id != self.principal_id
                 || grant.proof_binding_id != proof
                 || grant.grant_id != self.grant_id
@@ -1393,11 +1399,8 @@ fn validate_room_join_invite_token(token_or_url: &str) -> anyhow::Result<Validat
     let bytes = BASE64_URL_SAFE_NO_PAD
         .decode(token.as_bytes())
         .context("conversation join token is not valid base64url")?;
-    let (envelope_value, signer_did) = crate::crypto::verify_signed_json_envelope_against_dids(
-        &bytes,
-        ROOM_JOIN_INVITE_DOMAIN,
-        &[],
-    )?;
+    let (envelope_value, signer_did) =
+        crate::crypto::verify_self_signed_json_envelope(&bytes, ROOM_JOIN_INVITE_DOMAIN)?;
     let envelope: SignedRoomJoinInviteEnvelope = serde_json::from_value(envelope_value)?;
     let envelope_sha256 = room_envelope_sha256(&envelope)?;
     let payload = envelope.payload.clone();
@@ -1523,10 +1526,9 @@ fn validate_room_invite_envelope(
     envelope_bytes: &[u8],
     local_profile: &crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
 ) -> anyhow::Result<ValidatedRoomInvite> {
-    let (envelope_value, signer_did) = crate::crypto::verify_signed_json_envelope_against_dids(
+    let (envelope_value, signer_did) = crate::crypto::verify_self_signed_json_envelope(
         envelope_bytes,
         ROOM_INVITE_ENVELOPE_DOMAIN,
-        &[],
     )?;
     let envelope: SignedRoomInviteEnvelope = serde_json::from_value(envelope_value)?;
     let envelope_sha256 = room_envelope_sha256(&envelope)?;
@@ -1721,10 +1723,9 @@ pub fn import_room_acceptance_envelope(
     data_dir: &Path,
     envelope_bytes: &[u8],
 ) -> anyhow::Result<RoomMemberView> {
-    let (envelope_value, signer_did) = crate::crypto::verify_signed_json_envelope_against_dids(
+    let (envelope_value, signer_did) = crate::crypto::verify_self_signed_json_envelope(
         envelope_bytes,
         ROOM_ACCEPT_ENVELOPE_DOMAIN,
-        &[],
     )?;
     let envelope: SignedRoomAcceptEnvelope = serde_json::from_value(envelope_value)?;
     let acceptance_envelope_sha256 = room_envelope_sha256(&envelope)?;
@@ -2288,26 +2289,6 @@ pub(crate) fn leave_configured_collaboration_principal_session(
         });
         Ok(removed)
     })
-}
-
-pub fn start_local_principal_runtime_session_with_transport(
-    data_dir: &Path,
-    member_did: &str,
-    principal_id: &str,
-    display_name: &str,
-    device_label: &str,
-    authorization: &RoomSessionAuthorization,
-) -> anyhow::Result<LocalRuntimeSessionWithTransportOutput> {
-    let actor_id = local_principal_room_actor_id(principal_id)?;
-    authorization.validate(data_dir, &actor_id)?;
-    start_local_runtime_session_for_actor(
-        data_dir,
-        member_did,
-        Some(actor_id),
-        display_name,
-        device_label,
-        Some(authorization),
-    )
 }
 
 fn start_local_runtime_session_for_actor(

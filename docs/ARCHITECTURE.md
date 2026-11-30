@@ -20,13 +20,18 @@ host developer mode and closed guest registration are required to enable it.
 An enabled Terminal runs commands with the host user's rights.
 
 The seed operator can read hosted data, wallet keys and recovery material.
-Passkeys control sign-in; stored data and keys remain accessible to the Runtime
+Passkeys and added wallets control sign-in; passkeys approve changes. Stored data
+and keys remain accessible to the Runtime
 account and root while Home is locked. Protection against hosted operators and
 root, and against other software or OS users while a self-hosted Home is locked,
 is the target of [hosted protection](https://github.com/elastos/elastos-runtime/issues/209)
 and [locked Home protection](https://github.com/elastos/elastos-runtime/issues/210).
-An unlocked self-hosted Home trusts its owner and their host software. Recovery
-from a stolen device or profile key requires a new identity.
+An unlocked self-hosted Home trusts its owner and their host software. The
+Recovery Kit restores the same Profile signing seed and the same built-in Wallet
+private keys that were in the export. A new passkey controls sign-in only; it
+does not replace those keys. If your device or a Recovery Kit copy was stolen,
+move funds to new wallet keys and create a new Profile before you treat the old
+identity as closed.
 
 The [isolation plan](https://github.com/elastos/elastos-runtime/issues/173)
 records the remaining gates. Source checks describe this source tree. Accepted
@@ -336,6 +341,57 @@ boundaries. [CONTENT_AVAILABILITY.md](CONTENT_AVAILABILITY.md) owns publication,
 fetch, repair, backend selection, IPLD graphs, and availability receipts.
 
 ## Trusted and encrypted content
+
+Protected publishing uses two storage boundaries. Private offline IPFS stores
+hold ciphertext and the protected package; Carrier carries verified content
+between Homes. A separate public Kubo store contains only validated metadata
+folders and covers, with admin consent. A public metadata pin does not publish
+the protected file or authorize a key release.
+
+For a gateway CID read, Runtime admits the reader and passes a read scope
+to Content. Content selects local storage and, for admitted Home apps,
+may fall back to a bounded fetch from known holders. The public seed gateway
+uses local reads. Carrier checks the publication audience before serving
+bytes across Homes. Content owns storage routing, while Runtime and the
+protected-content providers own the account rights and release checks.
+
+When remote sealing is enabled for an object or DASH mint, the creator
+Runtime journals a signed request and sends encrypted upload parts over
+Carrier to a verified pool sealer. The sealer's Protect provider encrypts
+the asset. Content streams the staged ciphertext into private IPFS, verifies
+the imported file table and pins the package. Its spool and import charges
+share the host storage limit with custody shares and kept copies. The creator
+Runtime verifies the signed result before using the Wallet and Chain mint
+flow. The portable listing carries the sealer's proof.
+
+Runtime resolves the item's signed pool descriptor against its immutable
+custody epoch. Descriptor v3 binds the pool's serving members. Runtime prepares
+server-side content sessions before requesting Wallet authorization; each
+custody node then independently checks finalized chain rights and releases only
+a contribution encrypted to the authorized server recipient. The server's
+Runtime-only decrypt provider reconstructs the CEK and encrypts output to the
+buyer's session delivery key; the server verifies each served part. Apps receive
+opaque launch authority and bounded reads.
+
+Custody can store a signed rollover proposal and its member decisions while
+the installed composition keeps serving. Verified descriptor refresh can
+discover an epoch absent from a reader's cache. Existing assets still require
+an authorized quorum for the epoch in their envelope, and a resumed mint
+uses its recorded composition. Activating a successor, moving shares and
+retiring an old quorum require separate protocols.
+
+Access belongs to the account's chain rights. Opening an available published
+asset from another Home does not require a contact relationship, pairing with
+the publisher, or an extra publisher approval. Runtime still needs a verified
+route to the item's pool and available content. Importing a shared listing is
+an optional acquisition path; it is not the source of access authority.
+
+Pool copy obligations are separate from key-share custody. Accepted members
+pull and verify the bound package, account for stored bytes under host-wide
+ownership, and announce active copies through Carrier. A key-only custody node
+is not evidence that ciphertext is available. These source interfaces do not
+establish installed playback acceptance; verification remains in the owning
+issue.
 
 Integrity, publisher trust, availability, rights, key release, and decryption
 are separate claims. Runtime checks authority and routes each protected-content

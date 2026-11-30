@@ -62,6 +62,8 @@ pub(super) struct HomeWalletConnectorBitcoinVerifyRequest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HomeWalletConnectorApprovalCompleteRequest {
+    #[serde(default)]
+    declined: bool,
     schema: String,
     connector_id: String,
     connector_token: String,
@@ -126,7 +128,9 @@ pub(super) async fn home_wallet_connector_evm_link_challenge(
         &input.connector_id,
         &input.connector_token,
         WALLET_METAMASK_CAPSULE_ID,
-    ) {
+    )
+    .await
+    {
         Ok(authority) => authority,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
@@ -134,7 +138,9 @@ pub(super) async fn home_wallet_connector_evm_link_challenge(
         &state,
         &input.connector_id,
         authority.wallet,
-    ) {
+    )
+    .await
+    {
         Ok(link) => link,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
@@ -172,7 +178,9 @@ pub(super) async fn home_wallet_connector_evm_link_verify(
         &input.connector_id,
         &input.connector_token,
         WALLET_METAMASK_CAPSULE_ID,
-    ) {
+    )
+    .await
+    {
         Ok(authority) => authority,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
@@ -180,13 +188,16 @@ pub(super) async fn home_wallet_connector_evm_link_verify(
         &state,
         &input.connector_id,
         authority.wallet,
-    ) {
+    )
+    .await
+    {
         Ok(link) => link,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
     match auth_gateway::evm_verify_for_wallet_link(
         &state,
         auth_gateway::EvmVerifyRequest {
+            wallet_peer_name: None,
             message: input.message,
             signature: input.signature,
         },
@@ -217,7 +228,9 @@ pub(super) async fn home_wallet_connector_bitcoin_link_challenge(
         &input.connector_id,
         &input.connector_token,
         WALLET_UNISAT_CAPSULE_ID,
-    ) {
+    )
+    .await
+    {
         Ok(authority) => authority,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
@@ -225,7 +238,9 @@ pub(super) async fn home_wallet_connector_bitcoin_link_challenge(
         &state,
         &input.connector_id,
         authority.wallet,
-    ) {
+    )
+    .await
+    {
         Ok(link) => link,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
@@ -263,7 +278,9 @@ pub(super) async fn home_wallet_connector_bitcoin_link_verify(
         &input.connector_id,
         &input.connector_token,
         WALLET_UNISAT_CAPSULE_ID,
-    ) {
+    )
+    .await
+    {
         Ok(authority) => authority,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
@@ -271,7 +288,9 @@ pub(super) async fn home_wallet_connector_bitcoin_link_verify(
         &state,
         &input.connector_id,
         authority.wallet,
-    ) {
+    )
+    .await
+    {
         Ok(link) => link,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
@@ -314,7 +333,9 @@ pub(super) async fn home_wallet_connector_approval_handoff(
         &input.connector_id,
         &input.connector_token,
         input.connector_id.as_str(),
-    ) {
+    )
+    .await
+    {
         Ok(authority) => authority,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
@@ -382,7 +403,9 @@ pub(super) async fn home_wallet_connector_approval_complete(
         &input.connector_id,
         &input.connector_token,
         input.connector_id.as_str(),
-    ) {
+    )
+    .await
+    {
         Ok(authority) => authority,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
@@ -392,6 +415,7 @@ pub(super) async fn home_wallet_connector_approval_complete(
         &authority.wallet,
         &request_id,
         WalletApprovalCompleteRequest {
+            declined: input.declined,
             payload_hash: input.payload_hash,
             signature: input.signature,
             signature_type: input.signature_type,
@@ -409,14 +433,14 @@ pub(super) async fn home_wallet_connector_approval_complete(
             "action": "approval_complete",
             "connector_id": input.connector_id,
             "request_id": request_id,
-            "status": "completed",
+            "status": if input.declined { "rejected" } else { "completed" },
         }))
         .into_response(),
         Err(err) => system_error_response(err),
     }
 }
 
-fn require_home_wallet_connector_authority(
+async fn require_home_wallet_connector_authority(
     state: &GatewayState,
     headers: &HeaderMap,
     schema: &str,
@@ -432,7 +456,7 @@ fn require_home_wallet_connector_authority(
     {
         anyhow::bail!("Home wallet-connector actor mismatch");
     }
-    ensure_wallet_connector_configured(&state.data_dir, connector_id)?;
+    ensure_wallet_connector_configured_async(&state.data_dir, connector_id).await?;
 
     let home = require_home_runtime_wallet_authority(&state.data_dir, headers)?;
     let connector_launch =

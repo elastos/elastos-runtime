@@ -94,6 +94,9 @@ pub(super) async fn chat_room_presence_heartbeat(
         })
         .into_response();
     };
+    // A person has Community open in front of them, so History asks present
+    // Homes for earlier posts while somebody reads them.
+    port.record_community_open(now_ts());
     // Not shown is a successful heartbeat that announces nothing, not an
     // error: the person asked for this, and Chat has no failure to report.
     // Chat presents only a `/while-open` grant; "Always" is the timer's.
@@ -373,6 +376,24 @@ pub(super) async fn system_community_presence_update(
             Ok(context) => context,
             Err(error) => return home_error_response(error),
         };
+    if body.mode != "hidden" {
+        let approval = (|| {
+            let launch =
+                require_home_launch_token_binding(&state.data_dir, &headers, &[SYSTEM_CAPSULE_ID])?;
+            crate::api::auth_gateway::wallet_action_approval(
+                &state,
+                &launch,
+                headers
+                    .get("x-elastos-step-up-token")
+                    .and_then(|v| v.to_str().ok()),
+                "community.presence.grant",
+                &serde_json::json!({"mode":body.mode}),
+            )
+        })();
+        if let Err(error) = approval {
+            return home_error_response(error);
+        }
+    }
     if let Err(error) = set_community_presence(&state, &context, decision).await {
         return home_error_response(error);
     }
@@ -387,7 +408,7 @@ async fn set_community_presence(
     decision: crate::collaboration_presence_grant::PresenceDecision,
 ) -> anyhow::Result<()> {
     let (port, profile_did, scope) = presence_subject(state, context)?
-        .ok_or_else(|| anyhow::anyhow!("Community is not configured on this Home."))?;
+        .ok_or_else(|| anyhow::anyhow!("Community is unavailable on this Home."))?;
     let authority = port
         .presence_authority()
         .ok_or_else(|| anyhow::anyhow!("Community presence is not available on this Home."))?;
@@ -433,7 +454,7 @@ pub(super) async fn answer_community_presence_request(
         .find_map(|(prefix, decision)| Some((*decision, action_id.strip_prefix(prefix)?)))?;
     let answer = async {
         let (_, _, scope) = presence_subject(state, context)?
-            .ok_or_else(|| anyhow::anyhow!("Community is not configured on this Home."))?;
+            .ok_or_else(|| anyhow::anyhow!("Community is unavailable on this Home."))?;
         let open = crate::collaboration_presence_grant::open_request_at(
             &state.data_dir,
             &context.principal_id,
@@ -482,6 +503,7 @@ pub(super) fn community_presence_request_notification(
     )
     .ok()??;
     Some(HomeNotificationEntrySummary {
+        requesting_origin: None,
         id: format!("community-presence-request:{issued_at}"),
         source_app: CHAT_ROOM_CAPSULE_ID.to_string(),
         kind: "community_presence_request".to_string(),
@@ -494,6 +516,8 @@ pub(super) fn community_presence_request_notification(
         severity: "attention".to_string(),
         read: false,
         created_at: issued_at,
+        passkey_approval: false,
+        step_up_request: None,
     })
 }
 

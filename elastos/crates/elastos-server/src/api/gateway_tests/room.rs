@@ -308,6 +308,7 @@ async fn test_gateway_carrier_bootstrap_route_returns_live_ticket() {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: dir.path().to_path_buf(),
         data_dir: dir.path().to_path_buf(),
@@ -370,6 +371,7 @@ async fn test_gateway_carrier_bootstrap_prefers_managed_runtime_ticket() {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: dir.path().to_path_buf(),
         data_dir: dir.path().to_path_buf(),
@@ -429,6 +431,7 @@ async fn test_gateway_carrier_bootstrap_publisher_role_uses_gateway_ticket() {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: dir.path().to_path_buf(),
         data_dir: dir.path().to_path_buf(),
@@ -952,10 +955,7 @@ async fn test_chat_room_configured_send_uses_signed_home_authority_and_scoped_po
     let summary: serde_json::Value = serde_json::from_slice(&summary_body).unwrap();
     assert_eq!(summary["transport"]["configured"], true);
     assert_eq!(summary["transport"]["available"], false);
-    assert_eq!(
-        summary["transport"]["status"],
-        "Community is unreachable. Retained messages stay available."
-    );
+    assert_eq!(summary["transport"]["status"], "Connecting to Community…");
     assert!(summary["transport"].get("connected_peer_count").is_none());
     assert!(summary["transport"].get("topic").is_none());
     assert_eq!(summary["browser_access_allowed"], false);
@@ -1502,7 +1502,7 @@ async fn test_chat_room_shell_can_kick_guest_without_exposing_session_token() {
     let app = gateway_router(test_state(dir.path()));
     let authority = passkey_authority(dir.path());
     let home_cookie = signed_home_cookie_for_room_test(&authority);
-    let chat_token = issue_home_launch_token(dir.path(), CHAT_ROOM_CAPSULE_ID).unwrap();
+    let chat_token = app_token_for_authority(dir.path(), CHAT_ROOM_CAPSULE_ID, &authority);
 
     let request = app
             .clone()
@@ -1711,7 +1711,7 @@ async fn test_chat_room_shell_can_approve_browser_access_request() {
             test_browser_request("localhost:61180", "http://localhost:61180")
                 .method("POST")
                 .uri("/api/apps/home/launch")
-                .header("x-elastos-home-token", home_app_token(dir.path()))
+                .header("x-elastos-home-token", &authority.home_token)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"target":"chat-room"}"#))
                 .unwrap(),
@@ -3277,7 +3277,7 @@ async fn community_attach_publishes_the_library_file_then_posts_its_link_once() 
     assert_eq!(objects[0]["kind"], "text");
     assert_eq!(
         objects[0]["body"],
-        format!("notes.txt · 4 bytes · elastos://{CID}")
+        format!("notes.txt · 4 B · elastos://{CID}")
     );
     assert_eq!(objects[0]["conversation_id"], "file-community");
     assert_eq!(home.port.test_live_unresolved_outgoing().unwrap(), 1);

@@ -4,6 +4,7 @@
 //! without OpenSSL dependencies. Supports ES256 and RS256 passkeys.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,7 @@ enum ChallengeType {
 
 struct PendingChallenge {
     challenge: Vec<u8>,
+    authentication_owner: Option<(Option<IpAddr>, Option<[u8; 32]>)>,
     registration_binding: Option<[u8; 32]>,
     challenge_type: ChallengeType,
     created: Instant,
@@ -169,6 +171,8 @@ pub struct RegistrationResponse {
     pub _id: String,
     #[serde(rename = "rawId")]
     pub _raw_id: String, // base64url
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticator_attachment: Option<String>,
     pub response: AuthenticatorAttestationResponse,
     #[serde(rename = "type")]
     pub _type: String,
@@ -179,6 +183,40 @@ pub struct RegistrationResponse {
 pub struct AuthenticatorAttestationResponse {
     pub client_data_json: String,   // base64url
     pub attestation_object: String, // base64url
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transports: Vec<String>,
+}
+
+impl RegistrationResponse {
+    /// A display hint only. The caller verifies registration before using it.
+    pub fn passkey_provider(&self) -> Option<&'static str> {
+        if self.response.attestation_object.len() > 32768 {
+            return None;
+        }
+        let bytes = URL_SAFE_NO_PAD
+            .decode(&self.response.attestation_object)
+            .ok()?;
+        let object: ciborium::Value = ciborium::from_reader(bytes.as_slice()).ok()?;
+        let data = extract_cbor_bytes(&object, "authData").ok()?;
+        if data.len() < 55 || data[32] & FLAG_ATTESTED_CREDENTIAL_DATA == 0 {
+            return None;
+        }
+        // Names and values: passkeydeveloper/passkey-authenticator-aaguids,
+        // aaguid.json at cd4f847a6144acb2281e6b7bd98326e3bac3fdc7:
+        // https://github.com/passkeydeveloper/passkey-authenticator-aaguids/blob/cd4f847a6144acb2281e6b7bd98326e3bac3fdc7/aaguid.json
+        // AAGUID is supplied by the authenticator, not a provider trust proof.
+        match hex::encode(&data[37..53]).as_str() {
+            "ea9b8d664d011d213ce4b6b48cb575d4" => Some("Google Password Manager"),
+            "08987058cadc4b81b6e130de50dcbe96"
+            | "9ddd1817af5a4672a2b93e3dd95000a9"
+            | "6028b017b1d44c02b4b3afcdafc96bb2" => Some("Windows Hello"),
+            "dd4ec289e01d41c9bb8970fa845d4bf2" => Some("iCloud Keychain (Managed)"),
+            "fbfc3007154e4ecc8c0b6e020557d7bd" => Some("Apple Passwords"),
+            "bada5566a7aa401fbd9645619a55120d" => Some("1Password"),
+            "d548826e79b4db40a3d811116f7e8349" => Some("Bitwarden"),
+            _ => None,
+        }
+    }
 }
 
 /// Browser → Server: authentication response
@@ -467,6 +505,7 @@ impl IdentityManager {
             session_token.to_string(),
             PendingChallenge {
                 challenge,
+                authentication_owner: None,
                 registration_binding,
                 challenge_type: ChallengeType::Registration {
                     rp_id: rp_id.to_string(),
@@ -645,7 +684,44 @@ impl IdentityManager {
         session_token: &str,
         rp_id: &str,
     ) -> anyhow::Result<RequestOptions> {
+        self.begin_authentication_owned(session_token, rp_id, None, None, false)
+    }
+
+    /// Signed-out admission counts live challenges per socket peer, independent of start rates.
+    pub fn begin_authentication_for_peer(
+        &mut self,
+        session_token: &str,
+        rp_id: &str,
+        peer: Option<IpAddr>,
+        binding: Option<[u8; 32]>,
+    ) -> anyhow::Result<RequestOptions> {
+        self.begin_authentication_owned(session_token, rp_id, peer, binding, true)
+    }
+
+    fn begin_authentication_owned(
+        &mut self,
+        session_token: &str,
+        rp_id: &str,
+        peer: Option<IpAddr>,
+        binding: Option<[u8; 32]>,
+        scoped: bool,
+    ) -> anyhow::Result<RequestOptions> {
         self.admit_challenge(session_token, rp_id, None)?;
+        let peer = signin_peer_network(peer);
+        if scoped
+            && self
+                .challenges
+                .values()
+                .filter(|p| {
+                    p.authentication_owner
+                        .as_ref()
+                        .is_some_and(|(owner, _)| *owner == peer)
+                })
+                .count()
+                >= 8
+        {
+            return Err(CeremonyCapacityExceeded.into());
+        }
         if self
             .challenges
             .values()
@@ -678,6 +754,7 @@ impl IdentityManager {
             session_token.to_string(),
             PendingChallenge {
                 challenge,
+                authentication_owner: scoped.then_some((peer, binding)),
                 challenge_type: ChallengeType::Authentication,
                 registration_binding: None,
                 created: Instant::now(),
@@ -685,6 +762,29 @@ impl IdentityManager {
         );
 
         Ok(options)
+    }
+
+    /// Cancellation requires the browser's secret and the admitted origin binding.
+    pub fn cancel_authentication_owned(
+        &mut self,
+        id: &str,
+        binding: [u8; 32],
+    ) -> anyhow::Result<()> {
+        let pending = self
+            .challenges
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown challenge"))?;
+        let stored = pending
+            .authentication_owner
+            .as_ref()
+            .and_then(|(_, b)| *b)
+            .ok_or_else(|| anyhow::anyhow!("Challenge has no cancellation binding"))?;
+        anyhow::ensure!(
+            aws_lc_rs::constant_time::verify_slices_are_equal(&stored, &binding).is_ok(),
+            "Challenge ownership mismatch"
+        );
+        self.challenges.remove(id);
+        Ok(())
     }
 
     /// Cancel a pending registration or authentication challenge.
@@ -1090,6 +1190,16 @@ fn extract_cbor_bytes(value: &ciborium::Value, key: &str) -> anyhow::Result<Vec<
     anyhow::bail!("Missing CBOR field: {}", key)
 }
 
+/// Signed-out IPv6 peers share a /64 budget; mapped IPv4 uses its IPv4 budget.
+/// Loopback addresses share one local budget.
+pub fn signin_peer_network(peer: Option<IpAddr>) -> Option<IpAddr> {
+    peer.map(|ip| match ip.to_canonical() {
+        ip if ip.is_loopback() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64))),
+        ip => ip,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,6 +1253,7 @@ mod tests {
             _id: URL_SAFE_NO_PAD.encode(credential_id),
             _raw_id: URL_SAFE_NO_PAD.encode(credential_id),
             _type: "public-key".into(),
+            authenticator_attachment: None,
             response: AuthenticatorAttestationResponse {
                 client_data_json: URL_SAFE_NO_PAD.encode(
                     serde_json::json!({
@@ -1151,6 +1262,7 @@ mod tests {
                     .to_string(),
                 ),
                 attestation_object: URL_SAFE_NO_PAD.encode(attestation),
+                transports: Vec::new(),
             },
         }
     }
@@ -1495,6 +1607,69 @@ mod tests {
     }
 
     #[test]
+    fn signed_out_peer_owns_eight_pending_challenges_and_cancel_requires_its_binding() {
+        let mut manager = manager_with_credential(0);
+        let peer = Some("2001:db8:1::1".parse().unwrap());
+        for index in 0..8 {
+            manager
+                .begin_authentication_for_peer(
+                    &format!("peer-{index}"),
+                    "localhost",
+                    peer,
+                    Some([1; 32]),
+                )
+                .unwrap();
+        }
+        assert!(manager
+            .begin_authentication_for_peer(
+                "overflow",
+                "localhost",
+                Some("2001:db8:1::2".parse().unwrap()),
+                Some([2; 32])
+            )
+            .unwrap_err()
+            .is::<CeremonyCapacityExceeded>());
+        assert!(manager
+            .cancel_authentication_owned("peer-0", [2; 32])
+            .is_err());
+        assert!(manager.challenges.contains_key("peer-0"));
+        manager
+            .begin_authentication_for_peer(
+                "other",
+                "localhost",
+                Some("2001:db8:2::1".parse().unwrap()),
+                None,
+            )
+            .unwrap();
+        manager
+            .begin_authentication("step-up", "localhost")
+            .unwrap();
+        manager
+            .cancel_authentication_owned("peer-0", [1; 32])
+            .unwrap();
+        for index in 0..10 {
+            let id = format!("retry-{index}");
+            manager
+                .begin_authentication_for_peer(&id, "localhost", peer, Some([3; 32]))
+                .unwrap();
+            manager.cancel_authentication_owned(&id, [3; 32]).unwrap();
+            assert_eq!(manager.challenges.len(), 9);
+        }
+        manager.expire_challenge_for_test("peer-1");
+        manager
+            .begin_authentication_for_peer("after-expiry", "localhost", peer, None)
+            .unwrap();
+        assert_eq!(
+            signin_peer_network(Some("::1".parse().unwrap())),
+            Some("127.0.0.1".parse().unwrap())
+        );
+        assert_eq!(
+            signin_peer_network(Some("::ffff:192.0.2.1".parse().unwrap())),
+            Some("192.0.2.1".parse().unwrap())
+        );
+    }
+
+    #[test]
     fn authentication_options_require_user_verification() {
         let temp = tempfile::tempdir().unwrap();
         let mut manager = IdentityManager::new(temp.path().to_path_buf()).unwrap();
@@ -1692,6 +1867,54 @@ mod tests {
                 [1; 32]
             )
             .is_err());
+    }
+
+    #[test]
+    fn passkey_provider_uses_only_documented_attested_aaguids() {
+        let mut response = registration_response("AA", "localhost", "http://localhost");
+        assert_eq!(response.passkey_provider(), None); // Privacy-preserving zero AAGUID.
+        let bytes = URL_SAFE_NO_PAD
+            .decode(&response.response.attestation_object)
+            .unwrap();
+        let object: ciborium::Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+        for (id, expected) in [
+            (
+                "ea9b8d664d011d213ce4b6b48cb575d4",
+                Some("Google Password Manager"),
+            ),
+            ("08987058cadc4b81b6e130de50dcbe96", Some("Windows Hello")),
+            ("9ddd1817af5a4672a2b93e3dd95000a9", Some("Windows Hello")),
+            ("6028b017b1d44c02b4b3afcdafc96bb2", Some("Windows Hello")),
+            (
+                "dd4ec289e01d41c9bb8970fa845d4bf2",
+                Some("iCloud Keychain (Managed)"),
+            ),
+            ("fbfc3007154e4ecc8c0b6e020557d7bd", Some("Apple Passwords")),
+            ("bada5566a7aa401fbd9645619a55120d", Some("1Password")),
+            ("d548826e79b4db40a3d811116f7e8349", Some("Bitwarden")),
+            ("ffffffffffffffffffffffffffffffff", None),
+        ] {
+            let mut object = object.clone();
+            let ciborium::Value::Map(entries) = &mut object else {
+                panic!("fixture map")
+            };
+            let (_, ciborium::Value::Bytes(data)) = entries
+                .iter_mut()
+                .find(|(key, _)| key.as_text() == Some("authData"))
+                .unwrap()
+            else {
+                panic!("fixture bytes")
+            };
+            data[37..53].copy_from_slice(&hex::decode(id).unwrap());
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(&object, &mut bytes).unwrap();
+            response.response.attestation_object = URL_SAFE_NO_PAD.encode(bytes);
+            assert_eq!(response.passkey_provider(), expected);
+        }
+        response.response.attestation_object = "invalid".into();
+        assert_eq!(response.passkey_provider(), None);
+        response.response.attestation_object = "x".repeat(32769);
+        assert_eq!(response.passkey_provider(), None);
     }
 
     #[test]

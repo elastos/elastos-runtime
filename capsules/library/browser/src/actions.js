@@ -11,7 +11,7 @@ import {
   isArchiveObject,
   isBlockedObject,
   isDirectory,
-  isRuntimeCustodyProtectableVideo,
+  isRuntimeCustodyProtectable,
   isTrashRootUri,
   isTrashUri,
   isWebSpaceUri,
@@ -19,8 +19,9 @@ import {
   parentUri,
   publishFailureText,
   publishedLink,
+  viewerForProtectedContent,
   viewerOptions,
-} from "./model.js";
+} from "./model.js?v=download-progress-20261112";
 
 export function createLibraryActions({
   clearSelection,
@@ -80,11 +81,11 @@ export function createLibraryActions({
       await deliverArchiveObject(object);
       return;
     }
-    if (isRuntimeCustodyProtectedVideo(object)) {
-      if (openProtectedVideo(object)) {
+    if (isRuntimeCustodyProtected(object)) {
+      if (openProtectedContent(object)) {
         return;
       }
-      setStatus("Protected video is unavailable.");
+      setStatus("Protected content is unavailable.");
       return;
     }
     if (isArchiveObject(object) && openWithViewer(object, "archive-manager")) {
@@ -109,19 +110,16 @@ export function createLibraryActions({
     showProperties(object);
   }
 
-  function isRuntimeCustodyProtectedVideo(object) {
-    return (
-      String(object?.mime || "").startsWith("video/") &&
-      object?.metadata?.protected_content?.schema === RUNTIME_CUSTODY_METADATA_SCHEMA
-    );
+  function isRuntimeCustodyProtected(object) {
+    return object?.metadata?.protected_content?.schema === RUNTIME_CUSTODY_METADATA_SCHEMA;
   }
 
-  function openProtectedVideo(object) {
+  function openProtectedContent(object) {
     const mintId = String(object?.metadata?.protected_content?.mint_id || "").trim();
     if (!MINT_ID_HEX_RE.test(mintId)) {
       return false;
     }
-    return openTarget("elacity-player", { mint_id: mintId });
+    return openTarget(viewerForProtectedContent(object), { mint_id: mintId });
   }
 
   function openWithViewer(object, viewer) {
@@ -211,7 +209,10 @@ export function createLibraryActions({
       id: `${batch}:${index}`,
       name: file.name,
       progress: 0,
+      completed_bytes: 0,
+      total_bytes: file.size,
       status: "Queued",
+      confirmed: false,
     }));
     // A new selection replaces old results while active batches keep their rows.
     state.uploads = state.uploads.filter((upload) => activeUploads.has(upload)).concat(uploads);
@@ -223,23 +224,25 @@ export function createLibraryActions({
         const upload = uploads[index];
         try {
           setStatus(`Uploading ${file.name}...`);
-          setUploadProgress(upload.id, { status: "Preparing", progress: 4 });
+          setUploadProgress(upload.id, { status: "Preparing", progress: 0 });
           await uploadObject({
             uri: childUri(destinationUri, file.name),
             file,
             mime: file.type || "application/octet-stream",
             onProgress: (fraction) => {
               setUploadProgress(upload.id, {
-                status: "Uploading",
-                progress: Math.max(4, Math.round(fraction * 96)),
+                status: fraction >= 1 ? "Saving" : "Uploading",
+                progress: Math.floor(Math.max(0, Math.min(1, fraction)) * 100),
+                completed_bytes: Math.floor(Math.max(0, Math.min(1, fraction)) * file.size),
               });
             },
           });
           setUploadProgress(upload.id, {
             status: "Saving",
-            progress: 98,
+            progress: 100,
+            completed_bytes: file.size,
           });
-          setUploadProgress(upload.id, { status: "Complete", progress: 100 });
+          setUploadProgress(upload.id, { status: "Complete", progress: 100, confirmed: true });
         } catch (error) {
           setUploadProgress(upload.id, {
             status: "Upload not confirmed. Check the destination before retrying.",
@@ -260,7 +263,7 @@ export function createLibraryActions({
     } finally {
       for (const upload of uploads) activeUploads.delete(upload);
       window.setTimeout(() => {
-        if (uploads.every((upload) => upload.progress >= 100)) {
+        if (uploads.every((upload) => upload.confirmed)) {
           const completedIds = new Set(uploads.map((upload) => upload.id));
           state.uploads = state.uploads.filter((upload) => !completedIds.has(upload.id));
           renderUploads();
@@ -373,7 +376,7 @@ export function createLibraryActions({
   }
 
   async function protectAndListObject(object) {
-    if (!isRuntimeCustodyProtectableVideo(object)) return;
+    if (!isRuntimeCustodyProtectable(object)) return;
     const operationKey = String(object.uri || "");
     const existing = protectAndListInFlight.get(operationKey);
     if (existing) {

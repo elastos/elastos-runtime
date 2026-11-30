@@ -1874,11 +1874,11 @@ body[data-home-link="reconnecting"] .notification-center-link {
 }
 
 .notification-center-item-title {
-  overflow: hidden;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 12.5px;
   font-weight: 600;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  white-space: normal;
 }
 
 .notification-center-item-time {
@@ -1890,10 +1890,8 @@ body[data-home-link="reconnecting"] .notification-center-link {
 
 .notification-center-item-body {
   margin: 3px 0 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
   color: var(--muted);
   font-size: 12px;
   line-height: 1.35;
@@ -1968,22 +1966,19 @@ body[data-home-link="reconnecting"] .notification-center-link {
 }
 
 .home-notification-copy strong {
-  overflow: hidden;
+  overflow-wrap: anywhere;
   color: var(--text);
   font-size: 13px;
   line-height: 1.25;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
 }
 
 .home-notification-copy span {
-  display: -webkit-box;
-  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
   color: var(--muted);
   font-size: 12px;
   line-height: 1.35;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
 }
 
 .home-notification-actions {
@@ -5368,6 +5363,12 @@ body.assistant-space-active #inbox-rail {
   z-index: 100006 !important;
 }
 
+/* Phone apps fill the stage. The active bounded window, such as a Wallet
+   connector, belongs in front of an inactive maximized app too. */
+body[data-form-factor="phone"] .window.window-active {
+  z-index: 100006 !important;
+}
+
 .window[data-maximized="true"] .window-head {
   border-radius: 0;
 }
@@ -5666,15 +5667,20 @@ body.assistant-space-active #inbox-rail {
   background: var(--frame-fill);
   opacity: 0;
   transition: opacity 220ms cubic-bezier(0.2, 0, 0, 1);
-  pointer-events: none;
 }
 
 .window-frame.is-ready {
   opacity: 1;
 }
 
-.window-active .window-frame {
-  pointer-events: auto;
+/* Keep iframe input regions stable when focus moves between app windows.
+   Toggling iframe pointer-events leaves WebKit's async wheel target stale.
+   Home catches the first press on inactive content and activates its window. */
+.window:not(.window-active) .window-body-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
 }
 
 /* Browser close waits for Runtime cleanup (a few seconds): say so on the

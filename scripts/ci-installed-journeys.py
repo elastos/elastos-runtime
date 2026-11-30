@@ -2,7 +2,9 @@
 """Run journeys against this job's installed Home; save only public proof."""
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -16,9 +18,11 @@ import stat
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from typing import NamedTuple
 
 TIMING = runpy.run_path(str(Path(__file__).with_name("ci-installed-model-timing.py")))
 UPSTREAM = runpy.run_path(str(Path(__file__).with_name("release-upstream-input.py")))
@@ -1160,15 +1164,19 @@ def free_port(kind=socket.SOCK_STREAM):
         return probe.getsockname()[1]
 
 
-def wait_healthy(child, address, label, stop=None):
+def wait_healthy(child, address, label, stop=None, probe=None):
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline and not (stop and stop.is_set()):
         assert child.poll() is None, f"installed {label} exited before health" + failure_suffix(getattr(child, "failure", None))
         try:
+            if probe:
+                if probe() == 200:
+                    return
+                continue
             with urllib.request.urlopen(f"http://{address}/healthz", timeout=1) as response:
                 if response.status == 200:
                     return
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             time.sleep(0.25)
     raise RuntimeError(f"installed {label} health deadline")
 
@@ -1695,9 +1703,9 @@ def fresh_fixture(home, data, destination, include_engine=True):
     needed = sum(path.stat().st_size for name in immutable for path in (data / name).rglob("*")
                  if path.is_file() and not path.is_symlink() and not any(parent in excluded for parent in (path, *path.parents)))
     require_disk_space(data, needed)
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     target = destination / data.relative_to(home)
-    target.mkdir(parents=True)
+    target.mkdir(mode=0o700, parents=True)
     for name in immutable:
         if (data / name).exists():
             shutil.copytree(data / name, target / name, symlinks=True, ignore=ignore)
@@ -1710,6 +1718,643 @@ def fresh_fixture(home, data, destination, include_engine=True):
     shutil.copy2(data / "components.json", target / "components.json")
     (target / "config.toml").write_text("dev_mode = true\ntrusted_keys = []\n")
     return target
+
+
+def installed_message_identity(data, repo=None):
+    """Use the same source/installed byte boundary as the other installed journeys."""
+    receipt = json.loads((data / "receipts/source-home-installation.json").read_text())
+    candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=repo).strip()
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True, cwd=repo).strip()
+    runtime = digest(data / "bin/elastos")
+    assert receipt["source"]["commit"] == candidate and receipt["source"]["tree"] == tree
+    assert receipt["source"]["clean"] is True and receipt["runtime"]["parity"] is True
+    assert receipt["runtime"]["built_sha256"] == receipt["runtime"]["installed_sha256"] == "sha256:" + runtime
+    assert receipt["components_sha256"] == "sha256:" + digest(data / "components.json")
+    capsules = data / "receipts/source-home-capsules.json"
+    assert receipt["source_home_capsule_metadata_receipt_sha256"] == "sha256:" + digest(capsules)
+    manifest = json.loads((data / "components.json").read_text())
+    for name in ("home", "home-gui", "people", "inbox", "chat-room"):
+        entry = manifest["capsules"][name]
+        installed = data / "capsules" / name
+        assert "sha256:" + digest(installed / entry["entrypoint"]) == entry["entrypoint_sha256"]
+        for asset in entry["browser_assets"]:
+            assert "sha256:" + digest(installed / asset["path"]) == asset["sha256"]
+    return {"candidate": candidate, "source_tree": tree, "installed_runtime_sha256": runtime,
+            "source_components_sha256": digest(data / "components.json"),
+            "installation_receipt_sha256": digest(data / "receipts/source-home-installation.json")}
+
+
+class InstalledBuild(NamedTuple):
+    """One installed source Home that fixtures are copied from."""
+    name: str
+    home: Path
+    data: Path
+    repo: Path
+    identity: dict
+
+
+def installed_build(name, home, data, repo="."):
+    """Bind an installed Home to the checkout its installation receipt names."""
+    home, data, repo = (Path(path).resolve() for path in (home, data, repo))
+    return InstalledBuild(name, home, data, repo, installed_message_identity(data, repo))
+
+
+class Owner(NamedTuple):
+    """One running Home in an arrangement: a private copy of its build."""
+    home: Path
+    data: Path
+    api: str
+    carrier: str
+    build: InstalledBuild
+
+
+def remove_message_fixture(root):
+    """Remove only this fresh, process-free fixture; never follow a root/parent link."""
+    root = Path(os.path.abspath(root))
+    for path in (root, *root.parents):
+        assert stat.S_ISDIR(path.lstat().st_mode) and not path.is_symlink()
+    assert not any(row["command"].startswith(str(root) + "/") for row in process_rows().values())
+    shutil.rmtree(root)
+
+
+# The 10-minute CI step reserves 360 s for work, 195 s for process cleanup of
+# four Homes, and 30 s for disk/removal/receipt operations: 585 s, with 15 s
+# runner margin.
+class MessageDeadline(BaseException):
+    """A phase deadline survives recoverable OS/network error handlers."""
+
+
+@contextmanager
+def message_timeout(seconds):
+    def expired(_signum, _frame):
+        raise MessageDeadline("two-Home phase deadline")
+    started = time.monotonic()
+    previous = signal.signal(signal.SIGALRM, expired)
+    timer = signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.setitimer(signal.ITIMER_REAL, min(seconds, timer[0]) if timer[0] else seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if timer[0]:
+            signal.setitimer(signal.ITIMER_REAL, max(.001, timer[0] - (time.monotonic() - started)), timer[1])
+
+
+class MessageTermination(BaseException):
+    """SIGTERM enters the same clean-up as Ctrl-C."""
+
+
+@contextmanager
+def message_termination():
+    def terminated(_signum, _frame):
+        raise MessageTermination("two-Home journey received SIGTERM")
+    previous = signal.signal(signal.SIGTERM, terminated)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def remember_message_processes(child, known, marker=None):
+    rows = {pid: row for pid, row in process_rows().items()
+            if not row["command"].endswith(" <defunct>")}
+    roots = {pid for pid, old in known.items() if pid in rows
+             and all(rows[pid][key] == old[key] for key in ("start", "command"))}
+    if not known and child.pid in rows and child.poll() is None:
+        roots.add(child.pid)
+    # Chromium has its own process group. Its unique fixture argument also
+    # identifies it if Node exits before the next descendant census.
+    if marker:
+        roots.update(pid for pid, row in rows.items() if re.search(r"(?<!\S)" + re.escape(marker) + r"(?!\S)", row["command"]))
+    for pid, row in rows.items():
+        parent, visited = pid, set()
+        while parent in rows and parent not in roots and parent not in visited:
+            visited.add(parent)
+            parent = rows[parent]["ppid"]
+        if parent in roots:
+            known[pid] = row
+    return {pid: row for pid, row in known.items() if pid in rows
+            and all(rows[pid][key] == row[key] for key in ("start", "command"))}
+
+
+def stop_message_processes(child, known, marker=None, grace=5, killed=3):
+    """Bounded TERM/KILL census, retaining detached children across reparenting."""
+    remaining = remember_message_processes(child, known, marker)
+    for action, seconds in ((signal.SIGTERM, grace), (signal.SIGKILL, killed)):
+        current = process_rows()
+        for pid, row in remaining.items():
+            latest = current.get(pid)
+            if latest and all(latest[key] == row[key] for key in ("start", "command")):
+                try:
+                    os.kill(pid, action)
+                except ProcessLookupError:
+                    pass
+        end = time.monotonic() + seconds
+        while remaining and time.monotonic() < end:
+            child.poll()  # Reap our child before checking the census.
+            time.sleep(min(1, max(0, end - time.monotonic())))
+            remaining = remember_message_processes(child, known, marker)
+        if not remaining:
+            break
+    assert not remaining, "two-Home observer process survived cleanup"
+
+
+def finish_message_fixture(root, data, evidence, record, children, fixtures, stop, browser, known, started):
+    """Attempt every cleanup and save the failure receipt before raising."""
+    failures = []
+    def attempt(label, action, seconds):
+        try:
+            with message_timeout(seconds):
+                action()
+            return True
+        except BaseException as error:
+            failures.append(observer_failure(label, error, [str(root)]))
+            return False
+    if browser:
+        attempt("browser_cleanup", lambda: stop_message_processes(
+            browser, known, "--two-home-fixture=" + str(root / "control")), 15)
+    for name in list(children):
+        child = children[name]
+        if not attempt("stop_" + name, lambda: stop(name), 35):
+            # A failed Runtime census/stop still gets an independent PID-bound
+            # attempt, then the next Home is stopped regardless of its result.
+            attempt("fallback_" + name, lambda: stop_message_processes(
+                child, owned_processes(process_rows(), child.pid, fixtures[name].data)), 10)
+    def remove_and_measure():
+        attempt("disk_reserve", lambda: record.update(disk_after=require_disk_space(data)), 5)
+        if attempt("fixture_removal", lambda: remove_message_fixture(root), 20):
+            record["fixture_removed"] = True
+    with message_timeout(30):
+        remove_and_measure()
+        if failures:
+            record["cleanup_failures"] = failures
+            record["status"] = "failed"
+        record["elapsed_seconds"] = round(time.monotonic() - started, 2)
+        (evidence / "installed-journeys.json").write_text(json.dumps(record, indent=2) + "\n")
+    if failures:
+        raise RuntimeError("two-Home cleanup failed; see installed journey receipt")
+
+
+NODE = "community"  # the bootstrap role; every other role is a member Home
+TICKET_MAX_LENGTH = 16384
+MESSAGE_NETWORKS = {
+    "same-host": {
+        "environment": {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"},
+        "bind_host": "127.0.0.1", "browser_host": "localhost", "ticket_transport": "Ip",
+        "launches": {"community": 3, "a": 1, "b": 2, "c": 1},
+    },
+    "two-nat": {
+        "environment": {"ELASTOS_CARRIER_NETWORK": "relay", "ELASTOS_CARRIER_MDNS": "0"},
+        "bind_host": None, "browser_host": "localhost", "ticket_transport": "Relay",
+        "launches": {"community": 3, "a": 1, "b": 2, "c": 1},
+    },
+    "forced-relay": {
+        "environment": {"ELASTOS_CARRIER_NETWORK": "relay", "ELASTOS_CARRIER_MDNS": "0"},
+        "bind_host": None, "browser_host": "localhost", "ticket_transport": "Relay",
+        "launches": {"community": 3, "a": 1, "b": 2, "c": 1},
+    },
+    "relay-to-direct": {
+        "environment": {"ELASTOS_CARRIER_NETWORK": "relay", "ELASTOS_CARRIER_MDNS": "0"},
+        "bind_host": None, "browser_host": "localhost", "ticket_transport": "Relay",
+        "launches": {"community": 3, "a": 1, "b": 2, "c": 1},
+    },
+}
+
+
+class Transition(NamedTuple):
+    """A control action and the Homes that must prove themselves after it."""
+    name: str
+    action: "str | None"  # None: the journey's own first launch
+    homes: tuple
+
+
+MESSAGE_TRANSITIONS = (
+    Transition("start", None, (NODE, "a", "b")),
+    Transition("node_restart", "restart_community", (NODE, "a", "b")),
+    Transition("fresh_home", "start_c", (NODE, "a", "b", "c")),
+    Transition("restart_b", "start_b", (NODE, "a", "b", "c")),
+)
+
+
+def message_endpoints_valid(homes, observations, arrangement, relay=None):
+    settings = MESSAGE_NETWORKS.get(arrangement)
+    if settings is None:
+        return False
+    addresses = {home.get("home"): home.get("carrier_bind_address", "") for home in homes}
+    if set(addresses) != set(settings["launches"]):
+        return False
+    for address in addresses.values():
+        host, _, port = address.rpartition(":")
+        expected = settings["bind_host"] or {"community": "203.0.113.1", "a": "10.0.1.2", "b": "10.0.2.2", "c": "10.0.2.2"}[
+            next(name for name, value in addresses.items() if value == address)]
+        if host != expected or not port.isdecimal() or not 0 < int(port) < 65536:
+            return False
+    counts = dict.fromkeys(settings["launches"], 0)
+    for observation in observations:
+        name = observation.get("home")
+        if name not in addresses:
+            return False
+        observed = observation.get("ticket_addresses", [])
+        if arrangement == "same-host":
+            if observed != [{settings["ticket_transport"]: addresses[name]}]:
+                return False
+        elif not relay or not observed or not any(addr.get("Relay") == relay for addr in observed):
+            return False
+        counts[name] += 1
+    return counts == settings["launches"]
+
+
+def carrier_ticket(owner, topology=None, name=None):
+    """The Home's own Carrier Provider ticket, read through that Home's own
+    attach secret. The secret and the token stay inside this call."""
+    coordinates = json.loads(bounded_text(owner.data / "gateway-runtime-coords.json"))
+    api = coordinates["api_url"].rstrip("/")
+    post = (lambda url, body, token=None: topology.http_json(name, url, body, token)) if topology else post_json
+    token = post(api + "/api/auth/attach", {"secret": coordinates["attach_secret"], "scope": "shell"})["token"]
+    ticket = post(api + "/api/provider/peer/get_ticket", {}, token)["data"]["ticket"]
+    assert 0 < len(ticket) <= TICKET_MAX_LENGTH
+    return ticket
+
+
+def transition_homes(transition, children, observe):
+    """Liveness comes from each owned process itself. The Carrier observation
+    comes from the Home's own Provider, which answers once the Home is healthy,
+    so only a live Home is asked and no poll is needed."""
+    alive = {name: name in children and children[name].poll() is None for name in transition.homes}
+    return {name: {"alive": alive[name], "carrier_ticket_length": observe(name) if alive[name] else None}
+            for name in transition.homes}
+
+
+def transition_evidence_valid(row):
+    """After every transition each Home runs and its own Carrier Provider
+    answers, every member read every other member's fresh post, and one direct
+    message arrived, each with its exact text."""
+    fresh = []
+    for transition in MESSAGE_TRANSITIONS:
+        evidence = row.get("transitions", {}).get(transition.name, {})
+        homes = evidence.get("homes", {})
+        if set(homes) != set(transition.homes) or not all(
+                home.get("alive") is True and type(home.get("carrier_ticket_length")) is int
+                and 0 < home["carrier_ticket_length"] <= TICKET_MAX_LENGTH
+                for home in homes.values()):
+            return False
+        posts, direct = evidence.get("community", []), evidence.get("direct", {})
+        pairs = {(post.get("from"), post.get("to")) for post in posts}
+        members = [name for name in transition.homes if name != NODE]
+        if pairs != set(itertools.permutations(members, 2)) or (direct.get("from"), direct.get("to")) not in pairs:
+            return False
+        if not all(isinstance(item.get("sent"), str) and item["sent"] and item.get("received") == item["sent"]
+                   for item in (*posts, direct)):
+            return False
+        texts = {post["from"]: post["sent"] for post in posts}
+        if any(post["sent"] != texts[post["from"]] for post in posts):
+            return False
+        reverse = evidence.get("reverse", {})
+        if not isinstance(reverse.get("sent"), str) or not reverse["sent"] or reverse.get("received") != reverse["sent"]:
+            return False
+        fresh += [*texts.values(), direct["sent"], reverse["sent"]]
+    return len(set(fresh)) == len(fresh)
+
+
+def two_home_receipt_valid(row, identity, network_arrangement="same-host", node_identity=None):
+    """``identity`` is the Home build; the node build is the same one unless named."""
+    node_identity = node_identity or identity
+    if row.get("network_arrangement") != network_arrangement or network_arrangement not in MESSAGE_NETWORKS:
+        return False
+    if any(row.get(key) != value for key, value in identity.items()) or row.get("node_identity") != node_identity:
+        return False
+    launches = MESSAGE_NETWORKS[network_arrangement]["launches"]
+    homes = row.get("homes", [])
+    cleanup = row.get("process_cleanup", [])
+    return (row.get("status") == "passed" and "failure" not in row and "browser_failure" not in row
+            and row.get("fixture_removed") is True and len(homes) == len(launches)
+            and {home.get("home") for home in homes} == set(launches)
+            and all(home.get("installed_runtime_sha256") == (node_identity if home.get("home") == NODE else identity)[
+                "installed_runtime_sha256"] for home in homes)
+            and len(cleanup) == sum(launches.values())
+            and all(item.get("status") == "passed" and item.get("after")
+                    and sum(item["after"].values()) == 0 for item in cleanup)
+            and row.get("browser_cross_home_http_requests") == 0
+            and message_endpoints_valid(homes, row.get("direct_endpoint_observations", []), network_arrangement, row.get("meeting_point", {}).get("origin"))
+            and all(row.get("results", {}).get(name) == "passed" for name in (
+                "community_post", "direct_received", "sender_delivered", "offline_pending", "restart_delivery"))
+            and all(row.get("negative_controls", {}).get(name, {}).get("assertion_rejected") is True
+                    for name in ("sender_delivered",))
+            and row["negative_controls"]["sender_delivered"].get("api_state") == "pending"
+            and row["negative_controls"]["sender_delivered"].get("ui_detail") == "Sending"
+            and (network_arrangement != "relay-to-direct" or set(row.get("promotion_candidates", {})) == {"a", "b"})
+            and (network_arrangement != "relay-to-direct" or all(
+                observation.get("endpoint_id") == row.get("promotion_candidates", {}).get(observation.get("home"))
+                for observation in row.get("direct_endpoint_observations", []) if observation.get("home") in ("a", "b")))
+            and (network_arrangement == "same-host" or
+                 bool(row.get("route_observations")) and
+                 all(route in {"direct", "relay"} for route in row["route_observations"]) and
+                 (network_arrangement != "forced-relay" or set(row["route_observations"]) == {"relay"}) and
+                 (network_arrangement != "relay-to-direct" or row["route_observations"][0] == "relay" and "direct" in row["route_observations"][1:]))
+            and (network_arrangement != "two-nat" or row.get("discovery_packets", 0) > 0)
+            and (network_arrangement != "two-nat" or row.get("automatic_direct") is True)
+            and (network_arrangement == "same-host" or (
+                row.get("all_carrier_paths_blocked") is True and
+                row.get("results", {}).get("visible_failure") == "passed" and
+                row.get("delivery_warning_count") in (1, 2) and
+                row.get("visible_failure", {}).get("reason") == "peer_unreachable" and
+                row.get("visible_failure", {}).get("ui_detail") == "Unconfirmed" and
+                row.get("visible_failure", {}).get("retry_same_message") is True and
+                row.get("visible_failure", {}).get("b_alive") is True and
+                row.get("visible_failure", {}).get("b_health") == 200 and
+                row.get("visible_failure", {}).get("dropped_packets", 0) > 0 and
+                row.get("results", {}).get("network_recovery") == "passed" and
+                0 < row.get("visible_failure", {}).get("elapsed_ms", 0) < 110000))
+            and transition_evidence_valid(row))
+
+
+def observe_delivery_warnings(path, interval, blocking):
+    """Measure warnings only while this journey blocks the Carrier paths."""
+    log = bounded_text(path, 4 * 1024 * 1024)
+    if blocking:
+        interval["start"] = len(log)
+    else:
+        interval["delivery_warning_count"] = len(re.findall(
+            r'direct delivery is unconfirmed; Home will retry', log[interval["start"]:]))
+
+
+@message_termination()
+def two_home_messages(home_build, evidence, network="same-host", fixture_root=None, node_build=None):
+    """Installed Community and Direct journey. Topology belongs to setup, not assertions.
+
+    The Community node runs ``node_build`` and every other Home runs
+    ``home_build``; one build serves both unless a mixed-version run names two.
+    """
+    if network not in MESSAGE_NETWORKS:
+        raise RuntimeError("unsupported two-Home network arrangement")
+    settings = MESSAGE_NETWORKS[network]
+    node_build = node_build or home_build
+    data = home_build.data
+    evidence.mkdir(parents=True, exist_ok=False)
+    root = fixture_root or home_build.home.parent / "two-home-message-fixture"
+    # Fresh immutable copies; source fixtures never copy identity or user data.
+    require_disk_space(data)
+    root.mkdir(mode=0o700, parents=True, exist_ok=False)
+    control = root / "control"
+    control.mkdir(mode=0o700)
+    record = dict(home_build.identity, node_identity=node_build.identity, network_arrangement=network, results={},
+                  homes=[], negative_controls={}, direct_endpoint_observations=[], transitions={})
+    children, fixtures, browser = {}, {}, None
+    browser_processes = {}
+    topology, relay_url, relay_identity = None, None, None
+    cleanup = []
+    started = time.monotonic()
+    # Explicit environment excludes ambient relay, public-network and provider overrides.
+    def environment(owner):
+        selection = dict(settings["environment"])
+        compiled = topology and os.environ.get("ELASTOS_RELAY_FIXTURE_RELEASE") == "1"
+        if compiled:
+            selection.pop("ELASTOS_CARRIER_NETWORK")
+        return {"PATH": os.environ["PATH"], "HOME": str(owner.home), "XDG_DATA_HOME": str(owner.data.parent),
+                **selection, "ELASTOS_QUIET_RUNTIME_NOTICES": "1",
+                "RUST_LOG": "warn,elastos_carrier_path=debug",
+                **({"ELASTOS_RELAY_URL": relay_url, "ELASTOS_RELAY_SPKI_SHA256": relay_identity} if relay_url and not compiled else {})}
+    def launch(name):
+        assert name not in children, "Home already has an owned Runtime"
+        owner = fixtures[name]
+        with (owner.home / "runtime.private.log").open("ab") as log:
+            child = subprocess.Popen([*(topology.prefix(name) if topology else []), str(owner.data / "bin/elastos"), "gateway", "--addr", owner.api],
+                                     env=environment(owner), stdout=log, stderr=log, start_new_session=True)
+        children[name] = child
+        probe = (lambda: topology.http_json(name, f"http://{owner.api}/healthz", health=True)) if topology else None
+        wait_healthy(child, owner.api, "two-Home " + name, probe=probe)
+        ticket = carrier_ticket(owner, topology, name)
+        decoded = json.loads(base64.b32decode(ticket.upper() + "=" * (-len(ticket) % 8)))
+        endpoints = decoded["endpoints"]
+        assert len(endpoints) == 1, "fixture ticket must describe one installed Home"
+        if name in record.get("promotion_candidates", {}):
+            assert endpoints[0]["id"] == record["promotion_candidates"][name], "operator hint identity differs from the actual Home"
+        observed = endpoints[0]["addrs"]
+        if topology:
+            assert any(addr.get("Relay") == relay_url for addr in observed), "ticket lacks the real fixture relay"
+        else:
+            assert observed == [{settings["ticket_transport"]: owner.carrier}], "ticket differs from configured Carrier address"
+        record["direct_endpoint_observations"].append({"home": name, "ticket_addresses": observed, "endpoint_id": endpoints[0]["id"]})
+    def seed_promotion_routes():
+        # A mapping-availability fixture, not a second discovery system. Seed
+        # operator-owned direct candidates while UDP is still blocked; the live
+        # connection must first use relay and later select the opened path.
+        identities = {}
+        for name in ("a", "b"):
+            owner = fixtures[name]
+            result = subprocess.run([str(owner.data / "bin/elastos"), "identity", "show"],
+                env=environment(owner), check=True, capture_output=True, text=True, timeout=30)
+            did = next(line.split(":", 1)[1].strip() for line in result.stdout.splitlines() if line.startswith("DID:"))
+            assert did.startswith("did:key:z") and len(did) < 128
+            alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+            number = 0
+            for character in did[9:]:
+                number = number * 58 + alphabet.index(character)
+            decoded = number.to_bytes((number.bit_length() + 7) // 8, "big")
+            assert decoded[:2] == bytes([0xed, 1]) and len(decoded) == 34
+            identities[name] = (did, decoded[2:].hex())
+        for name, peer in (("a", "b"), ("b", "a")):
+            did, endpoint = identities[peer]
+            port = fixtures[peer].carrier.rsplit(":", 1)[1]
+            encoded = {"topic":None, "endpoints":[{"id":endpoint, "addrs":[
+                {"Ip":topology.router_ips[peer] + ":" + port}, {"Relay":relay_url}]}]}
+            ticket = base64.b32encode(json.dumps(encoded).encode()).decode().rstrip("=").lower()
+            owner = fixtures[name]
+            subprocess.run([str(owner.data / "bin/elastos"), "node", "peer", "add", "--did", did,
+                "--ticket", ticket, "--json"], env=environment(owner), check=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
+        record["promotion_candidates"] = {name: endpoint for name, (_, endpoint) in identities.items()}
+
+    def promote():
+        topology.promote({name: (owner.home, owner.data, owner.api, owner.carrier) for name, owner in fixtures.items()})
+        record["promotion_setup"] = "opened UDP NAT mappings for existing local operator route hints"
+
+    def stop(name):
+        child = children[name]
+        with message_timeout(35):
+            row = cleanup_runtime(child, fixtures[name].data, allow_group=False)
+        cleanup.append(dict(row, home=name))
+        assert row["status"] == "passed", "two-Home process cleanup failed"
+        del children[name]
+    def configure(*arguments):
+        owner = fixtures[NODE]
+        with (root / "configuration.private.log").open("ab") as log:
+            subprocess.run([str(owner.data / "bin/elastos"), "collaboration-config", *map(str, arguments)],
+                           env=environment(owner), stdout=log, stderr=log, check=True, timeout=60)
+    def stage(name):
+        build = node_build if name == NODE else home_build
+        destination = root / name
+        copied = fresh_fixture(build.home, build.data, destination, include_engine=False)
+        assert installed_message_identity(copied, build.repo) == build.identity
+        bind_host = topology.home_ips[name] if topology else settings["bind_host"]
+        carrier_port = topology.free_port(name, socket.SOCK_DGRAM) if topology else free_port(socket.SOCK_DGRAM)
+        carrier = f"{bind_host}:{carrier_port}"
+        with (copied / "config.toml").open("a") as config:
+            config.write(f'carrier_bind_addr = "{carrier}"\n')
+            if topology and name == NODE:
+                config.write('gateway_public_publisher_bootstrap = true\n')
+                config.write(f'carrier_relay_bind_addr = "203.0.113.1:{urllib.parse.urlsplit(relay_url).port}"\n')
+                config.write(f'carrier_relay_tls_cert = "{root / "relay.crt"}"\n')
+                config.write(f'carrier_relay_tls_key = "{root / "relay.key"}"\n')
+                config.write('carrier_relay_discovery_bind_addr = "203.0.113.1:7842"\n')
+        api_port = topology.free_port(name, socket.SOCK_STREAM) if topology else free_port()
+        fixtures[name] = Owner(destination, copied, f"127.0.0.1:{api_port}", carrier, build)
+        record["homes"].append({"home": name, "installed_runtime_sha256": digest(copied / "bin/elastos"),
+                                "carrier_bind_address": carrier})
+    def admit(name):
+        target = fixtures[name].data / "collaboration-network-v1.json"
+        shutil.copy2(root / "network.json", target)
+        target.chmod(0o600)
+    def base(name):
+        return f"http://{settings['browser_host']}:" + fixtures[name].api.rsplit(":", 1)[1]
+    def prove(transition):
+        homes = transition_homes(transition, children, lambda name: len(carrier_ticket(fixtures[name], topology, name)))
+        record["transitions"].setdefault(transition.name, {})["homes"] = homes
+        for name, home in homes.items():
+            assert home["alive"], f"two-Home {name} is not running after {transition.name}"
+            assert home["carrier_ticket_length"], \
+                f"two-Home {name} Carrier Provider answered no ticket after {transition.name}"
+    def require_running():
+        for name, child in children.items():
+            assert child.poll() is None, f"two-Home {name} exited during the journey"
+    def restart_node():
+        stop(NODE)
+        launch(NODE)
+    def start_fresh_home():
+        stage("c")
+        admit("c")
+        launch("c")
+        return {"base": base("c")}
+    actions = {"stop_b": lambda: stop("b"), "start_b": lambda: launch("b"),
+               "restart_community": restart_node, "start_c": start_fresh_home}
+    def observe_blocked():
+        assert topology and children["b"].poll() is None
+        observation = {"b_alive": True, "b_health": topology.http_json("b", f"http://{fixtures['b'].api}/healthz", health=True), "dropped_packets": topology.blocked_packets()}
+        assert observation["b_health"] == 200 and observation["dropped_packets"] > 0
+        record["all_carrier_paths_blocked"] = True
+        return {"observation": observation}
+    warning_interval = {}
+    def block_paths(blocking):
+        observe_delivery_warnings(fixtures["a"].home / "runtime.private.log", warning_interval, blocking)
+        topology.block_paths(blocking)
+    actions.update(promote=promote, block_paths=lambda: block_paths(True),
+                   unblock_paths=lambda: block_paths(False), observe_blocked=observe_blocked)
+    start, *later = MESSAGE_TRANSITIONS
+    entered = {transition.action: transition for transition in later}
+    try:
+        with message_timeout(900):
+            if network != "same-host":
+                topology = runpy.run_path(str(Path(__file__).with_name("ci-two-nat-network.py")))["MessageNetwork"](network)
+                topology.home_ips["c"] = topology.home_ips["b"]
+                topology.names["c"] = topology.names["b"]
+                relay_url = os.environ.get("ELASTOS_RELAY_FIXTURE_URL", f"https://203.0.113.1:{free_port()}/")
+                certificate, key = root / "relay.crt", root / "relay.key"
+                if os.environ.get("ELASTOS_RELAY_FIXTURE_RELEASE") == "1":
+                    shutil.copyfile(os.environ["ELASTOS_RELAY_FIXTURE_CERT"], certificate)
+                    shutil.copyfile(os.environ["ELASTOS_RELAY_FIXTURE_KEY"], key)
+                    record["relay_selection"] = "compiled_release_default"
+                else:
+                    subprocess.run(["openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-keyout", str(key),
+                        "-out", str(certificate), "-days", "1", "-subj", "/CN=carrier-fixture", "-addext", "subjectAltName=IP:203.0.113.1"],
+                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
+                    record["relay_selection"] = "explicit_source"
+                key.chmod(0o600)
+                relay_identity = certificate_spki_sha256(certificate)
+                record["meeting_point"] = {"origin": relay_url, "spki_sha256": [relay_identity]}
+            for name in (NODE, "a", "b"):
+                stage(name)
+            if network == "relay-to-direct":
+                seed_promotion_routes()
+            launch(NODE)
+            configure("create-authority-key", "--key", root / "authority.key")
+            configure("export-local-bootstrap-receipt", "--data-root", fixtures[NODE].data,
+                      "--runtime-kind", "gateway", "--output", root / "bootstrap.json")
+            configure("generate-initial", "--authority-key", root / "authority.key", "--network-id", "ci.two-home",
+                      "--conversation-id", "community", "--bootstrap-peer", root / "bootstrap.json", "--output", root / "network.json")
+            configure("verify", "--input", root / "network.json")
+            stop(NODE)
+            for name in fixtures:
+                admit(name)
+            for name in fixtures:
+                launch(name)
+            prove(start)
+            browser_environment = dict(os.environ)
+            if topology:
+                browser_environment["ELASTOS_TWO_HOME_NAMESPACES"] = json.dumps([topology.names[name] for name in ("a", "b", "c")])
+                browser_environment["ELASTOS_TWO_HOME_FAILURE_CHECK"] = "1"
+                if network == "relay-to-direct":
+                    browser_environment["ELASTOS_TWO_HOME_PROMOTION"] = "1"
+            with (root / "browser.private.log").open("wb") as log:
+                browser = subprocess.Popen(["node", str(Path(__file__).with_name("ci-installed-two-home-journey.mjs")),
+                                            base("a"), base("b"), str(evidence), str(control), settings["browser_host"]],
+                                           env=browser_environment, stdout=log, stderr=log, start_new_session=True)
+            last, next_census = 0, 0
+            while browser.poll() is None:
+                # A Home that exits between transitions fails the journey at once,
+                # even when the other Homes could finish their exchange without it.
+                require_running()
+                if time.monotonic() >= next_census:
+                    remember_message_processes(browser, browser_processes, "--two-home-fixture=" + str(control))
+                    next_census = time.monotonic() + 1
+                request = control / "request.json"
+                if request.exists():
+                    value = private_json(request)
+                    if value["id"] > last:
+                        assert value["id"] == last + 1 and value["action"] in actions
+                        reply = actions[value["action"]]() or {}
+                        # The browser half exchanges messages only after the Homes have their peers back.
+                        if value["action"] in entered:
+                            prove(entered[value["action"]])
+                        last = value["id"]
+                        private_json(control / "response.json", {"id": last, "status": "passed", **reply})
+                time.sleep(.1)
+            observed = json.loads((evidence / "two-home-ui.json").read_text())
+            for name, exchange in observed.pop("exchanges", {}).items():
+                record["transitions"].setdefault(name, {}).update(exchange)
+            record.update(observed)
+            if browser.returncode and (control / "error.private.txt").exists():
+                record["browser_failure"] = redact((control / "error.private.txt").read_text(), [str(root)])[:1200]
+            assert browser.returncode == 0, "installed two-Home browser journey failed"
+            require_running()
+            assert all(record["results"].get(name) == "passed" for name in (
+                "community_post", "direct_received", "sender_delivered", "offline_pending", "restart_delivery"))
+            assert all(record["negative_controls"].get(name, {}).get("assertion_rejected") is True
+                       for name in ("sender_delivered",))
+            if topology:
+                # Only observations made by the actual signed-DM provider path
+                # enter this receipt. Relay configuration supplies no route proof.
+                log = bounded_text(fixtures["a"].home / "runtime.private.log", 4 * 1024 * 1024)
+                log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+                record["route_observations"] = re.findall(
+                    r'route="?(direct|relay)"?[^\n]*provider=collaboration-direct', log)
+                assert record["route_observations"], "signed-DM selected-path observation is missing"
+                if network == "forced-relay":
+                    assert set(record["route_observations"]) == {"relay"}, "forced relay used a direct path"
+                if network == "relay-to-direct":
+                    assert record["route_observations"][0] == "relay" and "direct" in record["route_observations"][1:], "Carrier did not promote the actual DM route"
+                assert record["results"].get("visible_failure") == "passed"
+                record["delivery_warning_count"] = warning_interval["delivery_warning_count"]
+                assert 1 <= record["delivery_warning_count"] <= 2, \
+                    f"blocked interval warn log must be present and rate limited: {record['delivery_warning_count']}"
+                record["discovery_packets"] = topology.discovery_packets()
+                if network == "forced-relay":
+                    assert record["discovery_packets"] == 0, "forced relay allowed Home discovery UDP"
+                if network == "two-nat":
+                    assert record["discovery_packets"] > 0, "HTTPS fixture did not exercise Home address discovery"
+                    assert "direct" in record["route_observations"], "automatic direct path was not observed"
+                    record["automatic_direct"] = True
+            assert transition_evidence_valid(record), "two-Home transition evidence is incomplete"
+    except BaseException as error:
+        record["failure"] = observer_failure("two_home_messages", error, [str(root), str(home_build.home), str(node_build.home)])
+        raise
+    finally:
+        record["process_cleanup"] = cleanup
+        try:
+            finish_message_fixture(root, data, evidence, record, children, fixtures, stop, browser, browser_processes, started)
+        finally:
+            if topology:
+                topology.close()
 
 
 def repeat(home, data, evidence, count):
@@ -1733,7 +2378,148 @@ def repeat(home, data, evidence, count):
         raise RuntimeError(f"{failures} installed Mac timing journeys failed")
 
 
+def certificate_spki_sha256(certificate):
+    public = subprocess.run(["openssl", "x509", "-in", str(certificate), "-pubkey", "-noout"],
+                            check=True, capture_output=True, timeout=10).stdout
+    der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=public,
+                         check=True, capture_output=True, timeout=10).stdout
+    return hashlib.sha256(der).hexdigest()
+
+
+MESSAGE_CAPSULES = ("home", "home-gui", "people", "inbox", "chat-room", "system")
+
+
+def stage_runtime_input(source, destination):
+    # Cargo's uplifted Linux executable has a deps/ hardlink. Match the source
+    # installer's private-copy procedure while keeping its single-link gate.
+    shutil.copyfile(source, destination)
+    destination.chmod(0o700)
+    digest = runpy.run_path(str(Path(__file__).with_name("ci-installed-journeys.py")))["digest"]
+    assert digest(source) == digest(destination), "Runtime input copy changed its bytes"
+    return destination
+
+
+def prepare_assets(root, data, binary):
+    journey = runpy.run_path(str(root / "scripts/ci-installed-journeys.py"))
+    names = MESSAGE_CAPSULES
+    manifest = json.loads((root / "components.json").read_text())
+    shutil.copy2(binary, data / "bin/localhost-provider")
+    native = manifest["external"]["localhost-provider"]["platforms"]["linux-amd64"]
+    native["checksum"] = "sha256:" + journey["digest"](binary)
+    native["size"] = binary.stat().st_size
+    manifest["capsules"] = {name: entry for name, entry in manifest["capsules"].items() if name in names}
+    manifest["profiles"]["source-home"] = {"components": ["localhost-provider", *names]}
+    (data / "components.json").write_text(json.dumps(manifest))
+    for name in names:
+        shutil.copytree(root / "capsules" / name, data / "capsules" / name,
+                        ignore=shutil.ignore_patterns("target", "node_modules", ".git", ".DS_Store"))
+    capsule_args = [arg for name in names for arg in ("--capsule", name)]
+    subprocess.run(["python3", "scripts/stamp-source-home-capsule-metadata.py", "--components", str(data / "components.json"),
+                    "--data-dir", str(data), "--root", str(root), "--platform", "linux-amd64",
+                    "--managed-state", str(data / "receipts/source-home-capsules.json"), *capsule_args], check=True, timeout=60)
+
+
+def require_message_receipt(path):
+    if not path.is_file():
+        raise RuntimeError("installed message journey has no receipt")
+    with path.open("rb") as stream:
+        encoded = stream.read(1024 * 1024 + 1)
+    if len(encoded) > 1024 * 1024:
+        raise RuntimeError("installed message receipt exceeds its bound")
+    return json.loads(encoded)
+
+
+def two_home_message_matrix(arguments, platform=sys.platform):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--evidence-dir", type=Path)
+    args = parser.parse_args(arguments)
+    if platform != "linux":
+        raise RuntimeError("the two-network arrangements require Linux namespaces")
+    root = Path.cwd().resolve()
+    journey = runpy.run_path(str(root / "scripts/ci-installed-journeys.py"))
+    journey["require_disk_space"](root, 10 * 1024 ** 3)
+    # Fresh stable storage outside the checkout; no existing Home is consulted.
+    work = Path(tempfile.mkdtemp(prefix="carrier-journey-", dir=Path.home()))
+    home = work / "source"
+    data = home / ".local/share/elastos"
+    data.mkdir(parents=True, mode=0o700)
+    (data / "bin").mkdir(mode=0o700)
+    (data / "receipts").mkdir(mode=0o700)
+    try:
+        # One disposable signed-build input pair serves the complete matrix.
+        # Runtime receives neither a client URL nor a client pin in its environment.
+        certificate, key = work / "relay.crt", work / "relay.key"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-keyout", str(key),
+            "-out", str(certificate), "-days", "1", "-subj", "/CN=carrier-release-fixture", "-addext", "subjectAltName=IP:203.0.113.1"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
+        key.chmod(0o600)
+        pin = certificate_spki_sha256(certificate)
+        origin = "https://203.0.113.1:4433/"
+        build_environment = dict(os.environ, ELASTOS_RELEASE_RELAY_URL=origin)
+        # The isolated fixture supplies a disposable repository pin for the build,
+        # then restores the reviewed source before installation and identity checks.
+        pin_path = root / "carrier-relay-spki-sha256.txt"
+        original_pins = pin_path.read_bytes()
+        try:
+            pin_path.write_text(pin + "\n")
+            subprocess.run(["cargo", "build", "--locked", "--release", "-p", "elastos-server", "-p", "localhost-provider"],
+                           cwd=root / "elastos", env=build_environment, check=True, timeout=1800)
+        finally:
+            pin_path.write_bytes(original_pins)
+        target = Path(os.environ.get("CARGO_TARGET_DIR", str(root / "elastos/target")))
+        if not target.is_absolute():
+            target = root / "elastos" / target
+        prepare_assets(root, data, target / "release/localhost-provider")
+        runtime_input = stage_runtime_input(target / "release/elastos", work / "runtime-input")
+        subprocess.run(["python3", "scripts/install-source-home-runtime.py", "--source-root", str(root), "--data-dir", str(data),
+                        "--built-runtime", str(runtime_input), "--platform", "linux-amd64"], check=True, timeout=60)
+        fixture_environment = dict(os.environ, ELASTOS_RELAY_FIXTURE_RELEASE="1", ELASTOS_RELAY_FIXTURE_URL=origin,
+                                   ELASTOS_RELAY_FIXTURE_CERT=str(certificate), ELASTOS_RELAY_FIXTURE_KEY=str(key))
+        setup = 'set -eu; mount --make-rprivate /; mount -t tmpfs tmpfs /run; mkdir /run/netns; ip link set lo up; exec "$@"'
+        arrangements = ("two-nat", "forced-relay", "relay-to-direct", "same-host")
+        identity = journey["installed_message_identity"](data)
+        records = {}
+        for arrangement in arrangements:
+            evidence = work / ("evidence-" + arrangement)
+            command = ["unshare", "--user", "--map-root-user", "--mount", "--net", "sh", "-c", setup, "journey",
+                       "python3", "scripts/ci-installed-journeys.py", str(home), str(data), str(evidence),
+                       "--two-home-messages", "--network-arrangement", arrangement]
+            result = subprocess.run(command, env=fixture_environment, timeout=1020, check=False)
+            receipt_path = evidence / "installed-journeys.json"
+            record = {}
+            if result.returncode == 0 or receipt_path.exists():
+                record = require_message_receipt(receipt_path)
+                print(json.dumps({key: record.get(key) for key in (
+                    "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
+                    "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
+                    "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "browser_failure",
+                    "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
+                if result.returncode == 0:
+                    assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"
+                    if arrangement != "same-host":
+                        assert record["relay_selection"] == "compiled_release_default"
+            records[arrangement] = record
+            if result.returncode:
+                raise RuntimeError("installed message journey failed: " + arrangement)
+            if args.evidence_dir:
+                destination = args.evidence_dir.resolve() / arrangement
+                destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+                for name in ("installed-journeys.json", "two-home-ui.json", "direct-unconfirmed-desktop.png", "direct-unconfirmed-phone.png"):
+                    if (evidence / name).is_file():
+                        shutil.copy2(evidence / name, destination / name)
+            print("installed message journey: PASS " + arrangement, flush=True)
+        if args.evidence_dir:
+            summary = {"identity": identity, "arrangements": records, "fixture_spki_sha256": pin}
+            (args.evidence_dir / "matrix.json").write_text(json.dumps(summary, indent=2) + "\n")
+    finally:
+        # The shared removal guard checks parent links and live fixture processes.
+        journey["remove_message_fixture"](work)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--two-home-matrix"]:
+        two_home_message_matrix(sys.argv[2:])
+        raise SystemExit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--runtime-unit-helper":
         runtime_unit_helper(Path(sys.argv[2]).resolve())
         raise SystemExit(0)
@@ -1747,7 +2533,24 @@ if __name__ == "__main__":
     parser.add_argument("--carrier-get", action="store_true")
     parser.add_argument("--finite-memory", type=int, choices=[1, 4])
     parser.add_argument("--model-repair", action="store_true", help="real Stop, Get different model and interrupted Get/Home restart/Retry")
+    parser.add_argument("--two-home-messages", action="store_true")
+    parser.add_argument("--network-arrangement", choices=MESSAGE_NETWORKS.keys(), default="same-host")
+    parser.add_argument("--two-home-root", type=Path, help="fresh disposable fixture path")
+    # A mixed-version run names a second installed Home for the Community node.
+    parser.add_argument("--node-home", type=Path)
+    parser.add_argument("--node-data", type=Path)
+    parser.add_argument("--node-repo", type=Path, help="checkout the node Home was installed from")
     args = parser.parse_args()
+    if args.two_home_messages:
+        if args.repeat or args.home_only or args.carrier_get or args.finite_memory or args.model_repair:
+            parser.error("two-Home messages is a separate installed journey")
+        node = (args.node_home, args.node_data, args.node_repo)
+        if any(node) and not all(node):
+            parser.error("a node build needs --node-home, --node-data and --node-repo")
+        two_home_messages(installed_build("home", args.home, args.data), args.evidence.resolve(),
+                          args.network_arrangement, args.two_home_root,
+                          installed_build("node", *node) if all(node) else None)
+        raise SystemExit(0)
     if args.model_repair and (sys.platform != "linux" or args.home_only or args.repeat or args.finite_memory):
         parser.error("--model-repair proves one production Linux Home with two signed models")
     if args.home_only and args.repeat:

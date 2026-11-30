@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { readFileSync } from "node:fs";
+import { assertCommunityRecoveryCopy } from "./lib/community-recovery-copy.mjs";
 
 const root = new URL("../", import.meta.url);
 const surfaces = [
@@ -53,6 +54,10 @@ function collectPublicDescriptions(value, path = "manifest", output = []) {
   return output;
 }
 
+for (const path of ["docs/COLLABORATION_NETWORK_PROFILE.md", "docs/TROUBLESHOOTING.md"]) {
+  assertCommunityRecoveryCopy(path, read(path));
+}
+
 for (const surface of surfaces) {
   const manifest = JSON.parse(read(`capsules/${surface}/capsule.json`));
   for (const [path, value] of collectPublicDescriptions(manifest, surface)) {
@@ -89,7 +94,7 @@ function visibleHtml(path, { stripTechnicalDetails = false } = {}) {
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ");
   if (stripTechnicalDetails) {
-    html = html.replace(/<details\b[^>]*id=["']technical-details["'][^>]*>[\s\S]*?<\/details>/gi, " ");
+    html = html.replace(/<section\b[^>]*aria-labelledby=["']technical-title["'][^>]*>[\s\S]*?<\/section>/gi, " ");
   }
   return html
     .replace(/<[^>]+>/g, " ")
@@ -175,9 +180,9 @@ assert(
 const systemHtml = read("capsules/system/browser/index.html");
 const systemJs = read("capsules/system/browser/system.js");
 assert(
-  systemHtml.includes('<details id="technical-details"')
-    && !systemHtml.includes('<details id="technical-details" open'),
-  "System Technical Details must exist and stay closed by default",
+  systemHtml.includes('<div id="technical-details"')
+    && !/<(?:details|summary)\b/i.test(systemHtml),
+  "System Technical Details stays visible without a disclosure",
 );
 assert(
   !systemHtml.includes("Capsules and providers")

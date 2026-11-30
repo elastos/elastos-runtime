@@ -3,6 +3,8 @@ use elastos_auth::{normalize_evm_address, validate_evm_address, validate_siwe_or
 use sha2::Digest;
 
 pub(super) struct LinkAccountInput {
+    pub(super) provider_id: Option<String>,
+    pub(super) wallet_peer_name: Option<String>,
     pub(super) principal_id: String,
     pub(super) proof_binding_id: String,
     pub(super) chain_namespace: String,
@@ -259,14 +261,9 @@ pub(super) fn managed_key_scope(chain_namespace: &str) -> Result<&'static str, S
     }
 }
 
-pub(super) fn chain_namespaces_compatible(
-    account_chain_namespace: &str,
-    requested_chain_namespace: &str,
-) -> bool {
-    account_chain_namespace == requested_chain_namespace
-        || (account_chain_namespace.starts_with("eip155:")
-            && requested_chain_namespace.starts_with("eip155:"))
-}
+pub(super) use elastos_wallet_contract::{
+    account_serves_chain_namespace, chain_namespaces_compatible,
+};
 
 pub(super) fn validate_label(value: &str) -> Result<(), String> {
     if value.len() > 80 || value.chars().any(char::is_control) {

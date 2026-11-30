@@ -154,9 +154,14 @@ Provider-to-provider Carrier invocation follows the same boundary. Runtime adds
 an `elastos.provider.invocation/v1` envelope and selects
 `carrier-provider-plane`. The current Carrier provider target allowlist includes
 `content`, `availability`, and the provisional `rights`, `key`, `decrypt`, and
-`drm` labels. It does not yet include a custody route. The target cutover keeps
-the same transport envelope but replaces the provisional protected-content
-surface with Runtime-selected `rights`, `custody`, and `decrypt` providers. Raw
+`drm` labels. The custody targets come from the custody surface
+(`custody_surface.rs`), which declares each target and op once: `custody` for
+release and provisioning, and `custody-pool` for a pool member's viewing
+sessions (`describe`, `session.prepare`, `session.open`, `session.read`,
+`session.close`). A custody refusal travels as a result code inside
+`{ok:true, result}`, not as backend text. The target cutover keeps the same
+transport envelope but replaces the provisional protected-content surface with
+Runtime-selected `rights`, `custody`, and `decrypt` providers. Raw
 connect tickets stay inside Runtime transport state and are not returned in
 app-visible receipts. Raw backend providers such as `ipfs` or `localhost` remain
 local implementation details, not remote Carrier authorities.
@@ -184,7 +189,9 @@ perspective. dKMS nodes still perform end-to-end node authorization, hybrid
 encryption, signing, freshness and replay checks, rights binding, and threshold
 policy. Raw CEKs never pass through Runtime, Carrier, or an ordinary capsule;
 only sealed shares, sealed session material, and bounded receipts may cross the
-transport boundary. Running every quorum member on one machine is useful for
+transport boundary. A pool member that serves a viewing session returns each
+part sealed to the delivery key the buyer's wallet signed; the buyer receives
+no share, contribution it can open, or CEK. Running every quorum member on one machine is useful for
 development and contract tests, but is not evidence of distributed custody.
 
 See [CONTENT_AVAILABILITY.md](CONTENT_AVAILABILITY.md).
@@ -473,19 +480,179 @@ HTTP here is a control-plane protocol. It is not the Carrier substrate.
 Peer discovery, gossip messaging, and peer-to-peer content transfer. Built into the runtime as `carrier.rs`.
 
 **Current implementation:**
-- Built-in Carrier node using **Iroh 1.0.2** with iroh-gossip 0.101.0 and
-  mDNS
+- Built-in Carrier node using the pinned Iroh and gossip dependencies, with
+  mDNS for local IP discovery
 - `tunnel-provider` capsule using **cloudflared** (HTTP tunnel to public internet)
 
-**Transport:** direct Iroh QUIC only. With `ELASTOS_CARRIER_NETWORK` unset or
-`direct`, Carrier uses Iroh's Minimal preset: no relay and no public address
-discovery. Peers resolve through mDNS on the local network and through
-explicit tickets and bootstrap peers; gossip topics join those peers directly.
-`ELASTOS_CARRIER_NETWORK=public` is refused, and so is `ELASTOS_RELAY_URL`
-with the direct network.
-Relay support is planned in
-[#345](https://github.com/elastos/elastos-runtime/issues/345) and
-[#354](https://github.com/elastos/elastos-runtime/issues/354).
+**Transport:** Carrier starts through the release's meeting point and moves to a
+direct Iroh QUIC route when holepunching works. Traffic stays on the meeting
+point when holepunching fails. Homes on the same network found by mDNS connect
+directly. A release carries one HTTPS origin and SHA-256 hashes of its primary and optional backup DER SubjectPublicKeyInfo (SPKI) inside the Runtime binary. The signed
+release binds that binary's checksum. Both long-lived and temporary endpoints
+use this pair; explicit dials, memory, mDNS and gossip accept that origin only.
+TLS verifies possession of an approved public key. The system resolver
+owns DNS, with public fallback disabled.
+
+A release without that pair uses direct routes from mDNS, local operator tickets
+and gossip. Its tickets preserve LAN, VPN and routed addresses alongside public
+addresses, as direct-only Homes require. Relay-mode tickets share public IP
+hints only; Runtime supplies the approved meeting point. Source Homes select
+`ELASTOS_CARRIER_NETWORK=relay`, `ELASTOS_RELAY_URL` and
+`ELASTOS_RELAY_SPKI_SHA256` explicitly. Released Homes use their built-in pair;
+an explicit direct-only setting uses IP routes and accepts an empty relay override. Conflicting relay settings stop startup with an explanation.
+
+Chat shows the message time after the recipient's signed receipt arrives. An
+unconfirmed message retains its signed envelope and retries while Home is on,
+for up to 24 hours. After one minute Chat shows Unconfirmed, the current reason
+and Retry. A missing answer does not establish whether the other Home is off or
+its network is unreachable. Warnings are limited to one per minute per Home.
+
+#### Meeting point operator
+
+The seed operator runs the meeting point as a separate, least-privilege sidecar
+service, `elastos-meeting-point.service`, under its own service account. The
+reviewed Runtime is installed at `/opt/elastos-meeting-point/elastos`. The
+sidecar owns its data and identity under `/var/lib/elastos-meeting-point`; the
+public Home keeps its own service, data, identity and certificate lineage.
+
+The sidecar gateway listens on `127.0.0.1:8091`. Its systemd unit restricts
+writes to its data directory, drops Linux capabilities, and sets process,
+memory and CPU limits. The sidecar's own `config.toml` contains:
+
+```toml
+gateway_public_publisher_bootstrap = true
+carrier_bind_addr = "127.0.0.1:4435"
+carrier_relay_bind_addr = "0.0.0.0:4433"
+carrier_relay_tls_cert = "/etc/elastos-meeting-point/meeting-point.crt"
+carrier_relay_tls_key = "/etc/elastos-meeting-point/meeting-point.key"
+carrier_relay_discovery_bind_addr = "0.0.0.0:7842"
+carrier_relay_connections = 4096
+carrier_relay_pending = 512
+carrier_relay_per_network = 32
+carrier_relay_pending_per_network = 8
+carrier_relay_home_bytes_per_second = 65536
+carrier_relay_home_burst_bytes = 131072
+carrier_relay_bytes_per_second = 1048576
+carrier_relay_burst_bytes = 2097152
+carrier_relay_network_bytes_per_second = 16384
+carrier_relay_network_burst_bytes = 32768
+```
+
+The deployed origin is `https://elastos.elacitylabs.com:4433/`. The sidecar
+terminates TLS on TCP 4433 and runs discovery on UDP 7842. The firewall admits
+both ports directly to the sidecar. Its socket peer address owns source
+accounting. The public Home retains TCP 443 and its gateway origin. TLS mode
+keeps the captive-portal helper on an ephemeral loopback port. Unit tests can
+use clear HTTP; installed fixtures use HTTPS with disposable certificate pins.
+
+The operator kit owns installation and recovery. From the verified kit, run
+`python3 -I preflight.py` and `bash install-sidecar.sh --approved-seed-change`
+as root after operator approval. The installer records the
+installed artifact receipt and the exact resources it creates. To undo this
+installation, run `undo-sidecar.py --approved-seed-undo --destroy-sidecar-state`
+from the kit after operator approval. The undo checks recorded filesystem
+identities and removes the sidecar's resources and isolated identity. Undo
+leaves the Certbot lineage and cloud firewall rules. It also leaves the expiry
+cron unless the operator runs `h-cron-undo.sh`. Use their installation records to remove
+these resources. The public Home remains under its existing service's
+ownership.
+
+The sidecar has a dedicated Certbot lineage, `elastos-meeting-point`, and its
+own key. Certificate and key copies under `/etc/elastos-meeting-point` are
+root-owned, group-readable by the sidecar account, with mode `0640`. Certbot
+keeps the primary key during renewal. The kit's `renew-sidecar.sh` deploy hook
+acts only on this lineage, checks the primary SPKI and certificate/key match,
+installs the renewed copies under a lock, and restarts an active sidecar with
+`systemctl try-restart`.
+
+The kit's `check-certificate-expiry.sh` runs daily at 06:17 UTC. It checks for
+at least 14 days of certificate validity and reports a failure through stderr
+and the system log when the certificate is unreadable, expired or near expiry.
+The operator connects this check to a monitored alert channel and verifies
+alert delivery before accepting alerting.
+
+Ingress keeps total and pending capacity for at least 64 source allocations;
+IPv4 uses the actual address and IPv6 uses /48. Each allocation can start at
+most twice its live-connection allowance per minute. Home admission retains
+reconnect pacing across sockets. Discovery validates the source before holding
+bounded, timed state. An endpoint's frame budget survives reconnects; a second
+shared budget applies to every endpoint together. Each source allocation shares
+an independent rate and burst, set by `carrier_relay_network_bytes_per_second`
+and `carrier_relay_network_burst_bytes`. Defaults are 16 KiB/s and 32 KiB for a
+source, 64 KiB/s and 128 KiB for a Home, and 1 MiB/s and 2 MiB in total. Ping and Pong bypass application
+budgets, and control replies remain readable while one data frame waits. These rates count encoded
+client relay frames; forwarding sends a second copy, and TLS, handshake and
+control overhead add traffic. They are application traffic budgets, not an OS
+link shaper. Operators size the link for that overhead.
+
+Before building the signed release, compute the public-key identity:
+
+```sh
+openssl x509 -in meeting-point.crt -pubkey -noout |
+  openssl pkey -pubin -outform DER | openssl dgst -sha256
+```
+
+Commit the hex digest in `carrier-relay-spki-sha256.txt`: the primary pin on
+the first data line and an optional backup pin on the second. Pass only the
+approved HTTPS origin as `carrier_relay_url` to the release-package workflow.
+Enable `seed_package` so publication can verify the attested seed receipt.
+Native builders read the pins from this repository file. A build with a meeting
+point address and an empty pin file fails. Source release builds use
+`ELASTOS_RELEASE_RELAY_URL` and the same file. For publication, set
+`RELEASE_CARRIER_RELAY_URL` to the release's approved `carrier_relay_url` input,
+or to an empty value for a direct-only release. The publish step refuses a
+mismatch or a missing `carrier_relay` field in any `*.platform-input.json` or
+`seed-input.json` receipt. Each receipt must match the approved origin and the
+ordered pins read from the repository pin file at the source commit. A
+direct-only release passes when every receipt carries `carrier_relay: null`.
+The release signer verifies attested platform artifact checksums through the
+existing release ceremony. The sidecar presents a key approved by released Homes. Its listener owns incoming
+connections and source accounting.
+
+From a different network, check `https://<approved-origin>/healthz` with a TLS
+client configured to trust that certificate and compare its SPKI digest with an
+release pin. With the approved origin, DNS host and port in
+`MEETING_POINT_ORIGIN`, `MEETING_POINT_HOST` and `MEETING_POINT_PORT`, run:
+
+```sh
+curl --fail --cacert meeting-point.crt "${MEETING_POINT_ORIGIN%/}/healthz"
+openssl s_client -connect "$MEETING_POINT_HOST:$MEETING_POINT_PORT" \
+  -servername "$MEETING_POINT_HOST" </dev/null 2>/dev/null |
+  openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256
+```
+
+The digest must equal the signed build's approved pin. Then run the installed two-Home journey: send a unique message in
+each direction, observe receipt settlement, block direct UDP at the test routers
+and repeat, then restore UDP and observe a direct route. The Linux CI journey
+also counts actual discovery packets. A public certificate check alone proves
+neither the pin nor delivery.
+
+Certificate renewal with the same key keeps the SPKI hash and requires no Home
+release. Before rotating keys, commit the new key as the backup pin and ship the
+signed update. After Homes accept that update, the operator can switch the seed
+to that key. A later release can promote it to primary and replace the backup.
+The signed release owns the meeting-point origin and pinned public-key identity.
+Runtime uses the system DNS resolver with public fallback disabled. Identity
+and rotation changes require approval.
+
+To stop the meeting point, the operator runs
+`systemctl disable --now elastos-meeting-point.service`.
+Use the kit's approved undo procedure when retiring the installation. To return
+Homes to direct-only behavior, ship a signed release with the meeting point
+origin build input absent. The seed operator and release signer own these
+operations.
+
+Availability, TLS ingress, capacity, signed identity, test-only HTTP, system DNS
+and direct-only ticket compatibility are independent policies. Capacity changes
+need configuration and restart; source grouping or pacing changes need a rebuilt
+relay. Identity and address changes need a signed release and coordinated seed
+rollout. DNS or HTTP policy changes need a rebuilt Runtime and renewed tests.
+Direct-only ticket behavior stays part of compatibility testing.
+
+The relay remains part of the Home binary. A separate seed program would reduce
+Home dependencies and allow separate relay upgrades; it would add a packaging,
+service lifecycle and release-signing contract. That ownership decision remains
+with the architecture owner.
 
 ### 3. Data plane (host to VM networking)
 

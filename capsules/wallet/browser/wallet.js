@@ -1,11 +1,12 @@
-import { createWalletActivity } from "./wallet-activity.js?v=wallet-20260523a";
+import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
+import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261115a";
 import {
   createWalletApi,
   readHomeOrigin,
   readLaunchToken,
   readQueryParam,
 } from "./wallet-api.js?v=wallet-20260715a";
-import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20260523a";
+import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-restore-2";
 import {
   BALANCE_NETWORKS,
   MANAGED_CHAIN_NAMESPACES,
@@ -13,6 +14,8 @@ import {
   METHOD_MONOGRAMS,
   accountDisplayBalance,
   accountName,
+  accountDisplayName,
+  walletDisplay,
   cardAddressDisplay,
   cardNetworkLabel,
   chainLabel,
@@ -27,13 +30,13 @@ import {
   shortAddress,
   validateAddress,
 } from "./wallet-format.js?v=wallet-20260819f";
-import { createWalletFlows } from "./wallet-flows.js?v=wallet-20260819c";
+import { createWalletFlows } from "./wallet-flows.js?v=wallet-restore-2";
 import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20260711b";
 import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20260523a";
-import { createWalletRequests } from "./wallet-requests.js?v=wallet-20260731a";
+import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261115b";
 import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20260711b";
 import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20260819f";
-import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20260819d";
+import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-restore-2";
 import {
   accountCard,
   copyButton,
@@ -45,7 +48,7 @@ import {
 } from "./wallet-render.js?v=wallet-20260819f";
 import {
   createHomeClipboardClient,
-} from "/apps/home/home-clipboard-client.js?v=home-20260726a";
+} from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 
 const statusNode = document.querySelector("#wallet-status");
 const homeParentOrigin = readHomeOrigin();
@@ -84,12 +87,15 @@ const homeClipboard = createHomeClipboardClient({
 });
 homeClipboard.start();
 let currentAccounts = [];
+let currentInventory = { principal_id: "", entries: [], apps_available: false, unavailable: false };
+let walletAccountLoadGeneration = 0;
+let walletEntryToOpen = readQueryParam("wallet_entry");
 let currentDefaults = [];
 let currentBalanceRows = [];
 let currentPrices = {};
 let currentApprovalMethods = {};
-// Home preloads the Wallet rail out of sight. Until the user opens it, Wallet
-// reads prices without asking for market-price access.
+// Home preloads the Wallet rail out of sight. Ask for market prices only
+// after the person opens it, as in the window presentation.
 let walletShownToUser = readQueryParam("preload") !== "1";
 let pricesStale = false;
 let pricesUnavailable = false;
@@ -97,6 +103,10 @@ let currentRequests = [];
 let selectedAccountId = "";
 let reviewWalletRequestId = readQueryParam("wallet_request");
 let refreshWalletStateInFlight = null;
+let walletRefreshQueued = false;
+let walletStateRevision = 0;
+let refreshWalletMarketInFlight = null;
+let walletMarketRefreshQueued = false;
 const { fetchJson, notifyHomeSummaryChanged, requestPasskeyStepUp, shellHeaders } = createWalletApi({
   getHomeToken: () => activeHomeToken,
 });
@@ -147,8 +157,15 @@ const {
   onRequestClick,
   openPendingReview,
   pendingWalletRequests,
+  requestsWithDecisions,
   renderRequests,
 } = createWalletRequests({
+  clearRequestSelection: () => {
+    reviewWalletRequestId = "";
+    currentRequests = requestsWithDecisions(currentRequests);
+    renderActivity(currentRequests);
+    renderApprovalsBadge(pendingWalletRequests(currentRequests).length);
+  },
   fetchJson,
   notifyHomeSummaryChanged,
   openApprovalMethod,
@@ -205,7 +222,7 @@ const { canSendFromAccount, openSendFlow } = createWalletSendFlow({
   flowStaticRow,
   formatAmount,
   getCurrentPrices: () => currentPrices,
-  getCurrentRequests: () => currentRequests,
+  getCurrentRequests: () => requestsWithDecisions(currentRequests),
   getDisplayCurrency,
   isPasskeyManagedAccount,
   modalButton,
@@ -290,6 +307,12 @@ function boot() {
   window.addEventListener("message", onWalletRefreshMessage);
   window.addEventListener("message", onShellMenuCommand);
   window.addEventListener("message", onWalletChromeCommand);
+  window.addEventListener("message", onHomeConnectCommand);
+  window.addEventListener("pagehide", () => {
+    if (activeHomeToken && homeParentOrigin && window.top !== window) {
+      window.top.postMessage({type:"home:app-retired", homeToken:activeHomeToken}, homeParentOrigin);
+    }
+  }, {once:true});
   refreshWalletState().catch((error) => showStatus(String(error.message || error), "error"));
 }
 
@@ -323,7 +346,7 @@ function configureWalletWindowSelection() {
         homeToken, documentNonce, requestId: data.requestId }, "*");
       return;
     }
-    if (data.type !== "elastos:wallet-chrome-command" || data.cmd !== "review-request"
+    if (data.type !== "elastos:wallet-chrome-command" || !["review-request", "open-entry"].includes(data.cmd)
       || !exact(data, ["type", "cmd", "homeToken", "requestId", "documentNonce", "sequence", "expiresAt", "query"])
       || data.documentNonce !== documentNonce || !Number.isSafeInteger(data.sequence)
       || data.sequence <= lastSequence || !Number.isSafeInteger(data.expiresAt)
@@ -332,7 +355,16 @@ function configureWalletWindowSelection() {
     const current = () => active && homeToken === activeHomeToken && Date.now() < data.expiresAt;
     let ok = false;
     let failureCopy = "Finish the current review or edit, then open this request again.";
-    if (!busy && !walletSelectionBlocked() && exact(data.query, ["wallet_request"])
+    if (data.cmd === 'open-entry' && !busy && !walletSelectionBlocked()
+      && exact(data.query, ['wallet_entry']) && typeof data.query.wallet_entry === 'string'
+      && /^[a-zA-Z0-9:._-]{1,256}$/.test(data.query.wallet_entry)) {
+      busy = true;
+      try {
+        ok = await openWalletEntry(data.query.wallet_entry, current);
+      } catch (_) {failureCopy = 'Could not open this wallet. Refresh Wallet and try again.';}
+      finally {busy = false;}
+    }
+    if (data.cmd === "review-request" && !busy && !walletSelectionBlocked() && exact(data.query, ["wallet_request"])
       && typeof data.query.wallet_request === "string" && /^[a-zA-Z0-9:._-]{1,256}$/.test(data.query.wallet_request)) {
       busy = true;
       try {
@@ -402,6 +434,20 @@ function onShellMenuCommand(event) {
   }
 }
 
+
+function onHomeConnectCommand(event) {
+  if (event.source !== window.top || event.origin !== homeParentOrigin) return;
+  const message = event.data;
+  if (message?.type === "elastos.wallet.connect-entry/v1" && Object.keys(message).length === 1) {
+    void refreshWalletState().then(focusSignersSection, error => showStatus(error.message, "error"));
+    return;
+  }
+  if (message?.type !== "elastos.wallet.connect/v1"
+    || Object.keys(message).length !== 2
+    || !["wallet-metamask", "wallet-unisat", "wallet-walletconnect"].includes(message.target)) return;
+  openApprovalMethod(message.target);
+}
+
 function onWalletChromeCommand(event) {
   if (event.origin !== "null" || event.source !== window.parent) {
     return;
@@ -449,6 +495,9 @@ function onRuntimeEvents(event) {
     return;
   }
   const message = event.data || {};
+  if (message.type === 'home:wallet-signin-changed' && Object.keys(message).length === 1) {
+    refreshWalletState().catch(error=>showStatus(String(error.message || error),'error')); return;
+  }
   if (message.type !== "elastos:runtime-events" || !Array.isArray(message.events)) {
     return;
   }
@@ -483,18 +532,34 @@ function onWalletActionClick(event) {
 
 async function refreshWalletState() {
   if (refreshWalletStateInFlight) {
-    return refreshWalletStateInFlight;
+    walletRefreshQueued = true;
+    return refreshWalletStateInFlight.finally(refreshWalletMarketState);
   }
-  refreshWalletStateInFlight = loadWalletState()
-    .finally(() => {
+  refreshWalletStateInFlight = (async () => {
+    try {
+      do {
+        walletRefreshQueued = false;
+        await loadWalletState();
+      } while (walletRefreshQueued);
+    } finally {
       refreshWalletStateInFlight = null;
-    });
-  return refreshWalletStateInFlight;
+    }
+  })();
+  // Market reads serve the committed list even when its requests are unavailable
+  // or a later account fetch fails. Preserve the account error for the caller.
+  return refreshWalletStateInFlight.finally(refreshWalletMarketState);
+}
+
+function emptyInventory(unavailable = false) {
+  return { principal_id: "", entries: [], apps_available: false, unavailable };
 }
 
 async function loadWalletState() {
   if (!activeHomeToken) {
+    walletAccountLoadGeneration += 1;
+    walletStateRevision += 1;
     currentAccounts = [];
+    currentInventory = emptyInventory();
     currentDefaults = [];
     currentBalanceRows = [];
     currentPrices = {};
@@ -503,12 +568,19 @@ async function loadWalletState() {
     showStatus("Open Wallet from Home.", "error");
     return;
   }
-  const [summary, prices] = await Promise.all([
+  const token = activeHomeToken;
+  const generation = ++walletAccountLoadGeneration;
+  const [summary, inventoryResult] = await Promise.all([
     fetchJson("/api/apps/wallet/wallet/summary", { headers: shellHeaders() }),
-    loadPrices({ requestAccess: walletShownToUser }),
+    readWalletInventory(token).then(
+      (inventory) => ({ ok: true, inventory }),
+      () => ({ ok: false }),
+    ),
   ]);
+  if (generation !== walletAccountLoadGeneration || token !== activeHomeToken) return;
   const walletAccounts = summary && summary.wallet_accounts;
   const walletApprovals = summary && summary.wallet_approvals;
+  const requestsUnavailable = walletApprovals?.available === false;
   currentApprovalMethods = summary && summary.approval_methods
     ? summary.approval_methods
     : {};
@@ -518,27 +590,85 @@ async function loadWalletState() {
   currentDefaults = Array.isArray(walletAccounts && walletAccounts.default_accounts)
     ? walletAccounts.default_accounts
     : [];
-  currentRequests = Array.isArray(walletApprovals && walletApprovals.approval_requests)
-    ? walletApprovals.approval_requests
-    : [];
-  currentPrices = prices.prices || {};
-  pricesStale = Boolean(prices.stale);
-  pricesUnavailable = Boolean(prices.unavailable);
-  currentBalanceRows = await loadBalanceRows(currentAccounts);
+  if (inventoryResult.ok) {
+    const inventory = inventoryResult.inventory;
+    if (currentInventory.principal_id && inventory.principal_id
+      && inventory.principal_id !== currentInventory.principal_id) {
+      selectedAccountId = "";
+    }
+    currentInventory = {
+      principal_id: inventory.principal_id,
+      entries: Array.isArray(inventory.entries) ? inventory.entries : [],
+      apps_available: inventory.apps_available !== false,
+      unavailable: false,
+    };
+  } else {
+    currentInventory = {
+      principal_id: currentInventory.principal_id,
+      entries: [],
+      apps_available: false,
+      unavailable: true,
+    };
+  }
+  if (!requestsUnavailable) currentRequests = requestsWithDecisions(Array.isArray(walletApprovals && walletApprovals.approval_requests)
+    ? walletApprovals.approval_requests : []);
+  // Only a committed account read can supersede an in-flight market result.
+  walletStateRevision += 1;
+  // Saved addresses are ready before market reads.
   renderAll();
+  if (walletEntryToOpen) {
+    const entry = walletEntryToOpen;
+    walletEntryToOpen = "";
+    await openWalletEntry(entry);
+  }
+  if (requestsUnavailable) throw new Error("Wallet could not load your requests.");
+}
+
+async function refreshWalletMarketState() {
+  if (!activeHomeToken) return;
+  if (refreshWalletMarketInFlight) {
+    walletMarketRefreshQueued = true;
+    return refreshWalletMarketInFlight;
+  }
+  refreshWalletMarketInFlight = (async () => {
+    try {
+      do {
+        walletMarketRefreshQueued = false;
+        const revision = walletStateRevision;
+        const [prices, balances] = await Promise.all([
+          loadPrices({ requestAccess: walletShownToUser }),
+          loadBalanceRows(currentAccounts),
+        ]);
+        // A newer account read owns the view. Coalesce its market refresh too.
+        if (revision !== walletStateRevision) continue;
+        currentPrices = prices.prices || {};
+        pricesStale = Boolean(prices.stale);
+        pricesUnavailable = Boolean(prices.unavailable);
+        currentBalanceRows = balances;
+        renderAll();
+      } while (walletMarketRefreshQueued);
+    } finally {
+      refreshWalletMarketInFlight = null;
+    }
+  })();
+  return refreshWalletMarketInFlight;
 }
 
 function renderAll() {
+  const scrollY = window.scrollY;
+  currentRequests = requestsWithDecisions(currentRequests);
   const allAccounts = buildViewAccounts();
   const pending = pendingWalletRequests(currentRequests);
   renderHero(allAccounts);
   renderHeroAccount(allAccounts);
   renderAccounts(allAccounts);
+  renderSettingsWallets(allAccounts);
   renderWalletReviewRequests();
-  renderMethods(allAccounts, currentApprovalMethods);
+  renderMethods(allAccounts, currentApprovalMethods, currentInventory);
   renderActivity(currentRequests);
   renderApprovalsBadge(pending.length);
   updateFlowButtons(allAccounts);
+  if (window.scrollY !== scrollY) window.scrollTo(0, scrollY);
 }
 
 function renderWalletReviewRequests() {
@@ -548,9 +678,9 @@ function renderWalletReviewRequests() {
     : pending;
   const focusedRequestVisible = renderRequests(reviewRequests, reviewWalletRequestId);
   if (reviewWalletRequestId && focusedRequestVisible) {
-    showStatus("Review and approve this request in Wallet.", "muted");
+    showStatus("Review this request.", "muted");
   } else if (reviewWalletRequestId) {
-    showStatus("This request is unavailable. Choose another request in Inbox.", "muted");
+    showStatus("This request is unavailable. Check Activity and any wallet you used, then go back to the app and start a new request.", "muted");
   }
 }
 
@@ -669,7 +799,7 @@ function renderHero(accounts) {
   if (accounts.length === 0) {
     totalBalanceNode.textContent = "—";
     totalBalanceNode.classList.remove("is-loading");
-    balanceStateNode.textContent = "This account has no wallet yet.";
+    balanceStateNode.textContent = "This Home account has no wallet yet.";
     balanceStateNode.hidden = false;
     deltaNode.hidden = true;
     return;
@@ -740,27 +870,29 @@ function renderHeroAccount(accounts) {
   const privacy = getPrivacyMode();
   const addressText = cardAddressDisplay(account.address, { privacy });
   const networkText = cardNetworkLabel(account);
-  const selectionLabel = selectedAccountId ? `Selected · ${account.name}` : `Default · ${account.name}`;
+  const displayName = accountDisplayName(account);
+  const selectionLabel = selectedAccountId ? `Selected · ${displayName}` : `Default · ${displayName}`;
 
   accountCardNode.hidden = false;
   heroSceneNode?.classList.add("has-account-card");
   accountCardNode.classList.toggle("is-selected", Boolean(selectedAccountId));
   accountCardNode.setAttribute("aria-label", `${selectionLabel}. ${networkText}`);
-  accountCardNode.title = `${account.name} · ${account.address}`;
+  accountCardNode.title = `${displayName} · ${account.address}`;
 
   if (accountCardAddressNode) {
     accountCardAddressNode.textContent = addressText;
     accountCardAddressNode.dataset.walletCopyAddress = account.address;
   }
   if (accountCardNameNode) {
-    accountCardNameNode.textContent = account.name;
+    accountCardNameNode.textContent = displayName;
+    accountCardNameNode.dir = "auto";
   }
   if (accountCardNetworkNode) {
     accountCardNetworkNode.textContent = networkText;
   }
   if (accountCardCopyNode) {
     accountCardCopyNode.replaceChildren(
-      copyIconButton(account.address, `Copy ${account.name} address`),
+      copyIconButton(account.address, `Copy ${displayName} address`),
     );
   }
 }
@@ -803,7 +935,7 @@ function accountMatchesDefault(account, defaultAccount) {
 
 function renderAccounts(accounts) {
   accountsNode.replaceChildren();
-  stateNode.textContent = `${accounts.length} account${accounts.length === 1 ? "" : "s"}`;
+  stateNode.textContent = `${accounts.length} address${accounts.length === 1 ? "" : "es"}`;
   if (accountActionsNode) {
     accountActionsNode.hidden = false;
   }
@@ -821,6 +953,27 @@ function renderAccounts(accounts) {
   }
 }
 
+function renderSettingsWallets(accounts) {
+  const section = document.querySelector("#wallet-settings-wallets");
+  const list = document.querySelector("#wallet-settings-wallet-list");
+  const connected = accounts.filter(account => account.connector_id === "wallet-walletconnect");
+  section.hidden = connected.length === 0;
+  list.replaceChildren();
+  for (const account of connected) {
+    const display = walletDisplay(account);
+    const row = document.createElement("div");
+    row.className = "wallet-card-title";
+    const name = textNode("p", display.name, "wallet-display-name");
+    name.dir = "auto";
+    row.append(name);
+    if (display.name !== "Your wallet") row.append(textNode("p", "Name reported by wallet"));
+    const address = textNode("bdi", getPrivacyMode() ? "••••••" : shortAddress(account.address), "wallet-card-address");
+    address.dir = "auto";
+    row.append(address);
+    list.append(row);
+  }
+}
+
 function updateFlowButtons(accounts) {
   const empty = accounts.length === 0;
   const canSend = accounts.some((account) => canSendFromAccount(account));
@@ -830,7 +983,7 @@ function updateFlowButtons(accounts) {
     sendButton.hidden = empty;
     sendButton.title = empty || canSend
       ? "Send"
-      : "Wallet Send needs a built-in passkey account";
+      : "Wallet Send needs a built-in passkey address";
     sendButton.setAttribute("aria-description", sendButton.title);
   }
   if (receiveButton) {
@@ -839,6 +992,66 @@ function updateFlowButtons(accounts) {
   if (getStartedNode) {
     getStartedNode.hidden = !empty;
   }
+}
+
+async function openWalletEntry(inventoryId, current = () => true) {
+  let inventory = currentInventory.unavailable ? null : currentInventory;
+  if (!inventory || !Array.isArray(inventory.entries)) {
+    try {
+      inventory = await readWalletInventory(activeHomeToken);
+    } catch {
+      inventory = null;
+    }
+  }
+  if (!current() || walletSelectionBlocked()) return false;
+  const entry = inventory?.entries?.find(item => item.inventory_id === inventoryId);
+  if (!entry) {
+    focusSignersSection();
+    return true;
+  }
+  const account = buildViewAccounts().find(item =>
+    entry.accounts.some(record => item.account_ids.includes(record.account_id))
+    || inventoryIdentityMatches(item, entry));
+  if (account) {
+    selectedAccountId = account.account_id;
+    renderAll();
+    accountCardNode.scrollIntoView({behavior:"smooth", block:"nearest"});
+  }
+  const row = methodsRowForInventory(inventoryId);
+  if (row) {
+    highlightInventoryRow(row);
+  } else if (!account) {
+    focusSignersSection();
+  }
+  return true;
+}
+
+function inventoryIdentityMatches(account, entry) {
+  const address = readText(account.address);
+  const entryAddress = readText(entry.address);
+  if (!address || !entryAddress) return false;
+  const namespaces = Array.isArray(account.chain_namespaces) && account.chain_namespaces.length
+    ? account.chain_namespaces
+    : [account.chain_namespace];
+  if (!namespaces.includes(entry.chain_namespace)) return false;
+  if (isEvmChainNamespace(entry.chain_namespace)) {
+    return address.toLowerCase() === entryAddress.toLowerCase();
+  }
+  return address === entryAddress;
+}
+
+function methodsRowForInventory(inventoryId) {
+  const methodsNode = document.querySelector("#wallet-methods");
+  if (!methodsNode || typeof inventoryId !== "string" || !inventoryId) return null;
+  return methodsNode.querySelector(`[data-wallet-inventory-id="${CSS.escape(inventoryId)}"]`);
+}
+
+function highlightInventoryRow(row) {
+  row.classList.add("is-highlighted");
+  row.scrollIntoView({ behavior: "auto", block: "nearest" });
+  window.setTimeout(() => {
+    row.classList.remove("is-highlighted");
+  }, 1600);
 }
 
 function focusSignersSection() {
@@ -851,6 +1064,8 @@ function focusSignersSection() {
     signersSection.classList.remove("is-highlighted");
   }, 1600);
 }
+
+
 
 function renderApprovalsBadge(pendingCount) {
   const badge = document.querySelector("#wallet-approvals-badge");

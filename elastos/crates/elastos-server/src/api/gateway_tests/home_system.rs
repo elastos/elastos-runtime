@@ -808,7 +808,7 @@ async fn test_home_cli_terminal_developer_mode_policy_matrix() {
                         .unwrap();
                     assert_eq!(
                         String::from_utf8_lossy(&body),
-                        "Only the Home owner can use the web terminal."
+                        "Only an admin can use the web terminal."
                     );
                 }
             }
@@ -4410,13 +4410,12 @@ async fn online_activation_refuses_over_limit_before_protection() {
         .await
         .unwrap();
     let body = String::from_utf8_lossy(&body);
+    // The owner keeps the file name and recovery steps without the disk path.
     assert!(
-        body.contains(
-            "Documents/large.bin is not encrypted and is 17 MiB. Home encrypts existing files \
-             of up to 16 MiB in place."
-        ),
+        body.contains("Documents/large.bin") && body.contains("upload it again in"),
         "{body}"
     );
+    assert!(!body.contains(&dir.path().display().to_string()), "{body}");
     assert!(crate::auth::load_principal_root_protection(
         dir.path(),
         &principal.principal_id,
@@ -4748,11 +4747,10 @@ async fn damaged_home_state_file_leaves_shell_and_summaries_answering() {
             let text = String::from_utf8_lossy(&text);
             assert!(!status.is_success(), "{file} {endpoint}: {text}");
             assert!(
-                text.contains(&format!(
-                    ".AppData/ElastOS/Home/{file} does not carry the label"
-                )),
-                "{file} {endpoint}: {text}"
+                text.contains(file) && text.contains("move the original"),
+                "{text}"
             );
+            assert!(!text.contains(&dir.path().display().to_string()), "{text}");
         }
         assert_eq!(std::fs::read(&path).unwrap(), damaged, "{file}");
     }
@@ -4809,9 +4807,11 @@ async fn damaged_background_image_survives_upload_and_reset() {
         let text = String::from_utf8_lossy(&text);
         assert!(!status.is_success(), "{method}: {text}");
         assert!(
-            text.contains(&format!(
-                ".AppData/ElastOS/Home/{file} does not carry the label"
-            )),
+            text.contains(file) && text.contains("upload it again in Library"),
+            "{method}: {text}"
+        );
+        assert!(
+            !text.contains(&dir.path().display().to_string()),
             "{method}: {text}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), damaged, "{method}");
@@ -4833,6 +4833,12 @@ async fn test_recovery_readiness_projects_unavailable_and_first_profile_fails_cl
     auth_state.principal_root_protections.push(protection);
     crate::auth::save_auth_state(dir.path(), &auth_state, None).unwrap();
     let before = file_snapshot(dir.path());
+    assert_eq!(
+        before
+            .get("ElastOS/System/Auth/principal-root-lifecycle.lock")
+            .map(Vec::as_slice),
+        Some(&[][..])
+    );
 
     for (path, token, origin) in [
         (
@@ -4871,12 +4877,7 @@ async fn test_recovery_readiness_projects_unavailable_and_first_profile_fails_cl
         .unwrap();
     let text = String::from_utf8(body.to_vec()).unwrap();
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
-    let mut after = file_snapshot(dir.path());
-    assert_eq!(
-        after.remove("ElastOS/System/Auth/principal-root-lifecycle.lock"),
-        Some(Vec::new())
-    );
-    assert_eq!(after, before);
+    assert_eq!(file_snapshot(dir.path()), before);
     assert!(
         crate::collaboration_profile_authority::load_profile_authority(
             dir.path(),
@@ -5359,7 +5360,8 @@ async fn test_home_events_stream_requires_home_authority_and_serves_sse() {
 async fn test_home_summary_and_events_include_browser_wallet_approvals() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
-    let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let browser_token =
+        projection_launch_token_for_authority_context(dir.path(), BROWSER_CAPSULE_ID, &authority);
     let address = "0x1111111111111111111111111111111111111111";
     let account_id = format!("wallet:eip155:20:{address}");
     let provider = MockWalletProvider {
@@ -5377,6 +5379,7 @@ async fn test_home_summary_and_events_include_browser_wallet_approvals() {
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app =
         gateway_router(wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await);
@@ -5443,7 +5446,12 @@ async fn test_home_summary_and_events_include_browser_wallet_approvals() {
     assert_eq!(summary_json["notifications"]["attention_count"], 1);
     assert_eq!(
         home_entries_of_kind(&summary_json["notifications"], "wallet_approval_request")[0]["title"],
-        "Transaction approval request"
+        "Send transaction"
+    );
+    assert!(
+        home_entries_of_kind(&summary_json["notifications"], "wallet_approval_request")[0]
+            .get("requesting_origin")
+            .is_none()
     );
 
     let events = app
@@ -6034,6 +6042,30 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
     let mut state = test_state(dir.path());
     state.collaboration_chat_product_port = Some(port.clone());
     let app = gateway_router(state);
+    port.set_community_recovery(crate::collaboration_carrier::CommunityRecoveryView {
+        reason: Some("bootstrap join timed out"),
+        ..Default::default()
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/system/community")
+                .header("x-elastos-home-token", &authority.system_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let summary: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary["detail"], port.community_status()["detail"]);
+    assert!(summary["detail"].as_str().unwrap().contains("Reconnecting"));
     let marker = dir
         .path()
         .join("collaboration-community-membership-v1.json");
@@ -9218,7 +9250,7 @@ async fn test_home_launch_starts_chat_room_capsule_and_reports_runtime_activity(
     assert!(payload["runtime_log"]["total_in_memory"].is_null());
     assert_eq!(
         payload["runtime_log"]["note"],
-        "Only the Home owner can see Runtime activity."
+        "Only an admin can see Home activity."
     );
 }
 
@@ -10896,11 +10928,11 @@ async fn test_services_remote_engine_signed_approval_retains_scoped_execution_gr
         transfer: ProviderTransfer::Json,
         range: None,
         progress: None,
-        transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::ConnectTicket {
-            connect_ticket: ticket,
-            peer_did: Some(bob_did),
-            timeout_ms: Some(2000),
-        }),
+        transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::connect_ticket(
+            ticket,
+            Some(bob_did),
+            Some(2000),
+        )),
     };
     assert!(consumer_registry.invoke_provider(invocation).await.is_err());
     assert_eq!(provider.calls.lock().await.len(), 4);
@@ -12104,12 +12136,13 @@ async fn test_system_ai_provider_guest_get_forbidden() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, "admin passkey required");
     assert!(!body.contains("sk-or"));
     assert!(!body.contains("sk-vnz"));
 }
 
 #[tokio::test]
-async fn test_system_ai_provider_requires_a_passkey_bound_admin_session() {
+async fn test_system_ai_provider_requires_an_admin_signin_session() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
     let passkey_admin = passkey_authority_with_name(dir.path(), Some("owner"));
@@ -12157,6 +12190,391 @@ async fn test_system_ai_provider_requires_a_passkey_bound_admin_session() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+fn ai_provider_wallet_grant(
+    data_dir: &std::path::Path,
+    authority: &TestPasskeyAuthority,
+) -> AuthSessionGrantV1 {
+    let actor = crate::auth::load_active_session_grant(
+        data_dir,
+        &authority.session_id,
+        crate::auth::now_ts(),
+    )
+    .unwrap();
+    let grant = crate::auth::wallet_signin::tests::enabled_session_for_actor(data_dir, &actor);
+    assert!(grant.proof_binding_id.starts_with("proof:signin-wallet:"));
+    let principal =
+        crate::auth::load_principal_for_proof_binding(data_dir, &grant.proof_binding_id).unwrap();
+    assert_eq!(principal.principal_id, authority.principal_id);
+    assert!(principal.proof_binding.passkey.is_none());
+    grant
+}
+
+#[tokio::test]
+async fn test_system_ai_provider_wallet_signin_admin_status_and_management() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority(dir.path());
+    let grant = ai_provider_wallet_grant(dir.path(), &authority);
+    let token =
+        issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant).unwrap();
+    let (status, body) =
+        ai_provider_raw(&app, "GET", "/api/apps/system/ai-provider", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "wallet admin GET: {body}");
+    assert_ai_provider_http_omits_secrets(&body);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["can_change"],
+        false,
+        "status change capability"
+    );
+    let (status, body) = ai_provider_raw(
+        &app,
+        "GET",
+        "/api/apps/system/ai-provider",
+        &authority.system_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["can_change"],
+        true,
+        "status change capability"
+    );
+    for (route, request) in [
+        (
+            "/api/apps/system/ai-provider/validate",
+            json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid"}),
+        ),
+        (
+            "/api/apps/system/ai-provider",
+            json!({
+                "provider": "openrouter",
+                "api_key": "sk-or-fixture-valid",
+                "model": "fixture/model"
+            }),
+        ),
+    ] {
+        let (status, body) = ai_provider_raw(&app, "POST", route, &token, Some(request)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body, "admin passkey required");
+    }
+    assert!(!ai_provider_config_path(dir.path()).exists());
+
+    install_valid_hosted_doubles();
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider/validate",
+        &authority.system_token,
+        Some(json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["valid"], true);
+    assert_ai_provider_http_omits_secrets(&body);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider",
+        &authority.system_token,
+        Some(json!({
+            "provider": "openrouter",
+            "api_key": "sk-or-fixture-valid",
+            "model": "fixture/model"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ai_provider_http_omits_secrets(&body);
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    let id = connection_id(&payload, "openrouter");
+    assert_eq!(connection(&payload, "openrouter")["connected"], true);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider/share",
+        &token,
+        Some(json!({"id": id, "enabled": true, "terms_ack": "openrouter-5.1-5.2+model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "admin passkey required");
+    assert!(shareable_hosted_ids(dir.path()).is_empty());
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider/share",
+        &authority.system_token,
+        Some(json!({"id": id, "enabled": true, "terms_ack": "openrouter-5.1-5.2+model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(shareable_hosted_ids(dir.path()), vec![id.clone()]);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "DELETE",
+        "/api/apps/system/ai-provider",
+        &token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "admin passkey required");
+    assert_eq!(shareable_hosted_ids(dir.path()), vec![id.clone()]);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "DELETE",
+        "/api/apps/system/ai-provider",
+        &authority.system_token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    clear_hosted_ai_validate_doubles();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(shareable_hosted_ids(dir.path()).is_empty());
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    assert!(!has_provider(&payload, "openrouter"));
+}
+
+#[tokio::test]
+async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_every_route() {
+    for kind in [
+        "local",
+        "guest",
+        "wallet-guest",
+        "revoked",
+        "revoked-wallet",
+        "payment-wallet",
+        "principal-mismatch",
+        "wrong-app",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_router(test_state(dir.path()));
+        let authority = passkey_authority(dir.path());
+        let token = match kind {
+            "local" => issue_home_launch_token(dir.path(), SYSTEM_CAPSULE_ID).unwrap(),
+            "guest" => {
+                passkey_authority_with_name_role(
+                    dir.path(),
+                    Some("guest"),
+                    crate::auth::RuntimePrincipalRole::Guest,
+                )
+                .system_token
+            }
+            "wallet-guest" => {
+                let grant = ai_provider_wallet_grant(dir.path(), &authority);
+                let mut auth = crate::auth::load_auth_state(dir.path()).unwrap();
+                for principal in &mut auth.principals {
+                    if principal.principal_id == authority.principal_id {
+                        principal.role = crate::auth::RuntimePrincipalRole::Guest;
+                    }
+                }
+                crate::auth::save_auth_state(dir.path(), &auth, None).unwrap();
+                issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                    .unwrap()
+            }
+            "revoked" | "revoked-wallet" => {
+                let token = if kind == "revoked-wallet" {
+                    let grant = ai_provider_wallet_grant(dir.path(), &authority);
+                    issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                        .unwrap()
+                } else {
+                    authority.system_token
+                };
+                crate::auth::revoke_passkey_binding(
+                    dir.path(),
+                    &authority.proof_binding_id,
+                    crate::auth::now_ts(),
+                )
+                .unwrap();
+                token
+            }
+            "payment-wallet" => {
+                let now = crate::auth::now_ts();
+                let principal = crate::auth::upsert_principal_for_binding_as_role_named(
+                    dir.path(),
+                    ProofBinding::evm_account(1, "0x0000000000000000000000000000000000000001", now),
+                    authority.principal_id.clone(),
+                    crate::auth::RuntimePrincipalRole::Admin,
+                    Some("owner"),
+                    now,
+                )
+                .unwrap();
+                assert!(principal.proof_binding_id.starts_with("proof:wallet:"));
+                let mut grant =
+                    crate::auth::load_active_session_grant(dir.path(), &authority.session_id, now)
+                        .unwrap();
+                grant.proof_binding_id = principal.proof_binding_id;
+                grant.session_id = format!("auth:{}", uuid_like_token());
+                grant.grant_id = format!("grant:{}", uuid_like_token());
+                crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+                issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                    .unwrap()
+            }
+            "principal-mismatch" => {
+                let mut grant = ai_provider_wallet_grant(dir.path(), &authority);
+                grant.principal_id = "principal:other".to_string();
+                issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                    .unwrap()
+            }
+            "wrong-app" => authority.home_token,
+            _ => unreachable!(),
+        };
+        for (method, route, body) in [
+            ("GET", "/api/apps/system/ai-provider", None),
+            (
+                "POST",
+                "/api/apps/system/ai-provider/validate",
+                Some(json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid"})),
+            ),
+            (
+                "POST",
+                "/api/apps/system/ai-provider",
+                Some(
+                    json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid", "model": "fixture/model"}),
+                ),
+            ),
+            (
+                "POST",
+                "/api/apps/system/ai-provider/share",
+                Some(
+                    json!({"id": "model:fixture", "enabled": true, "terms_ack": "openrouter-5.1-5.2+model"}),
+                ),
+            ),
+            (
+                "DELETE",
+                "/api/apps/system/ai-provider",
+                Some(json!({"id": "model:fixture"})),
+            ),
+            (
+                "DELETE",
+                "/api/apps/system/ai-provider/staged",
+                Some(json!({"id": "model:fixture"})),
+            ),
+            (
+                "POST",
+                "/api/apps/system/approval-lens/revoke",
+                Some(json!({"id": "model:fixture"})),
+            ),
+        ] {
+            let (status, body) = ai_provider_raw(&app, method, route, &token, body).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{kind} {method} {route}: {body}"
+            );
+            if matches!(kind, "guest" | "wallet-guest") {
+                assert_eq!(body, "admin passkey required", "{kind} {method} {route}");
+            }
+            assert_ai_provider_http_omits_secrets(&body);
+        }
+        assert!(!ai_provider_config_path(dir.path()).exists(), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn test_system_ai_provider_staged_discard_and_revoke_keep_passkey_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority(dir.path());
+    let grant = ai_provider_wallet_grant(dir.path(), &authority);
+    let token =
+        issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant).unwrap();
+    let id = "model:hosted-ffffffffffffffffffffffffffffffff";
+    crate::api::model_provider_config::stage_hosted_key(
+        dir.path(),
+        crate::api::HostedAiProvider::OpenRouter,
+        id,
+        "fixture-key",
+    )
+    .unwrap();
+    for (method, route) in [
+        ("DELETE", "/api/apps/system/ai-provider/staged"),
+        ("POST", "/api/apps/system/approval-lens/revoke"),
+    ] {
+        let (status, body) =
+            ai_provider_raw(&app, method, route, &token, Some(json!({"id": id}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body, "admin passkey required");
+    }
+    assert_eq!(
+        crate::api::model_provider_config::staged_hosted_connections(dir.path())
+            .unwrap()
+            .len(),
+        1
+    );
+    let (status, body) = ai_provider_raw(
+        &app,
+        "DELETE",
+        "/api/apps/system/ai-provider/staged",
+        &authority.system_token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        crate::api::model_provider_config::staged_hosted_connections(dir.path())
+            .unwrap()
+            .is_empty()
+    );
+    use crate::api::model_provider_egress_decision::{ConnectionScope, EgressScope};
+    let scope = EgressScope {
+        offer_id: id.into(),
+        effect: "validate_models".into(),
+        method: "GET".into(),
+        url: "https://example.com/models".into(),
+        origin: "https://example.com".into(),
+        recipient: "example.com".into(),
+        payer: "this Home".into(),
+        provider: "OpenRouter".into(),
+        purpose: "Load hosted model choices".into(),
+        configuration_id: "a".repeat(64),
+    };
+    let connection = ConnectionScope {
+        version: 1,
+        offer_id: id.into(),
+        provider: "OpenRouter".into(),
+        origin: "https://example.com".into(),
+        revision: "b".repeat(64),
+    };
+    let pending = crate::api::model_provider_egress_decision::request_connection(
+        dir.path(),
+        &scope,
+        &connection,
+        Some(&authority.proof_binding_id),
+    )
+    .unwrap();
+    crate::api::model_provider_egress_decision::approve(
+        dir.path(),
+        &pending,
+        &authority.proof_binding_id,
+    )
+    .unwrap();
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/approval-lens/revoke",
+        &token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "admin passkey required");
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/approval-lens/revoke",
+        &authority.system_token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["approval"],
+        "ended"
+    );
 }
 
 #[tokio::test]
@@ -13408,7 +13826,9 @@ async fn home_shared_content_check_then_get_fetches_a_contacts_linked_file_once(
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["state"], "sender_offline");
     assert_eq!(body["sender_display_name"], "Bob");
-    assert_eq!(body["size_bytes"], 1024);
+    // The rounded post label is a decimal display estimate. The get below
+    // still verifies all 1,024 original bytes against the CID.
+    assert_eq!(body["size_bytes"], 1000);
     let check_id = body["check_id"].as_str().unwrap().to_string();
 
     // Get is Home-shell authority only: the app's own token is refused, and
@@ -13482,10 +13902,14 @@ async fn a_published_file_is_served_only_to_the_publishers_contacts() {
         let dir = bob_dir.path().to_path_buf();
         async move {
             crate::carrier::admit_carrier_peer_content_fetch(
-                &dir,
-                network,
-                &source,
-                &json!({ "cid": cid }),
+                crate::carrier::CarrierPeerContentFetch {
+                    registry: &elastos_runtime::provider::ProviderRegistry::new(),
+                    data_dir: &dir,
+                    network,
+                    source: &source,
+                    request: &json!({ "cid": cid }),
+                    count_read: true,
+                },
             )
             .await
             .is_ok()
@@ -13512,4 +13936,61 @@ async fn a_published_file_is_served_only_to_the_publishers_contacts() {
     // Withdrawn: Alice no longer gets it.
     crate::library::withdraw_cid_for_test(bob_dir.path(), &cid);
     assert!(!read(device(&alice), cid, Some(&network)).await);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exit_refresh_keeps_walletconnect_and_rechecks_browser_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_walletconnect_connector_config(dir.path());
+    let relay = dir.path().join("browser.sock");
+    let config = json!({"backends":[{
+        "id":"source-home-browser-exit", "kind":"stream_relay", "allowed_hosts":["*"],
+        "relay_ipc":{"kind":"unix_socket","path":relay},
+        "adapter_ipc":{"kind":"unix_socket","path":dir.path().join("adapter.sock")}
+    }]});
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    let provider = Arc::new(ServicesExitProvider::default());
+    registry
+        .register_sub_provider("exit", provider.clone())
+        .await
+        .unwrap();
+    // Each refresh uses the same durable config: stopped, running, then stopped.
+    for running in [false, true, false] {
+        let listener = running.then(|| std::os::unix::net::UnixListener::bind(&relay).unwrap());
+        let registry = registry.clone();
+        let data = dir.path().to_path_buf();
+        let config = config.clone();
+        tokio::task::spawn_blocking(move || {
+            home_services_refresh_exit_config(&data, "darwin-arm64", &registry, &config)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let applied = provider.applied.lock().await.clone();
+        assert_eq!(applied["backends"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            applied["backends"][usize::from(running)]["id"],
+            "walletconnect-local-exit"
+        );
+        let parsed = exit_provider::parse_config(applied).unwrap();
+        let target = url::Url::parse("tls://relay.walletconnect.org:443").unwrap();
+        assert_eq!(
+            parsed
+                .backends
+                .iter()
+                .find(|backend| backend.allows_target(&target))
+                .unwrap()
+                .id,
+            if running {
+                "source-home-browser-exit"
+            } else {
+                "walletconnect-local-exit"
+            }
+        );
+        drop(listener);
+        if running {
+            std::fs::remove_file(&relay).unwrap();
+        }
+    }
 }

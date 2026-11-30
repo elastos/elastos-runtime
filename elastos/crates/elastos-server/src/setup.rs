@@ -5,6 +5,7 @@
 //! bounded preparation path, not this archive installer.
 
 use crate::api::capsule_inventory::MAX_MODEL_CATALOG_BYTES;
+pub mod walletconnect;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -1530,9 +1531,10 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     drop(admitted);
 
     let installed_manifest = dest.join("capsule.json");
-    let manifest_bytes = fs::read(&installed_manifest).map_err(|err| {
-        anyhow::anyhow!("materialized capsule '{name}' is missing capsule.json: {err}")
-    })?;
+    let manifest_bytes =
+        elastos_common::capsule_manifest_file::read(&installed_manifest).map_err(|err| {
+            anyhow::anyhow!("materialized capsule '{name}' is missing capsule.json: {err}")
+        })?;
     let capsule_manifest: elastos_common::CapsuleManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|err| {
             anyhow::anyhow!("materialized capsule '{name}' has invalid capsule.json: {err}")
@@ -1969,7 +1971,11 @@ fn archive_executable_receipt_missing(
 }
 
 fn installed_capsule_bundle_stale_reason(name: &str, install_root: &Path) -> Option<String> {
-    let manifest_bytes = fs::read(install_root.join("capsule.json")).ok()?;
+    let manifest_bytes =
+        match elastos_common::capsule_manifest_file::read(&install_root.join("capsule.json")) {
+            Ok(bytes) => bytes,
+            Err(err) => return Some(format!("capsule metadata is unreadable: {err}")),
+        };
     let manifest: elastos_common::CapsuleManifest = match serde_json::from_slice(&manifest_bytes) {
         Ok(manifest) => manifest,
         Err(err) => return Some(format!("capsule metadata is invalid: {err}")),
@@ -2003,10 +2009,11 @@ fn installed_component_capsule_metadata_stale_reason(
     component: &Component,
     install_root: &Path,
 ) -> Option<String> {
-    let manifest_bytes = match fs::read(install_root.join("capsule.json")) {
-        Ok(bytes) => bytes,
-        Err(err) => return Some(format!("capsule metadata is unreadable: {err}")),
-    };
+    let manifest_bytes =
+        match elastos_common::capsule_manifest_file::read(&install_root.join("capsule.json")) {
+            Ok(bytes) => bytes,
+            Err(err) => return Some(format!("capsule metadata is unreadable: {err}")),
+        };
     let manifest: elastos_common::CapsuleManifest = match serde_json::from_slice(&manifest_bytes) {
         Ok(manifest) => manifest,
         Err(err) => return Some(format!("capsule metadata is invalid: {err}")),
@@ -3066,6 +3073,55 @@ fn resolve_model_catalog_source(manifest_path: &Path, dest: &Path) -> anyhow::Re
     );
 }
 
+/// #388 A1: whether this host is WCI-operated, as the operator sets it with
+/// `elastos setup --host-trust`. It takes effect at the next clean start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostTrustChoice {
+    Everyday,
+    WciOperated,
+}
+
+/// Records the operator's host trust choice for this Home's data dir. A
+/// WCI-operated host also records its storage maximum (Plan B POOL-MINT).
+pub fn choose_host_trust(
+    choice: HostTrustChoice,
+    max_storage_bytes: Option<u64>,
+) -> anyhow::Result<()> {
+    let mode = match choice {
+        HostTrustChoice::Everyday => crate::host_trust::HostTrustModeV1::Everyday,
+        HostTrustChoice::WciOperated => crate::host_trust::HostTrustModeV1::WciOperated,
+    };
+    choose_host_trust_mode(&data_dir()?, mode, max_storage_bytes)?;
+    println!(
+        "Host trust set to {}. It takes effect when this Home next starts.",
+        match choice {
+            HostTrustChoice::Everyday => "everyday",
+            HostTrustChoice::WciOperated => "wci-operated",
+        }
+    );
+    Ok(())
+}
+
+/// The writer behind [`choose_host_trust`]: atomic and owner-only. A
+/// WCI-operated host needs a storage maximum above zero; an everyday host
+/// keeps none.
+pub(crate) fn choose_host_trust_mode(
+    data_dir: &Path,
+    mode: crate::host_trust::HostTrustModeV1,
+    max_storage_bytes: Option<u64>,
+) -> anyhow::Result<()> {
+    let max_storage_bytes = match mode {
+        crate::host_trust::HostTrustModeV1::WciOperated => match max_storage_bytes {
+            Some(max) if max > 0 => Some(max),
+            _ => anyhow::bail!(
+                "a WCI-operated host needs a storage maximum: add --max-storage-bytes <bytes>"
+            ),
+        },
+        crate::host_trust::HostTrustModeV1::Everyday => None,
+    };
+    crate::host_trust::write_host_trust(data_dir, mode, max_storage_bytes)
+}
+
 /// Records the person's choice to keep this Home out of the shared
 /// Community room. Setup then leaves the release network uninstalled.
 pub fn choose_isolated_collaboration() -> anyhow::Result<()> {
@@ -3943,17 +3999,35 @@ async fn refresh_support(
     Ok(refreshed)
 }
 
-/// Prepare installed support in an isolated tree. The release transaction owns
-/// publication and rollback; setup owns archive validation and cache metadata.
-pub(crate) async fn stage_update_support(
+/// The admitted downloads and removals, fixed before the first payload fetch.
+pub(crate) struct UpdateSupportPlan {
+    assets: Vec<UpdateSupportAsset>,
+    removals: std::collections::BTreeSet<PathBuf>,
+    manifest: ComponentsManifest,
+}
+
+struct UpdateSupportAsset {
+    relative: PathBuf,
+    row: crate::capsule_record::AdmittedRow,
+    component: Option<Component>,
+    metadata: bool,
+}
+
+impl UpdateSupportPlan {
+    pub(crate) fn download_size(&self) -> Option<u64> {
+        self.assets.iter().try_fold(0_u64, |total, asset| {
+            total.checked_add(asset.row.info().size?)
+        })
+    }
+}
+
+pub(crate) fn plan_update_support_stage(
     data_dir: &Path,
     old_bytes: &[u8],
     new_bytes: &[u8],
     platform: &str,
     records: &crate::capsule_record::UpdateRecords,
-    fetch: &crate::update::FetchFn,
-    owner: &mut dyn crate::update::RestartOwner,
-) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
+) -> anyhow::Result<UpdateSupportPlan> {
     for bytes in [old_bytes, new_bytes] {
         let value: serde_json::Value = serde_json::from_slice(bytes)?;
         anyhow::ensure!(
@@ -3963,33 +4037,31 @@ pub(crate) async fn stage_update_support(
     }
     let old: ComponentsManifest = serde_json::from_slice(old_bytes)?;
     let new: ComponentsManifest = serde_json::from_slice(new_bytes)?;
-    // System updates run from the installed Home.
     let plan = plan_update_support(data_dir, &old, &new, platform, true, records);
     admit_planned_records(&plan, platform, records)?;
-    let stage = tempfile::tempdir_in(data_dir)?;
-    let mut paths = std::collections::BTreeMap::new();
+    let mut assets = Vec::new();
+    let mut removals = std::collections::BTreeSet::new();
+    let mut covered = std::collections::BTreeSet::new();
     for item in plan {
-        let SupportUpdate {
-            name,
-            component,
-            info,
-            old: old_component,
-            ..
-        } = item;
-        let mut assets = Vec::new();
+        let mut rows = Vec::new();
         if item.artifact {
-            let path = resolve_install_path(component, Some(info))
+            let path = resolve_install_path(item.component, Some(item.info))
                 .ok_or_else(|| anyhow::anyhow!("support install path missing"))?;
-            if let Some(old_path) = old_component
+            if let Some(old_path) = item
+                .old
                 .and_then(|old| resolve_install_path(old, resolve_platform_info(old, platform)))
             {
                 if path != old_path {
-                    paths.insert(PathBuf::from(old_path), PathBuf::new());
+                    removals.insert(PathBuf::from(old_path));
                 }
             }
-            assets.push((PathBuf::from(path), info, false));
+            rows.push((PathBuf::from(path), item.info, false));
+            if item.info.binary_path.is_some() {
+                covered.insert(PathBuf::from("bin").join(item.name));
+            }
         }
-        if let Some(metadata) = component
+        if let Some(metadata) = item
+            .component
             .capsule_metadata
             .as_ref()
             .filter(|_| item.metadata)
@@ -3998,48 +4070,129 @@ pub(crate) async fn stage_update_support(
                 .ok_or_else(|| anyhow::anyhow!("support metadata unavailable"))?;
             let path = resolve_component_capsule_metadata_install_path(metadata, Some(info))
                 .ok_or_else(|| anyhow::anyhow!("support metadata path missing"))?;
-            validate_capsule_component_install_path(name, path)?;
-            assets.push((PathBuf::from(path), info, true));
+            validate_capsule_component_install_path(item.name, path)?;
+            rows.push((PathBuf::from(path), info, true));
         }
-        for (relative, asset, metadata) in assets {
+        for (relative, info, metadata) in rows {
             crate::install_transaction::validate_support_path(&relative)?;
-            let row = records.next.row(name, asset)?;
-            // One line per fetched asset; unchanged support is never named here.
-            println!(
-                "  Downloading support asset {name} ({}){}...",
-                relative.display(),
-                asset
-                    .size
-                    .map(|size| format!(" [{}]", crate::update::format_bytes(size as usize)))
-                    .unwrap_or_default()
-            );
-            let bytes = fetch_admitted_row(fetch, &row, &mut *owner).await?;
-            let dest = stage.path().join(&relative);
-            if asset.extract_path.is_some() {
+            covered.insert(relative.clone());
+            assets.push(UpdateSupportAsset {
+                relative,
+                row: records.next.row(item.name, info)?,
+                component: Some(item.component.clone()),
+                metadata,
+            });
+        }
+    }
+    for (name, component) in &old.external {
+        if name != browser_vm_image::NAME && !new.external.contains_key(name) {
+            if let Some(path) =
+                resolve_install_path(component, resolve_platform_info(component, platform))
+            {
+                removals.insert(PathBuf::from(path));
+            }
+        }
+    }
+    covered.extend(removals.iter().cloned());
+    for name in old.capsules.keys().chain(new.capsules.keys()) {
+        let relative = PathBuf::from("capsules").join(name);
+        crate::install_transaction::validate_support_path(&relative)?;
+        let changed = match (old.capsules.get(name), new.capsules.get(name)) {
+            (Some(old), Some(new)) => old.cid != new.cid || old.sha256 != new.sha256,
+            _ => true,
+        };
+        if !changed
+            || covered
+                .iter()
+                .any(|path| path.starts_with(&relative) || relative.starts_with(path))
+        {
+            continue;
+        }
+        covered.insert(relative.clone());
+        let Some(entry) = new.capsules.get(name) else {
+            removals.insert(relative);
+            continue;
+        };
+        if data_dir.join(&relative).exists() {
+            assets.push(UpdateSupportAsset {
+                relative,
+                row: records.next.registry_entry(name, entry)?,
+                component: None,
+                metadata: false,
+            });
+        }
+    }
+    Ok(UpdateSupportPlan {
+        assets,
+        removals,
+        manifest: new,
+    })
+}
+
+#[cfg(test)]
+pub(crate) async fn stage_update_support(
+    data_dir: &Path,
+    old_bytes: &[u8],
+    new_bytes: &[u8],
+    platform: &str,
+    records: &crate::capsule_record::UpdateRecords,
+    fetch: &crate::update::FetchFn,
+    owner: &mut dyn crate::update::RestartOwner,
+) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
+    let plan = plan_update_support_stage(data_dir, old_bytes, new_bytes, platform, records)?;
+    stage_planned_update_support(data_dir, plan, platform, fetch, owner).await
+}
+
+/// Stage exactly the rows that supplied the fixed download total.
+pub(crate) async fn stage_planned_update_support(
+    data_dir: &Path,
+    plan: UpdateSupportPlan,
+    platform: &str,
+    fetch: &crate::update::FetchFn,
+    owner: &mut dyn crate::update::RestartOwner,
+) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
+    let stage = tempfile::tempdir_in(data_dir)?;
+    let mut paths: std::collections::BTreeMap<_, _> = plan
+        .removals
+        .into_iter()
+        .map(|path| (path, PathBuf::new()))
+        .collect();
+    for asset in plan.assets {
+        let UpdateSupportAsset {
+            relative,
+            row,
+            component,
+            metadata,
+        } = asset;
+        let name = row.name();
+        let info = row.info();
+        println!("  Downloading {name} ({})…", relative.display());
+        let bytes = fetch_admitted_row(fetch, &row, &mut *owner).await?;
+        let dest = stage.path().join(&relative);
+        if let Some(component) = component {
+            if info.extract_path.is_some() {
                 extract_from_tarball(&bytes, &dest, &row)?;
             } else {
                 atomic_write_file(&dest, &bytes)?;
                 fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
             }
             if metadata {
-                write_platform_cache_metadata(asset, &dest)?;
-                write_archive_executable_receipt(component, platform, asset, &dest)?;
+                write_platform_cache_metadata(info, &dest)?;
+                write_archive_executable_receipt(&component, platform, info, &dest)?;
                 anyhow::ensure!(
-                    installed_component_capsule_metadata_stale_reason(name, component, &dest)
+                    installed_component_capsule_metadata_stale_reason(name, &component, &dest)
                         .is_none(),
                     "support capsule metadata verification failed"
                 );
             } else {
-                write_cache_metadata(&new, Some(asset), platform, name, &dest)?;
+                write_cache_metadata(&plan.manifest, Some(info), platform, name, &dest)?;
             }
-            paths.insert(relative, dest.clone());
-            if !metadata && asset.binary_path.is_some() {
-                // Bundle aliases point to the final owned installation, not staging.
-                let relative = PathBuf::from("bin").join(name);
-                crate::install_transaction::validate_support_path(&relative)?;
-                let link = stage.path().join(&relative);
+            if !metadata && info.binary_path.is_some() {
+                let alias = PathBuf::from("bin").join(name);
+                crate::install_transaction::validate_support_path(&alias)?;
+                let link = stage.path().join(&alias);
                 fs::create_dir_all(link.parent().unwrap())?;
-                let binary = Path::new(asset.binary_path.as_deref().unwrap());
+                let binary = Path::new(info.binary_path.as_deref().unwrap());
                 anyhow::ensure!(
                     !binary.is_absolute()
                         && binary
@@ -4051,68 +4204,48 @@ pub(crate) async fn stage_update_support(
                 std::os::unix::fs::symlink(
                     data_dir
                         .join(
-                            asset
-                                .install_path
+                            info.install_path
                                 .as_deref()
                                 .ok_or_else(|| anyhow::anyhow!("bundle install path missing"))?,
                         )
                         .join(binary),
                     &link,
                 )?;
-                paths.insert(relative, link);
+                paths.insert(alias, link);
             }
+        } else {
+            fs::create_dir_all(&dest)?;
+            tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice())).unpack(&dest)?;
+            anyhow::ensure!(
+                dest.join("capsule.json").is_file(),
+                "capsule manifest missing"
+            );
+            fs::write(
+                dest.join(CACHED_CID_FILE),
+                format!("{}\n", info.cid.as_deref().unwrap()),
+            )?;
+            write_artifact_sha256_receipt(
+                &dest,
+                info.checksum
+                    .as_deref()
+                    .unwrap()
+                    .strip_prefix("sha256:")
+                    .unwrap(),
+            )?;
         }
-    }
-    for (name, component) in &old.external {
-        if name == browser_vm_image::NAME {
-            continue;
-        }
-        if !new.external.contains_key(name) {
-            if let Some(path) =
-                resolve_install_path(component, resolve_platform_info(component, platform))
-            {
-                paths.insert(PathBuf::from(path), PathBuf::new());
-            }
-        }
-    }
-    for name in old.capsules.keys().chain(new.capsules.keys()) {
-        let relative = PathBuf::from("capsules").join(name);
-        crate::install_transaction::validate_support_path(&relative)?;
-        let changed = match (old.capsules.get(name), new.capsules.get(name)) {
-            (Some(old), Some(new)) => old.cid != new.cid || old.sha256 != new.sha256,
-            _ => true,
-        };
-        if !changed
-            || paths
-                .keys()
-                .any(|path| path.starts_with(&relative) || relative.starts_with(path))
-        {
-            continue;
-        }
-        let Some(entry) = new.capsules.get(name) else {
-            paths.insert(relative, PathBuf::new());
-            continue;
-        };
-        // Uninstalled optional apps remain on demand. A cached app must be ready
-        // before activation, with the same archive and cache contract as supervisor.
-        if !data_dir.join(&relative).exists() {
-            continue;
-        }
-        let row = records.next.registry_entry(name, entry)?;
-        let bytes = fetch_admitted_row(fetch, &row, &mut *owner).await?;
-        let dest = stage.path().join(&relative);
-        fs::create_dir_all(&dest)?;
-        tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice())).unpack(&dest)?;
-        anyhow::ensure!(
-            dest.join("capsule.json").is_file(),
-            "capsule manifest missing"
-        );
-        fs::write(dest.join(CACHED_CID_FILE), format!("{}\n", entry.cid))?;
-        write_artifact_sha256_receipt(&dest, &entry.sha256)?;
         paths.insert(relative, dest);
     }
+    // The catalogue pin has no signed size. Hold the payload bar during verification.
+    if plan.manifest.model_catalog.as_ref().is_some_and(|trust| {
+        !installed_model_catalog_matches(&data_dir.join(MODEL_CATALOG_FILE), trust)
+    }) {
+        owner.progress(
+            "verifying",
+            "Checking the update. Home restarts when the update is ready.",
+        )?;
+    }
     if let Some((relative, source)) =
-        stage_model_catalog(data_dir, &new, stage.path(), fetch).await?
+        stage_model_catalog(data_dir, &plan.manifest, stage.path(), fetch).await?
     {
         paths.insert(relative, source);
     }
@@ -4172,11 +4305,11 @@ async fn fetch_admitted_row(
         );
         format!("release-path:{path}")
     };
-    owner.progress("downloading", &crate::update::download_message(asset.size))?;
+    owner.progress("downloading", crate::update::DOWNLOAD_MESSAGE)?;
     let bytes = fetch(key).await?;
     owner.progress(
         "verifying",
-        "Verifying the update. Home restarts when the update is ready.",
+        "Checking the update. Home restarts when the update is ready.",
     )?;
     verify_release_bytes(name, &bytes, asset)?;
     Ok(bytes)
@@ -5117,10 +5250,10 @@ pub(crate) mod tests {
 
     #[test]
     fn components_summary_names_every_download_including_browser() {
-        let mb = 1024 * 1024;
+        let mb = 1_000_000;
         assert_eq!(
             components_summary(30, 30, 110 * mb, 1040 * mb),
-            "Components: 30 selected, 30 to install (1.1 GB to download: 110.0 MB for Home, 1.0 GB for Browser)"
+            "Components: 30 selected, 30 to install (1.15 GB to download: 110.0 MB for Home, 1.04 GB for Browser)"
         );
         assert_eq!(
             components_summary(30, 30, 110 * mb, 0),
@@ -5365,6 +5498,36 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn test_missing_managed_media_tools_fail_before_first_component_install_effect() {
+        const CHILD: &str = "ELASTOS_TEST_MISSING_MEDIA_TOOLS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // This fixture needs an empty PATH. Keep that environment in its
+            // own process so parallel tests can still launch their tools.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "setup::tests::test_missing_managed_media_tools_fail_before_first_component_install_effect",
+                    "--format=pretty",
+                ])
+                .env(CHILD, "1")
+                .env("PATH", "")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated media-tools fixture failed: {}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                stdout.contains("running 1 test\n")
+                    && stdout.contains("test setup::tests::test_missing_managed_media_tools_fail_before_first_component_install_effect ... ok")
+                    && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"),
+                "isolated media-tools fixture must run exactly the expected test:\n{stdout}"
+            );
+            return;
+        }
         let _guard = ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let xdg_data_home = temp.path().join("xdg-data");
@@ -5405,9 +5568,7 @@ pub(crate) mod tests {
         // poisons concurrently running tests through process-global env.
         let data_dir = xdg_data_home.join("elastos");
         let original_manifest = std::env::var_os(COMPONENTS_MANIFEST_ENV);
-        let original_path = std::env::var_os("PATH");
         std::env::set_var(COMPONENTS_MANIFEST_ENV, &manifest_path);
-        std::env::set_var("PATH", "");
 
         let result = run_with_data_dir(
             data_dir.clone(),
@@ -5423,10 +5584,6 @@ pub(crate) mod tests {
         match original_manifest {
             Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
             None => std::env::remove_var(COMPONENTS_MANIFEST_ENV),
-        }
-        match original_path {
-            Some(value) => std::env::set_var("PATH", value),
-            None => std::env::remove_var("PATH"),
         }
 
         assert!(result.unwrap_err().to_string().contains("media-tools"));
@@ -5908,13 +6065,15 @@ pub(crate) mod tests {
         // download either); each stays installable with `setup --with`.
         let hidden = [
             "services",
-            "wallet-walletconnect",
             "content-block-graph-provider",
             "elacity-player",
             "protected-content-protect-provider",
             "protected-content-decrypt-provider",
             "media-provider",
             "media-tools",
+            "creator",
+            "custody",
+            "elacity-reader",
         ];
         for name in hidden {
             assert!(
@@ -5925,15 +6084,9 @@ pub(crate) mod tests {
         let with = hidden.map(str::to_string);
         let on_request = resolve_components(&manifest, None, &with, &[]).unwrap();
         assert_eq!(on_request, hidden);
-        // Chain/wallet/DRM development providers stay out of Home and remain
+        // Chain/wallet development providers stay out of Home and remain
         // reachable only as an explicit developer `--with`.
-        let developer_providers = [
-            "custody-provider",
-            "drm-provider",
-            "rights-provider",
-            "key-provider",
-            "decrypt-provider",
-        ];
+        let developer_providers = ["custody-provider"];
         for provider in developer_providers {
             assert!(
                 !manifest.profiles["home"]
@@ -5946,6 +6099,35 @@ pub(crate) mod tests {
         let with = developer_providers.map(str::to_string);
         let developer = resolve_components(&manifest, None, &with, &[]).unwrap();
         assert_eq!(developer, developer_providers);
+        // Protected content replaced the provisional DRM providers; none of
+        // them may be installed or remain resolvable.
+        let retired_providers = [
+            "drm-provider",
+            "rights-provider",
+            "key-provider",
+            "decrypt-provider",
+        ];
+        for (profile_name, profile) in &manifest.profiles {
+            for retired in retired_providers {
+                assert!(
+                    !profile
+                        .components
+                        .iter()
+                        .any(|component| component.as_str() == retired),
+                    "{profile_name} profile must not install the retired provisional {retired}"
+                );
+            }
+        }
+        for retired in retired_providers {
+            assert!(
+                !manifest.capsules.contains_key(retired),
+                "retired provisional {retired} must not remain in the capsule inventory"
+            );
+            assert!(
+                !manifest.external.contains_key(retired),
+                "retired provisional {retired} must not remain in external components"
+            );
+        }
     }
 
     #[test]
@@ -6208,6 +6390,143 @@ pub(crate) mod tests {
                 .iter()
                 .any(|value| value == "elacity-player"),
             "home must not install the Elacity Player capsule in 0.8.0"
+        );
+    }
+
+    #[test]
+    fn elacity_reader_capsule_is_packaged_with_a_capsule_owned_icon() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../");
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join("capsules/elacity-reader/capsule.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["schema"], "elastos.capsule/v1");
+        assert_eq!(manifest["name"], "elacity-reader");
+        assert_eq!(manifest["icon"], "browser/icons");
+        assert_eq!(manifest["entrypoint"], "browser/index.html");
+
+        for file in ["icon-32.png", "icon-64.png", "icon-128.png", "icon-256.png"] {
+            assert!(
+                root.join("capsules/elacity-reader/browser/icons")
+                    .join(file)
+                    .is_file(),
+                "missing Elacity Reader icon asset {file}"
+            );
+        }
+
+        // The two libraries the reader draws with are carried in its own tree,
+        // pinned file by file in their notes, so an installed reader never
+        // reaches for either of them at open time.
+        for file in [
+            "vendor/pdfjs/pdf.min.mjs",
+            "vendor/pdfjs/pdf.worker.min.mjs",
+            "vendor/pdfjs/LICENSE",
+            "vendor/pdfjs/README.md",
+            "vendor/three/three.module.js",
+            "vendor/three/controls/OrbitControls.js",
+            "vendor/three/loaders/GLTFLoader.js",
+            "vendor/three/loaders/OBJLoader.js",
+            "vendor/three/loaders/STLLoader.js",
+            "vendor/three/utils/BufferGeometryUtils.js",
+            "vendor/three/LICENSE",
+            "vendor/three/README.md",
+        ] {
+            assert!(
+                root.join("capsules/elacity-reader/browser")
+                    .join(file)
+                    .is_file(),
+                "missing Elacity Reader carried library file {file}"
+            );
+        }
+
+        let components: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("components.json")).unwrap()).unwrap();
+        assert_eq!(
+            components["external"]["elacity-reader"]["install_path"],
+            "capsules/elacity-reader"
+        );
+        // Protected content ships after 0.8.0: the Reader installs only with `--with`.
+        assert!(
+            !components["profiles"]["home"]["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == "elacity-reader"),
+            "home must not install the Elacity Reader capsule in 0.8.0"
+        );
+    }
+
+    #[test]
+    fn creator_capsule_is_packaged_with_a_capsule_owned_icon() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("capsules/creator/capsule.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["schema"], "elastos.capsule/v1");
+        assert_eq!(manifest["name"], "creator");
+        assert_eq!(manifest["icon"], "browser/icons");
+        assert_eq!(manifest["entrypoint"], "browser/index.html");
+
+        for file in ["icon-32.png", "icon-64.png", "icon-128.png", "icon-256.png"] {
+            assert!(
+                root.join("capsules/creator/browser/icons")
+                    .join(file)
+                    .is_file(),
+                "missing Creator icon asset {file}"
+            );
+        }
+
+        let components: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("components.json")).unwrap()).unwrap();
+        assert_eq!(
+            components["external"]["creator"]["install_path"],
+            "capsules/creator"
+        );
+        // Protected content ships after 0.8.0: Creator installs only with `--with`.
+        assert!(
+            !components["profiles"]["home"]["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == "creator"),
+            "home must not install the Creator capsule in 0.8.0"
+        );
+    }
+
+    #[test]
+    fn custody_capsule_is_packaged_with_a_capsule_owned_icon() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("capsules/custody/capsule.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["schema"], "elastos.capsule/v1");
+        assert_eq!(manifest["name"], "custody");
+        assert_eq!(manifest["icon"], "browser/icons");
+        assert_eq!(manifest["entrypoint"], "browser/index.html");
+
+        for file in ["icon-32.png", "icon-64.png", "icon-128.png", "icon-256.png"] {
+            assert!(
+                root.join("capsules/custody/browser/icons")
+                    .join(file)
+                    .is_file(),
+                "missing Custody icon asset {file}"
+            );
+        }
+
+        let components: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("components.json")).unwrap()).unwrap();
+        assert_eq!(
+            components["external"]["custody"]["install_path"],
+            "capsules/custody"
+        );
+        // Protected content ships after 0.8.0: Custody installs only with `--with`.
+        assert!(
+            !components["profiles"]["home"]["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == "custody"),
+            "home must not install the Custody capsule in 0.8.0"
         );
     }
 
@@ -7759,6 +8078,9 @@ pub(crate) mod tests {
 
         struct Owner;
         impl crate::update::RestartOwner for Owner {
+            fn download_plan(&self, _completed: u64, _total: Option<u64>) -> anyhow::Result<()> {
+                Ok(())
+            }
             fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
                 Ok(())
             }
@@ -8207,6 +8529,9 @@ pub(crate) mod tests {
     async fn runtime_support_update_defers_installed_browser_image_to_engine_selection() {
         struct UnusedOwner;
         impl crate::update::RestartOwner for UnusedOwner {
+            fn download_plan(&self, _completed: u64, _total: Option<u64>) -> anyhow::Result<()> {
+                Ok(())
+            }
             fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
                 panic!("image acquisition belongs to Engine selection")
             }
@@ -8287,6 +8612,9 @@ pub(crate) mod tests {
         use std::pin::Pin;
         struct Owner;
         impl crate::update::RestartOwner for Owner {
+            fn download_plan(&self, _completed: u64, _total: Option<u64>) -> anyhow::Result<()> {
+                Ok(())
+            }
             fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
                 Ok(())
             }

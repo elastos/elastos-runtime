@@ -238,7 +238,11 @@ pub async fn register_begin(
     require_existing_registration_authority(&manager, &session)?;
     require_guest_registration_policy(&state.data_dir)?;
     match manager.begin_registration(&session.token, &rp.id, &rp.origin) {
-        Ok(options) => Ok(Json(options).into_response()),
+        Ok(mut options) => {
+            crate::auth::name_passkey_registration(&mut options, "Account", &rp.origin)
+                .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e.to_string()))?;
+            Ok(Json(options).into_response())
+        }
         Err(e) => Err(error_response(StatusCode::BAD_REQUEST, &e.to_string())),
     }
 }
@@ -285,6 +289,12 @@ pub async fn register_complete(
             .status()
             .user_id
             .ok_or_else(|| owner_error(crate::auth::OwnerEnrollmentDenied.into()))?;
+        crate::api::auth_gateway::record_passkey_added_from(
+            &state.data_dir,
+            &headers,
+            &grant.proof_binding_id,
+            response.as_ref(),
+        );
         drop(manager);
         state
             .session_registry
@@ -304,6 +314,12 @@ pub async fn register_complete(
                 Ok(grant) => grant,
                 Err(err) => return Err(error_response(StatusCode::BAD_REQUEST, &err.to_string())),
             };
+            crate::api::auth_gateway::record_passkey_added_from(
+                &state.data_dir,
+                &headers,
+                &grant.proof_binding_id,
+                Some(response),
+            );
             drop(manager);
             state
                 .session_registry

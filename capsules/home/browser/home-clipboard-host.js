@@ -20,7 +20,7 @@ import {
   homeClipboardTargetSupported,
   homeClipboardValidToken,
   homeClipboardValidWriteText,
-} from "./home-clipboard-protocol.js?v=home-20260726a";
+} from "./home-clipboard-protocol.js?v=home-20261111a";
 
 export {
   HOME_CLIPBOARD_CANCEL_SCHEMA,
@@ -210,7 +210,7 @@ export function createHomeClipboardPrompt({
     ],
     "wallet:wallet.address:write": [
       "Copy Wallet address?",
-      "Continue to copy this Wallet address to this device clipboard.",
+      "This copies the wallet address to this device's clipboard.",
       "Copy",
     ],
     "wallet:wallet.recovery-key:write": [
@@ -219,19 +219,24 @@ export function createHomeClipboardPrompt({
       "Copy secret",
     ],
     "wallet-metamask:wallet.address:write": [
-      "Copy linked Wallet address?",
-      "Continue to copy this linked Wallet address to this device clipboard.",
+      "Copy wallet address?",
+      "This copies the wallet address to this device's clipboard.",
       "Copy",
     ],
     "wallet-unisat:wallet.address:write": [
-      "Copy linked Wallet address?",
-      "Continue to copy this linked Wallet address to this device clipboard.",
+      "Copy wallet address?",
+      "This copies the wallet address to this device's clipboard.",
       "Copy",
     ],
     "wallet-walletconnect:wallet.address:write": [
-      "Copy linked Wallet address?",
-      "Continue to copy this linked Wallet address to this device clipboard.",
+      "Copy wallet address?",
+      "This copies the wallet address to this device's clipboard.",
       "Copy",
+    ],
+    "wallet-walletconnect:wallet.connection-link:write": [
+      "Copy wallet connection link?",
+      "Copy the link, then paste it into a wallet app on this computer.",
+      "Copy link",
     ],
     "library:resource.uri:write": [
       "Copy Library resource link?",
@@ -273,6 +278,21 @@ export function createHomeClipboardPrompt({
       "Continue to copy this short-lived conversation invite to this device clipboard.",
       "Copy invite",
     ],
+    "custody:custody.identifier:write": [
+      "Copy Custody identifier?",
+      "Continue to copy this bounded technical identifier to this device clipboard.",
+      "Copy identifier",
+    ],
+    "custody:custody.fingerprint:write": [
+      "Copy Custody fingerprint?",
+      "Continue to copy this fingerprint to this device clipboard.",
+      "Copy",
+    ],
+    "custody:custody.pool_address:write": [
+      "Copy pool address?",
+      "Continue to copy this pool address to this device clipboard. A Home that adds it can buy and play the items this pool keeps.",
+      "Copy address",
+    ],
   };
 
   return {
@@ -312,6 +332,19 @@ export function createHomeClipboardPrompt({
       return true;
     },
   };
+}
+
+// The Home sign-in dialog owns this user-initiated copy before an app exists.
+export async function copyHomeWalletConnectionLink(text, {
+  windowRef = globalThis.window,
+  clipboard = globalThis.navigator?.clipboard,
+} = {}) {
+  if (!windowRef || windowRef.top !== windowRef ||
+      !homeClipboardValidWriteText("wallet-walletconnect", "wallet.connection-link", text) ||
+      typeof clipboard?.writeText !== "function") {
+    throw new Error("Home cannot copy this connection link");
+  }
+  await clipboard.writeText(text);
 }
 
 export function createHomeClipboardHost({

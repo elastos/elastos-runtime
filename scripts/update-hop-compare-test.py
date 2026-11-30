@@ -15,6 +15,7 @@ import shlex
 import sys
 import tempfile
 import unittest
+import urllib.error
 import subprocess
 import shutil
 from types import SimpleNamespace
@@ -1053,10 +1054,11 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertEqual(observer.cli_refusal(observer.CLI_INSTALLER_CASE, {"exit": exit_code}, stdout, stderr, unchanged)["status"], "failed")
         self.assertEqual(observer.cli_refusal("wrong-signer-head", failure, "Fetching release:", "Signer DID mismatch", True)["status"], "failed")
         for code, unchanged in ((0, True), (124, True), (1, False)):
-            self.assertEqual(observer.cli_refusal("tampered-binary", {"exit": code}, "Downloading binary", "SHA-256 mismatch", unchanged)["status"], "failed")
-        self.assertEqual(observer.cli_refusal("tampered-binary", failure, "Downloading binary\nDownloading components", "SHA-256 mismatch", True)["status"], "failed")
+            self.assertEqual(observer.cli_refusal("tampered-binary", {"exit": code}, "Downloading ElastOS for", "SHA-256 mismatch", unchanged)["status"], "failed")
+        self.assertEqual(observer.cli_refusal("tampered-binary", failure, "Downloading ElastOS for\nDownloading the update file list", "SHA-256 mismatch", True)["status"], "failed")
         for case, stdout, stderr in (("wrong-platform", "Fetching release:", "No binary CID for platform aarch64-darwin"),
-                                     ("wrong-version", "Downloading binary\nDownloading components", "Installed binary version mismatch")):
+                                     ("wrong-version", "Downloading binary\nDownloading components", "Downloaded binary version mismatch"),
+                                     ("wrong-version", "Downloading ElastOS for\nDownloading the update file list", "Installed binary version mismatch")):
             self.assertEqual(observer.cli_refusal(case, failure, stdout, stderr, True)["status"], "passed")
             for changed_stdout, changed_stderr, unchanged in ((stdout, "Carrier connection failed", True), (stdout, stderr, False)):
                 self.assertEqual(observer.cli_refusal(case, failure, changed_stdout, changed_stderr, unchanged)["status"], "failed")
@@ -1608,6 +1610,26 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(proof["home_sha256"], observer.digest(directory / self.manifest["initial_home"]["entrypoint"]))
         self.assertNotIn("attach_secret", json.dumps(proof))
         self.assertNotIn("private fixture token", json.dumps(proof))
+
+    def test_initial_home_probe_binds_the_no_open_choice(self):
+        home, directory, process, status, identities, executables, response = self.initial_home_fixture()
+        path = directory / "update-controller/receipt.json"
+        receipt = observer.cli_private_json(path)
+        receipt["launch"]["args"].append(base64.b64encode(b"--no-open").decode())
+        receipt["launch_sha256"] = hashlib.sha256(json.dumps(
+            {key: receipt["launch"][key] for key in ("args", "environment", "cwd")},
+            separators=(",", ":")).encode()).hexdigest()
+        observer.write(path, receipt)
+        with patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+             patch.object(observer, "cli_process_executable", side_effect=executables.get), \
+             patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
+            # The option stays in the existing args field and is bound by the launch hash.
+            proof = observer.cli_observe_initial_home(SimpleNamespace(roots={}), self.manifest,
+                                                      home, process, status, no_open=True)
+            self.assertTrue(proof["authenticated_health"])
+            with self.assertRaisesRegex(ValueError, "launch receipt differs"):
+                observer.cli_observe_initial_home(SimpleNamespace(roots={}), self.manifest,
+                                                  home, process, status)
 
     def test_initial_home_admission_requires_signed_native_support_and_preservation(self):
         self.initial_home_fixture()
@@ -2193,6 +2215,51 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual([path.name for path in cache.iterdir()], [pin["release_sha256"]])
         self.assertEqual(reads, [release, "/ipfs/Qmbinary", "/ipfs/Qmbinary"])
 
+    def test_previous_release_fetch_falls_back_to_artifacts_on_ipfs_404_for_binary_only(self):
+        runtime = self.root / "runtime"
+        runtime.write_bytes(b"published Runtime")
+        previous, _ = self.previous_release(runtime)
+        pin = observer.cli_previous_pin()
+        release_path = "/ipfs/" + pin["release_cid"]
+        served = {
+            release_path: (previous / "release.json").read_bytes(),
+            "/ipfs/Qmcomponents": (previous / "components.json").read_bytes(),
+            "/artifacts/elastos-aarch64-darwin": runtime.read_bytes(),
+        }
+        # Re-hash the test components bytes in the signed envelope if needed; read actual file hashes from release.json.
+        release_payload = observer.cli_json(previous / "release.json")["payload"]
+        comp_path = "/ipfs/" + release_payload["platforms"]["aarch64-darwin"]["components"]["cid"]
+        bin_cid = release_payload["platforms"]["aarch64-darwin"]["binary"]["cid"]
+        bin_ipfs = "/ipfs/" + bin_cid
+        served[comp_path] = (previous / "components.json").read_bytes()
+        for desc in observer.cli_json(previous / "components.json")["external"].values():
+            sel = desc["platforms"]["darwin-arm64"]
+            served["/ipfs/" + sel["cid"]] = (previous / "support" / "bin" / sel["release_path"].split("-")[0]).read_bytes() if (previous / "support" / "bin" / sel["release_path"].split("-")[0]).exists() else b""
+        reads = []
+
+        def origin(path, limit):
+            reads.append(path)
+            if path == bin_ipfs:
+                raise urllib.error.HTTPError(path, 404, "Not Found", None, None)
+            return served[path]
+
+        cache = self.root / "cache"
+        with patch.object(observer, "cli_origin_bytes", side_effect=origin), patch.object(observer.sys, "platform", "darwin"), \
+             patch.object(observer.platform, "machine", return_value="arm64"), \
+             patch.object(observer, "cli_previous_layout", return_value={"ok": True}):
+            out = self.root / "fetched"
+            res = observer.cli_fetch_previous_release(cache, out)
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual((out / "elastos").read_bytes(), b"published Runtime")
+        self.assertIn(bin_ipfs, reads)
+        self.assertIn("/artifacts/elastos-aarch64-darwin", reads)
+        # Wrong bytes on /artifacts fallback must still be refused by the signed SHA-256 check.
+        served["/artifacts/elastos-aarch64-darwin"] = b"tampered fallback"
+        with patch.object(observer, "cli_origin_bytes", side_effect=origin), patch.object(observer.sys, "platform", "darwin"), \
+             patch.object(observer.platform, "machine", return_value="arm64"):
+            with self.assertRaisesRegex(ValueError, "elastos differs from its signed hash"):
+                observer.cli_fetch_previous_release(self.root / "cache-tampered", self.root / "fetched-tampered")
+
     def test_check_result_requires_the_system_updates_refusals_no_new_provider_warnings_and_undo(self):
         installer_status = ("ElastOS 0.8.0-alpha.10 needs the install command once; this Home cannot apply it itself. "
                             "Your current version is unchanged. Run this once: curl -fsSL 'https://publisher.invalid/install.sh' | bash")
@@ -2319,6 +2386,7 @@ class CliFixtureTests(unittest.TestCase):
             process = SimpleNamespace(pid=4242, poll=lambda: None, wait=lambda timeout=None: order.append("home-closed") or 0)
 
             def spawn(argv, env, cwd, label, umask=-1):
+                self.assertEqual(argv[1:], ["home", "--browser", "--no-open"])
                 umasks[label] = umask
                 return process
 
@@ -2675,16 +2743,18 @@ class CliFixtureTests(unittest.TestCase):
                     elif name in observer.CLI_REFUSALS:
                         self.returncode = 1
                         if name == "tampered-binary":
-                            stdout, stderr = "Downloading binary", "SHA-256 mismatch"
+                            stdout, stderr = "Downloading ElastOS for", "SHA-256 mismatch"
                         elif name == "wrong-platform":
                             stdout, stderr = "Fetching release:", "No release available for platform:" if argv[0] == "/bin/bash" else "No binary CID for platform"
                         elif name == "wrong-version":
-                            stdout, stderr = "Downloading binary\nDownloading components", "Downloaded binary version mismatch" if argv[0] == "/bin/bash" else "Installed binary version mismatch"
+                            stdout, stderr = "Downloading ElastOS for\nDownloading the update file list", "Downloaded binary version mismatch" if argv[0] == "/bin/bash" else "Installed binary version mismatch"
                         else:
                             stdout = "Fetching release:" if name == "wrong-signer-release" else "Checking for updates"
                             stderr = "Envelope signer differs from the pinned maintainer DID" if argv[0] == "/bin/bash" else "Signer DID mismatch"
                             if argv[0] == "/bin/bash" and name == "wrong-signer-release":
                                 stdout = "Verifying release signature"
+                        if argv[0] == "/bin/bash":
+                            stdout = stdout.replace("Downloading ElastOS for", "Downloading binary").replace("Downloading the update file list", "Downloading components")
                     elif argv[0] == "/bin/bash":
                         copy_publication(self.home, name, first=True, gateway=kwargs["env"]["ELASTOS_PUBLISHER_GATEWAY"])
                         lock = self.home / observer.CLI_DATA / "host-process.lock"

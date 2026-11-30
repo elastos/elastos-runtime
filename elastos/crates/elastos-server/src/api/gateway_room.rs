@@ -37,16 +37,28 @@ fn direct_conversation_read_payload(
     payload
 }
 
+const DIRECT_DELIVERY_DETAILS_ACCEPT: &str = "application/json;elastos-direct-delivery-details=1";
+
+fn direct_delivery_details(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT)
+        .is_some_and(|value| value == DIRECT_DELIVERY_DETAILS_ACCEPT)
+}
+
 fn direct_message_read_payload(
     mut messages: Vec<crate::collaboration_direct_messages::DirectMessageSummary>,
     conversation_id: &str,
     retry_details: bool,
+    delivery_details: bool,
 ) -> serde_json::Value {
-    // Older Chat bundles reject unknown message fields. Retry identity is
-    // opt-in on this same authenticated read endpoint.
-    if !retry_details {
-        for message in &mut messages {
+    // Released Chat already opts into retry identity and rejects unknown
+    // fields. Delivery diagnostics have their own opt-in on this endpoint.
+    for message in &mut messages {
+        if !retry_details {
             message.request_id = None;
+        }
+        if !delivery_details {
+            message.delivery_issue = None;
         }
     }
     serde_json::json!({"conversation_id": conversation_id, "messages": messages})
@@ -116,6 +128,26 @@ mod direct_retry_wire_tests {
             &"/messages?retry_details=yes".parse().unwrap()
         )
         .is_err());
+        // Accept's token-only parameter is CORS-safelisted. Both released
+        // query parsing and opaque-origin preflight keep their existing shape.
+        let options = Query::<ChatDirectMessageReadOptions>::try_from_uri(
+            &"/messages?retry_details=true".parse().unwrap(),
+        )
+        .unwrap()
+        .0;
+        assert!(options.retry_details);
+        let mut headers = HeaderMap::new();
+        assert!(!direct_delivery_details(&headers));
+        headers.insert(
+            axum::http::header::ACCEPT,
+            DIRECT_DELIVERY_DETAILS_ACCEPT.parse().unwrap(),
+        );
+        assert!(direct_delivery_details(&headers));
+        headers.insert(
+            axum::http::header::ACCEPT,
+            "application/json".parse().unwrap(),
+        );
+        assert!(!direct_delivery_details(&headers));
     }
 
     #[test]
@@ -181,6 +213,34 @@ mod direct_retry_wire_tests {
     }
 
     #[test]
+    fn delivery_profile_uses_the_released_uri_and_safelisted_accept_header() {
+        let options = Query::<ChatDirectMessageReadOptions>::try_from_uri(
+            &"/messages?retry_details=true&mark_read=false"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap()
+        .0;
+        assert!(options.retry_details);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::ACCEPT,
+            "application/json;elastos-direct-delivery-details=1"
+                .parse()
+                .unwrap(),
+        );
+        assert!(
+            direct_delivery_details(&headers),
+            "delivery details must use the CORS-safelisted Accept profile"
+        );
+        headers.insert(
+            axum::http::header::ACCEPT,
+            "application/json".parse().unwrap(),
+        );
+        assert!(!direct_delivery_details(&headers));
+    }
+
+    #[test]
     fn old_direct_reads_omit_retry_identity_and_opt_in_reads_expose_only_outgoing_identity() {
         use crate::collaboration_direct_messages::DirectMessageSummary;
         let messages = vec![
@@ -191,6 +251,9 @@ mod direct_retry_wire_tests {
                 text: "hello".into(),
                 created_at: 10,
                 delivery_state: "pending",
+                delivery_issue: Some(
+                    crate::collaboration_direct_messages::DirectDeliveryIssue::PeerUnreachable,
+                ),
             },
             DirectMessageSummary {
                 message_id: "message:in".into(),
@@ -199,9 +262,10 @@ mod direct_retry_wire_tests {
                 text: "hi".into(),
                 created_at: 11,
                 delivery_state: "received",
+                delivery_issue: None,
             },
         ];
-        let legacy = direct_message_read_payload(messages.clone(), "direct:one", false);
+        let legacy = direct_message_read_payload(messages.clone(), "direct:one", false, false);
         for message in legacy["messages"].as_array().unwrap() {
             assert_eq!(
                 message
@@ -219,9 +283,19 @@ mod direct_retry_wire_tests {
                 ]
             );
         }
-        let retry = direct_message_read_payload(messages, "direct:one", true);
+        let retry = direct_message_read_payload(messages.clone(), "direct:one", true, false);
         assert_eq!(retry["messages"][0]["request_id"], "request:out");
+        assert!(
+            retry["messages"][0].get("delivery_issue").is_none(),
+            "the released retry-details reader rejects new message fields"
+        );
         assert!(retry["messages"][1].get("request_id").is_none());
+        let detailed = direct_message_read_payload(messages, "direct:one", true, true);
+        assert_eq!(
+            detailed["messages"][0]["delivery_issue"],
+            "peer_unreachable"
+        );
+        assert!(detailed["messages"][1].get("delivery_issue").is_none());
     }
 
     #[tokio::test]
@@ -376,6 +450,7 @@ pub(super) async fn chat_direct_conversation_messages(
                 messages,
                 &conversation_id,
                 options.retry_details,
+                direct_delivery_details(&headers),
             ))
             .into_response()
         }
@@ -870,11 +945,29 @@ pub(super) async fn chat_room_request_approve(
     if state.collaboration_chat_product_port.is_some() {
         return configured_legacy_room_control_unsupported_response();
     }
-    if let Err(err) = require_home_launch_token(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
+    let launch =
+        match require_home_launch_token_binding(&state.data_dir, &headers, &[CHAT_ROOM_CAPSULE_ID])
+        {
+            Ok(launch) => launch,
+            Err(err) => return room_service_error_response(err),
+        };
+    if let Err(err) = ensure_admin_context(&state.data_dir, &launch.context) {
+        return room_service_error_response(err);
+    }
+    if let Err(err) = crate::api::auth_gateway::wallet_action_approval(
+        &state,
+        &launch,
+        headers
+            .get("x-elastos-step-up-token")
+            .and_then(|v| v.to_str().ok()),
+        "inbox.approve",
+        &serde_json::json!({"action_id":format!("room-approve-request:{request_id}")}),
+    ) {
         return room_service_error_response(err);
     }
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
+        ensure_admin_context(&data_dir, &launch.context)?;
         let outcome = crate::room_service::approve_request(&data_dir, &request_id)?;
         let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
         let _ = crate::notifications::sync_room_notifications(&data_dir, &summary);
@@ -1498,6 +1591,7 @@ fn room_transport_view(state: &GatewayState) -> crate::room_service::RoomTranspo
             configured: false,
             available: false,
             community_joined: None,
+            community_state: Some("isolated".to_string()),
             status: Some("Collaboration is isolated on this Runtime.".to_string()),
             history: None,
         })
@@ -2267,10 +2361,24 @@ pub(super) async fn room_service_upload_finish(
 #[cfg(test)]
 mod community_file_post_tests {
     #[test]
+    fn file_post_sizes_match_shared_decimal_fixtures() {
+        let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        let cases: Vec<(u64, String)> = serde_json::from_str(include_str!(
+            "../../../../../capsules/_shared/byte-format-cases.json"
+        ))
+        .unwrap();
+        for (bytes, size) in cases {
+            let (body, name) = super::community_file_post("notes.txt", bytes, cid);
+            assert_eq!(body, format!("notes.txt · {size} · elastos://{cid}"));
+            assert_eq!(name, "notes.txt");
+        }
+    }
+
+    #[test]
     fn a_file_post_is_one_exact_line_within_the_body_limit() {
         let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
         let (body, name) = super::community_file_post("a\nb\tc.txt", 30, cid);
-        assert_eq!(body, format!("a b c.txt · 30 bytes · elastos://{cid}"));
+        assert_eq!(body, format!("a b c.txt · 30 B · elastos://{cid}"));
         assert_eq!(name, "a b c.txt");
         let long = "x".repeat(2_100);
         let (body, name) = super::community_file_post(&long, 3_565_158, cid);
@@ -2279,7 +2387,7 @@ mod community_file_post_tests {
             crate::room_service::MAX_OBJECT_BODY_LEN
         );
         assert!(name.ends_with('…'));
-        assert!(body.ends_with(&format!(" · 3.4 MB · elastos://{cid}")));
+        assert!(body.ends_with(&format!(" · 3.6 MB · elastos://{cid}")));
         let (body, _) = super::community_file_post(&"y".repeat(300), 1024, cid);
         assert_eq!(
             body,

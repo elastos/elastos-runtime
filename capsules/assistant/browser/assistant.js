@@ -1,7 +1,7 @@
 import {
   createHomeClipboardClient,
   MAX_HOME_CLIPBOARD_TEXT_UTF8_BYTES,
-} from "/apps/home/home-clipboard-client.js?v=home-20260726a";
+} from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 import { renderToString as renderMathToString } from "./vendor/katex/katex.mjs";
 import { catalogModels, selectedModelOffer, readyModelChoices } from "./model-selection.js";
 import { applyRunEventsPage, parseCursor, newModelRequestId, isExpiredInvocationRefusal } from "./model-contract.js";
@@ -1103,11 +1103,10 @@ export function createAssistantApp({
         after_sequence: run.afterSequence,
       }));
     } catch {
-      run.status = "settlement_unknown";
       stopPollingUnavailable(run, "Connection lost. The run outcome is unknown. Check its status before starting another run.");
       return;
     }
-    if (disposed) return;
+    if (disposed || run.terminal) return;
     if (!response.ok || payload?.status === "error") {
       run.pollErrorCount += 1;
       if (
@@ -1299,11 +1298,13 @@ export function createAssistantApp({
       request_id: cryptoRef.randomUUID(),
       }));
     } catch {
+      if (run.terminal) return false;
       run.status = "settlement_unknown";
       state.statusMessage = "The stop response was lost. The run outcome is unknown.";
       notify();
       return false;
     }
+    if (run.terminal) return false;
     if (!response.ok || payload?.status === "error") {
       state.statusMessage = readStatusMessage(payload, "Model provider unavailable.");
       notify();

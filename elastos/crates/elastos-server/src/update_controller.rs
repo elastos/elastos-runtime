@@ -31,6 +31,7 @@ use crate::sources::{load_trusted_sources, TrustedSource};
 const DIRECTORY: &str = "update-controller";
 const RECEIPT: &str = "receipt.json";
 const STATUS: &str = "status.json";
+const DOWNLOAD_PROGRESS: &str = "download-progress.json";
 const REQUEST: &str = "request.json";
 const ACTIVE_REQUEST: &str = "active-request.json";
 const REFUSED: &str = "refused-releases.json";
@@ -39,6 +40,7 @@ const MAX_REFUSED: usize = 8;
 const LEASE_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_LEASE";
 const HOST_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_HOST";
 const MAX_PRIVATE_JSON: u64 = 256 * 1024;
+const UPDATE_CARRIER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 // Every Home start shares runtime_control::RUNTIME_READY_TIMEOUT. One update is
 // bounded by a candidate start plus one rollback start.
 use crate::runtime_control::RUNTIME_READY_TIMEOUT as READY_TIMEOUT;
@@ -81,6 +83,7 @@ const LAUNCH_ENVIRONMENT: &[&str] = &[
     "ELASTOS_CARRIER_NETWORK",
     "ELASTOS_CARRIER_MDNS",
     "ELASTOS_RELAY_URL",
+    "ELASTOS_RELAY_SPKI_SHA256",
     "ELASTOS_HOME_LAUNCH_TRUSTED_SIGNER_DID",
     "ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_PRINCIPAL_ID",
@@ -101,6 +104,12 @@ fn allowed_launch_key(key: &std::ffi::OsStr) -> bool {
         .any(|allowed| key == std::ffi::OsStr::new(allowed))
 }
 
+fn installed_runtime(install_path: &str, current: std::io::Result<PathBuf>) -> Option<PathBuf> {
+    let current = fs::canonicalize(current.ok()?).ok()?;
+    let installed = fs::canonicalize(install_path).ok()?;
+    (installed == current).then_some(current)
+}
+
 /// `elastos home --browser` hands a pending Home restart recovery to the retained
 /// update controller, which proves the old generation gone before starting Home.
 pub fn resume_restart_recovery() -> Result<()> {
@@ -111,12 +120,10 @@ pub fn resume_restart_recovery() -> Result<()> {
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
-    let current = std::env::current_exe()?;
-    if source.install_path.is_empty() || Path::new(&source.install_path) != current {
+    let Some(binary) = installed_runtime(&source.install_path, std::env::current_exe()) else {
         return Ok(());
-    }
+    };
     let data = fs::canonicalize(data)?;
-    let binary = fs::canonicalize(current)?;
     let Some(handoff) = restart_recovery_handoff(&data, &binary)? else {
         return Ok(());
     };
@@ -186,23 +193,29 @@ struct LaunchPlan {
 }
 
 impl LaunchPlan {
-    fn capture() -> Result<Self> {
+    fn capture(no_open: bool) -> Result<Self> {
         Ok(Self::capture_environment(
             std::env::vars_os(),
             std::env::current_dir()?,
+            no_open,
         ))
     }
 
     fn capture_environment(
         environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
         cwd: PathBuf,
+        no_open: bool,
     ) -> Self {
         let encode = |value: &std::ffi::OsStr| BASE64.encode(value.as_bytes());
+        let mut args = vec![
+            encode(std::ffi::OsStr::new("home")),
+            encode(std::ffi::OsStr::new("--browser")),
+        ];
+        if no_open {
+            args.push(encode(std::ffi::OsStr::new("--no-open")));
+        }
         Self {
-            args: vec![
-                encode(std::ffi::OsStr::new("home")),
-                encode(std::ffi::OsStr::new("--browser")),
-            ],
+            args,
             environment: environment
                 .into_iter()
                 .filter(|(key, _)| allowed_launch_key(key))
@@ -226,8 +239,12 @@ impl LaunchPlan {
             .env_clear()
             .current_dir(decode(&self.cwd)?)
             .stdin(Stdio::null());
+        let no_open_arg = BASE64.encode(b"--no-open");
+        let no_open = self.args.contains(&no_open_arg);
         for arg in &self.args {
-            command.arg(decode(arg)?);
+            if arg != &no_open_arg {
+                command.arg(decode(arg)?);
+            }
         }
         for (key, value) in &self.environment {
             let key = decode(key)?;
@@ -238,7 +255,16 @@ impl LaunchPlan {
         command
             .env(HOST_ENV, "1")
             .env("ELASTOS_UPDATE_GENERATION", generation)
-            .env("ELASTOS_UPDATE_RESTART", if restart { "1" } else { "0" });
+            // Older releases can read the unchanged receipt schema and accept
+            // home --browser with this controller-owned marker. The retained
+            // controller consumes --no-open before previous-release restoration.
+            // Invariant: gateway_entry::report_browser_home_ready is its only
+            // production reader, solely to suppress the opener and notices.
+            // Quiet initial starts set it too; never use it for restart-only work.
+            .env(
+                "ELASTOS_UPDATE_RESTART",
+                if restart || no_open { "1" } else { "0" },
+            );
         Ok(command)
     }
 
@@ -362,6 +388,87 @@ pub struct UpdateStatus {
     pub controller_start: String,
     pub host_pid: Option<u32>,
     pub generation: String,
+    // status.json keeps the legacy wire shape: retained older controllers and
+    // restored older Homes both read it with deny_unknown_fields.
+    #[serde(default, skip_serializing)]
+    pub completed_bytes: u64,
+    #[serde(default, skip_serializing)]
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct DownloadProgress {
+    id: String,
+    controller_start: String,
+    completed_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+/// Exact counters stay in memory across files. The disk record is advisory and
+/// follows the UI's one-second polling interval, including file boundaries.
+#[derive(Default)]
+struct DownloadMeter {
+    progress: Option<DownloadProgress>,
+    last_write: Option<std::time::Instant>,
+    paused: bool,
+}
+
+impl DownloadMeter {
+    fn flush(&mut self, path: &Path) {
+        if self
+            .last_write
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        if let Some(progress) = &self.progress {
+            // A full disk or damaged progress record cannot stop an update.
+            let _ = write_advisory_progress(path, progress);
+            self.last_write = Some(std::time::Instant::now());
+        }
+    }
+}
+
+/// Transport progress is scoped to one controller fetch. Metadata fetches hold
+/// the last payload position; their bytes have no signed size in the plan.
+async fn track_update_fetch(
+    directory: &Path,
+    id: &str,
+    meter: &Arc<std::sync::Mutex<DownloadMeter>>,
+    future: impl std::future::Future<Output = Result<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    let path = directory.join(DOWNLOAD_PROGRESS);
+    let base = {
+        let state = meter.lock().unwrap_or_else(|error| error.into_inner());
+        state
+            .progress
+            .as_ref()
+            .filter(|progress| !state.paused && progress.id == id)
+            .map(|progress| progress.completed_bytes)
+    };
+    let Some(base) = base else {
+        return future.await;
+    };
+    let captured = meter.clone();
+    let sink: crate::carrier::ReplyProgress = Arc::new(move |read, _declared| {
+        // Carrier reports zero at the reply header. Save the next write slot
+        // for body bytes, which can advance the displayed count.
+        if read == 0 {
+            return;
+        }
+        let mut state = captured.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(progress) = &mut state.progress {
+            let next = base.saturating_add(read);
+            let next = progress.total_bytes.map_or(next, |total| next.min(total));
+            progress.completed_bytes = progress.completed_bytes.max(next);
+        }
+        state.flush(&path);
+    });
+    let result = crate::carrier::with_reply_progress(sink.clone(), future).await;
+    if let Ok(bytes) = &result {
+        sink(bytes.len() as u64, bytes.len() as u64);
+    }
+    result
 }
 
 #[derive(Serialize, Deserialize)]
@@ -678,7 +785,7 @@ fn first_start_without_controller_authority(data: &Path) -> Result<bool> {
 }
 
 /// Used by the existing Home browser entry. Source Homes keep their current launcher.
-pub async fn enter_browser_home() -> Result<()> {
+pub async fn enter_browser_home(no_open: bool) -> Result<()> {
     if std::env::var(HOST_ENV).as_deref() == Ok("1") {
         return Ok(());
     }
@@ -686,62 +793,92 @@ pub async fn enter_browser_home() -> Result<()> {
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
-    let current = std::env::current_exe()?;
-    if source.install_path.is_empty() || Path::new(&source.install_path) != current {
+    let Some(binary) = installed_runtime(&source.install_path, std::env::current_exe()) else {
         return Ok(());
-    }
+    };
     let data = fs::canonicalize(data)?;
-    let binary = fs::canonicalize(current)?;
     if !crate::install_transaction::InstallTransaction::has_pending_recovery(&binary) {
         repair_installed_support(&data, &binary, &source).await?;
     }
+    enter_browser_home_controller(
+        no_open,
+        &data,
+        &binary,
+        &source,
+        || {
+            bootstrap_controller(
+                &data,
+                &binary,
+                &source,
+                controller_directory,
+                acquire_lease,
+                crate::install_transaction::InstallationGuard::acquire,
+            )
+        },
+        |directory, binary, expected| {
+            prepare_controller(directory, binary, expected, |path, needed| {
+                crate::install_transaction::require_controller_update_space(path, needed)
+            })
+        },
+        write_private,
+    )
+}
+
+fn enter_browser_home_controller(
+    no_open: bool,
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+    bootstrap: impl FnOnce() -> Result<Option<ControllerBootstrap>>,
+    prepare: impl FnOnce(&Path, &Path, &str) -> Result<bool>,
+    write_receipt: impl FnOnce(&Path, &Receipt) -> Result<()>,
+) -> Result<()> {
     let Some(ControllerBootstrap {
         directory,
         lease,
         writer,
         signed,
         expected,
-    }) = bootstrap_controller(
-        &data,
-        &binary,
-        &source,
-        controller_directory,
-        acquire_lease,
-        crate::install_transaction::InstallationGuard::acquire,
-    )?
+    }) = bootstrap()?
     else {
-        eprintln!("Home will open. Free disk space before updating.");
+        eprintln!("{}", controller_space_notice(no_open));
         return Ok(());
     };
     let controller = directory.join("runtime");
-    if !prepare_controller(&directory, &binary, &expected, |path, needed| {
-        crate::install_transaction::require_controller_update_space(path, needed)
-    })? {
-        eprintln!("Home will open. Free disk space before updating.");
+    if !prepare(&directory, binary, &expected)? {
+        eprintln!("{}", controller_space_notice(no_open));
         return Ok(());
     }
-    let launch = LaunchPlan::capture()?;
+    let launch = LaunchPlan::capture(no_open)?;
     let receipt = Receipt {
         schema: "elastos.update-controller/v1".into(),
-        data_dir: data,
-        binary,
+        data_dir: data.to_path_buf(),
+        binary: binary.to_path_buf(),
         controller: controller.clone(),
         controller_sha256: expected,
         signed_controller_release: BASE64.encode(signed),
-        trusted_source: source,
+        trusted_source: source.clone(),
         launch_sha256: launch.sha256()?,
         launch,
     };
     let path = directory.join(RECEIPT);
-    if let Err(error) = write_private(&path, &receipt) {
+    if let Err(error) = write_receipt(&path, &receipt) {
         if controller_space_error(&error) {
-            eprintln!("Home will open. Free disk space before updating.");
+            eprintln!("{}", controller_space_notice(no_open));
             return Ok(());
         }
         return Err(error);
     }
     drop(writer);
     Err(exec_controller(&controller, &path, &lease))
+}
+
+fn controller_space_notice(no_open: bool) -> &'static str {
+    if no_open {
+        "Home will start. Free some disk space before updating."
+    } else {
+        "Home will open. Free some disk space before updating."
+    }
 }
 
 /// An older updater or an interrupted Undo can leave this release's support
@@ -803,6 +940,8 @@ pub async fn run(receipt_path: PathBuf) -> Result<()> {
         "controller receipt path differs from its data root"
     );
     let _lease = inherited_or_new_lease(&directory)?;
+    // The lease excludes every live progress writer. Cleanup is advisory too.
+    let _ = remove_stale_download_progress(&directory);
     validate_receipt(&receipt)?;
     let mut controller = Controller {
         receipt,
@@ -815,6 +954,7 @@ pub async fn run(receipt_path: PathBuf) -> Result<()> {
         host_ready: false,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         #[cfg(test)]
         test_readiness: None,
     };
@@ -839,9 +979,21 @@ pub fn status(data_dir: &Path) -> Result<Option<UpdateStatus>> {
     if !path_present(&path)? {
         return Ok(None);
     }
-    let status: UpdateStatus = read_private_json(&path)?;
+    let mut status: UpdateStatus = read_private_json(&path)?;
     if process_start(status.controller_pid).as_deref() != Some(status.controller_start.as_str()) {
         return Ok(None);
+    }
+    let progress_path = data_dir.join(DIRECTORY).join(DOWNLOAD_PROGRESS);
+    if let (true, Ok(progress)) = (
+        matches!(status.phase.as_str(), "downloading" | "verifying"),
+        read_private_json::<DownloadProgress>(&progress_path),
+    ) {
+        if status.id.as_deref() == Some(progress.id.as_str())
+            && status.controller_start == progress.controller_start
+        {
+            status.completed_bytes = progress.completed_bytes;
+            status.total_bytes = progress.total_bytes;
+        }
     }
     Ok(Some(status))
 }
@@ -947,7 +1099,8 @@ struct Controller {
     generation: String,
     host_ready: bool,
     carrier: Option<Arc<crate::carrier::CarrierClient>>,
-    carrier_close: Option<tokio::task::JoinHandle<()>>,
+    carrier_close: Option<tokio::task::JoinHandle<Result<()>>>,
+    download_meter: Arc<std::sync::Mutex<DownloadMeter>>,
     /// Test fixture: shortens the claimed candidate's readiness budget. A fixture Home
     /// binds an ephemeral port and reports it in `readiness-port`.
     #[cfg(test)]
@@ -959,13 +1112,17 @@ impl Controller {
         if self.carrier_close.is_none() {
             if let Some(client) = self.carrier.take() {
                 // Keep the same drain task when a signal cancels apply's await.
-                self.carrier_close = Some(tokio::spawn(async move { client.close().await }));
+                self.carrier_close = Some(tokio::spawn(async move {
+                    client
+                        .close_update_check(UPDATE_CARRIER_CLOSE_TIMEOUT)
+                        .await
+                }));
             }
         }
         if let Some(task) = self.carrier_close.as_mut() {
             let result = task.await.context("Carrier cleanup task failed");
             self.carrier_close = None;
-            result?;
+            result??;
         }
         Ok(())
     }
@@ -1188,6 +1345,19 @@ impl Controller {
     }
 
     fn publish(&self, phase: &str, message: &str) -> Result<()> {
+        {
+            let mut meter = self
+                .download_meter
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            meter.paused = phase != "downloading";
+            if phase == "verifying" {
+                // Publish the exact final count before leaving the download phase,
+                // even when its last bytes arrived inside the coalescing interval.
+                meter.last_write = None;
+                meter.flush(&self.directory.join(DOWNLOAD_PROGRESS));
+            }
+        }
         let source = installed_source(&self.receipt.data_dir)?;
         write_private(
             &self.directory.join(STATUS),
@@ -1205,8 +1375,22 @@ impl Controller {
                     .context("controller identity unavailable")?,
                 host_pid: self.child.as_ref().map(|child| child.pid()),
                 generation: self.generation.clone(),
+                completed_bytes: 0,
+                total_bytes: None,
             },
-        )
+        )?;
+        // Readers see the terminal phase before its advisory progress is removed.
+        if matches!(
+            phase,
+            "updated" | "failed" | "restored" | "recovery_required" | "idle"
+        ) {
+            *self
+                .download_meter
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = DownloadMeter::default();
+            let _ = fs::remove_file(self.directory.join(DOWNLOAD_PROGRESS));
+        }
+        Ok(())
     }
 
     fn publish_apply_result(&self, result: &Result<()>) -> Result<()> {
@@ -1253,30 +1437,38 @@ impl Controller {
             {
                 bail!("Home stopped. Start Home again.");
             }
-            let path = self.directory.join(REQUEST);
-            if path_present(&path)? {
-                let request: UpdateRequest = read_private_json(&path)?;
-                anyhow::ensure!(
-                    !path_present(&self.directory.join(ACTIVE_REQUEST))?,
-                    "An earlier update requires recovery."
-                );
-                fs::rename(&path, self.directory.join(ACTIVE_REQUEST))?;
-                File::open(&self.directory)?.sync_all()?;
-                self.request = Some(request);
-                self.publish("staging", "Checking the signed update.")?;
-                let result = self.apply().await;
-                self.publish_apply_result(&result)?;
-                if !self.host_ready {
-                    return result;
-                }
-                // A pre-activation refusal keeps the current Home and recovery owner
-                // alive. Only a settled transaction can retire its consumed request.
-                if !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
-                    self.finish_request()?;
-                }
+            if !self.process_request().await? {
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Process one queued request; false ends the controller's serving loop.
+    async fn process_request(&mut self) -> Result<bool> {
+        let path = self.directory.join(REQUEST);
+        if path_present(&path)? {
+            let request: UpdateRequest = read_private_json(&path)?;
+            anyhow::ensure!(
+                !path_present(&self.directory.join(ACTIVE_REQUEST))?,
+                "An earlier update requires recovery."
+            );
+            fs::rename(&path, self.directory.join(ACTIVE_REQUEST))?;
+            File::open(&self.directory)?.sync_all()?;
+            self.request = Some(request);
+            self.publish("staging", "Checking the signed update.")?;
+            let result = self.apply().await;
+            self.publish_apply_result(&result)?;
+            if !self.host_ready {
+                return result.map(|()| false);
+            }
+            // A pre-activation refusal keeps the current Home and recovery owner
+            // alive. Only a settled transaction can retire its consumed request.
+            if !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
+                self.finish_request()?;
+            }
+        }
+        Ok(true)
     }
 
     async fn apply(&mut self) -> Result<()> {
@@ -1299,17 +1491,24 @@ impl Controller {
         let fetch_client = client.clone();
         let choice = request.clone();
         let trusted = source.clone();
+        let progress_directory = self.directory.clone();
+        let progress_meter = self.download_meter.clone();
         let fetch: crate::update::FetchFn = Box::new(move |cid| {
             let client = fetch_client.clone();
             let choice = choice.clone();
             let trusted = trusted.clone();
+            let directory = progress_directory.clone();
+            let meter = progress_meter.clone();
             Box::pin(async move {
-                let bytes = if let Some(path) = cid.strip_prefix("release-path:") {
-                    client.fetch_file(path).await
-                } else {
-                    client.fetch_content(&cid, None).await
-                }
-                .context(crate::update::UpdateSourceUnavailable)?;
+                let bytes = track_update_fetch(&directory, &choice.id, &meter, async {
+                    if let Some(path) = cid.strip_prefix("release-path:") {
+                        client.fetch_file(path).await
+                    } else {
+                        client.fetch_content(&cid, None).await
+                    }
+                    .context(crate::update::UpdateSourceUnavailable)
+                })
+                .await?;
                 if cid == choice.head_cid {
                     // Bytes that differ from the chosen CID may be transport damage: retryable.
                     crate::update::mismatched(crate::update::verify_release_metadata_cid(
@@ -1337,6 +1536,15 @@ impl Controller {
         // A refusal before activation still needs exactly the unchanged Home.
         if self.child.is_none() && !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
             self.start_initial().await?;
+        }
+        // A settled update stays successful when only endpoint cleanup times out.
+        // The drain already warns; the new Home has passed readiness.
+        if result.is_ok()
+            && closed
+                .as_ref()
+                .is_err_and(|error| error.is::<crate::update::UpdateSourceUnavailable>())
+        {
+            return Ok(());
         }
         result.and(closed)
     }
@@ -1496,6 +1704,25 @@ async fn note_while_starting<T>(
 }
 
 impl crate::update::RestartOwner for Controller {
+    fn download_plan(&self, completed: u64, total: Option<u64>) -> Result<()> {
+        let Some(request) = &self.request else {
+            return Ok(());
+        };
+        let mut meter = self
+            .download_meter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        meter.progress = Some(DownloadProgress {
+            id: request.id.clone(),
+            controller_start: process_start(std::process::id())
+                .context("controller identity unavailable")?,
+            completed_bytes: completed,
+            total_bytes: total,
+        });
+        meter.flush(&self.directory.join(DOWNLOAD_PROGRESS));
+        Ok(())
+    }
+
     fn progress(&self, phase: &str, message: &str) -> Result<()> {
         self.publish(phase, message)
     }
@@ -2091,6 +2318,70 @@ fn write_new_private(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
+}
+
+fn remove_stale_download_progress(directory: &Path) -> Result<()> {
+    check_controller_directory(directory)?;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(random) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("download-progress."))
+            .and_then(|name| name.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        if random.len() != 32 || !random.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        let before = fs::symlink_metadata(&path)?;
+        if !before.is_file() || before.file_type().is_symlink() {
+            continue;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        if check_private_file(&file).is_err() {
+            continue;
+        }
+        let opened = file.metadata()?;
+        let current = fs::symlink_metadata(&path)?;
+        if before.dev() == opened.dev()
+            && before.ino() == opened.ino()
+            && current.dev() == opened.dev()
+            && current.ino() == opened.ino()
+        {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_advisory_progress(path: &Path, progress: &DownloadProgress) -> Result<()> {
+    let temporary = path.with_extension(format!("{}.tmp", hex::encode(rand::random::<[u8; 16]>())));
+    let result = (|| {
+        let bytes = serde_json::to_vec(progress)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_PRIVATE_JSON,
+            "progress record is too large"
+        );
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {

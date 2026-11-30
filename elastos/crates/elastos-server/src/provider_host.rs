@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use elastos_runtime::provider::ProviderRegistry;
+use elastos_runtime::provider::{
+    ProviderInvocation, ProviderInvocationTransport, ProviderRegistry, ProviderTransfer,
+};
 
 use crate::server_infra;
 
@@ -140,10 +142,15 @@ impl ProviderPlane {
         );
         match self {
             ProviderPlane::Custody => {
+                if !elastos_server::protected_content_runtime::protected_content_enabled(data_dir) {
+                    tracing::info!("protected content is off; custody provider is not registered");
+                    return Ok(());
+                }
                 // The unprovisioned case is already named precisely by
                 // `check_prerequisites`; anything left here is a spawn or
                 // handshake failure that must speak for itself.
-                elastos_server::protected_content_runtime::register_inactive_custody_provider(
+                // The custody host keeps its one legacy root (Plan B T2.1).
+                elastos_server::protected_content_runtime::register_custody_host_provider(
                     registry,
                     binary_path,
                     data_dir,
@@ -160,7 +167,7 @@ impl ProviderPlane {
                 .await
             }
             ProviderPlane::Ipfs => {
-                server_infra::register_ipfs_provider_plane(registry, binary_path).await
+                server_infra::register_ipfs_provider_plane(registry, binary_path, data_dir).await
             }
             ProviderPlane::Chain => {
                 server_infra::register_chain_provider_plane(registry, binary_path, data_dir).await
@@ -219,7 +226,7 @@ impl ProviderHostPlan {
 
         let mut providers = Vec::with_capacity(1 + additional.len());
         for name_or_path in std::iter::once(target).chain(additional.iter().map(String::as_str)) {
-            let resolved = resolve_provider(name_or_path)?;
+            let resolved = resolve_provider(&data_dir, name_or_path)?;
             if providers
                 .iter()
                 .any(|hosted: &HostedProvider| hosted.plane == resolved.plane)
@@ -246,6 +253,12 @@ impl ProviderHostPlan {
             .collect()
     }
 
+    fn hosts_ipfs_plane(&self) -> bool {
+        self.providers
+            .iter()
+            .any(|hosted| hosted.plane == ProviderPlane::Ipfs)
+    }
+
     fn ready_receipt_path(&self) -> PathBuf {
         self.data_dir.join(READY_RECEIPT_RELATIVE_PATH)
     }
@@ -253,7 +266,11 @@ impl ProviderHostPlan {
 
 /// Interpret a `--with` / target argument as a binary path when it looks like
 /// one, otherwise as an installed provider name.
-fn resolve_provider(name_or_path: &str) -> anyhow::Result<HostedProvider> {
+///
+/// A name resolves only to the copy installed in this data dir's `bin/`,
+/// checked against the checksum `components.json` records for it.
+/// Other builds are run by path.
+fn resolve_provider(data_dir: &Path, name_or_path: &str) -> anyhow::Result<HostedProvider> {
     let name = provider_name_of(name_or_path);
     let plane = ProviderPlane::from_provider_name(name).ok_or_else(|| {
         anyhow::anyhow!(
@@ -269,9 +286,18 @@ fn resolve_provider(name_or_path: &str) -> anyhow::Result<HostedProvider> {
         }
         path
     } else {
-        crate::find_installed_provider_binary(name).ok_or_else(|| {
-            anyhow::anyhow!("{name} is not installed.\n  Run:\n    elastos setup --with {name}")
-        })?
+        let path = data_dir.join("bin").join(name);
+        if !path.is_file() {
+            anyhow::bail!("{name} is not installed.\n  Run:\n    elastos setup --with {name}");
+        }
+        elastos_server::binaries::verify_component_binary_with_data_dir(data_dir, name, &path).with_context(
+            || {
+                format!(
+                    "installed {name} failed verification; reinstall it with `elastos setup --with {name}`, or pass a binary path to run a build you chose"
+                )
+            },
+        )?;
+        path
     };
 
     Ok(HostedProvider { plane, binary_path })
@@ -397,12 +423,19 @@ pub(crate) async fn compose(plan: &ProviderHostPlan) -> anyhow::Result<ProviderH
         "provider host plane registered"
     );
 
+    let ipfs_identity = if plan.hosts_ipfs_plane() {
+        ensure_ipfs_started(&registry).await
+    } else {
+        None
+    };
+
     let receipt_path = plan.ready_receipt_path();
     write_ready_receipt(
         &receipt_path,
         &did,
         &carrier_bound.to_string(),
         &plan.provider_names(),
+        ipfs_identity.as_ref(),
     )?;
 
     Ok(ProviderHost {
@@ -445,12 +478,104 @@ async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
         .context("failed to await SIGINT")
 }
 
+/// Bring this host's kubo up and report its libp2p identity for the receipt.
+///
+/// Deliberately two things at once.
+///
+/// The receipt half: the deployment has no other way to learn a node's kubo
+/// peer id, and it needs every node's id to build the other nodes' peering
+/// lists (`ipfs-peering.json`, and `node peer add --ipfs-peer-id`).
+///
+/// The eager-start half: kubo is otherwise started lazily, on first use. A
+/// protected-content mint publishes a fresh CID and immediately requires
+/// remote replicas to pin it — but a kubo spawned seconds earlier has no DHT
+/// provider record out yet and no peer that has ever met it, so the remote
+/// pin hangs instead of resolving. Peering only protects connections that
+/// exist, so the connections have to exist before the first publish, not
+/// after it. Calling `ensure_started` here moves kubo's cold start to
+/// provider-host startup, minutes ahead of any mint.
+///
+/// Non-fatal by design: a node with no working kubo is still a usable custody
+/// committee member, and failing the whole host here would take its custody
+/// and chain planes down with it. The receipt then simply carries no `ipfs`
+/// block, which the deployment reads as "this node contributes no peer id".
+async fn ensure_ipfs_started(registry: &Arc<ProviderRegistry>) -> Option<serde_json::Value> {
+    let response = registry
+        .invoke_provider(ProviderInvocation {
+            source: "provider-host".to_string(),
+            target: "ipfs".to_string(),
+            op: "ensure_started".to_string(),
+            request: serde_json::json!({ "op": "ensure_started" }),
+            transfer: ProviderTransfer::Json,
+            range: None,
+            progress: None,
+            transport: ProviderInvocationTransport::Local,
+        })
+        .await;
+
+    let response = match response {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::warn!(
+                "ipfs plane did not start eagerly; this node publishes no kubo peer id and its \
+                 first content operation pays the kubo cold start: {err}"
+            );
+            return None;
+        }
+    };
+    if response.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
+        tracing::warn!(
+            code = response
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown"),
+            "ipfs plane refused ensure_started; this node publishes no kubo peer id: {}",
+            response
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("no message")
+        );
+        return None;
+    }
+
+    // `ensure_started` never reports success with a null identity, so an
+    // absent peer id here is protocol drift rather than a cold daemon.
+    let data = response.get("data");
+    let peer_id = data
+        .and_then(|data| data.get("peer_id"))
+        .and_then(serde_json::Value::as_str);
+    let Some(peer_id) = peer_id.filter(|peer_id| !peer_id.is_empty()) else {
+        tracing::warn!(
+            "ipfs plane reported ready without a peer id; omitting the receipt's ipfs block"
+        );
+        return None;
+    };
+    let swarm_addrs = data
+        .and_then(|data| data.get("swarm_addrs"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+
+    tracing::info!(
+        peer_id = %peer_id,
+        "ipfs plane started eagerly; kubo identity published in the readiness receipt"
+    );
+    Some(serde_json::json!({
+        "peer_id": peer_id,
+        "swarm_addrs": swarm_addrs,
+    }))
+}
+
 /// Publish the owner-only readiness receipt peers' operators poll for.
+///
+/// `ipfs` is additive: everything that reads this file keys off `did`,
+/// `carrier_bound` and the exact `providers` array, so a node whose kubo did
+/// not come up writes the same receipt it always did, one key shorter.
 fn write_ready_receipt(
     path: &Path,
     did: &str,
     carrier_bound: &str,
     providers: &[&'static str],
+    ipfs: Option<&serde_json::Value>,
 ) -> anyhow::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         anyhow::anyhow!("provider host readiness receipt has no parent directory")
@@ -460,12 +585,18 @@ fn write_ready_receipt(
     fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
         .with_context(|| format!("failed to restrict {}", parent.display()))?;
 
-    let receipt = serde_json::json!({
+    let mut receipt = serde_json::json!({
         "did": did,
         "carrier_bound": carrier_bound,
         "providers": providers,
         "started_at": elastos_server::auth::now_ts(),
     });
+    if let Some(ipfs) = ipfs {
+        receipt
+            .as_object_mut()
+            .expect("the receipt is built as a JSON object")
+            .insert("ipfs".to_string(), ipfs.clone());
+    }
     let bytes = serde_json::to_vec_pretty(&receipt)
         .context("failed to encode provider host readiness receipt")?;
 
@@ -515,7 +646,7 @@ mod tests {
 
     #[test]
     fn a_missing_provider_binary_path_fails_closed() {
-        let error = resolve_provider("/nonexistent/dir/ipfs-provider")
+        let error = resolve_provider(Path::new("/nonexistent"), "/nonexistent/dir/ipfs-provider")
             .expect_err("a missing binary must fail closed");
         assert!(error.to_string().contains("is not a file"), "{error}");
     }
@@ -536,6 +667,167 @@ mod tests {
         assert!(error.to_string().contains("more than once"), "{error}");
     }
 
+    /// Serialises the rows that set a provider override in the environment.
+    static PROVIDER_NAME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const AVAILABILITY_OVERRIDE_ENV: &str = "ELASTOS_AVAILABILITY_PROVIDER_BIN";
+
+    struct OverrideEnv(Option<std::ffi::OsString>);
+
+    impl OverrideEnv {
+        fn set(path: &Path) -> Self {
+            let previous = std::env::var_os(AVAILABILITY_OVERRIDE_ENV);
+            std::env::set_var(AVAILABILITY_OVERRIDE_ENV, path);
+            Self(previous)
+        }
+    }
+
+    impl Drop for OverrideEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var(AVAILABILITY_OVERRIDE_ENV, value),
+                None => std::env::remove_var(AVAILABILITY_OVERRIDE_ENV),
+            }
+        }
+    }
+
+    fn current_platform() -> &'static str {
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => "linux-amd64",
+            ("linux", "aarch64") => "linux-arm64",
+            ("macos", "aarch64") => "darwin-arm64",
+            (os, arch) => panic!("unsupported test platform {os}-{arch}"),
+        }
+    }
+
+    /// A data dir whose `components.json` stamps `availability-provider` with
+    /// the checksum of `genuine`.
+    fn data_dir_stamping(temp: &Path, genuine: &[u8]) -> PathBuf {
+        use sha2::Digest as _;
+        let data_dir = temp.join("data");
+        std::fs::create_dir_all(data_dir.join("bin")).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(genuine)));
+        let manifest = serde_json::json!({
+            "external": {
+                "availability-provider": {
+                    "install_path": "bin/availability-provider",
+                    "platforms": {
+                        current_platform(): {
+                            "checksum": checksum,
+                            "install_path": "bin/availability-provider"
+                        }
+                    }
+                }
+            },
+            "capsules": {},
+            "profiles": {}
+        });
+        std::fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        data_dir
+    }
+
+    fn override_binary(temp: &Path) -> PathBuf {
+        let dir = temp.join("elsewhere");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("availability-provider");
+        std::fs::write(&path, b"some other program").unwrap();
+        path
+    }
+
+    #[test]
+    fn a_provider_name_resolves_only_to_the_installed_copy() {
+        let _lock = PROVIDER_NAME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = data_dir_stamping(temp.path(), b"genuine provider");
+        let _env = OverrideEnv::set(&override_binary(temp.path()));
+
+        let error = ProviderHostPlan::resolve(data_dir, "availability-provider", &[], None)
+            .expect_err("a provider name resolves only to the checked installed copy");
+        assert!(error.to_string().contains("not installed"), "{error}");
+    }
+
+    #[test]
+    fn a_provider_name_refuses_an_installed_binary_that_fails_its_checksum() {
+        let _lock = PROVIDER_NAME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = data_dir_stamping(temp.path(), b"genuine provider");
+        std::fs::write(
+            data_dir.join("bin").join("availability-provider"),
+            b"replaced provider",
+        )
+        .unwrap();
+        let _env = OverrideEnv::set(&override_binary(temp.path()));
+
+        let error = ProviderHostPlan::resolve(data_dir, "availability-provider", &[], None)
+            .expect_err("a provider whose bytes differ from components.json must be refused");
+        assert!(
+            format!("{error:#}").contains("failed checksum verification"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_provider_name_resolves_to_the_verified_installed_binary() {
+        let _lock = PROVIDER_NAME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = data_dir_stamping(temp.path(), b"genuine provider");
+        let installed = data_dir.join("bin").join("availability-provider");
+        std::fs::write(&installed, b"genuine provider").unwrap();
+        let _env = OverrideEnv::set(&override_binary(temp.path()));
+
+        let plan = ProviderHostPlan::resolve(data_dir, "availability-provider", &[], None)
+            .expect("the verified installed provider must resolve");
+        assert_eq!(plan.providers.len(), 1);
+        assert_eq!(plan.providers[0].binary_path, installed);
+    }
+
+    #[test]
+    fn a_provider_name_without_current_platform_metadata_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = data_dir_stamping(temp.path(), b"genuine provider");
+        let installed = data_dir.join("bin/availability-provider");
+        std::fs::write(&installed, b"genuine provider").unwrap();
+        let path = data_dir.join("components.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["external"]["availability-provider"]["platforms"]
+            .as_object_mut()
+            .unwrap()
+            .remove(current_platform());
+        std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let error = ProviderHostPlan::resolve(data_dir.clone(), "availability-provider", &[], None)
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!("no platform entry for {}", current_platform())),
+            "{message}"
+        );
+        assert!(message.contains("pass a binary path"), "{message}");
+        assert!(
+            ProviderHostPlan::resolve(data_dir, installed.to_str().unwrap(), &[], None).is_ok()
+        );
+    }
+
+    #[test]
+    fn an_explicit_provider_path_stays_operator_selected() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = data_dir_stamping(temp.path(), b"genuine provider");
+        let chosen = override_binary(temp.path());
+
+        let plan = ProviderHostPlan::resolve(data_dir, chosen.to_str().unwrap(), &[], None)
+            .expect("an explicit binary path is the operator's own choice");
+        assert_eq!(plan.providers[0].binary_path, chosen);
+    }
+
     #[test]
     fn a_malformed_carrier_addr_fails_closed() {
         let temp = tempfile::tempdir().unwrap();
@@ -554,12 +846,20 @@ mod tests {
     fn the_ready_receipt_is_owner_only_and_overwrites_a_stale_one() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(READY_RECEIPT_RELATIVE_PATH);
-        write_ready_receipt(&path, "did:key:zStale", "0.0.0.0:4433", &["ipfs-provider"]).unwrap();
+        write_ready_receipt(
+            &path,
+            "did:key:zStale",
+            "0.0.0.0:4433",
+            &["ipfs-provider"],
+            None,
+        )
+        .unwrap();
         write_ready_receipt(
             &path,
             "did:key:zFresh",
             "0.0.0.0:4433",
             &["custody-provider", "ipfs-provider"],
+            None,
         )
         .unwrap();
 
@@ -570,6 +870,8 @@ mod tests {
             receipt["providers"],
             serde_json::json!(["custody-provider", "ipfs-provider"])
         );
+        // A node whose kubo did not come up writes the receipt it always did.
+        assert!(receipt.get("ipfs").is_none(), "{receipt}");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -582,5 +884,66 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn the_kubo_identity_is_additive_and_leaves_the_providers_array_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(READY_RECEIPT_RELATIVE_PATH);
+        write_ready_receipt(
+            &path,
+            "did:key:zNode",
+            "0.0.0.0:4433",
+            &["custody-provider", "ipfs-provider"],
+            Some(&serde_json::json!({
+                "peer_id": "12D3KooWExample",
+                "swarm_addrs": ["/ip4/172.18.0.2/tcp/4001/p2p/12D3KooWExample"],
+            })),
+        )
+        .unwrap();
+
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // The deployment reads this array by exact equality; the kubo block
+        // must never leak into it.
+        assert_eq!(
+            receipt["providers"],
+            serde_json::json!(["custody-provider", "ipfs-provider"])
+        );
+        assert_eq!(receipt["ipfs"]["peer_id"], "12D3KooWExample");
+        assert_eq!(
+            receipt["ipfs"]["swarm_addrs"],
+            serde_json::json!(["/ip4/172.18.0.2/tcp/4001/p2p/12D3KooWExample"])
+        );
+    }
+
+    #[test]
+    fn only_a_plan_that_hosts_the_ipfs_plane_reports_a_kubo_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let custody_only = ProviderHostPlan {
+            data_dir: temp.path().to_path_buf(),
+            providers: vec![HostedProvider {
+                plane: ProviderPlane::Custody,
+                binary_path: PathBuf::from("/opt/elastos/bin/custody-provider"),
+            }],
+            carrier_addr: None,
+        };
+        assert!(!custody_only.hosts_ipfs_plane());
+
+        let storage = ProviderHostPlan {
+            data_dir: temp.path().to_path_buf(),
+            providers: vec![
+                HostedProvider {
+                    plane: ProviderPlane::Custody,
+                    binary_path: PathBuf::from("/opt/elastos/bin/custody-provider"),
+                },
+                HostedProvider {
+                    plane: ProviderPlane::Ipfs,
+                    binary_path: PathBuf::from("/opt/elastos/bin/ipfs-provider"),
+                },
+            ],
+            carrier_addr: None,
+        };
+        assert!(storage.hosts_ipfs_plane());
     }
 }

@@ -39,6 +39,7 @@ const element = (selector) => {
 globalThis.document = {
   body: { dataset: {} },
   querySelector: element,
+  querySelectorAll: () => [],
   getElementById: (id) => element(`#${id}`),
 };
 globalThis.location = new URL("http://localhost:61180/home/");
@@ -52,6 +53,8 @@ globalThis.window = {
   setInterval: () => 1,
   clearInterval() {},
   addEventListener() {},
+  dispatchEvent() { return true; },
+  dispatchEvent() { return true; },
   atob,
   btoa,
 };
@@ -68,11 +71,12 @@ globalThis.fetch = async (url, init = {}) => {
   requests.push({ url, body: init.body ? JSON.parse(init.body) : null });
   const route = routes[url];
   if (!route) throw new TypeError("Failed to fetch");
-  const { status = 200, body = {} } = await route();
+  const { status = 200, body = {}, retryAfter } = await route();
   return {
     ok: status >= 200 && status < 300,
     status,
     statusText: status === 403 ? "Forbidden" : "",
+    headers: { get: name => name === "retry-after" ? retryAfter : null },
     text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
     json: async () => body,
   };
@@ -99,6 +103,7 @@ const {
   addAccountPasskey,
   bindHomeUnlock,
   recoveryImportIncompleteMessage,
+  profileReadinessActionTarget,
   showHomeUnlock,
 } = await import("./shell-auth.js");
 
@@ -113,7 +118,7 @@ async function signInOnLockFace() {
   element("#home-unlock-person").click();
   await settle();
   assert.equal(faceStatus.hidden, false, "the failure is visible on the lock face");
-  assert.doesNotMatch(faceStatus.textContent, /\d{3}|request failed|enrollment|credential|Error/i);
+  assert.doesNotMatch(faceStatus.textContent.replace(/\b\d+ seconds\b/g, ""), /\d{3}|request failed|enrollment|credential|Error/i);
   return faceStatus.textContent;
 }
 
@@ -139,12 +144,17 @@ test("a cancelled passkey prompt says so and how to retry", async () => {
 
 test("a busy or unreachable Home is named, not shown as a status code", async () => {
   routes["/api/auth/passkey/authenticate/begin"] = () => ({ status: 429, body: "Passkey sign-in is busy." });
-  assert.equal(await signInOnLockFace(), "Sign-in is busy right now. Wait a minute, then try again.");
+  assert.equal(await signInOnLockFace(), "Sign-in is busy. Try again in 300 seconds.");
   delete routes["/api/auth/passkey/authenticate/begin"];
   assert.equal(
     await signInOnLockFace(),
     "Home is not responding. Check that ElastOS is running, then try again.",
   );
+});
+
+test("passkey sign-in shows the server wait rounded up to whole seconds", async () => {
+  routes["/api/auth/passkey/authenticate/begin"] = () => ({status:429,retryAfter:"181",body:"Busy"});
+  assert.equal(await signInOnLockFace(), "Sign-in is busy. Try again in 181 seconds.");
 });
 
 test("adding a passkey takes a fresh approval first and carries the System launch", async () => {
@@ -164,7 +174,7 @@ test("adding a passkey takes a fresh approval first and carries the System launc
     body: {
       schema: "elastos.auth.passkey.add.begin/v1",
       ceremony_id: "add-1",
-      options: { publicKey: { challenge: "AA", user: { id: "AQ", name: "x", displayName: "x" } } },
+      options: { publicKey: { challenge: "AA", user: { id: "AQ", name: "Anders · ElastOS Home (localhost:8090)", displayName: "Anders · ElastOS Home (localhost:8090)" } } },
     },
   });
   routes["/api/auth/passkey/add/complete"] = () => ({
@@ -172,7 +182,16 @@ test("adding a passkey takes a fresh approval first and carries the System launc
   });
   credentials = {
     get: async () => { calls.push("approve"); return fakeCredential(); },
-    create: async () => { calls.push("create"); return fakeCredential(); },
+    create: async ({ publicKey }) => {
+      assert.equal(publicKey.user.name, "Anders · ElastOS Home (localhost:8090)");
+      assert.equal(publicKey.user.displayName, publicKey.user.name);
+      assert.deepEqual(new Uint8Array(publicKey.user.id), new Uint8Array([1]));
+      calls.push("create");
+      const credential = fakeCredential();
+      credential.authenticatorAttachment = "cross-platform";
+      credential.response.getTransports = () => ["hybrid", "internal"];
+      return credential;
+    },
   };
   assert.deepEqual(await addAccountPasskey("system-launch"), { role: "admin" });
   assert.deepEqual(calls, ["approve", "create"]);
@@ -182,6 +201,8 @@ test("adding a passkey takes a fresh approval first and carries the System launc
   assert.equal(byUrl["/api/auth/passkey/add/begin"].step_up_token, "fresh-approval");
   assert.equal(byUrl["/api/auth/passkey/add/begin"].app_token, "system-launch");
   assert.equal(byUrl["/api/auth/passkey/add/complete"].ceremony_id, "add-1");
+  assert.equal(byUrl["/api/auth/passkey/add/complete"].response.authenticatorAttachment, "cross-platform");
+  assert.deepEqual(byUrl["/api/auth/passkey/add/complete"].response.response.transports, ["hybrid", "internal"]);
   assert.equal(byUrl["/api/auth/passkey/add/complete"].app_token, "system-launch");
 });
 
@@ -220,4 +241,81 @@ test("recovery says it worked when only the Home's recovery record is missing", 
   }
   assert.match(recoveryImportIncompleteMessage(imported("complete", "absent", "complete")),
     /has no signed Profile or name/);
+});
+
+
+test("first-account and guest creation preserve Runtime's passkey label and user id", async () => {
+  for (const guest of [false, true]) {
+    routes["/api/auth/passkey/status"] = () => ({ body: { registered: guest, guest_registration_enabled: guest } });
+    const storage = new Map();
+    window.sessionStorage = {
+      getItem: (key) => storage.get(key) || null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: (key) => storage.delete(key),
+    };
+    await showHomeUnlock(() => {});
+    if (guest) element("#home-unlock-create").click();
+    element("#home-unlock-name").value = "Anders";
+    const label = "Anders · ElastOS Home (localhost:61180)";
+    routes["/api/auth/passkey/register/begin"] = () => ({ body: {
+      schema: "elastos.auth.passkey.register.begin/v1", ceremony_id: "named-create",
+      options: { publicKey: { challenge: "AA", user: { id: "AQ", name: label, displayName: label } } },
+    } });
+    let created;
+    credentials = { create: async ({ publicKey }) => { created = publicKey.user; return null; } };
+    element("#home-unlock-primary").click();
+    await settle();
+    assert.equal(created?.name, label, `guest=${guest}`);
+    assert.equal(created.displayName, label);
+    assert.deepEqual(new Uint8Array(created.id), new Uint8Array([1]));
+  }
+});
+
+test("owner recovery preserves Runtime's passkey label and user id", async () => {
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
+  window.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  await showHomeUnlock(() => {});
+  element("#home-recover-owner").click();
+  element("#home-owner-recovery-code").value = "fixture-code";
+  const kit = JSON.stringify({ schema: "elastos.full-recovery-bundle/v1", people_identity: { profile_authority_bundle: {} } });
+  element("#home-recovery-file").files = [{ size: kit.length, text: async () => kit }];
+  await element("#home-recovery-file").listeners.get("change")();
+  const label = "Account recovery · ElastOS Home (localhost:61180)";
+  routes["/api/auth/owner-recovery/begin"] = () => ({ body: {
+    schema: "elastos.auth.passkey.register.begin/v1", ceremony_id: "named-recovery",
+    options: { publicKey: { challenge: "AA", user: { id: "AQ", name: label, displayName: label } } },
+  } });
+  let created;
+  credentials = { create: async ({ publicKey }) => { created = publicKey.user; return null; } };
+  element("#home-unlock-primary").click();
+  await settle();
+  assert.equal(created?.name, label);
+  assert.equal(created.displayName, label);
+  assert.deepEqual(new Uint8Array(created.id), new Uint8Array([1]));
+});
+test("wallet sign-in opens the account when the contract result has no enrollment metadata", () => {
+  const response = {app_token:"home", session_id:"session", principal_id:"principal:alex", proof_binding_id:"wallet:one"};
+  assert.equal(profileReadinessActionTarget(response, {walletSignin:true}), "");
+  assert.equal(profileReadinessActionTarget({}), "system", "passkey enrollment keeps its Profile check");
+  assert.equal(profileReadinessActionTarget({...response, profile_readiness:{schema:"elastos.profile.readiness/v1",status:"setup_required"}}, {walletSignin:true}), "system", "explicit Runtime readiness still owns setup");
+  assert.equal(profileReadinessActionTarget({...response, profile_readiness:{schema:"elastos.profile.readiness/v1",status:"ready"}}, {walletSignin:true}), "");
+});
+
+test("Home has one Sign in entry and offers choices in its sign-in sheet", async () => {
+  const {readFile} = await import("node:fs/promises");
+  const markup = await readFile(new URL("./index.html", import.meta.url), "utf8");
+  assert.doesNotMatch(markup, /Other options|data-home-signin-options/);
+  routes["/api/auth/passkey/status"] = () => ({body:{registered:true,wallet_signin_available:true,wallet_signin_connectors:["wallet-metamask"]}});
+  await showHomeUnlock(() => {});
+  assert.equal(element("#home-unlock-person").disabled, false);
+  routes["/api/auth/passkey/status"] = () => ({body:{registered:true}});
+});
+
+test("opening Home keeps wallet identities out of browser storage", async () => {
+ const values=new Map();
+ globalThis.localStorage={getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)};
+ try {
+  routes['/api/auth/passkey/status']=()=>({body:{registered:true}});
+  await showHomeUnlock(()=>{});assert.deepEqual([...values.keys()],[]);
+ } finally {delete globalThis.localStorage;}
 });

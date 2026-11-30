@@ -1,3 +1,4 @@
+    const WALLET_REQUEST_UNAVAILABLE = "This request is unavailable. Go back to the app and start a new request.";
     const INBOX_SAFETY_REFRESH_MS = 5 * 60 * 1000;
     const launchParams = new URLSearchParams(window.location.search);
     const homeParentOrigin = launchParams.get("home_origin") || "";
@@ -12,6 +13,12 @@
       filter: "all",
       requestedSelectionId: requestedNotificationId.trim(),
       selectedId: requestedNotificationId.trim(),
+      walletconnectInternet: null,
+      walletSession: false,
+      readGeneration: 0,
+      walletAcknowledgement: null,
+      focusWalletAcknowledgement: false,
+      walletDecisions: new Set(),
     };
 
     const elements = {
@@ -72,6 +79,7 @@
             const payload = await api("/api/apps/inbox/summary");
             if (current() && !elements.refresh.disabled) {
               state.entries = inboxEntries(payload);
+              state.walletSession = payload.wallet_session === true;
               state.requestedSelectionId = data.query.notification_id;
               state.selectedId = "";
               setFilter("all");
@@ -114,6 +122,20 @@
     }
 
     function inboxEntryText(entry, field, fallback) {
+      if (isCustodyRequest(entry)) {
+        const request = custodyStepUpRequest(entry);
+        if (!request) return field === "title" ? "Custody request" : fallback;
+        if (field === "title") {
+          return entry.kind === "custody_node_approving" || entry.kind === "custody_node_resumable"
+            ? `Finish approving ${request.owner_name}'s custody request`
+            : entry.kind === "custody_node_incomplete"
+            ? `Approving ${request.owner_name}'s custody request could not finish`
+            : entry.kind === "custody_node_taken"
+            ? `${request.owner_name}'s custody request can no longer be approved`
+            : request.owner_name + " asks this Home to hold custody";
+        }
+        return `${request.term_days} days, run by ${request.run_by} in ${request.location}`;
+      }
       const text = String(entry[field] || "").trim();
       if (entry.kind === "browser_internet_decision" && field === "body") {
         const date = new Date(entry.created_at * 1000).toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"});
@@ -242,11 +264,187 @@
       const response = await fetch(path, request);
       if (!response.ok) {
         const text = await response.text();
-        const error = new Error(publicInboxText(text, "Inbox could not complete the request."));
+        let conflict = false;
+        try {
+          const body = JSON.parse(text);
+          conflict = response.status === 409 && body.schema === "elastos.home.wallet-connector.effect.error/v1"
+            && body.code === "conflict" && Object.keys(body).length === 2;
+        } catch (_) {}
+        if (conflict) {
+          const error = new Error("Refresh Inbox and review the current request before trying again.");
+          error.status = 409;
+          try { await loadInbox(); } catch (_) {}
+          throw error;
+        }
+        const { code, detail } = refusal(text);
+        const error = new Error(code
+          ? refusalText(code, detail)
+          : publicInboxText(text, "Inbox could not complete the request."));
         error.status = response.status;
+        error.code = code;
         throw error;
       }
       return response.json();
+    }
+
+    // A custody refusal answers {code, detail}; Inbox shows its own words for
+    // the code and never the Runtime's detail, which may only pick the words.
+    function refusal(text) {
+      try {
+        const body = JSON.parse(text);
+        if (body && typeof body === "object" && typeof body.code === "string"
+          && /^[a-z_]{1,32}$/.test(body.code)) {
+          return { code: body.code, detail: typeof body.detail === "string" ? body.detail : "" };
+        }
+      } catch (_error) {
+      }
+      return { code: "", detail: "" };
+    }
+
+    function refusalText(code, detail) {
+      switch (code) {
+        case "changed":
+          return "This request changed after it was shown. Review it again, then approve.";
+        case "expired":
+          return "This request has expired. Its owner can send it again.";
+        case "not_pending":
+          return detail === "approving"
+            ? "This request is being approved. Finish approving it."
+            : "This request was already decided.";
+        case "messages_not_enabled":
+          return "Enable custody messages in Custody before approving.";
+        case "not_contact":
+          return "This owner is no longer one of your contacts.";
+        case "unknown_request":
+          return "This request is no longer available.";
+        case "already_serving":
+          return "This Home already serves another owner. Decline this request.";
+        case "not_offering":
+          return "This Home is not offering custody. Turn on Offer custody in Custody first.";
+        case "not_admin":
+          return "Only this Home's admin can decide custody requests.";
+        case "too_many_requests":
+          return "Too many custody requests are waiting. Decide some, then try again.";
+        case "provision_failed":
+          return detail === "custody_state_incomplete"
+            ? "This Home's custody setup did not finish and needs repair. Decline this request."
+            : "This Home could not be set up as a custody node. Try again.";
+        case "card_refused":
+          return "This Home could not be set up as a custody node. Try again.";
+        case "no_address":
+          return "This Home is not reachable on its network yet. Try again in a moment.";
+        case "messages_unavailable":
+          return "Custody messages are not available on this Home.";
+        case "no_profile":
+          return "Save your Profile before deciding custody requests.";
+        case "unavailable":
+          return "This Home could not read its custody setup. Try again later.";
+        case "protected_content_off":
+          return "Turn on protected content for this Home before approving.";
+        case "withdrawal_in_progress":
+          return "Metadata sharing is still stopping. Try again when it has stopped.";
+        case "public_metadata_off":
+          return "Metadata sharing is not offered on this Home.";
+        default:
+          return "Inbox action could not be completed.";
+      }
+    }
+
+    // A request whose approval began and did not finish stays, past its
+    // expiry too: until it is approved again, or, when this Home's custody
+    // state was left incomplete, until it is declined.
+    // An approval that began and set nothing up yet can still be declined.
+    const CUSTODY_REQUEST_KINDS = [
+      "custody_node_request", "custody_node_approving", "custody_node_resumable",
+      "custody_node_incomplete", "custody_node_taken",
+    ];
+    // Approving began and can no longer finish: setup stopped part way, or
+    // this Home serves another owner now. Only Decline settles these.
+    const CUSTODY_DECLINE_ONLY_KINDS = ["custody_node_incomplete", "custody_node_taken"];
+
+    function isCustodyRequest(entry) {
+      return Boolean(entry) && CUSTODY_REQUEST_KINDS.includes(entry.kind);
+    }
+
+    function custodyDeclineOnly(entry) {
+      return CUSTODY_DECLINE_ONLY_KINDS.includes(entry.kind);
+    }
+
+    function custodyApprovalBegan(entry) {
+      return entry.kind === "custody_node_approving" || entry.kind === "custody_node_resumable"
+        || custodyDeclineOnly(entry);
+    }
+
+    const CUSTODY_REQUEST_FIELDS = [
+      "request_id", "request_sha256", "owner_name", "owner_home",
+      "term_days", "run_by", "location", "expires_at",
+    ];
+
+    // The exact request the admin's passkey approves, as the Runtime rebuilt
+    // it from its own record. The card shows these fields and nothing else,
+    // so an entry without a well-formed one offers no approval.
+    function custodyStepUpRequest(entry) {
+      const request = entry && entry.step_up_request;
+      if (!request || typeof request !== "object" || Array.isArray(request)
+        || !hasExactKeys(request, CUSTODY_REQUEST_FIELDS)
+        || typeof request.request_id !== "string" || !/^[0-9a-f]{32}$/.test(request.request_id)
+        || !Number.isSafeInteger(request.term_days) || request.term_days <= 0
+        || !Number.isSafeInteger(request.expires_at) || request.expires_at <= 0
+        || ["request_sha256", "owner_name", "owner_home", "run_by", "location"]
+          .some((field) => typeof request[field] !== "string" || !request[field].trim())
+        || entry.action_ref?.action_id !== (custodyDeclineOnly(entry)
+          ? "custody-decline-request:" : "custody-approve-request:") + request.request_id) {
+        return null;
+      }
+      return request;
+    }
+
+    function custodyExpiry(request) {
+      return new Intl.DateTimeFormat([], { dateStyle: "medium", timeStyle: "short" })
+        .format(new Date(request.expires_at * 1000));
+    }
+
+    // OPEN-LOOP F1 (ADV-14), MEMBER-COPIES: approving is one consent to the
+    // three duties of a pool node, so every card that offers Approve names them.
+    const CUSTODY_NODE_DUTIES = "This Home will hold a key share, keep a copy of this pool's files and serve them to other Homes.";
+
+    // An approval that began is past its request's expiry by design, so its
+    // card does not show that date.
+    function createCustodyFacts(request, showExpiry, approvable) {
+      const list = document.createElement("div");
+      list.className = "entry-facts";
+      if (approvable) {
+        const duties = document.createElement("p");
+        duties.className = "entry-fact-note";
+        duties.textContent = CUSTODY_NODE_DUTIES;
+        list.append(duties);
+      }
+      const fact = (label, value) => {
+        const row = document.createElement("div");
+        row.className = "entry-fact";
+        const name = document.createElement("span");
+        name.className = "entry-fact-label";
+        name.textContent = label;
+        const text = document.createElement("span");
+        text.className = "entry-fact-value";
+        text.textContent = value;
+        row.append(name, text);
+        return row;
+      };
+      const details = document.createElement("details");
+      details.className = "entry-fact-details";
+      const summary = document.createElement("summary");
+      summary.textContent = "Details";
+      details.append(summary, fact("Owner's Home: ", request.owner_home));
+      list.append(
+        fact("Owner: ", request.owner_name),
+        fact("Term: ", request.term_days + " days"),
+        fact("Run by: ", request.run_by),
+        fact("Location: ", request.location),
+        ...(showExpiry ? [fact("Expires: ", custodyExpiry(request))] : []),
+        details,
+      );
+      return list;
     }
 
     async function requestPasskeyStepUp(operation, request) {
@@ -287,9 +485,24 @@
             resolve(stepUpToken);
             return;
           }
-          reject(new Error(typeof result.error === "string" && result.error.trim()
-            ? result.error.trim()
-            : "Passkey verification failed."));
+          const message = typeof result.error === "string" && result.error.trim()
+            ? result.error.trim() : "Passkey verification failed.";
+          let conflict = false;
+          if (["walletconnect.internet.grant", "walletconnect.internet.revoke"].includes(operation)
+            && /^request failed: 409\b/.test(message)) {
+            try {
+              const body = JSON.parse(message.slice(message.indexOf("{")));
+              conflict = Object.keys(body).length === 2
+                && body.schema === "elastos.home.wallet-connector.effect.error/v1" && body.code === "conflict";
+            } catch (_) {}
+          }
+          if (conflict) {
+            const error = new Error("Refresh Inbox and review the current request before trying again.");
+            error.status = 409;
+            loadInbox().catch(() => {}).finally(() => reject(error));
+            return;
+          }
+          reject(new Error(message));
         };
         window.addEventListener("message", onResult);
         window.top.postMessage({
@@ -310,6 +523,16 @@
     }
 
     async function inboxAction(actionId, fields = {}) {
+      const positive = [
+        "community-presence-always:", "community-presence-open:",
+        "contact-accept-request:", "room-approve-request:",
+        "capability-approve-request:", "service-approve-request:",
+        "model-egress-approve:", "hosted-http-approve:",
+      ].some(prefix => actionId.startsWith(prefix)) || actionId === "wallet-price-http-approve:coingecko";
+      if (state.walletSession && positive) {
+        const stepUpToken = await requestPasskeyStepUp("inbox.approve", { action_id: actionId });
+        fields = { ...fields, step_up_token: stepUpToken };
+      }
       return api("/api/apps/inbox/actions", {
         method: "POST",
         body: JSON.stringify(Object.assign({ action_id: actionId }, fields)),
@@ -317,8 +540,17 @@
     }
 
     async function loadInbox() {
+      const generation = ++state.readGeneration;
       const payload = await api("/api/apps/inbox/summary");
-      state.entries = inboxEntries(payload);
+      const entries = inboxEntries(payload);
+      let permission = null;
+      if (entries.some(e => e.kind === "walletconnect_internet_request" || e.kind === "walletconnect_internet_decision")) {
+        try { permission = await api("/api/apps/wallet-walletconnect/internet"); } catch (_) {}
+      }
+      if (generation !== state.readGeneration) return;
+      state.entries = entries;
+      state.walletSession = payload.wallet_session === true;
+      state.walletconnectInternet = permission;
       renderInbox();
       markVisibleRead();
       notifyHome();
@@ -350,7 +582,8 @@
           action_ref: actionId ? { app: "inbox", action_id: actionId } : null,
         });
       }
-      return entries.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+      return entries.filter(entry => !state.walletDecisions.has(entry.id))
+        .sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
     }
 
     function requestInboxRefresh() {
@@ -376,6 +609,8 @@
     }
 
     function setFilter(filter) {
+      state.walletAcknowledgement = null;
+      state.focusWalletAcknowledgement = false;
       state.filter = filter === "review" ? "review" : "all";
       for (const button of elements.filterButtons) {
         const active = button.dataset.filter === state.filter;
@@ -387,7 +622,7 @@
     }
 
     function pendingRequestEntries() {
-      return state.entries.filter((entry) => entry && entry.kind !== "service_access_grant" && entry.kind !== "hosted_route_history" && entry.kind !== "browser_internet_decision");
+      return state.entries.filter((entry) => entry && entry.kind !== "home_update_available" && entry.kind !== "walletconnect_internet_decision" && entry.kind !== "service_access_grant" && entry.kind !== "hosted_route_history" && entry.kind !== "browser_internet_decision");
     }
 
     function renderInbox() {
@@ -408,12 +643,16 @@
           ? state.requestedSelectionId
           : requestedSelectionMissing
           ? ""
-          : entries.length ? entryId(entries[0]) : "";
+          : state.walletAcknowledgement ? "" : entries.length ? entryId(entries[0]) : "";
       }
       elements.entryRows.replaceChildren();
       if (presentation === "rail") {
         for (const entry of entries) {
           elements.entryRows.appendChild(createRailCard(entry));
+        }
+        if (state.walletAcknowledgement) {
+          elements.entryRows.appendChild(createRailCard(state.walletAcknowledgement));
+          focusWalletAcknowledgement(elements.entryRows);
         }
         elements.entryDetail.replaceChildren();
       } else {
@@ -421,18 +660,19 @@
           elements.entryRows.appendChild(createRow(entry));
         }
         renderDetail(
-          entries.find((entry) => entryId(entry) === state.selectedId) || null,
+          entries.find((entry) => entryId(entry) === state.selectedId) || state.walletAcknowledgement,
           requestedSelectionMissing,
         );
       }
-      const empty = entries.length === 0;
+      const empty = entries.length === 0 && !state.walletAcknowledgement;
       elements.emptyState.classList.toggle("hidden", !empty);
       elements.entrySplit.classList.toggle("hidden", empty);
       elements.emptyTitle.textContent =
         state.filter === "review" && state.entries.length !== 0
           ? "No requests need review"
           : "No requests";
-      setStatus(pendingCount === 0 ? "" : `${pendingCount} pending.`);
+      setStatus(requestedSelectionMissing && state.requestedSelectionId.startsWith("wallet-approval-request:")
+        ? WALLET_REQUEST_UNAVAILABLE : pendingCount === 0 ? "" : `${pendingCount} pending.`);
       notifyRailChrome();
     }
 
@@ -456,7 +696,7 @@
       title.textContent = inboxEntryText(entry, "title", "Request");
       const time = document.createElement("span");
       time.className = "entry-row-time";
-      time.textContent = entry.created_at ? formatInboxTime(entry.created_at) : "";
+      time.textContent = entry.created_at ? formatInboxTime(entry.created_at, entry.kind) : "";
       top.append(title, time);
 
       const snippet = document.createElement("span");
@@ -466,6 +706,8 @@
       row.append(top, snippet);
       row.addEventListener("click", () => {
         state.requestedSelectionId = "";
+        state.walletAcknowledgement = null;
+        state.focusWalletAcknowledgement = false;
         state.selectedId = entryId(entry);
         renderInbox();
       });
@@ -486,7 +728,7 @@
       title.textContent = inboxEntryText(entry, "title", "Request");
       const time = document.createElement("span");
       time.className = "entry-row-time";
-      time.textContent = entry.created_at ? formatInboxTime(entry.created_at) : "";
+      time.textContent = entry.created_at ? formatInboxTime(entry.created_at, entry.kind) : "";
       top.append(title, time);
 
       const snippet = document.createElement("span");
@@ -498,39 +740,174 @@
       fillEntryActions(actions, entry);
 
       card.append(top, snippet, actions);
+      const site = walletRequestSite(entry);
+      if (site) card.insertBefore(site, actions);
       return card;
     }
 
-    function confirmBrowserInternetOff() {
-      const dialog = document.querySelector("#browser-internet-confirm");
+    // META-PUBLIC A4: one Runtime-built card per public metadata state. Agree
+    // asks the Home's passkey over exactly the request the card shows; Stop
+    // sharing asks to confirm and needs no passkey; Try again repeats Stop.
+    const PUBLIC_METADATA_KINDS = [
+      "public_metadata_consent", "public_metadata_sharing", "public_metadata_paused",
+      "public_metadata_stopping", "public_metadata_unreadable",
+    ];
+    const PUBLIC_METADATA_ENABLE = "public-metadata-enable";
+    const PUBLIC_METADATA_STOP = "public-metadata-stop";
+
+    function publicMetadataStepUpRequest(entry) {
+      const request = entry && entry.step_up_request;
+      if (entry?.passkey_approval !== true
+        || entry.action_ref?.action_id !== PUBLIC_METADATA_ENABLE
+        || !request || typeof request !== "object" || Array.isArray(request)
+        || !hasExactKeys(request, ["wording_version", "wording_sha256"])
+        || !Number.isInteger(request.wording_version)
+        || typeof request.wording_sha256 !== "string"
+        || !/^[0-9a-f]{64}$/.test(request.wording_sha256)) {
+        return null;
+      }
+      return request;
+    }
+
+    async function agreePublicMetadata(button, request) {
+      setButtonsDisabled(true);
+      button.disabled = true;
+      setStatus("Confirm with your passkey to turn on metadata sharing.");
+      try {
+        // The passkey signs exactly the object the card shows, and the
+        // Runtime compares it with its own request before spending it.
+        const stepUpToken = await requestPasskeyStepUp("creator.public_ipfs.enable", request);
+        const outcome = await inboxAction(PUBLIC_METADATA_ENABLE, {
+          step_up_token: stepUpToken,
+          step_up_request: request,
+        });
+        await loadInbox();
+        notifyHome();
+        elements.statusText.textContent = typeof outcome?.message === "string" && outcome.message.trim()
+          ? outcome.message.trim() : "Metadata sharing is on.";
+      } catch (error) {
+        if (error && error.code) {
+          await loadInbox().catch(() => {});
+        }
+        throw error;
+      } finally {
+        setButtonsDisabled(false);
+      }
+    }
+
+    function confirmPublicMetadataStop() {
+      const dialog = document.querySelector("#public-metadata-confirm");
       return new Promise(resolve => {
+        dialog.addEventListener("close", () => resolve(dialog.returnValue === "stop"), {once:true});
+        dialog.showModal();dialog.querySelector('[value="cancel"]').focus();
+      });
+    }
+
+    function fillPublicMetadataActions(actions, entry) {
+      const actionId = entry.action_ref && entry.action_ref.action_id;
+      if (entry.kind === "public_metadata_consent") {
+        const request = publicMetadataStepUpRequest(entry);
+        if (request) {
+          actions.appendChild(createButton("Agree", (button) => agreePublicMetadata(button, request), "primary"));
+        }
+        return;
+      }
+      if (actionId !== PUBLIC_METADATA_STOP) {
+        return;
+      }
+      if (entry.kind === "public_metadata_stopping") {
+        actions.appendChild(createActionButton("Try again", PUBLIC_METADATA_STOP, "primary"));
+        return;
+      }
+      actions.appendChild(createButton("Stop sharing", async () => {
+        if (!await confirmPublicMetadataStop()) return;
+        await runAction(PUBLIC_METADATA_STOP);
+        notifyHome();
+      }, "danger"));
+    }
+
+    function confirmInternetOff(service = "browser") {
+      const dialog = document.querySelector(`#${service}-internet-confirm`);
+      return new Promise(resolve => {
+        dialog.returnValue = "cancel";
         dialog.addEventListener("close", () => resolve(dialog.returnValue === "off"), {once:true});
         dialog.showModal();dialog.querySelector('[value="cancel"]').focus();
       });
     }
 
-    async function allowBrowserInternet(actionId) {
+    async function allowInternet(actionId, service = "browser") {
+      const walletconnect = service === "walletconnect";
+      const path = walletconnect ? "/api/apps/wallet-walletconnect/internet" : "/api/apps/browser/internet";
       setButtonsDisabled(true);
       try {
-        const current = actionId ? await api("/api/apps/browser/internet")
-          : await api("/api/apps/browser/internet", {method:"POST",body:JSON.stringify({action:"request"})});
-        const expected = "browser-internet-allow:" + current.request?.request_id;
+        const current = actionId ? await api(path)
+          : await api(path, {method:"POST",body:JSON.stringify({action:"request"})});
+        const expected = `${service}-internet-allow:` + (walletconnect ? current.request?.id : current.request?.request_id);
         if (current.status !== "requested" || (actionId && actionId !== expected)) {
-          throw new Error("This request has changed. Refresh Inbox and review the current request.");
+          await loadInbox();
+          throw new Error("Refresh Inbox and review the current request before trying again.");
         }
-        const stepUpToken = await requestPasskeyStepUp("browser.internet.grant", current.request);
+        const stepUpToken = await requestPasskeyStepUp(`${service}.internet.grant`, current.request);
         await inboxAction(expected, {step_up_token:stepUpToken});
-        setStatus("Browser can open websites.");await loadInbox();notifyHome();
-        window.top.postMessage({type:"home:focus-browser",homeToken:state.homeToken},homeParentOrigin);
+        if (!walletconnect) setStatus("Browser can open websites.");
+        await loadInbox();notifyHome();
+        window.top.postMessage(walletconnect
+          ? {type:"home:open-target",homeToken:state.homeToken,target:"wallet-walletconnect",query:{}}
+          : {type:"home:focus-browser",homeToken:state.homeToken,requestId:current.request.request_id},homeParentOrigin);
       } finally {setButtonsDisabled(false);}
     }
 
     function fillEntryActions(actions, entry) {
+      if (entry.localAcknowledgement) {
+        const result = document.createElement("p");
+        result.textContent = entry.localAcknowledgement;
+        result.setAttribute("role", "status");
+        result.setAttribute("tabindex", "-1");
+        actions.appendChild(result);
+        return;
+      }
       const actionId = entry.action_ref && entry.action_ref.action_id;
+      if (PUBLIC_METADATA_KINDS.includes(entry.kind)) {
+        fillPublicMetadataActions(actions, entry);
+        return;
+      }
+      if (entry.kind === "home_update_available") {
+        actions.appendChild(createButton("Open System", () => openSource("system", { settings: "about", focus: "update" })));
+        actions.appendChild(createActionButton("Dismiss", "notification-dismiss:" + entry.id));
+        return;
+      }
+      if (entry.kind === "walletconnect_internet_request" || entry.kind === "walletconnect_internet_decision") {
+        const path = "/api/apps/wallet-walletconnect/internet";
+        const turnOff = async () => {
+          if (!await confirmInternetOff("walletconnect")) return;
+          setButtonsDisabled(true);
+          try {
+            const current = await api(path);
+            const stepUpToken = current.status === "revoked" ? undefined : await requestPasskeyStepUp("walletconnect.internet.revoke", current.request);
+            await inboxAction(actionId, { step_up_token: stepUpToken });
+            await loadInbox(); notifyHome();
+          } catch (error) {
+            if (error.status !== 409) {
+              try { await loadInbox(); } catch (_) {}
+            }
+            throw error;
+          } finally { setButtonsDisabled(false); }
+        };
+        if (entry.kind === "walletconnect_internet_request" && actionId?.startsWith("walletconnect-internet-allow:")) {
+          actions.appendChild(createActionButton("Don't allow", actionId.replace("-allow:", "-deny:")));
+          actions.appendChild(createButton("Allow", () => allowInternet(actionId, "walletconnect"), "primary"));
+        } else if (actionId?.startsWith("walletconnect-internet-turn-off:")) {
+          const cleaning = state.walletconnectInternet?.status === "revoked";
+          actions.appendChild(createButton(cleaning ? "Finish disconnecting" : "Turn off internet access", turnOff, "danger"));
+        } else if (entry.kind === "walletconnect_internet_decision") {
+          actions.appendChild(createButton("Allow", () => allowInternet(null, "walletconnect"), "primary"));
+        }
+        return;
+      }
       if (entry.kind === "browser_internet_decision") {
         if (actionId?.startsWith("browser-internet-turn-off:")) {
-          actions.appendChild(createButton("Turn Off", async () => {
-            if (!await confirmBrowserInternetOff()) return;
+          actions.appendChild(createButton("Turn off internet access", async () => {
+            if (!await confirmInternetOff()) return;
             setButtonsDisabled(true);
             try {
               const current = await api("/api/apps/browser/internet");
@@ -540,12 +917,14 @@
             } finally { setButtonsDisabled(false); }
           }, "danger"));
         } else if (actionId === "browser-internet-request") {
-          actions.appendChild(createButton("Allow", () => allowBrowserInternet(), "primary"));
+          actions.appendChild(createButton("Allow", () => allowInternet(), "primary"));
         }
         return;
       }
       // A request Inbox decides itself has no other app to open.
-      if (entry.kind !== "browser_internet_request" && typeof entry.source_app === "string" && entry.source_app.trim() && entry.source_app.trim() !== "inbox") {
+      if (entry.kind !== "browser_internet_request"
+        && !(entry.kind === "wallet_approval_request" && actionId?.startsWith("wallet-review-request:"))
+        && typeof entry.source_app === "string" && entry.source_app.trim() && entry.source_app.trim() !== "inbox") {
         // A direct-message notice opens its own conversation in Chat.
         const query = typeof actionId === "string" && actionId.startsWith("chat-open-direct:")
           ? { conversation_id: actionId.slice("chat-open-direct:".length) } : {};
@@ -553,8 +932,8 @@
       }
 
       if (typeof actionId === "string" && actionId.startsWith("browser-internet-allow:")) {
-        actions.appendChild(createActionButton("Don't Allow", actionId.replace("browser-internet-allow:", "browser-internet-deny:")));
-        actions.appendChild(createButton("Allow", () => allowBrowserInternet(actionId), "primary"));
+        actions.appendChild(createActionButton("Don't allow", actionId.replace("browser-internet-allow:", "browser-internet-deny:")));
+        actions.appendChild(createButton("Allow", () => allowInternet(actionId), "primary"));
       } else if (typeof actionId === "string" && actionId.startsWith("room-approve-request:")) {
         actions.appendChild(createActionButton("Approve", actionId, "primary"));
         actions.appendChild(createActionButton("Deny", "room-deny-request:" + actionId.slice("room-approve-request:".length), "danger"));
@@ -568,12 +947,30 @@
         actions.appendChild(createActionButton("Revoke access", actionId, "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("wallet-approve-request:")) {
         const requestId = actionId.slice("wallet-approve-request:".length);
-        actions.appendChild(createButton("Approve", (button) => approveWalletRequest(button, requestId), "primary"));
-        actions.appendChild(createButton("Review in Wallet", () => openSource("wallet", { wallet_request: requestId })));
+        // Inbox signs only with a built-in wallet, after a passkey. Any other
+        // account, such as an external wallet, is approved in Wallet.
+        const passkeyApproval = entry.passkey_approval === true;
+        if (passkeyApproval) {
+          actions.appendChild(createButton("Approve", (button) => approveWalletRequest(button, requestId), "primary"));
+        }
+        actions.appendChild(createButton("Review in Wallet", () => openSource("wallet", { wallet_request: requestId }), passkeyApproval ? undefined : "primary"));
         actions.appendChild(createActionButton("Reject", "wallet-reject-request:" + actionId.slice("wallet-approve-request:".length), "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("wallet-review-request:")) {
         const requestId = actionId.slice("wallet-review-request:".length);
         actions.appendChild(createButton("Review in Wallet", () => openSource("wallet", { wallet_request: requestId }), "primary"));
+      } else if (typeof actionId === "string" && actionId.startsWith("custody-approve-request:")) {
+        const requestId = actionId.slice("custody-approve-request:".length);
+        if (entry.passkey_approval === true && custodyStepUpRequest(entry)) {
+          actions.appendChild(createButton("Approve", (button) => approveCustodyRequest(button, entry), "primary"));
+        }
+        // Approving may already have set this Home up; it can only be finished.
+        if (entry.kind !== "custody_node_approving") {
+          actions.appendChild(createActionButton("Decline", "custody-decline-request:" + requestId, "danger"));
+        }
+      } else if (typeof actionId === "string" && actionId.startsWith("custody-decline-request:")
+        && custodyDeclineOnly(entry)) {
+        // Approving can no longer finish: only declining settles it.
+        actions.appendChild(createActionButton("Decline", actionId, "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("capability-approve-request:")) {
         actions.appendChild(createActionButton("Approve", actionId, "primary"));
         actions.appendChild(createActionButton("Deny", "capability-deny-request:" + actionId.slice("capability-approve-request:".length), "danger"));
@@ -583,9 +980,6 @@
         approveButton.dataset.actionId = actionId;
         actions.appendChild(approveButton);
         actions.appendChild(createButton("Deny", () => denyInspectRequest(requestId), "danger"));
-      } else if (typeof actionId === "string" && actionId.startsWith("wallet-price-http-approve:")) {
-        actions.appendChild(createActionButton("Approve", actionId, "primary"));
-        actions.appendChild(createActionButton("Reject", "wallet-price-http-deny:" + actionId.slice("wallet-price-http-approve:".length), "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("model-egress-approve:")) {
         actions.appendChild(createActionButton("Approve", actionId, "primary"));
         actions.appendChild(createActionButton("Deny", "model-egress-deny:" + actionId.slice("model-egress-approve:".length), "danger"));
@@ -601,9 +995,18 @@
         actions.appendChild(createActionButton("Only while Community is open", "community-presence-open:" + request));
         actions.appendChild(createActionButton("Later", "community-presence-later:" + request));
         actions.appendChild(createActionButton("Never", "community-presence-never:" + request, "danger"));
+      } else if (typeof actionId === "string" && actionId.includes("-http-approve:")) {
+        // Every request to let this Home talk to an outside service is the
+        // same decision, so it is matched by shape rather than by naming each
+        // one: "<what>-http-approve:<source>" always pairs with
+        // "<what>-http-deny:<source>". Naming them individually is why the
+        // creator's channel-list request arrived with nothing to press.
+        const denyId = actionId.replace("-http-approve:", "-http-deny:");
+        actions.appendChild(createActionButton("Approve", actionId, "primary"));
+        actions.appendChild(createActionButton("Reject", denyId, "danger"));
       }
 
-      if (entry.kind !== "browser_internet_request" && entry.kind !== "wallet_approval_request" && entry.kind !== "capability_request" && entry.kind !== "inspect_action_request" && entry.kind !== "external_http_request" && entry.kind !== "hosted_route_decision" && entry.kind !== "hosted_route_history" && entry.kind !== "contact_request" && entry.kind !== "service_access_request" && entry.kind !== "service_access_grant" && entry.kind !== "community_presence_request") {
+      if (entry.kind !== "browser_internet_request" && entry.kind !== "wallet_approval_request" && entry.kind !== "capability_request" && entry.kind !== "inspect_action_request" && entry.kind !== "external_http_request" && entry.kind !== "hosted_route_decision" && entry.kind !== "hosted_route_history" && entry.kind !== "contact_request" && entry.kind !== "service_access_request" && entry.kind !== "service_access_grant" && entry.kind !== "community_presence_request" && !isCustodyRequest(entry)) {
         actions.appendChild(createActionButton("Dismiss", "notification-dismiss:" + entry.id));
       }
     }
@@ -614,7 +1017,8 @@
         const placeholder = document.createElement("div");
         placeholder.className = "entry-detail-placeholder";
         placeholder.textContent = requestedSelectionMissing
-          ? "That request is no longer available. Select another request."
+          ? state.requestedSelectionId.startsWith("wallet-approval-request:")
+            ? WALLET_REQUEST_UNAVAILABLE : "That request is no longer available. Select another request."
           : "Select a request";
         elements.entryDetail.appendChild(placeholder);
         return;
@@ -643,11 +1047,14 @@
       time.className = "entry-time";
       if (entry.created_at) {
         time.dateTime = new Date(entry.created_at * 1000).toISOString();
-        time.textContent = formatInboxTime(entry.created_at);
+        time.textContent = formatInboxTime(entry.created_at, entry.kind);
       }
 
       const bodyText = inboxEntryText(entry, "body", "This request needs your review.");
-      const body = entry.kind === "hosted_route_decision" || entry.kind === "hosted_route_history"
+      const custodyRequest = isCustodyRequest(entry) ? custodyStepUpRequest(entry) : null;
+      const body = custodyRequest
+        ? createCustodyFacts(custodyRequest, !custodyApprovalBegan(entry), !custodyDeclineOnly(entry))
+        : entry.kind === "hosted_route_decision" || entry.kind === "hosted_route_history"
         ? createFactList(bodyText) : document.createElement("p");
       body.classList.add("entry-body");
       if (body.tagName === "P") body.textContent = bodyText;
@@ -656,6 +1063,35 @@
       actions.className = "entry-actions";
       fillEntryActions(actions, entry);
       elements.entryDetail.append(titleRow, time, body, actions);
+      const site = walletRequestSite(entry);
+      if (site) elements.entryDetail.insertBefore(site, actions);
+      if (entry.localAcknowledgement) {
+        focusWalletAcknowledgement(actions);
+      }
+    }
+
+    function focusWalletAcknowledgement(container) {
+      if (!state.focusWalletAcknowledgement) return;
+      state.focusWalletAcknowledgement = false;
+      const result = container.querySelector('[role="status"]');
+      result?.focus({ preventScroll: true });
+      result?.scrollIntoView({ block: "nearest" });
+    }
+
+    function walletRequestSite(entry) {
+      const origin = entry.requesting_origin;
+      if (entry.kind !== "wallet_approval_request" || entry.source_app !== "browser" || typeof origin !== "string" || origin.length > 512
+        || !/^https?:\/\/[!-~]+$/.test(origin) || /[\/?#@\\]/.test(origin.slice(origin.indexOf("//") + 2))) return null;
+      try { if (new URL(origin).origin !== origin) return null; } catch (_) { return null; }
+      const row = document.createElement("p");
+      const label = document.createElement("small");
+      label.textContent = "Site in Browser";
+      const value = document.createElement("span");
+      value.textContent = origin;
+      value.dir = "auto";
+      value.style.cssText = "display:block;unicode-bidi:isolate;overflow-wrap:anywhere";
+      row.append(label, value);
+      return row;
     }
 
     function createFactList(text) {
@@ -706,8 +1142,26 @@
     async function runAction(actionId) {
       setButtonsDisabled(true);
       try {
-        await inboxAction(actionId);
+        const outcome = await inboxAction(actionId);
+        if (actionId.startsWith("wallet-reject-request:")) {
+          const id = "wallet-approval-request:" + actionId.slice("wallet-reject-request:".length);
+          const entry = state.entries.find(e => e.id === id);
+          if (entry) {
+            const message = outcome.message?.startsWith("Request dismissed.")
+              ? "Request dismissed. This does not cancel the transaction in your wallet. Check your wallet before making a new request." : "Request rejected.";
+            state.walletAcknowledgement = { ...entry, read: true, severity: "info", action_ref: null, localAcknowledgement: message };
+            state.walletDecisions.add(id);
+            state.focusWalletAcknowledgement = true;
+            state.entries = state.entries.filter(e => e.id !== id);
+            state.selectedId = "";
+            state.requestedSelectionId = "";
+            renderInbox();
+          }
+        }
         await loadInbox();
+        if (actionId.startsWith("wallet-reject-request:") && !state.walletAcknowledgement) {
+          setStatus(outcome.message || "Request rejected.");
+        }
       } catch (error) {
         if (error && error.status === 503) {
           try {
@@ -739,6 +1193,38 @@
         setStatus("Request signed.");
         await loadInbox();
         notifyHome();
+      } finally {
+        setButtonsDisabled(false);
+      }
+    }
+
+    async function approveCustodyRequest(button, entry) {
+      const request = custodyStepUpRequest(entry);
+      if (!request) {
+        return;
+      }
+      setButtonsDisabled(true);
+      button.disabled = true;
+      setStatus("Confirm with your passkey to approve this custody request.");
+      try {
+        // The passkey signs exactly the object the card shows, and the
+        // Runtime compares it with its own record before spending it.
+        const stepUpToken = await requestPasskeyStepUp("custody.node_request.approve", request);
+        const outcome = await inboxAction("custody-approve-request:" + request.request_id, {
+          step_up_token: stepUpToken,
+          step_up_request: request,
+        });
+        await loadInbox();
+        notifyHome();
+        // Runtime's own copy; it names the owner, so it is shown as text.
+        elements.statusText.textContent = typeof outcome?.message === "string" && outcome.message.trim()
+          ? outcome.message.trim() : "Custody request approved.";
+      } catch (error) {
+        // A refused request shows as it now stands before the reason.
+        if (error && error.code) {
+          await loadInbox().catch(() => {});
+        }
+        throw error;
       } finally {
         setButtonsDisabled(false);
       }
@@ -888,8 +1374,9 @@
         .filter((entry) => entry && entry.id && !entry.read
           && entry.kind !== "wallet_approval_request"
           && entry.kind !== "browser_internet_request"
-          && entry.kind !== "contact_request" && entry.kind !== "service_access_request")
-        .map((entry) => entry.id);
+          && entry.kind !== "walletconnect_internet_request"
+          && entry.kind !== "contact_request" && entry.kind !== "service_access_request"
+          && !isCustodyRequest(entry))        .map((entry) => entry.id);
       if (unreadIds.length === 0) {
         return;
       }
@@ -907,7 +1394,11 @@
       });
     }
 
-    function formatInboxTime(createdAt) {
+    function formatInboxTime(createdAt, kind) {
+      if (kind === "home_update_available") {
+        return new Intl.DateTimeFormat([], { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+          .format(new Date(Number(createdAt) * 1000));
+      }
       const ageSeconds = Math.max(0, Math.floor(Date.now() / 1000) - Number(createdAt || 0));
       if (ageSeconds < 60) {
         return "just now";

@@ -35,6 +35,17 @@ use elastos_runtime::namespace::NamespaceStore;
 use elastos_runtime::provider::ProviderRegistry;
 use elastos_runtime::session::SessionRegistry;
 
+pub(crate) fn storage_router() -> Router<handlers::storage::ProviderStorageState> {
+    Router::new()
+        .route("/api/localhost", get(handlers::storage_get_root))
+        .route("/api/localhost/", get(handlers::storage_get_root))
+        .route("/api/localhost/*path", get(handlers::storage_get))
+        .route("/api/localhost/*path", put(handlers::storage_write))
+        .route("/api/localhost/*path", delete(handlers::storage_delete))
+        .route("/api/localhost/*path", head(handlers::storage_stat))
+        .route("/api/localhost/*path", post(handlers::storage_post))
+}
+
 /// Middleware that sets Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy headers.
 /// Required for SharedArrayBuffer (used by threaded WASM like mgba-wasm).
 async fn cross_origin_isolation(
@@ -221,7 +232,12 @@ pub async fn start_server_with_sessions(config: ServerConfig) -> anyhow::Result<
     };
 
     // Public routes (no auth required)
-    let public_routes = Router::new().route("/api/health", get(routes::health));
+    let public_routes = Router::new()
+        .route("/api/health", get(routes::health))
+        .merge(routes::community_status_router(
+            provider_registry.clone(),
+            session_registry.clone(),
+        ));
 
     // Attach endpoint — exchanges local secret for a session token.
     let attach_routes = if let Some(secret) = attach_secret {
@@ -378,14 +394,7 @@ pub async fn start_server_with_sessions(config: ServerConfig) -> anyhow::Result<
             capability_manager: Some(capability_manager.clone()),
         };
 
-        let storage_router = Router::new()
-            .route("/api/localhost", get(handlers::storage_get_root))
-            .route("/api/localhost/", get(handlers::storage_get_root))
-            .route("/api/localhost/*path", get(handlers::storage_get))
-            .route("/api/localhost/*path", put(handlers::storage_write))
-            .route("/api/localhost/*path", delete(handlers::storage_delete))
-            .route("/api/localhost/*path", head(handlers::storage_stat))
-            .route("/api/localhost/*path", post(handlers::storage_post))
+        let storage_router = storage_router()
             .layer(axum_middleware::from_fn_with_state(
                 api_state.clone(),
                 auth_middleware,
@@ -486,23 +495,6 @@ pub async fn start_server_with_sessions(config: ServerConfig) -> anyhow::Result<
         .merge(docs_routes)
         .merge(capsule_mgmt_routes)
         .layer(cors.clone());
-
-    // Add test endpoints in debug builds
-    #[cfg(debug_assertions)]
-    {
-        use crate::api::handlers::test_helpers::{create_test_session, TestState};
-
-        let test_state = TestState {
-            session_registry: session_registry.clone(),
-        };
-
-        let test_routes = Router::new()
-            .route("/api/test/create-session", post(create_test_session))
-            .with_state(test_state);
-
-        app = app.merge(test_routes);
-        tracing::info!("Test endpoints enabled (debug build)");
-    }
 
     app = attach_public_capsule_data(app, data_dir.as_deref());
 

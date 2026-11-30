@@ -41,6 +41,8 @@ TARGETS=(
   inbox/browser
   chat-room/browser
   library/browser
+  creator/browser
+  custody/browser
   marketplace/browser
   documents/browser
   archive-manager/browser
@@ -110,6 +112,52 @@ for target_dir in "${TARGETS[@]}"; do
   fi
 done
 
+# File sizes and transfer progress share one source in every consuming capsule.
+for target_dir in home/browser assistant/browser system/browser library/browser archive-manager/browser marketplace/browser browser/browser; do
+  assets=(byte-format.js)
+  case "$target_dir" in
+    assistant/browser|system/browser|library/browser|marketplace/browser) assets+=(transfer-progress.js transfer-progress.css) ;;
+  esac
+  for asset in "${assets[@]}"; do
+    source="capsules/_shared/$asset"
+    target="capsules/$target_dir/$asset"
+    if [[ "$MODE" == "--check" ]]; then
+      if ! cmp -s "$source" "$target"; then
+        echo "[vendor-ui] DRIFT: $target" >&2
+        FAILED=1
+      fi
+    else
+      cp "$source" "$target"
+    fi
+  done
+done
+
+# Connection windows and Home use the same pure presentation assets.
+for target_dir in wallet-metamask/browser wallet-unisat/browser wallet-walletconnect/browser home/browser; do
+  for asset in wallet-connection-loading.mjs wallet-connection-view.mjs wallet-connection-screens.mjs wallet-connection-view.css connection-wallet.png connection-walletconnect.png connection-metamask.png connection-unisat.png; do
+    if [[ "$target_dir" == "home/browser" && ( "$asset" == "wallet-connection-view.css" || "$asset" == "wallet-connection-loading.mjs" ) ]]; then continue; fi
+    if [[ "$MODE" == "--check" ]]; then
+      if ! cmp -s "capsules/_shared/$asset" "capsules/$target_dir/$asset"; then
+        echo "[vendor-ui] DRIFT: capsules/$target_dir/$asset" >&2
+        FAILED=1
+      fi
+    else
+      cp "capsules/_shared/$asset" "capsules/$target_dir/$asset"
+    fi
+  done
+done
+
+# Home mounts the same connection screens in a scoped dialog.
+signin_css="capsules/home/browser/wallet-signin-connection.css"
+if [[ "$MODE" == "--check" ]]; then
+  if ! { printf '@scope (.signin-dialog) {\n'; cat capsules/_shared/wallet-connection-view.css; printf '}\n'; } | cmp -s - "$signin_css"; then
+    echo "[vendor-ui] DRIFT: $signin_css" >&2
+    FAILED=1
+  fi
+else
+  { printf '@scope (.signin-dialog) {\n'; cat capsules/_shared/wallet-connection-view.css; printf '}\n'; } > "$signin_css"
+fi
+
 # Marketplace uses only the controller; its compact rows take Marketplace's own list styles.
 for model_target in marketplace/browser/model-management.js system/browser/model-management.js system/browser/model-management.css; do
   model_source="capsules/_shared/${model_target##*/}"
@@ -137,7 +185,7 @@ else
 fi
 
 # The phone push drawer ships only to capsules whose sidebar uses it.
-for target_dir in marketplace/browser documents/browser system/browser; do
+for target_dir in marketplace/browser documents/browser system/browser custody/browser; do
   drawer_target="capsules/$target_dir/elastos-drawer.js"
   if [[ "$MODE" == "--check" ]]; then
     if ! cmp -s capsules/_shared/elastos-drawer.js "$drawer_target"; then

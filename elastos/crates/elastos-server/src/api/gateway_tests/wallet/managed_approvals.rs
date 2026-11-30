@@ -22,6 +22,7 @@ async fn test_system_can_select_default_wallet_without_exposing_connector_author
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app = gateway_router(wallet_test_state_with_provider(dir.path(), provider).await);
 
@@ -72,10 +73,12 @@ async fn test_system_approves_managed_wallet_request_and_executes_signature() {
             "proof_type": "managed_evm",
             "payload_hash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "principal_id": authority.principal_id.clone(),
+            "session_id": authority.session_id.clone(),
             "created_at": 10,
             "expires_at": 20
         })]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let (state, wallet_provider) =
         wallet_test_state_with_recording_provider(dir.path(), provider).await;
@@ -168,10 +171,12 @@ async fn test_system_does_not_approve_external_wallet_request() {
             "connector_id": "wallet-metamask",
             "payload_hash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "principal_id": authority.principal_id.clone(),
+            "session_id": authority.session_id.clone(),
             "created_at": 10,
             "expires_at": 20
         })]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app = gateway_router(wallet_test_state_with_provider(dir.path(), provider).await);
 

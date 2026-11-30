@@ -560,7 +560,10 @@ APP_CAPSULES=(
     browser
     documents
     library
+    creator
+    custody
     elacity-player
+    elacity-reader
     marketplace
     archive-manager
     inbox
@@ -746,7 +749,7 @@ PY
 
 ensure_rust_target_installed() {
     local target="$1"
-    if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed 2>/dev/null | grep -qx "$target"; then
+    if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed 2>/dev/null | grep -x "$target" >/dev/null; then
         rustup target add "$target"
     fi
 }
@@ -1258,10 +1261,7 @@ for name in host_components:
 
 # These release providers can remain installed across source-home rebuilds.
 # Keep their prior pins only while the same installed binary still verifies.
-retained_providers = (
-    "operator-drive-adapter", "drm-provider", "rights-provider",
-    "key-provider", "decrypt-provider",
-)
+retained_providers = ("operator-drive-adapter",)
 for name in retained_providers:
     if name in host_components:
         continue
@@ -1689,6 +1689,9 @@ stamp_source_home_components_manifest
 
 echo "[setup-source-home] install app capsules and manifest entrypoints"
 install_app_capsules
+if [[ -n "${ELASTOS_WALLETCONNECT_PROJECT_FILE:-}" ]]; then
+    node "${ROOT}/scripts/stage-walletconnect-release.mjs" "${DATA_DIR}/capsules/wallet-walletconnect"
+fi
 for retired_provider in "${RETIRED_SOURCE_HOME_PROVIDER_BINARIES[@]}"; do
     rm -f "${DATA_DIR}/bin/${retired_provider}"
 done

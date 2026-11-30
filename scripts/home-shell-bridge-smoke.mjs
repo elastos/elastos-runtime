@@ -84,7 +84,8 @@ class FakeElement {
     this.textContent = "";
     this.title = "";
     this.value = "";
-    this.src = "";
+    this._src = "";
+    this.sourceWrites = [];
     this.attributes = new Map();
     this.listeners = new Map();
     this.queries = new Map();
@@ -95,6 +96,14 @@ class FakeElement {
           cloneNode: () => new FakeElement(`:template-fragment`, false),
         }
       : { firstElementChild: null };
+  }
+
+  get src() { return this._src; }
+
+  set src(value) {
+    this._src = String(value);
+    this.attributes.set("src", this._src);
+    this.sourceWrites.push(this._src);
   }
 
   addEventListener(type, callback) {
@@ -468,7 +477,7 @@ globalThis.fetch = async (url, init = {}) => {
       );
       assert(
         elementForSelector("#active-shell-frame").hidden === true &&
-          !elementForSelector("#active-shell-frame").getAttribute("src"),
+          ["", "about:blank"].includes(elementForSelector("#active-shell-frame").getAttribute("src")),
         "alternate shell boot hint loaded a frame before Runtime launch authority",
         elementForSelector("#active-shell-frame").dataset,
       );
@@ -533,6 +542,10 @@ globalThis.fetch = async (url, init = {}) => {
       });
     }
     if (body?.target === "browser") {
+      if (body.query?.browser_instance === renewalBrowserInstance && renewalBrowserLaunchCount > 0) {
+        assert(init.headers?.["x-elastos-browser-renew-token"] === "browser-renewal-old-token",
+          "Browser renewal did not reach Runtime with the existing credential");
+      }
       if (body?.query?.browser_instance === renewalBrowserInstance) {
         renewalBrowserLaunchCount += 1;
         const renewalToken = renewalBrowserLaunchCount === 1
@@ -549,7 +562,7 @@ globalThis.fetch = async (url, init = {}) => {
       }
       return jsonResponse({
         attach_kind: "iframe",
-        route: "/apps/browser/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=browser-token",
+        route: "/apps/browser/?browser_instance=browser:focus-owner&home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=browser-token",
         target: "browser",
         title: "Browser",
       });
@@ -562,7 +575,7 @@ globalThis.fetch = async (url, init = {}) => {
         title: "System",
       });
     }
-    if (["assistant", "home-agent", "marketplace", "inbox"].includes(body?.target)) {
+    if (["assistant", "home-agent", "marketplace", "inbox", "wallet-walletconnect"].includes(body?.target)) {
       return jsonResponse({ attach_kind: "iframe", target: body.target,
         route: `/apps/${body.target}/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=${body.target}-token` });
     }
@@ -776,6 +789,8 @@ const body = document.body;
 const activeShellRoot = elementForSelector("#active-shell-root");
 const activeShellFrame = elementForSelector("#active-shell-frame");
 const shellHostRecovery = elementForSelector("#shell-host-recovery");
+assert(activeShellFrame.sourceWrites.length === 1 && activeShellFrame.sourceWrites[0] === activeShellFrame.dataset.route,
+  "initial shell boot navigates once to the admitted route instead of resetting an empty frame", activeShellFrame.sourceWrites);
 const launchRequest = requests.find((request) => request.url === "/api/apps/home/launch");
 
 assert(body.dataset.homeShell === "alternate", "alternate shell did not take root mode", body.dataset);
@@ -1072,6 +1087,8 @@ for (const listener of windowListeners.get("message") || []) {
 for (let attempt = 0; attempt < 20 && activeShellFrame.dataset.route.includes("home-cli"); attempt += 1) {
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
+assert(activeShellFrame.sourceWrites.filter(source => source === "about:blank").length === 1,
+  "switching shells retires the live document once and keeps an already blank reset idle", activeShellFrame.sourceWrites);
 assert(body.dataset.homeShell === "desktop", "explicit graphical action did not switch to desktop shell mode", body.dataset);
 assert(body.dataset.homeGui === "mounted", "explicit graphical action did not mount Home GUI", body.dataset);
 assert(activeShellRoot.hidden === false, "explicit graphical action hid the active shell root");
@@ -1295,7 +1312,10 @@ assert(
   requests,
 );
 
+const announcedWallets = new Map();
+addWindowEventListener("eip6963:requestProvider", () => { for (const detail of announcedWallets.values()) dispatchWindowEvent({type:"eip6963:announceProvider",detail}); });
 function announceProvider(rdns, uuid, provider) {
+  announcedWallets.set(uuid,{info:{rdns,uuid,name:rdns},provider});
   dispatchWindowEvent({
     type: "eip6963:announceProvider",
     detail: {
@@ -1610,7 +1630,7 @@ sendChildMessage("http://evil.invalid", walletFrameWindow, {
 });
 sendChildMessage("null", walletFrameWindow, {
   type: "home:open-target",
-  target: "wallet-walletconnect",
+  target: "wallet-unknown",
   homeToken: "wallet-token",
 });
 sendChildMessage("null", walletFrameWindow, {
@@ -1785,7 +1805,7 @@ function sendWalletEffect(frame, connectorId, connectorToken, requestId, action,
     requestId,
     connectorId,
     connectorToken,
-    action,
+    action: connectorId === "wallet-metamask" && action.kind === "approve" && !Object.hasOwn(action,"walletChoiceId") ? {...action,linkedAddress:metamaskAddress} : action,
     ...(extras.fields || {}),
   });
 }
@@ -2065,7 +2085,7 @@ const ambiguousReply = await waitForReply(
   "wallet-conflicting-provider",
 );
 assert(
-  String(ambiguousReply.payload?.error || "").includes("conflict")
+  /conflict|ambiguous/.test(String(ambiguousReply.payload?.error || ""))
     && requests.filter((request) =>
       request.url.includes("/api/apps/home/wallet-connector/")
     ).length === runtimeEffectsBeforeAmbiguity
@@ -2445,7 +2465,9 @@ sendChildMessage("null", browserFrameWindow, {
   const source={parent:shellFrameWindow,postMessage(){}};
   sendChildMessage("null",source,{type:"home:app-ready",homeToken:"inbox-token"});
   const focus=()=>shellMessages.filter(m=>m.payload?.command==="focus-browser");
-  const intent={type:"home:focus-browser",homeToken:"inbox-token"};const before=focus().length;
+  const intent={type:"home:focus-browser",homeToken:"inbox-token",requestId:"permission-request"};const before=focus().length;
+  sendChildMessage("null",browserFrameWindow,{type:"home:open-target",homeToken:"browser-token",target:"inbox",query:{notification_id:"browser-internet:permission",browser_request_id:"permission-request"}});
+  sendChildMessage("null",browserFrameWindow,{type:"home:open-target",homeToken:"browser-token",target:"inbox",query:{notification_id:"browser-internet:permission"}});
   sendChildMessage("null",browserFrameWindow,{...intent,homeToken:"browser-token"});
   sendChildMessage("null",source,{...intent,target:"browser"});
   sendChildMessage("https://evil.invalid",source,intent);
@@ -2453,6 +2475,27 @@ sendChildMessage("null", browserFrameWindow, {
   assert(focus().length===before,"Only exact trusted Inbox focus is accepted");
   sendChildMessage("null",source,intent);
   assert(focus().length===before+1,"Inbox focus reaches GUI without opening a new window");
+  assert(!Object.hasOwn(shellMessages.filter(m=>m.payload?.command==="open-target" && m.payload.target==="inbox").at(-1).payload.query,"browser_request_id"), "Home keeps window routing out of Inbox selection");
+  assert(focus().at(-1).payload.browserInstance === "browser:focus-owner", "Home binds Allow focus to the Browser that opened its permission entry");
+  sendChildMessage("null",source,intent);
+  assert(!focus().at(-1).payload.browserInstance, "Home consumes the requester after Allow");
+  const attachments=()=>shellMessages.filter(m=>m.payload?.command==="attach-authorized-target" && m.payload?.descriptor?.target==="wallet-walletconnect");
+  const countBefore=attachments().length;
+  const reopen={type:"home:open-target",homeToken:"inbox-token",target:"wallet-walletconnect",query:{}};
+  for (const [origin,sender,message] of [
+    ["null",source,{...reopen,query:{injected:true}}],
+    ["null",source,{...reopen,target:"wallet-metamask"}],
+    ["null",source,{...reopen,extra:true}],
+    ["https://evil.invalid",source,reopen],
+    ["null",{},reopen],
+  ]) sendChildMessage(origin,sender,message);
+  await new Promise(r=>setTimeout(r,0));
+  assert(attachments().length===countBefore,"Inbox connector return rejects unrelated effects");
+  sendChildMessage("null",source,reopen);
+  for(let i=0;i<50 && attachments().length===countBefore;i++) await new Promise(r=>setTimeout(r,0));
+  assert(attachments().length===countBefore+1,"Inbox Allow returns through real Home to the WalletConnect window");
+  assert(attachments().at(-1).payload.descriptor.route.includes("/apps/wallet-walletconnect/"),"Home supplies the connector attachment");
+
 }
 const connectorLaunchesBeforeBrowserRequest = requests.filter(
   (request) =>
@@ -2566,6 +2609,25 @@ assert(
   browserRenewalReplies,
 );
 
+// Home retains the registered Browser window as the renewal boundary.
+for (const [name, overrides] of [
+  ["other-app", { renewHomeToken: "people-token" }],
+  ["other-window", { query: { browser_instance: "browser:other" } }],
+  ["other-target", { target: "people" }],
+  ["extra-field", { unexpected: true }],
+]) {
+  const requestId = `denied-browser-renewal-${name}`;
+  const before = requests.filter(request => request.url === "/api/apps/home/launch").length;
+  sendChildMessage("null", shellFrameWindow, { type: "home:launch-target", requestId,
+    target: "browser", query: { browser_instance: renewalBrowserInstance },
+    homeToken: "gui-token", renewHomeToken: "browser-renewal-old-token", ...overrides });
+  const reply = await waitForReply(shellMessages, requestId);
+  assert(reply.payload?.error === "Home denied the Browser renewal",
+    "Home accepted a Browser renewal outside its registered window");
+  assert(requests.filter(request => request.url === "/api/apps/home/launch").length === before,
+    "a rejected Browser renewal reached Runtime");
+}
+
 const secondRenewalRequest = {
   ...firstRenewalRequest,
   requestId: "browser-renewal-request-2",
@@ -2574,6 +2636,7 @@ sendChildMessage("null", browserRenewalFrameWindow, secondRenewalRequest);
 sendChildMessage("null", shellFrameWindow, {
   type: "home:launch-target",
   requestId: "launch-browser-renewal-fresh",
+  renewHomeToken: "browser-renewal-old-token",
   target: "browser",
   query: { browser_instance: renewalBrowserInstance },
   homeToken: "gui-token",
@@ -2609,6 +2672,9 @@ assert(
   "Browser renewal accepted a substituted GUI source or fresh token",
   browserRenewalReplies,
 );
+sendChildMessage("null", browserRenewalFrameWindow, {
+  type: "home:app-ready", homeToken: "browser-renewal-fresh-token",
+});
 sendChildMessage("null", shellFrameWindow, renewalSuccess);
 assert(
   browserRenewalReplies.length === 2 &&

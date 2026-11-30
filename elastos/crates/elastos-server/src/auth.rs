@@ -31,6 +31,13 @@ use sha2::{Digest, Sha256};
 
 use crate::host_lock::FileLock;
 
+pub(crate) mod wallet_signin;
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+#[rustfmt::skip]
+#[path = "../tests/fixtures/wallet_signin_rc1.rs"]
+mod wallet_signin_rc1;
+
 const AUTH_STATE_SCHEMA: &str = "elastos.auth.state/v1";
 pub(crate) const AUTH_SESSION_TTL_SECS: u64 = 12 * 60 * 60;
 const AUTH_STATE_ROOT: &str = "ElastOS/System/Auth";
@@ -1008,6 +1015,9 @@ pub struct PrincipalRecord {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_profile_display_name: Option<String>,
+    /// Browser and device used at registration; descriptive, never authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey_added_from: Option<String>,
     #[serde(default)]
     pub role: RuntimePrincipalRole,
     #[serde(default)]
@@ -1293,6 +1303,59 @@ fn guest_registration_binding(
     .into())
 }
 
+/// Runtime owns the picker text; the opaque WebAuthn user handle stays unchanged.
+/// Keep both strings within the 64 UTF-8 bytes authenticators can store.
+pub(crate) fn name_passkey_registration(
+    options: &mut elastos_identity::CreationOptions,
+    account: &str,
+    origin: &str,
+) -> anyhow::Result<()> {
+    fn plain(value: &str) -> String {
+        value
+            .chars()
+            .filter(|ch| !ch.is_control() && !matches!(*ch,
+                '<' | '>' | '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'))
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    fn prefix(value: &str, bytes: usize) -> &str {
+        let mut end = value.len().min(bytes);
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        &value[..end]
+    }
+    let url = url::Url::parse(origin)?;
+    let address = &url[url::Position::BeforeHost..url::Position::AfterPort];
+    // Preserve the port even for a long hostname.
+    let address = if address.len() > 32 {
+        format!("…{}", &address[address.len() - 29..])
+    } else {
+        address.to_string()
+    };
+    let account = plain(account);
+    let account = if account.is_empty() {
+        "Account"
+    } else {
+        &account
+    };
+    let suffix = format!(" · ElastOS Home ({address})");
+    let label = format!("{}{suffix}", prefix(account, 64 - suffix.len()).trim_end());
+    options.public_key.user.name.clone_from(&label);
+    options.public_key.user.display_name = label;
+    Ok(())
+}
+
+fn registration_account_name(intent: Option<&PasskeyEnrollmentIntent>) -> &str {
+    match intent {
+        Some(PasskeyEnrollmentIntent::Create { public_name }) => public_name,
+        Some(PasskeyEnrollmentIntent::Recover {}) => "Account recovery",
+        None => "Account",
+    }
+}
+
 pub(crate) fn begin_guest_registration(
     data_dir: &Path,
     identity: &mut elastos_identity::IdentityManager,
@@ -1320,12 +1383,18 @@ pub(crate) fn begin_guest_registration(
         if state.guest_registrations.len() >= MAX_GUEST_REGISTRATIONS {
             return Err(guest_registration_capacity_error(state, now));
         }
-        identity.begin_bound_principal_registration(
+        let mut options = identity.begin_bound_principal_registration(
             ceremony_id,
             request.rp_id,
             request.origin,
             binding,
-        )
+        )?;
+        name_passkey_registration(
+            &mut options,
+            registration_account_name(Some(intent)),
+            request.origin,
+        )?;
+        Ok(options)
     })
 }
 
@@ -1796,7 +1865,15 @@ pub(crate) fn begin_owner_recovery(
 ) -> anyhow::Result<elastos_identity::CreationOptions> {
     let binding = owner_recovery_binding(client)?;
     check_owner_recovery_code(data_dir, client)?;
-    identity.begin_bound_principal_registration(ceremony_id, client.rp_id, client.origin, binding)
+    let mut options = identity.begin_bound_principal_registration(
+        ceremony_id,
+        client.rp_id,
+        client.origin,
+        binding,
+    )?;
+    // The recovery code selects this Home. A Kit selects the account only at completion.
+    name_passkey_registration(&mut options, "Account recovery", client.origin)?;
+    Ok(options)
 }
 
 /// Registers the new passkey and moves the admin's root to it in one auth
@@ -1820,6 +1897,7 @@ pub(crate) fn complete_owner_recovery(
         return enrollment_denied();
     }
     let binding = owner_recovery_binding(client)?;
+    require_person_recovery_kit(kit)?;
     verify_recovery_kit_material(kit)?;
     if kit.localhost_root != principal_localhost_root(&kit.principal_id) {
         anyhow::bail!("recovery kit root does not match its principal");
@@ -1939,6 +2017,7 @@ pub(crate) fn complete_owner_recovery(
             proof_binding,
             display_name,
             initial_profile_display_name: None,
+            passkey_added_from: None,
             role: RuntimePrincipalRole::Admin,
             created_at: now,
             updated_at: now,
@@ -2016,6 +2095,14 @@ pub(crate) fn complete_passkey_add(
     let record = mutate_auth_state(data_dir, |state| {
         let now = now_ts();
         normalize_principal_records(state);
+        let session = load_active_session_grant(data_dir, client.session_id, now)?;
+        if session.principal_id != client.principal_id
+            || (!session.proof_binding_id.starts_with("proof:signin-wallet:")
+                && session.proof_binding_id != client.proof_binding_id)
+        {
+            return enrollment_denied();
+        }
+
         let signer = state
             .principals
             .iter()
@@ -2095,6 +2182,7 @@ pub(crate) fn complete_passkey_add(
             proof_binding,
             display_name: signer.display_name.clone(),
             initial_profile_display_name: None,
+            passkey_added_from: None,
             role: RuntimePrincipalRole::Admin,
             created_at: now,
             updated_at: now,
@@ -2230,6 +2318,11 @@ pub(crate) fn begin_owner_enrollment_with_intent(
         }
         let mut options =
             identity.begin_principal_registration(ceremony_id, request.rp_id, request.origin)?;
+        name_passkey_registration(
+            &mut options,
+            registration_account_name(intent),
+            request.origin,
+        )?;
         // The durable record owns this challenge; remove the redundant RAM ceremony.
         identity.cancel_challenge(ceremony_id);
         match &record.phase {
@@ -2497,6 +2590,7 @@ pub(crate) fn complete_owner_enrollment_with_intent(
             proof_binding: binding,
             display_name: verification.display_name.unwrap_or_default(),
             initial_profile_display_name: verification.profile_display_name.clone(),
+            passkey_added_from: None,
             role: RuntimePrincipalRole::Admin,
             created_at: now,
             updated_at: now,
@@ -3171,6 +3265,42 @@ mod owner_recovery_tests {
         assert!(begin(&mut home, &code).is_err());
         assert!(complete(&mut home, &code, &response, &kit).is_err());
         assert_eq!(auth_bytes(&home), before);
+    }
+
+    #[test]
+    fn owner_recovery_kit_clears_wallet_methods_and_sessions_preserving_account_root() {
+        let mut home = home();
+        let actor = load_auth_state(home.root.path())
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.grant.proof_binding_id == home.admin.proof_binding_id)
+            .unwrap()
+            .grant;
+        let wallet = wallet_signin::tests::enabled_session_for_actor(home.root.path(), &actor);
+        assert!(load_active_session_grant(home.root.path(), &wallet.session_id, now_ts()).is_ok());
+        let code = arm(&home);
+        let response = begin(&mut home, &code).unwrap();
+        let kit = home.kit.clone();
+        let recovered = complete(&mut home, &code, &response, &kit).unwrap();
+        assert_eq!(recovered.principal_id, wallet.principal_id);
+        assert_eq!(
+            load_principal_for_proof_binding(home.root.path(), &recovered.proof_binding_id)
+                .unwrap()
+                .localhost_root,
+            home.admin.localhost_root
+        );
+        assert!(wallet_signin::principal(home.root.path(), &wallet.proof_binding_id).is_err());
+        assert!(load_active_session_grant(home.root.path(), &wallet.session_id, now_ts()).is_err());
+        assert!(
+            wallet_signin::list(home.root.path(), &recovered).unwrap()["methods"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            load_active_session_grant(home.root.path(), &recovered.session_id, now_ts()).is_ok()
+        );
     }
 
     #[test]
@@ -4299,6 +4429,7 @@ fn grant_passkey_session_in_state(
                     proof_binding: binding,
                     display_name: display_name.unwrap_or_default(),
                     initial_profile_display_name: profile_display_name,
+                    passkey_added_from: None,
                     role: RuntimePrincipalRole::Guest,
                     created_at: now,
                     updated_at: now,
@@ -4428,18 +4559,29 @@ fn open_audit_chain_activation_lock(data_dir: &Path) -> anyhow::Result<File> {
     open_regular_lock_file(&path, "audit activation")
 }
 
-// Callers first hold the process-local object mutex. This separate file lock
-// fences migration and cleanup across processes without re-entering auth's
-// short state lock while protection or receipts are written.
-fn lock_principal_root_lifecycle(data_dir: &Path) -> anyhow::Result<FileLock> {
+// The launching Runtime prepares this file before issuing a child launch token.
+// Children only open it: a missing fence refuses their save.
+pub(crate) fn prepare_principal_root_lifecycle(data_dir: &Path) -> anyhow::Result<()> {
+    open_principal_root_lifecycle_file(data_dir, true).map(|_| ())
+}
+
+fn open_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::Result<File> {
     let path = auth_state_path(data_dir)?.with_file_name(PRINCIPAL_ROOT_LIFECYCLE_LOCK_FILE);
-    ensure_regular_auth_parent(
-        data_dir,
-        path.parent()
-            .ok_or_else(|| anyhow!("principal-root lifecycle lock parent is missing"))?,
-    )?;
+    if create {
+        ensure_regular_auth_parent(
+            data_dir,
+            path.parent()
+                .ok_or_else(|| anyhow!("principal-root lifecycle lock parent is missing"))?,
+        )?;
+    } else {
+        ensure_no_symlink_components(data_dir, &path)?;
+    }
     let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
+    options
+        .create(create)
+        .truncate(false)
+        .read(true)
+        .write(true);
     #[cfg(unix)]
     options
         .mode(0o600)
@@ -4461,12 +4603,27 @@ fn lock_principal_root_lifecycle(data_dir: &Path) -> anyhow::Result<FileLock> {
             anyhow::bail!("principal-root lifecycle lock must be owner-only with one link");
         }
     }
+    Ok(file)
+}
+
+// Callers first hold the process-local object mutex. This separate file lock
+// fences migration and cleanup across processes without re-entering auth's
+// short state lock while protection or receipts are written.
+fn lock_principal_root_lifecycle(data_dir: &Path) -> anyhow::Result<FileLock> {
+    lock_principal_root_lifecycle_file(data_dir, true)
+}
+
+fn lock_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::Result<FileLock> {
+    let file = open_principal_root_lifecycle_file(data_dir, create)?;
+    #[cfg(unix)]
+    let metadata = file.metadata()?;
     let lock = FileLock::try_exclusive(file).context(
         "another process owns principal-root migration or cleanup; retry after it finishes",
     )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let path = auth_state_path(data_dir)?.with_file_name(PRINCIPAL_ROOT_LIFECYCLE_LOCK_FILE);
         let current = std::fs::symlink_metadata(&path)?;
         if !current.is_file() || current.dev() != metadata.dev() || current.ino() != metadata.ino()
         {
@@ -4536,9 +4693,33 @@ fn mutate_auth_state<T>(
     let lock = lock_auth_state_file(open_auth_state_lock(data_dir)?)?;
     let (mut state, device_key_identity) = load_auth_state_with_identity(data_dir)?;
     let baseline = AuditBaseline::new(&state, device_key_identity);
+    let previous_principals = state
+        .principals
+        .iter()
+        .map(|p| p.principal_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
     ensure_audit_chain_state(data_dir, &mut state)?;
     let value = mutation(&mut state)?;
     save_auth_state(data_dir, &state, Some(&baseline))?;
+    if wallet_signin::observe_auth_commit(
+        data_dir,
+        &state,
+        baseline.links.last().map_or(0, |link| link.sequence),
+    )
+    .is_err()
+    {
+        tracing::warn!("Wallet sign-in storage requires repair; passkey access remains available");
+    }
+    for principal in previous_principals {
+        if !state.principals.iter().any(|p| p.principal_id == principal)
+            && crate::api::gateway::clear_walletconnect_principal_storage(data_dir, &principal)
+                .is_err()
+        {
+            tracing::warn!(
+                "WalletConnect session cleanup requires operator retry after principal removal"
+            );
+        }
+    }
     unlock_auth_state_file(lock)?;
     Ok(value)
 }
@@ -4784,7 +4965,11 @@ fn write_secret_bytes_atomic(
 }
 
 pub fn load_auth_state(data_dir: &Path) -> anyhow::Result<AuthState> {
-    load_auth_state_with_identity(data_dir).map(|(state, _)| state)
+    let mut state = load_auth_state_with_identity(data_dir)?.0;
+    if let Ok(sessions) = wallet_signin::sessions(data_dir, &state) {
+        state.sessions.extend(sessions);
+    }
+    Ok(state)
 }
 
 fn load_auth_state_with_identity(
@@ -5030,53 +5215,6 @@ pub(crate) fn save_auth_state(
     })
 }
 
-pub fn store_challenge(data_dir: &Path, challenge: AuthChallengeV1) -> anyhow::Result<()> {
-    mutate_auth_state(data_dir, |state| {
-        let now = now_ts();
-        prune_auth_state(state, now);
-        state
-            .challenges
-            .retain(|stored| stored.challenge.challenge_id != challenge.challenge_id);
-        state.challenges.push(StoredAuthChallenge {
-            challenge,
-            consumed_at: None,
-        });
-        Ok(())
-    })
-}
-
-pub fn load_challenge(data_dir: &Path, challenge_id: &str) -> anyhow::Result<AuthChallengeV1> {
-    let state = load_auth_state(data_dir)?;
-    let stored = state
-        .challenges
-        .iter()
-        .find(|stored| stored.challenge.challenge_id == challenge_id)
-        .ok_or_else(|| anyhow!("auth challenge not found"))?;
-    if stored.consumed_at.is_some() {
-        anyhow::bail!("auth challenge already consumed");
-    }
-    Ok(stored.challenge.clone())
-}
-
-pub fn consume_challenge(
-    data_dir: &Path,
-    challenge_id: &str,
-    consumed_at: u64,
-) -> anyhow::Result<()> {
-    mutate_auth_state(data_dir, |state| {
-        let stored = state
-            .challenges
-            .iter_mut()
-            .find(|stored| stored.challenge.challenge_id == challenge_id)
-            .ok_or_else(|| anyhow!("auth challenge not found"))?;
-        if stored.consumed_at.is_some() {
-            anyhow::bail!("auth challenge already consumed");
-        }
-        stored.consumed_at = Some(consumed_at);
-        Ok(())
-    })
-}
-
 pub fn upsert_principal_for_binding(
     data_dir: &Path,
     binding: ProofBinding,
@@ -5154,6 +5292,7 @@ pub fn upsert_principal_for_binding_as_role_named(
             proof_binding: binding,
             display_name: display_name.unwrap_or_default(),
             initial_profile_display_name: None,
+            passkey_added_from: None,
             role,
             localhost_root,
             created_at: now,
@@ -5161,6 +5300,28 @@ pub fn upsert_principal_for_binding_as_role_named(
         };
         state.principals.push(record.clone());
         Ok(record)
+    })
+}
+
+/// Save a registration hint on this credential's record, preserving it on retries.
+pub(crate) fn set_passkey_added_from(
+    data_dir: &Path,
+    proof_binding_id: &str,
+    added_from: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(added_from) = added_from else {
+        return Ok(());
+    };
+    mutate_auth_state(data_dir, |state| {
+        let record = state
+            .principals
+            .iter_mut()
+            .find(|record| record.proof_binding_id == proof_binding_id)
+            .ok_or(OwnerEnrollmentDenied)?;
+        if record.passkey_added_from.is_none() {
+            record.passkey_added_from = Some(added_from.into());
+        }
+        Ok(())
     })
 }
 
@@ -5221,6 +5382,10 @@ pub fn set_principal_display_name(
 }
 
 pub fn store_session_grant(data_dir: &Path, grant: AuthSessionGrantV1) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !grant.proof_binding_id.starts_with("proof:signin-wallet:"),
+        "Wallet sessions belong to the wallet sign-in store"
+    );
     mutate_auth_state(data_dir, |state| {
         state
             .sessions
@@ -5234,6 +5399,14 @@ pub fn store_session_grant(data_dir: &Path, grant: AuthSessionGrantV1) -> anyhow
 }
 
 pub fn renew_session_grant(data_dir: &Path, grant: AuthSessionGrantV1) -> anyhow::Result<()> {
+    if grant.session_id.starts_with("auth:wallet:") {
+        return wallet_signin::update_session(
+            data_dir,
+            &grant.session_id.clone(),
+            Some(grant),
+            None,
+        );
+    }
     mutate_auth_state(data_dir, |state| renew_session_in_state(state, grant))
 }
 
@@ -5271,6 +5444,10 @@ pub(crate) fn renew_session_grant_with_audit(
     {
         anyhow::bail!("auth session refresh audit binding mismatch");
     }
+    if grant.session_id.starts_with("auth:wallet:") {
+        append_audit_event(data_dir, event)?;
+        return renew_session_grant(data_dir, grant);
+    }
     let event = sign_audit_event(data_dir, event)?;
     mutate_auth_state(data_dir, |state| {
         renew_session_in_state(state, grant)?;
@@ -5289,6 +5466,10 @@ pub fn rotate_session_grant(
     grant: AuthSessionGrantV1,
     revoked_at: u64,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !grant.proof_binding_id.starts_with("proof:signin-wallet:"),
+        "Wallet sessions belong to the wallet sign-in store"
+    );
     mutate_auth_state(data_dir, |state| {
         if let Some(previous) = state
             .sessions
@@ -5313,12 +5494,31 @@ pub fn revoke_session_grant(
     session_id: &str,
     revoked_at: u64,
 ) -> anyhow::Result<()> {
+    revoke_session_grant_approved(data_dir, session_id, revoked_at, || Ok(()))
+}
+
+pub(crate) fn revoke_session_grant_approved(
+    data_dir: &Path,
+    session_id: &str,
+    revoked_at: u64,
+    approve: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if session_id.starts_with("auth:wallet:") {
+        return wallet_signin::update_session_approved(
+            data_dir,
+            session_id,
+            None,
+            Some(revoked_at),
+            approve,
+        );
+    }
     mutate_auth_state(data_dir, |state| {
         let stored = state
             .sessions
             .iter_mut()
             .find(|stored| stored.grant.session_id == session_id)
             .ok_or_else(|| anyhow!("auth session not found"))?;
+        approve()?;
         stored.revoked_at = Some(revoked_at);
         Ok(())
     })
@@ -5338,15 +5538,28 @@ pub fn load_active_session_grant(
     if stored.revoked_at.is_some() || stored.grant.expires_at <= now {
         anyhow::bail!("auth session is not active");
     }
+    if stored
+        .grant
+        .proof_binding_id
+        .starts_with("proof:signin-wallet:")
+    {
+        let owner = wallet_signin::principal(data_dir, &stored.grant.proof_binding_id)?;
+        if owner.principal_id != stored.grant.principal_id {
+            anyhow::bail!("wallet session account changed");
+        }
+    }
     Ok(stored.grant.clone())
 }
 
 pub fn is_auth_session_active(data_dir: &Path, session_id: &str, now: u64) -> anyhow::Result<bool> {
     let state = load_auth_state(data_dir)?;
-    Ok(state.sessions.iter().any(|stored| {
-        stored.grant.session_id == session_id
-            && stored.revoked_at.is_none()
-            && stored.grant.expires_at > now
+    Ok(state.sessions.iter().any(|s| {
+        s.grant.session_id == session_id
+            && s.revoked_at.is_none()
+            && s.grant.expires_at > now
+            && (!s.grant.proof_binding_id.starts_with("proof:signin-wallet:")
+                || wallet_signin::principal(data_dir, &s.grant.proof_binding_id)
+                    .is_ok_and(|p| p.principal_id == s.grant.principal_id))
     }))
 }
 
@@ -5875,10 +6088,9 @@ pub(crate) fn protect_legacy_plaintext_principal_root_object(
     let too_large = || {
         anyhow!(
             "{PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED}: {} is not encrypted and is larger \
-             than 16 MiB, so Home will not encrypt it in place. Move it out of {}, then upload \
-             it again in Library.",
+             than 16 MiB, so Home will not encrypt it in place. Move it out of your Home's \
+             data folder, then upload it again in Library.",
             principal_root_home_relative_path(localhost_root, object_uri),
-            principal_root_disk_folder(data_dir, object_uri),
         )
     };
     let (file, len) = open_principal_root_object_file(path)?;
@@ -6048,6 +6260,42 @@ pub(crate) fn write_principal_root_object_if_revision(
     )
 }
 
+/// A write for a principal whose root is protected by the Runtime whose
+/// sign-in state this Runtime verifies launches against (a child Runtime
+/// serving a parent's person), while this Runtime holds no protection record
+/// for that root. The save is left to the Runtime that holds the protection.
+#[derive(Debug)]
+pub(crate) struct ProtectedRecordKeptElsewhere;
+
+impl std::fmt::Display for ProtectedRecordKeptElsewhere {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("protected record is kept only on the Runtime this person signed in on")
+    }
+}
+
+impl std::error::Error for ProtectedRecordKeptElsewhere {}
+
+/// Read the launch Runtime's protection while the caller holds its lifecycle
+/// lock through the object commit. An unreadable state refuses the save.
+fn principal_root_protected_elsewhere(
+    launch_auth_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+) -> bool {
+    let read = || -> anyhow::Result<bool> {
+        let Some((bytes, _)) = read_auth_state_bytes(launch_auth_dir)? else {
+            return Ok(false);
+        };
+        Ok(parse_auth_state(launch_auth_dir, &bytes)?
+            .principal_root_protections
+            .iter()
+            .any(|stored| {
+                stored.principal_id == principal_id && stored.localhost_root == localhost_root
+            }))
+    };
+    read().unwrap_or(true)
+}
+
 struct PrincipalRootObjectWriteOptions<'a> {
     require_protection: bool,
     create_only: bool,
@@ -6156,6 +6404,12 @@ fn write_principal_root_object_locked(
 ) -> anyhow::Result<()> {
     validate_principal_root_object_binding(principal_id, localhost_root, object_uri)?;
     validate_principal_root_object_path(data_dir, object_uri, path)?;
+    // Every writer that shares this function refuses a path that passes
+    // through a symlink. The protected writer keeps its own, stricter parent
+    // check below (and its own error); the others get this one.
+    if !options.require_protection {
+        ensure_no_symlink_components(data_dir, path)?;
+    }
     if let Some(precondition) = options.precondition {
         let exists = match std::fs::symlink_metadata(path) {
             Ok(_) => true,
@@ -6184,6 +6438,19 @@ fn write_principal_root_object_locked(
         }
     }
     let protection = load_principal_root_protection(data_dir, principal_id, localhost_root)?;
+    // A child plaintext save and parent activation share one lifecycle lock.
+    // Keep it through every commit path; contention uses the existing refusal.
+    let launch_auth_dir = crate::api::gateway::home_launch_auth_data_dir(data_dir);
+    let _parent_lifecycle = if protection.is_none() && launch_auth_dir != data_dir {
+        let lifecycle = lock_principal_root_lifecycle_file(&launch_auth_dir, false)
+            .map_err(|_| ProtectedRecordKeptElsewhere)?;
+        if principal_root_protected_elsewhere(&launch_auth_dir, principal_id, localhost_root) {
+            return Err(ProtectedRecordKeptElsewhere.into());
+        }
+        Some(lifecycle)
+    } else {
+        None
+    };
     if options.require_protection && protection.is_none() {
         anyhow::bail!("protected principal-root object requires active principal-root protection");
     }
@@ -6389,6 +6656,15 @@ pub fn set_guest_registration_enabled(
     enabled: bool,
     updated_at: u64,
 ) -> anyhow::Result<bool> {
+    set_guest_registration_enabled_approved(data_dir, enabled, updated_at, || Ok(()))
+}
+
+pub(crate) fn set_guest_registration_enabled_approved(
+    data_dir: &Path,
+    enabled: bool,
+    updated_at: u64,
+    approve: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
     let reason = if enabled {
         "guest passkey registration enabled"
     } else {
@@ -6416,6 +6692,7 @@ pub fn set_guest_registration_enabled(
         },
     )?;
     mutate_auth_state(data_dir, |state| {
+        approve()?;
         state.guest_registration_enabled = enabled;
         push_audit_event(data_dir, state, event)?;
         Ok(enabled)
@@ -6430,6 +6707,9 @@ pub fn load_principal_for_proof_binding(
     data_dir: &Path,
     proof_binding_id: &str,
 ) -> anyhow::Result<PrincipalRecord> {
+    if proof_binding_id.starts_with("proof:signin-wallet:") {
+        return wallet_signin::principal(data_dir, proof_binding_id);
+    }
     let state = load_auth_state(data_dir)?;
     state
         .principals
@@ -6496,11 +6776,34 @@ fn active_passkey(principal: &PrincipalRecord) -> bool {
         .is_some_and(|passkey| passkey.revoked_at.is_none())
 }
 
-/// Removes one passkey in one auth write. The actor's passkey, the permission
-/// and the last-admin rule are checked under the same lock as the
-/// revocation, so two concurrent removals cannot both pass and leave guests
-/// without an admin. A passkey already revoked returns its record unchanged,
-/// so a retry can finish removing its credential.
+#[derive(Debug)]
+pub(crate) struct LastAdminPasskeyRemovalDenied;
+
+impl std::fmt::Display for LastAdminPasskeyRemovalDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Add another admin passkey before removing this one.")
+    }
+}
+
+impl std::error::Error for LastAdminPasskeyRemovalDenied {}
+
+#[derive(Debug)]
+pub(crate) struct LastAccountMethodRemovalDenied;
+impl std::fmt::Display for LastAccountMethodRemovalDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keep a passkey on this account, or choose Remove account.")
+    }
+}
+impl std::error::Error for LastAccountMethodRemovalDenied {}
+#[derive(Clone, Copy)]
+pub(crate) struct PasskeyRemovalTarget<'a> {
+    pub proof_binding_id: &'a str,
+    pub account_id: &'a str,
+    pub remove_account: bool,
+}
+
+/// Ordinary method removal preserves a passkey on the account. Account removal
+/// has a distinct, passkey-approved intent and preserves another Home Admin.
 pub fn revoke_passkey_for_actor(
     data_dir: &Path,
     actor_principal_id: &str,
@@ -6508,44 +6811,101 @@ pub fn revoke_passkey_for_actor(
     proof_binding_id: &str,
     revoked_at: u64,
 ) -> anyhow::Result<PrincipalRecord> {
+    let target = load_principal_for_proof_binding(data_dir, proof_binding_id)?;
+    revoke_passkey_for_actor_approved(
+        data_dir,
+        actor_principal_id,
+        actor_proof_binding_id,
+        PasskeyRemovalTarget {
+            proof_binding_id,
+            account_id: &target.principal_id,
+            remove_account: false,
+        },
+        revoked_at,
+        || Ok(()),
+    )
+}
+pub(crate) fn revoke_passkey_for_actor_approved(
+    data_dir: &Path,
+    actor_principal_id: &str,
+    actor_proof_binding_id: &str,
+    request: PasskeyRemovalTarget<'_>,
+    revoked_at: u64,
+    approve: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<PrincipalRecord> {
     mutate_auth_state(data_dir, |state| {
         let actor = state
             .principals
             .iter()
-            .find(|principal| {
-                principal.proof_binding_id == actor_proof_binding_id
-                    && principal.principal_id == actor_principal_id
+            .find(|p| {
+                p.proof_binding_id == actor_proof_binding_id && p.principal_id == actor_principal_id
             })
             .ok_or_else(|| anyhow!("auth session principal mismatch"))?;
         ensure_proof_binding_not_revoked(actor)?;
-        if actor_proof_binding_id != proof_binding_id && actor.role != RuntimePrincipalRole::Admin {
-            anyhow::bail!("admin passkey required to remove another passkey");
-        }
         let target = state
             .principals
             .iter()
-            .find(|principal| principal.proof_binding_id == proof_binding_id)
+            .find(|p| p.proof_binding_id == request.proof_binding_id)
+            .cloned()
             .ok_or_else(|| anyhow!("passkey proof binding not found"))?;
-        if target.proof_binding.passkey.is_none() {
-            anyhow::bail!("proof binding is not a passkey");
+        anyhow::ensure!(
+            target.principal_id == request.account_id,
+            "account removal target changed"
+        );
+        anyhow::ensure!(
+            actor.principal_id == target.principal_id || actor.role == RuntimePrincipalRole::Admin,
+            "admin passkey required to remove another account's method"
+        );
+        anyhow::ensure!(
+            target.proof_binding.passkey.is_some(),
+            "proof binding is not a passkey"
+        );
+        if !active_passkey(&target) && !request.remove_account {
+            return Ok(target);
         }
-        if !active_passkey(target) {
-            return Ok(target.clone());
+        let remaining_admin = state.principals.iter().any(|p| {
+            active_passkey(p)
+                && p.role == RuntimePrincipalRole::Admin
+                && if request.remove_account {
+                    p.principal_id != target.principal_id
+                } else {
+                    p.proof_binding_id != request.proof_binding_id
+                }
+        });
+        if target.role == RuntimePrincipalRole::Admin && !remaining_admin {
+            return Err(LastAdminPasskeyRemovalDenied.into());
         }
-        let others = || {
+        if !request.remove_account
+            && !state.principals.iter().any(|p| {
+                p.principal_id == target.principal_id
+                    && p.proof_binding_id != request.proof_binding_id
+                    && active_passkey(p)
+            })
+        {
+            return Err(LastAccountMethodRemovalDenied.into());
+        }
+        approve()?;
+        if request.remove_account {
+            let ids: Vec<_> = state
+                .principals
+                .iter()
+                .filter(|p| {
+                    p.principal_id == target.principal_id && p.proof_binding.passkey.is_some()
+                })
+                .map(|p| p.proof_binding_id.clone())
+                .collect();
+            for id in ids {
+                revoke_binding_in_state(state, &id, revoked_at)?;
+            }
             state
                 .principals
                 .iter()
-                .filter(|principal| principal.proof_binding_id != proof_binding_id)
-                .filter(|principal| active_passkey(principal))
-        };
-        if target.role == RuntimePrincipalRole::Admin
-            && !others().any(|principal| principal.role == RuntimePrincipalRole::Admin)
-            && others().next().is_some()
-        {
-            anyhow::bail!("last admin passkey cannot be removed while guest passkeys remain");
+                .find(|p| p.proof_binding_id == request.proof_binding_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("account removal target unavailable"))
+        } else {
+            revoke_binding_in_state(state, request.proof_binding_id, revoked_at)
         }
-        revoke_binding_in_state(state, proof_binding_id, revoked_at)
     })
 }
 
@@ -6586,7 +6946,17 @@ pub fn promote_passkey_to_admin(
     proof_binding_id: &str,
     updated_at: u64,
 ) -> anyhow::Result<PrincipalRecord> {
+    promote_passkey_to_admin_approved(data_dir, proof_binding_id, updated_at, || Ok(()))
+}
+
+pub(crate) fn promote_passkey_to_admin_approved(
+    data_dir: &Path,
+    proof_binding_id: &str,
+    updated_at: u64,
+    approve: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<PrincipalRecord> {
     mutate_auth_state(data_dir, |state| {
+        approve()?;
         let index = active_passkey_role_target(state, proof_binding_id)?;
         if state.principals[index].role == RuntimePrincipalRole::Admin {
             anyhow::bail!("passkey is already admin");
@@ -6605,7 +6975,17 @@ pub fn demote_passkey_to_guest(
     proof_binding_id: &str,
     updated_at: u64,
 ) -> anyhow::Result<PrincipalRecord> {
+    demote_passkey_to_guest_approved(data_dir, proof_binding_id, updated_at, || Ok(()))
+}
+
+pub(crate) fn demote_passkey_to_guest_approved(
+    data_dir: &Path,
+    proof_binding_id: &str,
+    updated_at: u64,
+    approve: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<PrincipalRecord> {
     mutate_auth_state(data_dir, |state| {
+        approve()?;
         let index = active_passkey_role_target(state, proof_binding_id)?;
         let target = &state.principals[index];
         if target.role != RuntimePrincipalRole::Admin {
@@ -7439,6 +7819,17 @@ pub fn local_person_principal_id(proof_binding_id: &str) -> String {
     format!("person:local:{}", hex::encode(&digest[..16]))
 }
 
+/// Recovery Kit import requires a Runtime-minted person id:
+/// `person:local:` plus one id segment. Each request path applies this
+/// requirement before reading or writing principal data.
+pub(crate) fn require_person_recovery_kit(kit: &RecoveryKitV1) -> anyhow::Result<()> {
+    let minted = kit.principal_id.strip_prefix("person:local:");
+    if !minted.is_some_and(|rest| !rest.is_empty() && !rest.contains(':')) {
+        anyhow::bail!("invalid recovery kit: principal is not a person id this Runtime mints");
+    }
+    Ok(())
+}
+
 pub fn passkey_credential_principal_id(rp_id: &str, credential_id: &str) -> anyhow::Result<String> {
     if rp_id.trim().is_empty()
         || credential_id.trim().is_empty()
@@ -7628,7 +8019,7 @@ fn scan_declared_principal_root_objects(
 }
 
 fn principal_root_plaintext_size_refusal(
-    data_dir: &Path,
+    _data_dir: &Path,
     localhost_root: &str,
     object_uri: &str,
     len: u64,
@@ -7636,11 +8027,10 @@ fn principal_root_plaintext_size_refusal(
     const MIB: u64 = 1024 * 1024;
     anyhow!(
         "{} is not encrypted and is {} MiB. Home encrypts existing files of up to 16 MiB in \
-         place. Move it out of {} and try again; once Home is running, upload it again in \
-         Library, which encrypts files of up to 100 MiB.",
+         place. Move it out of your Home's data folder and try again; once Home is running, \
+         upload it again in Library, which encrypts files of up to 100 MiB.",
         principal_root_home_relative_path(localhost_root, object_uri),
         len.div_ceil(MIB),
-        principal_root_disk_folder(data_dir, object_uri),
     )
 }
 
@@ -7793,10 +8183,9 @@ impl PrincipalRootWalk<'_> {
 
     fn refusal(&self, uri: &str, problem: &str) -> anyhow::Error {
         anyhow!(
-            "{} {problem} {} Move it out of {}, then try again.",
+            "{} {problem} {} Move it out of your Home's data folder, then try again.",
             principal_root_home_relative_path(self.localhost_root, uri),
             Self::ACTION,
-            principal_root_disk_folder(self.data_dir, uri),
         )
     }
 
@@ -8068,7 +8457,7 @@ pub(crate) struct PrincipalRootObjectNotice {
 
 impl PrincipalRootObjectNotice {
     pub(crate) fn new(
-        data_dir: &Path,
+        _data_dir: &Path,
         localhost_root: &str,
         object_uri: &str,
         damage: PrincipalRootObjectDamage,
@@ -8076,7 +8465,7 @@ impl PrincipalRootObjectNotice {
         Self {
             object_uri: object_uri.to_string(),
             path: principal_root_home_relative_path(localhost_root, object_uri),
-            disk_folder: principal_root_disk_folder(data_dir, object_uri),
+            disk_folder: "your Home's data folder".to_string(),
             damage,
             localhost_root: localhost_root.to_string(),
         }
@@ -8170,15 +8559,6 @@ pub(crate) fn principal_root_home_relative_path(localhost_root: &str, object_uri
             .and_then(|rest| rest.strip_prefix('/'))
             .filter(|rest| !rest.is_empty())
             .unwrap_or(object_uri),
-    )
-}
-
-fn principal_root_disk_folder(data_dir: &Path, object_uri: &str) -> String {
-    printable_path(
-        rooted_localhost_fs_path(data_dir, object_uri)
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(data_dir),
     )
 }
 
@@ -10757,6 +11137,15 @@ fn is_sha256_label(value: &str) -> bool {
     })
 }
 
+#[cfg(test)]
+type ObjectCommitTestHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static OBJECT_COMMIT_TEST_HOOK: std::cell::RefCell<Option<ObjectCommitTestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -10783,6 +11172,13 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&temp);
         return Err(err);
     }
+    #[cfg(test)]
+    {
+        let hook = OBJECT_COMMIT_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
     if let Err(err) = std::fs::rename(&temp, path) {
         let _ = std::fs::remove_file(&temp);
         return Err(err.into());
@@ -10798,6 +11194,17 @@ fn prune_auth_state(state: &mut AuthState, now: u64) {
     state.sessions.retain(|stored| {
         stored.revoked_at.is_none() && stored.grant.expires_at > now.saturating_sub(86_400)
     });
+}
+
+/// Test-only access to the checked state mutation, for rows that need a
+/// record or protection added or removed in a given data folder.
+#[cfg(test)]
+pub(crate) fn mutate_auth_state_for_test(data_dir: &Path, mutation: impl FnOnce(&mut AuthState)) {
+    mutate_auth_state(data_dir, |state| {
+        mutation(state);
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -11542,6 +11949,37 @@ mod tests {
         let before = verify_audit_chain_call_count(data);
         assert!(load_auth_state(data).is_err());
         assert!(verify_audit_chain_call_count(data) > before);
+    }
+
+    /// A save must REPLACE the state file via rename, not rewrite it in place.
+    ///
+    /// `append_audit_event` persists by writing a temp file and renaming it over the
+    /// target, so the file identity (`dev`, `ino` on Unix) changes on every save. A
+    /// future in-place `std::fs::write` would leave the inode unchanged and fail this
+    /// assertion. Note that a delete-then-recreate also changes the inode, so this test
+    /// alone does not distinguish rename from delete-then-recreate; it proves only that
+    /// the file is not rewritten in place.
+    #[test]
+    fn auth_state_save_replaces_the_file_instead_of_rewriting_it() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        refresh_fixture(data, 3);
+        let path = auth_state_path(data).unwrap();
+        let before = observe_optional_regular_file_identity(&path, "auth state")
+            .unwrap()
+            .unwrap_or_else(|| panic!("auth state fixture was never written"));
+
+        append_audit_event(data, test_audit_event(4)).unwrap();
+
+        let after = observe_optional_regular_file_identity(&path, "auth state")
+            .unwrap()
+            .unwrap_or_else(|| panic!("auth state disappeared after save"));
+        #[cfg(unix)]
+        assert_ne!(
+            (before.dev, before.ino),
+            (after.dev, after.ino),
+            "auth state rewrites must swap the file in via atomic rename, not truncate in place"
+        );
     }
 
     #[test]
@@ -13077,6 +13515,290 @@ mod tests {
     }
 
     #[test]
+    fn child_save_refuses_missing_parent_lifecycle_without_creating_files() {
+        for removed in [false, true] {
+            let parent = tempfile::tempdir().unwrap();
+            let child = tempfile::tempdir().unwrap();
+            let principal = "person:local:missing-parent-lock";
+            let root = principal_localhost_root(principal);
+            let uri = format!("{root}/Documents/save.md");
+            let path = rooted_localhost_fs_path(child.path(), &uri).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"first").unwrap();
+            let lock_path = auth_state_path(parent.path())
+                .unwrap()
+                .with_file_name(PRINCIPAL_ROOT_LIFECYCLE_LOCK_FILE);
+            if removed {
+                prepare_principal_root_lifecycle(parent.path()).unwrap();
+                std::fs::remove_file(&lock_path).unwrap();
+            }
+            let _launch = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+            let error =
+                write_principal_root_object(child.path(), principal, &root, &uri, &path, b"second")
+                    .unwrap_err();
+            assert!(error.is::<ProtectedRecordKeptElsewhere>());
+            assert_eq!(std::fs::read(&path).unwrap(), b"first");
+            assert!(!lock_path.exists());
+            let unchanged = if removed {
+                lock_path.parent().unwrap()
+            } else {
+                parent.path()
+            };
+            assert_eq!(std::fs::read_dir(unchanged).unwrap().count(), 0);
+
+            // Only the parent can restore the fence. Activation still owns
+            // that same file before publishing protection.
+            let activation =
+                begin_declarative_principal_root_protection_activation_migrating_plaintext(
+                    parent.path(),
+                    principal,
+                    &root,
+                    &[],
+                )
+                .unwrap();
+            assert!(lock_path.is_file());
+            let error =
+                write_principal_root_object(child.path(), principal, &root, &uri, &path, b"second")
+                    .unwrap_err();
+            assert!(error.is::<ProtectedRecordKeptElsewhere>());
+            assert_eq!(std::fs::read(&path).unwrap(), b"first");
+            store_test_principal_root_protection(parent.path(), principal);
+            drop(activation);
+            child_save_refuses_published_parent_protection(
+                parent.path(),
+                child.path(),
+                principal,
+                &root,
+                &uri,
+                &path,
+            );
+        }
+    }
+
+    #[test]
+    fn child_save_activation_first_refuses_during_and_after_activation() {
+        let parent = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir().unwrap();
+        let principal = "person:local:activation-first";
+        let root = principal_localhost_root(principal);
+        let uri = format!("{root}/Documents/save.md");
+        let path = rooted_localhost_fs_path(child.path(), &uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"first").unwrap();
+        let revision = principal_root_object_revision(principal, &uri, b"first");
+        let _launch = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+        let mut activation = Some(
+            begin_declarative_principal_root_protection_activation_migrating_plaintext(
+                parent.path(),
+                principal,
+                &root,
+                &[],
+            )
+            .unwrap(),
+        );
+
+        assert!(activation.as_ref().unwrap().plaintext_objects.is_empty());
+        assert!(
+            load_principal_root_protection(parent.path(), principal, &root)
+                .unwrap()
+                .is_none()
+        );
+
+        // Check every entry into the shared writer while activation owns the
+        // file lock before publishing protection, and after releasing the lock
+        // with protection published. The child is outside the parent's scan.
+        for phase in ["locked", "protected"] {
+            for writer in [
+                "plain",
+                "create",
+                "absent",
+                "revision",
+                "mutation",
+                "protected",
+            ] {
+                let started = std::time::Instant::now();
+                let result = match writer {
+                    "create" => {
+                        let uri = format!("{root}/Documents/new.md");
+                        let path = rooted_localhost_fs_path(child.path(), &uri).unwrap();
+                        create_principal_root_object(
+                            child.path(),
+                            principal,
+                            &root,
+                            &uri,
+                            &path,
+                            b"second",
+                        )
+                    }
+                    "absent" => {
+                        let uri = format!("{root}/Documents/new.md");
+                        let path = rooted_localhost_fs_path(child.path(), &uri).unwrap();
+                        write_principal_root_object_if_revision(
+                            child.path(),
+                            principal,
+                            &root,
+                            &uri,
+                            &path,
+                            b"second",
+                            PrincipalRootObjectPrecondition::Absent,
+                        )
+                    }
+                    "revision" => write_principal_root_object_if_revision(
+                        child.path(),
+                        principal,
+                        &root,
+                        &uri,
+                        &path,
+                        b"second",
+                        PrincipalRootObjectPrecondition::Revision(&revision),
+                    ),
+                    "mutation" => PrincipalRootObjectMutation::acquire(child.path())
+                        .unwrap()
+                        .write(principal, &root, &uri, &path, b"second"),
+                    "protected" => write_protected_principal_root_object(
+                        child.path(),
+                        principal,
+                        &root,
+                        &uri,
+                        &path,
+                        b"second",
+                    ),
+                    _ => write_principal_root_object(
+                        child.path(),
+                        principal,
+                        &root,
+                        &uri,
+                        &path,
+                        b"second",
+                    ),
+                };
+                assert!(started.elapsed() < std::time::Duration::from_secs(2));
+                let error = result.expect_err("activation owns the parent root");
+                assert!(
+                    error.is::<ProtectedRecordKeptElsewhere>(),
+                    "{phase}/{writer}: {error:#}"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), b"first");
+                let new_uri = format!("{root}/Documents/new.md");
+                assert!(!rooted_localhost_fs_path(child.path(), &new_uri)
+                    .unwrap()
+                    .exists());
+            }
+            if phase == "locked" {
+                store_test_principal_root_protection(parent.path(), principal);
+                drop(activation.take());
+            }
+        }
+    }
+
+    fn child_save_refuses_published_parent_protection(
+        parent: &Path,
+        child: &Path,
+        principal: &str,
+        root: &str,
+        uri: &str,
+        path: &Path,
+    ) {
+        assert!(load_principal_root_protection(parent, principal, root)
+            .unwrap()
+            .is_some());
+        let error =
+            write_principal_root_object(child, principal, root, uri, path, b"second").unwrap_err();
+        assert!(error.is::<ProtectedRecordKeptElsewhere>());
+        assert_eq!(std::fs::read(path).unwrap(), b"first");
+    }
+
+    #[test]
+    fn child_save_child_first_holds_parent_lifecycle_through_commit() {
+        let parent = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir().unwrap();
+        let principal = "person:local:child-first";
+        prepare_principal_root_lifecycle(parent.path()).unwrap();
+        let root = principal_localhost_root(principal);
+        let uri = format!("{root}/Documents/save.md");
+        let path = rooted_localhost_fs_path(child.path(), &uri).unwrap();
+        let _launch = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+        assert!(
+            load_principal_root_protection(child.path(), principal, &root)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            load_principal_root_protection(parent.path(), principal, &root)
+                .unwrap()
+                .is_none()
+        );
+        let (send, receive) = std::sync::mpsc::channel();
+        let parent_path = parent.path().to_path_buf();
+        let child_path = path.clone();
+        let activation_root = root.clone();
+        OBJECT_COMMIT_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |committing| {
+                assert_eq!(committing, child_path);
+                assert!(!committing.exists(), "child is paused before its rename");
+                let activation =
+                    begin_declarative_principal_root_protection_activation_migrating_plaintext(
+                        &parent_path,
+                        principal,
+                        &activation_root,
+                        &[],
+                    );
+                let refused = match activation {
+                    Err(error) => {
+                        assert_eq!(
+                            error
+                                .downcast_ref::<std::io::Error>()
+                                .map(|error| error.kind()),
+                            Some(ErrorKind::WouldBlock)
+                        );
+                        true
+                    }
+                    Ok(activation) => {
+                        // Without the fence, activation completes before the
+                        // paused child's plaintext commit, reproducing the race.
+                        assert!(activation.plaintext_objects.is_empty());
+                        store_test_principal_root_protection(&parent_path, principal);
+                        drop(activation);
+                        false
+                    }
+                };
+                send.send(refused).unwrap();
+            }));
+        });
+        PrincipalRootObjectMutation::acquire(child.path())
+            .unwrap()
+            .write(principal, &root, &uri, &path, b"first")
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert!(
+            receive.try_recv().unwrap(),
+            "parent activation overtook the child commit"
+        );
+
+        // Once the save returns, activation can scan and finish. The child
+        // copy is outside that scan, but its complete write precedes it.
+        let activation =
+            begin_declarative_principal_root_protection_activation_migrating_plaintext(
+                parent.path(),
+                principal,
+                &root,
+                &[],
+            )
+            .unwrap();
+        assert!(activation.plaintext_objects.is_empty());
+        store_test_principal_root_protection(parent.path(), principal);
+        drop(activation);
+        child_save_refuses_published_parent_protection(
+            parent.path(),
+            child.path(),
+            principal,
+            &root,
+            &uri,
+            &path,
+        );
+    }
+
+    #[test]
     fn principal_root_object_encrypts_when_root_is_protected() {
         let data_dir = tempfile::tempdir().unwrap();
         let principal_id = "person:local:protected-root";
@@ -13502,6 +14224,76 @@ mod tests {
         )
         .is_err());
         assert_eq!(std::fs::read(victim).unwrap(), b"preserve");
+    }
+
+    /// Principal-root saves require real parent folders. Create-only,
+    /// revision and plain writers preserve existing data on refusal.
+    #[cfg(unix)]
+    #[test]
+    fn principal_root_writers_refuse_a_symlinked_parent() {
+        for writer in ["create-only", "revision", "plain"] {
+            let data = tempfile::tempdir().unwrap();
+            let principal = "person:local:save-parent-link";
+            let protection = store_test_principal_root_protection(data.path(), principal);
+            let root = &protection.localhost_root;
+            let uri = format!("{root}/saves/game.sav");
+            let path = rooted_localhost_fs_path(data.path(), &uri).unwrap();
+            let saves = path.parent().unwrap();
+            // Control: with a real folder the same writer succeeds.
+            write_principal_root_object(data.path(), principal, root, &uri, &path, b"first")
+                .unwrap();
+            let revision = principal_root_object_revision(principal, &uri, b"first");
+            // The folder moves aside and a link takes its place.
+            let elsewhere = data.path().join("elsewhere");
+            std::fs::rename(saves, &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, saves).unwrap();
+            let moved = elsewhere.join("game.sav");
+            if writer == "create-only" {
+                std::fs::remove_file(&moved).unwrap();
+            }
+            let before = std::fs::read(&moved).ok();
+
+            let result = match writer {
+                "create-only" => write_principal_root_object_if_revision(
+                    data.path(),
+                    principal,
+                    root,
+                    &uri,
+                    &path,
+                    b"second",
+                    PrincipalRootObjectPrecondition::Absent,
+                ),
+                "revision" => write_principal_root_object_if_revision(
+                    data.path(),
+                    principal,
+                    root,
+                    &uri,
+                    &path,
+                    b"second",
+                    PrincipalRootObjectPrecondition::Revision(&revision),
+                ),
+                _ => write_principal_root_object(
+                    data.path(),
+                    principal,
+                    root,
+                    &uri,
+                    &path,
+                    b"second",
+                ),
+            };
+
+            let error = result.expect_err(writer).to_string();
+            assert!(
+                error.contains("rejects symlink components"),
+                "{writer}: {error}"
+            );
+            assert_eq!(std::fs::read(&moved).ok(), before, "{writer}");
+            assert_eq!(
+                std::fs::read_dir(&elsewhere).unwrap().count(),
+                usize::from(before.is_some()),
+                "{writer}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -15769,6 +16561,64 @@ mod tests {
         };
         let error = validate_principal_root_migration_plan(&plan).unwrap_err();
         assert!(error.to_string().contains("1-64 objects"));
+    }
+
+    #[test]
+    fn walletconnect_removed_principal_clears_only_its_session_file() {
+        let data = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let principal =
+            upsert_principal_for_binding(data.path(), passkey_binding(1, 100, 100), 100).unwrap();
+        let directory = data
+            .path()
+            .join("ElastOS/SystemServices/WalletConnect/sessions");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!(
+            "{}.json",
+            hex::encode(sha2::Sha256::digest(principal.principal_id.as_bytes()))
+        ));
+        std::fs::write(&path, b"{}").unwrap();
+        let other = directory.join(format!("{}.json", "aa".repeat(32)));
+        std::fs::write(&other, b"preserve").unwrap();
+        mutate_auth_state(data.path(), |state| {
+            state
+                .principals
+                .retain(|p| p.principal_id != principal.principal_id);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(other).unwrap(), b"preserve");
+    }
+
+    #[test]
+    fn walletconnect_principal_cleanup_failure_preserves_the_committed_auth_result() {
+        let data = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let principal =
+            upsert_principal_for_binding(data.path(), passkey_binding(1, 100, 100), 100).unwrap();
+        let directory = data
+            .path()
+            .join("ElastOS/SystemServices/WalletConnect/sessions");
+        std::fs::create_dir_all(directory.parent().unwrap()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let name = format!(
+            "{}.json",
+            hex::encode(sha2::Sha256::digest(principal.principal_id.as_bytes()))
+        );
+        std::fs::write(other.path().join(&name), b"preserve").unwrap();
+        std::os::unix::fs::symlink(other.path(), &directory).unwrap();
+        mutate_auth_state(data.path(), |state| {
+            state
+                .principals
+                .retain(|p| p.principal_id != principal.principal_id);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!load_auth_state(data.path())
+            .unwrap()
+            .principals
+            .iter()
+            .any(|p| p.principal_id == principal.principal_id));
+        assert_eq!(std::fs::read(other.path().join(name)).unwrap(), b"preserve");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { chromium, jsonResponse, makeAppearanceRecord, makeSystemSummary, startSystemFixtureServer } from "./system-uiux-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -67,7 +68,7 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
         if (guest) throw new Error("request failed: 403 admin passkey required");
         if (failReads) throw new Error("request failed: 503 service unavailable");
         // Each read is a fresh reply, as over HTTP.
-        return structuredClone({ ...status, connections, staged_connections: stagedConnections });
+        return structuredClone({ can_change: true, ...status, connections, staged_connections: stagedConnections });
       }
       const body = JSON.parse(init.body);
       attempts.push(body);
@@ -111,6 +112,35 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
     failReads: () => { failReads = true; },
     staged: () => stagedConnections };
 }
+
+test("wallet admin sees hosted connections read-only and keeps Use in Assistant", async () => {
+  const f = fixture([{
+    id: "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "Saved model",
+    provider: "openrouter", processor_label: "OpenRouter", selected_model: "fixture/model",
+    connected: true, operation: "text.generate", egress_state: "ready", egress_approval_state: "approved",
+  }], false, [{ id: "model:hosted-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", provider: "openrouter" }], { can_change: false });
+  await new Promise(setImmediate);
+  assert.equal(f.node("#ai-provider-add").hidden, true);
+  assert.equal(f.node("#ai-provider-form").hidden, true);
+  const buttons = [];
+  const collect = node => {
+    if (node.textContent) buttons.push(node.textContent);
+    for (const child of node.children) collect(child);
+  };
+  for (const card of f.node("#ai-provider-instances").children) collect(card);
+  assert.ok(buttons.includes("Saved model"));
+  assert.ok(buttons.includes("Use in Assistant"));
+  for (const label of ["Edit", "Disconnect", "Share", "End hosted approval", "Continue setup", "Discard staged key"]) {
+    assert.ok(!buttons.includes(label), label);
+  }
+  assert.equal(f.messages.at(-1), "Sign in with a passkey to change hosted AI.");
+  await new Promise(setImmediate);
+  f.node("#ai-provider-add").handlers.click();
+  await f.node("#ai-provider-validate").handlers.click();
+  await f.node("#ai-provider-save").handlers.click();
+  assert.equal(f.node("#ai-provider-form").hidden, true);
+  assert.equal(f.attempts.length, 0);
+});
 
 test("saved hosted connections keep management controls while Inbox owns access", async () => {
   const f = fixture([{
@@ -171,6 +201,7 @@ test("a decision model saved by an earlier release is listed so it can be discon
 test("Inbox approval prompts are neutral; real failures are errors", async () => {
   const f = fixture();
   f.pending();
+  await new Promise(setImmediate);
   f.node("#ai-provider-add").handlers.click();
   await f.node("#ai-provider-validate").handlers.click();
   assert.equal(f.messages.at(-1), "Approve this connection in Inbox, then check the key again.");
@@ -179,6 +210,7 @@ test("Inbox approval prompts are neutral; real failures are errors", async () =>
   assert.equal(f.messages.at(-1), "Approve this connection in Inbox, then select Save again.");
   assert.equal(f.stateNode.dataset.tone, "");
   const g = fixture();
+  await new Promise(setImmediate);
   g.node("#ai-provider-add").handlers.click();
   await g.node("#ai-provider-validate").handlers.click();
   assert.equal(g.messages.at(-1), "This Home could not check the key. Try again.");
@@ -208,6 +240,7 @@ test("System Models offers no Approval Lens evaluator choice", () => {
 
 test("hosted Save keeps one identity and entered key across activation failure and retry", async () => {
   const f = fixture();
+  await new Promise(setImmediate);
   f.node("#ai-provider-add").handlers.click();
   f.node("#ai-provider-name").value = "Chat";
   f.node("#ai-provider-model").value = "fixture/model";
@@ -225,6 +258,7 @@ test("hosted Save keeps one identity and entered key across activation failure a
   assert.equal(f.node("#ai-provider-key").value, "");
   assert.equal(f.node("#ai-provider-form").hidden, true);
   assert.equal(f.messages.at(-1), "This hosted model is saved on this Home.");
+  await new Promise(setImmediate);
   f.node("#ai-provider-add").handlers.click();
   await f.node("#ai-provider-save").handlers.click();
   assert.notEqual(f.attempts[2].id, first.id);
@@ -254,8 +288,8 @@ test("hosted key check names each known Runtime outcome and hides unknown detail
     ["request failed: 400 invalid OpenRouter key", "The provider rejected this key."],
     ["request failed: 500 Venice validation unavailable", "The provider sent an unexpected response. Try again later."],
     ["request failed: 500 OpenRouter validation unavailable", "The provider sent an unexpected response. Try again later."],
-    ["request failed: 403 admin passkey required", "Sign in with the Home admin passkey to check keys."],
-    ["request failed: 403 proof-bound passkey session required", "Sign in with the Home admin passkey to check keys."],
+    ["request failed: 403 admin passkey required", "Sign in with an admin passkey to check keys."],
+    ["request failed: 403 proof-bound passkey session required", "Sign in with an admin passkey to check keys."],
     ["request failed: 400 Hosted external HTTPS is paused until Runtime network authority is available.",
       "External HTTPS is paused on this Home."],
   ];
@@ -275,12 +309,14 @@ test("hosted key check names each known Runtime outcome and hides unknown detail
 test("Cancel after a failed Add restores provider choice and gives the next form a new identity", async () => {
   const f = fixture();
   f.pending();
+  await new Promise(setImmediate);
   f.node("#ai-provider-add").handlers.click();
   await f.node("#ai-provider-save").handlers.click();
   assert.equal(f.node("#ai-provider-kind").disabled, true);
   const firstId = f.attempts[0].id;
   f.node("#ai-provider-cancel").handlers.click();
   assert.equal(f.node("#ai-provider-instances").children.length, 1);
+  await new Promise(setImmediate);
   f.node("#ai-provider-add").handlers.click();
   assert.equal(f.node("#ai-provider-kind").disabled, false);
   f.node("#ai-provider-kind").value = "venice";
@@ -388,6 +424,7 @@ test("a live refresh waits for the person's open form and for the page's own req
   const f = fixture([venice]);
   await new Promise(setImmediate);
   const reads = f.reads.length;
+  await new Promise(setImmediate);
   f.node("#ai-provider-add").handlers.click();
   f.node("#ai-provider-name").value = "Typed name";
   f.node("#ai-provider-key").value = "typed-key";
@@ -425,6 +462,7 @@ test("a live refresh waits for the person's open form and for the page's own req
 test("a key the provider rejects is not kept staged; a check waiting for Inbox keeps its key behind Close", async () => {
   const f = fixture();
   f.rejectKey();
+  await new Promise(setImmediate);
   f.node("#ai-provider-add").handlers.click();
   f.node("#ai-provider-key").value = "test";
   await f.node("#ai-provider-validate").handlers.click();
@@ -439,6 +477,7 @@ test("a key the provider rejects is not kept staged; a check waiting for Inbox k
 
   const g = fixture();
   g.pending();
+  await new Promise(setImmediate);
   g.node("#ai-provider-add").handlers.click();
   await g.node("#ai-provider-validate").handlers.click();
   assert.equal(g.messages.at(-1), "Approve this connection in Inbox, then check the key again.");
@@ -483,6 +522,7 @@ test("a rejected key that cannot be removed is reported and stays on its card", 
   const f = fixture();
   f.rejectKey();
   f.failDiscard();
+  await new Promise(setImmediate);
   f.node("#ai-provider-add").handlers.click();
   f.node("#ai-provider-key").value = "test";
   await f.node("#ai-provider-validate").handlers.click();
@@ -503,6 +543,7 @@ test("a rejected key that cannot be removed while status cannot load points to a
   await new Promise(setImmediate);
   f.rejectKey();
   f.failDiscard();
+  await new Promise(setImmediate);
   f.node("#ai-provider-add").handlers.click();
   f.node("#ai-provider-key").value = "test";
   f.failReads();
@@ -573,7 +614,7 @@ function updateFixture(overrides = {}) {
   const panel = { hidden: true }, status = { textContent: "" }, top = {};
   const context = vm.createContext({
     AbortController,
-    runtimeUpdateNode: panel, runtimeUpdateButton: button, runtimeUpdateStatusNode: status,
+    runtimeUpdateNode: panel, runtimeUpdateButton: button, runtimeUpdateStatusNode: status, runtimeUpdateProgressNode: null,
     runtimeUpdate: undefined, runtimeUpdatePending: null, runtimeUpdateBusy: false, sourceChannelBusy: false, sourceChannelChoice: null,
     runtimeUpdateActive: true, runtimeUpdateTimer: 0, runtimeUpdateReconnects: 0,
     runtimeUpdateRequests: new Set(), runtimeUpdateInProgressSeen: false, runtimeUpdateFeedback: "",
@@ -628,8 +669,7 @@ function updateFixture(overrides = {}) {
 test("Home update requires a verified complete offer and a controller that can apply", () => {
   const f = updateFixture();
   assert.equal(f.button.hidden, false);
-  assert.equal(f.fields.get("update-current-version"), "1.0.0");
-  assert.equal(f.fields.get("update-new-version"), "1.1.0");
+  assert.equal(f.fields.get("update-heading"), "Update to ElastOS 1.1.0");
   assert.equal(f.fields.get("update-publisher"), "did:key:verified");
   assert.equal(f.fields.get("update-changes"), "A signed change.\nAnother signed change.");
   for (const refusal of [null, { configured: false }, { available: false }, { can_apply: false },
@@ -650,11 +690,29 @@ test("Home update requires a verified complete offer and a controller that can a
   f.context.renderRuntimeUpdate({ configured: true, available: false, can_apply: false,
     controller: { phase: "restarting", current_version: "1.0.0", new_version: "1.1.0" } });
   assert.equal(f.hiddenFields.get("update-offer"), false, "reopened System keeps durable progress versions");
-  assert.equal(f.fields.get("update-current-version"), "1.0.0");
-  assert.equal(f.fields.get("update-new-version"), "1.1.0");
+  assert.equal(f.fields.get("update-heading"), "Updating to ElastOS 1.1.0");
   assert.equal(f.hiddenFields.get("update-publisher-row"), true, "progress does not invent a publisher");
   f.context.renderRuntimeUpdate(null);
   assert.equal(f.timers.size, 0, "source Home without an installed controller has no update polling");
+});
+
+test("Home update heading follows the real target through active and inactive states", () => {
+  const f = updateFixture();
+  for (const phase of ["staging", "downloading", "verifying", "restarting"]) {
+    f.context.renderRuntimeUpdate({ configured: true, available: false,
+      controller: { phase, new_version: "2.0.2" } });
+    assert.equal(f.fields.get("update-heading"), "Updating to ElastOS 2.0.2", phase);
+  }
+  f.context.renderRuntimeUpdate({ ...f.offer, new_version: "2.1.0",
+    controller: { phase: "downloading", new_version: "2.0.2" } });
+  assert.equal(f.fields.get("update-heading"), "Updating to ElastOS 2.0.2", "active controller owns the target");
+  f.context.renderRuntimeUpdate({ ...f.offer, new_version: "2.1.0-rc.3" });
+  assert.equal(f.fields.get("update-heading"), "Update to ElastOS 2.1.0-rc.3");
+  for (const phase of ["ready", "updated", "restored", "failed"]) {
+    const inactive = updateFixture();
+    inactive.context.renderRuntimeUpdate({ configured: true, available: false, controller: { phase } });
+    assert.equal(inactive.fields.get("update-heading"), "ElastOS update", phase);
+  }
 });
 
 test("update notes draw as text lists under headings without Markdown marks", () => {
@@ -710,6 +768,42 @@ test("guest System summary keeps update controls and discovery polling hidden", 
   assert.equal(f.timers.size, 0);
 });
 
+test("Home update heading waits for passkey approval and stays an offer after cancellation", async () => {
+  for (const approved of [false, true]) {
+    let resolveApproval, rejectApproval;
+    const f = updateFixture({ requestPasskeyStepUp: () => new Promise((resolve, reject) => {
+      resolveApproval = resolve; rejectApproval = reject;
+    }) });
+    const applying = f.context.onRuntimeUpdateApply();
+    assert.equal(f.fields.get("update-heading"), "Update to ElastOS 1.1.0", "passkey prompt is an offer");
+    f.context.renderRuntimeUpdate({ ...f.offer, controller: { phase: "downloading", id: "another-page", new_version: "9.0.0" } });
+    assert.equal(f.fields.get("update-heading"), "Update to ElastOS 1.1.0", "polling cannot approve this page's choice");
+    f.context.renderRuntimeUpdate(f.offer);
+    if (approved) resolveApproval("approved");
+    else rejectApproval(new Error("passkey cancelled"));
+    await applying;
+    assert.equal(f.fields.get("update-heading"), approved ? "Updating to ElastOS 1.1.0" : "Update to ElastOS 1.1.0");
+    assert.equal(f.posts.length, approved ? 1 : 0);
+  }
+});
+
+test("Home update keeps the last good progress through transient and older polls", () => {
+  const f = updateFixture();
+  const active = { ...f.offer, controller: { id: "one", phase: "downloading",
+    completed_bytes: 750, total_bytes: 1000 } };
+  f.context.renderRuntimeUpdate(active);
+  for (const counters of [{ completed_bytes: 0, total_bytes: null }, { completed_bytes: 250, total_bytes: 1000 }]) {
+    f.context.renderRuntimeUpdate({ ...active, controller: { ...active.controller, ...counters } });
+    assert.equal(f.context.runtimeUpdate.controller.completed_bytes, 750);
+    assert.equal(f.context.runtimeUpdate.controller.total_bytes, counters.total_bytes);
+  }
+  f.context.renderRuntimeUpdate({ ...active, controller: { ...active.controller, completed_bytes: 800 } });
+  assert.equal(f.context.runtimeUpdate.controller.completed_bytes, 800);
+  f.context.renderRuntimeUpdate({ ...active, controller: { ...active.controller, id: "two", completed_bytes: 0, total_bytes: null } });
+  assert.equal(f.context.runtimeUpdate.controller.completed_bytes, 0, "a different request starts fresh");
+  assert.equal(f.context.runtimeUpdate.controller.total_bytes, null);
+});
+
 test("Home update freezes one exact passkey intent and retries a lost response with identical bytes", async () => {
   let approve;
   let attempt = 0;
@@ -741,7 +835,7 @@ test("Home update freezes one exact passkey intent and retries a lost response w
   assert.deepEqual(JSON.parse(f.posts[0].body), { ...intent, step_up_token: "approved-exact-choice" });
   assert.equal(intent.release_cid, "release-exact");
   assert.equal(intent.new_version, "1.1.0");
-  assert.equal(f.fields.get("update-new-version"), "1.1.0", "progress retains the approved choice");
+  assert.equal(f.fields.get("update-heading"), "Updating to ElastOS 1.1.0", "progress retains the approved choice");
   await f.context.onRuntimeUpdateApply();
   assert.equal(f.approvals.length, 1, "queued choice has one action");
   f.context.renderRuntimeUpdate({ ...f.offer, controller: { phase: "updated", id: "another-choice", message: "Other result" } });
@@ -992,7 +1086,7 @@ test("the restart gets the full polling budget however long the download took", 
   await f.context.onRuntimeUpdateApply();
   const id = f.context.runtimeUpdatePending.intent.request_id;
   f.context.refreshSystemSummary = async () => f.context.renderRuntimeUpdate(
-    { ...f.offer, controller: { id, phase: "downloading", message: "Downloading the update (88 MB)." } });
+    { ...f.offer, controller: { id, phase: "downloading", message: "Downloading the update." } });
   await f.advance(600_000);
   f.context.refreshSystemSummary = async () => { throw new TypeError("connection refused"); };
   await f.advance(130_000);
@@ -1130,7 +1224,7 @@ test("System shows matching download and verification progress while Home stays 
   await f.context.onRuntimeUpdateApply();
   const id = f.context.runtimeUpdatePending.intent.request_id;
   for (const [phase, message] of [
-    ["downloading", "Downloading the update (88 MB). Home restarts when the update is ready."],
+    ["downloading", "Downloading the update. Home restarts when the update is ready."],
     ["verifying", "Verifying the update. Home restarts when the update is ready."],
   ]) {
     f.context.renderRuntimeUpdate({ ...f.offer, controller: { id, phase, message } });
@@ -1194,7 +1288,7 @@ test("a slow update keeps polling while Home reports the approved download", asy
   const f = updateFixture();
   await f.context.onRuntimeUpdateApply();
   const id = f.context.runtimeUpdatePending.intent.request_id;
-  const message = "Downloading the update (88 MB). Home restarts when the update is ready.";
+  const message = "Downloading the update. Home restarts when the update is ready.";
   f.context.refreshSystemSummary = async () => f.context.renderRuntimeUpdate({ ...f.offer, controller: { id, phase: "downloading", message } });
   for (let poll = 0; poll < 100; poll += 1) await f.context.pollRuntimeUpdate();
   assert.equal(f.status.textContent, message);
@@ -1294,77 +1388,71 @@ test("Community missing configuration stays hidden and malformed state cannot en
 });
 
 test("Show me in Community offers three modes, sets only the caller's own and reverts on refusal", async () => {
-  const row = { hidden: true }, section = { hidden: true };
-  const option = mode => {
-    const attrs = new Map([["aria-checked", "false"]]), classes = new Set();
-    return {
-      dataset: { presenceMode: mode }, disabled: true, classes,
-      classList: { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)) },
-      setAttribute: (key, value) => attrs.set(key, value), getAttribute: key => attrs.get(key),
-    };
-  };
-  const options = ["always", "while_open", "hidden"].map(option);
-  const checked = () => options.filter(o => o.getAttribute("aria-checked") === "true").map(o => o.dataset.presenceMode);
-  const fields = new Map(), hidden = new Map(), requests = [];
-  let reply = { schema: "elastos.community-presence/v1", configured: true, joined: true, community_presence: "requested" };
-  const context = vm.createContext({
-    communitySection: section, communityPresenceRow: row, communityPresenceOptions: options, hasShellAccess: () => true,
-    setTextFields: (key, value) => fields.set(key, value),
-    setHiddenFields: (key, value) => hidden.set(key, value),
-    shellHeaders: value => value || {}, publicSystemError: (_, fallback) => fallback,
-    AbortController, runtimeUpdateRequests: new Set(),
-    window: { setTimeout: () => 1, clearTimeout: () => {} },
-    fetchJson: async (path, init) => { requests.push({ path, ...init }); return reply; },
+  let configured = true, joined = true, mode = "requested", refuse = false, unavailable = false, presenceReads = 0;
+  const requests = [];
+  const server = await startSystemFixtureServer({
+    title: "Community presence",
+    async onApiRequest({ request, response, url }) {
+      if (url.pathname === "/api/apps/system/summary") { jsonResponse(response, makeSystemSummary(makeAppearanceRecord())); return true; }
+      if (url.pathname === "/api/apps/system/community") { jsonResponse(response, { schema:"elastos.community-membership/v1", configured, joined }); return true; }
+      if (url.pathname !== "/api/apps/system/community/presence") return false;
+      presenceReads++;
+      if (unavailable) { jsonResponse(response, {error:"Unavailable"}, 503); return true; }
+      if (request.method === "POST") {
+        let raw = ""; for await (const chunk of request) raw += chunk;
+        requests.push({path:url.pathname, body:JSON.parse(raw)});
+        if (refuse) { jsonResponse(response, {error:"Changed"}, 409); return true; }
+        mode = JSON.parse(raw).mode;
+      }
+      jsonResponse(response, {schema:"elastos.community-presence/v1", configured, joined, community_presence:mode}); return true;
+    },
   });
-  const start = source.indexOf("function configureCommunityPresence(");
-  const end = source.indexOf("function configureAiProvider(", start);
-  const fetchStart = source.indexOf("async function fetchRuntimeUpdateJson(");
-  const fetchEnd = source.indexOf("async function onRuntimeUpdateApply(", fetchStart);
-  vm.runInContext(`let communityPresenceBusy = false; var communityMembership = null; ${source.slice(start, end)} ${source.slice(fetchStart, fetchEnd)}`, context);
+  const browser = await chromium.launch({headless:true});
+  try {
+    const page = await browser.newPage(); page.setDefaultTimeout(5000);
+    async function open() {
+      await page.goto(`${server.baseUrl}/fixture?settings=security`);
+      const frame = await page.locator("#system-frame").elementHandle().then(h => h.contentFrame());
+      await frame.waitForFunction(() => document.querySelector('[data-field="source-installed-version"]').textContent.length > 0);
+      return frame;
+    }
+    let frame = await open();
+    const checked = () => frame.locator('#community-presence [aria-checked="true"]').evaluateAll(nodes => nodes.map(node => node.dataset.presenceMode));
+    await frame.waitForFunction(() => !document.querySelector('[data-presence-mode="always"]').disabled);
+    assert.deepEqual(await checked(), [], "an open request shows no choice");
+    await frame.locator('[data-presence-mode="while_open"]').click();
+    await frame.waitForFunction(() => !document.querySelector('[data-presence-mode="while_open"]').disabled);
+    assert.deepEqual(requests.at(-1), {path:"/api/apps/system/community/presence", body:{mode:"while_open"}});
+    assert.deepEqual(await checked(), ["while_open"]);
+    refuse = true; await frame.locator('[data-presence-mode="always"]').click();
+    await frame.locator('[data-field="community-presence-status"]').waitFor({state:"visible"});
+    assert.deepEqual(await checked(), ["while_open"], "refusal keeps the saved choice");
+    refuse = false; mode = "refused"; frame = await open();
+    await frame.waitForFunction(() => document.querySelector('[data-presence-mode="hidden"]').getAttribute("aria-checked") === "true");
+    assert.deepEqual(await checked(), ["hidden"]);
+    joined = false; mode = "always"; frame = await open();
+    await frame.waitForFunction(() => document.querySelector('[data-presence-mode="always"]').getAttribute("aria-checked") === "true");
+    assert.equal(await frame.locator('#community-presence button:enabled').count(), 0);
+    configured = false; frame = await open();
+    assert.equal(await frame.locator('#community-presence-row').isVisible(), false);
+    configured = true; joined = true; unavailable = true; frame = await open();
+    await frame.locator('[data-field="community-presence-status"]').waitFor({state:"visible"});
+    assert.equal(await frame.locator('#community-presence-row').isVisible(), true);
+    assert.equal(await frame.locator('#community-presence button:enabled').count(), 0);
+    configured = false; const before = presenceReads; frame = await open();
+    assert.equal(await frame.locator('#community-membership').isVisible(), false);
+    assert.equal(presenceReads, before, "unconfigured Home leaves presence unread");
+    assert.deepEqual(server.requestFailures, []);
+  } finally { await browser.close(); await server.close(); }
+});
 
-  await context.refreshCommunityPresence();
-  assert.equal(row.hidden, false);
-  assert.deepEqual(checked(), [], "an open request shows no choice until the person makes one");
-  assert.ok(options.every(o => !o.disabled));
-
-  reply = { ...reply, community_presence: "while_open" };
-  await context.updateCommunityPresence("while_open");
-  const post = requests.at(-1);
-  assert.equal(post.path, "/api/apps/system/community/presence");
-  assert.deepEqual(JSON.parse(post.body), { mode: "while_open" });
-  assert.deepEqual(checked(), ["while_open"]);
-  assert.ok(options.find(o => o.dataset.presenceMode === "while_open").classes.has("active"));
-
-  context.fetchJson = async () => { throw new Error("request failed: 409"); };
-  await context.updateCommunityPresence("always");
-  assert.deepEqual(checked(), ["while_open"], "a refused change keeps the last accepted choice");
-  assert.equal(hidden.get("community-presence-status"), false);
-
-  context.fetchJson = async () => ({ ...reply, community_presence: "refused" });
-  await context.refreshCommunityPresence();
-  assert.deepEqual(checked(), ["hidden"], "Never in Inbox shows as Hidden");
-
-  context.fetchJson = async () => ({ ...reply, joined: false, community_presence: "always" });
-  await context.refreshCommunityPresence();
-  assert.ok(options.every(o => o.disabled), "a Home that left Community cannot change it until it rejoins");
-
-  row.hidden = true;
-  context.fetchJson = async () => ({ ...reply, configured: false });
-  await context.refreshCommunityPresence();
-  assert.equal(row.hidden, true, "a Home without Community keeps the row hidden");
-  assert.equal(section.hidden, true);
-  context.fetchJson = async () => { throw new Error("request failed: 500"); };
-  await context.refreshCommunityPresence();
-  assert.equal(section.hidden, false, "a presence load failure is visible");
-  assert.equal(row.hidden, false);
-  assert.equal(hidden.get("community-presence-status"), false);
-  assert.ok(options.every(o => o.disabled));
-
-  section.hidden = true; row.hidden = true;
-  context.communityMembership = { configured: false };
-  let reads = 0;
-  context.fetchJson = async () => { reads++; throw new Error("request failed: 500"); };
-  await context.refreshCommunityPresence();
-  assert.equal(reads, 0, "a Home without Community never reads presence");
-  assert.equal(section.hidden, true, "and a presence failure cannot reveal it");
+test("System refreshes an active update each second and slows down when hidden", () => {
+  const f = updateFixture();
+  for (const phase of ["staging", "downloading", "verifying"]) {
+    f.context.renderRuntimeUpdate({ ...f.offer, controller: { phase, completed_bytes: 250, total_bytes: 1000 } });
+    assert.equal(f.timers.get(f.context.runtimeUpdateTimer).delay, 1000, phase);
+  }
+  f.context.document.hidden = true;
+  f.context.scheduleRuntimeUpdateRefresh();
+  assert.equal(f.timers.get(f.context.runtimeUpdateTimer).delay, 30000);
 });

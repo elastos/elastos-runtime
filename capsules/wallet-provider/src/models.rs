@@ -12,6 +12,12 @@ pub(super) struct LinkedAccount {
     pub(super) connector_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wallet_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wallet_mark: Option<String>,
     pub(super) linked_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) revoked_at: Option<u64>,
@@ -107,9 +113,10 @@ impl BitcoinChallengeV1 {
             .collect::<Vec<_>>()
             .join("\n");
         format!(
-            "{domain} wants you to prove Bitcoin account ownership:\n{address}\n\nURI: {uri}\nVersion: 1\nNetwork: {network}\nNonce: {nonce}\nIssued At: {issued_at}\nExpiration Time: {expires_at}\nResources:\n{resources}",
+            "{domain} wants you to prove Bitcoin account ownership:\n{address}\n\n{statement}\n\nURI: {uri}\nVersion: 1\nNetwork: {network}\nNonce: {nonce}\nIssued At: {issued_at}\nExpiration Time: {expires_at}\nResources:\n{resources}",
             domain = self.domain,
             address = self.address,
+            statement = elastos_auth::WALLET_LINK_STATEMENT,
             uri = self.uri,
             network = self.network,
             nonce = self.nonce,
@@ -130,6 +137,12 @@ pub(super) enum ApprovalStatus {
     Expired,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum WalletOutcome {
+    Declined,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(super) struct WalletApprovalRequest {
     pub(super) schema: String,
@@ -140,6 +153,8 @@ pub(super) struct WalletApprovalRequest {
     pub(super) authority_binding: String,
     pub(super) kind: String,
     pub(super) status: ApprovalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wallet_outcome: Option<WalletOutcome>,
     pub(super) principal_id: String,
     pub(super) account_id: String,
     pub(super) proof_binding_id: String,

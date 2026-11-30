@@ -6,6 +6,196 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ## [Unreleased]
 
+### Developer detail
+
+- The behaviour gate rejects incomplete or missing test results, early exits
+  and stalled files. Its completion supervisor reports the file and first
+  unfinished test, ends with one PASS or FAIL verdict, and stops its workers
+  when the gate exits. Plain smoke scripts finish naturally with process.exitCode.
+
+## [2.0.2] - 2026-11-29
+
+### Added
+
+- Marketplace adds Qwen3.5 9B for use on this computer. After updating, press Use again on each model you already use.
+- In System > Accounts, Add wallet takes one wallet signature, then a passkey approves sign-in access. Wallet manages payment connections. Sign in offers your available methods and can remember your choice on this device.
+- WalletConnect connects your wallet to Wallet. Scan the QR code with your wallet, or copy the connection link. Compatible browser wallets can connect through the MetaMask option, which uses MetaMask when it is installed.
+- Wallet shows ESC and Base balances for built-in EVM addresses.
+- To start Home without opening a browser window, use elastos home --browser --no-open. Updates and Undo keep this choice.
+
+### Changed
+
+- Wallet keeps its address, Send, Receive and signer screens. Manage wallet sign-in in System > Accounts. Saved sign-in wallets keep working after the update.
+- Sign-in screens use the same names for accounts and sign-in methods.
+- Direct messages reach contacts on other networks while both Homes are on. Chat explains why a message is Delivery unconfirmed and what you can do, such as checking that both Homes and their networks are on.
+- MetaMask, UniSat and WalletConnect open in smaller windows that show one step at a time. Marketplace opens these connection windows through Wallet.
+- Wallet requests are headed by the action, such as Sign a message, and show the network and the app or website that asked. Browser sends website wallet requests to the wallet you selected.
+- Inbox asks once before WalletConnect uses the internet. That permission covers WalletConnect in Wallet, Add wallet in System > Accounts and wallet sign-in. Turn Off in that Inbox entry ends all of them, including open sign-in attempts.
+- A connected account without a name shows Your wallet.
+- Model downloads and Library uploads show their progress and use the same units for file sizes.
+- Home checks for updates in the background by default. Inbox checks that an update is available before showing a notice. System > About shows release notes and update download progress. To stop background checks, turn off Check for updates automatically there.
+- The Recovery Kit and backup screens say what a kit saves and when to save a new one. Notifications and Inbox entries show their whole text. Wallet, Inbox and System use plainer words for requests, settings and recovery steps.
+
+### Fixed
+
+- Wallet shows a larger Receive QR code with more space around it.
+- New passkeys show which Home they belong to in the browser's picker. Existing passkeys keep their saved names. Home keeps at least one admin passkey. Removing a passkey asks you to confirm and signs out the windows that used it.
+- Home and apps can enter full screen in Safari and the desktop app. Apps load in Safari and other WebKit browsers.
+- Home repairs local Community connection failures, keeps trying while it runs, and shows the same reconnecting state in Chat and System. Community posts keep arriving when one connection stalls.
+- To add another address from a wallet connected through WalletConnect, choose Add address. Choose another account in your wallet, then get a new QR code and scan it. You can also scan with another wallet.
+- Wallet keeps your rejection or dismissal visible when its request list refreshes. A WalletConnect payment stays in Wallet, even after the request expires, until your wallet confirms or declines it or you press Dismiss.
+- Assistant opens from Marketplace and offers to get a model when none is installed. Manage models opens System at its model section, including when System is maximized, minimized or on another Desktop.
+- Typing in a new document stays in the document.
+- After you refuse internet access, Browser asks again when you press Return, and returns to full screen when you allow it. Browser keeps your page when its internet access is renewed.
+- Browser displays Chinese, Japanese and Korean text, and opens on the first try after its engine finishes downloading.
+- Copy works in Wallet, its connection windows and Assistant.
+- Updating works for a Home installed through a linked folder.
+- A newly connected wallet appears right away. System's Add wallet and Wallet's Connect buttons respond when pressed while the screen refreshes. The Wallet window scrolls without clicking elsewhere.
+
+### Security
+
+- Apps open in separate browser sandboxes and need permission to reach private data. Apps get stricter checks on whose data they reach, and Home checks more carefully which programs it starts. Error messages from Home, Library, Inbox and System keep this computer's file locations private.
+- Protected-content pools are switched off in this release.
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173). Importing a Recovery Kit does not yet ask for your passkey again (#403), and on Linux the Browser helper is installed without a hash check (#406).
+
+## [2.0.2-rc.4] - 2026-11-29
+
+### Added
+
+- Marketplace adds Qwen3.5 9B for use on this computer. After updating, press Use again on each model you already use.
+- In System > Accounts, Add wallet takes one wallet signature, then a passkey approves sign-in access. Wallet manages payment connections. Sign in offers your available methods and can remember your choice on this device.
+- WalletConnect connects your wallet to Wallet. Scan the QR code with your wallet, or copy the connection link. Compatible browser wallets can connect through the MetaMask option, which uses MetaMask when it is installed.
+- Wallet shows ESC and Base balances for built-in EVM addresses.
+- To start Home without opening a browser window, use elastos home --browser --no-open. Updates and Undo keep this choice.
+
+### Changed
+
+- Wallet keeps its address, Send, Receive and signer screens. Manage wallet sign-in in System > Accounts. Saved sign-in wallets keep working after the update.
+- Sign-in screens use the same names for accounts and sign-in methods.
+- Direct messages reach contacts on other networks while both Homes are on. Chat explains why a message is Delivery unconfirmed and what you can do, such as checking that both Homes and their networks are on.
+- MetaMask, UniSat and WalletConnect open in smaller windows that show one step at a time. Marketplace opens these connection windows through Wallet.
+- Wallet requests are headed by the action, such as Sign a message, and show the network and the app or website that asked. Browser sends website wallet requests to the wallet you selected.
+- Inbox asks once before WalletConnect uses the internet. That permission covers WalletConnect in Wallet, Add wallet in System > Accounts and wallet sign-in. Turn Off in that Inbox entry ends all of them, including open sign-in attempts.
+- A connected account without a name shows Your wallet.
+- Model downloads and Library uploads show their progress and use the same units for file sizes.
+- Home checks for updates in the background by default. Inbox checks that an update is available before showing a notice. System > About shows release notes and update download progress. To stop background checks, turn off Check for updates automatically there.
+- The Recovery Kit and backup screens say what a kit saves and when to save a new one. Notifications and Inbox entries show their whole text. Wallet, Inbox and System use plainer words for requests, settings and recovery steps.
+
+### Fixed
+
+- Since 2.0.2-rc.3: Homes on 2.0.1 and 2.0.2-rc.1 can update again. 2.0.2-rc.3 could not be installed as an update from those versions.
+- Wallet shows a larger Receive QR code with more space around it.
+- New passkeys show which Home they belong to in the browser's picker. Existing passkeys keep their saved names. Home keeps at least one admin passkey. Removing a passkey asks you to confirm and signs out the windows that used it.
+- Home and apps can enter full screen in Safari and the desktop app. Apps load in Safari and other WebKit browsers.
+- Home repairs local Community connection failures, keeps trying while it runs, and shows the same reconnecting state in Chat and System. Community posts keep arriving when one connection stalls.
+- To add another address from a wallet connected through WalletConnect, choose Add address. Choose another account in your wallet, then get a new QR code and scan it. You can also scan with another wallet.
+- Wallet keeps your rejection or dismissal visible when its request list refreshes. A WalletConnect payment stays in Wallet, even after the request expires, until your wallet confirms or declines it or you press Dismiss.
+- Assistant opens from Marketplace and offers to get a model when none is installed. Manage models opens System at its model section, including when System is maximized, minimized or on another Desktop.
+- Typing in a new document stays in the document.
+- After you refuse internet access, Browser asks again when you press Return, and returns to full screen when you allow it. Browser keeps your page when its internet access is renewed.
+- Browser displays Chinese, Japanese and Korean text, and opens on the first try after its engine finishes downloading.
+- Copy works in Wallet, its connection windows and Assistant.
+- Updating works for a Home installed through a linked folder.
+- A newly connected wallet appears right away. System's Add wallet and Wallet's Connect buttons respond when pressed while the screen refreshes. The Wallet window scrolls without clicking elsewhere.
+
+### Security
+
+- Apps open in separate browser sandboxes and need permission to reach private data. Apps get stricter checks on whose data they reach, and Home checks more carefully which programs it starts. Error messages from Home, Library, Inbox and System keep this computer's file locations private.
+- Protected-content pools are switched off in this release.
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173). Importing a Recovery Kit does not yet ask for your passkey again (#403), and on Linux the Browser helper is installed without a hash check (#406).
+
+## [2.0.2-rc.3] - 2026-11-28
+
+### Added
+
+- Marketplace adds Qwen3.5 9B for use on this computer. After updating, press Use again on each model you already use.
+- In System > Accounts, Add wallet takes one wallet signature, then a passkey approves sign-in access. Wallet manages payment connections. Sign in offers your available methods and can remember your choice on this device.
+- WalletConnect connects your wallet to Wallet. Scan the QR code with your wallet, or copy the connection link. Compatible browser wallets can connect through the MetaMask option, which uses MetaMask when it is installed.
+- Wallet shows ESC and Base balances for built-in EVM addresses.
+- To start Home without opening a browser window, use elastos home --browser --no-open. Updates and Undo keep this choice.
+
+### Changed
+
+- Wallet keeps its address, Send, Receive and signer screens. Manage wallet sign-in in System > Accounts. Saved sign-in wallets keep working after the update.
+- Sign-in screens use the same names for accounts and sign-in methods.
+- Direct messages reach contacts on other networks while both Homes are on. Chat explains why a message is Delivery unconfirmed and what you can do, such as checking that both Homes and their networks are on.
+- MetaMask, UniSat and WalletConnect open in smaller windows that show one step at a time. Marketplace opens these connection windows through Wallet.
+- Wallet requests are headed by the action, such as Sign a message, and show the network and the app or website that asked. Browser sends website wallet requests to the wallet you selected.
+- Inbox asks once before WalletConnect uses the internet. That permission covers WalletConnect in Wallet, Add wallet in System > Accounts and wallet sign-in. Turn Off in that Inbox entry ends all of them, including open sign-in attempts.
+- A connected account without a name shows Your wallet.
+- Model downloads and Library uploads show their progress and use the same units for file sizes.
+- Home checks for updates in the background by default. Inbox checks that an update is available before showing a notice. System > About shows release notes and update download progress. To stop background checks, turn off Check for updates automatically there.
+- The Recovery Kit and backup screens say what a kit saves and when to save a new one. Notifications and Inbox entries show their whole text. Wallet, Inbox and System use plainer words for requests, settings and recovery steps.
+
+### Fixed
+
+- Since 2.0.2-rc.1: Wallet sign-in moves to System > Accounts. Receive has a larger QR code. Add wallet in System and Connect in Wallet work during refresh. One Inbox permission covers all WalletConnect uses. Browser sends website wallet requests to the wallet you selected, displays Chinese, Japanese and Korean text, and opens after its engine downloads. Marketplace adds Qwen3.5 9B. Manage models opens System's model section.
+- Wallet shows a larger Receive QR code with more space around it.
+- New passkeys show which Home they belong to in the browser's picker. Existing passkeys keep their saved names. Home keeps at least one admin passkey. Removing a passkey asks you to confirm and signs out the windows that used it.
+- Home and apps can enter full screen in Safari and the desktop app. Apps load in Safari and other WebKit browsers.
+- Home repairs local Community connection failures, keeps trying while it runs, and shows the same reconnecting state in Chat and System. Community posts keep arriving when one connection stalls.
+- To add another address from a wallet connected through WalletConnect, choose Add address. Choose another account in your wallet, then get a new QR code and scan it. You can also scan with another wallet.
+- Wallet keeps your rejection or dismissal visible when its request list refreshes. A WalletConnect payment stays in Wallet, even after the request expires, until your wallet confirms or declines it or you press Dismiss.
+- Assistant opens from Marketplace and offers to get a model when none is installed. Manage models opens System at its model section, including when System is maximized, minimized or on another Desktop.
+- Typing in a new document stays in the document.
+- After you refuse internet access, Browser asks again when you press Return, and returns to full screen when you allow it. Browser keeps your page when its internet access is renewed.
+- Browser displays Chinese, Japanese and Korean text, and opens on the first try after its engine finishes downloading.
+- Copy works in Wallet, its connection windows and Assistant.
+- Updating works for a Home installed through a linked folder.
+- A newly connected wallet appears right away. System's Add wallet and Wallet's Connect buttons respond when pressed while the screen refreshes. The Wallet window scrolls without clicking elsewhere.
+
+### Security
+
+- Apps open in separate browser sandboxes and need permission to reach private data. Apps get stricter checks on whose data they reach, and Home checks more carefully which programs it starts. Error messages from Home, Library, Inbox and System keep this computer's file locations private.
+- Protected-content pools are switched off in this release.
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173). Importing a Recovery Kit does not yet ask for your passkey again (#403), and on Linux the Browser helper is installed without a hash check (#406).
+
+## [2.0.2-rc.1] - 2026-11-21
+
+### Added
+
+- In System > Accounts, Add wallet takes one wallet signature, then a passkey approves sign-in access. Payment connections are managed separately in Wallet. Sign in offers your available methods and can remember your choice on this device.
+- WalletConnect connects your wallet to Wallet. Scan the QR code with your wallet, or copy the connection link.
+- Compatible browser wallets can connect through the MetaMask option. When MetaMask is installed, the option uses MetaMask.
+- To start Home without opening a browser window, use elastos home --browser --no-open. Updates and Undo keep this choice.
+
+### Changed
+
+- Chat explains why a direct message is Delivery unconfirmed and what you can do, such as checking that both Homes and their networks are on.
+- MetaMask, UniSat and WalletConnect open in smaller windows that show one step at a time.
+- Wallet requests are headed by the action, such as Sign a message, and show the network and the app or website that asked.
+- Inbox asks before WalletConnect uses the internet, and you can turn that access off in the same Inbox entry.
+- Before you remove a connected account, Wallet explains that your funds stay unchanged and removing it does not cancel a transaction in your wallet.
+- A connected account without a name shows Your wallet.
+- Marketplace opens the MetaMask, UniSat and WalletConnect connection windows through Wallet.
+- Model downloads and Library uploads show their progress and use the same units for file sizes.
+- Home checks for updates in the background by default. Inbox tells you when an update is available. System > About shows release notes and update download progress. To stop background checks, turn off Check for updates automatically there.
+- The Recovery Kit and backup screens say what a kit saves and when to save a new one. Notifications and Inbox entries show their whole text.
+- Wallet, Inbox and System use plainer words for requests, settings and recovery steps.
+- Direct messages reach contacts on other networks while both Homes are on.
+
+### Fixed
+
+- New passkeys show which Home they belong to in the browser's picker. Existing passkeys keep their saved names.
+- Home and apps can enter full screen in Safari and the desktop app.
+- Apps load in Safari and other WebKit browsers.
+- Home repairs local Community connection failures, keeps trying while it runs, and shows the same reconnecting state in Chat and System.
+- Community posts keep arriving when one connection stalls.
+- To add another account from a connected wallet, choose Add account. Switch account in your wallet, then scan a new QR code.
+- Wallet keeps showing your answer to a request when its request list refreshes.
+- You can dismiss an unfinished WalletConnect payment in Wallet. Home can record a later WalletConnect confirmation for up to 24 hours after the request expires.
+- Assistant opens from Marketplace and offers to get a model when none is installed.
+- Typing in a new document stays in the document.
+- After you refuse internet access, Browser asks again when you press Return, and returns to full screen when you allow it. Browser keeps your page when its internet access is renewed.
+- Home keeps at least one admin passkey. Removing a passkey asks you to confirm and signs out the windows that used it.
+- Updating works for a Home installed through a linked folder.
+
+### Security
+
+- Apps get stricter checks on whose data they reach, and Home checks more carefully which programs it starts.
+- Error messages from Home, Library, Inbox and System no longer show where files are stored on this computer.
+- Isolation status: apps open in separate browser sandboxes and need permission to reach private data. Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approvals are not yet shown on a screen only the Runtime controls, importing a Recovery Kit does not yet ask for your passkey again (#403), and on Linux the Browser helper is installed without a hash check (#406). See the isolation plan (#173).
+
 ## [2.0.1] - 2026-11-09
 
 ### Added

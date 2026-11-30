@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check CI release/cache decisions without builds, Docker, or publication."""
 import base64
+from datetime import date
 import os
 import hashlib
 import io
@@ -494,6 +495,19 @@ def validate_jetson_package_lifecycle(source):
                 raise AssertionError(f"Jetson verification lacks its package on {event} {runner}")
 
 
+def validate_audit_review_dates(source, today):
+    for raw in re.findall(r"\bre-review by\s+(\S+)", source, re.I):
+        deadline = raw.rstrip(".;,")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", deadline):
+            raise AssertionError(f"invalid audit re-review date: {raw}")
+        try:
+            due = date.fromisoformat(deadline)
+        except ValueError as error:
+            raise AssertionError(f"invalid audit re-review date: {raw}") from error
+        if due < today:
+            raise AssertionError(f"audit exception re-review by {deadline} has passed ({today})")
+
+
 def validate_dependency_audit(source):
     """Every tracked lockfile meets the current RustSec database on every event."""
     workflow_jobs = jobs(source)
@@ -533,11 +547,21 @@ def validate_dependency_audit(source):
             '#!/bin/sh\nprintf \'%s|%s\\n\' "$(pwd -P)" "$*" >> "$AUDIT_LOG"\n'
             'case " $* " in *" ../$AUDIT_FAIL "*) exit 1 ;; esac\n')
         (tools / "cargo-audit").chmod(0o755)
-        for failing in (None, *locks):
+        (tools / "python3").write_text(
+            '#!/bin/sh\n'
+            '[ "$#" = 4 ] && [ "$1" = ../scripts/check-carrier-vendor.py ] && '
+            '[ "$2" = --audit ] && [ "$3" = --db ] || exit 97\n'
+            'printf \'%s|%s\\n\' "$(pwd -P)" "$*" >> "$VENDOR_AUDIT_LOG"\n'
+            '[ "$AUDIT_FAIL" != vendored ]\n')
+        (tools / "python3").chmod(0o755)
+        for failing in (None, *locks, "vendored"):
             log = Path(directory) / "audit.log"
             log.write_text("")
+            vendor_log = Path(directory) / "vendor-audit.log"
+            vendor_log.write_text("")
             env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
-                   "RUNNER_TEMP": directory, "AUDIT_LOG": str(log), "AUDIT_FAIL": failing or "none"}
+                   "RUNNER_TEMP": directory, "AUDIT_LOG": str(log),
+                   "VENDOR_AUDIT_LOG": str(vendor_log), "AUDIT_FAIL": failing or "none"}
             result = subprocess.run(["/bin/bash", "-c", script], cwd=root / "elastos", env=env,
                                     capture_output=True, text=True, timeout=30)
             calls = [line.split("|", 1) for line in log.read_text().splitlines()]
@@ -547,6 +571,9 @@ def validate_dependency_audit(source):
                 raise AssertionError("cargo-audit runs where elastos/.cargo/audit.toml applies")
             if any("--no-fetch" in args for _, args in calls):
                 raise AssertionError("cargo-audit retains online yanked checks for every lockfile")
+            if vendor_log.read_text().splitlines() != [
+                    f"{(root / 'elastos').resolve()}|../scripts/check-carrier-vendor.py --audit --db {directory}/advisory-db"]:
+                raise AssertionError("cargo-audit checks vendored forks under the same exception policy")
             if (result.returncode != 0) != (failing is not None):
                 raise AssertionError(f"cargo-audit result ignores {failing or 'a clean run'}")
         # A lockfile listing that prints part of the list and then fails must fail the job.
@@ -642,6 +669,55 @@ def validate_release_builds_are_hermetic(source):
 
 
 class ReleasePolicyTests(unittest.TestCase):
+    def test_seed_build_and_receipt_share_the_explicit_release_pair(self):
+        release = (WORKFLOW.parent / "release-package.yml").read_text()
+        seed_steps = steps("seed", jobs(release))
+        build, = [step for step in seed_steps if step.startswith("name: build Runtime N and the IPFS provider")]
+        shell = textwrap.dedent(build.split("        run: |\n", 1)[1])
+        seal, = [step for step in seed_steps if step.startswith("name: check and seal the seed package")]
+        receipt_code = textwrap.dedent(seal.split("<<'PYTHON'\n", 1)[1].split("          PYTHON", 1)[0])
+        for paired in (False, True):
+            with self.subTest(paired=paired), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                seed, tools, package = root / "seed", root / "tools", root / "package"
+                for path in (seed, tools, package):
+                    path.mkdir()
+                (seed / "scripts").mkdir()
+                source_files = ["scripts/" + name for name in ("release-platform-input.py", "components-release-integrity-check.py", "release-platforms.json", "release-signer.py", "browser-host-release.py")]
+                for name in source_files:
+                    (seed / name).write_bytes((WORKFLOW.parents[2] / name).read_bytes())
+                common = seed / "elastos/crates/elastos-common/src/lib.rs"
+                common.parent.mkdir(parents=True)
+                common.write_bytes((WORKFLOW.parents[2] / "elastos/crates/elastos-common/src/lib.rs").read_bytes())
+                (seed / "carrier-relay-spki-sha256.txt").write_text("ab" * 32 + "\n")
+                subprocess.run(["git", "init", "-q", str(seed)], check=True)
+                subprocess.run(["git", "-C", str(seed), "add", *source_files, "carrier-relay-spki-sha256.txt", "elastos/crates/elastos-common/src/lib.rs"], check=True)
+                subprocess.run(["git", "-C", str(seed), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True)
+                (tools / "cargo").write_text(
+                    '#!/bin/sh\nprintf \'%s|%s\\n\' "${ELASTOS_RELEASE_RELAY_URL-unset}" '
+                    '"${ELASTOS_RELEASE_RELAY_SPKI_SHA256-unset}" >> "$PAIR_LOG"\n')
+                (tools / "cargo").chmod(0o755)
+                environment = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+                               "SEED_SOURCE_ROOT": str(seed), "PAIR_LOG": str(root / "pair.log"),
+                               "PYTHONDONTWRITEBYTECODE": "1",
+                               "ELASTOS_RELEASE_RELAY_URL": "https://unapproved.fixture/",
+                               "ELASTOS_RELEASE_RELAY_SPKI_SHA256": "cd" * 32}
+                for name in ("RELEASE_CARRIER_RELAY_URL", "RELEASE_CARRIER_RELAY_CERT_SHA256"):
+                    environment.pop(name, None)
+                if paired:
+                    environment.update(RELEASE_CARRIER_RELAY_URL="https://meeting.fixture:4433/")
+                result = subprocess.run(["/bin/bash", "-c", shell], env=environment, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                pair = "https://meeting.fixture:4433/|unset" if paired else "unset|unset"
+                self.assertEqual((root / "pair.log").read_text().splitlines(), [pair, pair])
+                for name in ("elastos", "ipfs-provider", "source.tar.gz"):
+                    (package / name).write_bytes(b"checksum fixture only")
+                result = subprocess.run([sys.executable, "-", str(package), "a" * 40, "b" * 40, "2.0.2"],
+                                        input=receipt_code, env=environment, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = {"origin": "https://meeting.fixture:4433/", "spki_sha256": ["ab" * 32]} if paired else None
+                self.assertEqual(json.loads((package / "seed-input.json").read_text())["carrier_relay"], expected)
+
     def test_musl_gate_covers_both_native_linux_release_sets(self):
         root = WORKFLOW.parents[2]
         for job in ("source-home-linux", "source-home-linux-arm64"):
@@ -874,6 +950,18 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6acc89", setup_source)
         self.assertLess(setup_source.index('"${checksum[@]}" -c'), setup_source.index("tar -xzf"))
         self.assertLess(setup_source.index("tar -xzf"), setup_source.index('echo "RUSTC_WRAPPER=sccache"'))
+
+    def test_walletconnect_project_is_scoped_to_capsule_build_jobs(self):
+        source = (WORKFLOW.parent / "release-package.yml").read_text()
+        release_jobs = jobs(source)
+        for job, block in release_jobs.items():
+            if job in {"mac", "linux"}:
+                self.assertEqual(block.count("secrets.REOWN_PROJECT_ID"), 1)
+            else:
+                self.assertNotIn("secrets.REOWN_PROJECT_ID", block, job)
+        seal = next(step for job in release_jobs for step in steps(job, release_jobs)
+                    if step.startswith("name: hash native payloads and seal original-input receipts"))
+        self.assertRegex(seal, r"\n        env:\n(?:          [^\n]+\n)+        run:")
 
     def test_release_builds_are_hermetic_with_fresh_outputs(self):
         source = (WORKFLOW.parent / "release-package.yml").read_text()
@@ -1411,6 +1499,10 @@ class ReleasePolicyTests(unittest.TestCase):
         # A filter error fails the required job; the decision step has the default success guard.
         self.assertNotIn("continue-on-error", filter_step)
         self.assertNotIn("if:", decision)
+        self.assertIn(
+            "elastos/crates/elastos-server/src/identity_cmd.rs",
+            custody_filter(SOURCE),
+        )
 
     def test_path_filters_cover_every_input_their_jobs_call(self):
         validate_filter_inputs(WORKFLOW, SOURCE, "custody-harness-smoke", custody_filter(SOURCE))
@@ -1480,6 +1572,21 @@ class ReleasePolicyTests(unittest.TestCase):
                                   "cargo build --manifest-path elastos/Cargo.toml --workspace", 1)
         with self.assertRaisesRegex(AssertionError, "require --locked"):
             validate_jetson_package_lifecycle(unlocked)
+
+    def test_audit_exception_review_dates_are_current(self):
+        policy = (WORKFLOW.parents[2] / "elastos/.cargo/audit.toml").read_text()
+        validate_audit_review_dates(policy, date.today())
+
+    def test_audit_review_dates_check_every_deadline_and_allow_the_due_day(self):
+        today = date(2026, 11, 23)
+        validate_audit_review_dates("# re-review by 2026-11-23 at the latest.", today)
+        validate_audit_review_dates("# Re-review by 2026-12-23.", today)
+        with self.assertRaisesRegex(AssertionError, "2026-11-22 has passed"):
+            validate_audit_review_dates(
+                "# re-review by 2026-12-23\n# re-review by 2026-11-22", today)
+        for invalid in ("2026-02-30", "2026-11", "20261123"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(AssertionError, "invalid audit"):
+                validate_audit_review_dates(f"# re-review by {invalid}", today)
 
     def test_every_tracked_lockfile_is_audited_on_every_event(self):
         validate_dependency_audit(SOURCE)

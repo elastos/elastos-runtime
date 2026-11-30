@@ -1,4 +1,4 @@
-import { sharedFileMarkup, sharedFileName } from "./shared-file.js?v=library-links-20261028b";
+import { sharedFileMarkup, sharedFileName } from "./shared-file.js?v=shared-size-20261122";
 import {
   archiveLibraryObjectPayload,
   canPublishObject,
@@ -9,7 +9,7 @@ import {
   isDirectory,
   isProtectedContent,
   isSharingBroken,
-  isRuntimeCustodyProtectableVideo,
+  isRuntimeCustodyProtectable,
   isTrashRootUri,
   isTrashUri,
   isWebSpaceUri,
@@ -19,18 +19,18 @@ import {
   pathCrumbs,
   publishedLink,
   viewerOptions,
-} from "./model.js";
+} from "./model.js?v=download-progress-20261112";
 import { createLibraryRuntime } from "./api.js?v=library-20261028a";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
 import { createLibraryActions } from "./actions.js?v=library-20261029b";
-import { createLibraryDialog } from "./dialog.js?v=library-20261029a";
+import { createLibraryDialog } from "./dialog.js?v=download-progress-20261112";
 import { createLibraryEditor } from "./editor.js";
 import { bindLibraryEvents } from "./events.js";
 import { createLibraryMenu } from "./menu.js";
 import { createLibraryNavigation } from "./navigation.js";
 import { createLibraryPreview } from "./preview.js";
 import { createLibraryRealtime } from "./realtime.js";
-import { createLibraryRenderer, iconPlaceholder } from "./render.js?v=library-20261029a";
+import { createLibraryRenderer, iconPlaceholder } from "./render.js?v=download-progress-20261112";
 import { createLibrarySelection } from "./selection.js";
 import {
   MUTATING_PROVIDER_OPS,
@@ -39,10 +39,10 @@ import {
   setLibraryObjects,
   visibleObjectsForState,
 } from "./state.js";
-import { createLibraryUploads } from "./uploads.js";
+import { createLibraryUploads } from "./uploads.js?v=download-progress-20261112";
 import {
   createHomeClipboardClient,
-} from "/apps/home/home-clipboard-client.js?v=home-20260726a";
+} from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 
     const LIBRARY_SIDEBAR_WIDTH_DEFAULT = 220;
     const LIBRARY_SIDEBAR_WIDTH_MIN = 180;
@@ -1075,7 +1075,7 @@ import {
             if (hasCapability(object, "unpublish")) actions.push(menuAction("Stop sharing", () => unpublishObject(object)));
           } else {
             if (canPublishObject(object)) actions.push(menuAction("Share with contacts", () => publishObject(object)));
-            if (isRuntimeCustodyProtectableVideo(object)) {
+            if (isRuntimeCustodyProtectable(object)) {
               actions.push(menuAction("Protect and List...", () => protectAndListObject(object)));
             }
           }
@@ -1343,7 +1343,7 @@ import {
         const sharedCid = queryParams.get("cid");
         const sharedName = sharedFileName(queryParams.get("name"));
         if (state.mode === "browse" && sharedCid) {
-          elements.dialog.innerHTML = sharedFileMarkup(sharedCid);
+          elements.dialog.innerHTML = sharedFileMarkup(sharedCid, queryParams.get("size"));
           elements.dialog.classList.remove("hidden");
           elements.dialog.querySelector("[data-shared-download]").addEventListener("click", () => {
             setStatus("Downloading shared file...");

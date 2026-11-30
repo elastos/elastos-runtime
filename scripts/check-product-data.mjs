@@ -146,8 +146,6 @@ const methodContracts = [
   ["net-provider", "elastos.provider.net", "stream", "write", "runtime_policy", "event", "elastos://net/*", "stream"],
   ["chain-provider", "elastos.provider.chain", "broadcast_transaction", "payment", "user", "full", "elastos://chain/*", "broadcast_transaction"],
   ["wallet-provider", "elastos.provider.wallet", "status", "read", "runtime_policy", "summary", "elastos://wallet/meta/status", "status"],
-  ["key-provider", "elastos.provider.key", "release", "rights", "user", "full", "elastos://key/*", "release"],
-  ["rights-provider", "elastos.provider.rights", "can_stream", "rights", "runtime_policy", "event", "elastos://rights/*", "can_stream"],
   ["object-provider", "elastos.provider.object", "delete_permanently", "privileged", "user", "full", "elastos://object/*", "delete_permanently"],
 ];
 const schemaContracts = [
@@ -209,10 +207,10 @@ const homeCore = [
   "home", "home-cli", "home-gui", "system", "people", "browser", "documents", "library", "marketplace", "archive-manager", "inbox", "chat-room",
 ];
 const protectedProviders = ["protected-content-protect-provider", "media-provider", "custody-provider", "protected-content-decrypt-provider"];
-const obsolete = ["browser-engine-supervisor", "browser-native-proxy-engine", "browser-stream-bridge", "chat", "agent", "esp-shell", "capsule-inspector", "gba-engine-provider", "ai-provider", "llama-provider"];
+const obsolete = ["browser-engine-supervisor", "browser-native-proxy-engine", "browser-stream-bridge", "chat", "agent", "esp-shell", "capsule-inspector", "gba-engine-provider", "ai-provider", "llama-provider", "drm-provider", "rights-provider", "key-provider", "decrypt-provider"];
 const archiveAssets = ["home", "system", "services", "people", "documents", "library", "marketplace", "archive-manager", "inbox"];
 // Hidden in 0.8.0: fresh Homes do not install them; they stay published for `setup --with` and updates.
-const hiddenFromHome = ["services", "wallet-walletconnect", "content-block-graph-provider", "elacity-player", "protected-content-protect-provider", "protected-content-decrypt-provider", "media-provider", "media-tools"];
+const hiddenFromHome = ["services", "content-block-graph-provider", "creator", "custody", "elacity-player", "elacity-reader", "protected-content-protect-provider", "protected-content-decrypt-provider", "media-provider", "media-tools"];
 
 export function parsePublishData(shellSource, rustSource) {
   const shell = (name) => {
@@ -220,6 +218,10 @@ export function parsePublishData(shellSource, rustSource) {
     assert(body !== undefined, `${name}: missing declared publish data`);
     return body.replace(/#[^\n]*/g, "").trim().split(/\s+/).filter(Boolean).map((entry) => entry.replace(/^(['"])(.*)\1$/, "$2"));
   };
+  const support = shell("SUPPORT_BINARY_ASSETS");
+  for (const provider of new Set([...protectedProviders, ...support])) {
+    assert.equal(support.filter((entry) => entry === provider).length, 1, `release support inventory must include ${provider} exactly once`);
+  }
   const rust = (name) => {
     const body = rustSource.match(new RegExp(`const\\s+${name}:\\s*&\\[&str\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`))?.[1];
     assert(body !== undefined, `${name}: missing declared publish data`);
@@ -270,7 +272,7 @@ export function validateComponents(components, manifests) {
   same(Object.keys(components.profiles).filter((name) => name !== "browser-host"), ["home"], "Setup installs one Home: profiles");
   const home = components.profiles.home.components;
   for (const name of homeCore) assert(home.includes(name), `home: required component ${name}`);
-  for (const name of ["availability-provider", "site-provider", "tunnel-provider", "cloudflared", "drm-provider", "rights-provider", "key-provider", "decrypt-provider", "custody-provider", "gba-emulator", "gba-ucity"]) assert(!home.includes(name), `Home: ${name} is a developer --with component`);
+  for (const name of ["availability-provider", "site-provider", "tunnel-provider", "cloudflared", "custody-provider", "gba-emulator", "gba-ucity"]) assert(!home.includes(name), `Home: ${name} is a developer --with component`);
   for (const name of hiddenFromHome) {
     assert(!home.includes(name), `Home: ${name} is hidden in 0.8.0 and installs only with --with`);
     assert(object(components.external[name]?.platforms), `${name}: hidden component stays published for --with`);
@@ -301,7 +303,7 @@ export function validateComponents(components, manifests) {
       if (metadata.release_path?.endsWith(".tar.gz") && manifests[name]?.execution === "web-projection") present(metadata.extract_path, `${name}: ${platform} archive extraction path`);
     }
   }
-  for (const name of [...homeCore, "drm-provider", "rights-provider", "key-provider", "decrypt-provider", "availability-provider"]) {
+  for (const name of [...homeCore, "availability-provider"]) {
     for (const platform of ["linux-amd64", "linux-arm64"]) assert(components.external[name]?.platforms[platform] ?? components.external[name]?.platforms["*"], `${name}: release metadata for ${platform}`);
   }
   for (const name of archiveAssets) {
@@ -317,7 +319,74 @@ export function validateComponents(components, manifests) {
   }
 }
 
+export const walletViewAssets = ['wallet-connection-loading.mjs', 'wallet-connection-view.mjs', 'wallet-connection-screens.mjs', 'wallet-connection-view.css', 'connection-wallet.png', 'connection-walletconnect.png', 'connection-metamask.png', 'connection-unisat.png'];
+export function validateWalletViewAssets(repoRoot) {
+  for (const asset of walletViewAssets) {
+    const source = readFileSync(resolve(repoRoot, 'capsules/_shared', asset));
+    for (const name of ['wallet-metamask', 'wallet-unisat', 'wallet-walletconnect', 'home']) {
+      if (name === 'home' && ['wallet-connection-view.css','wallet-connection-loading.mjs'].includes(asset)) continue;
+      const path = resolve(repoRoot, 'capsules', name, 'browser', asset);
+      assert(existsSync(path), `shared wallet view asset missing: ${name}/${asset}`);
+      assert(realpathSync(path).startsWith(realpathSync(resolve(repoRoot, 'capsules', name)) + sep), `shared wallet view asset stays in its capsule: ${name}/${asset}`);
+      assert(source.equals(readFileSync(path)), `shared wallet view asset drift: ${name}/${asset}`);
+    }
+  }
+}
+
+export function validateProductWording(repoRoot = root) {
+  const terms = readFileSync(resolve(repoRoot, "scripts/rejected-terms.txt"), "utf8")
+    .split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
+  const patterns = terms.map(term => [term, new RegExp(`\\b${term.split(/\s+/).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+")}\\b`, "i")]);
+  const files = ["elastos/CHANGELOG.md", "scripts/walletconnect/adapter.mjs"];
+  const walk = (directory, scan) => {
+    for (const entry of readdirSync(resolve(repoRoot, directory), { withFileTypes: true })) {
+      if (["vendor", "target", "node_modules"].includes(entry.name)) continue;
+      const path = `${directory}/${entry.name}`;
+      if (entry.isDirectory()) walk(path, scan || ["browser", "src", "_shared"].includes(entry.name));
+      else if (entry.isFile() && scan) files.push(path);
+    }
+  };
+  walk("docs", true);
+  walk("capsules", false);
+  const findings = [];
+  for (const path of files.sort()) {
+    const bytes = readFileSync(resolve(repoRoot, path));
+    if (bytes.includes(0)) continue;
+    const source = bytes.toString("utf8");
+    for (const [term, pattern] of patterns) {
+      const match = pattern.exec(source);
+      if (match) findings.push(`${path}:${source.slice(0, match.index).split("\n").length}: rejected term "${term}"`);
+    }
+  }
+  assert.equal(findings.length, 0, findings.join("\n"));
+}
+
+export function validateConnectionDisclosures(repoRoot = root) {
+  const findings = [];
+  const patterns = [/<\/?(?:details|summary)\b/i, /(?:createElement|node)\(\s*['"](?:details|summary)['"]/i,
+    /(?:message\s+details|(?:show|hide|toggle)\s+(?:message\s+)?details)/i,
+    /(?:aria-expanded|data-(?:toggle|collapse))[^\n]{0,160}details|details[^\n]{0,160}(?:aria-expanded|data-(?:toggle|collapse))/i];
+  function walk(directory) {
+    for (const entry of readdirSync(resolve(repoRoot, directory), {withFileTypes:true})) {
+      if (['vendor','target','node_modules'].includes(entry.name)) continue;
+      const path = `${directory}/${entry.name}`;
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile() && /\.(?:html|[cm]?js|tsx?)$/.test(entry.name)) {
+        const source = readFileSync(resolve(repoRoot,path),'utf8');
+        for (const pattern of patterns) {
+          const match = pattern.exec(source);
+          if (match) findings.push(`${path}:${source.slice(0,match.index).split('\n').length}: connection text stays visible`);
+        }
+      }
+    }
+  }
+  for (const name of ['home','system','wallet','wallet-metamask','wallet-unisat','wallet-walletconnect']) walk(`capsules/${name}`);
+  assert.equal(findings.length,0,findings.join('\n'));
+}
+
 export function checkProductData(repoRoot = root) {
+  validateConnectionDisclosures(repoRoot);
+  validateProductWording(repoRoot);
   const json = (path) => JSON.parse(readFileSync(resolve(repoRoot, path), "utf8"));
   const manifests = {};
   const manifestPaths = [];
@@ -348,6 +417,7 @@ export function checkProductData(repoRoot = root) {
     }
   }
   validateContracts(manifests);
+  validateWalletViewAssets(repoRoot);
   const components = json("components.json");
   validateComponents(components, manifests);
   validatePublishData(components, manifests, parsePublishData(

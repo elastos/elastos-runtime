@@ -75,8 +75,9 @@ enum CommunityState {
     #[default]
     NotJoined,
     Left,
-    JoinedUnreachable,
-    RecoveryExhausted,
+    Reconnecting,
+    Starting,
+    Waiting,
     Live,
 }
 
@@ -85,8 +86,9 @@ impl CommunityState {
         match self {
             Self::NotJoined => "not_joined",
             Self::Left => "left",
-            Self::JoinedUnreachable => "joined_unreachable",
-            Self::RecoveryExhausted => "recovery_exhausted",
+            Self::Reconnecting => "reconnecting",
+            Self::Starting => "starting",
+            Self::Waiting => "waiting_for_peers",
             Self::Live => "live",
         }
     }
@@ -95,8 +97,9 @@ impl CommunityState {
         match self {
             Self::NotJoined => "Not joined",
             Self::Left => "Left Community",
-            Self::JoinedUnreachable => "Community unreachable",
-            Self::RecoveryExhausted => "Community can't connect. Restart Home to reconnect.",
+            Self::Reconnecting => "Reconnecting to Community…",
+            Self::Starting => "Connecting to Community…",
+            Self::Waiting => "Community is waiting for another Home.",
             Self::Live => "Live",
         }
     }
@@ -129,6 +132,7 @@ struct AppState {
     display_name: String,
     status_badge: String,
     status_detail: String,
+    community_detail: String,
     history: Option<RoomHistoryView>,
     error_text: Option<String>,
     error_transient: bool,
@@ -551,6 +555,8 @@ struct RoomTransportView {
     #[serde(default)]
     community_joined: Option<bool>,
     #[serde(default)]
+    community_state: Option<String>,
+    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     history: Option<RoomHistoryView>,
@@ -560,12 +566,15 @@ impl RoomTransportView {
     fn community_state(&self) -> CommunityState {
         match (self.configured, self.community_joined, self.available) {
             (true, Some(false), _) => CommunityState::Left,
-            (true, Some(true), false)
-                if self.status.as_deref() == Some(CommunityState::RecoveryExhausted.label()) =>
-            {
-                CommunityState::RecoveryExhausted
+            (true, Some(true), false) if self.community_state.as_deref() == Some("starting") => {
+                CommunityState::Starting
             }
-            (true, Some(true), false) => CommunityState::JoinedUnreachable,
+            (true, Some(true), false)
+                if self.community_state.as_deref() == Some("waiting_for_peers") =>
+            {
+                CommunityState::Waiting
+            }
+            (true, Some(true), false) => CommunityState::Reconnecting,
             (true, Some(true), true) => CommunityState::Live,
             _ => CommunityState::NotJoined,
         }
@@ -878,7 +887,7 @@ fn library_post_outcome(http_status: u16, body: &serde_json::Value) -> LibraryPo
 
 fn library_post_view(post: &LibraryPost) -> LibraryPostView {
     use LibraryPostAction::{Cancel, Close, OpenLibrary, Post, Retry};
-    let file = format!("{} · {}", post.file_name, format_bytes(post.size_bytes));
+    let file = format!("{} · {}", post.file_name, format_post_size(post.size_bytes));
     match &post.phase {
         LibraryPostPhase::Confirm => LibraryPostView {
             title: format!("Post \"{}\" in Community?", post.file_name),
@@ -1545,13 +1554,15 @@ impl App {
             return Err(403);
         }
         let mark_read = self.can_mark_read(Some(&conversation_id));
+        let mut message_headers = self.home_token_headers();
+        message_headers.push(("accept", direct::DELIVERY_DETAILS_ACCEPT.to_string()));
         let messages_result: Result<DirectMessageList, u16> = direct_get_json(
             &format!(
                 "{DIRECT_API_BASE}/conversations/{}/messages?retry_details=true&mark_read={}",
                 encode_path_segment(&conversation_id),
                 mark_read
             ),
-            &self.home_token_headers(),
+            &message_headers,
         )
         .await;
         if self.home_token() != request_token || !self.selection_guard_is_current(guard) {
@@ -4876,11 +4887,12 @@ impl App {
                 &JsValue::from_str("elastosChatRenderCommunity"),
             )?
             .dyn_into::<Function>()?;
-            render_community.call3(
+            render_community.call4(
                 &JsValue::UNDEFINED,
                 &JsValue::from_str(state.community_state.as_str()),
                 &JsValue::from_bool(!direct_mode),
                 &JsValue::from_bool(state.community_send_enabled()),
+                &JsValue::from_str(&state.community_detail),
             )?;
         } else {
             set_hidden(&self.community_status, true)?;
@@ -5096,14 +5108,21 @@ impl App {
                 .request_id
                 .as_ref()
                 .is_some_and(|id| state.direct_in_flight.contains_key(id));
-            detail.set_text_content(Some(&if in_flight {
-                "Sending".to_string()
-            } else {
-                message
-                    .delivery_state
-                    .label()
-                    .map_or_else(|| format_time(message.created_at), str::to_string)
-            }));
+            let note_due = seen
+                .get(&message.message_id)
+                .is_some_and(|at| pending_note_wait_ms(*at, now_ms) == 0.0);
+            detail.set_text_content(Some(
+                &if message.delivery_state == DirectDeliveryState::Pending && note_due {
+                    "Unconfirmed".to_string()
+                } else if in_flight {
+                    "Sending".to_string()
+                } else {
+                    message
+                        .delivery_state
+                        .label()
+                        .map_or_else(|| format_time(message.created_at), str::to_string)
+                },
+            ));
             meta.append_child(&sender)?;
             meta.append_child(&detail)?;
             let body = self.document.create_element("div")?;
@@ -5145,6 +5164,7 @@ impl App {
                                 .get(request_id)
                                 .map(|at| format_time(*at))
                                 .as_deref(),
+                            message.delivery_issue,
                         )
                     });
                     if let Some(detail) = terminal.map(str::to_string).or(pending_note.flatten()) {
@@ -6083,7 +6103,8 @@ fn shared_file_post_name(text: &str, uri: &str) -> Option<String> {
     let stated_size = match size.strip_suffix(" bytes") {
         Some(bytes) => !bytes.is_empty() && bytes.bytes().all(|byte| byte.is_ascii_digit()),
         None => size.split_once(' ').is_some_and(|(number, unit)| {
-            ["KB", "MB", "GB"].contains(&unit) && number.parse::<f64>().is_ok_and(f64::is_finite)
+            ["B", "KB", "MB", "GB", "TB"].contains(&unit)
+                && number.parse::<f64>().is_ok_and(f64::is_finite)
         }),
     };
     if !stated_size {
@@ -6488,6 +6509,7 @@ fn apply_active_poll_state(state: &mut AppState, mut poll: RoomPollView) -> bool
     state.community_presence = poll.community_presence;
     state.collaboration_configured = poll.transport.configured;
     state.community_state = poll.transport.community_state();
+    state.community_detail = live_status_detail(&poll.transport);
     if !was_session_active
         && (state.reconnect_needed
             || state.error_text.as_deref() == Some(SHELL_SESSION_LOST_DETAIL))
@@ -6775,6 +6797,7 @@ fn apply_summary_state(
     state.room_mode_known = true;
     state.collaboration_configured = summary.transport.configured;
     state.community_state = summary.transport.community_state();
+    state.community_detail = live_status_detail(&summary.transport);
     if state.collaboration_configured {
         state.browser_access_allowed = summary.browser_access_allowed;
         state.browser_access_block_reason = summary.browser_access_block_reason.clone();
@@ -6873,6 +6896,7 @@ fn load_state(session_storage: Option<&Storage>, config: &AppConfig) -> AppState
         display_name: String::new(),
         status_badge: default_status_badge_for_mode(config.access_mode),
         status_detail: default_status_detail_for_mode(config.access_mode),
+        community_detail: String::new(),
         history: None,
         error_transient: false,
         browser_access_allowed: false,
@@ -6976,6 +7000,36 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decimal_file_sizes_match_the_shared_capsule_rule() {
+        for (bytes, expected) in [
+            (999, "999 B"),
+            (1000, "1.0 KB"),
+            (1050, "1.1 KB"),
+            (999900, "999.9 KB"),
+            (999949, "999.9 KB"),
+            (999950, "1.0 MB"),
+            (999999, "1.0 MB"),
+            (1000000, "1.0 MB"),
+            (1000000000, "1.00 GB"),
+            (999950000, "1.00 GB"),
+            (1234567890, "1.23 GB"),
+            (1000000000000, "1.0 TB"),
+        ] {
+            assert_eq!(super::format_bytes(bytes), expected);
+        }
+    }
+
+    #[test]
+    fn attachment_and_post_sizes_match_shared_decimal_fixtures() {
+        let cases: Vec<(u64, String)> =
+            serde_json::from_str(include_str!("../../_shared/byte-format-cases.json")).unwrap();
+        for (bytes, expected) in cases {
+            assert_eq!(super::format_bytes(bytes), expected);
+            assert_eq!(super::format_post_size(bytes), expected);
+        }
+    }
+
     use super::direct::{
         DirectConversationView, DirectMessageList, DirectMessageView, DirectUiState,
         PendingDirectSend,
@@ -7533,7 +7587,7 @@ mod tests {
         assert_eq!(state.objects[0].delivery_state, Some(Accepted));
         for (guard, snapshot) in older {
             apply_active_poll_if_current(&mut state, &guard, snapshot).unwrap();
-            assert_eq!(state.community_state, CommunityState::JoinedUnreachable);
+            assert_eq!(state.community_state, CommunityState::Reconnecting);
             assert_eq!(state.latest_seq, 1);
             assert_eq!(state.objects.len(), 1);
             assert_eq!(state.objects[0].delivery_state, Some(Accepted));
@@ -7841,7 +7895,7 @@ mod tests {
         let drafts = state.drafts.clone();
         let objects = state.objects.clone();
         for (configured, available, joined, expected) in [
-            (true, false, Some(true), CommunityState::JoinedUnreachable),
+            (true, false, Some(true), CommunityState::Reconnecting),
             (true, true, Some(true), CommunityState::Live),
             (true, true, Some(false), CommunityState::Left),
             (false, false, None, CommunityState::NotJoined),
@@ -7875,7 +7929,36 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_runtime_poll_and_summary_show_restart_guidance_in_home() {
+    fn community_fix1_state_is_independent_of_designer_wording() {
+        for (state, expected) in [
+            ("starting", CommunityState::Starting),
+            ("waiting_for_peers", CommunityState::Waiting),
+            ("reconnecting", CommunityState::Reconnecting),
+        ] {
+            for wording in [
+                "Designer changed this sentence.",
+                "",
+                "Community is connected.",
+            ] {
+                let view: RoomTransportView = serde_json::from_value(serde_json::json!({
+                    "configured": true, "available": false, "community_joined": true,
+                    "community_state": state, "status": wording
+                }))
+                .unwrap();
+                assert_eq!(view.community_state(), expected);
+            }
+        }
+        // A released Runtime omits the state. Unavailable still fails closed.
+        let old: RoomTransportView = serde_json::from_value(serde_json::json!({
+            "configured": true, "available": false, "community_joined": true,
+            "status": "Connecting to Community…"
+        }))
+        .unwrap();
+        assert_eq!(old.community_state(), CommunityState::Reconnecting);
+    }
+
+    #[test]
+    fn community_starting_poll_and_summary_preserve_drafts_and_direct() {
         let mut state = two_direct_conversations();
         state.session_active = true;
         state
@@ -7884,19 +7967,19 @@ mod tests {
         state.direct.selected_conversation_id = Some("direct:sha256:a".into());
         let direct = state.direct.clone();
         let drafts = state.drafts.clone();
-        let detail = "Community can't connect. Restart Home to reconnect.";
+        let detail = "Connecting to Community…";
         let mut poll = shared_poll(0);
         poll.transport = serde_json::from_value(serde_json::json!({
             "configured": true,
             "available": false,
             "community_joined": true,
-            "status": detail
+            "status": detail, "community_state": "starting"
         }))
         .unwrap();
         let mut transport = poll.transport.clone();
         apply_active_poll_state(&mut state, poll);
-        assert_eq!(state.community_state, CommunityState::RecoveryExhausted);
-        assert_eq!(state.community_state.as_str(), "recovery_exhausted");
+        assert_eq!(state.community_state, CommunityState::Starting);
+        assert_eq!(state.community_state.as_str(), "starting");
         assert_eq!(state.community_state.label(), detail);
         assert_eq!(state.status_badge, detail);
         assert_eq!(state.status_detail, detail);
@@ -7910,7 +7993,7 @@ mod tests {
             (true, true, Some(true), CommunityState::Live),
             (true, false, Some(false), CommunityState::Left),
             (false, false, None, CommunityState::NotJoined),
-            (true, false, Some(true), CommunityState::RecoveryExhausted),
+            (true, false, Some(true), CommunityState::Starting),
         ] {
             transport.configured = configured;
             transport.available = available;
@@ -8418,6 +8501,18 @@ mod tests {
     }
 
     #[test]
+    fn shared_file_posts_keep_their_name_in_every_decimal_unit() {
+        let uri = "elastos://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3w2pz3hftb5xg3mh5g4xq7y5u";
+        for bytes in [30, 1_000, 1_000_000, 1_000_000_000, 1_000_000_000_000] {
+            let post = format!("notes.txt · {} · {uri}", super::format_bytes(bytes));
+            assert_eq!(
+                super::shared_file_post_name(&post, uri).as_deref(),
+                Some("notes.txt")
+            );
+        }
+    }
+
+    #[test]
     fn shared_file_post_link_carries_only_the_cid_and_the_stated_name() {
         let uri = "elastos://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3w2pz3hftb5xg3mh5g4xq7y5u";
         let post = format!("report.pdf · 1.0 MB · {uri}");
@@ -8757,6 +8852,23 @@ mod tests {
     }
 
     #[test]
+    fn library_post_preview_keeps_the_post_message_size_format() {
+        for (bytes, size) in [
+            (4, "4 B"),
+            (1_000_000, "1.0 MB"),
+            (1_048_576, "1.0 MB"),
+            (1_073_741_824, "1.07 GB"),
+        ] {
+            let mut post = library_post_fixture(super::LibraryPostPhase::Posted {
+                link: "elastos://file".into(),
+            });
+            post.size_bytes = bytes;
+            let view = super::library_post_view(&post);
+            assert_eq!(view.lines[0], format!("notes.txt · {size}"));
+        }
+    }
+
+    #[test]
     fn library_post_view_asks_once_then_offers_retry_and_library() {
         use super::LibraryPostAction::{Cancel, Close, OpenLibrary, Post, Retry};
         use super::LibraryPostPhase::{Confirm, Failed, PostFailed, Posted, Unknown, Working};
@@ -8797,7 +8909,7 @@ mod tests {
         assert_eq!(
             unknown.lines,
             vec![
-                "notes.txt · 30 bytes".to_string(),
+                "notes.txt · 30 B".to_string(),
                 "Couldn't confirm the post. Check Community, or try again.".to_string(),
             ]
         );
@@ -9481,6 +9593,7 @@ mod tests {
                 configured: true,
                 available: true,
                 community_joined: None,
+                community_state: None,
                 status: None,
                 history: None,
             },
@@ -10445,19 +10558,33 @@ fn local_date_text(timestamp_secs: u64, same_year: bool) -> String {
         .unwrap_or_default()
 }
 
+// Community previews use the same decimal rule as attachments and Library.
+fn format_post_size(size_bytes: u64) -> String {
+    format_bytes(size_bytes)
+}
+
 fn format_bytes(size_bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let size = size_bytes as f64;
-    if size >= GB {
-        format!("{:.1} GB", size / GB)
-    } else if size >= MB {
-        format!("{:.1} MB", size / MB)
-    } else if size >= KB {
-        format!("{:.1} KB", size / KB)
+    let mut scale = 1_u128;
+    let mut unit = 0;
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    while unit < units.len() - 1
+        && (if unit == 0 {
+            size_bytes as u128 >= scale * 1000
+        } else {
+            (size_bytes as u128 * 10 + scale / 2) / scale >= 10_000
+        })
+    {
+        scale *= 1000;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{size_bytes} B")
+    } else if unit == 3 {
+        let hundredths = (size_bytes as u128 * 100 + scale / 2) / scale;
+        format!("{}.{:02} GB", hundredths / 100, hundredths % 100)
     } else {
-        format!("{} bytes", size_bytes)
+        let tenths = (size_bytes as u128 * 10 + scale / 2) / scale;
+        format!("{}.{} {}", tenths / 10, tenths % 10, units[unit])
     }
 }
 

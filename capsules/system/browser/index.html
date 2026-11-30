@@ -6,11 +6,13 @@
 <title>System · ElastOS</title>
 <script src="./elastos-theme.js"></script>
 <script src="./elastos-drawer.js"></script>
-<script src="./model-management.js"></script>
+<script type="module" src="./model-management.js?v=download-progress-20261112"></script>
 <link rel="stylesheet" href="./model-management.css">
 <script src="./elastos-accent-picker.js"></script>
+<link rel="stylesheet" href="./transfer-progress.css">
 <link rel="stylesheet" href="./elastos-ui.css">
-<link rel="stylesheet" href="./style.css?v=system-20261110-inbox">
+<link rel="stylesheet" href="./style.css?v=download-progress-20261112">
+<link rel="stylesheet" href="/apps/home/wallet-signin.css?v=wallet-signin-2">
 </head>
 <body>
   <section id="system-locked" class="system-locked" hidden>
@@ -75,22 +77,18 @@
         <section class="settings-content active" data-settings="account" aria-labelledby="accounts-title">
           <section class="pc2-section" aria-labelledby="accounts-title">
             <h1 id="accounts-title" class="pc2-section-title">Accounts</h1>
-            <div class="pc2-group">
-              <div class="pc2-group-row">
-                <div class="pc2-card-row">
-                  <div>
-                    <div class="pc2-card-label">Passkeys</div>
-                    <div class="pc2-card-sublabel">Local browser credentials for this Home account.</div>
-                  </div>
-                  <span class="pc2-card-value system-value-muted" data-field="passkey-status" hidden></span>
-                  <button id="passkey-add" class="system-button system-button-secondary" type="button" hidden>Add passkey</button>
-                </div>
-                <div id="account-list" class="account-list" aria-live="polite"></div>
-                <dl class="system-fields compact-proof">
-                  <div><dt>Accounts</dt><dd></dd></div>
-                </dl>
+            <div class="account-toolbar">
+              <div class="pc2-card-label">Sign-in methods</div>
+              <div class="account-add-actions">
+                <button id="wallet-signin-add" class="system-button system-button-secondary" type="button" hidden>Add wallet</button>
+                <button id="passkey-add" class="el-button" type="button" hidden>Add passkey</button>
               </div>
             </div>
+            <p class="system-value-muted" data-field="passkey-status" hidden></p>
+            <div id="account-list" class="account-list" aria-live="polite">Loading sign-in methods…</div>
+            <dl class="system-fields compact-proof">
+              <div><dt>Accounts</dt><dd></dd></div>
+            </dl>
           </section>
         </section>
 
@@ -215,7 +213,7 @@
                 <div class="pc2-card-row pc2-card-row-stack">
                   <div>
                     <div class="pc2-card-label">Recovery Kit</div>
-                    <div class="pc2-card-sublabel">Save your Profile, Home recovery authority, and included Wallet keys in one kit. Keep your files backed up separately. Add a password when saving funds.</div>
+                    <div class="pc2-card-sublabel">Save your Profile, Home recovery authority, and included Wallet keys in one kit. Keep your files backed up separately. Add a password. Without one, anyone who gets the file can use it.</div>
                   </div>
                   <span class="pc2-card-value system-value-muted" data-field="recovery-status">Not set</span>
                 </div>
@@ -292,13 +290,13 @@
 
           <section class="pc2-section" aria-labelledby="technical-title">
             <h2 id="technical-title" class="pc2-section-title">Advanced</h2>
-            <details id="technical-details" class="technical-details">
-              <summary class="technical-summary">
+            <div id="technical-details" class="technical-details">
+              <div class="technical-heading">
                 <span>
                   <span class="pc2-card-label">Technical Details</span>
                   <span class="pc2-card-sublabel">Review component identity, permissions, verification, and approval requirements.</span>
                 </span>
-              </summary>
+              </div>
               <div class="technical-body">
                 <div class="technical-toolbar">
                   <p id="technical-inspect-status" class="system-status" aria-live="polite"></p>
@@ -309,7 +307,7 @@
                   <div id="technical-inspect-detail" class="technical-inspect-detail" aria-live="polite"></div>
                 </div>
               </div>
-            </details>
+            </div>
           </section>
         </section>
 
@@ -403,20 +401,28 @@
                   <div><dt>Device identity</dt><dd></dd></div>
                 </dl>
               </div>
-              <div id="runtime-update" class="pc2-group-row" hidden>
-                <div class="pc2-card-row pc2-card-row-stack">
-                  <div>
-                    <div class="pc2-card-label">Home update</div>
-                    <p id="runtime-update-status" class="pc2-card-sublabel" role="status" aria-live="polite"></p>
-                  </div>
-                  <button id="runtime-update-apply" class="pc2-btn pc2-btn-secondary" type="button" hidden disabled>Update and restart Home</button>
+              <div id="runtime-update" class="pc2-group-row" tabindex="-1" hidden>
+                <div class="pc2-card-label" data-field="update-heading">ElastOS update</div>
+                <p id="runtime-update-status" class="pc2-card-sublabel" role="status" aria-live="polite"></p>
+                <div id="runtime-update-progress" hidden></div>
+                <div class="runtime-update-changes" data-field="update-notes" hidden>
+                  <h4 class="runtime-update-changes-heading">What's new</h4>
+                  <div data-field="update-changes"></div>
                 </div>
                 <dl class="system-fields runtime-update-fields" data-field="update-offer" hidden>
-                  <div><dt>Current version</dt><dd data-field="update-current-version"></dd></div>
-                  <div><dt>New version</dt><dd data-field="update-new-version"></dd></div>
                   <div data-field="update-publisher-row"><dt>Publisher</dt><dd data-field="update-publisher"></dd></div>
                 </dl>
-                <div class="runtime-update-changes" data-field="update-changes"></div>
+                <button id="runtime-update-apply" class="pc2-btn pc2-btn-secondary" type="button" hidden disabled>Update and restart Home</button>
+              </div>
+              <div id="update-background" class="pc2-group-row" hidden>
+                <div class="pc2-card-row">
+                  <label class="pc2-card-label" id="update-background-label" for="update-background-choice"></label>
+                  <label class="system-switch">
+                    <input id="update-background-choice" type="checkbox" role="switch" aria-labelledby="update-background-label" aria-describedby="update-background-message">
+                    <span class="system-switch-track" aria-hidden="true"></span>
+                  </label>
+                </div>
+                <p id="update-background-message" class="pc2-card-sublabel" role="status"></p>
               </div>
               <div class="pc2-group-row">
                 <div class="pc2-card-row">
@@ -469,7 +475,23 @@
 
     <p class="system-error" hidden></p>
   </main>
-  <script src="./system-tabs.js"></script>
-  <script type="module" src="./system.js?v=system-20261110-inbox"></script>
+  <dialog id="passkey-remove-dialog" aria-labelledby="passkey-remove-title" aria-describedby="passkey-remove-details">
+    <form method="dialog">
+      <h2 id="passkey-remove-title">Remove passkey?</h2>
+      <div id="passkey-remove-details">
+        <p data-field="passkey-remove-person"></p>
+        <p data-field="passkey-remove-wallets" hidden></p>
+        <p data-field="passkey-remove-current" hidden>You are using this passkey in this window.</p>
+        <p data-field="passkey-remove-sessions">All windows signed in with this passkey will be signed out.</p>
+        <p data-field="passkey-remove-copy"></p>
+      </div>
+      <div class="passkey-remove-dialog-actions">
+        <button class="system-button system-button-secondary" value="cancel">Cancel</button>
+        <button class="system-button" value="remove">Remove passkey</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="./system-tabs.js?v=download-progress-20261112"></script>
+  <script type="module" src="./system.js?v=wallet-signin-2"></script>
 </body>
 </html>

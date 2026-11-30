@@ -8,11 +8,22 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 product_data() {
+  python3 scripts/capsule-authority-stable-check.py
+  bash scripts/vendor-ui-tokens.sh --check
+  python3 scripts/check-carrier-vendor.py
+  python3 scripts/check-carrier-vendor-test.py
+  python3 scripts/check-shell-pipe-readers.py
+  python3 scripts/check-shell-pipe-readers-test.py
   node scripts/check-product-data.mjs
+  node scripts/check-elastos-bus-wit.mjs
+  node scripts/check-capsule-templates.mjs
+  node scripts/carrier-dependency-generation-check.mjs
+  node scripts/run-node-tests.mjs scripts/carrier-dependency-generation-check.test.mjs
 }
 
 prepush() {
   python3 scripts/ci-local-prepush-test.py
+  node scripts/run-node-tests.mjs scripts/capsule-script-browser-ci.test.mjs
 }
 
 product_ui() {
@@ -26,15 +37,18 @@ product_ui() {
   node scripts/home-shell-recovery-smoke.mjs
   node scripts/home-agent-shell-smoke.mjs
   node scripts/people-discovery-smoke.mjs
+  node scripts/run-node-tests.mjs scripts/walletconnect-capsule.test.mjs
   node scripts/home-clipboard-source-gate.mjs
-  node --test scripts/home-clipboard-source-gate.test.mjs
+  node scripts/run-node-tests.mjs scripts/home-clipboard-source-gate.test.mjs
   node scripts/public-copy-entropy-check.mjs
+  node scripts/run-node-tests.mjs scripts/lib/community-recovery-copy.test.mjs
   node scripts/library-product-behavior-smoke.mjs
 }
 
 release() {
-  node --test scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs
+  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-two-home.test.mjs
   python3 scripts/ci-release-policy-test.py
+  python3 scripts/ci-installed-two-home-test.py
   python3 scripts/ci-download-cache-test.py
   python3 scripts/components-release-integrity-check.py --self-test
   python3 scripts/publish-platform-artifacts-test.py

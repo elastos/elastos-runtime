@@ -230,11 +230,27 @@ pub(super) fn prune_store(mut store: WalletStore, now: u64) -> WalletStore {
     store
 }
 
-pub(super) fn approval_authority_is_active(request: &WalletApprovalRequest, now: u64) -> bool {
-    if matches!(
+// WalletConnect has an owner Dismiss control, so its original send can wait
+// past expiry. Other connectors expire normally; renewal still refuses a
+// second handoff for an already approved request.
+fn awaiting_external_transaction(request: &WalletApprovalRequest) -> bool {
+    matches!(
         request.status,
-        ApprovalStatus::Pending | ApprovalStatus::Approved
-    ) && request.expires_at > now
+        ApprovalStatus::Approved | ApprovalStatus::Expired
+    ) && request.approved_at.is_some()
+        && request.intent == "transaction_intent"
+        && request.connector_id.as_deref() == Some("wallet-walletconnect")
+        && request.signed_result.is_none()
+        && request.signature_receipt.is_none()
+        && request.wallet_outcome.is_none()
+}
+
+pub(super) fn approval_authority_is_active(request: &WalletApprovalRequest, now: u64) -> bool {
+    if awaiting_external_transaction(request)
+        || matches!(
+            request.status,
+            ApprovalStatus::Pending | ApprovalStatus::Approved
+        ) && request.expires_at > now
     {
         return true;
     }
@@ -274,6 +290,13 @@ pub(super) fn reject_pre_v2_pending_approvals(store: &mut WalletStore, now: u64)
 }
 
 pub(super) fn expire_approval_if_elapsed(request: &mut WalletApprovalRequest, now: u64) {
+    if awaiting_external_transaction(request) {
+        // Older stores may have expired a handoff while the wallet was still
+        // sending. Recover the same handoff, with its original expiry and body.
+        request.status = ApprovalStatus::Approved;
+        request.resolved_at = None;
+        return;
+    }
     if matches!(
         request.status,
         ApprovalStatus::Pending | ApprovalStatus::Approved

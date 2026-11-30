@@ -417,6 +417,8 @@ struct WalletApprovalApproveRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WalletApprovalCompleteRequest {
+    #[serde(default)]
+    declined: bool,
     payload_hash: String,
     #[serde(default)]
     signature: Option<String>,
@@ -458,6 +460,8 @@ struct WalletAccountRenameRequest {
 #[serde(deny_unknown_fields)]
 struct WalletAccountDeleteRequest {
     step_up_token: String,
+    #[serde(default)]
+    account_ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -566,6 +570,7 @@ struct HomeAppearanceSummary {
 #[derive(Serialize)]
 struct InboxSummaryResponse {
     app: HomeCapsuleIdentity,
+    wallet_session: bool,
     notifications: HomeNotificationsSummary,
     #[cfg(unix)]
     hosted_routes: Vec<super::model_provider_egress_decision::HostedRouteSummary>,
@@ -611,6 +616,12 @@ struct SystemWalletAccountSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     connector_id: Option<String>,
     linked_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wallet_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wallet_mark: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -623,6 +634,8 @@ struct SystemWalletDefaultSummary {
 
 #[derive(Debug, Clone, Default, Serialize)]
 struct SystemWalletApprovalsSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_status: Option<String>,
     available: bool,
     pending_count: usize,
     approval_requests: Vec<SystemWalletApprovalSummary>,
@@ -634,6 +647,12 @@ struct SystemWalletApprovalsSummary {
 
 #[derive(Debug, Clone, Serialize)]
 struct SystemWalletApprovalSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wallet_outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requesting_app_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requesting_origin: Option<String>,
     request_id: String,
     status: String,
     intent: String,
@@ -641,6 +660,7 @@ struct SystemWalletApprovalSummary {
     resource: String,
     reason: String,
     account_id: String,
+    chain_namespace: String,
     address: String,
     proof_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -651,6 +671,8 @@ struct SystemWalletApprovalSummary {
     expires_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     completed_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approved_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transaction_hash: Option<String>,
 }
@@ -851,6 +873,8 @@ struct HomeNotificationsSummary {
 
 #[derive(Default, Serialize)]
 struct HomeNotificationEntrySummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requesting_origin: Option<String>,
     id: String,
     source_app: String,
     kind: String,
@@ -861,6 +885,14 @@ struct HomeNotificationEntrySummary {
     severity: String,
     read: bool,
     created_at: u64,
+    /// A wallet approval Inbox can sign itself: a built-in wallet, after a
+    /// fresh passkey. Any other account is approved in Wallet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    passkey_approval: bool,
+    /// The exact request the entry's passkey approval signs, which Inbox
+    /// hands to Home's prompt unchanged and sends back with the action.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_up_request: Option<serde_json::Value>,
 }
 
 #[derive(Default, Serialize)]
@@ -923,6 +955,10 @@ struct InboxActionRequest {
     action_id: String,
     #[serde(default)]
     step_up_token: Option<String>,
+    /// The request the client's passkey approved, compared with the one
+    /// Runtime rebuilds before the approval is spent.
+    #[serde(default)]
+    step_up_request: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]

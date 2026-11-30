@@ -50,6 +50,10 @@ pub(super) async fn inbox_summary(
         Err(err) => return inbox_error_response(err),
     };
     Json(InboxSummaryResponse {
+        wallet_session: context
+            .proof_binding_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("proof:signin-wallet:")),
         app: HomeCapsuleIdentity {
             id: INBOX_CAPSULE_ID.to_string(),
             route: "/apps/inbox/".to_string(),
@@ -95,6 +99,8 @@ pub(super) async fn append_inbox_requests(
             .count();
     }
     append_home_service_access_notifications(&state.data_dir, context, notifications);
+    append_custody_request_notifications(&state.data_dir, context, notifications);
+    super::gateway_public_ipfs::append_public_metadata_notifications(state, context, notifications);
     if let Some(card) =
         super::gateway_collaboration_presence::community_presence_request_notification(
             state, context,
@@ -109,9 +115,22 @@ pub(super) async fn append_inbox_requests(
         notifications.attention_count += usize::from(card.severity == "attention");
         notifications.entries.push(card);
     }
-    append_wallet_approval_notifications(notifications, wallet_approvals);
+    if let Some(card) = gateway_walletconnect::notification(state, context) {
+        notifications.unread_count += usize::from(!card.read);
+        notifications.attention_count += usize::from(card.severity == "attention");
+        notifications.entries.push(card);
+    }
+    append_wallet_approval_notifications(
+        notifications,
+        wallet_approvals,
+        crate::public_metadata_consent::public_metadata_offered(&state.data_dir),
+    );
     // Runtime capability requests are the admin's to answer.
     if ensure_admin_context(&state.data_dir, context).is_ok() {
+        if let Some(card) = gateway_update_notice::notification(&state.data_dir, context).await {
+            notifications.unread_count += usize::from(!card.read);
+            notifications.entries.push(card);
+        }
         if let Ok(capability_requests) = runtime_capability_pending_requests(&state.data_dir).await
         {
             append_runtime_capability_notifications(notifications, capability_requests);
@@ -153,6 +172,7 @@ pub(super) fn append_hosted_route_notifications(
         notifications.unread_count += 1;
         notifications.attention_count += 1;
         notifications.entries.push(HomeNotificationEntrySummary {
+            requesting_origin: None,
             id: format!("external-http-request:{}", route.id),
             source_app: INBOX_CAPSULE_ID.to_string(),
             kind: "hosted_route_decision".to_string(),
@@ -172,36 +192,67 @@ pub(super) fn append_hosted_route_notifications(
             severity: "attention".to_string(),
             read: false,
             created_at: route.requested_at,
+            passkey_approval: false,
+            step_up_request: None,
         });
     }
 }
 
+/// `metadata_public_line`: whether public metadata sharing is offered on
+/// this Home (A5); only then does a creator approval say its metadata is
+/// public.
 pub(super) fn append_wallet_approval_notifications(
     notifications: &mut HomeNotificationsSummary,
     approval_requests: Vec<SystemWalletApprovalSummary>,
+    metadata_public_line: bool,
 ) {
     for request in approval_requests {
         notifications.unread_count += 1;
         notifications.attention_count += 1;
-        let capsule = if request.capsule_id.trim().is_empty() {
-            "A capsule".to_string()
-        } else {
-            request.capsule_id.clone()
-        };
+        let review_in_wallet = request.intent == "browser_account_access"
+            || !is_managed_wallet_proof_type(&request.proof_type)
+            || request.connector_id.is_some();
+        let passkey_approval = !review_in_wallet;
+        let source_app =
+            if request.capsule_id == crate::protected_content_runtime::RUNTIME_PROVIDER_ID {
+                String::new()
+            } else {
+                request.capsule_id.clone()
+            };
+        let capsule = request
+            .requesting_app_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| {
+                if request.capsule_id.trim().is_empty() {
+                    "A capsule".to_string()
+                } else {
+                    request.capsule_id.clone()
+                }
+            });
         notifications.entries.push(HomeNotificationEntrySummary {
+            requesting_origin: request.requesting_origin.clone(),
             id: format!("wallet-approval-request:{}", request.request_id),
-            source_app: request.capsule_id.clone(),
+            source_app,
             kind: "wallet_approval_request".to_string(),
             title: wallet_approval_title(&request.intent),
             body: format!(
-                "{} requests wallet approval for {}.",
-                capsule, request.reason
+                "{} requests wallet approval for {}.{}",
+                capsule,
+                request.reason,
+                // Display only: the hashed approval request is unchanged.
+                if metadata_public_line && request.reason == RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON
+                {
+                    " This asset's metadata is public on IPFS."
+                } else {
+                    ""
+                }
             ),
             action_ref: Some(HomeNotificationActionSummary {
                 app: WALLET_CAPSULE_ID.to_string(),
                 action_id: format!(
                     "{}:{}",
-                    if request.intent == "browser_account_access" {
+                    if review_in_wallet {
                         "wallet-review-request"
                     } else {
                         "wallet-approve-request"
@@ -212,6 +263,8 @@ pub(super) fn append_wallet_approval_notifications(
             severity: "attention".to_string(),
             read: false,
             created_at: request.created_at,
+            passkey_approval,
+            step_up_request: None,
         });
     }
 }
@@ -245,6 +298,7 @@ pub(super) fn append_runtime_capability_notifications(
         notifications.unread_count += 1;
         notifications.attention_count += 1;
         notifications.entries.push(HomeNotificationEntrySummary {
+            requesting_origin: None,
             id: format!("capability-request:{}", request.request_id),
             source_app: SYSTEM_CAPSULE_ID.to_string(),
             kind: "capability_request".to_string(),
@@ -260,6 +314,8 @@ pub(super) fn append_runtime_capability_notifications(
             severity: "attention".to_string(),
             read: false,
             created_at: request.requested_at,
+            passkey_approval: false,
+            step_up_request: None,
         });
     }
 }
@@ -278,17 +334,17 @@ fn capability_request_title(action: &str) -> String {
 
 fn wallet_approval_title(intent: &str) -> String {
     match intent {
-        "auth_challenge" => "Wallet sign-in request".to_string(),
-        "capability_grant" => "Wallet access request".to_string(),
-        "credential" => "Credential signing request".to_string(),
-        "publish_envelope" => "Publish approval request".to_string(),
-        "transaction_intent" => "Transaction approval request".to_string(),
-        "browser_account_access" => "Browser account access request".to_string(),
-        "browser_personal_sign" => "Browser signature request".to_string(),
-        "browser_typed_data_sign" => "Browser typed data signature request".to_string(),
-        "bitcoin_bip322_proof" => "Bitcoin proof request".to_string(),
-        "revocation" => "Revocation approval request".to_string(),
-        _ => "Wallet approval request".to_string(),
+        "auth_challenge" => "Review sign-in request".to_string(),
+        "capability_grant" => "Review access request".to_string(),
+        "credential" => "Sign a credential".to_string(),
+        "publish_envelope" => "Review publishing request".to_string(),
+        "transaction_intent" => "Send transaction".to_string(),
+        "browser_account_access" => "Share your wallet address with this site".to_string(),
+        "browser_personal_sign" => "Sign a message".to_string(),
+        "browser_typed_data_sign" => "Sign typed data".to_string(),
+        "bitcoin_bip322_proof" => "Confirm this Bitcoin account is yours".to_string(),
+        "revocation" => "Review request".to_string(),
+        _ => "Review request".to_string(),
     }
 }
 
@@ -339,6 +395,14 @@ pub(super) async fn inbox_action(
                 Err(err) => inbox_error_response(err),
             }
         }
+        // A custody refusal answers with its code, as the Custody app's do.
+        Err(err)
+            if err
+                .downcast_ref::<crate::custody_pool_setup::CustodyRefusal>()
+                .is_some() =>
+        {
+            custody_error_response(err)
+        }
         Err(err) => inbox_error_response(err),
     }
 }
@@ -367,6 +431,7 @@ fn parse_inbox_action_request(
         Ok(InboxActionRequest {
             action_id,
             step_up_token: None,
+            step_up_request: None,
         })
     } else {
         Err("unsupported inbox action content type".to_string())
@@ -381,8 +446,48 @@ async fn dispatch_inbox_action(
     action: &InboxActionRequest,
 ) -> anyhow::Result<String> {
     let action_id = action.action_id.as_str();
+    // Each positive permission decision from a wallet session uses the account's
+    // passkey. Existing action-specific consumers keep their own exact intent.
+    let positive = [
+        "community-presence-always:",
+        "community-presence-open:",
+        "contact-accept-request:",
+        "room-approve-request:",
+        "capability-approve-request:",
+        "service-approve-request:",
+        "model-egress-approve:",
+        crate::jev_approval_lens::HOSTED_HTTP_APPROVE_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| action_id.starts_with(prefix))
+        || action_id == WALLET_PRICE_HTTP_APPROVE_ACTION_ID;
+    let _approving_passkey = if positive {
+        crate::api::auth_gateway::wallet_action_approval(
+            state,
+            launch,
+            action.step_up_token.as_deref(),
+            "inbox.approve",
+            &serde_json::json!({"action_id":action_id}),
+        )?
+    } else {
+        None
+    };
     if action_id.starts_with("browser-internet-") {
         return gateway_browser_internet::answer(
+            state,
+            launch,
+            action_id,
+            action.step_up_token.as_deref(),
+        )
+        .await;
+    }
+    if action_id.starts_with("notification-read:home-update:")
+        || action_id.starts_with("notification-dismiss:home-update:")
+    {
+        return gateway_update_notice::acknowledge(&state.data_dir, context, action_id).await;
+    }
+    if action_id.starts_with("walletconnect-internet-") {
+        return gateway_walletconnect::answer(
             state,
             launch,
             action_id,
@@ -496,7 +601,7 @@ async fn dispatch_inbox_action(
         return Ok(outcome.message);
     }
     if let Some(request_id) = action_id.strip_prefix("wallet-reject-request:") {
-        runtime_wallet_data(
+        let rejected = runtime_wallet_data(
             state,
             authority,
             elastos_wallet_contract::WalletProviderOperationV2::RejectApproval {
@@ -505,19 +610,65 @@ async fn dispatch_inbox_action(
             },
         )
         .await?;
+        let dismissed = wallet_approval_is_dismissal(&rejected["approval_request"]);
         append_wallet_approval_audit(
             data_dir,
             WalletApprovalAuditInput {
                 capsule_id: INBOX_CAPSULE_ID,
-                event_type: "wallet.approval.rejected",
+                event_type: if dismissed {
+                    "wallet.approval.dismissed"
+                } else {
+                    "wallet.approval.rejected"
+                },
                 principal_id: &context.principal_id,
                 session_id: &context.session_id,
                 request_id,
-                result: "rejected",
-                reason: "Wallet approval rejected through Runtime authority",
+                result: if dismissed { "dismissed" } else { "rejected" },
+                reason: if dismissed {
+                    elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON
+                } else {
+                    "Wallet approval rejected through Runtime authority"
+                },
             },
         )?;
-        return Ok("Rejected wallet request.".to_string());
+        return Ok(if dismissed {
+            "Request dismissed. This does not cancel the transaction in your wallet. Check your wallet before making a new request."
+        } else {
+            "Request rejected."
+        }
+        .to_string());
+    }
+    if let Some(request_id) = action_id
+        .strip_prefix(crate::custody_surface::INBOX_ACTION_APPROVE_REQUEST)
+        .and_then(|rest| rest.strip_prefix(':'))
+    {
+        return approve_custody_request(
+            state,
+            launch,
+            request_id,
+            action.step_up_token.as_deref(),
+            action.step_up_request.as_ref(),
+        )
+        .await;
+    }
+    if let Some(request_id) = action_id
+        .strip_prefix(crate::custody_surface::INBOX_ACTION_DECLINE_REQUEST)
+        .and_then(|rest| rest.strip_prefix(':'))
+    {
+        return decline_custody_request(state, context, request_id).await;
+    }
+    // META-PUBLIC A4: consent and "Stop sharing metadata".
+    if action_id == crate::custody_surface::INBOX_ACTION_PUBLIC_METADATA_ENABLE {
+        return super::gateway_public_ipfs::public_metadata_enable(
+            state,
+            launch,
+            action.step_up_token.as_deref(),
+            action.step_up_request.as_ref(),
+        )
+        .await;
+    }
+    if action_id == crate::custody_surface::INBOX_ACTION_PUBLIC_METADATA_STOP {
+        return super::gateway_public_ipfs::public_metadata_stop(state, launch).await;
     }
     if let Some(request_id) = action_id.strip_prefix("capability-approve-request:") {
         return approve_runtime_capability_request(data_dir, request_id).await;
@@ -577,6 +728,62 @@ async fn dispatch_inbox_action(
         )?;
         return Ok("Approved Wallet market-price source.".to_string());
     }
+    if action_id == CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID {
+        ensure_admin_context(data_dir, context)?;
+        let approved_at = now_ts();
+        store_creator_channels_http_policy(data_dir, &context.principal_id, approved_at)?;
+        let _ = crate::notifications::mark_acted_for_action(data_dir, None, action_id);
+        append_creator_channels_policy_audit(
+            data_dir,
+            &context.principal_id,
+            &context.session_id,
+            "approved",
+            "Approved Creator channel directory HTTP source through Inbox",
+        )?;
+        return Ok("Approved Creator channel directory.".to_string());
+    }
+    if action_id == MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID {
+        ensure_admin_context(data_dir, context)?;
+        let approved_at = now_ts();
+        MARKET_DIRECTORY.store_policy(data_dir, &context.principal_id, approved_at)?;
+        let _ = crate::notifications::mark_acted_for_action(data_dir, None, action_id);
+        MARKET_DIRECTORY.append_policy_audit(
+            data_dir,
+            &context.principal_id,
+            &context.session_id,
+            "approved",
+            "Approved Marketplace directory HTTP source through Inbox",
+        )?;
+        return Ok("Approved Marketplace directory.".to_string());
+    }
+    if MARKET_DIRECTORY.is_deny_action(action_id) {
+        let _ = crate::notifications::dismiss_external_http_request(
+            data_dir,
+            MARKETPLACE_DIRECTORY_HTTP_REQUEST_ID,
+        );
+        MARKET_DIRECTORY.append_policy_audit(
+            data_dir,
+            &context.principal_id,
+            &context.session_id,
+            "rejected",
+            "Rejected Marketplace directory HTTP source through Inbox",
+        )?;
+        return Ok("Rejected Marketplace directory.".to_string());
+    }
+    if CREATOR_CHANNEL_DIRECTORY.is_deny_action(action_id) {
+        let _ = crate::notifications::dismiss_external_http_request(
+            data_dir,
+            CREATOR_CHANNELS_HTTP_REQUEST_ID,
+        );
+        append_creator_channels_policy_audit(
+            data_dir,
+            &context.principal_id,
+            &context.session_id,
+            "rejected",
+            "Rejected Creator channel directory HTTP source through Inbox",
+        )?;
+        return Ok("Rejected Creator channel directory.".to_string());
+    }
     if action_id.strip_prefix(WALLET_PRICE_HTTP_DENY_ACTION_PREFIX) == Some("coingecko") {
         let _ = crate::notifications::dismiss_external_http_request(
             data_dir,
@@ -627,6 +834,7 @@ async fn dispatch_inbox_action(
         let _decision = crate::api::model_provider_egress_decision::transition_gate(data_dir)
             .lock_owned()
             .await;
+        let proof = _approving_passkey.as_deref().unwrap_or(proof);
         crate::api::model_provider_egress_decision::approve(data_dir, request_id, proof)?;
         let _ = crate::notifications::mark_acted_for_action(data_dir, None, action_id);
         return Ok(

@@ -313,12 +313,12 @@
     }
 
     .entry-row-title {
-      overflow: hidden;
+      min-width: 0;
+      overflow-wrap: anywhere;
       font-size: 13px;
       font-weight: 600;
       letter-spacing: 0;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      white-space: normal;
     }
 
     .entry-row-time {
@@ -329,12 +329,11 @@
     }
 
     .entry-row-snippet {
-      overflow: hidden;
+      overflow-wrap: anywhere;
       color: var(--muted);
       font-size: 12px;
       letter-spacing: 0;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      white-space: pre-line;
     }
 
     .entry-row-unread .entry-row-title::before {
@@ -427,6 +426,15 @@
       margin: 0;
     }
 
+    .entry-fact-details summary {
+      cursor: pointer;
+      color: var(--muted);
+    }
+
+    .entry-fact-details .entry-fact {
+      margin-top: 6px;
+    }
+
     @media (max-width: 520px) {
       .entry-fact {
         grid-template-columns: minmax(0, 1fr);
@@ -506,18 +514,6 @@
       border: 1px solid var(--line);
       border-radius: 8px;
       background: var(--panel-soft);
-    }
-
-    html[data-inbox-presentation="rail"] .entry-rail-card .entry-row-title {
-      white-space: normal;
-    }
-
-    html[data-inbox-presentation="rail"] .entry-rail-card .entry-row-snippet {
-      display: -webkit-box;
-      white-space: normal;
-      -webkit-box-orient: vertical;
-      -webkit-line-clamp: 3;
-      overflow: hidden;
     }
 
     html[data-inbox-presentation="rail"] .entry-rail-card .entry-actions {
@@ -633,9 +629,9 @@
       min-height: var(--el-touch-target);
       padding-inline: 14px;
     }
-    #browser-internet-confirm {border:1px solid var(--line);border-radius:16px;max-width:440px;padding:24px;color:var(--ink);background:var(--panel);}
-    #browser-internet-confirm::backdrop {background:rgba(0,0,0,.3);}
-    #browser-internet-confirm .entry-actions {justify-content:flex-end;}
+    #browser-internet-confirm, #walletconnect-internet-confirm, #public-metadata-confirm {border:1px solid var(--line);border-radius:16px;max-width:440px;padding:24px;color:var(--ink);background:var(--panel);}
+    #browser-internet-confirm::backdrop, #walletconnect-internet-confirm::backdrop, #public-metadata-confirm::backdrop {background:rgba(0,0,0,.3);}
+    #browser-internet-confirm .entry-actions, #walletconnect-internet-confirm .entry-actions, #public-metadata-confirm .entry-actions {justify-content:flex-end;}
   </style>
 </head>
 <body>
@@ -686,9 +682,21 @@
   <dialog id="browser-internet-confirm" aria-labelledby="browser-internet-question">
     <form method="dialog">
       <p id="browser-internet-question">Turn off internet access for Browser? Open Browser windows stop loading pages.</p>
-      <div class="entry-actions"><button class="entry-action" value="cancel">Cancel</button><button class="entry-action danger" value="off">Turn Off</button></div>
+      <div class="entry-actions"><button class="entry-action" value="cancel">Cancel</button><button class="entry-action danger" value="off">Turn off internet access</button></div>
     </form>
   </dialog>
-  <script src="./inbox.js?v=inbox-20261110c"></script>
+  <dialog id="walletconnect-internet-confirm" aria-labelledby="walletconnect-internet-question">
+    <form method="dialog">
+      <p id="walletconnect-internet-question">Turn off internet access for WalletConnect? Any wallet connected through it disconnects from this Home. Scan a new QR code to connect again.</p>
+      <div class="entry-actions"><button class="entry-action" value="cancel">Cancel</button><button class="entry-action danger" value="off">Turn off internet access</button></div>
+    </form>
+  </dialog>
+  <dialog id="public-metadata-confirm" aria-labelledby="public-metadata-question">
+    <form method="dialog">
+      <p id="public-metadata-question">Stop sharing minted assets' metadata on public IPFS? Your Home stops its public IPFS node. Copies other nodes already keep stay with them.</p>
+      <div class="entry-actions"><button class="entry-action" value="cancel">Cancel</button><button class="entry-action danger" value="stop">Stop sharing</button></div>
+    </form>
+  </dialog>
+  <script src="./inbox.js?v=inbox-20261114a"></script>
 </body>
 </html>

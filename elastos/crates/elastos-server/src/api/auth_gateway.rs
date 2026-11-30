@@ -41,6 +41,7 @@ use super::gateway::{
     is_wallet_connector_capsule_id, issue_home_launch_token_for_auth_grant,
     require_home_launch_token_binding, require_runtime_wallet_authority, runtime_wallet_authority,
     GatewayState, RuntimeWalletAdapter, RuntimeWalletAuthority, HOME_CAPSULE_ID, HOME_ROUTE,
+    WALLET_WALLETCONNECT_CAPSULE_ID,
 };
 
 use crate::auth::AUTH_SESSION_TTL_SECS;
@@ -93,6 +94,8 @@ pub struct EvmChallengeResponse {
 pub struct EvmVerifyRequest {
     pub message: String,
     pub signature: String,
+    #[serde(default)]
+    pub wallet_peer_name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,6 +164,10 @@ pub struct PasskeyStatusResponse {
     pub registered: bool,
     pub owner_setup_pending: bool,
     pub guest_registration_enabled: bool,
+    pub wallet_signin_available: bool,
+    pub walletconnect_signin_available: bool,
+    pub wallet_signin_connectors: Vec<&'static str>,
+    pub wallet_signin_relay_notice: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -174,6 +181,7 @@ pub struct PasskeyView {
     pub proof_binding_id: String,
     pub principal_id: String,
     pub display_name: String,
+    pub added_from: Option<String>,
     pub role: String,
     pub localhost_root: String,
     pub rp_id: String,
@@ -434,8 +442,18 @@ pub async fn passkey_status(State(state): State<GatewayState>) -> Response {
         Err(err) => return auth_error_response(err),
     };
     let manager = manager.lock().await;
+    let (wallet_signin_available, walletconnect_signin_available, wallet_signin_connectors) =
+        crate::auth::wallet_signin::availability(&super::gateway::home_launch_auth_data_dir(
+            &state.data_dir,
+        ))
+        .unwrap_or((false, false, Vec::new()));
     Json(PasskeyStatusResponse {
         registered: manager.status().registered,
+        wallet_signin_available,
+        walletconnect_signin_available,
+        wallet_signin_connectors,
+        wallet_signin_relay_notice: walletconnect_signin_available
+            .then_some(crate::auth::wallet_signin::RELAY_NOTICE),
         owner_setup_pending: match crate::auth::owner_setup_pending(&state.data_dir) {
             Ok(pending) => pending,
             Err(err) => return auth_error_response(err),
@@ -504,12 +522,50 @@ fn principal_root_migration_required_response(err: &anyhow::Error) -> Option<Res
         .map(|outcome| (StatusCode::CONFLICT, Json(outcome.clone())).into_response())
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyRevokeRequest {
+    #[serde(default)]
+    remove_account: bool,
+    #[serde(default)]
+    account_id: Option<String>,
+}
+
 pub async fn passkey_revoke(
     State(state): State<GatewayState>,
     Path(proof_binding_id): Path<String>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
-    match passkey_revoke_inner(&state, &headers, proof_binding_id).await {
+    if body.len() > 96 * 1024 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let input = if body.is_empty() {
+        PasskeyRevokeRequest::default()
+    } else {
+        if !headers
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|h| h.starts_with("application/json"))
+        {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "account removal requires JSON",
+            )
+                .into_response();
+        }
+        match serde_json::from_slice::<PasskeyRevokeRequest>(&body) {
+            Ok(input) => input,
+            Err(_) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid passkey removal request",
+                )
+                    .into_response()
+            }
+        }
+    };
+    match passkey_revoke_scoped_inner(&state, &headers, proof_binding_id, input).await {
         Ok((response, clear_current_cookie)) => {
             let mut http_response = Json(response).into_response();
             if clear_current_cookie {
@@ -637,9 +693,10 @@ pub async fn passkey_register_complete(
 
 pub async fn passkey_authenticate_begin(
     State(state): State<GatewayState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Response {
-    match passkey_authenticate_begin_inner(&state, &headers).await {
+    match passkey_authenticate_begin_for_peer(&state, &headers, peer.map(|p| p.0.ip())).await {
         Ok(response) => Json(response).into_response(),
         Err(err) => auth_error_response(err),
     }
@@ -734,7 +791,7 @@ fn require_passkey_add_launch(
         &[super::gateway::SYSTEM_CAPSULE_ID],
     )?;
     super::gateway::require_hosted_step_up_launch(&host_context, &launch)?;
-    let principal = require_active_passkey_principal_for_context(state, &launch.context)?;
+    let principal = account_passkey_for_context(state, &launch.context)?;
     if !crate::auth::is_admin(&principal) {
         anyhow::bail!("admin passkey required to add a passkey");
     }
@@ -749,18 +806,9 @@ async fn passkey_add_begin_inner(
     if input.schema != PASSKEY_ADD_BEGIN_REQUEST_SCHEMA {
         anyhow::bail!("unsupported passkey add request schema");
     }
-    let (launch, principal) = require_passkey_add_launch(state, headers, &input.app_token)?;
+    let (launch, mut principal) = require_passkey_add_launch(state, headers, &input.app_token)?;
     let rp = super::handlers::identity::derive_rp(headers)?;
-    if principal
-        .proof_binding
-        .passkey
-        .as_ref()
-        .is_none_or(|passkey| passkey.rp_id != rp.id)
-    {
-        anyhow::bail!("passkey add relying party mismatch");
-    }
-    let proof_binding_id = principal.proof_binding_id.as_str();
-    consume_passkey_step_up_token(
+    let approving_passkey = super::gateway::consume_passkey_step_up_token_with_approver(
         &state.data_dir,
         &input.step_up_token,
         &launch,
@@ -768,10 +816,30 @@ async fn passkey_add_begin_inner(
         PASSKEY_ADD_OPERATION,
         &passkey_add_intent(),
     )?;
+    let auth_data_dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
+    if launch
+        .context
+        .proof_binding_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("proof:signin-wallet:"))
+    {
+        principal =
+            crate::auth::load_principal_for_proof_binding(&auth_data_dir, &approving_passkey)?;
+    }
+    anyhow::ensure!(
+        principal.principal_id == launch.context.principal_id
+            && principal
+                .proof_binding
+                .passkey
+                .as_ref()
+                .is_some_and(|p| p.rp_id == rp.id),
+        "passkey add relying party mismatch"
+    );
+    let proof_binding_id = principal.proof_binding_id.as_str();
     let ceremony_id = format!("passkey:add:{}", random_hex(16));
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
-    let options = crate::auth::begin_passkey_add(
+    let mut options = crate::auth::begin_passkey_add(
         &mut manager,
         &crate::auth::PasskeyAddClient {
             origin: &rp.origin,
@@ -782,6 +850,38 @@ async fn passkey_add_begin_inner(
         },
         &ceremony_id,
     )?;
+    // Picker text follows the name Home currently shows. A missing or damaged
+    // Profile affects only this label, so the stored account name remains usable.
+    let profile = crate::collaboration_profile_authority::load_profile_authority(
+        &state.data_dir,
+        &principal.principal_id,
+        &principal.localhost_root,
+    )
+    .ok()
+    .flatten();
+    let account_name = profile
+        .as_ref()
+        .map(|profile| profile.document().display_name.as_str())
+        .unwrap_or(&principal.display_name);
+    crate::auth::name_passkey_registration(&mut options, account_name, &rp.origin)?;
+    if launch
+        .context
+        .proof_binding_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("proof:signin-wallet:"))
+    {
+        let actor = crate::auth::load_active_session_grant(
+            &auth_data_dir,
+            &launch.context.session_id,
+            crate::auth::now_ts(),
+        )?;
+        crate::auth::wallet_signin::remember_passkey_add(
+            &auth_data_dir,
+            &ceremony_id,
+            &actor,
+            proof_binding_id,
+        )?;
+    }
     Ok(PasskeyBeginResponse {
         schema: "elastos.auth.passkey.add.begin/v1".into(),
         ceremony_id,
@@ -798,12 +898,31 @@ async fn passkey_add_complete_inner(
     if input.schema != PASSKEY_ADD_COMPLETE_REQUEST_SCHEMA {
         anyhow::bail!("unsupported passkey add request schema");
     }
-    let (launch, principal) = require_passkey_add_launch(state, headers, &input.app_token)?;
+    let (launch, mut principal) = require_passkey_add_launch(state, headers, &input.app_token)?;
     let rp = super::handlers::identity::derive_rp(headers)?;
+    let auth_data_dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
+    if launch
+        .context
+        .proof_binding_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("proof:signin-wallet:"))
+    {
+        let actor = crate::auth::load_active_session_grant(
+            &auth_data_dir,
+            &launch.context.session_id,
+            crate::auth::now_ts(),
+        )?;
+        principal = crate::auth::wallet_signin::passkey_add_approver(
+            &auth_data_dir,
+            &input.ceremony_id,
+            &actor,
+        )?;
+    }
+
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
     let added = crate::auth::complete_passkey_add(
-        &state.data_dir,
+        &auth_data_dir,
         &mut manager,
         &crate::auth::PasskeyAddClient {
             origin: &rp.origin,
@@ -815,6 +934,13 @@ async fn passkey_add_complete_inner(
         &input.ceremony_id,
         &input.response,
     )?;
+    super::gateway::retire_inactive_walletconnect_attempts(state).await?;
+    record_passkey_added_from(
+        &state.data_dir,
+        headers,
+        &added.proof_binding_id,
+        Some(&input.response),
+    );
     Ok(PasskeyAddResponse {
         schema: PASSKEY_ADD_RESULT_SCHEMA.into(),
         proof_binding_id: added.proof_binding_id,
@@ -933,6 +1059,13 @@ async fn owner_recovery_complete_inner(
         &input.response,
         &kit,
     )?;
+    super::gateway::retire_inactive_walletconnect_attempts(state).await?;
+    record_passkey_added_from(
+        &state.data_dir,
+        headers,
+        &grant.proof_binding_id,
+        Some(&input.response),
+    );
     drop(manager);
     passkey_response_for_grant(state, grant)
 }
@@ -962,7 +1095,23 @@ pub async fn revoke_session(
         ));
     }
 
-    match crate::auth::revoke_session_grant(&auth_data_dir, &session_id, now) {
+    match crate::auth::revoke_session_grant_approved(&auth_data_dir, &session_id, now, || {
+        if session_id != context.session_id {
+            let current_actor = require_active_principal_for_context(&state, &context)?;
+            anyhow::ensure!(
+                crate::auth::is_admin(&current_actor),
+                "admin authority required to revoke another auth session"
+            );
+            wallet_session_approval(
+                &state,
+                &headers,
+                &context,
+                "auth.session.revoke",
+                &json!({"session_id":session_id}),
+            )?;
+        }
+        Ok(())
+    }) {
         Ok(()) => {
             if auth_data_dir != state.data_dir {
                 let _ = crate::auth::revoke_session_grant(&state.data_dir, &session_id, now);
@@ -980,6 +1129,9 @@ pub async fn revoke_session(
                     ..AuditEventInput::default()
                 }),
             );
+            if let Err(err) = super::gateway::retire_inactive_walletconnect_attempts(&state).await {
+                return auth_error_response(err);
+            }
             Json(AuthRevokeResponse {
                 status: "revoked".to_string(),
                 session_id,
@@ -993,7 +1145,12 @@ pub async fn revoke_session(
 pub async fn sign_out_session(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let secure = super::gateway::request_uses_tls(&headers);
     let mut http_response = match sign_out_session_inner(&state, &headers) {
-        Ok(response) => Json(response).into_response(),
+        Ok(response) => {
+            match super::gateway::retire_inactive_walletconnect_attempts(&state).await {
+                Ok(()) => Json(response).into_response(),
+                Err(err) => auth_error_response(err),
+            }
+        }
         Err(err) => auth_error_response(err),
     };
     if let Ok(cookie) = super::gateway::home_session_clear_cookie_header(&headers, secure) {
@@ -1032,6 +1189,97 @@ fn sign_out_session_inner(
     })
 }
 
+// Keep only a short description, rather than storing the full user agent.
+// This describes where registration ran, not where a synced passkey is saved.
+fn passkey_added_from(headers: &HeaderMap) -> Option<String> {
+    let ua = headers.get(axum::http::header::USER_AGENT)?.to_str().ok()?;
+    let browser = if ua.contains("Edg/") || ua.contains("EdgiOS/") || ua.contains("EdgA/") {
+        "Edge"
+    } else if ua.contains("OPR/") || ua.contains("OPiOS/") {
+        "Opera"
+    } else if ua.contains("Firefox/") || ua.contains("FxiOS/") {
+        "Firefox"
+    } else if ua.contains("Chrome/") || ua.contains("CriOS/") {
+        "Chrome"
+    } else if ua.contains("Safari/") {
+        "Safari"
+    } else {
+        "Browser"
+    };
+    let device = if ua.contains("iPhone") {
+        Some("iPhone")
+    } else if ua.contains("iPad") {
+        Some("iPad")
+    } else if ua.contains("Android") {
+        Some("Android")
+    } else if ua.contains("Windows") {
+        Some("Windows")
+    } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
+        Some("Mac or iPad")
+    } else if ua.contains("Linux") {
+        Some("Linux")
+    } else {
+        None
+    };
+    if browser == "Browser" && device.is_none() {
+        return None;
+    }
+    Some(device.map_or_else(|| browser.into(), |device| format!("{browser} on {device}")))
+}
+
+fn passkey_registration_hint(
+    headers: &HeaderMap,
+    response: Option<&RegistrationResponse>,
+) -> Option<String> {
+    let browser = passkey_added_from(headers);
+    let saved = response.and_then(|response| {
+        // Transports describe supported access paths. Platform attachment
+        // identifies a local ceremony even when hybrid access is supported.
+        if response.authenticator_attachment.as_deref() != Some("platform")
+            && response
+                .response
+                .transports
+                .iter()
+                .any(|value| value == "hybrid")
+        {
+            Some("Saved on a phone or tablet")
+        } else if let Some(provider) = response.passkey_provider() {
+            Some(provider)
+        } else if response.authenticator_attachment.as_deref() == Some("platform") {
+            Some("Device passkey")
+        } else if response.authenticator_attachment.as_deref() == Some("cross-platform") {
+            Some("Another device or security key")
+        } else {
+            None
+        }
+    });
+    match (saved, browser) {
+        (Some(saved), Some(browser)) => Some(format!("{saved} (added from {browser})")),
+        (Some(saved), None) => Some(saved.into()),
+        (None, Some(browser)) => Some(format!("Added from {browser}")),
+        (None, None) => None,
+    }
+}
+
+pub(crate) fn record_passkey_added_from(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    proof_binding_id: &str,
+    response: Option<&RegistrationResponse>,
+) {
+    if crate::auth::set_passkey_added_from(
+        data_dir,
+        proof_binding_id,
+        passkey_registration_hint(headers, response).as_deref(),
+    )
+    .is_err()
+    {
+        // Registration and its session are already saved. This display hint
+        // cannot turn their success into a failed registration response.
+        tracing::warn!("Passkey registered; its display label could not be saved");
+    }
+}
+
 async fn passkey_list_inner(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -1053,7 +1301,9 @@ async fn passkey_list_inner(
         .into_iter()
         .filter(|credential| {
             actor_is_admin
-                || current_proof_binding_id == Some(passkey_proof_binding_id(credential).as_str())
+                || principals_by_proof
+                    .get(passkey_proof_binding_id(credential).as_str())
+                    .is_some_and(|principal| principal.principal_id == actor.principal_id)
         })
         .collect::<Vec<_>>();
     drop(manager);
@@ -1074,6 +1324,7 @@ async fn passkey_list_inner(
             proof_binding_id: proof_binding_id.clone(),
             principal_id: principal.principal_id.clone(),
             display_name: principal.display_name.clone(),
+            added_from: principal.passkey_added_from.clone(),
             role: principal_role_label(principal.role).to_string(),
             localhost_root: principal.localhost_root.clone(),
             rp_id: credential.rp_id,
@@ -1090,38 +1341,187 @@ async fn passkey_list_inner(
     })
 }
 
+pub(in crate::api) fn wallet_action_approval(
+    state: &GatewayState,
+    launch: &super::gateway::RequiredHomeLaunchToken,
+    token: Option<&str>,
+    operation: &str,
+    request: &Value,
+) -> anyhow::Result<Option<String>> {
+    if launch
+        .context
+        .proof_binding_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("proof:signin-wallet:"))
+    {
+        return super::gateway::consume_passkey_step_up_token_with_approver(
+            &state.data_dir,
+            token.unwrap_or_default(),
+            launch,
+            180,
+            operation,
+            request,
+        )
+        .map(Some);
+    }
+    Ok(None)
+}
+
+pub(in crate::api) fn wallet_session_approval(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    context: &super::gateway::HomeLaunchTokenContext,
+    operation: &str,
+    request: &Value,
+) -> anyhow::Result<()> {
+    if matches!(
+        operation,
+        "auth.account.promote" | "auth.account.demote" | "auth.account.guest-registration"
+    ) {
+        let current_actor = require_active_principal_for_context(state, context)?;
+        anyhow::ensure!(
+            crate::auth::is_admin(&current_actor),
+            "admin passkey required for account administration"
+        );
+    }
+    if context
+        .proof_binding_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("proof:signin-wallet:"))
+    {
+        let launch = require_home_launch_token_binding(
+            &state.data_dir,
+            headers,
+            &[HOME_CAPSULE_ID, super::gateway::SYSTEM_CAPSULE_ID],
+        )?;
+        let token = headers
+            .get("x-elastos-step-up-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        consume_passkey_step_up_token(&state.data_dir, token, &launch, 180, operation, request)?;
+    }
+    Ok(())
+}
+fn account_passkey_for_context(
+    state: &GatewayState,
+    context: &super::gateway::HomeLaunchTokenContext,
+) -> anyhow::Result<crate::auth::PrincipalRecord> {
+    let principal = require_active_principal_for_context(state, context)?;
+    if principal.proof_binding.passkey.is_some() {
+        return Ok(principal);
+    }
+    anyhow::ensure!(
+        principal
+            .proof_binding_id
+            .starts_with("proof:signin-wallet:"),
+        "passkey account required"
+    );
+    crate::auth::active_passkey_principals(&super::gateway::home_launch_auth_data_dir(
+        &state.data_dir,
+    ))?
+    .into_iter()
+    .find(|p| p.principal_id == principal.principal_id)
+    .ok_or_else(|| anyhow::anyhow!("account passkey unavailable"))
+}
+
+#[cfg(test)]
 async fn passkey_revoke_inner(
     state: &GatewayState,
     headers: &HeaderMap,
     proof_binding_id: String,
 ) -> anyhow::Result<(PasskeyRevokeResponse, bool)> {
+    passkey_revoke_scoped_inner(
+        state,
+        headers,
+        proof_binding_id,
+        PasskeyRevokeRequest::default(),
+    )
+    .await
+}
+
+async fn passkey_revoke_scoped_inner(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    proof_binding_id: String,
+    request: PasskeyRevokeRequest,
+) -> anyhow::Result<(PasskeyRevokeResponse, bool)> {
     let context = require_auth_home_or_system_context(state, headers)?;
     validate_passkey_proof_binding_id(&proof_binding_id)?;
-    let actor_proof_binding_id = context
-        .proof_binding_id
+    let target = crate::auth::load_principal_for_proof_binding(&state.data_dir, &proof_binding_id)?;
+    let account_id = request
+        .account_id
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("missing proof-bound auth session"))?;
+        .unwrap_or(&target.principal_id);
+    anyhow::ensure!(
+        account_id == target.principal_id
+            && (!request.remove_account || request.account_id.is_some()),
+        "explicit account removal intent required"
+    );
+    let actor = account_passkey_for_context(state, &context)?;
+    let actor_proof_binding_id = actor.proof_binding_id.as_str();
     // The identity lock serializes every credential-store change with the one
     // auth write that checks and revokes.
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
+    let removed_credentials: Vec<_> = crate::auth::list_passkey_principals(&state.data_dir)?
+        .into_iter()
+        .filter(|p| {
+            if request.remove_account {
+                p.principal_id == account_id
+            } else {
+                p.proof_binding_id == proof_binding_id
+            }
+        })
+        .filter_map(|p| p.proof_binding.passkey.map(|k| k.credential_id))
+        .collect();
     let now = crate::auth::now_ts();
-    crate::auth::revoke_passkey_for_actor(
+    crate::auth::revoke_passkey_for_actor_approved(
         &state.data_dir,
         &context.principal_id,
         actor_proof_binding_id,
-        &proof_binding_id,
+        crate::auth::PasskeyRemovalTarget {
+            proof_binding_id: &proof_binding_id,
+            account_id,
+            remove_account: request.remove_account,
+        },
         now,
+        || {
+            if request.remove_account {
+                let launch = require_home_launch_token_binding(
+                    &state.data_dir,
+                    headers,
+                    &[HOME_CAPSULE_ID, super::gateway::SYSTEM_CAPSULE_ID],
+                )?;
+                let token = headers
+                    .get("x-elastos-step-up-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                consume_passkey_step_up_token(
+                    &state.data_dir,
+                    token,
+                    &launch,
+                    180,
+                    "auth.account.remove",
+                    &json!({"proof_binding_id":proof_binding_id,"account_id":account_id,"remove_account":true}),
+                )
+            } else {
+                wallet_session_approval(
+                    state,
+                    headers,
+                    &context,
+                    "auth.passkey.remove",
+                    &json!({"proof_binding_id":proof_binding_id}),
+                )
+            }
+        },
     )?;
+    super::gateway::retire_inactive_walletconnect_attempts(state).await?;
     // The credential follows the committed revocation; when an earlier
     // attempt already removed it, there is nothing left to do.
-    if let Some(credential_id) = manager
-        .credentials()
-        .into_iter()
-        .find(|credential| passkey_proof_binding_id(credential) == proof_binding_id)
-        .map(|credential| credential.credential_id)
-    {
-        manager.revoke_credential(&credential_id)?;
+    for credential in manager.credentials() {
+        if removed_credentials.contains(&credential.credential_id) {
+            manager.revoke_credential(&credential.credential_id)?;
+        }
     }
     drop(manager);
     let actor = context.principal_id.clone();
@@ -1139,8 +1539,8 @@ async fn passkey_revoke_inner(
         }),
     )?;
 
-    let clear_current_cookie =
-        context.proof_binding_id.as_deref() == Some(proof_binding_id.as_str());
+    let clear_current_cookie = (request.remove_account && context.principal_id == account_id)
+        || context.proof_binding_id.as_deref() == Some(proof_binding_id.as_str());
     Ok((
         PasskeyRevokeResponse {
             status: "revoked".to_string(),
@@ -1172,7 +1572,21 @@ async fn passkey_promote_admin_inner(
     }
 
     let now = crate::auth::now_ts();
-    let promoted = crate::auth::promote_passkey_to_admin(&state.data_dir, &proof_binding_id, now)?;
+    let promoted = crate::auth::promote_passkey_to_admin_approved(
+        &state.data_dir,
+        &proof_binding_id,
+        now,
+        || {
+            wallet_session_approval(
+                state,
+                headers,
+                &context,
+                "auth.account.promote",
+                &json!({"proof_binding_id":proof_binding_id}),
+            )
+        },
+    )?;
+    super::gateway::retire_inactive_walletconnect_attempts(state).await?;
     crate::auth::append_audit_event(
         &state.data_dir,
         audit_event(AuditEventInput {
@@ -1219,7 +1633,21 @@ async fn passkey_demote_guest_inner(
     }
 
     let now = crate::auth::now_ts();
-    let demoted = crate::auth::demote_passkey_to_guest(&state.data_dir, &proof_binding_id, now)?;
+    let demoted = crate::auth::demote_passkey_to_guest_approved(
+        &state.data_dir,
+        &proof_binding_id,
+        now,
+        || {
+            wallet_session_approval(
+                state,
+                headers,
+                &context,
+                "auth.account.demote",
+                &json!({"proof_binding_id":proof_binding_id}),
+            )
+        },
+    )?;
+    super::gateway::retire_inactive_walletconnect_attempts(state).await?;
     crate::auth::append_audit_event(
         &state.data_dir,
         audit_event(AuditEventInput {
@@ -1254,7 +1682,7 @@ pub(in crate::api) fn principal_root_recovery_status_for_context(
     state: &GatewayState,
     context: &super::gateway::HomeLaunchTokenContext,
 ) -> anyhow::Result<PrincipalRootRecoveryStatusV1> {
-    let principal = require_active_passkey_principal_for_context(state, context)?;
+    let principal = require_active_principal_for_context(state, context)?;
     principal_root_recovery_status_for_verified_principal(
         &state.data_dir,
         &principal.principal_id,
@@ -1782,7 +2210,7 @@ async fn full_recovery_bundle_export_inner(
     }
     let wallet_authority = runtime_wallet_authority(&launch)?;
     let context = launch.context.clone();
-    let principal = require_active_passkey_principal_for_context(state, &context)?;
+    let principal = require_active_principal_for_context(state, &context)?;
     if input.principal_id != principal.principal_id
         || input.localhost_root != principal.localhost_root
     {
@@ -1836,8 +2264,8 @@ async fn full_recovery_bundle_export_inner(
         },
         "created_at": now,
         "instructions": [
-            "Keep this Full Recovery Bundle offline. Anyone with it can recover this ElastOS user root, included built-in Wallet accounts, and the signed People identity with its contacts.",
-            "Import it only through ElastOS System recovery on a runtime you control."
+            "Keep this Recovery Kit private and offline. It restores the included keys and any saved Profile and contacts. Keep copies of your files elsewhere.",
+            "To use it on a Home you cannot sign in to, use the recovery option on Home's sign-in screen. When signed in, choose Import Recovery Kit in System."
         ]
     });
     if let Some(people_identity) = people_identity {
@@ -1900,6 +2328,7 @@ async fn full_recovery_bundle_import_inner(
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("full recovery bundle missing data_kit"))?,
     )?;
+    crate::auth::require_person_recovery_kit(&data_kit)?;
     crate::auth::verify_recovery_kit_material(&data_kit)?;
     let bundle_sha256 = full_recovery_bundle_semantic_digest(&bundle)?;
     let bundle_id = bundle
@@ -2068,13 +2497,14 @@ async fn full_recovery_bundle_import_inner(
         .proof_binding_id
         .clone()
         .ok_or_else(|| anyhow::anyhow!("missing proof-bound auth session"))?;
-    let people_identity_restore = restore_people_identity_from_full_bundle(
-        &state.data_dir,
+    let people_identity_restore = restore_people_identity_and_contexts(
+        state,
         &bundle,
         &recovery_response.principal_id,
         &recovery_response.localhost_root,
         &restored_proof_binding_id,
-    );
+    )
+    .await;
     let wallet_authority = if recovery_response.status == "reassigned" {
         replacement_wallet_authority(
             &state.data_dir,
@@ -2256,12 +2686,8 @@ fn recovery_kit_get_or_create_for_principal(
             return Ok(kit);
         }
     }
-    let kit = create_recovery_kit_for_principal(
-        &principal.principal_id,
-        &principal.localhost_root,
-        label,
-        now,
-    )?;
+    let kit =
+        create_recovery_kit_for_principal(&principal.principal_id, &principal.localhost_root, now)?;
     let archive = crate::auth::recovery_archive_from_kit(&state.data_dir, &kit)?;
     let protection = protection_from_recovery_kit(&kit, label, delivery, now, Some(archive))?;
     crate::auth::store_principal_root_protection(&state.data_dir, protection)?;
@@ -2334,6 +2760,56 @@ fn people_identity_for_full_bundle(
             );
     }
     Ok(Some(people_identity))
+}
+
+/// Restores the People identity, then makes the restored Profile the head in
+/// memory. A Home with no collaboration service has no cached Profile to
+/// rebuild. When the rebuild fails, the outcome does not claim success.
+async fn restore_people_identity_and_contexts(
+    state: &GatewayState,
+    bundle: &Value,
+    principal_id: &str,
+    localhost_root: &str,
+    proof_binding_id: &str,
+) -> FullRecoveryPeopleIdentityOutcomeV1 {
+    let Some(service) = state.collaboration_discovery_service.clone() else {
+        return restore_people_identity_from_full_bundle(
+            &state.data_dir,
+            bundle,
+            principal_id,
+            localhost_root,
+            proof_binding_id,
+        );
+    };
+    let outcome = service
+        .with_owner_profile_recovery(
+            &state.data_dir,
+            principal_id,
+            localhost_root,
+            proof_binding_id,
+            || {
+                let outcome = restore_people_identity_from_full_bundle(
+                    &state.data_dir,
+                    bundle,
+                    principal_id,
+                    localhost_root,
+                    proof_binding_id,
+                );
+                let reconcile = outcome.status == "restored";
+                (outcome, reconcile)
+            },
+        )
+        .await;
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(err) => FullRecoveryPeopleIdentityOutcomeV1 {
+            status: "incomplete",
+            profile_did: None,
+            rebound_device: false,
+            contact_store_restored: false,
+            reason: Some(format!("{err:#}")),
+        },
+    }
 }
 
 /// Restores the People identity after the root itself recovered: writes the
@@ -2884,6 +3360,12 @@ fn password_protected_full_recovery_bundle(
         "localhost_root": localhost_root,
         "bundle_id": bundle_id,
         "created_at": created_at,
+        // Display-only coverage from the exact verified bundle we encrypted.
+        // Recovery import continues to trust only the decrypted inner bundle.
+        "included": {
+            "people_identity": bundle.pointer("/included/people_identity")
+                .and_then(Value::as_bool).unwrap_or(false)
+        },
         "protection": {
             "cipher": "aes-256-gcm",
             "kdf": "argon2id",
@@ -3023,6 +3505,7 @@ async fn recovery_kit_import_inner(
 ) -> anyhow::Result<RecoveryKitImportResponse> {
     let context = require_auth_home_or_system_context(state, headers)?;
     let principal = require_active_passkey_principal_for_context(state, &context)?;
+    crate::auth::require_person_recovery_kit(&input.kit)?;
     if input.principal_id != principal.principal_id
         || input.localhost_root != principal.localhost_root
     {
@@ -3111,125 +3594,130 @@ async fn recovery_kit_import_inner(
         },
         None => None,
     };
-    let protected_object_inventory =
-        principal_root_protected_object_inventory(&state.data_dir, &kit.localhost_root);
-    let _protection_activation =
-        crate::auth::begin_declarative_principal_root_protection_activation_with_candidate(
-            &state.data_dir,
-            &protection,
-            &candidate_data_key,
-            &protected_object_inventory,
-        )?;
-    if let Some(protector) = verified_did_recovery_protector {
-        protection.protectors.push(protector);
-    }
-    if input.reassign_to_current_principal {
-        let proof_binding_id = principal.proof_binding_id.clone();
-        let grant = AuthSessionGrantV1 {
-            schema: AuthSessionGrantV1::SCHEMA.to_string(),
-            grant_id: format!("grant:{}", random_hex(16)),
-            session_id: format!("auth:{}", random_hex(16)),
-            principal_id: kit.principal_id.clone(),
-            proof_binding_id: proof_binding_id.clone(),
-            issued_at: now,
-            expires_at: now.saturating_add(AUTH_SESSION_TTL_SECS),
-            apps: vec![
-                HOME_CAPSULE_ID.to_string(),
-                super::gateway::SYSTEM_CAPSULE_ID.to_string(),
-            ],
-        };
-        #[cfg(test)]
-        crate::auth::consume_recovery_reassignment_test_fault(
-            &state.data_dir,
-            crate::auth::RecoveryReassignmentTestFault::TokenPreparation,
-        )?;
-        let home_token =
-            issue_home_launch_token_for_auth_grant(&state.data_dir, HOME_CAPSULE_ID, &grant)?;
-        let system_token = issue_home_launch_token_for_auth_grant(
-            &state.data_dir,
-            super::gateway::SYSTEM_CAPSULE_ID,
-            &grant,
-        )?;
-        let signed_audit_event = crate::auth::sign_audit_event(
+    // Keep the root activation lock inside the synchronous commit boundary.
+    let response = (|| -> anyhow::Result<RecoveryKitImportResponse> {
+        let protected_object_inventory =
+            principal_root_protected_object_inventory(&state.data_dir, &kit.localhost_root);
+        let _protection_activation =
+            crate::auth::begin_declarative_principal_root_protection_activation_with_candidate(
+                &state.data_dir,
+                &protection,
+                &candidate_data_key,
+                &protected_object_inventory,
+            )?;
+        if let Some(protector) = verified_did_recovery_protector {
+            protection.protectors.push(protector);
+        }
+        if input.reassign_to_current_principal {
+            let proof_binding_id = principal.proof_binding_id.clone();
+            let grant = AuthSessionGrantV1 {
+                schema: AuthSessionGrantV1::SCHEMA.to_string(),
+                grant_id: format!("grant:{}", random_hex(16)),
+                session_id: format!("auth:{}", random_hex(16)),
+                principal_id: kit.principal_id.clone(),
+                proof_binding_id: proof_binding_id.clone(),
+                issued_at: now,
+                expires_at: now.saturating_add(AUTH_SESSION_TTL_SECS),
+                apps: vec![
+                    HOME_CAPSULE_ID.to_string(),
+                    super::gateway::SYSTEM_CAPSULE_ID.to_string(),
+                ],
+            };
+            #[cfg(test)]
+            crate::auth::consume_recovery_reassignment_test_fault(
+                &state.data_dir,
+                crate::auth::RecoveryReassignmentTestFault::TokenPreparation,
+            )?;
+            let home_token =
+                issue_home_launch_token_for_auth_grant(&state.data_dir, HOME_CAPSULE_ID, &grant)?;
+            let system_token = issue_home_launch_token_for_auth_grant(
+                &state.data_dir,
+                super::gateway::SYSTEM_CAPSULE_ID,
+                &grant,
+            )?;
+            let signed_audit_event = crate::auth::sign_audit_event(
+                &state.data_dir,
+                audit_event(AuditEventInput {
+                    event_type: "auth.recovery_kit.reassigned",
+                    principal_id: Some(kit.principal_id.clone()),
+                    proof_binding_id: Some(proof_binding_id.clone()),
+                    session_id: Some(grant.session_id.clone()),
+                    result: "ok",
+                    reason:
+                        "principal root reassigned from verified Recovery Kit and session reissued",
+                    occurred_at: now,
+                    ..AuditEventInput::default()
+                }),
+            )?;
+            let principal = match crate::auth::commit_recovered_root_reassignment(
+                &state.data_dir,
+                crate::auth::RecoveredRootReassignment {
+                    proof_binding_id,
+                    recovered_principal_id: kit.principal_id.clone(),
+                    recovered_localhost_root: kit.localhost_root.clone(),
+                    protection,
+                    kit: kit.clone(),
+                    replacement_grant: grant,
+                    signed_audit_event,
+                    updated_at: now,
+                },
+            ) {
+                Ok(principal) => principal,
+                Err(err) => {
+                    return fail_recovery_kit_request(
+                        state,
+                        &context,
+                        &principal,
+                        "auth.recovery_kit.import.rejected",
+                        format!("recovery root reassignment failed: {err}"),
+                    );
+                }
+            };
+            return Ok(RecoveryKitImportResponse {
+                schema: "elastos.recovery-kit.import.response/v1".to_string(),
+                principal_id: principal.principal_id,
+                localhost_root: principal.localhost_root,
+                status: "reassigned".to_string(),
+                previous_principal_id: Some(previous_principal_id),
+                previous_localhost_root: Some(previous_localhost_root),
+                home_token: Some(home_token),
+                system_token: Some(system_token),
+            });
+        }
+
+        crate::auth::attach_recovery_archive(&state.data_dir, &mut protection, &kit)?;
+        crate::auth::store_principal_root_protection(&state.data_dir, protection)?;
+        crate::auth::append_audit_event(
             &state.data_dir,
             audit_event(AuditEventInput {
-                event_type: "auth.recovery_kit.reassigned",
-                principal_id: Some(kit.principal_id.clone()),
-                proof_binding_id: Some(proof_binding_id.clone()),
-                session_id: Some(grant.session_id.clone()),
+                event_type: "auth.recovery_kit.imported",
+                principal_id: Some(principal.principal_id.clone()),
+                proof_binding_id: Some(principal.proof_binding_id.clone()),
+                session_id: Some(context.session_id.clone()),
                 result: "ok",
-                reason: "principal root reassigned from verified Recovery Kit and session reissued",
+                reason: "principal recovery kit imported and verified",
                 occurred_at: now,
                 ..AuditEventInput::default()
             }),
         )?;
-        let principal = match crate::auth::commit_recovered_root_reassignment(
-            &state.data_dir,
-            crate::auth::RecoveredRootReassignment {
-                proof_binding_id,
-                recovered_principal_id: kit.principal_id.clone(),
-                recovered_localhost_root: kit.localhost_root.clone(),
-                protection,
-                kit: kit.clone(),
-                replacement_grant: grant,
-                signed_audit_event,
-                updated_at: now,
-            },
-        ) {
-            Ok(principal) => principal,
-            Err(err) => {
-                return fail_recovery_kit_request(
-                    state,
-                    &context,
-                    &principal,
-                    "auth.recovery_kit.import.rejected",
-                    format!("recovery root reassignment failed: {err}"),
-                );
-            }
-        };
-        return Ok(RecoveryKitImportResponse {
+        Ok(RecoveryKitImportResponse {
             schema: "elastos.recovery-kit.import.response/v1".to_string(),
             principal_id: principal.principal_id,
             localhost_root: principal.localhost_root,
-            status: "reassigned".to_string(),
-            previous_principal_id: Some(previous_principal_id),
-            previous_localhost_root: Some(previous_localhost_root),
-            home_token: Some(home_token),
-            system_token: Some(system_token),
-        });
-    }
-
-    crate::auth::attach_recovery_archive(&state.data_dir, &mut protection, &kit)?;
-    crate::auth::store_principal_root_protection(&state.data_dir, protection)?;
-    crate::auth::append_audit_event(
-        &state.data_dir,
-        audit_event(AuditEventInput {
-            event_type: "auth.recovery_kit.imported",
-            principal_id: Some(principal.principal_id.clone()),
-            proof_binding_id: Some(principal.proof_binding_id.clone()),
-            session_id: Some(context.session_id.clone()),
-            result: "ok",
-            reason: "principal recovery kit imported and verified",
-            occurred_at: now,
-            ..AuditEventInput::default()
-        }),
-    )?;
-    Ok(RecoveryKitImportResponse {
-        schema: "elastos.recovery-kit.import.response/v1".to_string(),
-        principal_id: principal.principal_id,
-        localhost_root: principal.localhost_root,
-        status: "imported".to_string(),
-        previous_principal_id: None,
-        previous_localhost_root: None,
-        home_token: None,
-        system_token: None,
-    })
+            status: "imported".to_string(),
+            previous_principal_id: None,
+            previous_localhost_root: None,
+            home_token: None,
+            system_token: None,
+        })
+    })()?;
+    super::gateway::retire_inactive_walletconnect_attempts(state).await?;
+    Ok(response)
 }
 
 fn create_recovery_kit_for_principal(
     principal_id: &str,
     localhost_root: &str,
-    label: Option<&str>,
     created_at: u64,
 ) -> anyhow::Result<RecoveryKitV1> {
     let mut data_key = [0u8; 32];
@@ -3285,10 +3773,6 @@ fn create_recovery_kit_for_principal(
         "protector:recovery:{}",
         hex::encode(&Sha256::digest(format!("{kit_id}:{data_key_id}").as_bytes())[..16])
     );
-    let label = label
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("Recovery Kit");
     Ok(RecoveryKitV1 {
         schema: elastos_runtime::auth::RECOVERY_KIT_SCHEMA.to_string(),
         kit_id,
@@ -3304,10 +3788,8 @@ fn create_recovery_kit_for_principal(
         crypto,
         created_at,
         instructions: vec![
-            format!(
-                "Keep this {label} offline. Anyone with it can recover this ElastOS user root."
-            ),
-            "Import it only through ElastOS System recovery on a runtime you control.".to_string(),
+            "Keep this Recovery Kit private and offline. It restores access to encrypted files that you kept separately.".to_string(),
+            "To use it on a Home you cannot sign in to, use the recovery option on Home's sign-in screen. When signed in, choose Import Recovery Kit in System.".to_string(),
         ],
     })
 }
@@ -3491,8 +3973,10 @@ fn require_active_principal_for_context(
         .proof_binding_id
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("missing proof-bound auth session"))?;
-    let principal =
-        crate::auth::load_principal_for_proof_binding(&state.data_dir, proof_binding_id)?;
+    let principal = crate::auth::load_principal_for_proof_binding(
+        &super::gateway::home_launch_auth_data_dir(&state.data_dir),
+        proof_binding_id,
+    )?;
     crate::auth::ensure_proof_binding_not_revoked(&principal)?;
     if principal.principal_id != context.principal_id {
         anyhow::bail!("auth session principal mismatch");
@@ -3599,21 +4083,28 @@ pub(in crate::api) struct WalletLinkContext {
     authority: RuntimeWalletAuthority,
 }
 
-fn require_wallet_link_context(
+#[derive(Debug)]
+struct WalletConnectorBridgeRequired;
+
+impl std::fmt::Display for WalletConnectorBridgeRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Wallet linking requires the trusted Home wallet connector bridge")
+    }
+}
+
+impl std::error::Error for WalletConnectorBridgeRequired {}
+
+async fn require_wallet_link_context(
     state: &GatewayState,
     headers: &HeaderMap,
 ) -> anyhow::Result<WalletLinkContext> {
-    let authority = require_runtime_wallet_authority(
-        &state.data_dir,
-        headers,
-        &[super::gateway::WALLET_WALLETCONNECT_CAPSULE_ID],
-    )?;
-    let verified = authority.verified_context();
-    let app = verified.actor().to_string();
-    verified_wallet_link_context(state, &app, authority)
+    let authority =
+        super::gateway::walletconnect_connector_launch_authority(&state.data_dir, headers)
+            .map_err(|_| anyhow::Error::new(WalletConnectorBridgeRequired))?;
+    verified_wallet_link_context(state, WALLET_WALLETCONNECT_CAPSULE_ID, authority).await
 }
 
-pub(in crate::api) fn verified_wallet_link_context(
+pub(in crate::api) async fn verified_wallet_link_context(
     state: &GatewayState,
     app: &str,
     authority: RuntimeWalletAuthority,
@@ -3631,7 +4122,7 @@ pub(in crate::api) fn verified_wallet_link_context(
         proof_binding_id: verified.proof_binding_id().map(ToString::to_string),
         grant_id: verified.grant_id().to_string(),
     };
-    super::gateway::ensure_wallet_connector_configured(&state.data_dir, app)?;
+    super::gateway::ensure_wallet_connector_configured_async(&state.data_dir, app).await?;
     if context.proof_binding_id.is_none() {
         anyhow::bail!("missing proof-bound auth session");
     }
@@ -3754,10 +4245,9 @@ async fn passkey_register_begin_inner(
         cookie.set_sensitive(true);
         (options, Some(cookie))
     } else {
-        (
-            manager.begin_principal_registration(&ceremony_id, &rp.id, &rp.origin)?,
-            None,
-        )
+        let mut options = manager.begin_principal_registration(&ceremony_id, &rp.id, &rp.origin)?;
+        crate::auth::name_passkey_registration(&mut options, "Guest", &rp.origin)?;
+        (options, None)
     };
     Ok(PasskeyBeginResponse {
         schema: "elastos.auth.passkey.register.begin/v1".to_string(),
@@ -3805,6 +4295,12 @@ async fn passkey_register_complete_inner(
         crate::auth::now_ts(),
     )? {
         drop(manager);
+        record_passkey_added_from(
+            &state.data_dir,
+            headers,
+            &grant.proof_binding_id,
+            input.response.as_ref(),
+        );
         return passkey_response_for_grant(state, grant);
     }
     drop(manager);
@@ -3830,6 +4326,12 @@ async fn passkey_register_complete_inner(
             intent,
         )?;
         drop(manager);
+        record_passkey_added_from(
+            &state.data_dir,
+            headers,
+            &grant.proof_binding_id,
+            input.response.as_ref(),
+        );
         return passkey_response_for_grant(state, grant);
     }
     let outcome = manager.complete_registration(
@@ -3857,18 +4359,66 @@ async fn passkey_register_complete_inner(
             purpose: crate::auth::PasskeySessionPurpose::GuestRegistration,
         },
     )?;
+    record_passkey_added_from(
+        &state.data_dir,
+        headers,
+        &grant.proof_binding_id,
+        input.response.as_ref(),
+    );
     passkey_response_for_grant(state, grant)
 }
 
-async fn passkey_authenticate_begin_inner(
+fn passkey_cancel_binding(headers: &HeaderMap, secret: &str) -> anyhow::Result<[u8; 32]> {
+    anyhow::ensure!(
+        secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid browser secret"
+    );
+    let rp = super::handlers::identity::derive_rp(headers)?;
+    Ok(Sha256::digest(format!("{}:{secret}", rp.origin).as_bytes()).into())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyCancelRequest {
+    ceremony_id: String,
+    browser_secret: String,
+}
+
+pub async fn passkey_authenticate_cancel(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<PasskeyCancelRequest>,
+) -> Response {
+    let result = async {
+        let binding = passkey_cancel_binding(&headers, &input.browser_secret)?;
+        state
+            .identity_manager()?
+            .lock()
+            .await
+            .cancel_authentication_owned(&input.ceremony_id, binding)?;
+        Ok::<_, anyhow::Error>(json!({"status":"cancelled"}))
+    }
+    .await;
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(_) => (StatusCode::FORBIDDEN, "Passkey cancellation refused").into_response(),
+    }
+}
+
+async fn passkey_authenticate_begin_for_peer(
     state: &GatewayState,
     headers: &HeaderMap,
+    peer: Option<IpAddr>,
 ) -> anyhow::Result<PasskeyBeginResponse<RequestOptions>> {
     let ceremony_id = format!("passkey:authenticate:{}", random_hex(16));
     let rp = super::handlers::identity::derive_rp(headers)?;
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
-    let options = manager.begin_authentication(&ceremony_id, &rp.id)?;
+    let binding = headers
+        .get("x-elastos-passkey-secret")
+        .map(|value| passkey_cancel_binding(headers, value.to_str()?))
+        .transpose()?;
+    let options = manager.begin_authentication_for_peer(&ceremony_id, &rp.id, peer, binding)?;
     Ok(PasskeyBeginResponse {
         schema: "elastos.auth.passkey.authenticate.begin/v1".to_string(),
         ceremony_id,
@@ -4104,7 +4654,7 @@ async fn evm_challenge_inner(
     headers: &HeaderMap,
     input: EvmChallengeRequest,
 ) -> anyhow::Result<EvmChallengeResponse> {
-    let link = require_wallet_link_context(state, headers)?;
+    let link = require_wallet_link_context(state, headers).await?;
     evm_challenge_for_wallet_link(state, headers, input, link).await
 }
 
@@ -4174,7 +4724,7 @@ async fn evm_verify_inner(
     headers: &HeaderMap,
     input: EvmVerifyRequest,
 ) -> anyhow::Result<EvmVerifyResponse> {
-    let link = require_wallet_link_context(state, headers)?;
+    let link = require_wallet_link_context(state, headers).await?;
     evm_verify_for_wallet_link(state, input, link).await
 }
 
@@ -4188,6 +4738,12 @@ pub(in crate::api) async fn evm_verify_for_wallet_link(
         context,
         authority,
     } = link;
+    elastos_wallet_contract::validate_wallet_display_fields(
+        &app,
+        None,
+        input.wallet_peer_name.as_deref(),
+    )
+    .map_err(|code| anyhow::anyhow!("{code}: invalid wallet display metadata"))?;
     let session_proof_binding_id = context
         .proof_binding_id
         .clone()
@@ -4306,6 +4862,9 @@ pub(in crate::api) async fn evm_verify_for_wallet_link(
             address,
             proof_type: proof_type.clone(),
             label: None,
+
+            provider_id: None,
+            wallet_peer_name: input.wallet_peer_name.clone(),
         },
     )
     .await?;
@@ -4354,7 +4913,7 @@ async fn btc_challenge_inner(
     headers: &HeaderMap,
     input: BtcChallengeRequest,
 ) -> anyhow::Result<BtcChallengeResponse> {
-    let link = require_wallet_link_context(state, headers)?;
+    let link = require_wallet_link_context(state, headers).await?;
     btc_challenge_for_wallet_link(state, headers, input, link).await
 }
 
@@ -4427,7 +4986,7 @@ async fn btc_verify_inner(
     headers: &HeaderMap,
     input: BtcVerifyRequest,
 ) -> anyhow::Result<BtcVerifyResponse> {
-    let link = require_wallet_link_context(state, headers)?;
+    let link = require_wallet_link_context(state, headers).await?;
     btc_verify_for_wallet_link(state, input, link).await
 }
 
@@ -4521,6 +5080,9 @@ pub(in crate::api) async fn btc_verify_for_wallet_link(
             address,
             proof_type,
             label: None,
+
+            provider_id: None,
+            wallet_peer_name: None,
         },
     )
     .await?;
@@ -4786,12 +5348,16 @@ pub(in crate::api) fn auth_error_response(err: anyhow::Error) -> Response {
         )
             .into_response();
     }
-    if err.is::<RecoveryKitPreparationRefused>() {
+    if err.is::<RecoveryKitPreparationRefused>()
+        || err.is::<crate::auth::LastAdminPasskeyRemovalDenied>()
+        || err.is::<crate::auth::LastAccountMethodRemovalDenied>()
+    {
         return (StatusCode::CONFLICT, err.to_string()).into_response();
     }
     let text = err.to_string();
     let status = if err.is::<PasskeyRegistrationDenied>()
         || err.is::<crate::auth::OwnerEnrollmentDenied>()
+        || err.is::<WalletConnectorBridgeRequired>()
         || text.contains("missing")
         || text.contains("invalid")
         || text.contains("expired")
@@ -4913,6 +5479,39 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn password_recovery_package_preserves_exact_profile_inclusion() {
+        for included in [false, true] {
+            let bundle = json!({
+                "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
+                "principal_id": "person:fixture",
+                "localhost_root": "localhost://fixture",
+                "bundle_id": "bundle:fixture",
+                "created_at": 123,
+                "data_kit": {
+                    "schema": elastos_runtime::auth::RECOVERY_KIT_SCHEMA,
+                    "principal_id": "person:fixture",
+                    "localhost_root": "localhost://fixture"
+                },
+                "wallet_recovery_keys": [],
+                "included": {"data_kit": true, "wallet_recovery_key_count": 0, "people_identity": included}
+            });
+            let package =
+                password_protected_full_recovery_bundle(&bundle, "fixture password").unwrap();
+            assert_eq!(package["included"], json!({"people_identity": included}));
+            let restored =
+                full_recovery_bundle_from_password_package(&package, "fixture password").unwrap();
+            assert_eq!(restored, bundle);
+            // Import trusts the decrypted content, even if outer display metadata changes.
+            let mut changed = package;
+            changed["included"]["people_identity"] = json!(!included);
+            assert_eq!(
+                full_recovery_bundle_from_password_package(&changed, "fixture password").unwrap(),
+                bundle
+            );
+        }
+    }
+
+    #[test]
     fn full_recovery_semantic_digest_canonicalizes_objects_and_binds_nested_content() {
         let first: Value = serde_json::from_str(
             r#"{
@@ -4960,6 +5559,7 @@ mod tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: data_dir.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
@@ -5071,7 +5671,14 @@ mod tests {
             "/api/auth/passkey/register/begin",
             "/api/auth/passkey/authenticate/begin",
         ] {
-            for attempt in 0..12 {
+            // Without Cancel, a peer reaches its eight live challenges before
+            // its separate 32-start rate budget. Registration retains four starts.
+            let limit = if path.ends_with("authenticate/begin") {
+                8
+            } else {
+                4
+            };
+            for attempt in 0..limit + 8 {
                 let mut request = make_request(
                     path,
                     "192.0.2.1:1234",
@@ -5086,7 +5693,7 @@ mod tests {
                 let response = app.clone().oneshot(request).await.unwrap();
                 assert_eq!(
                     response.status(),
-                    if attempt < 4 {
+                    if attempt < limit {
                         StatusCode::OK
                     } else {
                         StatusCode::TOO_MANY_REQUESTS
@@ -5097,7 +5704,7 @@ mod tests {
                 for credential in [test_credential(), test_credential_2()] {
                     assert!(!text.contains(&credential.credential_id));
                 }
-                if path.ends_with("authenticate/begin") && attempt < 4 {
+                if path.ends_with("authenticate/begin") && attempt < limit {
                     let body: Value = serde_json::from_str(&text).unwrap();
                     assert_eq!(body["options"]["publicKey"]["allowCredentials"], json!([]));
                 }
@@ -5222,6 +5829,7 @@ mod tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: data_dir.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
@@ -5405,15 +6013,19 @@ mod tests {
                 let request =
                     |path: &str, cookie: &str, ceremony: &str, body: serde_json::Value| {
                         Request::builder()
-                            .method("POST")
-                            .uri(path)
-                            .header("origin", origin)
-                            .header("host", rp)
-                            .header("content-type", "application/json")
-                            .header("cookie", cookie)
-                            .header("x-elastos-owner-ceremony", ceremony)
-                            .body(Body::from(body.to_string()))
-                            .unwrap()
+                        .method("POST")
+                        .uri(path)
+                        .header("origin", origin)
+                        .header("host", rp)
+                        .header(
+                            "user-agent",
+                            "Mozilla/5.0 (Macintosh; Intel Mac OS X) Version/18.0 Safari/605.1.15",
+                        )
+                        .header("content-type", "application/json")
+                        .header("cookie", cookie)
+                        .header("x-elastos-owner-ceremony", ceremony)
+                        .body(Body::from(body.to_string()))
+                        .unwrap()
                     };
                 let app = make_router();
                 let intent = json!({"purpose": "create", "public_name": "Shared Name"});
@@ -5592,6 +6204,10 @@ mod tests {
                 assert_eq!(first["session_id"], replay["session_id"]);
                 let auth = crate::auth::load_auth_state(root.path()).unwrap();
                 let principal = &auth.principals[0];
+                assert_eq!(
+                    principal.passkey_added_from.as_deref(),
+                    Some("Added from Safari on Mac or iPad")
+                );
                 let profile = crate::collaboration_profile_authority::load_profile_authority(
                     root.path(),
                     &principal.principal_id,
@@ -6437,7 +7053,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guided_guest_http_create_recover_keeps_role_and_replays_completion() {
+    async fn guided_guest_passkey_http_create_recover_keeps_role_and_replays_completion() {
         for intent in [
             json!({"purpose": "create", "public_name": "Alice"}),
             json!({"purpose": "recover"}),
@@ -6468,11 +7084,13 @@ mod tests {
             );
             assert!(cookie.starts_with("elastos-guest-registration="));
             assert!(!cookie.contains("owner-claim"));
-            let response = crate::auth::owner_attestation_for_test(
+            let mut response = crate::auth::owner_attestation_for_test(
                 begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
                 "localhost",
                 "http://localhost:61180",
             );
+            response.response.transports = vec!["hybrid".into()];
+            response.authenticator_attachment = Some("cross-platform".into());
             let completion = json!({
                 "ceremony_id": begin["ceremony_id"],
                 "response": response,
@@ -6525,6 +7143,10 @@ mod tests {
                 .find(|principal| principal.principal_id != admin.principal_id)
                 .unwrap();
             assert_eq!(guest.role, crate::auth::RuntimePrincipalRole::Guest);
+            assert_eq!(
+                guest.passkey_added_from.as_deref(),
+                Some("Saved on a phone or tablet")
+            );
             let profile_before = crate::collaboration_profile_authority::load_profile_authority(
                 root.path(),
                 &guest.principal_id,
@@ -6636,6 +7258,13 @@ mod tests {
     }
 
     #[test]
+    fn wallet_connector_bridge_refusal_is_typed_even_with_context() {
+        let error =
+            anyhow::Error::new(WalletConnectorBridgeRequired).context("wallet link refused");
+        assert_eq!(auth_error_response(error).status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
     fn registration_denial_is_typed_even_with_context() {
         for error in [
             anyhow::Error::new(crate::auth::OwnerEnrollmentDenied),
@@ -6694,6 +7323,203 @@ mod tests {
             .is_some());
     }
 
+    fn assert_passkey_registration_name(options: &CreationOptions, expected: &str) {
+        let user = &options.public_key.user;
+        assert_eq!(user.name, expected);
+        assert_eq!(user.display_name, expected);
+        assert!(user.name.len() <= 64);
+        assert!(!user.id.is_empty());
+        // Check the wire spelling consumed by all browser registration paths.
+        let wire = serde_json::to_value(options).unwrap();
+        assert_eq!(wire["publicKey"]["user"]["displayName"], expected);
+        assert_eq!(wire["publicKey"]["user"]["name"], expected);
+    }
+
+    #[tokio::test]
+    async fn passkey_registration_names_first_account_guest_and_ports() {
+        for port in [8090, 8091] {
+            let root = local_profile_fixture_root();
+            let state = test_gateway_state(root.path());
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "origin",
+                format!("http://localhost:{port}").parse().unwrap(),
+            );
+            prepare_owner_claim(&mut headers, true).unwrap();
+            let intent = crate::auth::PasskeyEnrollmentIntent::Create {
+                public_name: "Anders".into(),
+            };
+            let owner = passkey_register_begin_inner(&state, &headers, true, Some(&intent))
+                .await
+                .unwrap();
+            let expected = format!("Anders · ElastOS Home (localhost:{port})");
+            assert_passkey_registration_name(owner.options.as_ref().unwrap(), &expected);
+            assert_eq!(
+                owner.options.as_ref().unwrap().public_key.rp.id,
+                "localhost"
+            );
+
+            let credential = test_credential();
+            store_test_credential(root.path(), credential.clone());
+            seed_test_passkey_principal(
+                &state,
+                &credential,
+                &format!("http://localhost:{port}"),
+                crate::auth::RuntimePrincipalRole::Admin,
+            );
+            crate::auth::set_guest_registration_enabled(root.path(), true, crate::auth::now_ts())
+                .unwrap();
+            let guest_intent = crate::auth::PasskeyEnrollmentIntent::Create {
+                public_name: "Sasha".into(),
+            };
+            let guest = passkey_register_begin_inner(&state, &headers, true, Some(&guest_intent))
+                .await
+                .unwrap();
+            assert_passkey_registration_name(
+                guest.options.as_ref().unwrap(),
+                &format!("Sasha · ElastOS Home (localhost:{port})"),
+            );
+            let recover_intent = crate::auth::PasskeyEnrollmentIntent::Recover {};
+            let guest_recovery =
+                passkey_register_begin_inner(&state, &headers, true, Some(&recover_intent))
+                    .await
+                    .unwrap();
+            assert_passkey_registration_name(
+                guest_recovery.options.as_ref().unwrap(),
+                &format!("Account recovery · ElastOS Home (localhost:{port})"),
+            );
+            let legacy_guest = passkey_register_begin_inner(&state, &headers, true, None)
+                .await
+                .unwrap();
+            assert_passkey_registration_name(
+                legacy_guest.options.as_ref().unwrap(),
+                &format!("Guest · ElastOS Home (localhost:{port})"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn passkey_registration_names_add_and_owner_recovery() {
+        let root = local_profile_fixture_root();
+        let state = test_gateway_state(root.path());
+        let account = passkey_add_account(
+            root.path(),
+            "named-owner",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let approval = passkey_add_approval(root.path(), &account);
+        let add = begin_passkey_add_for(&state, &account, approval)
+            .await
+            .unwrap();
+        assert_passkey_registration_name(
+            add.options.as_ref().unwrap(),
+            "Account holder · ElastOS Home (localhost:61180)",
+        );
+        let principal = records_for(root.path(), &account.principal_id).remove(0);
+        crate::auth::store_test_principal_root_protection(root.path(), &account.principal_id);
+        crate::collaboration_profile_authority::ensure_initial_profile_authority(
+            root.path(),
+            &principal.principal_id,
+            &principal.localhost_root,
+            &principal.proof_binding_id,
+            "First name",
+            crate::auth::now_ts(),
+        )
+        .unwrap();
+        crate::collaboration_profile_authority::update_profile_authority(
+            root.path(),
+            &principal.principal_id,
+            &principal.localhost_root,
+            &principal.proof_binding_id,
+            "Anders",
+            None,
+            crate::auth::now_ts(),
+        )
+        .unwrap();
+        let renamed = begin_passkey_add_for(
+            &state,
+            &account,
+            passkey_add_approval(root.path(), &account),
+        )
+        .await
+        .unwrap();
+        assert_passkey_registration_name(
+            renamed.options.as_ref().unwrap(),
+            "Anders · ElastOS Home (localhost:61180)",
+        );
+        let path = crate::collaboration_profile_authority::profile_authority_path(
+            root.path(),
+            &principal.localhost_root,
+        )
+        .unwrap();
+        let original_profile = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"damaged fixture profile").unwrap();
+        let fallback = begin_passkey_add_for(
+            &state,
+            &account,
+            passkey_add_approval(root.path(), &account),
+        )
+        .await
+        .unwrap();
+        assert_passkey_registration_name(
+            fallback.options.as_ref().unwrap(),
+            "Account holder · ElastOS Home (localhost:61180)",
+        );
+        std::fs::write(path, original_profile).unwrap();
+        let code = crate::auth::arm_owner_recovery(
+            root.path(),
+            "http://localhost:61180",
+            "localhost",
+            300,
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("origin", HeaderValue::from_static("http://localhost:61180"));
+        headers.insert(OWNER_RECOVERY_HEADER, code.parse().unwrap());
+        let recovery = owner_recovery_begin_inner(&state, &headers).await.unwrap();
+        assert_passkey_registration_name(
+            &recovery.options,
+            "Account recovery · ElastOS Home (localhost:61180)",
+        );
+    }
+
+    #[test]
+    fn passkey_registration_names_bound_utf8_plain_text_and_keep_user_id() {
+        let root = local_profile_fixture_root();
+        let mut manager = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        let mut options = manager
+            .begin_principal_registration("label", "localhost", "http://localhost:8090")
+            .unwrap();
+        let id = options.public_key.user.id.clone();
+        for account in [
+            "界".repeat(64),
+            "<Anders>\n\u{202e}".to_string(),
+            String::new(),
+        ] {
+            crate::auth::name_passkey_registration(&mut options, &account, "http://localhost:8090")
+                .unwrap();
+            assert!(options.public_key.user.name.len() <= 64);
+            assert!(options
+                .public_key
+                .user
+                .name
+                .ends_with(" · ElastOS Home (localhost:8090)"));
+            assert!(!options.public_key.user.name.chars().any(char::is_control));
+            assert!(!options
+                .public_key
+                .user
+                .name
+                .contains(['<', '>', '\u{202e}']));
+            assert_eq!(options.public_key.user.id, id);
+        }
+        let long_origin = format!("https://{}.example:8443", "long".repeat(20));
+        crate::auth::name_passkey_registration(&mut options, "Anders", &long_origin).unwrap();
+        assert!(options.public_key.user.name.len() <= 64);
+        assert!(options.public_key.user.name.ends_with(".example:8443)"));
+        assert!(!options.public_key.user.name.contains("https://"));
+        assert_eq!(options.public_key.user.id, id);
+    }
+
     #[tokio::test]
     async fn first_owner_registration_accepts_local_runtime() {
         let temp = tempfile::tempdir().unwrap();
@@ -6715,7 +7541,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn allowed_https_guest_registration_binds_begin_origin() {
+    async fn allowed_https_guest_passkey_registration_binds_begin_origin() {
         let temp = local_profile_fixture_root();
         let state = test_gateway_state(temp.path());
         let credential = test_credential();
@@ -6778,12 +7604,14 @@ mod tests {
                 "id": URL_SAFE_NO_PAD.encode(credential_id),
                 "rawId": URL_SAFE_NO_PAD.encode(credential_id),
                 "type": "public-key",
+                "authenticatorAttachment": "cross-platform",
                 "response": {
                     "clientDataJson": URL_SAFE_NO_PAD.encode(json!({
                         "type": "webauthn.create", "challenge": challenge,
                         "origin": "https://home.example"
                     }).to_string()),
-                    "attestationObject": URL_SAFE_NO_PAD.encode(&attestation)
+                    "attestationObject": URL_SAFE_NO_PAD.encode(&attestation),
+                    "transports": ["hybrid"]
                 }
             }))
             .unwrap()
@@ -6809,6 +7637,10 @@ mod tests {
             crate::auth::load_principal_for_proof_binding(temp.path(), &result.proof_binding_id)
                 .unwrap();
         assert_eq!(guest_principal.display_name, "Private guest label");
+        assert_eq!(
+            guest_principal.passkey_added_from.as_deref(),
+            Some("Saved on a phone or tablet")
+        );
         assert_eq!(
             guest_principal.initial_profile_display_name.as_deref(),
             Some("Public guest name")
@@ -6982,6 +7814,229 @@ mod tests {
         assert_ne!(
             first_principal.localhost_root,
             second_principal.localhost_root
+        );
+    }
+
+    #[test]
+    fn passkey_registration_hint_uses_request_platform_and_browser() {
+        for (agent, expected) in [
+            (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X) Version/18.0 Safari/605.1.15",
+                Some("Safari on Mac or iPad"),
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 14) Chrome/130.0 Safari/537.36",
+                Some("Chrome on Android"),
+            ),
+            (
+                "Mozilla/5.0 (iPhone; CPU iPhone OS) CriOS/130.0 Mobile Safari/604.1",
+                Some("Chrome on iPhone"),
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0) Chrome/130.0 Safari/537.36 Edg/130.0",
+                Some("Edge on Windows"),
+            ),
+            (
+                "Mozilla/5.0 (iPad) FxiOS/130.0 Safari/605.1",
+                Some("Firefox on iPad"),
+            ),
+            ("<script>unknown</script>", None),
+            ("", None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::USER_AGENT,
+                HeaderValue::from_str(agent).unwrap(),
+            );
+            assert_eq!(passkey_added_from(&headers).as_deref(), expected);
+        }
+        assert_eq!(passkey_added_from(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn passkey_registration_hint_uses_authenticator_and_survives_label_write_failure() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::USER_AGENT,
+            HeaderValue::from_static(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X) Version/18 Safari/605.1",
+            ),
+        );
+        let mut response =
+            crate::auth::owner_attestation_for_test("AA", "localhost", "http://localhost");
+        response.authenticator_attachment = Some("cross-platform".into());
+        response.response.transports = vec!["hybrid".into(), "internal".into()];
+        assert_eq!(
+            passkey_registration_hint(&headers, Some(&response)).as_deref(),
+            Some("Saved on a phone or tablet (added from Safari on Mac or iPad)")
+        );
+        response.authenticator_attachment = Some("platform".into());
+        assert_eq!(
+            passkey_registration_hint(&headers, Some(&response)).as_deref(),
+            Some("Device passkey (added from Safari on Mac or iPad)")
+        );
+        response.response.transports.clear();
+        response.authenticator_attachment = Some("cross-platform".into());
+        assert_eq!(
+            passkey_registration_hint(&HeaderMap::new(), Some(&response)).as_deref(),
+            Some("Another device or security key")
+        );
+        // A file where the data directory belongs forces the real save to fail.
+        // The shared helper returns success to every registration completion path.
+        let root = tempfile::tempdir().unwrap();
+        let blocked = root.path().join("blocked");
+        std::fs::write(&blocked, b"fixture").unwrap();
+        assert!(crate::auth::set_passkey_added_from(&blocked, "fixture", Some("label")).is_err());
+        record_passkey_added_from(&blocked, &headers, "fixture", Some(&response));
+    }
+
+    #[tokio::test]
+    async fn passkey_http_stores_registration_hint_and_marks_only_this_windows_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut owner = passkey_add_account(
+            temp.path(),
+            "owner",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        owner.host_headers.insert(
+            axum::http::header::USER_AGENT,
+            HeaderValue::from_static(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X) Version/18.0 Safari/605.1.15",
+            ),
+        );
+        let old_binding = records_for(temp.path(), &owner.principal_id)[0]
+            .proof_binding_id
+            .clone();
+        let state = test_gateway_state(temp.path());
+        let app = passkey_removal_test_router(state.clone());
+        let (status, _, begin) = passkey_http(
+            &app,
+            "/api/auth/passkey/add/begin",
+            &owner.host_headers,
+            json!({"schema": PASSKEY_ADD_BEGIN_REQUEST_SCHEMA, "app_token": owner.system_token,
+                "step_up_token": passkey_add_approval(temp.path(), &owner)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{begin}");
+        let mut response = crate::auth::passkey_attestation_with_id_for_test(
+            begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
+            "localhost",
+            "http://localhost:61180",
+            b"named-backup",
+        );
+        response.response.transports = vec!["hybrid".into()];
+        response.authenticator_attachment = Some("cross-platform".into());
+        let (status, _, added) = passkey_http(
+            &app,
+            "/api/auth/passkey/add/complete",
+            &owner.host_headers,
+            json!({"schema": PASSKEY_ADD_COMPLETE_REQUEST_SCHEMA, "app_token": owner.system_token,
+                "ceremony_id": begin["ceremony_id"], "response": response}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        let added_id = added["proof_binding_id"].as_str().unwrap();
+        // Read persisted facts afresh, rather than relying on a response or cache.
+        assert_eq!(
+            crate::auth::load_principal_for_proof_binding(temp.path(), added_id)
+                .unwrap()
+                .passkey_added_from
+                .as_deref(),
+            Some("Saved on a phone or tablet (added from Safari on Mac or iPad)")
+        );
+        let http_list = passkey_list(State(state.clone()), owner.host_headers.clone()).await;
+        assert_eq!(http_list.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(http_list.into_body(), 65536)
+            .await
+            .unwrap();
+        let listed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            listed["passkeys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|key| key["proof_binding_id"] == added_id)
+                .unwrap()["added_from"],
+            "Saved on a phone or tablet (added from Safari on Mac or iPad)"
+        );
+        assert_eq!(
+            listed["passkeys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|key| key["current"] == true)
+                .unwrap()["proof_binding_id"],
+            old_binding
+        );
+        let first = passkey_list_inner(&state, &owner.host_headers)
+            .await
+            .unwrap();
+        assert_eq!(first.passkeys.len(), 2);
+        assert_eq!(first.passkeys.iter().filter(|key| key.current).count(), 1);
+        let backup = first
+            .passkeys
+            .iter()
+            .find(|key| key.proof_binding_id == added_id)
+            .unwrap();
+        assert!(!backup.current);
+        assert_eq!(
+            backup.added_from.as_deref(),
+            Some("Saved on a phone or tablet (added from Safari on Mac or iPad)")
+        );
+        assert!(backup.created_at > 0);
+        let old = first
+            .passkeys
+            .iter()
+            .find(|key| key.proof_binding_id == old_binding)
+            .unwrap();
+        assert!(old.current);
+        assert_eq!(old.added_from, None);
+        let credential = state
+            .identity_manager()
+            .unwrap()
+            .lock()
+            .await
+            .credentials()
+            .into_iter()
+            .find(|key| passkey_proof_binding_id(key) == added_id)
+            .unwrap();
+        let session = local_profile_sign_in(temp.path(), &credential);
+        let session_token =
+            issue_home_launch_token_for_auth_grant(temp.path(), HOME_CAPSULE_ID, &session).unwrap();
+        let http_list =
+            passkey_list(State(state.clone()), home_token_headers(&session_token)).await;
+        assert_eq!(http_list.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(http_list.into_body(), 65536)
+            .await
+            .unwrap();
+        let listed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            listed["passkeys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|key| key["current"] == true)
+                .unwrap()["proof_binding_id"],
+            added_id
+        );
+        let second = passkey_list_inner(&state, &home_token_headers(&session_token))
+            .await
+            .unwrap();
+        assert_eq!(second.passkeys.iter().filter(|key| key.current).count(), 1);
+        assert!(
+            second
+                .passkeys
+                .iter()
+                .find(|key| key.proof_binding_id == added_id)
+                .unwrap()
+                .current
+        );
+        assert_eq!(
+            crate::auth::load_principal_for_proof_binding(temp.path(), added_id)
+                .unwrap()
+                .passkey_added_from
+                .as_deref(),
+            Some("Saved on a phone or tablet (added from Safari on Mac or iPad)")
         );
     }
 
@@ -7530,7 +8585,6 @@ mod tests {
         let mut kit = create_recovery_kit_for_principal(
             &grant.principal_id,
             &principal.localhost_root,
-            Some("test"),
             1_800_000_000,
         )
         .unwrap();
@@ -7584,7 +8638,6 @@ mod tests {
         let kit = create_recovery_kit_for_principal(
             &grant.principal_id,
             &principal.localhost_root,
-            Some("test"),
             1_800_000_000,
         )
         .unwrap();
@@ -7679,7 +8732,6 @@ mod tests {
         let exact_kit = create_recovery_kit_for_principal(
             &grant.principal_id,
             &principal.localhost_root,
-            Some("exact"),
             1_800_000_000,
         )
         .unwrap();
@@ -7711,7 +8763,6 @@ mod tests {
         let wrong_kit = create_recovery_kit_for_principal(
             &grant.principal_id,
             &principal.localhost_root,
-            Some("wrong"),
             1_800_000_001,
         )
         .unwrap();
@@ -7789,7 +8840,6 @@ mod tests {
         let kit = create_recovery_kit_for_principal(
             &grant.principal_id,
             &principal.localhost_root,
-            Some("test"),
             1_800_000_000,
         )
         .unwrap();
@@ -7900,7 +8950,6 @@ mod tests {
         let kit = create_recovery_kit_for_principal(
             &grant.principal_id,
             &principal.localhost_root,
-            Some("DID protected"),
             1_800_000_000,
         )
         .unwrap();
@@ -7971,7 +9020,6 @@ mod tests {
         let kit = create_recovery_kit_for_principal(
             &grant.principal_id,
             &principal.localhost_root,
-            Some("DID protected"),
             1_800_000_000,
         )
         .unwrap();
@@ -8038,7 +9086,6 @@ mod tests {
         let kit = create_recovery_kit_for_principal(
             &old_principal.principal_id,
             &old_principal.localhost_root,
-            Some("orphaned root"),
             1_800_000_000,
         )
         .unwrap();
@@ -8200,7 +9247,6 @@ mod tests {
             let kit = create_recovery_kit_for_principal(
                 &recovered_principal.principal_id,
                 &recovered_principal.localhost_root,
-                Some("fault-injected recovered root"),
                 1_800_000_000,
             )
             .unwrap();
@@ -8335,7 +9381,6 @@ mod tests {
         let kit = create_recovery_kit_for_principal(
             &old_principal.principal_id,
             &old_principal.localhost_root,
-            Some("orphaned root"),
             1_800_000_000,
         )
         .unwrap();
@@ -8448,7 +9493,6 @@ mod tests {
         let kit = create_recovery_kit_for_principal(
             &active_principal.principal_id,
             &active_principal.localhost_root,
-            Some("active root"),
             1_800_000_000,
         )
         .unwrap();
@@ -8573,7 +9617,6 @@ mod tests {
         let fabricated = create_recovery_kit_for_principal(
             &admin_principal.principal_id,
             &admin_principal.localhost_root,
-            Some("fabricated"),
             1_800_000_000,
         )
         .unwrap();
@@ -8582,7 +9625,6 @@ mod tests {
                 let genuine = create_recovery_kit_for_principal(
                     &admin_principal.principal_id,
                     &admin_principal.localhost_root,
-                    Some("genuine"),
                     1_800_000_000,
                 )
                 .unwrap();
@@ -8636,6 +9678,237 @@ mod tests {
             );
             assert_eq!(std::fs::read(&archive_key_path).ok(), key_before);
         }
+    }
+
+    // Recovery Kit import requires a Runtime-minted person principal before
+    // reading or writing the principal's data.
+    const PERSON_PRINCIPAL_REQUIREMENT: &str = "principal is not a person id this Runtime mints";
+
+    struct RecoveryImportHome {
+        temp: tempfile::TempDir,
+        guest: PasskeyVerifyResponse,
+        guest_principal: crate::auth::PrincipalRecord,
+        device_principal: String,
+    }
+
+    /// A Home with two passkey people and its own DID.
+    fn recovery_import_home() -> RecoveryImportHome {
+        let temp = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(temp.path());
+        let origin = "https://elastos.elacitylabs.com";
+        let admin = crate::auth::RuntimePrincipalRole::Admin;
+        let guest = crate::auth::RuntimePrincipalRole::Guest;
+        seed_test_passkey_principal(&state, &test_credential(), origin, admin);
+        seed_test_passkey_principal(&state, &test_credential_2(), origin, guest);
+        let guest = issue_passkey_session_grant(
+            &state,
+            "identity-test",
+            &test_credential_2(),
+            origin,
+            true,
+            "fixture grant",
+        )
+        .unwrap();
+        let guest_principal =
+            crate::auth::load_principal_for_proof_binding(temp.path(), &guest.proof_binding_id)
+                .unwrap();
+        assert_eq!(
+            guest_principal.role,
+            crate::auth::RuntimePrincipalRole::Guest
+        );
+        let (_, did) = elastos_identity::load_or_create_did(temp.path()).unwrap();
+        let device_principal = elastos_runtime::auth::PrincipalId::device_did(&did)
+            .as_str()
+            .to_string();
+        RecoveryImportHome {
+            temp,
+            guest,
+            guest_principal,
+            device_principal,
+        }
+    }
+
+    /// Every file under the data dir with its bytes.
+    fn recovery_import_snapshot(
+        root: &std::path::Path,
+    ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    files.insert(path, bytes);
+                }
+            }
+        }
+        files
+    }
+
+    /// The production HTTP handler, called with a signed-in person's session.
+    async fn recovery_import_over_http(
+        home: &RecoveryImportHome,
+        kit: &RecoveryKitV1,
+    ) -> (StatusCode, String) {
+        let response = full_recovery_bundle_import(
+            State(test_gateway_state(home.temp.path())),
+            home_token_headers(&home.guest.home_token),
+            Json(FullRecoveryBundleImportRequest {
+                schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
+                principal_id: home.guest_principal.principal_id.clone(),
+                localhost_root: home.guest_principal.localhost_root.clone(),
+                reassign_to_current_principal: true,
+                bundle: Some(serde_json::json!({
+                    "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
+                    "bundle_id": "bundle:person-principal-fixture",
+                    "principal_id": kit.principal_id,
+                    "localhost_root": kit.localhost_root,
+                    "data_kit": kit,
+                    "wallet_recovery_keys": [],
+                })),
+                package: None,
+                password: None,
+                did_recovery_proof: None,
+            }),
+        )
+        .await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// HTTP and direct Kit import apply the person-principal requirement
+    /// before file access and preserve existing principal data on refusal.
+    async fn assert_recovery_import_person_requirement(
+        home: &RecoveryImportHome,
+        principal_id: &str,
+        decoy: bool,
+    ) {
+        let data_dir = home.temp.path();
+        let root = crate::auth::principal_localhost_root(principal_id);
+        if decoy {
+            // Existing files under the root.
+            for name in [".AppData/LocalHost/GBA/ucity/owner.sav", "owner-notes.txt"] {
+                let path = elastos_common::localhost::rooted_localhost_fs_path(
+                    data_dir,
+                    &format!("{root}/{name}"),
+                )
+                .unwrap();
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"existing bytes").unwrap();
+            }
+        }
+        let kit = create_recovery_kit_for_principal(principal_id, &root, 1_800_000_000).unwrap();
+        let before = recovery_import_snapshot(data_dir);
+        let scans = crate::auth::principal_root_scan_probes(data_dir);
+        let opens = crate::auth::principal_root_object_opens(data_dir);
+
+        let (status, body) = recovery_import_over_http(home, &kit).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{principal_id}: {body}");
+        assert!(
+            body.contains(PERSON_PRINCIPAL_REQUIREMENT),
+            "{principal_id}: {body}"
+        );
+        let headers = home_token_headers(&home.guest.home_token);
+        let state = test_gateway_state(data_dir);
+        let err = recovery_kit_import_inner(
+            &state,
+            &headers,
+            RecoveryKitMaterialImport {
+                principal_id: home.guest_principal.principal_id.clone(),
+                localhost_root: home.guest_principal.localhost_root.clone(),
+                reassign_to_current_principal: true,
+                kit,
+                did_recovery_proof: None,
+            },
+        )
+        .await
+        .expect_err("a Kit naming a principal that is not a person must be refused");
+        assert!(
+            err.to_string().contains(PERSON_PRINCIPAL_REQUIREMENT),
+            "{err}"
+        );
+
+        let after = recovery_import_snapshot(data_dir);
+        assert_eq!(
+            after.keys().collect::<Vec<_>>(),
+            before.keys().collect::<Vec<_>>()
+        );
+        assert!(after == before, "a refused Kit changed a file's bytes");
+        assert_eq!(crate::auth::principal_root_scan_probes(data_dir), scans);
+        assert_eq!(crate::auth::principal_root_object_opens(data_dir), opens);
+        // Status still answers for the signed-in person.
+        let status = recovery_status_inner(&state, &headers).await.unwrap();
+        assert_eq!(status.principal_id, home.guest_principal.principal_id);
+    }
+
+    #[tokio::test]
+    async fn recovery_kit_import_requires_a_person_principal() {
+        for decoy in [false, true] {
+            let home = recovery_import_home();
+            assert_eq!(
+                crate::api::gateway::local_home_launch_token_context(home.temp.path())
+                    .unwrap()
+                    .principal_id,
+                home.device_principal,
+            );
+            assert_recovery_import_person_requirement(&home, &home.device_principal, decoy).await;
+        }
+    }
+
+    /// Parent device contexts use the same person-principal import rule.
+    #[tokio::test]
+    async fn recovery_kit_import_applies_person_requirement_to_parent_context() {
+        let parent = elastos_runtime::auth::PrincipalId::device_did(
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        );
+        for decoy in [false, true] {
+            assert_recovery_import_person_requirement(
+                &recovery_import_home(),
+                parent.as_str(),
+                decoy,
+            )
+            .await;
+        }
+    }
+
+    /// Agent contexts use the same person-principal import rule.
+    #[tokio::test]
+    async fn recovery_kit_import_applies_person_requirement_to_agent_context() {
+        let agent = "agent:v1:00112233445566778899aabbccddeeff";
+        assert_recovery_import_person_requirement(&recovery_import_home(), agent, false).await;
+    }
+
+    /// Control: the same Guest, route and request with a Kit that names a
+    /// person id of the minted form still reassigns.
+    #[tokio::test]
+    async fn recovery_kit_import_accepts_a_minted_person_principal() {
+        let home = recovery_import_home();
+        let person =
+            crate::auth::passkey_credential_principal_id("elastos.elacitylabs.com", "lost-passkey")
+                .unwrap();
+        let root = crate::auth::principal_localhost_root(&person);
+        let kit = create_recovery_kit_for_principal(&person, &root, 1_800_000_000).unwrap();
+
+        let (status, body) = recovery_import_over_http(&home, &kit).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["status"], "reassigned");
+        assert_eq!(body["principal_id"], person.as_str());
+        assert_eq!(body["localhost_root"], root.as_str());
+        let rebound = crate::auth::load_principal_for_proof_binding(
+            home.temp.path(),
+            &home.guest.proof_binding_id,
+        )
+        .unwrap();
+        assert_eq!(rebound.principal_id, person);
+        assert_eq!(rebound.role, crate::auth::RuntimePrincipalRole::Guest);
     }
 
     #[tokio::test]
@@ -9819,6 +11092,533 @@ mod tests {
         }));
     }
 
+    async fn passkey_http(
+        app: &axum::Router,
+        path: &str,
+        headers: &HeaderMap,
+        body: Value,
+    ) -> (StatusCode, HeaderMap, Value) {
+        use tower::ServiceExt;
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        request.headers_mut().extend(headers.clone());
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes)));
+        (status, headers, body)
+    }
+
+    fn passkey_removal_test_router(state: GatewayState) -> axum::Router {
+        use axum::routing::post;
+        axum::Router::new()
+            .route(
+                "/api/auth/passkeys/:proof_binding_id/revoke",
+                post(passkey_revoke),
+            )
+            .route(
+                "/api/auth/passkeys/:proof_binding_id/demote-guest",
+                post(passkey_demote_guest),
+            )
+            .route("/api/auth/passkey/add/begin", post(passkey_add_begin))
+            .route("/api/auth/passkey/add/complete", post(passkey_add_complete))
+            .route("/api/auth/owner-recovery/begin", post(owner_recovery_begin))
+            .route(
+                "/api/auth/owner-recovery/complete",
+                post(owner_recovery_complete),
+            )
+            .with_state(state)
+    }
+
+    fn explicit_account_removal_for_test(
+        data: &std::path::Path,
+        headers: &HeaderMap,
+        target: &str,
+    ) -> (HeaderMap, Value) {
+        let account = crate::auth::load_principal_for_proof_binding(data, target)
+            .unwrap()
+            .principal_id;
+        let token = headers
+            .get("x-elastos-home-token")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let approval = super::super::gateway::issue_passkey_step_up_token_for_test(
+            data,
+            token,
+            HOME_CAPSULE_ID,
+            "auth.account.remove",
+            &json!({"proof_binding_id":target,"account_id":account,"remove_account":true}),
+        )
+        .unwrap();
+        let mut headers = headers.clone();
+        headers.insert(
+            "x-elastos-step-up-token",
+            HeaderValue::from_str(&approval).unwrap(),
+        );
+        (headers, json!({"remove_account":true,"account_id":account}))
+    }
+
+    #[tokio::test]
+    async fn last_admin_passkey_http_guest_leaves_and_admin_removes_another_person() {
+        for (target_role, self_removal) in [
+            (crate::auth::RuntimePrincipalRole::Guest, true),
+            (crate::auth::RuntimePrincipalRole::Guest, false),
+            (crate::auth::RuntimePrincipalRole::Admin, false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let owner = passkey_add_account(
+                temp.path(),
+                "owner",
+                crate::auth::RuntimePrincipalRole::Admin,
+            );
+            let target = passkey_add_account(temp.path(), "other-person", target_role);
+            let target_binding = records_for(temp.path(), &target.principal_id)[0]
+                .proof_binding_id
+                .clone();
+            let state = test_gateway_state(temp.path());
+            let app = passkey_removal_test_router(state.clone());
+            let actor = if self_removal { &target } else { &owner };
+            let (approved_headers, removal) = explicit_account_removal_for_test(
+                temp.path(),
+                &actor.host_headers,
+                &target_binding,
+            );
+            let (status, headers, body) = passkey_http(
+                &app,
+                &format!("/api/auth/passkeys/{target_binding}/revoke"),
+                &approved_headers,
+                removal,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["status"], "revoked");
+            assert_eq!(headers.contains_key(SET_COOKIE), self_removal);
+            if self_removal {
+                assert!(headers[SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+            }
+            let target_state =
+                crate::auth::load_principal_for_proof_binding(temp.path(), &target_binding)
+                    .unwrap();
+            assert!(target_state
+                .proof_binding
+                .passkey
+                .unwrap()
+                .revoked_at
+                .is_some());
+            let auth = crate::auth::load_auth_state(temp.path()).unwrap();
+            assert!(auth
+                .sessions
+                .iter()
+                .all(|session| session.grant.proof_binding_id != target_binding
+                    || session.revoked_at.is_some()));
+            assert_eq!(
+                crate::auth::active_admin_passkey_principal_count(temp.path()).unwrap(),
+                1
+            );
+            let credentials = state.identity_manager().unwrap().lock().await.credentials();
+            assert_eq!(credentials.len(), 1);
+            assert_eq!(credentials[0].credential_id, "owner");
+            // A removed passkey's token has lost authority through the real route.
+            let (status, _, _) = passkey_http(
+                &app,
+                &format!("/api/auth/passkeys/{target_binding}/revoke"),
+                &target.host_headers,
+                json!({}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn last_admin_passkey_http_owner_adds_first_then_removes_current_passkey() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = passkey_add_account(
+            temp.path(),
+            "owner",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let old_binding = records_for(temp.path(), &owner.principal_id)[0]
+            .proof_binding_id
+            .clone();
+        let state = test_gateway_state(temp.path());
+        let app = passkey_removal_test_router(state.clone());
+        let (status, _, begin) = passkey_http(
+            &app,
+            "/api/auth/passkey/add/begin",
+            &owner.host_headers,
+            json!({
+                "schema": PASSKEY_ADD_BEGIN_REQUEST_SCHEMA, "app_token": owner.system_token,
+                "step_up_token": passkey_add_approval(temp.path(), &owner),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{begin}");
+        let response = crate::auth::passkey_attestation_with_id_for_test(
+            begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
+            "localhost",
+            "http://localhost:61180",
+            b"replacement",
+        );
+        let (status, _, added) = passkey_http(
+            &app,
+            "/api/auth/passkey/add/complete",
+            &owner.host_headers,
+            json!({
+                "schema": PASSKEY_ADD_COMPLETE_REQUEST_SCHEMA, "app_token": owner.system_token,
+                "ceremony_id": begin["ceremony_id"], "response": response,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        assert_eq!(
+            crate::auth::active_admin_passkey_principal_count(temp.path()).unwrap(),
+            2
+        );
+        let credentials = state.identity_manager().unwrap().lock().await.credentials();
+        let old = credentials
+            .iter()
+            .find(|credential| credential.credential_id == "owner")
+            .unwrap();
+        let another_window = local_profile_sign_in(temp.path(), old);
+        let replacement = credentials
+            .iter()
+            .find(|credential| credential.credential_id != "owner")
+            .unwrap();
+        let replacement_session = local_profile_sign_in(temp.path(), replacement);
+        let (status, headers, body) = passkey_http(
+            &app,
+            &format!("/api/auth/passkeys/{old_binding}/revoke"),
+            &owner.host_headers,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(headers[SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+        assert!(!crate::auth::is_auth_session_active(
+            temp.path(),
+            &another_window.session_id,
+            crate::auth::now_ts()
+        )
+        .unwrap());
+        assert!(crate::auth::is_auth_session_active(
+            temp.path(),
+            &replacement_session.session_id,
+            crate::auth::now_ts()
+        )
+        .unwrap());
+        assert_eq!(
+            crate::auth::active_admin_passkey_principal_count(temp.path()).unwrap(),
+            1
+        );
+        assert_eq!(
+            state
+                .identity_manager()
+                .unwrap()
+                .lock()
+                .await
+                .credentials()
+                .len(),
+            1
+        );
+        // The old, retained admin binding cannot permit removal of the replacement.
+        let token = issue_home_launch_token_for_auth_grant(
+            temp.path(),
+            HOME_CAPSULE_ID,
+            &replacement_session,
+        )
+        .unwrap();
+        let (status, _, body) = passkey_http(
+            &app,
+            &format!(
+                "/api/auth/passkeys/{}/revoke",
+                added["proof_binding_id"].as_str().unwrap()
+            ),
+            &home_token_headers(&token),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
+    // Competing route requests return one success and one refusal, leaving an
+    // admin. The identity-manager mutex also serializes these requests, so this
+    // test does not isolate the auth-state lock. The guard and mutation share
+    // mutate_auth_state in revoke_passkey_for_actor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn last_admin_passkey_http_concurrent_self_removals_keep_one_admin() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = passkey_add_account(
+            temp.path(),
+            "first",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let second = passkey_add_account(
+            temp.path(),
+            "second",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let first_binding = records_for(temp.path(), &first.principal_id)[0]
+            .proof_binding_id
+            .clone();
+        let second_binding = records_for(temp.path(), &second.principal_id)[0]
+            .proof_binding_id
+            .clone();
+        let app = passkey_removal_test_router(test_gateway_state(temp.path()));
+        let first_path = format!("/api/auth/passkeys/{first_binding}/revoke");
+        let second_path = format!("/api/auth/passkeys/{second_binding}/revoke");
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (first_headers, first_body) =
+            explicit_account_removal_for_test(temp.path(), &first.host_headers, &first_binding);
+        let (second_headers, second_body) =
+            explicit_account_removal_for_test(temp.path(), &second.host_headers, &second_binding);
+        let attempts = [
+            (first_path, first_headers, first_body),
+            (second_path, second_headers, second_body),
+        ]
+        .map(|(path, headers, body)| {
+            let app = app.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                passkey_http(&app, &path, &headers, body).await
+            })
+        });
+        let [first, second] = attempts;
+        let (first_result, second_result) = (first.await.unwrap(), second.await.unwrap());
+        let mut statuses = [first_result.0, second_result.0];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+        assert_eq!(
+            crate::auth::active_admin_passkey_principal_count(temp.path()).unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn last_admin_passkey_http_refuses_with_guests_and_revoked_admins() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = passkey_add_account(
+            temp.path(),
+            "owner",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let guest = passkey_add_account(
+            temp.path(),
+            "guest",
+            crate::auth::RuntimePrincipalRole::Guest,
+        );
+        let former_admin = passkey_add_account(
+            temp.path(),
+            "former-admin",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let owner_binding = records_for(temp.path(), &owner.principal_id)[0]
+            .proof_binding_id
+            .clone();
+        let former_binding = records_for(temp.path(), &former_admin.principal_id)[0]
+            .proof_binding_id
+            .clone();
+        let app = passkey_removal_test_router(test_gateway_state(temp.path()));
+        let (approved_headers, removal) =
+            explicit_account_removal_for_test(temp.path(), &owner.host_headers, &former_binding);
+        let (status, _, body) = passkey_http(
+            &app,
+            &format!("/api/auth/passkeys/{former_binding}/revoke"),
+            &approved_headers,
+            removal,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let before = std::fs::read(crate::auth::auth_state_path(temp.path()).unwrap()).unwrap();
+        let (status, _, body) = passkey_http(
+            &app,
+            &format!("/api/auth/passkeys/{owner_binding}/revoke"),
+            &owner.host_headers,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, "Add another admin passkey before removing this one.");
+        assert_eq!(
+            std::fs::read(crate::auth::auth_state_path(temp.path()).unwrap()).unwrap(),
+            before
+        );
+        assert_eq!(records_for(temp.path(), &guest.principal_id).len(), 1);
+        assert_eq!(
+            crate::auth::active_admin_passkey_principal_count(temp.path()).unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn last_admin_passkey_http_owner_recovery_replaces_the_only_passkey() {
+        let temp = local_profile_fixture_root();
+        let (_, original) = local_profile_owner_grant(temp.path());
+        let protection =
+            crate::auth::store_test_principal_root_protection(temp.path(), &original.principal_id);
+        let kit = crate::auth::recovery_kit_from_archive(
+            temp.path(),
+            protection.protectors[0].archive.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::auth::active_admin_passkey_principal_count(temp.path()).unwrap(),
+            1
+        );
+        let code = crate::auth::arm_owner_recovery(
+            temp.path(),
+            "http://localhost:61180",
+            "localhost",
+            300,
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost:61180"));
+        headers.insert("origin", HeaderValue::from_static("http://localhost:61180"));
+        headers.insert(OWNER_RECOVERY_HEADER, HeaderValue::from_str(&code).unwrap());
+        let app = passkey_removal_test_router(test_gateway_state(temp.path()));
+        let (status, _, begin) =
+            passkey_http(&app, "/api/auth/owner-recovery/begin", &headers, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{begin}");
+        let response = crate::auth::passkey_attestation_with_id_for_test(
+            begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
+            "localhost",
+            "http://localhost:61180",
+            b"recovered-owner",
+        );
+        let (status, headers, body) = passkey_http(
+            &app,
+            "/api/auth/owner-recovery/complete",
+            &headers,
+            json!({
+                "ceremony_id": begin["ceremony_id"], "response": response,
+                "bundle": {"schema": FULL_RECOVERY_BUNDLE_SCHEMA, "bundle_id": "bundle:only-owner",
+                    "principal_id": kit.principal_id, "localhost_root": kit.localhost_root,
+                    "data_kit": kit, "wallet_recovery_keys": []},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.contains_key(SET_COOKIE));
+        assert_eq!(body["principal_id"], original.principal_id);
+        assert_ne!(body["proof_binding_id"], original.proof_binding_id);
+        assert!(!crate::auth::is_auth_session_active(
+            temp.path(),
+            &original.session_id,
+            crate::auth::now_ts()
+        )
+        .unwrap());
+        assert_eq!(
+            crate::auth::active_admin_passkey_principal_count(temp.path()).unwrap(),
+            1
+        );
+    }
+
+    // The original route reproduction removed the only credential, returned
+    // 500 on sign-in and 403 on first-owner setup. Refusal keeps sign-in open.
+    #[tokio::test]
+    async fn last_admin_passkey_http_refusal_keeps_sign_in_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(temp.path());
+        let mut credential = test_credential();
+        credential.rp_id = "localhost".into();
+        store_test_credential(temp.path(), credential.clone());
+        seed_test_passkey_principal(
+            &state,
+            &credential,
+            "http://localhost:61180",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let grant = issue_passkey_session_grant(
+            &state,
+            "identity-test",
+            &credential,
+            "http://localhost:61180",
+            true,
+            "lockout reproduction",
+        )
+        .unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/api/auth/passkeys/:proof_binding_id/revoke",
+                axum::routing::post(passkey_revoke),
+            )
+            .route(
+                "/api/auth/passkey/authenticate/begin",
+                axum::routing::post(passkey_authenticate_begin),
+            )
+            .route(
+                "/api/auth/passkey/register/begin",
+                axum::routing::post(passkey_register_begin),
+            )
+            .with_state(state.clone());
+        let headers = home_token_headers(&grant.home_token);
+        let before = std::fs::read(crate::auth::auth_state_path(temp.path()).unwrap()).unwrap();
+        let (status, response_headers, body) = passkey_http(
+            &app,
+            &format!("/api/auth/passkeys/{}/revoke", grant.proof_binding_id),
+            &headers,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, "Add another admin passkey before removing this one.");
+        assert!(!response_headers.contains_key(SET_COOKIE));
+        assert_eq!(
+            std::fs::read(crate::auth::auth_state_path(temp.path()).unwrap()).unwrap(),
+            before
+        );
+        assert!(crate::auth::is_auth_session_active(
+            temp.path(),
+            &grant.session_id,
+            crate::auth::now_ts(),
+        )
+        .unwrap());
+        assert_eq!(
+            state
+                .identity_manager()
+                .unwrap()
+                .lock()
+                .await
+                .credentials()
+                .len(),
+            1
+        );
+        let (status, _, body) =
+            guided_owner_http(&app, "/api/auth/passkey/authenticate/begin", "", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _, body) = guided_owner_http(
+            &app,
+            "/api/auth/passkey/register/begin",
+            "",
+            json!({"intent": {"purpose": "create", "public_name": "Owner"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, "guest passkey registration is disabled");
+        assert_eq!(
+            crate::auth::active_passkey_principal_count(temp.path()).unwrap(),
+            1
+        );
+        assert_eq!(
+            crate::auth::load_auth_state(temp.path())
+                .unwrap()
+                .principals
+                .len(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn passkey_revoke_removes_credential_and_revokes_current_session() {
         let temp = tempfile::tempdir().unwrap();
@@ -9829,6 +11629,13 @@ mod tests {
             "https://elastos.elacitylabs.com",
             crate::auth::RuntimePrincipalRole::Admin,
         );
+        seed_test_passkey_principal(
+            &state,
+            &test_credential_2(),
+            "https://elastos.elacitylabs.com",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        store_test_credential(temp.path(), test_credential_2());
         let credential = test_credential();
         store_test_credential(temp.path(), credential.clone());
         let grant = issue_passkey_session_grant(
@@ -9840,12 +11647,32 @@ mod tests {
             "test passkey grant",
         )
         .unwrap();
-        let headers = home_token_headers(&grant.home_token);
+        let mut headers = home_token_headers(&grant.home_token);
+        let intent = json!({"proof_binding_id":grant.proof_binding_id,"account_id":grant.principal_id,"remove_account":true});
+        let approval = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &grant.home_token,
+            HOME_CAPSULE_ID,
+            "auth.account.remove",
+            &intent,
+        )
+        .unwrap();
+        headers.insert(
+            "x-elastos-step-up-token",
+            HeaderValue::from_str(&approval).unwrap(),
+        );
 
-        let (response, clear_cookie) =
-            passkey_revoke_inner(&state, &headers, grant.proof_binding_id.clone())
-                .await
-                .unwrap();
+        let (response, clear_cookie) = passkey_revoke_scoped_inner(
+            &state,
+            &headers,
+            grant.proof_binding_id.clone(),
+            PasskeyRevokeRequest {
+                remove_account: true,
+                account_id: Some(grant.principal_id.clone()),
+            },
+        )
+        .await
+        .unwrap();
 
         assert_eq!(response.status, "revoked");
         assert_eq!(response.proof_binding_id, grant.proof_binding_id);
@@ -9858,7 +11685,12 @@ mod tests {
         .unwrap());
         let manager = state.identity_manager().unwrap();
         let manager = manager.lock().await;
-        assert!(manager.credentials().is_empty());
+        let credentials = manager.credentials();
+        assert_eq!(credentials.len(), 1);
+        assert_eq!(
+            credentials[0].credential_id,
+            test_credential_2().credential_id
+        );
     }
 
     #[tokio::test]
@@ -9957,10 +11789,28 @@ mod tests {
         )
         .unwrap();
 
-        let (response, clear_cookie) = passkey_revoke_inner(
+        let intent = json!({"proof_binding_id":guest.proof_binding_id,"account_id":guest.principal_id,"remove_account":true});
+        let approval = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &admin.home_token,
+            HOME_CAPSULE_ID,
+            "auth.account.remove",
+            &intent,
+        )
+        .unwrap();
+        let mut headers = home_token_headers(&admin.home_token);
+        headers.insert(
+            "x-elastos-step-up-token",
+            HeaderValue::from_str(&approval).unwrap(),
+        );
+        let (response, clear_cookie) = passkey_revoke_scoped_inner(
             &state,
-            &home_token_headers(&admin.home_token),
+            &headers,
             guest.proof_binding_id.clone(),
+            PasskeyRevokeRequest {
+                remove_account: true,
+                account_id: Some(guest.principal_id.clone()),
+            },
         )
         .await
         .unwrap();
@@ -10299,7 +12149,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn last_admin_passkey_cannot_be_removed_while_guests_remain() {
+    async fn last_active_admin_passkey_cannot_be_removed() {
         let temp = tempfile::tempdir().unwrap();
         let state = test_gateway_state(temp.path());
         seed_test_passkey_principal(
@@ -10346,7 +12196,7 @@ mod tests {
         .unwrap_err()
         .to_string();
 
-        assert!(err.contains("last admin passkey cannot be removed"));
+        assert_eq!(err, "Add another admin passkey before removing this one.");
         assert!(crate::auth::is_auth_session_active(
             temp.path(),
             &admin.session_id,

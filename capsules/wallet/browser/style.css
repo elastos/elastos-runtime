@@ -104,6 +104,10 @@ button {
   color: var(--ink-mute);
 }
 
+#wallet-signin-system {
+  padding-block: 15px;
+}
+
 .wallet-status {
   min-width: 0;
   overflow: hidden;
@@ -430,18 +434,6 @@ html[data-wallet-presentation="rail"] .wallet-hero-face-back {
 
 .wallet-hero-face-back .wallet-modal-actions .wallet-button {
   flex: 1 1 auto;
-}
-
-.wallet-hero-face-back .wallet-qr {
-  width: 88px;
-  height: 88px;
-  padding: 5px;
-  flex: 0 0 auto;
-}
-
-.wallet-hero-face-back .wallet-qr svg {
-  width: 78px;
-  height: 78px;
 }
 
 .wallet-hero-face-back .wallet-qr-address {
@@ -1629,6 +1621,11 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
   border-radius: 14px;
 }
 
+#wallet-methods .wallet-method-account.is-highlighted {
+  outline: 1px solid color-mix(in oklab, var(--accent) 55%, transparent);
+  outline-offset: -1px;
+}
+
 .wallet-get-started[hidden] {
   display: none;
 }
@@ -1728,6 +1725,8 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
 }
 
 .wallet-activity-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: grid;
   gap: 2px;
 }
@@ -1815,18 +1814,38 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
 .wallet-qr {
   display: grid;
   place-items: center;
-  width: min(200px, 100%);
+  width: min(240px, 100%);
+  aspect-ratio: 1;
+  flex: 0 0 auto;
   margin: 0 auto;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: #fff;
-  padding: 12px;
+  /* Extend Runtime's three-module SVG border past the four-module quiet zone. */
+  padding: 16px;
 }
 
 .wallet-qr svg {
-  width: 160px;
-  height: 160px;
+  width: 100%;
+  height: auto;
   display: block;
+  shape-rendering: crispEdges;
+}
+
+.wallet-hero-face-back:has(.wallet-qr),
+.wallet-accounts-face-back:has(.wallet-qr),
+.wallet-modal-body:has(> .wallet-qr) {
+  gap: 16px;
+}
+
+.wallet-modal-body:has(> .wallet-qr) > .wallet-flow-hint {
+  margin: 0;
+}
+
+@media (max-width: 480px) {
+  .wallet-qr {
+    width: min(300px, 100%);
+  }
 }
 
 .wallet-qr-address {
@@ -2122,3 +2141,19 @@ textarea {
     transform: translateX(-50%);
   }
 }
+.wallet-request-origin {
+  display: block;
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+}
+.wallet-display-name, .wallet-card-name, #wallet-account-card-name {
+  unicode-bidi: isolate;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.5;
+  max-width: 100%;
+}
+.wallet-request-outcome { margin: 0; }
+
+.wallet-request-site > span { display:inline; }

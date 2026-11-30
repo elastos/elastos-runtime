@@ -230,8 +230,10 @@ fn trim_link_end(candidate: &str) -> &str {
     link
 }
 
-/// The size a Chat file post states (`name · size · elastos://<cid>`), in
-/// bytes as the sender's Home formatted it.
+/// A display estimate from a Chat file post (`name · size · elastos://<cid>`).
+/// Scaled labels use decimal units, including stored posts with the same labels;
+/// old `N bytes` labels remain readable. Content retrieval verifies the CID
+/// independently of this rounded estimate.
 fn stated_post_size(body: &str, uri: &str) -> Option<u64> {
     let mut parts = body.rsplitn(3, " · ");
     if parts.next()? != uri {
@@ -244,30 +246,20 @@ fn stated_post_size(body: &str, uri: &str) -> Option<u64> {
     }
     let (number, unit) = size.split_once(' ')?;
     let scale = match unit {
-        "KB" => 1024.0,
-        "MB" => 1024.0 * 1024.0,
-        "GB" => 1024.0 * 1024.0 * 1024.0,
+        "B" => 1.0,
+        "KB" => 1000.0,
+        "MB" => 1000.0 * 1000.0,
+        "GB" => 1000.0 * 1000.0 * 1000.0,
+        "TB" => 1000.0 * 1000.0 * 1000.0 * 1000.0,
         _ => return None,
     };
     let value: f64 = number.parse().ok()?;
     (value.is_finite() && value >= 0.0).then_some((value * scale) as u64)
 }
 
-/// The size format Chat shows (`format_bytes` in the Chat app).
+/// Decimal file sizes match Library and Chat's attachment display.
 pub(super) fn format_shared_file_size(size_bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let size = size_bytes as f64;
-    if size >= GB {
-        format!("{:.1} GB", size / GB)
-    } else if size >= MB {
-        format!("{:.1} MB", size / MB)
-    } else if size >= KB {
-        format!("{:.1} KB", size / KB)
-    } else {
-        format!("{size_bytes} bytes")
-    }
+    crate::update::format_bytes(size_bytes as usize)
 }
 
 /// An incoming message cited by Chat, as this principal's stores hold it.
@@ -378,9 +370,16 @@ pub(super) async fn home_shared_content_check(
         )
             .into_response();
     }
-    let (home, app) = match require_home_token_context(&state.data_dir, &headers).and_then(|home| {
-        home_external_link_app(&state.data_dir, &headers, &input.app_token).map(|app| (home, app))
-    }) {
+    let data = state.data_dir.clone();
+    let request_headers = headers.clone();
+    let token = input.app_token.clone();
+    let (home, app) = match blocking_capsule_inventory(move || {
+        require_home_token_context(&data, &request_headers).and_then(|home| {
+            home_external_link_app(&data, &request_headers, &token).map(|app| (home, app))
+        })
+    })
+    .await
+    {
         Ok(found) => found,
         Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
     };
@@ -567,14 +566,37 @@ mod tests {
         assert!(!body_cites(&format!("see x{uri}"), &uri));
         assert!(!body_cites(&format!("https://a.example/{uri}"), &uri));
         assert!(!body_cites(&format!("ELASTOS://{V1}"), &uri));
-        assert_eq!(stated_post_size(&body, &uri), Some(1024 * 1024));
+        assert_eq!(stated_post_size(&body, &uri), Some(1_000_000));
         assert_eq!(
             stated_post_size(&format!("a · b · 30 bytes · {uri}"), &uri),
             Some(30)
         );
         assert_eq!(stated_post_size(&format!("see {uri}"), &uri), None);
-        assert_eq!(format_shared_file_size(30), "30 bytes");
-        assert_eq!(format_shared_file_size(3_565_158), "3.4 MB");
+        assert_eq!(format_shared_file_size(30), "30 B");
+        assert_eq!(format_shared_file_size(3_565_158), "3.6 MB");
+    }
+
+    #[test]
+    fn shared_file_post_size_is_a_decimal_estimate_and_reads_legacy_bytes() {
+        let uri = format!("elastos://{V1}");
+        for (label, estimate) in [
+            ("0 B", 0),
+            ("4 B", 4),
+            ("1.0 KB", 1_000),
+            ("1.0 MB", 1_000_000),
+            ("1.50 GB", 1_500_000_000),
+            ("1.0 TB", 1_000_000_000_000),
+            // Stored posts carry rounded text, with no unit-version marker.
+            ("976.6 KB", 976_600),
+            ("30 bytes", 30),
+            ("1023 bytes", 1023),
+        ] {
+            assert_eq!(
+                stated_post_size(&format!("a · b.txt · {label} · {uri}"), &uri),
+                Some(estimate),
+                "{label}"
+            );
+        }
     }
 
     #[test]

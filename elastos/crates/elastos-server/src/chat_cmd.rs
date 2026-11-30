@@ -199,20 +199,13 @@ impl Write for TestBufferWriter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ChatBootstrap {
     ExplicitConnect(String),
+    CommunitySeeds(Vec<String>),
     TrustedSourceSeed(String),
 }
 
-impl ChatBootstrap {
-    fn gossip_join_mode(&self) -> &'static str {
-        match self {
-            // An explicit ticket is an intentional point-to-point bootstrap.
-            Self::ExplicitConnect(_) => "direct",
-            // A trusted source ticket provides automatic reachability bootstrap.
-            // The chat room itself remains an iroh-gossip mesh that is extended
-            // as peers rendezvous through Carrier.
-            Self::TrustedSourceSeed(_) => "direct",
-        }
-    }
+fn chat_gossip_join_mode(_bootstrap: Option<&ChatBootstrap>) -> &'static str {
+    // Use the running Home's bootstrap peers when there is no explicit ticket.
+    "direct"
 }
 
 fn new_chat_session_id() -> String {
@@ -254,7 +247,7 @@ pub async fn run_chat(nick: Option<String>, connect: Option<String>) -> anyhow::
     // background runtime with a chat-safe policy. Requires `elastos setup`
     // to have provisioned the first-party Home core first.
     let data_dir = default_data_dir();
-    let connect = resolve_chat_bootstrap(connect, &data_dir).await;
+    let connect = resolve_chat_bootstrap(connect, &data_dir).await?;
     let _logging_guard = LoggingSuppressionGuard::enter();
 
     let coords = crate::runtime_control::ensure_runtime_for_chat(&data_dir).await?;
@@ -309,20 +302,24 @@ async fn run_native_chat_with_runtime(
     };
 
     if let Some(ref bootstrap) = connect {
-        let (op, ticket) = match bootstrap {
-            ChatBootstrap::ExplicitConnect(ticket) => ("connect", ticket.as_str()),
-            ChatBootstrap::TrustedSourceSeed(ticket) => ("connect", ticket.as_str()),
+        let tickets = match bootstrap {
+            ChatBootstrap::ExplicitConnect(ticket) | ChatBootstrap::TrustedSourceSeed(ticket) => {
+                std::slice::from_ref(ticket)
+            }
+            ChatBootstrap::CommunitySeeds(tickets) => tickets.as_slice(),
         };
-        peer_provider_request(
-            &client,
-            api,
-            client_token,
-            &peer_cap,
-            op,
-            serde_json::json!({"ticket": ticket}),
-        )
-        .await
-        .map_err(|err| anyhow::anyhow!("Chat could not connect through Carrier: {}", err))?;
+        for ticket in tickets {
+            peer_provider_request(
+                &client,
+                api,
+                client_token,
+                &peer_cap,
+                "connect",
+                serde_json::json!({"ticket": ticket}),
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("Chat could not connect through Carrier: {}", err))?;
+        }
     }
 
     match peer_provider_request(
@@ -333,10 +330,7 @@ async fn run_native_chat_with_runtime(
         "gossip_join",
         serde_json::json!({
             "topic": CHAT_TOPIC,
-            "mode": connect
-                .as_ref()
-                .map(|bootstrap| bootstrap.gossip_join_mode())
-                .unwrap_or("dht"),
+            "mode": chat_gossip_join_mode(connect.as_ref()),
         }),
     )
     .await
@@ -625,7 +619,7 @@ async fn fetch_local_peer_ticket(
         client_token,
         peer_cap,
         "get_ticket",
-        serde_json::json!({}),
+        serde_json::json!({"shared": true}),
     )
     .await?;
     body.get("data")
@@ -760,7 +754,7 @@ async fn process_presence_messages(
             signature,
         )
         .await;
-        if !verified {
+        if !verified || presence.did != sender_id {
             continue;
         }
         let presence_key = attached_identity_key(&presence.did, presence.session_id.as_deref());
@@ -944,17 +938,31 @@ async fn attach_topic_direct_until_joined(
 async fn resolve_chat_bootstrap(
     explicit_connect: Option<String>,
     data_dir: &std::path::Path,
-) -> Option<ChatBootstrap> {
+) -> anyhow::Result<Option<ChatBootstrap>> {
     if let Some(ticket) = explicit_connect {
-        return Some(ChatBootstrap::ExplicitConnect(ticket));
+        return Ok(Some(ChatBootstrap::ExplicitConnect(ticket)));
     }
 
-    let config = load_trusted_sources(data_dir).ok()?;
-    let source = config.default_source()?;
-    live_source_bootstrap_ticket(source)
+    let community =
+        elastos_server::collaboration_startup::load_and_accept_collaboration_startup_configuration(
+            data_dir,
+        )?;
+    let tickets = community.community_bootstrap_connect_tickets();
+    if !tickets.is_empty() {
+        return Ok(Some(ChatBootstrap::CommunitySeeds(tickets)));
+    }
+
+    // Existing operator-supplied source tickets also provide direct bootstrap.
+    let Ok(config) = load_trusted_sources(data_dir) else {
+        return Ok(None);
+    };
+    let Some(source) = config.default_source() else {
+        return Ok(None);
+    };
+    Ok(live_source_bootstrap_ticket(source)
         .await
         .or_else(|| bootstrap_ticket_from_config(&config))
-        .map(ChatBootstrap::TrustedSourceSeed)
+        .map(ChatBootstrap::TrustedSourceSeed))
 }
 
 fn presence_attach_retry_pending(
@@ -1845,6 +1853,79 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Mutex;
 
+    #[tokio::test]
+    async fn presence_records_the_verified_signer_identity() {
+        use axum::{extract::Path, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (claimed, expected_remembers) in [("did:key:other", 0), ("did:key:signer", 1)] {
+            let remembers = Arc::new(AtomicUsize::new(0));
+            let seen = remembers.clone();
+            let presence = ChatPresenceAnnouncement {
+                kind: "chat_presence_v1".into(),
+                room: CHAT_TOPIC.into(),
+                did: claimed.into(),
+                session_id: Some("remote-session".into()),
+                nick: "peer".into(),
+                ticket: "peer-ticket".into(),
+                ts: 1,
+            };
+            let message = serde_json::json!({
+                "sender_id": "did:key:signer", "ts": 1, "signature": "verified-by-fixture",
+                "content": serde_json::to_string(&presence).unwrap(),
+            });
+            let app = Router::new().route("/api/provider/:scheme/:op", post(
+                move |Path((scheme, op)): Path<(String, String)>, Json(request): Json<serde_json::Value>| {
+                    let message = message.clone();
+                    let seen = seen.clone();
+                    async move {
+                        Json(match (scheme.as_str(), op.as_str()) {
+                            ("peer", "gossip_recv") => serde_json::json!({"status": "ok", "data": {"messages": [message]}}),
+                            ("did", "verify") => {
+                                assert_eq!(request["did"], "did:key:signer");
+                                serde_json::json!({"status": "ok", "data": {"valid": true}})
+                            }
+                            ("peer", "remember_peer") => {
+                                seen.fetch_add(1, Ordering::SeqCst);
+                                serde_json::json!({"status": "ok", "data": {"added": []}})
+                            }
+                            _ => panic!("unexpected provider call {scheme}/{op}"),
+                        })
+                    }
+                }
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let attached = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+            let retries = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+            let result = process_presence_messages(
+                &reqwest::Client::new(),
+                &api,
+                "token",
+                "peer-cap",
+                "did-cap",
+                "did:key:self",
+                "self-session",
+                "discovery",
+                "consumer",
+                attached.clone(),
+                retries.clone(),
+                None,
+            )
+            .await;
+            server.abort();
+            let _ = server.await;
+            result.unwrap();
+            assert_eq!(
+                remembers.load(Ordering::SeqCst),
+                expected_remembers,
+                "{claimed}"
+            );
+            assert!(attached.lock().await.is_empty());
+            assert_eq!(retries.lock().await.len(), expected_remembers, "{claimed}");
+        }
+    }
+
     fn carrier_ticket(seed: u8) -> (String, String) {
         let secret = iroh::SecretKey::from_bytes(&[seed; 32]);
         let endpoint = iroh::EndpointAddr::from(secret.public());
@@ -2012,10 +2093,45 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn chat_bootstrap_uses_explicit_ticket_and_rejects_invalid_community_config() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path()
+                .join(elastos_server::collaboration_startup::COLLABORATION_STARTUP_CONFIG_FILE),
+            b"invalid",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_chat_bootstrap(Some("manual-ticket".into()), temp.path())
+                .await
+                .unwrap(),
+            Some(ChatBootstrap::ExplicitConnect("manual-ticket".into()))
+        );
+        assert!(resolve_chat_bootstrap(None, temp.path()).await.is_err());
+    }
+
+    #[test]
+    fn community_seed_uses_direct_join_mode() {
+        assert_eq!(
+            chat_gossip_join_mode(Some(&ChatBootstrap::CommunitySeeds(vec![
+                "community-ticket".into()
+            ]))),
+            "direct"
+        );
+    }
+
+    #[test]
+    fn chat_without_ticket_uses_home_bootstrap_peers() {
+        assert_eq!(chat_gossip_join_mode(None), "direct");
+    }
+
     #[test]
     fn explicit_connect_uses_direct_join_mode() {
         assert_eq!(
-            ChatBootstrap::ExplicitConnect("manual-ticket".to_string()).gossip_join_mode(),
+            chat_gossip_join_mode(Some(&ChatBootstrap::ExplicitConnect(
+                "manual-ticket".to_string()
+            ))),
             "direct"
         );
     }
@@ -2023,7 +2139,9 @@ mod tests {
     #[test]
     fn source_seed_uses_direct_join_mode() {
         assert_eq!(
-            ChatBootstrap::TrustedSourceSeed("seed-ticket".to_string()).gossip_join_mode(),
+            chat_gossip_join_mode(Some(&ChatBootstrap::TrustedSourceSeed(
+                "seed-ticket".to_string()
+            ))),
             "direct"
         );
     }

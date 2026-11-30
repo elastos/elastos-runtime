@@ -11,14 +11,77 @@ const METAMASK_CONNECTOR_ID = "wallet-metamask";
 const UNISAT_CONNECTOR_ID = "wallet-unisat";
 const CONNECTOR_IDS = new Set([METAMASK_CONNECTOR_ID, UNISAT_CONNECTOR_ID]);
 const METAMASK_RDNS = "io.metamask";
-const BRAVE_RDNS = "com.brave.wallet";
+const EIP6963_RDNS_PATTERN = /^[a-z0-9]+(?:\.[a-z0-9-]+)+$/;
 const MAX_EIP6963_PROVIDERS = 32;
 const MAX_EFFECT_REQUESTS_PER_FRAME = 64;
 const OPAQUE_FRAME_TARGET = "*";
 const eip6963Providers = [];
+const walletChoiceOffers = new WeakMap();
+const WALLET_CHOICE_ID_PATTERN = /^wchoice-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const WALLET_LABEL_RESERVED = /^(?:(?:your wallet|activity|account|wallet)$|(?:home|inbox|elastos)(?:$| ))/i;
+// Only an already admitted effect can identify the recipient. The existing
+// clipboard lifetime binds this subscription to that same live document.
+const walletEventRecipients = new Map();
+const walletEventProviders = new Map();
+const observedWalletProviders = new WeakSet();
+const WALLET_EVENT_TYPE = "home:wallet-connector-event";
+
+function rememberWalletEventRecipient(event, context) {
+  const lifetime = context.clipboardState;
+  if (!event.source || event.source !== context.source || lifetime?.retired
+    || !lifetime?.generation) return;
+  walletEventRecipients.set(context.targetId, {
+    source: event.source, lifetime, generation: lifetime.generation,
+  });
+}
+
+function walletEventValue(connectorId, name, value) {
+  if (name === "disconnect") return null;
+  if (name === "accountsChanged") {
+    const pattern = connectorId === METAMASK_CONNECTOR_ID
+      ? /^0x[0-9a-fA-F]{40}$/ : /^(?:bc1|[13])[A-Za-z0-9]{20,100}$/;
+    if (!Array.isArray(value) || value.length > 8
+      || value.some(account => typeof account !== "string" || !pattern.test(account))) return undefined;
+    return [...value];
+  }
+  if (connectorId === METAMASK_CONNECTOR_ID && name === "chainChanged") {
+    return typeof value === "string" && /^0x[0-9a-fA-F]{1,16}$/.test(value) ? value : undefined;
+  }
+  if (connectorId === UNISAT_CONNECTOR_ID && name === "networkChanged") {
+    return ["livenet", "testnet", "unknown"].includes(value) ? value : undefined;
+  }
+  return undefined;
+}
+
+function observeWalletProvider(provider, connectorId) {
+  walletEventProviders.set(connectorId, provider);
+  if (observedWalletProviders.has(provider) || typeof provider.on !== "function") return;
+  observedWalletProviders.add(provider);
+  for (const name of ["accountsChanged", connectorId === METAMASK_CONNECTOR_ID
+    ? "chainChanged" : "networkChanged", "disconnect"]) {
+    provider.on(name, value => {
+      if (walletEventProviders.get(connectorId) !== provider) return;
+      const payload = walletEventValue(connectorId, name, value);
+      const recipient = walletEventRecipients.get(connectorId);
+      if (payload === undefined || !recipient) return;
+      if (recipient.lifetime.retired || recipient.lifetime.generation !== recipient.generation
+        || recipient.source.closed) {
+        walletEventRecipients.delete(connectorId);
+        return;
+      }
+      recipient.source.postMessage({ type: WALLET_EVENT_TYPE, connectorId, event: name, value: payload }, OPAQUE_FRAME_TARGET);
+    });
+  }
+}
 let eip6963Overflow = false;
 
 installEip6963Discovery();
+
+// This is a read hint. Each Wallet frame reads its own scoped account summary.
+export function notifyOpenWallets(context, broadcast) {
+  if (context?.kind !== "app-frame" || !["wallet", "wallet-walletconnect", ...CONNECTOR_IDS].includes(context.targetId)) return;
+  broadcast([{kind:"wallet.accounts.changed",scope:"wallet",at:Math.floor(Date.now()/1000)}]);
+}
 
 export function handleHomeWalletConnectorEffect(event, context, data) {
   if (data?.type !== WALLET_CONNECTOR_EFFECT_TYPE) {
@@ -46,6 +109,8 @@ export function handleHomeWalletConnectorEffect(event, context, data) {
     || data.connectorToken !== context.homeToken
     || !validRequestId(requestId)
     || !validAction(action)
+    || connectorId === UNISAT_CONNECTOR_ID && (action.walletChoiceId || action.linkedAddress)
+    || connectorId === METAMASK_CONNECTOR_ID && action.kind === "approve" && !/^0x[0-9a-fA-F]{40}$/.test(action.linkedAddress)
     || !state
   ) {
     replyToConnector(event, requestId, connectorId, null, "Home denied the wallet request.");
@@ -64,17 +129,25 @@ export function handleHomeWalletConnectorEffect(event, context, data) {
   while (state.requestIds.size >= MAX_EFFECT_REQUESTS_PER_FRAME) {
     state.requestIds.delete(state.requestIds.values().next().value);
   }
+  rememberWalletEventRecipient(event, context);
+  walletEventProviders.delete(connectorId);
   state.requestIds.add(requestId);
   state.inFlight = true;
-  performConnectorEffect(connectorId, context.homeToken, action)
-    .then((result) => replyToConnector(event, requestId, connectorId, result))
+  performConnectorEffect(connectorId, context.homeToken, action, context)
+    .then((result) => {
+      replyToConnector(event, requestId, connectorId, result);
+    })
     .catch((error) => {
       replyToConnector(
         event,
         requestId,
         connectorId,
         null,
-        error instanceof Error ? error.message : "Wallet request failed.",
+        Number(error?.code) === 4001 ? "Your wallet declined the request."
+          : connectorId === UNISAT_CONNECTOR_ID && /locked|unlock/i.test(String(error?.message || error))
+            ? "Unlock UniSat, then select Try again."
+            : error instanceof Error ? error.message : "Wallet request failed.",
+        error instanceof WalletChoiceRequired ? error.walletChoices : undefined,
       );
     })
     .finally(() => {
@@ -83,100 +156,158 @@ export function handleHomeWalletConnectorEffect(event, context, data) {
   return true;
 }
 
+function boundedWalletName(value) {
+  const name = readText(value);
+  return name && name.length <= 80 && new TextEncoder().encode(name).length <= 320
+    && !/[<>&\p{Cc}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}]/u.test(name) ? name : null;
+}
+
+function boundedWalletIcon(value) {
+  const icon = readText(value);
+  // 64 KiB allows larger wallet marks; recorded marks are 3,686 chars (MetaMask) and 6,006 (Rabby).
+  return icon.length <= 65536 && /^data:image\/(?:png|jpeg|webp|gif|svg\+xml);base64,(?=[A-Za-z0-9+/])(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/.test(icon) ? icon : null;
+}
+
+function presentWalletName(value, rdns) {
+  const name = boundedWalletName(value);
+  if (!name) return null;
+  const normalized = name.normalize('NFKC').toLowerCase();
+  const brands = {metamask:'io.metamask', 'brave wallet':'com.brave.wallet', unisat:'unisat', walletconnect:'walletconnect'};
+  const scripts = [/\p{Script=Latin}/u, /\p{Script=Cyrillic}/u, /\p{Script=Greek}/u];
+  if (scripts.filter(script => script.test(normalized)).length > 1) return null;
+  const forgedBrand = Object.entries(brands).some(([brand, owner]) => owner !== rdns
+    && new RegExp(`(?:^|[^\\p{L}\\p{N}])${brand}(?=$|[^\\p{L}\\p{N}])`, 'u').test(normalized));
+  return WALLET_LABEL_RESERVED.test(normalized) || forgedBrand ? null : name;
+}
+
+function walletDisplayForEntry(entry, address) {
+  return entry ? Object.freeze({name:entry.name, rdns:entry.rdns, icon:entry.icon, address}) : null;
+}
+
+class WalletChoiceRequired extends Error {
+  constructor(walletChoices) {
+    super("Choose a browser wallet in the connection window.");
+    this.walletChoices = walletChoices;
+  }
+}
+
 function installEip6963Discovery() {
   window.addEventListener("eip6963:announceProvider", (event) => {
-    const info = event?.detail?.info;
-    const provider = event?.detail?.provider;
-    const rdns = readText(info?.rdns).toLowerCase();
-    const uuid = readText(info?.uuid);
-    if (
-      ![METAMASK_RDNS, BRAVE_RDNS].includes(rdns)
-      || !uuid
-      || uuid.length > 128
-      || !provider
-      || typeof provider.request !== "function"
-    ) {
-      return;
-    }
-    if (eip6963Providers.length >= MAX_EIP6963_PROVIDERS) {
-      eip6963Overflow = true;
-      return;
-    }
-    if (!eip6963Providers.some((entry) => (
-      entry.provider === provider && entry.rdns === rdns && entry.uuid === uuid
-    ))) {
-      eip6963Providers.push({ provider, rdns, uuid });
-    }
+    const info = event?.detail?.info, provider = event?.detail?.provider;
+    const rdns = readText(info?.rdns).toLowerCase(), uuid = readText(info?.uuid);
+    if (!EIP6963_RDNS_PATTERN.test(rdns) || rdns.length > 128 || !uuid || uuid.length > 128
+      || !provider || typeof provider.request !== 'function') return;
+    if (eip6963Providers.some(e => e.provider === provider && e.rdns === rdns && e.uuid === uuid)) return;
+    if (eip6963Providers.length >= MAX_EIP6963_PROVIDERS) { eip6963Overflow = true; return; }
+    eip6963Providers.push({provider, rdns, uuid, name:presentWalletName(info.name, rdns), icon:boundedWalletIcon(info.icon)});
   });
-  requestEip6963Providers();
 }
 
-function requestEip6963Providers() {
-  if (typeof window.dispatchEvent !== "function") {
-    return;
-  }
+function discoverWallets() {
+  eip6963Providers.length = 0;
+  eip6963Overflow = false;
   window.dispatchEvent(new Event("eip6963:requestProvider"));
+  if (eip6963Overflow) throw new Error("Injected wallet provider discovery is ambiguous.");
+  const entries = eip6963Providers.filter(entry => !eip6963Providers.some(other => other !== entry && (
+    other.provider === entry.provider || other.uuid === entry.uuid || other.rdns === entry.rdns
+  ))).filter(entry => entry.name);
+  if (!entries.length && eip6963Providers.length) throw new Error("Injected wallet provider discovery is ambiguous.");
+  return entries;
 }
 
-function selectMetaMaskCompatibleProvider() {
-  requestEip6963Providers();
-  if (eip6963Overflow) {
-    throw new Error("Injected wallet provider discovery is ambiguous.");
-  }
-  const matching = eip6963Providers.filter((entry) => (
-    entry.rdns === METAMASK_RDNS || entry.rdns === BRAVE_RDNS
-  ));
-  for (const entry of matching) {
-    const identities = new Set(
-      matching.filter((candidate) => candidate.provider === entry.provider)
-        .map((candidate) => candidate.rdns),
-    );
-    const uuids = new Set(
-      matching
-        .filter((candidate) => (
-          candidate.provider === entry.provider && candidate.rdns === entry.rdns
-        ))
-        .map((candidate) => candidate.uuid),
-    );
-    if (identities.size !== 1 || uuids.size !== 1) {
-      throw new Error("Injected wallet provider identities conflict.");
-    }
-  }
-  const providersFor = (rdns) => [
-    ...new Set(matching.filter((entry) => entry.rdns === rdns).map((entry) => entry.provider)),
-  ];
-  const metamask = providersFor(METAMASK_RDNS);
-  const brave = providersFor(BRAVE_RDNS);
-  if (metamask.length > 1 || brave.length > 1) {
-    throw new Error("Injected wallet provider discovery is ambiguous.");
-  }
-  if (metamask.length === 1) {
-    return metamask[0];
-  }
-  if (brave.length === 1) {
-    return brave[0];
-  }
-  throw new Error("MetaMask or Brave Wallet was not found in this browser profile.");
+function sameWallet(a, b) {
+  return a.provider === b.provider && a.rdns === b.rdns && a.uuid === b.uuid;
 }
 
-async function performConnectorEffect(connectorId, connectorToken, action) {
+function ensureWalletPresent(selected) {
+  let present = false;
+  try { present = discoverWallets().some(entry => sameWallet(entry, selected)); } catch {}
+  if (!present) throw new Error("The selected browser wallet is not available.");
+}
+
+function selectMetaMaskCompatibleProvider(context, walletChoiceId) {
+  let entries;
+  try { entries = discoverWallets(); } catch (error) {
+    if (walletChoiceId) throw new Error("The selected browser wallet is not available.");
+    throw error;
+  }
+  const scope = context.walletEffectState;
+  const offer = walletChoiceOffers.get(scope);
+  walletChoiceOffers.delete(scope);
+  if (walletChoiceId) {
+    const selected = offer?.source === context.source && offer?.token === context.homeToken && offer?.lifetime === context.clipboardState && offer?.generation === context.clipboardState?.generation
+      && !context.clipboardState?.retired && offer.choices.get(walletChoiceId);
+    if (!selected || !entries.some(entry => sameWallet(entry, selected))) throw new Error("The selected browser wallet is not available.");
+    return selected;
+  }
+  if (!entries.length) throw new Error("Home could not find a browser wallet in this browser.");
+  const metamask = entries.find(entry => entry.rdns === METAMASK_RDNS);
+  if (metamask || entries.length === 1) return metamask || entries[0];
+  const choices = new Map();
+  for (const entry of entries.sort((a,b) => a.name.localeCompare(b.name))) choices.set(`wchoice-${crypto.randomUUID()}`, entry);
+  walletChoiceOffers.set(scope, {source:context.source, token:context.homeToken, lifetime:context.clipboardState, generation:context.clipboardState?.generation, choices});
+  throw new WalletChoiceRequired([...choices].map(([id, entry]) => ({id, name:entry.name, icon:entry.icon})));
+}
+
+async function walletForAccount(address) {
+  const entries = discoverWallets().slice(0, 8);
+  const results = await Promise.all(entries.map(async entry => {
+    let timer;
+    try {
+      const accounts = await Promise.race([
+        Promise.resolve().then(() => entry.provider.request({method:'eth_accounts'})),
+        new Promise(resolve => { timer = setTimeout(() => resolve([]), 1000); }),
+      ]);
+      return Array.isArray(accounts) && accounts.length <= 32 && normalizeAddress(firstProviderAccount(accounts)) === normalizeAddress(address) ? entry : null;
+    } catch { return null; } finally { clearTimeout(timer); }
+  }));
+  const matches = results.filter(Boolean);
+  const selected = matches.find(entry => entry.rdns === METAMASK_RDNS) || matches[0];
+  if (!selected) throw new Error("Home cannot confirm access to the account this request needs in your wallet.");
+  return selected;
+}
+
+async function performConnectorEffect(connectorId, connectorToken, action, context) {
+  if (connectorId === METAMASK_CONNECTOR_ID && action.kind === "check-access") {
+    const selected = await walletForAccount(action.linkedAddress);
+    ensureWalletPresent(selected);
+    return Object.freeze({status:"available"});
+  }
   if (connectorId === METAMASK_CONNECTOR_ID && action.kind === "link") {
-    return linkEvmWallet(connectorToken);
+    return linkEvmWallet(connectorToken, action.walletChoiceId ?? null, context);
   }
   if (connectorId === UNISAT_CONNECTOR_ID && action.kind === "link") {
     return linkBitcoinWallet(connectorToken);
   }
   if (action.kind === "approve") {
-    return completeApproval(connectorId, connectorToken, action.approvalRequestId);
+    return completeApproval(connectorId, connectorToken, action.approvalRequestId, action.linkedAddress);
   }
   throw new Error("Unsupported wallet request.");
 }
 
-async function linkEvmWallet(connectorToken) {
-  const provider = selectMetaMaskCompatibleProvider();
+export async function connectInventoryWallet(entry, context, current) {
+  if (!current() || !entry.sign_in || entry.accounts.length
+    || context.targetId !== entry.sign_in.connector || context.walletEffectState.inFlight) {
+    throw new Error('This wallet connection changed. Try again.');
+  }
+  context.walletEffectState.inFlight = true;
+  try {
+    if (entry.sign_in.connector === 'wallet-metamask') return await linkEvmWallet(context.homeToken, null, context, {entry, current});
+    if (entry.sign_in.connector === 'wallet-unisat') return await linkBitcoinWallet(context.homeToken, {entry, current});
+    throw new Error('Open WalletConnect to connect this wallet for apps.');
+  } finally {context.walletEffectState.inFlight = false;}
+}
+
+async function linkEvmWallet(connectorToken, walletChoiceId, context, expected) {
+  const selected = selectMetaMaskCompatibleProvider(context, walletChoiceId);
+  ensureWalletPresent(selected);
+  const provider = selected.provider;
+  observeWalletProvider(provider, METAMASK_CONNECTOR_ID);
   const accounts = await provider.request({ method: "eth_requestAccounts" });
   const address = requireEvmAddress(firstProviderAccount(accounts));
   const chainId = requireEvmChainId(await provider.request({ method: "eth_chainId" }));
+  if (expected && (!expected.current() || address.toLowerCase() !== expected.entry.address.toLowerCase()
+    || `eip155:${chainId}` !== expected.entry.chain_namespace)) throw new Error('Select this wallet address and network, then try again.');
   const challengeResult = await runtimePost(
     "/api/apps/home/wallet-connector/evm/link/challenge",
     connectorBody(METAMASK_CONNECTOR_ID, connectorToken, {
@@ -187,10 +318,12 @@ async function linkEvmWallet(connectorToken) {
   const challenge = requireEvmChallenge(challengeResult);
   const signer = requireEvmAddress(await currentEvmAccount(provider));
   ensureSameAddress(signer, address, "Wallet account changed before signing.");
+  ensureWalletPresent(selected);
   const signature = requireProviderResult(await provider.request({
     method: "personal_sign",
     params: [challenge.message, signer],
   }), 16 * 1024, "Wallet returned an invalid signature.");
+  if (expected && !expected.current()) throw new Error('Connection cancelled.');
   const verified = await runtimePost(
     "/api/apps/home/wallet-connector/evm/link/verify",
     connectorBody(METAMASK_CONNECTOR_ID, connectorToken, {
@@ -199,12 +332,16 @@ async function linkEvmWallet(connectorToken) {
     }),
   );
   requireRuntimeCompletion(verified, "evm_link_complete", METAMASK_CONNECTOR_ID, "linked");
-  return Object.freeze({ status: "linked" });
+  const wallet = walletDisplayForEntry(selected, address);
+  return Object.freeze({ status: "linked", ...(wallet ? { wallet } : {}) });
 }
 
-async function linkBitcoinWallet(connectorToken) {
+async function linkBitcoinWallet(connectorToken, expected) {
   const provider = requireUniSatProvider();
+  observeWalletProvider(provider, UNISAT_CONNECTOR_ID);
   const account = await requestUniSatAccount(provider);
+  if (expected && (!expected.current() || account.address !== expected.entry.address
+    || expected.entry.chain_namespace !== 'bip122:000000000019d6689c085ae165831e93')) throw new Error('Select this wallet address and network, then try again.');
   const challengeResult = await runtimePost(
     "/api/apps/home/wallet-connector/bitcoin/link/challenge",
     connectorBody(UNISAT_CONNECTOR_ID, connectorToken, {
@@ -216,6 +353,7 @@ async function linkBitcoinWallet(connectorToken) {
   const signer = await currentUniSatAccount(provider);
   ensureSameAddress(signer.address, account.address, "UniSat account changed before signing.");
   const proof = await signBitcoinMessage(provider, signer, challenge.message, challenge.proof_type);
+  if (expected && !expected.current()) throw new Error('Connection cancelled.');
   const verified = await runtimePost(
     "/api/apps/home/wallet-connector/bitcoin/link/verify",
     connectorBody(UNISAT_CONNECTOR_ID, connectorToken, {
@@ -229,10 +367,13 @@ async function linkBitcoinWallet(connectorToken) {
   return Object.freeze({ status: "linked" });
 }
 
-async function completeApproval(connectorId, connectorToken, approvalRequestId) {
+async function completeApproval(connectorId, connectorToken, approvalRequestId, linkedAddress) {
+  const selected = connectorId === METAMASK_CONNECTOR_ID ? await walletForAccount(linkedAddress) : null;
+  if (selected) ensureWalletPresent(selected);
   const provider = connectorId === METAMASK_CONNECTOR_ID
-    ? selectMetaMaskCompatibleProvider()
+    ? selected.provider
     : requireUniSatProvider();
+  observeWalletProvider(provider, connectorId);
   const encodedRequestId = encodeURIComponent(approvalRequestId);
   const response = await runtimePost(
     `/api/apps/home/wallet-connector/approvals/${encodedRequestId}/handoff`,
@@ -243,15 +384,23 @@ async function completeApproval(connectorId, connectorToken, approvalRequestId) 
     connectorId,
     approvalRequestId,
   );
-  if (connectorId === METAMASK_CONNECTOR_ID) {
-    return completeEvmApproval(provider, connectorToken, handoff, evmChains);
+  try {
+    if (connectorId === METAMASK_CONNECTOR_ID) {
+      return await completeEvmApproval(provider, connectorToken, handoff, evmChains, selected);
+    }
+    return await completeBitcoinApproval(provider, connectorToken, handoff);
+  } catch (error) {
+    if (Number(error?.code) === 4001) {
+      await runtimePost(`/api/apps/home/wallet-connector/approvals/${encodedRequestId}/complete`,
+        connectorBody(connectorId, connectorToken, {payload_hash:handoff.payload_hash,signer:handoff.signer,declined:true}));
+    }
+    throw error;
   }
-  return completeBitcoinApproval(provider, connectorToken, handoff);
 }
 
-async function completeEvmApproval(provider, connectorToken, handoff, evmChains) {
+async function completeEvmApproval(provider, connectorToken, handoff, evmChains, selected = null) {
   const signer = requireEvmAddress(await currentEvmAccount(provider));
-  ensureSameAddress(signer, handoff.signer, "Switch to the linked account before approving.");
+  ensureSameAddress(signer, handoff.signer, "Switch to the connected account before approving.");
   const path = `/api/apps/home/wallet-connector/approvals/${encodeURIComponent(handoff.request_id)}/complete`;
   if (handoff.intent === "transaction_intent") {
     await ensureProviderChain(provider, handoff.transaction.chainId, evmChains);
@@ -259,19 +408,21 @@ async function completeEvmApproval(provider, connectorToken, handoff, evmChains)
     ensureSameAddress(
       currentSigner,
       handoff.signer,
-      "Switch to the linked account before approving.",
+      "Switch to the connected account before approving.",
     );
     const transactionHash = requireProviderResult(await provider.request({
       method: "eth_sendTransaction",
       params: [handoff.transaction],
-    }), 512, "Wallet returned an invalid transaction hash.");
+    }), 66, "Wallet returned an invalid transaction hash.");
+    if (!/^0x[0-9a-fA-F]{64}$/.test(transactionHash)) throw new Error('Wallet returned an invalid transaction hash. Check your wallet before sending again.');
     const completed = await runtimePost(path, connectorBody(METAMASK_CONNECTOR_ID, connectorToken, {
       payload_hash: handoff.payload_hash,
       signer: currentSigner,
       transaction_hash: transactionHash,
     }));
     requireApprovalCompletion(completed, METAMASK_CONNECTOR_ID, handoff.request_id);
-    return Object.freeze({ status: "completed", effect: "transaction" });
+    const wallet = walletDisplayForEntry(selected, currentSigner);
+    return Object.freeze({ status: "completed", effect: "transaction", ...(wallet ? { wallet } : {}) });
   }
   const method = handoff.intent === "browser_typed_data_sign"
     ? "eth_signTypedData_v4"
@@ -288,7 +439,8 @@ async function completeEvmApproval(provider, connectorToken, handoff, evmChains)
     signer,
   }));
   requireApprovalCompletion(completed, METAMASK_CONNECTOR_ID, handoff.request_id);
-  return Object.freeze({ status: "completed", effect: "signature" });
+  const wallet = walletDisplayForEntry(selected, signer);
+  return Object.freeze({ status: "completed", effect: "signature", ...(wallet ? { wallet } : {}) });
 }
 
 async function completeBitcoinApproval(provider, connectorToken, handoff) {
@@ -296,7 +448,7 @@ async function completeBitcoinApproval(provider, connectorToken, handoff) {
   ensureSameAddress(
     account.address,
     handoff.signer,
-    "Switch to the linked Bitcoin account before signing.",
+    "Switch to the connected Bitcoin account before signing.",
   );
   const proof = await signBitcoinMessage(
     provider,
@@ -336,6 +488,10 @@ async function ensureProviderChain(provider, chainId, chains) {
       method: "wallet_addEthereumChain",
       params: [chain],
     });
+    // EIP-3085 adds a network; the wallet may keep its previous selection.
+    if (normalizeChainId(await provider.request({method:"eth_chainId"})) !== target) {
+      await provider.request({method:"wallet_switchEthereumChain",params:[{chainId:target}]});
+    }
   }
   if (normalizeChainId(await provider.request({ method: "eth_chainId" })) !== target) {
     throw new Error("Wallet did not switch to the Runtime-selected chain.");
@@ -678,16 +834,34 @@ async function runtimePost(url, body) {
   });
 }
 
+function validWalletChoiceId(value) {
+  return typeof value === "string" && WALLET_CHOICE_ID_PATTERN.test(value);
+}
+
 function validAction(action) {
   if (!action || typeof action !== "object" || Array.isArray(action)) {
     return false;
   }
   if (action.kind === "link") {
-    return hasExactKeys(action, ["kind"]);
+    if (hasExactKeys(action, ["kind"])) {
+      return true;
+    }
+    return hasExactKeys(action, ["kind", "walletChoiceId"]) && validWalletChoiceId(action.walletChoiceId);
   }
-  return action.kind === "approve"
-    && hasExactKeys(action, ["kind", "approvalRequestId"])
-    && validApprovalRequestId(action.approvalRequestId);
+  if (action.kind === "check-access") {
+    return hasExactKeys(action, ["kind", "linkedAddress"])
+      && /^0x[0-9a-fA-F]{40}$/.test(action.linkedAddress);
+  }
+  if (action.kind === "approve") {
+    if (hasExactKeys(action, ["kind", "approvalRequestId"])
+      && validApprovalRequestId(action.approvalRequestId)) {
+      return true;
+    }
+    return hasExactKeys(action, ["kind", "approvalRequestId", "linkedAddress"])
+      && validApprovalRequestId(action.approvalRequestId)
+      && /^0x[0-9a-fA-F]{40}$/.test(action.linkedAddress);
+  }
+  return false;
 }
 
 function validRequestId(value) {
@@ -769,7 +943,24 @@ function readText(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
-function replyToConnector(event, requestId, connectorId, result, error = "") {
+function reduceWalletChoiceForWire(choice) {
+  if (!choice || typeof choice !== "object" || !validWalletChoiceId(choice.id)) {
+    return null;
+  }
+  const name = boundedWalletName(choice.name);
+  if (!name) {
+    return null;
+  }
+  const icon = choice.icon === null || choice.icon === undefined
+    ? null
+    : boundedWalletIcon(choice.icon);
+  if (choice.icon && icon === null) {
+    return null;
+  }
+  return { id: choice.id, name, icon: icon ?? null };
+}
+
+function replyToConnector(event, requestId, connectorId, result, error = "", walletChoices = null) {
   if (!event.source || !validRequestId(requestId) || !CONNECTOR_IDS.has(connectorId)) {
     return;
   }
@@ -790,5 +981,23 @@ function replyToConnector(event, requestId, connectorId, result, error = "") {
         connectorId,
         result,
       };
+  if (error && Array.isArray(walletChoices) && walletChoices.length > 0 && walletChoices.length <= 32) {
+    const reduced = walletChoices.map(reduceWalletChoiceForWire).filter(Boolean);
+    if (reduced.length > 0) {
+      payload.walletChoices = reduced;
+    }
+  }
   event.source.postMessage(payload, OPAQUE_FRAME_TARGET);
+}
+
+// Sign-in uses the same bounded browser-wallet discovery as payment linking.
+// The caller retains the selected provider for one ceremony only.
+export function signinBrowserWallets() {
+  const entries = discoverWallets();
+  if (entries.length) return entries;
+  const legacy = window.ethereum;
+  if (!legacy || typeof legacy.request !== 'function') return [];
+  // Older extensions expose one selected EIP-1193 provider without names.
+  // EIP-6963 above supplies the explicit choice when several wallets are present.
+  return [{provider:legacy, name:legacy.isMetaMask ? 'MetaMask' : 'Browser wallet', uuid:'legacy'}];
 }

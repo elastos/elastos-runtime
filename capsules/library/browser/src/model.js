@@ -1,3 +1,4 @@
+import { formatBytes } from "../byte-format.js?v=download-progress-20261112";
 export function escapeHtml(value) {
   return String(value || "")
     .replace(/&/g, "&amp;")
@@ -246,8 +247,21 @@ export function canPreviewObject(object) {
   return !!previewKind(object);
 }
 
-export function isRuntimeCustodyProtectableVideo(object) {
+// A type the publish side cannot place. It refuses these before any listing
+// work rather than sealing something no viewer could ever open, so Library
+// must not offer the action for them either.
+const UNPLACEABLE_PROTECTED_CONTENT_MIME = "application/octet-stream";
+
+// Which protected item a file becomes once it is listed: "media" is the
+// transcoded audio/video rendition, "object" is everything else.
+export function protectedContentKindFor(mime) {
+  const value = String(mime || "");
+  return value.startsWith("video/") || value.startsWith("audio/") ? "media" : "object";
+}
+
+export function isRuntimeCustodyProtectable(object) {
   const capabilities = Array.isArray(object?.capabilities) ? object.capabilities : null;
+  const mime = String(object?.mime || "");
   return !!(
     object &&
     !isDirectory(object) &&
@@ -256,10 +270,28 @@ export function isRuntimeCustodyProtectableVideo(object) {
     !object.published &&
     !object?.metadata?.readonly &&
     !object?.metadata?.protected_content &&
-    String(object.mime || "").startsWith("video/") &&
+    mime !== "" &&
+    mime !== UNPLACEABLE_PROTECTED_CONTENT_MIME &&
     capabilities?.includes("publish") &&
     capabilities.includes("protect")
   );
+}
+
+// A minted item is a `.ddrm` capsule, so its own mime says "application/json"
+// and tells us nothing about what it protects. The gateway records the asset's
+// real mime on the protected-content identity; prefer that, and fall back to
+// the object's own mime for anything published before capsules existed.
+export function assetMimeForProtectedContent(object) {
+  const recorded = object?.metadata?.protected_content?.asset_mime;
+  return typeof recorded === "string" && recorded.trim() !== ""
+    ? recorded
+    : String(object?.mime || "");
+}
+
+export function viewerForProtectedContent(object) {
+  return protectedContentKindFor(assetMimeForProtectedContent(object)) === "media"
+    ? "elacity-player"
+    : "elacity-reader";
 }
 
 const MAX_UINT256 = (1n << 256n) - 1n;
@@ -315,19 +347,6 @@ function isArchiveName(name) {
   ].some((extension) => name.endsWith(extension));
 }
 
-export function formatBytes(bytes) {
-  const value = Number(bytes || 0);
-  if (!value) return "-";
-  const units = ["B", "KB", "MB", "GB"];
-  let size = value;
-  let unit = 0;
-  while (size >= 1024 && unit < units.length - 1) {
-    size /= 1024;
-    unit += 1;
-  }
-  return `${size.toFixed(size >= 10 || unit === 0 ? 0 : 1)} ${units[unit]}`;
-}
-
 export function formatTime(timestamp) {
   const value = Number(timestamp || 0);
   if (!value) return "-";
@@ -359,3 +378,5 @@ export function base64ToBlob(data, mime) {
   }
   return new Blob([bytes], { type: mime || "application/octet-stream" });
 }
+
+export { formatBytes };

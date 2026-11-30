@@ -1,3 +1,4 @@
+import { formatBytes } from "./byte-format.js?v=download-progress-20261112";
 /* Agent composer — the pill Home's Shelf hands over to.
    UI ≠ authority (Principle 16): the composer never mints grants or Carrier
    authority. Home GUI owns the Shelf morph and the place; this module owns
@@ -329,10 +330,10 @@ function renderComposerAttachments() {
           : file.kind === "text"
             ? "Text"
             : file.text
-              ? `text · ${Math.max(1, Math.round(String(file.text).length / 1024))} KB`
+              ? `Text · ${formatBytes(new TextEncoder().encode(String(file.text)).length)}`
               : file.uri
                 ? "desktop · reference"
-                : `${Math.max(1, Math.round((file.size || 0) / 1024))} KB`;
+                : `${formatBytes(file.size)}`;
     main.querySelector(".agent-attach-chip-meta").textContent = meta;
     const remove = document.createElement("button");
     remove.type = "button";
@@ -444,10 +445,20 @@ export function openAttachPicker() {
     openDeviceFilePicker();
     return;
   }
-  menu.hidden = !menu.hidden;
   if (!menu.hidden) {
-    hostRenderDesktopAttachOptions?.(menu);
+    closeAttachMenu();
+    return;
   }
+  // The composer faces clip their contents during the Shelf transition.
+  // Keep this viewport menu outside those faces so every item receives clicks.
+  document.body.append(menu);
+  hostRenderDesktopAttachOptions?.(menu);
+  menu.hidden = false;
+  const anchor = document.querySelector(".agent-composer").getBoundingClientRect();
+  menu.style.maxHeight = `${Math.max(80, window.innerHeight - 24)}px`;
+  const bounds = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(12, Math.min(anchor.left, window.innerWidth - bounds.width - 12))}px`;
+  menu.style.top = `${Math.max(12, Math.min(anchor.top - bounds.height - 8, window.innerHeight - bounds.height - 12))}px`;
 }
 
 /** Filled by harness bind — lists Desktop objects into the attach menu. */
@@ -788,6 +799,16 @@ export function bindAgentShelf() {
     },
     dismiss: () => closePasteEditor(),
   });
+
+  registerEscapeHandler("agent-attach-menu", {
+    priority: 90,
+    isActive: () => Boolean(attachMenuEl() && !attachMenuEl().hidden),
+    dismiss: () => {
+      closeAttachMenu();
+      document.querySelector("#agent-attach-btn")?.focus();
+    },
+  });
+  window.addEventListener("resize", closeAttachMenu);
 
   registerEscapeHandler("agent-shelf", {
     priority: 75,

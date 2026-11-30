@@ -7,7 +7,7 @@
 # driver's own --help output and (for the dirty-tree gate) one transient,
 # immediately-removed untracked file under the repo root. Follows the
 # scripts/ smoke harness idiom in
-# scripts/protected-content-provider-contract-smoke.sh (mktemp -d +
+# the retired provisional provider-contract smoke (mktemp -d +
 # trap-guarded cleanup, plain PASS/FAIL lines, exit non-zero on the first
 # failed assertion).
 set -euo pipefail
@@ -315,7 +315,7 @@ wallet_call_rc=$?
 set -e
 { [ "$wallet_call_rc" -eq 0 ] && grep -q "WALLET_CALL_OK" <<<"$wallet_call_out"; } \
     || fail_smoke "wallet_call's empty-body curl-arg path failed under $SMOKE_BASH (bash-3.2 unbound-array regression?): $wallet_call_out"
-pass "wallet_call's empty-body curl-arg path is bash-3.2 set -u safe ($SMOKE_BASH: $("$SMOKE_BASH" --version | head -1))"
+pass "wallet_call's empty-body curl-arg path is bash-3.2 set -u safe ($SMOKE_BASH: $("$SMOKE_BASH" --version | sed -n 1p))"
 
 # --- 7. record_transcript redacts secrets ---------------------------------
 #

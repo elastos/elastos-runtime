@@ -111,15 +111,17 @@ try {
           body = {schema:'elastos.full-recovery-bundle/v1', included:{people_identity:true}, bundle:{items:[]}};
         } else if (url.pathname === "/api/apps/home/active-shell") body = {active:'home-gui', candidates:[]};
         else if (url.pathname === "/api/auth/passkeys") body = {passkeys:[]};
+        else if (url.pathname === '/api/apps/wallet/wallet/inventory') body = {schema:'elastos.wallet.inventory/v1',principal_id:'person:local:system-smoke',entries:[]};
+        else if (url.pathname === "/api/auth/wallet-methods") body = {principal_id:"person:local:system-smoke", methods:[]};
         else if (url.pathname === "/api/capsules/catalog") body = {capsules:[]};
         else if (url.pathname === "/api/capsules/interfaces") body = {interfaces:[]};
         else if (url.pathname === "/api/provider/chain/networks") body = {status:'ok', data:{networks:[]}};
-        else if (url.pathname === "/api/apps/system/ai-provider") body = {connections:[]};
+        else if (url.pathname === "/api/apps/system/ai-provider") body = {can_change:true,connections:[]};
         else if (url.pathname === "/api/apps/browser/internet") body = {status:'off'};
         // An unconfigured Home: gateway_home_system.rs system_community_membership_summary
         // and gateway_collaboration_presence.rs community_presence_response.
         else if (url.pathname === "/api/apps/system/community") body = {schema:'elastos.community-membership/v1',
-          configured:false, joined:false, detail:'Community is not configured on this Home.'};
+          configured:false, joined:false, detail:'Community is unavailable on this Home.'};
         else if (url.pathname === "/api/apps/system/community/presence") body = {schema:'elastos.community-presence/v1',
           configured:false, joined:false, community_presence:null};
         else throw Error(`unexpected fixture API: ${url.pathname}`);

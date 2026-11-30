@@ -20,20 +20,34 @@ impl WalletProvider {
     ) -> Option<Response> {
         match &wallet_request.operation {
             WalletProviderOperationV2::RequestApproval { .. } => {
-                let existing = self
+                let mut matching_requests = self
                     .store
                     .approval_requests
                     .iter()
-                    .find(|request| request.request_id == wallet_request.request_id)?;
+                    .filter(|request| request.request_id == wallet_request.request_id);
+                let existing = matching_requests.next()?;
+                if matching_requests.next().is_some() {
+                    return Some(Response::error(
+                        "approval_identity_conflict",
+                        "Wallet approval identity names multiple stored requests",
+                    ));
+                }
                 let authority_binding = wallet_authority_binding(&wallet_request.authority);
+                // Who is asking, and on whose authority, can never differ --
+                // that is substitution, and no state of the existing request
+                // excuses it.
                 if existing.principal_id != wallet_request.authority.principal_id
-                    || existing.wallet_request_sha256 != wallet_request.request_sha256
                     || existing.authority_binding != authority_binding
                 {
                     return Some(Response::error(
                         "approval_identity_conflict",
                         "Wallet approval identity was reused with substituted semantics or authority",
                     ));
+                }
+                if existing.wallet_request_sha256 != wallet_request.request_sha256 {
+                    // Creation checks that this is an unanswered, expiry-only
+                    // renewal before replacing the existing record.
+                    return None;
                 }
                 Some(Response::ok(json!({
                     "approval_request": existing,
@@ -164,6 +178,40 @@ impl WalletProvider {
             return response;
         }
         let now = now_ts();
+        if let Some(existing) = self
+            .store
+            .approval_requests
+            .iter()
+            .find(|request| request.request_id == input.request_id)
+        {
+            // A stale card names only this id. Keep every approved field bound
+            // to it; an unanswered prompt may renew only its expiry.
+            let unanswered = existing.approved_at.is_none()
+                && existing.completed_at.is_none()
+                && existing.signature_receipt.is_none()
+                && existing.signed_result.is_none()
+                && existing.validated_chain_outcome.is_none()
+                && existing.rejection_reason.is_none()
+                && existing.wallet_outcome.is_none();
+            let lapsed = matches!(
+                existing.status,
+                ApprovalStatus::Pending | ApprovalStatus::Expired
+            ) && existing.expires_at <= now;
+            let same_request = existing.principal_id == input.principal_id
+                && existing.authority_binding == input.authority_binding
+                && existing.account_id == input.account_id
+                && existing.chain_namespace == input.chain_namespace
+                && existing.intent == input.intent
+                && existing.resource == input.resource
+                && existing.reason == input.reason
+                && existing.payload == input.payload;
+            if !unanswered || !lapsed || !same_request {
+                return Response::error(
+                    "approval_identity_conflict",
+                    "Wallet approval identity was reused with substituted semantics or authority",
+                );
+            }
+        }
         if let Err(err) = input.validate(now) {
             return Response::error("invalid_request", err);
         }
@@ -193,17 +241,29 @@ impl WalletProvider {
             );
         }
         if input.intent == "transaction_intent" {
-            if let Err(err) = validate_eip155_transaction_intent_payload(&input.payload, &account) {
+            if let Err(err) = validate_eip155_transaction_intent_payload(&input.payload, &account)
+                .and_then(|()| {
+                    validate_transaction_intent_chain(&input.payload, &input.chain_namespace)
+                })
+            {
                 return Response::error("invalid_transaction_intent", err);
             }
         }
         if input.intent == "browser_personal_sign" {
-            if let Err(err) = validate_browser_personal_sign_payload(&input.payload, &account) {
+            if let Err(err) = validate_browser_personal_sign_payload(&input.payload, &account)
+                .and_then(|()| {
+                    validate_browser_signature_chain(&input.payload, &input.chain_namespace)
+                })
+            {
                 return Response::error("invalid_browser_personal_sign", err);
             }
         }
         if input.intent == "browser_typed_data_sign" {
-            if let Err(err) = validate_browser_typed_data_sign_payload(&input.payload, &account) {
+            if let Err(err) = validate_browser_typed_data_sign_payload(&input.payload, &account)
+                .and_then(|()| {
+                    validate_browser_signature_chain(&input.payload, &input.chain_namespace)
+                })
+            {
                 return Response::error("invalid_browser_typed_data_sign", err);
             }
         }
@@ -259,6 +319,12 @@ impl WalletProvider {
             );
         }
 
+        // Renewal was checked before pruning. Keep one record for this id so
+        // Runtime's exact-effect lookup can recover the unanswered retry.
+        self.store
+            .approval_requests
+            .retain(|existing| existing.request_id != input.request_id);
+
         let request = WalletApprovalRequest {
             schema: "elastos.wallet.approval_request/v1".to_string(),
             request_id: input.request_id,
@@ -266,6 +332,7 @@ impl WalletProvider {
             authority_binding: input.authority_binding,
             kind: "signature".to_string(),
             status: ApprovalStatus::Pending,
+            wallet_outcome: None,
             principal_id: input.principal_id,
             account_id: account.account_id,
             proof_binding_id: account.proof_binding_id,
@@ -345,6 +412,7 @@ impl WalletProvider {
     pub(super) fn approval_requests(
         &mut self,
         principal_id: &str,
+        session_id: &str,
         include_resolved: bool,
     ) -> Response {
         if let Err(response) = self.ensure_initialized() {
@@ -359,6 +427,10 @@ impl WalletProvider {
             .approval_requests
             .iter()
             .filter(|request| request.principal_id == principal_id)
+            .filter(|request| {
+                request.status != ApprovalStatus::Pending
+                    || (!request.session_id.is_empty() && request.session_id == session_id)
+            })
             .filter(|request| include_resolved || request.status == ApprovalStatus::Pending)
             .collect::<Vec<_>>();
         Response::ok(json!({ "approval_requests": requests }))
@@ -397,7 +469,14 @@ impl WalletProvider {
         }) else {
             return Response::error("not_found", "wallet approval request not found");
         };
-        if request.session_id != session_id {
+        let approved_connector_transaction = request.status == ApprovalStatus::Approved
+            && request.intent == "transaction_intent"
+            && request.connector_id.as_deref() == Some("wallet-walletconnect");
+        // Dismissal grants no signing authority. The request's person may clear
+        // an approved external send from an owner surface after signing in again.
+        let owner_dismissal =
+            approved_connector_transaction && matches!(actor, "wallet" | "system" | "inbox");
+        if request.session_id != session_id && !owner_dismissal {
             return Response::error(
                 "invalid_request",
                 "wallet approval request belongs to a different Runtime session",
@@ -409,12 +488,26 @@ impl WalletProvider {
                 "wallet approval request belongs to a different connector",
             );
         }
-        if request.status != ApprovalStatus::Pending {
-            return Response::error("invalid_request", "wallet approval request is not pending");
+        let wallet_decline = request.status == ApprovalStatus::Approved
+            && actor.starts_with("wallet-")
+            && request.connector_id.as_deref() == Some(actor)
+            && reason == "Declined by wallet";
+        if request.status != ApprovalStatus::Pending && !owner_dismissal && !wallet_decline {
+            return Response::error(
+                "invalid_request",
+                "wallet approval request cannot be rejected",
+            );
         }
         request.status = ApprovalStatus::Rejected;
+        if wallet_decline {
+            request.wallet_outcome = Some(WalletOutcome::Declined);
+        }
         request.resolved_at = Some(now);
-        request.rejection_reason = Some(reason.trim().to_string());
+        request.rejection_reason = Some(if owner_dismissal {
+            elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON.to_string()
+        } else {
+            reason.trim().to_string()
+        });
         let request = request.clone();
         if let Err(err) = self.save() {
             return Response::error("storage_error", err);
@@ -583,7 +676,18 @@ impl WalletProvider {
             if request.status == ApprovalStatus::Expired {
                 return Response::error("invalid_request", "wallet approval request expired");
             }
-            if request.status != ApprovalStatus::Approved {
+            let late_transaction_receipt = request.status == ApprovalStatus::Rejected
+                && request.wallet_outcome.is_none()
+                && request.rejection_reason.as_deref()
+                    == Some(elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON)
+                && request.approved_at.is_some()
+                && request.intent == "transaction_intent"
+                && request.connector_id.as_deref() == Some("wallet-walletconnect")
+                && request.signed_result.is_none()
+                && request.expires_at.saturating_add(
+                    elastos_wallet_contract::WALLETCONNECT_TRANSACTION_COMPLETION_GRACE_SECS,
+                ) > now;
+            if request.status != ApprovalStatus::Approved && !late_transaction_receipt {
                 return Response::error(
                     "invalid_request",
                     "wallet approval request must be approved before completion",
@@ -645,6 +749,9 @@ impl WalletProvider {
                 return Response::error("invalid_request", err);
             }
             let account = LinkedAccount {
+                provider_id: None,
+                wallet_display_name: None,
+                wallet_mark: None,
                 account_id: request_snapshot.account_id.clone(),
                 principal_id: request_snapshot.principal_id.clone(),
                 proof_binding_id: request_snapshot.proof_binding_id.clone(),
@@ -705,7 +812,7 @@ impl WalletProvider {
             }) else {
                 return Response::error("not_found", "active linked account not found");
             };
-            let (rights_request, canonical_bytes) =
+            let (rights_request, _canonical_bytes) =
                 match protected_content_rights_request_from_payload(&request_snapshot.payload) {
                     Ok(value) => value,
                     Err(err) => return Response::error("invalid_request", err),
@@ -715,7 +822,18 @@ impl WalletProvider {
             {
                 return Response::error("invalid_request", err);
             }
-            let hash = ethereum_signed_message_hash(&canonical_bytes);
+            // Recovered against the same message the wallet was shown, taken
+            // from the one definition in the contracts crate rather than
+            // hashed here, so producer and verifier cannot drift apart.
+            let hash = match rights_request.signing_hash() {
+                Ok(hash) => hash,
+                Err(err) => {
+                    return Response::error(
+                        "invalid_request",
+                        format!("rights request has no signing hash: {err:?}"),
+                    )
+                }
+            };
             let recovered = match recover_evm_address_from_hash(&hash, signature) {
                 Ok(recovered) => recovered,
                 Err(err) => return Response::error("invalid_signature", err),
@@ -729,9 +847,9 @@ impl WalletProvider {
                 Err(err) => return Response::error("invalid_signature", err),
             };
             let signed_request =
-                match WalletSignedRightsRequestV1::new(rights_request, canonical_signature) {
+                match wallet_signed_rights_request(rights_request, canonical_signature) {
                     Ok(value) => value,
-                    Err(err) => return Response::error("invalid_signature", err.to_string()),
+                    Err(err) => return Response::error("invalid_signature", err),
                 };
             let signed_request_hex = match signed_request.canonical_bytes() {
                 Ok(bytes) => hex::encode(bytes),
@@ -811,8 +929,11 @@ impl WalletProvider {
             completed_at: now,
         };
         let request = &mut self.store.approval_requests[request_index];
-        request.status = ApprovalStatus::Completed;
-        request.resolved_at = Some(now);
+        // A late phone receipt records the send while preserving the owner's dismissal.
+        if request.status != ApprovalStatus::Rejected {
+            request.status = ApprovalStatus::Completed;
+            request.resolved_at = Some(now);
+        }
         request.completed_at = Some(now);
         request.signature_receipt = Some(receipt.clone());
         request.signed_result = signed_result;
@@ -882,8 +1003,16 @@ impl WalletProvider {
                 "approved request requires an external wallet signature handoff",
             );
         }
+        // One EVM key is one address on every EVM chain, so an EVM account
+        // signs for any EVM chain it was approved on. Every other namespace
+        // signs only on its own.
+        if !chain_namespaces_compatible(&account.chain_namespace, &request.chain_namespace) {
+            return Response::error(
+                "signing_error",
+                "This account cannot sign on the requested network.",
+            );
+        }
         if request.proof_binding_id != account.proof_binding_id
-            || request.chain_namespace != account.chain_namespace
             || request.address != account.address
             || request.proof_type != account.proof_type
             || request.connector_id != account.connector_id
@@ -894,17 +1023,28 @@ impl WalletProvider {
             );
         }
         if request.intent == "browser_personal_sign" {
-            if let Err(err) = validate_browser_personal_sign_payload(&request.payload, account) {
+            if let Err(err) = validate_browser_personal_sign_payload(&request.payload, account)
+                .and_then(|()| {
+                    validate_browser_signature_chain(&request.payload, &request.chain_namespace)
+                })
+            {
                 return Response::error("invalid_browser_personal_sign", err);
             }
         }
         if request.intent == "browser_typed_data_sign" {
-            if let Err(err) = validate_browser_typed_data_sign_payload(&request.payload, account) {
+            if let Err(err) = validate_browser_typed_data_sign_payload(&request.payload, account)
+                .and_then(|()| {
+                    validate_browser_signature_chain(&request.payload, &request.chain_namespace)
+                })
+            {
                 return Response::error("invalid_browser_typed_data_sign", err);
             }
         }
         if request.intent == "transaction_intent" {
             if let Err(err) = validate_eip155_transaction_intent_payload(&request.payload, account)
+                .and_then(|()| {
+                    validate_transaction_intent_chain(&request.payload, &request.chain_namespace)
+                })
             {
                 return Response::error("invalid_transaction_intent", err);
             }

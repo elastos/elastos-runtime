@@ -1,3 +1,8 @@
+import {handleWalletAppUse,retireWalletAppUse} from "./wallet-app-use-host.mjs";
+import {openWalletSigninEntry} from './wallet-signin-window.mjs?v=wallet-signin-2';
+import {selectConnectedWalletConnect} from './wallet-signin-connector.mjs?v=wallet-signin-2';
+import { handleWalletSigninRequest } from "./wallet-signin-host.mjs?v=wallet-signin-2";
+import { walletSigninApi } from "./wallet-signin-view.mjs?v=wallet-signin-2";
 import {
   activeShellRoot,
   activeShellFrame,
@@ -14,10 +19,12 @@ import {
   SYSTEM_APP_ID,
   homeActiveShellName,
   hasHomeAuthorityToken,
+  getHomeAuthorityToken,
   clearHomeAuthorityToken,
   shellState,
   fetchJson,
   createHomeBackgroundImageReader,
+  createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
 import {
@@ -29,10 +36,13 @@ import {
   requestPasskeyStepUp,
   profileReadinessActionTarget,
   showHomeUnlock,
+  manageWalletSignin,
   signOutHome,
-} from "./shell-auth.js?v=home-wallpaper-20261030b";
+} from "./shell-auth.js?v=wallet-signin-2";
 import {
   handleHomeWalletConnectorEffect,
+  connectInventoryWallet,
+  notifyOpenWallets,
   WALLET_CONNECTOR_EFFECT_TYPE,
 } from "./home-wallet-connector-host.js?v=home-wallpaper-20261030b";
 import {
@@ -40,7 +50,7 @@ import {
   createHomeClipboardHost,
   createHomeClipboardPrompt,
   homeClipboardTargetSupported,
-} from "./home-clipboard-host.js?v=home-20261017a";
+} from "./home-clipboard-host.js?v=home-20261111a";
 import { loadOrCreateHomeBrowserContextId } from "./home-browser-context.js?v=home-20260805a";
 import {
   FORM_FACTOR_MESSAGE,
@@ -55,7 +65,10 @@ import {
   EXTERNAL_LINK_REQUEST_SCHEMA,
   HOME_OPEN_EXTERNAL_TYPE,
   MAX_EXTERNAL_LINK_LENGTH,
-} from "./home-external-link.js?v=home-links-20261101a";
+} from "./home-external-link.js?v=download-progress-20261112";
+
+// Home binds the permission return to the verified Browser frame that asked.
+let browserInternetRequester = null;
 
 const SUMMARY_REFRESH_DEBOUNCE_MS = 150;
 const SUMMARY_REFRESH_RETRY_MS = 700;
@@ -66,6 +79,9 @@ const HOME_EVENTS_RECONNECT_TIMEOUT_MS = 10_000;
 const HOME_EVENTS_POLL_TIMEOUT_MS = HOME_EVENTS_WAIT_MS + HOME_EVENTS_RECONNECT_TIMEOUT_MS;
 const HOME_EVENTS_STREAM_URL = "/api/apps/home/events/stream";
 const SESSION_REFRESH_MS = 10 * 60 * 1000;
+const SESSION_CHECK_MS = 10_000;
+let sessionCheckInFlight = null;
+let sessionCheckStartedAt = 0;
 const ACTIVE_SHELL_HINT_KEY = "elastos.home.active-shell-hint";
 const ACTIVE_SHELL_READY_TIMEOUT_MS = 5_000;
 const HOME_CLI_SHELL_ID = "home-cli";
@@ -83,6 +99,7 @@ const HOME_GUI_AUTHORIZED_ATTACHMENT_SCHEMA =
 const WALLET_CONNECTOR_TARGET_TITLES = Object.freeze({
   "wallet-metamask": "MetaMask",
   "wallet-unisat": "UniSat",
+  "wallet-walletconnect": "WalletConnect",
 });
 const WALLET_CONNECTOR_TARGETS = new Set(
   Object.keys(WALLET_CONNECTOR_TARGET_TITLES),
@@ -92,23 +109,26 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
   "home-agent": new Set(["marketplace", "system", "inbox"]),
   "archive-manager": new Set(["library"]),
   browser: new Set(["library", "inbox"]),
+  "wallet-walletconnect": new Set(["inbox"]),
   "chat-room": new Set(["library", "people", "inbox"]),
+  // META-PUBLIC A4: consent and Stop sharing live in Inbox.
+  creator: new Set(["library", "inbox"]),
   "gba-emulator": new Set(["library"]),
   "home-cli": "visible-target",
   "home-gui": "visible-target",
   inbox: "visible-target",
-  library: new Set(["archive-manager", "documents", "gba-emulator", "library"]),
+  library: new Set(["archive-manager", "documents", "elacity-player", "elacity-reader", "gba-emulator", "library"]),
   marketplace: "runtime-target",
   people: new Set(["chat-room", "inbox", "system"]),
   system: "visible-target",
-  "wallet": new Set(["wallet-metamask", "wallet-unisat"]),
+  "wallet": new Set(["wallet-metamask", "wallet-unisat", "wallet-walletconnect", "system"]),
 });
 const SHELL_MESSAGE_DELIVER_TARGET_SOURCES = Object.freeze({
   "chat-room": new Set(["documents"]),
   documents: new Set(["chat-room"]),
   library: new Set(["archive-manager", "browser", "chat-room"]),
 });
-const PASSKEY_STEP_UP_TARGETS = new Set(["inbox", SYSTEM_APP_ID, "wallet"]);
+const PASSKEY_STEP_UP_TARGETS = new Set(["custody", "inbox", SYSTEM_APP_ID, "wallet"]);
 const launchedAppContexts = new Map();
 // Archive is launchable but not in the Home summary, so the GUI may launch it
 // only for the exact open its owner app (Library) just asked for.
@@ -186,7 +206,12 @@ function clearActiveShellFrameSource() {
     return;
   }
   activeShellFrame.hidden = true;
-  activeShellFrame.src = "about:blank";
+  // Retire a live document once. An extra blank navigation on an empty frame
+  // can overtake the admitted route in WebKit and leave the shell unloaded.
+  const source = activeShellFrame.getAttribute("src");
+  if (source && source !== "about:blank") {
+    activeShellFrame.src = "about:blank";
+  }
   activeShellFrame.dataset.route = "";
 }
 
@@ -206,12 +231,29 @@ async function switchToHomeGuiAndOpenTarget(context, target, options = {}) {
 async function launchWalletConnectorFromTrustedSource(context, target) {
   if (
     context.kind !== "app-frame" ||
-    context.targetId !== "wallet" ||
+    !(context.targetId === "wallet" || context.targetId === "inbox" && target === "wallet-walletconnect") ||
     !WALLET_CONNECTOR_TARGETS.has(target)
   ) {
     throw new Error("Home denied the Wallet connector launch");
   }
+  return openSigninConnector(target);
+}
+
+async function openSigninConnector(target) {
+  if(target==='wallet') {
+    requireHomeGuiActive('open Wallet');
+    return openWalletSigninEntry({post:postToActiveShell,source:()=>activeShellFrame?.contentWindow,
+      desktopToken:()=>homeLaunchTokenFromRoute(activeShellFrame?.dataset.route||activeShellFrame?.getAttribute('src')||''),
+      context:token=>{const c=launchedAppContexts.get(token);return c?.expiresAt>Date.now()?c:null;}});
+  }
+  if(!WALLET_CONNECTOR_TARGETS.has(target))throw new Error("Unknown wallet connector");
   requireHomeGuiActive("launch Wallet connector");
+  const prior=[...launchedAppContexts.entries()].find(([,c])=>c.targetId===target&&c.source&&!c.source.closed&&c.expiresAt>Date.now());
+  if(prior) {
+    const [homeToken,context]=prior;
+    const focus=()=>postToActiveShell({type:'home:gui-command',command:'focus-window',homeToken});focus();
+    return {homeToken,source:context.source,isOpen:()=>currentSigninConnector({homeToken,source:context.source}),focus,close:()=>closeHomeGuiWindow(homeToken)};
+  }
   const launched = await launchHomeTarget(target);
   const descriptor = walletConnectorAttachmentDescriptor(target, launched);
   requireHomeGuiActive("attach Wallet connector");
@@ -222,6 +264,21 @@ async function launchWalletConnectorFromTrustedSource(context, target) {
   })) {
     throw new Error("Home GUI did not accept the Wallet connector attachment");
   }
+  const token=homeLaunchTokenFromRoute(launched.route);return {close:()=>closeHomeGuiWindow(token),isOpen:()=>launchedAppContexts.has(token),focus:()=>postToActiveShell({type:'home:gui-command',command:'focus-window',homeToken:token})};
+}
+
+async function signinConnectorWindow(connector='walletconnect') {
+  const target=`wallet-${connector}`;
+  const existing=()=>[...launchedAppContexts.entries()].find(([,c])=>c.targetId===target&&c.source&&!c.source.closed&&c.expiresAt>Date.now());
+  const prior=existing();
+  if(prior)postToActiveShell({type:'home:gui-command',command:'focus-window',homeToken:prior[0]});
+  const opened=!prior?await openSigninConnector(target):null;
+  const deadline=Date.now()+15000;
+  while(!existing()) {if(opened?.isOpen()===false)throw new Error('Wallet window closed');if(Date.now()>deadline)throw new Error('Wallet window did not open');await new Promise(resolve=>setTimeout(resolve,50));}
+  const [homeToken,context]=existing();return {homeToken,source:context.source,created:!prior,close:()=>opened?.close(),focus:()=>postToActiveShell({type:'home:gui-command',command:'focus-window',homeToken})};
+}
+function currentSigninConnector(context) {
+  const active=launchedAppContexts.get(context.homeToken);return active?.source===context.source&&active.expiresAt>Date.now()&&!context.source.closed;
 }
 
 function retireLaunchedAppContext(homeToken) {
@@ -534,7 +591,7 @@ async function showHostAuthGate(options = {}) {
   const unlockReady = showHomeUnlock(async (response, flow) => {
     await boot();
     if (flow?.enrollmentPurpose === "recover") return;
-    const profileActionTarget = profileReadinessActionTarget(response);
+    const profileActionTarget = profileReadinessActionTarget(response, flow);
     if (profileActionTarget) {
       await activateDesktopShell();
       const query = { settings: "security" };
@@ -553,7 +610,8 @@ async function showHostAuthGate(options = {}) {
   await unlockReady;
 }
 
-async function launchHomeTarget(target, query = {}) {
+async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}) {
+  const authorityCurrent = createHomeAuthorityCheck();
   const pickerOwner = target === "library" && query.pickerRequestId
     ? [...launchedAppContexts.values()].map((context) => context.pickerRequest)
       .find((record) => record?.id === query.pickerRequestId && currentLibraryPicker(record))
@@ -572,10 +630,11 @@ async function launchHomeTarget(target, query = {}) {
     ? createHomeBackgroundImageReader() : null;
   const launched = await fetchJson("/api/apps/home/launch", {
     method: "POST",
+    ...(renewHomeToken ? { headers: { "x-elastos-browser-renew-token": renewHomeToken } } : {}),
     body: JSON.stringify(body),
   });
   if (launched?.attach_kind === "iframe") {
-    rememberLaunchedAppContext(launched, readBackgroundImage);
+    rememberLaunchedAppContext(launched, readBackgroundImage, authorityCurrent);
     if (pickerOwner) {
       const token = homeLaunchTokenFromRoute(launched.route);
       if (!currentLibraryPicker(pickerOwner) || pickerOwner.pickerToken) {
@@ -663,7 +722,7 @@ function settleBrowserAuthorityRenewal(record, result) {
   }
   window.clearTimeout(record.timeout);
   pendingBrowserAuthorityRenewals.delete(record.requestId);
-  if (result.ok) {
+  if (result.ok && record.frameToken !== result.freshHomeToken) {
     retireLaunchedAppContext(record.frameToken);
   }
   postBrowserAuthorityRenewalResult(record, result);
@@ -810,9 +869,9 @@ function handleBrowserAuthorityRenewalResult(context, message) {
     message.reason !== "" ||
     !message.freshHomeToken ||
     message.freshHomeToken === record.oldHomeToken ||
-    oldContext?.targetId !== "browser" ||
-    oldContext.browserInstance !== record.browserInstance ||
-    oldContext.source !== record.source ||
+    (oldContext ? (oldContext.targetId !== "browser" ||
+      oldContext.browserInstance !== record.browserInstance || oldContext.source !== record.source)
+      : record.frameToken !== message.freshHomeToken || freshContext?.source !== record.source) ||
     freshContext?.targetId !== "browser" ||
     freshContext.browserInstance !== record.browserInstance
   ) {
@@ -910,11 +969,12 @@ async function deliverMessageToHomeGuiTargetFrame(target, payload, sender = null
     });
   }
   const contexts = [...launchedAppContexts.values()].reverse();
-  const context = contexts.find((candidate) => candidate.targetId === target && candidate.source);
+  const context = contexts.find((candidate) => candidate.targetId === target
+    && candidate.source && !candidate.source.closed);
   if (!context) {
     return false;
   }
-  context.source.postMessage(payload, context.origin);
+  context.source.postMessage(payload, OPAQUE_FRAME_TARGET);
   return true;
 }
 
@@ -970,7 +1030,7 @@ function replyToShellRequest(event, requestId, result, error = null) {
   }, OPAQUE_FRAME_TARGET);
 }
 
-function rememberLaunchedAppContext(launched, readBackgroundImage) {
+function rememberLaunchedAppContext(launched, readBackgroundImage, authorityCurrent) {
   const token = homeLaunchTokenFromRoute(launched?.route || "");
   if (!token || !launched?.target) {
     throw new Error("Runtime returned an incomplete isolated launch");
@@ -980,6 +1040,7 @@ function rememberLaunchedAppContext(launched, readBackgroundImage) {
   }
   launchedAppContexts.set(token, {
     targetId: launched.target,
+    authorityCurrent,
     expiresAt: Number(launched.expires_at) * 1000,
     readBackgroundImage,
     browserInstance:
@@ -1673,7 +1734,7 @@ boot().catch((error) => {
 });
 
 registerHomeServiceWorker();
-bindHomeUnlock();
+bindHomeUnlock({openTarget:openTargetFromHomeGui});
 
 shellHostRecoveryHomeButton?.addEventListener("click", () => {
   recoverToHomeGui().catch((error) => {
@@ -1701,6 +1762,29 @@ window.addEventListener("message", (event) => {
   if (!context) {
     return;
   }
+  if (data.type === "home:session-check" && context.kind === "app-frame"
+    && context.targetId === SYSTEM_APP_ID && hasExactMessageKeys(data,["type","homeToken"])) {
+    void checkSignedHomeSession();
+    return;
+  }
+  if (data.type === "home:wallet-signin-request" && handleWalletSigninRequest(event, context, {
+    authorityToken: getHomeAuthorityToken,
+    authorityCurrent: createHomeAuthorityCheck,
+    sessionMethodId:()=>shellState.currentSummary?.authority?.proof_binding_id||'',
+    api: (path, body, token) => ["/api/auth/passkeys", "/api/apps/wallet/wallet/inventory"].includes(path)
+      ? fetchJson(path, {headers:{"x-elastos-home-token":token}}) : walletSigninApi(path, body, token),
+    manage: manageWalletSignin,
+    openConnector: openSigninConnector,
+    focusCaller: ()=>postToActiveShell({type:"home:gui-command",command:"focus-window",homeToken:context.homeToken}),
+    selectWalletConnect: options=>selectConnectedWalletConnect(options,{open:()=>signinConnectorWindow(),current:currentSigninConnector}),
+    current: () => homeMessageContext(event, data)?.homeToken === context.homeToken,
+    changed: () => {
+      void refreshSignedHomeSession();
+      for (const launched of launchedAppContexts.values()) {
+        if ([SYSTEM_APP_ID, "wallet"].includes(launched.targetId)) launched.source?.postMessage({type:"home:wallet-signin-changed"}, OPAQUE_FRAME_TARGET);
+      }
+    },
+  })) return;
   if (data.type === "home:background-image") {
     if (!hasExactMessageKeys(data, ["type", "requestId", "homeToken"])
       || typeof data.requestId !== "string" || !data.requestId || data.requestId.length > 128
@@ -1764,7 +1848,14 @@ window.addEventListener("message", (event) => {
     }
     return;
   }
+  if (data.type === "home:app-retired") {
+    if (context.kind === "app-frame" && hasExactMessageKeys(data, ["type", "homeToken"])) {
+      retireLaunchedAppContext(context.homeToken);
+    }
+    return;
+  }
   if (data.type === "home:app-ready") {
+    retireWalletAppUse(context);
     if (context.kind === "app-frame" && ["documents", "library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) &&
         hasExactMessageKeys(data, ["type", "homeToken"])) {
       postToActiveShell({ type: "home:gui-command", command: "navigation-hint",
@@ -1795,6 +1886,28 @@ window.addEventListener("message", (event) => {
   if (homeClipboardHost.handle(event, context, data)) {
     return;
   }
+  if (handleWalletAppUse(event, context, {
+    current: () => context.authorityCurrent?.() === true && launchedAppContexts.get(context.homeToken)?.expiresAt > Date.now() && homeMessageContext(event, data)?.homeToken === context.homeToken,
+    inventory: () => fetchJson('/api/apps/wallet/wallet/inventory', {headers:{'x-elastos-home-token':getHomeAuthorityToken()}}),
+    connect: async (entry, active) => {
+      const opened = await signinConnectorWindow(entry.sign_in.connector.replace('wallet-', ''));
+      const connector = launchedAppContexts.get(opened.homeToken);
+      if (!connector || !active()) {if (opened.created) await opened.close(); return;}
+      if(entry.sign_in.connector !== 'wallet-walletconnect') postToActiveShell({type:'home:gui-command',command:'focus-window',homeToken:context.homeToken});
+      let watch;
+      const abort = new AbortController();
+      try {
+        if (entry.sign_in.connector === 'wallet-walletconnect') {
+          watch = setInterval(() => {if (!active()) abort.abort();}, 100);
+          await selectConnectedWalletConnect({signal:abort.signal,method:entry.sign_in,appUse:true,ready:()=>postToActiveShell({type:'home:gui-command',command:'focus-window',homeToken:context.homeToken})}, {
+            open:async()=>opened,current:currentSigninConnector,
+          });
+        } else await connectInventoryWallet(entry, {...connector, homeToken:opened.homeToken}, () => active() && currentSigninConnector(opened));
+      } finally {clearInterval(watch);abort.abort();if (opened.created) await opened.close();}
+    },
+    changed: () => {void refreshSignedHomeSession();},
+    focus: () => postToActiveShell({type:'home:gui-command',command:'focus-window',homeToken:context.homeToken}),
+  })) return;
   if (handleHomeWalletConnectorEffect(event, context, data)) {
     return;
   }
@@ -1834,18 +1947,22 @@ window.addEventListener("message", (event) => {
   if (data.type === "home:launch-target") {
     const requestId = typeof data.requestId === "string" ? data.requestId.trim() : "";
     const target = typeof data.target === "string" ? data.target.trim() : "";
-    if (context.kind === "app-frame" && ["chat-room", "people", "documents", "assistant", "library"].includes(context.targetId)) {
+    if (context.kind === "app-frame" && ["chat-room", "people", "documents", "assistant", "library",
+      "creator", "custody", "marketplace", "elacity-player", "elacity-reader"].includes(context.targetId)) {
       const query = data.query;
       const keys = query && typeof query === "object" && !Array.isArray(query) ? Object.keys(query) : null;
       const allowedKeys = {
         "chat-room": ["conversation_id"], people: [], assistant: [],
         documents: ["doc", "objectUri"], library: ["uri", "pickerRequestId"],
+        creator: [], custody: [], marketplace: [],
+        "elacity-player": ["mint_id"], "elacity-reader": ["mint_id"],
       }[context.targetId];
       const picker = launchedAppContexts.get(context.homeToken)?.pickerOwner;
       const validQuery = keys && keys.length <= (context.targetId === "library" ? 2 : 1)
         && keys.every(key => allowedKeys.includes(key) && typeof query[key] === "string"
           && query[key].length > 0 && query[key].length <= 2048)
         && (context.targetId !== "chat-room" || !keys.length || /^[A-Za-z0-9:._-]{1,512}$/.test(query.conversation_id))
+        && (!keys.includes("mint_id") || /^[0-9a-f]{64}$/.test(query.mint_id))
         && (!keys.includes("pickerRequestId") || (currentLibraryPicker(picker)
           && picker.id === query.pickerRequestId && picker.pickerToken === context.homeToken
           && ["ready", "delivering"].includes(picker.phase)));
@@ -1912,7 +2029,19 @@ window.addEventListener("message", (event) => {
       return;
     }
     const query = data.query && typeof data.query === "object" ? data.query : {};
-    launchHomeTarget(target, query)
+    let renewHomeToken = "";
+    if (Object.hasOwn(data, "renewHomeToken")) {
+      const old = launchedAppContexts.get(data.renewHomeToken);
+      if (context.targetId !== HOME_GUI_SHELL_ID || target !== "browser" ||
+          !hasExactMessageKeys(data, ["type", "requestId", "target", "query", "homeToken", "renewHomeToken"]) ||
+          typeof data.renewHomeToken !== "string" || !data.renewHomeToken || data.renewHomeToken.length > 4096 ||
+          old?.targetId !== "browser" || !old.source || old.browserInstance !== query.browser_instance) {
+        replyToShellRequest(event, requestId, null, new Error("Home denied the Browser renewal"));
+        return;
+      }
+      renewHomeToken = data.renewHomeToken;
+    }
+    launchHomeTarget(target, query, { renewHomeToken })
       .then((launched) => replyToShellRequest(event, requestId, launched))
       .catch((error) => replyToShellRequest(event, requestId, null, error));
     return;
@@ -1936,6 +2065,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (data.type === "home:refresh-summary") {
+    notifyOpenWallets(context, broadcastHomeRuntimeEvents);
     requestShellSummaryRefresh({ reason: "child-message" });
     return;
   }
@@ -2130,6 +2260,14 @@ window.addEventListener("message", (event) => {
       });
     return;
   }
+  if (data.type === "home:wallet-content-size") {
+    if (context.kind !== "app-frame" || !WALLET_CONNECTOR_TARGETS.has(context.targetId)
+      || !hasExactMessageKeys(data,["type","homeToken","width","height"])
+      || !Number.isSafeInteger(data.width) || !Number.isSafeInteger(data.height)
+      || data.width < 280 || data.width > 2000 || data.height < 100 || data.height > 4000) return;
+    postToActiveShell({type:"home:gui-command",command:"fit-wallet-window",homeToken:context.homeToken,width:data.width,height:data.height});
+    return;
+  }
   if (data.type === "home:close-self") {
     if (context.kind === "shell-frame") {
       settleRootShellClose(context, data).catch((error) => {
@@ -2148,8 +2286,12 @@ window.addEventListener("message", (event) => {
   }
   if (data.type === "home:focus-browser") {
     if (context.kind === "app-frame" && context.targetId === "inbox"
-      && hasExactMessageKeys(data, ["type", "homeToken"])) {
-      postToActiveShell({type:"home:gui-command", command:"focus-browser"});
+      && hasExactMessageKeys(data, ["type", "homeToken", "requestId"])
+      && typeof data.requestId === "string" && data.requestId.length > 0 && data.requestId.length <= 256) {
+      postToActiveShell({type:"home:gui-command", command:"focus-browser",
+        ...(browserInternetRequester?.requestId === data.requestId
+          ? {browserInstance:browserInternetRequester.browserInstance} : {})});
+      browserInternetRequester = null;
     }
     return;
   }
@@ -2158,6 +2300,34 @@ window.addEventListener("message", (event) => {
   }
   const target = typeof data.target === "string" ? data.target.trim() : "";
   if (!target) {
+    return;
+  }
+  if (context.kind === "app-frame" && context.targetId === "system" && target === "wallet") {
+    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+      || !data.query || !hasExactMessageKeys(data.query, ["wallet_entry"])
+      || typeof data.query.wallet_entry !== "string" || data.query.wallet_entry.length > 256
+      || !/^(eip155:[1-9][0-9]*:0x[0-9a-f]{40}|bip122:[a-zA-Z0-9]+:[a-zA-Z0-9]+)$/.test(data.query.wallet_entry)) return;
+  }
+  if (context.kind === "app-frame" && context.targetId === "wallet" && target === "system") {
+    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+      || !data.query || !hasExactMessageKeys(data.query, ["settings"]) || data.query.settings !== "account") return;
+  }
+  // Marketplace selects a connection window; Wallet remains its launch owner.
+  // Home constructs the payload, so app queries cannot become Wallet commands.
+  if (context.kind === "app-frame" && context.targetId === "marketplace" && target === "wallet"
+    && Object.hasOwn(data, "query")) {
+    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+      || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
+      || !hasExactMessageKeys(data.query, ["connect"])
+      || !WALLET_CONNECTOR_TARGETS.has(data.query.connect)) return;
+    openHomeGuiTargetWithPayload("wallet", {
+      type: "elastos.wallet.connect/v1", target: data.query.connect,
+    }).catch((error) => console.error("home Wallet connection open failed", error));
+    return;
+  }
+  if (context.kind === "app-frame" && WALLET_CONNECTOR_TARGETS.has(context.targetId) && target === "wallet") {
+    if (!hasExactMessageKeys(data, ["type", "target", "homeToken"]) || !targetById(shellState.currentSummary, target)) return;
+    openTargetFromHomeGui("wallet", {query:{}}).catch(error => console.error("home Wallet recovery open failed", error));
     return;
   }
   if (!canOpenTargetFromHomeMessage(context, target)) {
@@ -2176,8 +2346,22 @@ window.addEventListener("message", (event) => {
   if (context.targetId === "browser" && target === "inbox") {
     if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
       || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
-      || Object.keys(data.query).length !== 1
+      || !hasExactMessageKeys(data.query, data.query.browser_request_id === undefined
+        ? ["notification_id"] : ["notification_id", "browser_request_id"])
       || data.query.notification_id !== "browser-internet:permission") return;
+    if (data.query.browser_request_id !== undefined) {
+      if (typeof data.query.browser_request_id !== "string" || !data.query.browser_request_id
+        || data.query.browser_request_id.length > 256) return;
+      if (context.browserInstance && browserInternetRequester?.requestId !== data.query.browser_request_id) {
+        browserInternetRequester = {requestId:data.query.browser_request_id, browserInstance:context.browserInstance};
+      }
+    }
+  }
+  if (context.targetId === "wallet-walletconnect" && target === "inbox") {
+    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+      || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
+      || !hasExactMessageKeys(data.query, ["notification_id"])
+      || data.query.notification_id !== "walletconnect-internet:permission") return;
   }
   if (context.targetId === "chat-room" && ["people", "inbox"].includes(target)) {
     if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
@@ -2197,15 +2381,22 @@ window.addEventListener("message", (event) => {
       && !Array.isArray(data.query) && Object.keys(data.query).length === 0;
     if (!marketplace && !settings && !inbox) return;
   }
-  if (context.targetId === "marketplace" && target === "assistant" &&
-      (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"]) ||
-       !marketplaceAssistantHandoffQuery(data.query))) return;
+  if (context.targetId === "marketplace" && target === "assistant") {
+    // The app card opens Assistant without selecting a model. Model cards use
+    // the separate, bounded handoff contract.
+    const plainOpen = hasExactMessageKeys(data, ["type", "target", "homeToken"]);
+    const modelOpen = hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+      && marketplaceAssistantHandoffQuery(data.query);
+    if (!plainOpen && !modelOpen) return;
+  }
   if (
     context.kind === "app-frame" &&
-    context.targetId === "wallet" &&
+    (context.targetId === "wallet" || context.targetId === "inbox" && target === "wallet-walletconnect") &&
     WALLET_CONNECTOR_TARGETS.has(target)
   ) {
-    if (!hasExactMessageKeys(data, ["type", "target", "homeToken"])) {
+    const inboxReturn = context.targetId === "inbox";
+    if (!hasExactMessageKeys(data, inboxReturn ? ["type", "target", "homeToken", "query"] : ["type", "target", "homeToken"])
+      || inboxReturn && (!data.query || typeof data.query !== "object" || Array.isArray(data.query) || Object.keys(data.query).length !== 0)) {
       console.warn("home ignored malformed Wallet connector launch", target);
       return;
     }
@@ -2214,7 +2405,9 @@ window.addEventListener("message", (event) => {
     });
     return;
   }
-  const query = data.query && typeof data.query === "object" ? data.query : {};
+  const query = context.targetId === "browser" && target === "inbox"
+    ? {notification_id: "browser-internet:permission"}
+    : data.query && typeof data.query === "object" ? data.query : {};
   if (target === "library" && query.mode && query.mode !== "browse") {
     Promise.resolve().then(() => openLibraryPicker(context, data)).catch((error) => {
       replyToShellRequest(event, data.requestId, null, error);
@@ -2307,6 +2500,16 @@ function homeMessageContext(event, data) {
       return null;
     }
     launched.source = event.source;
+    if (launched.targetId === "browser" && launched.browserInstance) {
+      // A renewal keeps the same document and its Home-owned associations.
+      for (const [oldToken, old] of launchedAppContexts) {
+        if (oldToken !== homeToken && old.targetId === "browser" && old.source === event.source &&
+            old.browserInstance === launched.browserInstance) {
+          transferFrameAssociations(old, launched, homeToken);
+          retireLaunchedAppContext(oldToken);
+        }
+      }
+    }
   } else if (launched.source !== event.source) {
     return null;
   }
@@ -2319,6 +2522,7 @@ function homeMessageContext(event, data) {
     source: launched.source,
     clipboardState: launched.clipboardState,
     walletEffectState: launched.walletEffectState,
+    authorityCurrent: launched.authorityCurrent,
     browserInstance: launched.browserInstance,
   };
 }
@@ -2452,6 +2656,10 @@ function canOpenTargetFromHomeMessage(context, target) {
   if (context.kind === "home") {
     return true;
   }
+  if (WALLET_CONNECTOR_TARGETS.has(target)) {
+    return context.kind === "app-frame" && (context.targetId === "wallet"
+      || context.targetId === "inbox" && target === "wallet-walletconnect");
+  }
   const policy = SHELL_MESSAGE_OPEN_TARGET_SOURCES[context.targetId];
   if (!policy) {
     return false;
@@ -2553,6 +2761,8 @@ function startShellTimers() {
   if (!shellState.frameRenewalTimer) {
     shellState.frameRenewalTimer = window.setInterval(renewExpiringFrames, 30_000);
     window.addEventListener("online", () => refreshSignedHomeSession());
+    window.addEventListener("home:session-check", () => checkSignedHomeSession());
+    window.setInterval(() => { if (!document.hidden) void checkSignedHomeSession(); }, SESSION_CHECK_MS);
   }
   if (!shellState.sessionRefreshTimer) {
     shellState.sessionRefreshTimer = window.setInterval(() => {
@@ -2626,8 +2836,29 @@ function renewExpiringFrames() {
   }
 }
 
+function checkSignedHomeSession() {
+  if (document.body.dataset.homeAuthority !== "signed" || !getHomeAuthorityToken()) return Promise.resolve(null);
+  if (sessionCheckInFlight) return sessionCheckInFlight;
+  if (Date.now() - sessionCheckStartedAt < 1000) return Promise.resolve(null);
+  sessionCheckStartedAt = Date.now();
+  const current = createHomeAuthorityCheck();
+  // This authority-checked read validates the session without renewing it or writing an audit event.
+  sessionCheckInFlight = fetchJson("/api/auth/passkeys", {
+    headers: { "x-elastos-home-token": getHomeAuthorityToken() },
+    cache: "no-store",
+    signal: AbortSignal.timeout(10_000),
+  }).catch(async error => {
+    if (!current()) return;
+    if (isHomeAuthError(error)) {
+      clearHomeAuthorityToken();
+      await showHostAuthGate({ presentation: "prompt" });
+    } else console.error("home session check failed", error);
+  }).finally(() => { sessionCheckInFlight = null; });
+  return sessionCheckInFlight;
+}
+
 function refreshSignedHomeSession() {
-  if (!homeSummaryHasProofBoundSession(shellState.currentSummary)) {
+  if (document.body.dataset.homeAuthority !== "signed" || !homeSummaryHasProofBoundSession(shellState.currentSummary)) {
     return Promise.resolve(null);
   }
   return refreshHomeSession()

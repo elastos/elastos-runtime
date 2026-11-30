@@ -7,6 +7,10 @@ on:
         description: "Git ref to check out and test"
         required: false
         default: ""
+      mixed_version_tag:
+        description: "Released tag the mixed-version Community gate builds beside the head"
+        required: false
+        default: ""
   push:
     # develop pushes keep the shared build caches warm for every PR into develop.
     branches: [main, develop]
@@ -29,6 +33,8 @@ env:
   # Reviewed ARM64 archive pin, shared by the producer and every CI consumer.
   CI_LLAMA_AMD64_SHA256: 0dee60d855f864aa9e8a7200014baf9419e3a4c9ccb3f3609532aad0ed34f2c0
   CI_LLAMA_ARM64_SHA256: a92e404708feae91cbede43322e445971450de8a204f4ff51502a7f42f5df8b8
+  # The released Runtime the mixed-version Community gate pairs the head with.
+  CI_MIXED_VERSION_TAG: ${{ inputs.mixed_version_tag || 'v2.0.1' }}
   # An explicit dispatch ref may select a tag independently of the workflow ref.
   CI_USE_CACHE: ${{ github.ref_type != 'tag' && !(github.event_name == 'workflow_dispatch' && inputs.ref != '') }}
   # Only develop pushes write shared caches (Rust, apt, Kubo, engine). PR,
@@ -70,7 +76,7 @@ jobs:
   test-behaviour:
     name: test-behaviour
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 50
     needs: source-gate
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -135,6 +141,7 @@ jobs:
             cargo-audit audit --db "$db" --file "../$lock" || failed=1
             echo "::endgroup::"
           done
+          python3 ../scripts/check-carrier-vendor.py --audit --db "$db" || failed=1
           exit "$failed"
 
   # One reviewed input per Linux architecture. PRs restore their develop base's cache;
@@ -382,12 +389,14 @@ jobs:
         run: |
           # 1.60 fixes ZIP extraction hanging on Node 26 (Playwright #40747).
           npm install --prefix "${RUNNER_TEMP}/content-sandbox-browser" --no-save --package-lock=false playwright@1.60.0
-          "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install chromium --with-deps --only-shell
+          "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install chromium --with-deps
+          "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install webkit --with-deps
       - name: gateway content sandbox browser regression
         working-directory: elastos
         env:
           ELASTOS_PLAYWRIGHT_MODULE: ${{ runner.temp }}/content-sandbox-browser/node_modules/playwright/index.mjs
-        run: cargo test -p elastos-server content_sandbox_browser -- --ignored --nocapture
+        # Match the unit suite's workspace feature graph and reuse its test binaries.
+        run: node ../scripts/run-browser-launch-harness.mjs cargo test --workspace content_sandbox_browser -- --ignored --nocapture
       - name: Rust compile cache statistics
         if: always() && env.RUSTC_WRAPPER == 'sccache'
         run: sccache --show-stats
@@ -465,17 +474,29 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y just
           npm ci --prefix elastos/tools/browser-playwright-engine
-          npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium
+          npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium webkit
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
-      # Product smokes launch Playwright Chromium. BRAVE_BIN names another executable.
-      # This job installs Chromium for the engine package and points BRAVE_BIN at it.
+      # Product smokes use the engine package. BRAVE_BIN selects its Chromium;
+      # wallet sign-in and Storage parity also exercise its WebKit.
       - name: browser layout smokes
+        timeout-minutes: 25
+        env:
+          ELASTOS_PLAYWRIGHT_MODULE: ${{ github.workspace }}/elastos/tools/browser-playwright-engine/node_modules/playwright/index.mjs
+          SIGNIN_SCREENSHOT_DIR: ${{ runner.temp }}/wallet-signin-screens
         run: |
           BRAVE_BIN="$(cd elastos/tools/browser-playwright-engine && node -p "require('playwright').chromium.executablePath()")"
           export BRAVE_BIN
           just product-ui-browser
+      - name: wallet sign-in browser evidence
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: wallet-signin-screens
+          path: ${{ runner.temp }}/wallet-signin-screens
+          retention-days: 7
+          if-no-files-found: error
 
       - name: list own-workspace capsule tests
         run: |
@@ -587,6 +608,7 @@ jobs:
               - 'elastos/crates/elastos-server/src/server_infra.rs'
               - 'elastos/crates/elastos-server/src/node_cmd.rs'
               - 'elastos/crates/elastos-server/src/protected_content_config.rs'
+              - 'elastos/crates/elastos-server/src/identity_cmd.rs'
       - id: should-run
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "merge_group" ] || [ "${{ github.event_name }}" = "push" ] || [ "${{ steps.filter.outputs.custody }}" = "true" ]; then
@@ -736,9 +758,11 @@ jobs:
   source-home-linux:
     name: source-home-linux (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    # The mixed-version steps add a second Runtime build and four arrangements.
+    timeout-minutes: 180
     needs: [source-gate, engine-llama-amd64]
     env:
+      CI_TWO_HOME_NETWORK_MATRIX: 'true'
       CI_APT_PACKAGES: coturn e2fsprogs ffmpeg musl-tools nasm pkg-config
     strategy:
       fail-fast: false
@@ -758,6 +782,13 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      - name: allow rootless two-Home network fixtures
+        if: env.CI_TWO_HOME_NETWORK_MATRIX == 'true'
+        run: |
+          # Ubuntu documents this per-boot setting for unprivileged namespaces:
+          # https://documentation.ubuntu.com/release-notes/24.04/
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bash scripts/ci-two-home-namespace-preflight.sh
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
@@ -902,14 +933,6 @@ jobs:
           scripts/setup-source-home.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/setup-source-home.log"
           ELASTOS_DATA_DIR="${XDG_DATA_HOME}/elastos" \
             scripts/installed-provider-verify.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/installed-provider-verify.log"
-      - name: local-carrier setup smoke
-        env:
-          ELASTOS_LLAMA_AMD64_BUNDLE: ${{ runner.temp }}/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz
-          ELASTOS_LLAMA_ARM64_BUNDLE: ${{ runner.temp }}/llama-arm64-bundle/llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/source-home-logs"
-          scripts/local-carrier-setup-smoke.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/local-carrier-setup-smoke.log"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
@@ -923,6 +946,14 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: local-carrier setup smoke
+        env:
+          ELASTOS_LLAMA_AMD64_BUNDLE: ${{ runner.temp }}/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz
+          ELASTOS_LLAMA_ARM64_BUNDLE: ${{ runner.temp }}/llama-arm64-bundle/llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/source-home-logs"
+          scripts/local-carrier-setup-smoke.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/local-carrier-setup-smoke.log"
       - name: prepare signed SmolLM2 fixture
         timeout-minutes: 20
         env:
@@ -944,9 +975,53 @@ jobs:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
           CI_MODEL_REPAIR_JOURNEY: 'true'
         run: scripts/ci-installed-journeys.sh model-repair
+      - name: installed two-Home Community and direct messages
+        timeout-minutes: 40
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y iproute2 iptables iputils-ping
+          fi
+          scripts/ci-installed-journeys.sh two-home-messages
+      # Homes and the Community node update at different times, so a release
+      # must hold for every pairing of this candidate and the last released
+      # Runtime. Merges and releases pay for the second build; a pull-request
+      # push runs the same-version journey above and skips these three steps.
+      - name: check out the released tag beside the candidate
+        id: released-tag
+        if: matrix.os == 'ubuntu-24.04' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag')))
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth 1 origin "refs/tags/$CI_MIXED_VERSION_TAG:refs/tags/$CI_MIXED_VERSION_TAG"
+          git worktree add --detach "$RUNNER_TEMP/released-tree" "refs/tags/$CI_MIXED_VERSION_TAG"
+          git -C "$RUNNER_TEMP/released-tree" rev-parse HEAD
+      - name: install the released Runtime beside the candidate
+        if: steps.released-tag.outcome == 'success'
+        timeout-minutes: 45
+        env:
+          ELASTOS_COLLABORATION_STARTUP_MODE: isolated
+        run: bash scripts/ci-mixed-version-source-home.sh "$RUNNER_TEMP/released-tree" "$RUNNER_TEMP/elastos-released-home"
+      - name: mixed-version Community and direct messages
+        if: steps.released-tag.outcome == 'success'
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          python3 scripts/gossip-mixed-version-journey.py \
+            --candidate-home "$RUNNER_TEMP/elastos-source-home" \
+            --candidate-data "$RUNNER_TEMP/elastos-source-home/.local/share/elastos" \
+            --candidate-repo "$GITHUB_WORKSPACE" \
+            --released-home "$RUNNER_TEMP/elastos-released-home" \
+            --released-data "$RUNNER_TEMP/elastos-released-home/.local/share/elastos" \
+            --released-repo "$RUNNER_TEMP/released-tree" \
+            --evidence "$RUNNER_TEMP/source-home-journeys/mixed-version" \
+            --fixture-root "$RUNNER_TEMP/mixed-version-fixture" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
       - name: summarize installed model journey
         if: always()
         env:
+          CI_TWO_HOME_MESSAGES: 'true'
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
           CI_CARRIER_GET: ${{ matrix.os == 'ubuntu-24.04' }}
           CI_FINITE_MEMORY: ${{ matrix.os == 'ubuntu-24.04' }}
@@ -1026,6 +1101,7 @@ jobs:
     timeout-minutes: 90
     needs: [source-gate, engine-llama-arm64]
     env:
+      CI_TWO_HOME_NETWORK_MATRIX: 'false'
       CI_APT_PACKAGES: coturn e2fsprogs ffmpeg musl-tools nasm pkg-config
     strategy:
       fail-fast: false
@@ -1190,9 +1266,15 @@ jobs:
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
         run: scripts/ci-installed-journeys.sh home-repeat
+      - name: installed two-Home Community and direct messages
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
+        run: scripts/ci-installed-journeys.sh two-home-messages
       - name: summarize installed model journey
         if: always()
         env:
+          CI_TWO_HOME_MESSAGES: 'true'
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
         run: scripts/ci-installed-journeys.sh summary
       - name: upload installed model journey

@@ -1,10 +1,78 @@
 use super::super::*;
 
+/// Inbox signs only with a built-in wallet, so a request for an external
+/// wallet account must not offer Approve there. It stays a pending wallet
+/// approval, so Home's toast and Wallet badge still count it. A request
+/// Runtime raised itself names no app to open.
+#[test]
+fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets() {
+    let request =
+        |request_id: &str, capsule_id: &str, proof_type: &str, connector_id: Option<&str>| {
+            SystemWalletApprovalSummary {
+                wallet_outcome: None,
+                requesting_app_name: None,
+                requesting_origin: None,
+                request_id: request_id.to_string(),
+                status: "pending".to_string(),
+                intent: "publish_envelope".to_string(),
+                capsule_id: capsule_id.to_string(),
+                resource: "elastos://content/publish".to_string(),
+                reason: "Open protected content".to_string(),
+                account_id: format!("wallet:{request_id}"),
+                chain_namespace: String::new(),
+                address: "0xabc".to_string(),
+                proof_type: proof_type.to_string(),
+                connector_id: connector_id.map(str::to_string),
+                review: None,
+                created_at: 10,
+                expires_at: 20,
+                completed_at: None,
+                approved_at: None,
+                transaction_hash: None,
+            }
+        };
+    let mut notifications = HomeNotificationsSummary::default();
+    append_wallet_approval_notifications(
+        &mut notifications,
+        vec![
+            request("built-in", "documents", "managed_evm", None),
+            request("external", "runtime", "siwe", Some("metamask")),
+        ],
+        false,
+    );
+    let entries = serde_json::to_value(&notifications.entries).unwrap();
+
+    assert_eq!(entries[0]["passkey_approval"], true);
+    assert_eq!(
+        entries[0]["action_ref"]["action_id"],
+        "wallet-approve-request:built-in"
+    );
+    assert!(
+        entries[1].get("passkey_approval").is_none(),
+        "an external wallet request is approved in Wallet, not Inbox: {}",
+        entries[1]
+    );
+    assert_eq!(
+        entries[1]["action_ref"]["action_id"],
+        "wallet-review-request:external"
+    );
+    assert_eq!(entries[0]["source_app"], "documents");
+    assert_eq!(
+        entries[1]["source_app"], "",
+        "Runtime is not an app Inbox can open"
+    );
+    assert_eq!(
+        entries[1]["body"],
+        "runtime requests wallet approval for Open protected content."
+    );
+}
+
 #[tokio::test]
 async fn test_inbox_approves_wallet_requests_through_runtime_wallet_signing() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
-    let token = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
     let wallet_authority =
         runtime_wallet_authority_for_app_token(dir.path(), INBOX_CAPSULE_ID, &token);
     let provider = MockWalletProvider {
@@ -23,10 +91,12 @@ async fn test_inbox_approves_wallet_requests_through_runtime_wallet_signing() {
             "proof_type": "managed_evm",
             "payload_hash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "principal_id": authority.principal_id.clone(),
+            "session_id": authority.session_id.clone(),
             "created_at": 10,
             "expires_at": 20
         })]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let (state, wallet_provider) =
         wallet_test_state_with_recording_provider(dir.path(), provider).await;
@@ -63,6 +133,12 @@ async fn test_inbox_approves_wallet_requests_through_runtime_wallet_signing() {
         home_entries_of_kind(&summary_json["notifications"], "wallet_approval_request")[0]
             ["source_app"],
         "documents"
+    );
+    assert_eq!(
+        home_entries_of_kind(&summary_json["notifications"], "wallet_approval_request")[0]
+            ["passkey_approval"],
+        true,
+        "a built-in wallet request is approvable in Inbox with a passkey"
     );
 
     let missing_fresh_token = app
@@ -457,9 +533,12 @@ async fn test_wallet_approval_journey_creates_request_reviews_in_inbox_and_signs
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
     let system_token = authority.system_token.clone();
-    let inbox_token = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
-    let wallet_token = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &authority);
-    let documents_token = app_token_for_authority(dir.path(), DOCUMENTS_CAPSULE_ID, &authority);
+    let inbox_token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let wallet_token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let documents_token =
+        projection_launch_token_for_authority_context(dir.path(), DOCUMENTS_CAPSULE_ID, &authority);
     let documents_wallet_authority =
         runtime_wallet_authority_for_app_token(dir.path(), DOCUMENTS_CAPSULE_ID, &documents_token);
     let home_token = authority.home_token.clone();
@@ -660,9 +739,12 @@ async fn test_btc_wallet_approval_journey_reviews_in_inbox_and_signs() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
     let system_token = authority.system_token.clone();
-    let inbox_token = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
-    let wallet_token = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &authority);
-    let documents_token = app_token_for_authority(dir.path(), DOCUMENTS_CAPSULE_ID, &authority);
+    let inbox_token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let wallet_token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let documents_token =
+        projection_launch_token_for_authority_context(dir.path(), DOCUMENTS_CAPSULE_ID, &authority);
     let documents_wallet_authority =
         runtime_wallet_authority_for_app_token(dir.path(), DOCUMENTS_CAPSULE_ID, &documents_token);
     let home_token = authority.home_token.clone();
@@ -783,7 +865,7 @@ async fn test_btc_wallet_approval_journey_reviews_in_inbox_and_signs() {
     assert_eq!(home_json["notifications"]["attention_count"], 1);
     assert_eq!(
         home_entries_of_kind(&home_json["notifications"], "wallet_approval_request")[0]["title"],
-        "Bitcoin proof request"
+        "Confirm this Bitcoin account is yours"
     );
     assert_eq!(
         home_entries_of_kind(&home_json["notifications"], "wallet_approval_request")[0]
@@ -809,7 +891,7 @@ async fn test_btc_wallet_approval_journey_reviews_in_inbox_and_signs() {
     let inbox_json: serde_json::Value = serde_json::from_slice(&inbox_body).unwrap();
     assert_eq!(
         home_entries_of_kind(&inbox_json["notifications"], "wallet_approval_request")[0]["title"],
-        "Bitcoin proof request"
+        "Confirm this Bitcoin account is yours"
     );
 
     let approval_token = step_up_token_for_app_context(
@@ -888,4 +970,141 @@ async fn test_btc_wallet_approval_journey_reviews_in_inbox_and_signs() {
         .as_deref()
         .unwrap_or_default()
         .starts_with("did:key:"));
+}
+
+#[tokio::test]
+async fn test_inbox_reject_resolved_wallet_request_returns_bad_request() {
+    for surface in [INBOX_CAPSULE_ID, WALLET_CAPSULE_ID, SYSTEM_CAPSULE_ID] {
+        for (status, expected) in [
+            (
+                "completed",
+                if surface == INBOX_CAPSULE_ID {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+            ),
+            ("approved", StatusCode::OK),
+            ("pending", StatusCode::OK),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let authority = passkey_authority(dir.path());
+            let token = app_token_for_authority(dir.path(), surface, &authority);
+            let provider = MockWalletProvider {
+                challenges: TokioMutex::default(),
+                bitcoin_challenges: TokioMutex::default(),
+                accounts: TokioMutex::default(),
+                approvals: TokioMutex::new(vec![json!({
+                    "request_id": "wallet-approval:resolved",
+                    "principal_id": authority.principal_id,
+                    "status": status,
+                    "connector_id":"wallet-walletconnect", "approved_at":if status == "pending" { None } else { Some(now_ts()-1) },
+                    "intent": "transaction_intent", "requested_by_actor":"browser",
+                    "resource":"elastos://transaction", "reason":"Sent", "account_id":"fixture",
+                    "address":"0xabc", "created_at":now_ts()-2, "expires_at":now_ts()+300
+                })]),
+                defaults: TokioMutex::default(),
+                approvals_unavailable: TokioMutex::default(),
+                reject_behaviour: TokioMutex::default(),
+            };
+            let state = wallet_test_state_with_provider(dir.path(), provider).await;
+            let app = gateway_router(state);
+            let uri = if surface == INBOX_CAPSULE_ID {
+                "/api/apps/inbox/actions".to_string()
+            } else {
+                format!("/api/apps/{surface}/wallet/approvals/wallet-approval:resolved/reject")
+            };
+            let input = if surface == INBOX_CAPSULE_ID {
+                json!({"action_id":"wallet-reject-request:wallet-approval:resolved"})
+            } else {
+                json!({"reason":"Reject from stale card"})
+            };
+            let response = app
+                .oneshot(
+                    test_browser_request("localhost:61180", "null")
+                        .method("POST")
+                        .uri(uri)
+                        .header("x-elastos-home-token", token)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(input.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{status}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            if status == "approved" {
+                assert!(String::from_utf8_lossy(&body).contains("Request dismissed."));
+                if surface != INBOX_CAPSULE_ID {
+                    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(response["receipt_status"], "dismissed");
+                }
+            }
+            if expected == StatusCode::OK {
+                let auth = crate::auth::load_auth_state(dir.path()).unwrap();
+                let event = auth
+                    .audit
+                    .iter()
+                    .find(|event| event.challenge_id.as_deref() == Some("wallet-approval:resolved"))
+                    .unwrap();
+                assert_eq!(
+                    event.event_type,
+                    if status == "approved" {
+                        "wallet.approval.dismissed"
+                    } else {
+                        "wallet.approval.rejected"
+                    },
+                    "{surface} {status}"
+                );
+                assert_eq!(
+                    event.result,
+                    if status == "approved" {
+                        "dismissed"
+                    } else {
+                        "rejected"
+                    }
+                );
+                assert_eq!(
+                    event.reason.as_str(),
+                    if status == "approved" {
+                        "Wallet approval dismissed through Runtime authority"
+                    } else {
+                        "Wallet approval rejected through Runtime authority"
+                    }
+                );
+            }
+            if expected != StatusCode::OK {
+                assert!(String::from_utf8(body.to_vec())
+                    .unwrap()
+                    .contains("cannot be rejected"));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_wallet_activity_summary_preserves_approval_and_late_receipt() {
+    let mut request = json!({"request_id":"fixture", "status":"rejected", "intent":"transaction_intent",
+        "requested_by_actor":"browser", "resource":"elastos://transaction", "reason":"Dismissed",
+        "account_id":"fixture", "address":"0xabc", "created_at":10, "expires_at":20,
+        "connector_id":"wallet-walletconnect"});
+    assert!(
+        serde_json::to_value(system_wallet_approval_summary(&request).unwrap())
+            .unwrap()
+            .get("approved_at")
+            .is_none()
+    );
+    request["approved_at"] = json!(15);
+    request["completed_at"] = json!(25);
+    request["signed_result"] = json!({"transaction_hash":format!("0x{}", "a".repeat(64))});
+    let summary = serde_json::to_value(system_wallet_approval_summary(&request).unwrap()).unwrap();
+    assert_eq!(summary["status"], "rejected");
+    assert_eq!(summary["approved_at"], 15);
+    assert_eq!(summary["completed_at"], 25);
+    assert_eq!(
+        summary["transaction_hash"],
+        request["signed_result"]["transaction_hash"]
+    );
 }

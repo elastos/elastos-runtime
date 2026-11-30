@@ -1,8 +1,10 @@
-import { focusOpenBrowserWindow } from "./shell-windows.js?v=home-20261101d";
+import { openWalletConnectEntry, focusOpenBrowserWindow } from "./shell-windows.js?v=home-20261101d";
 import {
   bindHomeGuiInteractions,
   attachAuthorizedHomeGuiTarget,
   closeHomeGuiWindowForToken,
+  focusHomeGuiWindowForToken,
+  fitHomeGuiWalletWindow,
   openHomeGuiTarget,
   relaunchHomeGuiWindowForToken,
   renewHomeGuiBrowserWindowAuthority,
@@ -13,7 +15,7 @@ import {
   setHomeGuiMounted,
   showHomeGuiDesktop,
   syncHomeGuiProjection,
-} from "./home-gui.js?v=home-20261101d";
+} from "./home-gui.js?v=home-20261110a";
 import {
   acceptHomeBrowserContextId,
   desktopBackdrop,
@@ -21,6 +23,7 @@ import {
   setHomeGuiLaunchToken,
 } from "./shell-core.js?v=home-20261101d";
 import {
+  homeGuiReply,
   isTrustedHomeGuiMessage,
   projectHomeGuiAuthority,
 } from "./home-gui-authority.js?v=home-20261101d";
@@ -50,6 +53,7 @@ const BROWSER_AUTHORITY_RENEWAL_RESULT_TYPE =
 const AUTHORIZED_ATTACHMENT_TARGET_TITLES = Object.freeze({
   "wallet-metamask": "MetaMask",
   "wallet-unisat": "UniSat",
+  "wallet-walletconnect": "WalletConnect",
 });
 let currentSummary = null;
 let sessionRestore = null;
@@ -78,7 +82,7 @@ function requestId() {
 }
 
 function postToHome(message) {
-  window.parent.postMessage({ ...message, homeToken }, homeOrigin);
+  window.parent.postMessage(homeGuiReply(message, homeToken), homeOrigin);
 }
 
 function requestHome(type, payload = {}, options = {}) {
@@ -186,6 +190,14 @@ function acceptShellContext(browserContextId) {
 
 function handleGuiCommand(message) {
   const command = message?.command;
+  if(command==="focus-window"){
+    if(!hasExactKeys(message,["type","command","homeToken"])||typeof message.homeToken!=="string"||!message.homeToken||message.homeToken.length>4096)return false;
+    return focusHomeGuiWindowForToken(message.homeToken);
+  }
+  if(command === "fit-wallet-window") {
+    if(!hasExactKeys(message,["type","command","homeToken","width","height"])||typeof message.homeToken!=="string"||message.homeToken.length>4096)return false;
+    return fitHomeGuiWalletWindow(message.homeToken,message.width,message.height);
+  }
   if (command === "close-window") {
     return closeHomeGuiWindowForToken(message.homeToken);
   }
@@ -213,11 +225,19 @@ function handleGuiCommand(message) {
     return ok;
   }
   if (command === "focus-browser") {
-    if (!hasExactKeys(message, ["type", "command"])) return false;
-    return focusOpenBrowserWindow();
+    if (!hasExactKeys(message, message.browserInstance === undefined
+      ? ["type", "command"] : ["type", "command", "browserInstance"])) return false;
+    if (message.browserInstance !== undefined && (typeof message.browserInstance !== "string"
+      || !message.browserInstance || message.browserInstance.length > 256)) return false;
+    return focusOpenBrowserWindow(message.browserInstance);
   }
   if (command === "open-target") {
     return openHomeGuiTarget(message.target, { query: message.query || {} });
+  }
+  if (command === "open-wallet-connect-entry") {
+    if(!hasExactKeys(message,['type','command','requestId'])||typeof message.requestId!=='string'||!message.requestId||message.requestId.length>128)return false;
+    void openWalletConnectEntry().then(walletToken=>postToHome({type:'home:wallet-connect-entry-ready',requestId:message.requestId,walletToken}),()=>postToHome({type:'home:wallet-connect-entry-ready',requestId:message.requestId,walletToken:''}));
+    return true;
   }
   if (command === "attach-authorized-target") {
     return attachAuthorizedHomeGuiTarget(
@@ -463,7 +483,7 @@ bindHomeGuiInteractions({
     postToHome({ type: "home:refresh-summary" });
   },
   launchTarget: (target, query, options) =>
-    requestHome("home:launch-target", { target, query }, options),
+    requestHome("home:launch-target", { target, query, ...(options?.renewHomeToken ? { renewHomeToken: options.renewHomeToken } : {}) }, options),
   signOut: () => requestHome("home:sign-out"),
 });
 setHomeGuiMounted(true);

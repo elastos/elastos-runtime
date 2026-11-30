@@ -288,7 +288,7 @@ function startServer(scenario) {
         poll.latest_seq = 2;
       }
       if (trace.attachLibrary.some(request => request.posted)) {
-        poll.objects.push(historyMessage(3, `attached.txt · 30 bytes · ${sharedUri}`, "2026-03-09T12:02:00Z"));
+        poll.objects.push(historyMessage(3, `attached.txt · 1.0 MB · ${sharedUri}`, "2026-03-09T12:02:00Z"));
         poll.latest_seq = 3;
       }
     }
@@ -370,8 +370,8 @@ function startServer(scenario) {
         response.writeHead(200, { "content-type":"application/javascript", "content-length":body.length });
         response.end(body); return;
       }
-      if (url.pathname === "/home-external-link.js") {
-        const body = await readFile(join(repoRoot, "capsules/home/browser/home-external-link.js"));
+      if (["/home-external-link.js", "/byte-format.js"].includes(url.pathname)) {
+        const body = await readFile(join(repoRoot, "capsules/home/browser", url.pathname.slice(1)));
         response.writeHead(200, { "content-type": "application/javascript" }); response.end(body); return;
       }
       if (url.pathname.startsWith("/api/apps/home/shared-content/")) {
@@ -404,7 +404,7 @@ function startServer(scenario) {
           return;
         }
         const publication = { object: { uri: body.uri }, uri: sharedUri, cid: sharedCid, published_at: 1780000000 };
-        if (posted) json(response, { status: "ok", data: { publication, posted: true, name: "attached.txt", size_bytes: 30 } });
+        if (posted) json(response, { status: "ok", data: { publication, posted: true, name: "attached.txt", size_bytes: 1000000 } });
         else json(response, { status: "error", code: "post_failed", message: "Community send failed",
           data: { publication, posted: false } }, 502);
         return;
@@ -1053,7 +1053,7 @@ async function runScenario(scenario) {
         if (gesture === 'click') await link.click(); else { await link.focus(); await link.press(gesture); }
         await page.locator('#shared-sheet').waitFor({ state: 'visible' });
         assert(await page.locator('#title').innerText() === 'Get this file from Alma?', "contact sheet title differs");
-        assert(await page.locator('#size').innerText() === '30 bytes', "contact sheet size differs");
+        assert(await page.locator('#size').innerText() === '30 B', "contact sheet size differs");
         assert(await page.locator('#open').innerText() === 'Get', "contact sheet button differs");
         for (const hidden of ['#address', '#host', '#kind', '#status']) {
           assert(!(await page.locator(hidden).isVisible()), `contact sheet shows ${hidden}`);
@@ -1121,7 +1121,7 @@ async function runScenario(scenario) {
       }
       // Chat acknowledges the picker before it asks, so Home's 30-second delivery
       // never waits on the person; the replayed delivery is ignored.
-      await page.evaluate(() => { window.fixtureFileSize = 30; window.fixturePickerReplies = []; });
+      await page.evaluate(() => { window.fixtureFileSize = 1000000; window.fixturePickerReplies = []; });
       await frame.locator('#attach-button').click();
       await page.waitForFunction(() => window.fixturePickerReplies.some(reply => reply.accepted));
       await panel.waitFor({ state: 'visible' });
@@ -1163,6 +1163,7 @@ async function runScenario(scenario) {
         "Retry post must reuse the request id", trace.attachLibrary);
       assert((await panelText()).includes(`Shared: ${sharedUri}`) && (await panelText()).includes('Posted in Community.'),
         "publication and posting must show apart");
+      assert((await panelText()).includes("attached.txt · 1.0 MB"), "Chat must show decimal file sizes");
       await frame.locator('#library-post-open-library').click();
       await page.waitForFunction(() => window.fixtureLibraryOpens.length === 1);
       assert(await page.evaluate(() => JSON.stringify(window.fixtureLibraryOpens[0])) ===
@@ -1705,13 +1706,14 @@ async function runScenario(scenario) {
       assert(!(await original.innerText()).includes(pendingNote), "the pending note appeared before 60 seconds");
       await page.clock.fastForward(15_000);
       await frame.waitForFunction(note => document.querySelector('[data-direct-message-id="message:retry-original"]')?.textContent.includes(note), pendingNote);
-      assert((await original.innerText()).includes("Sending"), "the pending note replaced the Sending label");
+      assert(await original.locator(".message-meta span:last-child").innerText() === "Unconfirmed",
+        "a message still pending after 60 seconds must show Unconfirmed");
       const draft = "Keep my current draft while retrying a different message";
       await frame.locator("#message-input").fill(draft);
       await original.locator('[data-direct-action="retry"]').click();
       await waitFor(() => trace.retryPosts.length === 1);
       if (holds.retry) {
-        await frame.waitForFunction(() => document.querySelector('[data-direct-message-id="message:retry-original"]')?.textContent.includes("Sending"));
+        await frame.waitForFunction(() => document.querySelector('[data-direct-message-id="message:retry-original"] .message-meta span:last-child')?.textContent === "Unconfirmed");
         assert(await frame.locator("#send-button").isDisabled()
           && await original.locator('[data-direct-action="retry"]').isDisabled()
           && await original.locator('[data-direct-action="retry"]').innerText() === "Trying again", "in-flight Retry gives no feedback or permits duplicate intent");
@@ -1741,7 +1743,8 @@ async function runScenario(scenario) {
       } else {
         await frame.waitForFunction(() => {
           const node = document.querySelector('[data-direct-message-id="message:retry-original"]');
-          return !!node && !node.textContent.includes("Sending") && !node.querySelector("[data-direct-action]");
+          return !!node && /^\d{2}:\d{2}$/.test(node.querySelector(".message-meta span:last-child")?.textContent)
+            && !node.querySelector("[data-direct-action]");
         });
         assert(await original.locator('[data-direct-action]').count() === 0, "settled receipt retains Retry");
         assert(await frame.locator("#message-input").inputValue() === draft, "Retry cleared the current draft");

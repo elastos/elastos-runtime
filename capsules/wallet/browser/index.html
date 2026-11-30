@@ -6,7 +6,7 @@
 <title>Wallet · ElastOS</title>
 <script src="./elastos-theme.js"></script>
 <link rel="stylesheet" href="./elastos-ui.css">
-<link rel="stylesheet" href="./style.css?v=wallet-20260819f">
+<link rel="stylesheet" href="./style.css?v=wallet-restore-2">
 </head>
 <body>
   <main class="wallet-shell" aria-label="Wallet">
@@ -57,7 +57,7 @@
                 <section
                   id="wallet-account-card"
                   class="wallet-account-card"
-                  aria-label="Selected account"
+                  aria-label="Selected address"
                   hidden
                 >
                   <div class="wallet-account-card-top">
@@ -88,7 +88,7 @@
                 </div>
                 <div id="wallet-hero-pending" class="wallet-hero-pending" hidden aria-live="polite"></div>
                 <div id="wallet-get-started" class="wallet-action-row wallet-get-started" hidden>
-                  <button id="wallet-create-cta" class="wallet-button" type="button">Create account</button>
+                  <button id="wallet-create-cta" class="wallet-button" type="button">Create address</button>
                   <button id="wallet-connect-cta" class="wallet-button wallet-button-secondary" type="button">
                     Connect a wallet
                   </button>
@@ -106,14 +106,14 @@
         </div>
       </section>
 
-      <section class="wallet-section wallet-accounts-section" aria-label="Accounts" data-face="front">
+      <section class="wallet-section wallet-accounts-section" aria-label="Addresses" data-face="front">
         <div class="wallet-section-heading">
           <div>
-            <h1>Accounts</h1>
-            <span id="wallet-account-state" class="wallet-state">0 accounts</span>
+            <h1>Addresses</h1>
+            <span id="wallet-account-state" class="wallet-state">0 addresses</span>
           </div>
-          <div class="wallet-section-actions" aria-label="Account actions">
-            <button class="wallet-button wallet-button-secondary" type="button" data-wallet-create-account aria-label="Create account">+ Create</button>
+          <div class="wallet-section-actions" aria-label="Address actions">
+            <button class="wallet-button wallet-button-secondary" type="button" data-wallet-create-account aria-label="Create address">+ Create</button>
             <button class="wallet-button wallet-button-secondary" type="button" data-wallet-import-recovery-key aria-label="Import Wallet key">↓ Import</button>
           </div>
         </div>
@@ -139,6 +139,7 @@
             <h2>Wallets &amp; signers</h2>
           </div>
         </div>
+        <p class="wallet-state">Wallet sign-in is managed in <a id="wallet-signin-system" href="#accounts">System &gt; Accounts</a>.</p>
         <div id="wallet-methods" class="wallet-methods"></div>
       </section>
     </section>
@@ -156,9 +157,13 @@
       <div class="wallet-settings">
         <div class="wallet-settings-main">
           <section class="wallet-settings-card">
-            <h3>Manage accounts</h3>
-            <button id="wallet-create" class="wallet-button" type="button" data-wallet-create-account>Create account</button>
+            <h3>Manage addresses</h3>
+            <button id="wallet-create" class="wallet-button" type="button" data-wallet-create-account>Create address</button>
             <button class="wallet-button wallet-button-secondary" type="button" data-wallet-import-recovery-key>Import Wallet recovery key</button>
+          </section>
+          <section id="wallet-settings-wallets" class="wallet-settings-card" hidden>
+            <h3>Connected wallets</h3>
+            <div id="wallet-settings-wallet-list" class="wallet-card-title"></div>
           </section>
           <section class="wallet-settings-card">
             <h3>Display currency</h3>
@@ -186,6 +191,6 @@
     <div id="wallet-modal-backdrop" class="wallet-modal-backdrop" hidden></div>
     <section id="wallet-modal" class="wallet-modal" hidden aria-live="polite"></section>
   </main>
-  <script type="module" src="./wallet.js?v=wallet-20260819f"></script>
+  <script type="module" src="./wallet.js?v=wallet-restore-2"></script>
 </body>
 </html>

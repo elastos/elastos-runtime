@@ -1,3 +1,4 @@
+import { createHomeWalletSignin } from "./wallet-signin-view.mjs?v=wallet-signin-2";
 import {
   clearHomeAuthorityToken,
   fetchJson,
@@ -59,6 +60,20 @@ let unlockClockTimer = 0;
 let unlockLeaveTimer = 0;
 let unlockPersonLabel = "";
 
+let signinAvailability = {passkey:true,walletconnect:false,connectors:[]};
+let openSigninRequest=()=>{};
+const walletSignin = createHomeWalletSignin({
+  onShowRequest: query=>openSigninRequest(query),
+  approve: requestPasskeyStepUp,
+  onPasskey: ({signal}={}) => runPasskeySignIn({signal}).catch(error=>{reportUnlockError(error);throw error;}),
+  onSignin: async response => {
+    setHomeAuthorityToken(response.app_token, response);
+    try { await unlockComplete(response, {walletSignin:true}); }
+    catch (error) { reportUnlockError(signInFailure("open", error)); }
+  },
+});
+export function manageWalletSignin(options) { return walletSignin.start(options); }
+
 export function isHomeAuthError(error) {
   const status = Number(error && error.status);
   return status === 401 || status === 403;
@@ -77,20 +92,21 @@ export async function showHomeUnlock(onUnlocked, options = {}) {
   unlockPanel.dataset.surface = "neutral";
   delete unlockPanel.dataset.flow;
   unlockPanel.style.removeProperty("--home-unlock-ground");
+  signinAvailability = {passkey:true,walletconnect:false,connectors:[]};
   renderUnlockChecking();
   unlockPanel.hidden = false;
   unlockPanel.setAttribute("aria-hidden", "false");
   unlockCard?.setAttribute("aria-modal", "true");
 
-  if (!window.PublicKeyCredential) {
-    unlockMode = "unsupported";
-    renderUnlockMode({ registered: true, guestRegistrationEnabled: false });
-    setUnlockStatus("Passkeys are not available in this browser.", "error");
-    return;
-  }
-
   try {
     const status = await fetchJson("/api/auth/passkey/status");
+    signinAvailability = {passkey:status.registered === true,walletconnect:status.walletconnect_signin_available === true,connectors:status.wallet_signin_connectors||[],relayNotice:status.wallet_signin_relay_notice||""};
+    if (!window.PublicKeyCredential) {
+      unlockMode = "unsupported";
+      renderUnlockMode({ registered: status.registered === true, guestRegistrationEnabled: false });
+      setUnlockStatus("Passkeys are not available in this browser.", "error");
+      return;
+    }
     const registered = status.registered === true;
     const guestRegistrationEnabled = status.guest_registration_enabled === true;
     guestRegistrationAvailable = guestRegistrationEnabled;
@@ -124,6 +140,7 @@ export function hideHomeUnlock() {
   if (!unlockPanel) {
     return;
   }
+  void walletSignin.cancel();
   clearRecoverySelection();
   recoverySession = null;
   recoveryTerminalToken = "";
@@ -151,9 +168,11 @@ export function hideHomeUnlock() {
   }, 320);
 }
 
-export function bindHomeUnlock() {
+export function bindHomeUnlock({openTarget}={}) {
+  if(openTarget)openSigninRequest=query=>openTarget('inbox',{query});
   recoveryFile?.addEventListener("change", selectRecoveryKit);
   window.addEventListener("pagehide", () => {
+    void walletSignin.cancel();
     clearRecoverySelection();
     recoverySession = null;
     recoveryTerminalToken = "";
@@ -196,7 +215,8 @@ export function bindHomeUnlock() {
       runPasskeyCreate().catch(reportUnlockError);
       return;
     }
-    runPasskeySignIn().catch(reportUnlockError);
+    if(signinAvailability.connectors.length)void walletSignin.start({action:"signin",availability:signinAvailability});
+    else runPasskeySignIn().catch(reportUnlockError);
   };
   unlockPrimary?.addEventListener("click", startUnlock);
   unlockPerson?.addEventListener("click", startUnlock);
@@ -280,7 +300,7 @@ export async function signOutHome() {
   }
 }
 
-export async function requestPasskeyStepUp(appToken, operation, request) {
+export async function requestPasskeyStepUp(appToken, operation, request, { signal } = {}) {
   if (!window.PublicKeyCredential) {
     throw new Error("Passkey verification is unavailable in this browser.");
   }
@@ -288,6 +308,7 @@ export async function requestPasskeyStepUp(appToken, operation, request) {
   try {
     const begin = await fetchJson("/api/auth/passkey-step-up/begin", {
       method: "POST",
+      signal,
       body: JSON.stringify({
         schema: "elastos.auth.passkey-step-up.begin.request/v1",
         app_token: appToken,
@@ -303,12 +324,13 @@ export async function requestPasskeyStepUp(appToken, operation, request) {
     ) {
       throw new Error("Passkey verification returned an invalid challenge.");
     }
-    const credential = await navigator.credentials.get(toRequestOptions(begin.options));
+    const credential = await navigator.credentials.get({ ...toRequestOptions(begin.options), signal });
     if (!credential) {
       throw new Error("Passkey verification was cancelled.");
     }
     const response = await fetchJson("/api/auth/passkey-step-up/complete", {
       method: "POST",
+      signal,
       body: JSON.stringify({
         schema: "elastos.auth.passkey-step-up.complete.request/v1",
         ceremony_id: ceremonyId,
@@ -368,8 +390,6 @@ export async function addAccountPasskey(appToken) {
     ) {
       throw new Error("invalid passkey add challenge");
     }
-    begin.options.publicKey.user.name = "ElastOS Home";
-    begin.options.publicKey.user.displayName = "ElastOS Home";
     stage = "create";
     const credential = await navigator.credentials.create(toCreationOptions(begin.options));
     if (!credential) {
@@ -421,10 +441,10 @@ function renderUnlockChecking() {
     unlockTitle.textContent = "Sign in";
   }
   if (unlockCopy) {
-    unlockCopy.textContent = "Use your passkey to unlock your data, apps and desktop.";
+    unlockCopy.textContent = "Sign in to your apps and desktop.";
   }
   if (unlockPrimary) {
-    unlockPrimary.textContent = "Use passkey";
+    unlockPrimary.textContent = "Sign in";
     unlockPrimary.disabled = true;
   }
   if (unlockSecondary) {
@@ -465,15 +485,15 @@ function renderUnlockMode({ registered, guestRegistrationEnabled }) {
       unlockCopy.textContent = "Use a passkey to create your own guest account.";
     } else {
       unlockCopy.textContent = registered
-        ? "Use your passkey to unlock your data, apps and desktop."
+        ? "Sign in to your apps and desktop."
         : "Create the admin passkey for this Home.";
     }
   }
   if (unlockPrimary) {
     unlockPrimary.textContent = resumingOwner ? "Resume Home setup" : creatingGuest
       ? "Create guest passkey"
-      : (registered ? "Use passkey" : "Create admin passkey");
-    unlockPrimary.disabled = unlockMode === "unsupported";
+      : (registered ? "Sign in" : "Create admin passkey");
+    unlockPrimary.disabled = unlockMode === "unsupported" && !(signinAvailability.connectors.length);
   }
   if (unlockSecondary) {
     unlockSecondary.hidden = !registered || !guestRegistrationEnabled && !resumingRegistration && !recoveringOwner;
@@ -508,10 +528,10 @@ function renderUnlockMode({ registered, guestRegistrationEnabled }) {
     unlockMonogram.textContent = [...unlockPersonLabel.trim()][0]?.toUpperCase() || "e";
   }
   if (unlockPerson) {
-    unlockPerson.disabled = unlockMode === "unsupported";
+    unlockPerson.disabled = unlockMode === "unsupported" && !(signinAvailability.connectors.length);
     const personLabel = unlockPersonLabel
-      ? `Use passkey for ${unlockPersonLabel}`
-      : "Use passkey";
+      ? `Sign in as ${unlockPersonLabel}`
+      : "Sign in";
     unlockPerson.setAttribute("aria-label", personLabel);
     unlockPerson.title = personLabel;
   }
@@ -563,9 +583,13 @@ function validatePendingRegistration(pending) {
   const validIntent = exactKeys(intent, ["purpose"]) && intent.purpose === "recover"
     || exactKeys(intent, ["purpose", "public_name"]) && intent.purpose === "create" && validName(intent.public_name);
   const response = pending?.response;
-  const validResponse = response === null || exactKeys(response, ["id", "rawId", "type", "response"])
+  const validResponse = response === null || exactKeys(response, ["id", "rawId", "type", "response", ...(Object.hasOwn(response || {}, "authenticatorAttachment") ? ["authenticatorAttachment"] : [])])
+    && (response.authenticatorAttachment === undefined || response.authenticatorAttachment === null
+      || ["platform", "cross-platform"].includes(response.authenticatorAttachment))
     && response.type === "public-key" && boundedString(response.id, 8192) && boundedString(response.rawId, 8192)
-    && exactKeys(response.response, ["clientDataJson", "attestationObject"])
+    && exactKeys(response.response, ["clientDataJson", "attestationObject", ...(Object.hasOwn(response.response || {}, "transports") ? ["transports"] : [])])
+    && (response.response.transports === undefined || Array.isArray(response.response.transports)
+      && response.response.transports.length <= 8 && response.response.transports.every(value => boundedString(value, 64)))
     && boundedString(response.response.clientDataJson, 4096) && boundedString(response.response.attestationObject, 32768);
   if (!exactKeys(pending, ["schema", "created_at", "expires_at", "intent", "ceremony_id", "response"])
     || pending.schema !== PENDING_REGISTRATION_KEY || !validIntent || !validResponse
@@ -824,9 +848,6 @@ async function runPasskeyCreate() {
       savePendingRegistration(pending);
       if (begin.options !== null) {
         if (!begin.options?.publicKey?.user) throw new Error("Home setup returned an invalid response.");
-        const label = pending.intent.public_name || "ElastOS Home";
-        begin.options.publicKey.user.name = label;
-        begin.options.publicKey.user.displayName = label;
         let credential;
         try {
           credential = await navigator.credentials.create(toCreationOptions(begin.options));
@@ -920,8 +941,6 @@ async function runOwnerRecovery() {
       || !begin.options?.publicKey?.user) {
       throw new Error("Home recovery returned an invalid response.");
     }
-    begin.options.publicKey.user.name = "ElastOS Home";
-    begin.options.publicKey.user.displayName = "ElastOS Home";
     const credential = await navigator.credentials.create(toCreationOptions(begin.options));
     if (!credential) throw new Error("Passkey creation was cancelled.");
     const body = { ceremony_id: begin.ceremony_id, response: serializeCreatedCredential(credential) };
@@ -960,36 +979,47 @@ async function runOwnerRecovery() {
   }
 }
 
-async function runPasskeySignIn() {
+async function runPasskeySignIn({signal}={}) {
   if (busy || !window.PublicKeyCredential) {
     return;
   }
   busy = true;
   setButtonsDisabled(true);
   setUnlockStatus("Choose your passkey.", "muted");
-  let stage = "start";
+  let stage = "start", ceremonyId = "";
+  const browserSecret = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
   try {
-    const begin = await fetchJson("/api/auth/passkey/authenticate/begin", { method: "POST" });
+    // Keep the begin response observable so a Cancel during begin can release it.
+    const begin = await fetchJson("/api/auth/passkey/authenticate/begin", { method: "POST", headers: {"x-elastos-passkey-secret": browserSecret} });
+    ceremonyId = begin.ceremony_id;
+    signal?.throwIfAborted();
     const request = toRequestOptions(begin.options);
     stage = "passkey";
-    const credential = await navigator.credentials.get(request);
+    const credential = await navigator.credentials.get({...request,signal});
     if (!credential) {
       throw Object.assign(new Error("Passkey sign-in was cancelled."), { name: "NotAllowedError" });
     }
     stage = "verify";
     const response = await fetchJson("/api/auth/passkey/authenticate/complete", {
       method: "POST",
+      signal,
       body: JSON.stringify({
         ceremony_id: begin.ceremony_id,
         response: serializeAssertionCredential(credential),
       }),
     });
+    ceremonyId = "";
+    signal?.throwIfAborted();
     setHomeAuthorityToken(response?.home_token, response);
     stage = "open";
     await unlockComplete(response);
   } catch (error) {
+    if (signal?.aborted && stage !== "open") { setUnlockStatus("", "muted"); return; }
     throw signInFailure(stage, error);
   } finally {
+    if (ceremonyId) await fetchJson("/api/auth/passkey/authenticate/cancel", {
+      method: "POST", body: JSON.stringify({ceremony_id: ceremonyId, browser_secret: browserSecret}),
+    }).catch(() => {});
     busy = false;
     setButtonsDisabled(false);
   }
@@ -1010,7 +1040,8 @@ function signInFailure(stage, error) {
   if (stage === "open") {
     message = "Home could not open after sign-in. Reload this page.";
   } else if (status === 429) {
-    message = "Sign-in is busy right now. Wait a minute, then try again.";
+    const seconds = Number.isFinite(error.retryAfter) && error.retryAfter > 0 ? Math.ceil(error.retryAfter) : 300;
+    message = `Sign-in is busy. Try again in ${seconds} seconds.`;
   } else if (stage === "passkey") {
     if (name === "NotAllowedError" || name === "AbortError") {
       message = "No passkey was used. Select your account to try again.";
@@ -1039,7 +1070,8 @@ async function unlockComplete(response, flow = null) {
   hideHomeUnlock();
 }
 
-export function profileReadinessActionTarget(response) {
+export function profileReadinessActionTarget(response, flow = null) {
+  if (flow?.walletSignin === true && response?.profile_readiness == null) return "";
   const readiness = response && typeof response.profile_readiness === "object"
     ? response.profile_readiness
     : null;
@@ -1059,10 +1091,10 @@ function reportUnlockError(error) {
 
 function setButtonsDisabled(disabled) {
   if (unlockPerson) {
-    unlockPerson.disabled = disabled || unlockMode === "unsupported";
+    unlockPerson.disabled = disabled || unlockMode === "unsupported" && !(signinAvailability.connectors.length);
   }
   if (unlockPrimary) {
-    unlockPrimary.disabled = disabled || unlockMode === "unsupported";
+    unlockPrimary.disabled = disabled || unlockMode === "unsupported" && !(signinAvailability.connectors.length);
   }
   if (unlockSecondary) {
     unlockSecondary.disabled = disabled;
@@ -1191,7 +1223,9 @@ function serializeCreatedCredential(credential) {
     id: credential.id,
     rawId: bufferToBase64Url(credential.rawId),
     type: credential.type,
+    authenticatorAttachment: credential.authenticatorAttachment ?? null,
     response: {
+      transports: credential.response.getTransports?.() ?? [],
       clientDataJson: bufferToBase64Url(credential.response.clientDataJSON),
       attestationObject: bufferToBase64Url(credential.response.attestationObject),
     },

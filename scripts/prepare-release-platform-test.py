@@ -25,14 +25,17 @@ APPS = [
     "home-cli", "home-gui", "home", "system", "wallet-metamask", "wallet-unisat",
     "wallet-walletconnect", "wallet", "browser", "documents", "library", "marketplace",
     "archive-manager", "inbox", "services", "people", "gba-emulator", "gba-ucity",
-    "gba-nonogram", "chat-room", "assistant", "elacity-player",
+    "gba-nonogram", "chat-room", "assistant", "creator", "custody", "elacity-player",
+    "elacity-reader",
 ]
 MOCK_CARGO = r'''#!/usr/bin/env python3
 import json, os, pathlib, struct, sys
 args = sys.argv[1:]
 with open(os.environ["MOCK_LOG"], "a") as log:
     log.write(json.dumps({"cwd": str(pathlib.Path.cwd()), "args": args,
-                          "target_dir": os.environ.get("CARGO_TARGET_DIR")}) + "\n")
+                          "target_dir": os.environ.get("CARGO_TARGET_DIR"),
+                          "carrier_relay": {key: os.environ.get(key) for key in
+                              ("ELASTOS_RELEASE_RELAY_URL", "ELASTOS_RELEASE_RELAY_SPKI_SHA256")}}) + "\n")
 if args == ["--version"]:
     print("cargo fixture 1.91")
 elif args[0] == "locate-project":
@@ -143,6 +146,29 @@ if __name__ == "__main__":
 
 
 class PrepareWorkerTest(unittest.TestCase):
+    def test_runtime_build_and_receipt_own_only_explicit_release_pair(self):
+        for name, pair in (("direct", {}), ("paired", {
+                "RELEASE_CARRIER_RELAY_URL": "https://meeting.fixture:4433/"})):
+            environment = {**self.env, "ELASTOS_RELEASE_RELAY_URL": "https://unapproved.fixture/",
+                           "ELASTOS_RELEASE_RELAY_SPKI_SHA256": "cd" * 32, **pair}
+            for key in ("RELEASE_CARRIER_RELAY_URL", "RELEASE_CARRIER_RELAY_CERT_SHA256"):
+                if key not in pair:
+                    environment.pop(key, None)
+            output, result = self.prepare(name, env=environment)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = ({"origin": pair["RELEASE_CARRIER_RELAY_URL"], "spki_sha256": ["ab" * 32]}
+                        if pair else None)
+            self.assertEqual(json.loads((output / "platform-input.json").read_text())["carrier_relay"], expected)
+            builds = [json.loads(line) for line in (self.root / "cargo.log").read_text().splitlines()
+                      if json.loads(line)["args"][0] == "build"]
+            self.assertTrue(any("elastos-server" in build["args"] and "--bin" in build["args"]
+                                and "elastos" in build["args"] for build in builds), "Runtime build must be observed")
+            for build in builds:
+                self.assertEqual(build["carrier_relay"], {
+                    "ELASTOS_RELEASE_RELAY_URL": pair.get("RELEASE_CARRIER_RELAY_URL"),
+                    "ELASTOS_RELEASE_RELAY_SPKI_SHA256": None})
+            (self.root / "cargo.log").write_text("")
+
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory(prefix="release-worker-fixture-")
         self.addCleanup(self.scratch.cleanup)
@@ -150,11 +176,12 @@ class PrepareWorkerTest(unittest.TestCase):
         self.repo = self.root / "source"
         scripts = self.repo / "scripts"
         scripts.mkdir(parents=True)
+        (self.repo / "carrier-relay-spki-sha256.txt").write_text("ab" * 32 + "\n")
         for name in (
             "publish-release.sh", "prepare-release-platform.sh", "release-platform-input.py",
             "components-release-integrity-check.py", "release-platforms.json", "release-signer.py", "check-versioning.sh", "build-media-tools.sh",
             "release-upstream-assets.py", "release-upstream-input.py", "browser-host-release.py",
-            "verify-linux-engine.py",
+            "verify-linux-engine.py", "stage-walletconnect-release.mjs",
             "browser-vm-image-inputs.py", "browser-image-cid-input.py",
         ):
             (scripts / name).write_bytes((SOURCE / "scripts" / name).read_bytes())
@@ -358,6 +385,16 @@ class PrepareWorkerTest(unittest.TestCase):
                     "MOCK_AUDIT_LOG": str(self.root / "audit.log"),
                     "ELASTOS_LLAMA_ARM64_BUNDLE": str(self.arm64_engine),
                     "ELASTOS_LLAMA_AMD64_BUNDLE": str(self.amd64_engine)}
+        self.env.pop("ELASTOS_WALLETCONNECT_PROJECT_ID", None)
+        self.env.pop("ELASTOS_WALLETCONNECT_PROJECT_FILE", None)
+        wc_vendor = self.repo / "capsules/wallet-walletconnect/vendor"
+        wc_vendor.mkdir(parents=True, exist_ok=True)
+        wc_sdk = b"export const fixture = true;"
+        (wc_vendor / "reown-appkit.js").write_bytes(wc_sdk)
+        (wc_vendor / "adapter.json").write_text(json.dumps({
+            "sdk_package": "@walletconnect/ethereum-provider", "sdk_version": "2.23.9",
+            "sdk_sha256": hashlib.sha256(wc_sdk).hexdigest(),
+        }))
         self.commit("fixture", init=True)
         (self.repo / "capsules/home/browser/secret.txt").write_text("ignored private input")
 
@@ -696,6 +733,16 @@ class PrepareWorkerTest(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertFalse((self.root / "cargo.log").exists())
 
+    def test_installed_target_check_reads_delayed_output(self):
+        (self.root / "mock/rustup").write_text(
+            '#!/bin/sh\n'
+            'printf "aarch64-apple-darwin\\n"\n'
+            'sleep 0.2\n'
+            'printf "x86_64-unknown-linux-musl\\naarch64-unknown-linux-musl\\n"\n')
+        output, result = self.prepare()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((output / "platform-input.json").is_file())
+
     def test_success_uses_real_packaging_and_receipt(self):
         output, result = self.prepare()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -735,6 +782,21 @@ class PrepareWorkerTest(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("Output already exists", refused.stderr)
         self.assertEqual((output / "platform-input.json").read_bytes(), before)
+
+    def test_walletconnect_operator_config_and_bundle_enter_the_verified_release(self):
+        project = self.root / "operator-project"
+        project.write_text("fixture-project-id")
+        project.chmod(0o600)
+        output, result = self.prepare(env={**self.env, "ELASTOS_WALLETCONNECT_PROJECT_FILE": str(project)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with tarfile.open(output / "artifacts/wallet-walletconnect.tar.gz") as archive:
+            sdk = archive.extractfile("wallet-walletconnect/vendor/reown-appkit.js").read()
+            config = json.loads(archive.extractfile("wallet-walletconnect/vendor/connector.json").read())
+            self.assertEqual(archive.getmember("wallet-walletconnect/vendor/connector.json").mode & 0o777, 0o600)
+        self.assertEqual(config["project_id"], "fixture-project-id")
+        self.assertEqual(config["sdk_sha256"], hashlib.sha256(sdk).hexdigest())
+        result = self.command("python3", "scripts/release-platform-input.py", "verify", str(output))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_packaging_refuses_a_projection_with_microvm_type(self):
         path = self.repo / "capsules/home-cli/capsule.json"

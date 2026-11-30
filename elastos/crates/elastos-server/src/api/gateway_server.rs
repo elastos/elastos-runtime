@@ -120,10 +120,12 @@ async fn start_gateway_server_with_shutdown(
         collaboration_presence_product_port: collaboration.presence_product_port,
         collaboration_discovery_service: collaboration.discovery_service,
         browser_internet,
+        walletconnect: Default::default(),
         identity_manager: Arc::new(OnceLock::new()),
         cache_dir,
         data_dir: data_dir.clone(),
     };
+    super::install_custody_consent(&state);
     let browser_lifecycle_reconciler =
         super::gateway_browser::start_browser_lifecycle_reconciler(state.clone())
             .map_err(anyhow::Error::msg)?;
@@ -180,6 +182,7 @@ async fn start_gateway_server_with_shutdown(
     if let Some(on_ready) = on_ready {
         on_ready(&home_url);
     }
+    let update_notice = super::gateway_update_notice::start(data_dir.clone());
     let connections = axum_server::Handle::new();
     let server = axum_server::Server::<SocketAddr>::from_listener(listener)
         .handle(connections.clone())
@@ -206,6 +209,7 @@ async fn start_gateway_server_with_shutdown(
     while connections.connection_count() != 0 {
         tokio::task::yield_now().await;
     }
+    update_notice.shutdown().await;
     browser_lifecycle_reconciler.cancel();
     let reconciliation_result = browser_lifecycle_reconciler.join().await;
     // Finish any synchronous spawn/registration before retiring this owner or

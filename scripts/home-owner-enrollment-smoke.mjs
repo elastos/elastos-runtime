@@ -2,9 +2,23 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync } from "node:fs";
 import vm from "node:vm";
+import { webcrypto } from "node:crypto";
+import {readSigninChoice} from "../capsules/home/browser/wallet-signin-options.mjs";
 import { ownerRecoveryCommand } from "../capsules/home/browser/owner-recovery-command.js";
 import { resolve } from "node:path";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { windowTestOptions } from "./lib/walletconnect-window-resources.mjs";
+
+// Import the new dependency itself; the existing passkey VM exercises the full auth file.
+const previousDocument = globalThis.document;
+const previousWindow = globalThis.window;
+globalThis.window = { addEventListener() {} };
+globalThis.document = { querySelector: () => null };
+const { createHomeWalletSignin } = await import("../capsules/home/browser/wallet-signin-view.mjs");
+if (previousDocument === undefined) delete globalThis.document;
+else globalThis.document = previousDocument;
+if (previousWindow === undefined) delete globalThis.window;
+else globalThis.window = previousWindow;
 
 const source = readFileSync(new URL("../capsules/home/browser/shell-auth.js", import.meta.url), "utf8")
   .replace(/^import\s*\{[\s\S]*?\}\s*from\s*"[^"]+";\n/gm, "")
@@ -20,6 +34,7 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
   const values = new Map();
   const requests = [];
   const writes = [];
+  let authorityToken = "";
   let verified = false, acknowledged = false, creates = 0, gets = 0, now = 1000000;
   let writeFailure = false, readFailure = false, removeFailure = false;
   let beforeBegin = () => {}, afterBegin = () => {}, afterCreate = () => {};
@@ -27,10 +42,18 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
   let importResult = null;
   let ownerClaimed = false;
   const intent = purpose === "create" ? { purpose, public_name: "Owner" } : { purpose };
+  const passkeyName = `${purpose === "create" && !ownerRecovery ? "Owner" : "Account recovery"} · ElastOS Home (home.test)`;
   const storage = {
     getItem(name) { if (readFailure) throw Error("storage denied"); return values.get(name) ?? null; },
     setItem(name, value) { if (writeFailure) throw Error("storage full"); values.set(name, String(value)); writes.push(String(value)); },
     removeItem(name) { if (removeFailure) throw Error("storage denied"); values.delete(name); },
+  };
+  // Browser-local wallet hints have a separate lifetime from pending registration.
+  const signinValues = new Map();
+  const signinStorage = {
+    getItem(name) { return signinValues.get(name) ?? null; },
+    setItem(name, value) { signinValues.set(name, String(value)); },
+    removeItem(name) { signinValues.delete(name); },
   };
   function reload() {
     const elements = new Map();
@@ -51,31 +74,34 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
     };
     let opened = null;
     const context = vm.createContext({
-      ownerRecoveryCommand, location: { origin: "https://home.test", hostname: "home.test" },
-      document: { querySelector: element, getElementById: id => element("#" + id), body: element("body") },
+      ownerRecoveryCommand, createHomeWalletSignin, readSigninChoice:()=>readSigninChoice(signinStorage), location: { origin: "https://home.test", hostname: "home.test" },
+      document: { querySelector: element, querySelectorAll: () => [], getElementById: id => element("#" + id), body: element("body") },
       window: { PublicKeyCredential: {}, location: { protocol: "https:" }, sessionStorage: storage, atob, btoa,
         addEventListener() {}, clearTimeout() {}, setTimeout() {}, setInterval() { return 1; }, clearInterval() {} },
       navigator: { credentials: { async create(options) {
         creates++;
-        assert.equal(options.publicKey.user.name, purpose === "create" ? "Owner" : "ElastOS Home");
+        assert.equal(options.publicKey.user.name, passkeyName);
+        assert.equal(options.publicKey.user.displayName, passkeyName);
+        assert.deepEqual(Array.from(new Uint8Array(options.publicKey.user.id)), [1]);
         await afterCreate();
-        return { id: "credential", rawId: new Uint8Array([1]).buffer, type: "public-key",
-          response: { clientDataJSON: new Uint8Array([2]).buffer, attestationObject: new Uint8Array([3]).buffer } };
+        return { id: "credential", rawId: new Uint8Array([1]).buffer, type: "public-key", authenticatorAttachment: "cross-platform",
+          response: { clientDataJSON: new Uint8Array([2]).buffer, attestationObject: new Uint8Array([3]).buffer,
+            getTransports: () => ["hybrid"] } };
       }, async get() {
         gets++;
         return { id: "existing", rawId: new Uint8Array([1]).buffer, type: "public-key",
           response: { clientDataJSON: new Uint8Array([2]).buffer, authenticatorData: new Uint8Array([3]).buffer,
             signature: new Uint8Array([4]).buffer, userHandle: null } };
       } } },
-      Date: class extends Date { static now() { return now; } }, Uint8Array, ArrayBuffer, TextEncoder, AbortController, AbortSignal, atob, btoa,
-      setHomeAuthorityToken() {}, clearHomeAuthorityToken() {},
+      Date: class extends Date { static now() { return now; } }, crypto: webcrypto, Uint8Array, ArrayBuffer, TextEncoder, AbortController, AbortSignal, atob, btoa,
+      setHomeAuthorityToken(value) {authorityToken=value||"";}, getHomeAuthorityToken() {return authorityToken;}, clearHomeAuthorityToken() {authorityToken="";},
       async fetchJson(path, options = {}) {
         requests.push({ path, options });
         if (path.startsWith("/api/auth/owner-recovery/")) {
           assert.equal(options.method, "POST");
           assert.equal(options.headers["x-elastos-owner-recovery"], "terminal-code");
           if (path.endsWith("/begin")) return { schema: "elastos.auth.passkey.register.begin/v1", ceremony_id: "recovery",
-            options: { publicKey: { challenge: "AQ", user: { id: "AQ" }, excludeCredentials: [] } } };
+            options: { publicKey: { challenge: "AQ", user: { id: "AQ", name: passkeyName, displayName: passkeyName }, excludeCredentials: [] } } };
           const request = JSON.parse(options.body);
           assert.deepEqual(Object.keys(request).sort(), ["bundle", "ceremony_id", "response"]);
           assert.equal(request.ceremony_id, "recovery");
@@ -98,8 +124,15 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
           identity: { profile_readiness: { status: "ready" }, profile: { display_name: "Original Person" } } };
         if (path.endsWith("/status")) return { registered: guest || verified || ownerRecovery,
           owner_setup_pending: !guest && verified && !terminalLoss && !acknowledged, guest_registration_enabled: guest };
-        if (path.includes("/authenticate/")) return path.endsWith("/begin")
-          ? { options: { publicKey: { challenge: "AQ", allowCredentials: [] } } } : grant;
+        if (path.includes("/authenticate/")) {
+          assert.equal(options.method, "POST");
+          if (path.endsWith("/begin")) {
+            assert.match(options.headers["x-elastos-passkey-secret"], /^[0-9a-f]{64}$/);
+            return { ceremony_id: "existing-signin", options: { publicKey: { challenge: "AQ", allowCredentials: [] } } };
+          }
+          assert.equal(JSON.parse(options.body).ceremony_id, "existing-signin");
+          return grant;
+        }
         if (path.endsWith("/begin")) {
           assert.equal(options.headers["x-elastos-owner-enrollment"], guest || ownerClaimed ? undefined : "operator-secret");
           beforeBegin(options);
@@ -109,7 +142,7 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
           ownerClaimed = true;
           afterBegin();
           return { schema: "elastos.auth.passkey.register.begin/v1", ceremony_id: "ceremony",
-            options: verified ? null : { publicKey: { challenge: "AQ", user: { id: "AQ" }, excludeCredentials: [] } } };
+            options: verified ? null : { publicKey: { challenge: "AQ", user: { id: "AQ", name: passkeyName, displayName: passkeyName }, excludeCredentials: [] } } };
         }
         assert.ok(path.endsWith("/complete"));
         const request = JSON.parse(options.body);
@@ -332,12 +365,14 @@ for (const guest of [false, true]) for (const [name, reason] of [["NotAllowedErr
   assert.doesNotMatch(home.element("#home-unlock-copy").textContent, /Recovery Kit/);
   assert.match(home.element("#home-unlock-copy").textContent, /saved on this computer, a phone or a security key/);
 }
-for (const field of ["ceremony", "id", "rawId", "clientDataJson", "attestationObject", "name", "c1-start", "c1-end", "extra"]) {
+for (const field of ["ceremony", "id", "rawId", "clientDataJson", "attestationObject", "name", "c1-start", "c1-end", "extra", "transports", "attachment"]) {
   const f = fixture(), home = f.reload();
   await home.show(); await home.choose();
   await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
   const pending = JSON.parse(f.values.get(key));
-  if (field === "ceremony") pending.ceremony_id = "x".repeat(129);
+  if (field === "transports") pending.response.response.transports = Array(9).fill("hybrid");
+  else if (field === "attachment") pending.response.authenticatorAttachment = "x".repeat(65);
+  else if (field === "ceremony") pending.ceremony_id = "x".repeat(129);
   else if (field === "id" || field === "rawId") pending.response[field] = "x".repeat(8193);
   else if (field === "name") pending.intent.public_name = "é".repeat(33);
   else if (field === "c1-start") pending.intent.public_name = "bad\u0080name";
@@ -356,6 +391,8 @@ for (const guest of [false, true]) {
   await assert.rejects(home.api.runPasskeyCreate(), /completion rejected/);
   const saved = f.values.get(key);
   assert.ok(JSON.parse(saved).response, "completion rejection discarded the credential response");
+  assert.deepEqual(JSON.parse(saved).response.response.transports, ["hybrid"]);
+  assert.equal(JSON.parse(saved).response.authenticatorAttachment, "cross-platform");
   const completion = f.requests.find(r => r.path.endsWith("/complete")).options.body;
   f.advance(600000); f.response("ok");
   const resumed = f.reload(); await resumed.show(); await resumed.api.runPasskeyCreate();
@@ -401,10 +438,11 @@ for (const stage of ["before-begin", "after-create"]) {
   assert.equal(home.element("#home-enrollment-choice").hidden, false);
   home.element("#home-unlock-secondary").emit("click");
   assert.equal(home.element("#home-enrollment-choice").hidden, true);
-  assert.equal(home.element("#home-unlock-primary").textContent, "Use passkey");
+  assert.equal(home.element("#home-unlock-primary").textContent, "Sign in");
   home.element("#home-unlock-primary").emit("click"); await tick();
   assert.equal(f.gets(), 1);
   assert.equal(f.creates(), 0);
+  assert.deepEqual(home.opened(), { response: grant, flow: null });
 }
 
 
@@ -591,33 +629,45 @@ const section = (text, start, end) => {
 }
 console.log("PASS Home owner/guest Create/Recover, exact reload retry, storage, host navigation and account boundaries");
 
-if (process.argv.includes("--browser")) {
-  const { chromium } = await importProductSmokePlaywright();
+const selectedEngine = process.env.HOME_OWNER_ENROLLMENT_ENGINE;
+const engines = process.argv.includes("--browser") || selectedEngine ? await importProductSmokePlaywright() : null;
+if (engines) for (const engine of selectedEngine ? [selectedEngine] : ["chromium", "webkit"]) {
+  assert.ok(["chromium", "webkit"].includes(engine), "supported enrollment browser engine: " + engine);
+  const tabKey = engine === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+  const { skip } = windowTestOptions(engine);
+  if (skip) {
+    console.log(`Home owner enrollment smoke in ${engine} # SKIP ${skip}`);
+    continue;
+  }
   const executablePath = process.env.ELASTOS_BROWSER_EXECUTABLE || productSmokeLaunchOptions().executablePath;
-  const browser = await chromium.launch({
+  const browser = await engines[engine].launch({
     headless: true,
-    ...(executablePath ? { executablePath } : {}),
-    args: ["--disable-background-networking", "--disable-component-update", "--no-first-run"],
+    ...(engine === "chromium" && executablePath ? { executablePath } : {}),
+    ...(engine === "chromium" ? { args: ["--disable-background-networking", "--disable-component-update", "--no-first-run"] } : {}),
   });
   try {
     const page = await browser.newPage({ reducedMotion: "reduce" });
     const errors = [];
     const statusRequests = [];
+    let registered = false;
     page.on("pageerror", error => errors.push(error.message));
     const assets = new Map([
-      ["index.html", "text/html"], ["style.css", "text/css"],
+      ["index.html", "text/html"], ["style.css", "text/css"], ["wallet-signin.css", "text/css"], ["wallet-signin-connection.css", "text/css"], ["elastos-ui.css", "text/css"],
       ["shell-auth.js", "text/javascript"], ["shell-core.js", "text/javascript"],
       ["home-boot-hint.js", "text/javascript"], ["manifest.webmanifest", "application/manifest+json"],
       ["elastos-logo.svg", "image/svg+xml"], ["elastos-home-icon.svg", "image/svg+xml"],
-      ["elastos-home-icon-192.png", "image/png"],
+      ["elastos-home-icon-192.png", "image/png"], ["assets/fonts/Inter-latin-var.woff2", "font/woff2"],
     ]);
     await page.route("**/*", async route => {
       const url = new URL(route.request().url());
       assert.equal(url.origin, "https://home-enrollment.test");
+      if (url.pathname === "/apps/home-gui/wallpaper.webp") {
+        return route.fulfill({ contentType: "image/webp", body: readFileSync(new URL("../capsules/home-gui/browser/wallpaper.webp", import.meta.url)) });
+      }
       if (url.pathname === "/api/auth/passkey/status") {
         assert.equal(route.request().method(), "GET");
         statusRequests.push(url.pathname);
-        return route.fulfill({ json: { registered: false, guest_registration_enabled: false } });
+        return route.fulfill({ json: { registered, guest_registration_enabled: false } });
       }
       const name = url.pathname.slice("/apps/home/".length);
       assert(url.pathname.startsWith("/apps/home/"));
@@ -629,8 +679,8 @@ if (process.argv.includes("--browser")) {
           await showHomeUnlock(() => { throw new Error("Unexpected enrollment dispatch"); });
         ` });
       }
-      assert(assets.has(name), "unexpected fixture request: " + url.pathname);
-      return route.fulfill({ contentType: assets.get(name),
+      assert(assets.has(name) || /^[a-z][a-z0-9-]*\.(mjs|js)$/.test(name), "unexpected fixture request: " + url.pathname);
+      return route.fulfill({ contentType: assets.get(name) || "text/javascript",
         body: readFileSync(new URL("../capsules/home/browser/" + name, import.meta.url)) });
     });
     for (const [width, height] of [[1280, 900], [390, 844], [320, 568]]) {
@@ -673,7 +723,7 @@ if (process.argv.includes("--browser")) {
         assert(controls.includes("home-unlock-primary"));
         await radio.focus();
         for (const [index, id] of controls.entries()) {
-          if (index) await page.keyboard.press("Tab");
+          if (index) await page.keyboard.press(tabKey);
           const control = page.locator("#" + id);
           assert(await control.evaluate(el => el === document.activeElement), "native Tab must reach " + id);
           await control.scrollIntoViewIfNeeded();
@@ -691,8 +741,18 @@ if (process.argv.includes("--browser")) {
       assert(await page.getByLabel("Your display name", { exact: true }).isVisible());
     }
     assert.equal(statusRequests.length, 3);
+    registered = true;
+    for (const [width, height] of [[1280, 900], [390, 844], [320, 568]]) {
+      await page.setViewportSize({ width, height });
+      await page.goto("https://home-enrollment.test/apps/home/index.html");
+      const recover = page.getByRole("button", { name: "Recover this Home with your Recovery Kit", exact: true });
+      await recover.click();
+      await page.getByRole("dialog", { name: "Recover this Home", exact: true }).waitFor();
+      assert(await page.getByLabel("Code from the terminal", { exact: true }).isVisible());
+    }
+    assert.equal(statusRequests.length, 6);
     assert.deepEqual(errors, []);
-    console.log("PASS isolated browser: six Create/Recover views, accessible dialog, native radios, 44px targets, scrollable keyboard controls, viewport bounds, zero page errors");
+    console.log("PASS " + engine + " isolated browser: six Create/Recover views, accessible dialog, native radios, 44px targets, scrollable keyboard controls, viewport bounds, zero page errors");
   } finally {
     await browser.close();
   }

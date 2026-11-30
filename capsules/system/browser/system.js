@@ -1,9 +1,13 @@
+import { inventoryEntryUses, readWalletInventory, requestWalletSigninChange, walletSigninControls, watchWalletSigninMethods } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
+import { connectorName, walletNetwork, shortWalletAddress } from "/apps/home/wallet-signin-flow.mjs?v=wallet-signin-2";
+import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-2";
+import { createTransferProgress, announceTransferProgress } from "./transfer-progress.js?v=download-progress-20261112";
 import {
   gatePreviewAuditView,
   inspectActionRequestValidation,
   provenanceView,
 } from "./esp-projections.mjs";
-import { createHomeClipboardClient } from "/apps/home/home-clipboard-client.js?v=home-20260726a";
+import { createHomeClipboardClient } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 import { createHomeBackgroundImage } from "/apps/home/home-background-image.js?v=home-20261101d";
 
 const errorNode = document.querySelector(".system-error");
@@ -35,7 +39,15 @@ const dockAutoHideInput = document.querySelector("#dock-autohide");
 const uiSoundsInput = document.querySelector("#ui-sounds");
 const passkeyStatusNode = document.querySelector('[data-field="passkey-status"]');
 const accountListNode = document.querySelector("#account-list");
+let walletSigninListVersion = 0;
+let walletSigninMethods = {principal_id:"", entries:[], apps_available:false, unavailable:false, paymentUnavailable:false};
+let walletSigninNotice = "";
+let waitForAccountListRelease = async () => {};
+const walletAddButton = document.querySelector("#wallet-signin-add");
 const passkeyAddButton = document.querySelector("#passkey-add");
+const passkeyRemoveDialog = document.querySelector("#passkey-remove-dialog");
+const LAST_ACCOUNT_PASSKEY_REMOVAL_MESSAGE = "Keep a passkey on this account, or choose Remove account.";
+const LAST_ADMIN_PASSKEY_REMOVAL_MESSAGE = "Add another admin passkey first.";
 const recoveryDownloadButton = document.querySelector("#recovery-download");
 const recoveryProfileSetup = document.querySelector("#recovery-profile-setup");
 const recoveryProfileName = document.querySelector("#recovery-profile-name");
@@ -60,8 +72,14 @@ const technicalInspectDetailNode = document.querySelector("#technical-inspect-de
 const technicalInspectStatusNode = document.querySelector("#technical-inspect-status");
 const technicalInspectRefreshButton = document.querySelector("#technical-inspect-refresh");
 const deviceDidCopyButton = document.querySelector("#device-did-copy");
+const backgroundChoice = document.querySelector("#update-background-choice");
+let backgroundBusy = false;
+let backgroundSaveError = "";
+let backgroundSaveState = "";
+let focusUpdateRequested = false;
 const runtimeUpdateNode = document.querySelector("#runtime-update");
 const runtimeUpdateButton = document.querySelector("#runtime-update-apply");
+const runtimeUpdateProgressNode = document.querySelector("#runtime-update-progress");
 const runtimeUpdateStatusNode = document.querySelector("#runtime-update-status");
 const sourceChannelChoice = document.querySelector("#source-channel-choice");
 const sourceChannelStatus = document.querySelector("#source-channel-status");
@@ -128,6 +146,7 @@ let accentCustomWriteTimer = 0;
 let deviceDidValue = "";
 let deviceDidCopyTimer = 0;
 let systemSummaryInFlight = null;
+let currentProofBindingId = "";
 let runtimeUpdate;
 let runtimeUpdatePending = null;
 let runtimeUpdateBusy = false;
@@ -193,6 +212,7 @@ const backgroundImage = createHomeBackgroundImage({
   onError: () => showBackgroundStatus("Home could not load the image. Close System and open it to retry.", "error"),
 });
 
+configureUpdateNotice();
 boot().catch((error) => {
   console.error("system boot failed", error);
   showError(error);
@@ -292,12 +312,14 @@ function configureHomeRecoverySave() {
           ok = await onRecoveryDownload({ isActive: () => active && frameHomeToken === apiHomeToken });
         } else if (data.action === "navigate" && query && typeof query === "object"
           && !Array.isArray(query)
-          && Object.keys(query).every(key => key === "settings" || key === "recovery")
+          && Object.keys(query).every(key => key === "settings" || key === "recovery" || key === "focus")
           && typeof query.settings === "string"
           && normalizedRequestedSettingsTab(query.settings) === query.settings
           && query.settings !== ""
           && (query.recovery === undefined || (query.recovery === "import" && query.settings === "security"))) {
           activateSettingsTab(query.settings);
+          focusUpdateRequested = false;
+          if (query.focus === "update" && query.settings === "about") focusUpdateCard();
           if (query.settings === "security") {
             (query.recovery === "import" ? recoveryImportInput
               : (recoveryProfileRequired ? recoveryProfileName : recoveryDownloadButton))?.focus();
@@ -409,10 +431,14 @@ async function refreshSystemSummary() {
 async function fetchJson(url, init) {
   const response = await fetch(url, init);
   if (!response.ok) {
+    if ([401,403].includes(response.status) && apiHomeToken && homeParentOrigin) {
+      window.top.postMessage({type:"home:session-check",homeToken:apiHomeToken},homeParentOrigin);
+    }
     const detail = await response.text().catch(() => "");
     const suffix = detail.trim() ? ` ${detail.trim()}` : ` ${response.statusText}`;
     const error = new Error(`request failed: ${response.status}${suffix}`);
     error.status = response.status;
+    error.detail = detail.trim();
     throw error;
   }
   return response.json();
@@ -448,7 +474,10 @@ function renderSystemSummary(systemSummary) {
   acceptAppearance(appearance);
   setRuntimeState(runtime);
   setSourceState(source);
+  // A full setting snapshot owns feedback invalidation before either status draws.
+  if (backgroundSettingState(systemSummary.runtime_update?.background_checks) !== backgroundSaveState) backgroundSaveError = "";
   renderRuntimeUpdate(systemSummary.runtime_update);
+  renderUpdateNotice();
 }
 
 function setField(field, value, emptyText, titleValue) {
@@ -807,10 +836,13 @@ async function onGuestRegistrationChange() {
   clearGuestRegistrationStatus();
   guestRegistrationInput.disabled = true;
   try {
+    const intent = { enabled: guestRegistrationInput.checked };
+    const stepUpToken = currentProofBindingId.startsWith("proof:signin-wallet:")
+      ? await requestPasskeyStepUp("auth.account.guest-registration", intent) : "";
     const access = await fetchJson("/api/apps/system/access/guest-registration", {
       method: "POST",
-      headers: shellHeaders({ "content-type": "application/json" }),
-      body: JSON.stringify({ enabled: guestRegistrationInput.checked }),
+      headers: shellHeaders({ "content-type": "application/json", ...(stepUpToken ? { "x-elastos-step-up-token": stepUpToken } : {}) }),
+      body: JSON.stringify(intent),
     });
     setAccessPolicy(access);
     showGuestRegistrationStatus(access.guest_registration_enabled ? "Guest creation on." : "Guest creation off.", "success");
@@ -878,10 +910,13 @@ async function updateCommunityPresence(mode) {
   setCommunityPresenceOptions(mode, true);
   setHiddenFields("community-presence-status", true);
   try {
+    const intent = { mode };
+    const stepUpToken = mode !== "hidden" && currentProofBindingId.startsWith("proof:signin-wallet:")
+      ? await requestPasskeyStepUp("community.presence.grant", intent) : "";
     const presence = await fetchRuntimeUpdateJson({
       method: "POST",
-      headers: shellHeaders({ "content-type": "application/json" }),
-      body: JSON.stringify({ mode }),
+      headers: shellHeaders({ "content-type": "application/json", ...(stepUpToken ? { "x-elastos-step-up-token": stepUpToken } : {}) }),
+      body: JSON.stringify(intent),
     }, "/api/apps/system/community/presence");
     communityPresenceBusy = false;
     renderCommunityPresence(presence);
@@ -916,6 +951,8 @@ function configureAiProvider() {
   const selectedProvider = () => (providerSelect.value === "venice" ? "venice" : "openrouter");
   let editingId = "";
   let latestStatus = null;
+  let canChangeHosted = false;
+  const readOnlyMessage = "Sign in with a passkey to change hosted AI.";
   // Inbox decisions change hosted access while System is open; Home reports them as
   // `inbox.changed`. Refresh then and when System is shown again, but never under the
   // person's open form or while one of this page's own requests is in flight.
@@ -934,17 +971,17 @@ function configureAiProvider() {
   };
   const updateValidationEnd = () => {
     const state = latestStatus?.validation_egress_approval_state?.[selectedProvider()];
-    validationEndButton.hidden = state !== "pending" && state !== "approved";
+    validationEndButton.hidden = !canChangeHosted || (state !== "pending" && state !== "approved");
   };
   const setBusy = (busy) => {
-    addButton.disabled = busy || !hasShellAccess();
-    nameInput.disabled = busy || !hasShellAccess();
-    providerSelect.disabled = busy || !hasShellAccess() || Boolean(editingId);
-    keyInput.disabled = busy || !hasShellAccess();
-    modelSelect.disabled = busy || !hasShellAccess();
-    validateButton.disabled = busy || !hasShellAccess();
-    validationEndButton.disabled = busy || !hasShellAccess();
-    saveButton.disabled = busy || !hasShellAccess();
+    addButton.disabled = busy || !hasShellAccess() || !canChangeHosted;
+    nameInput.disabled = busy || !hasShellAccess() || !canChangeHosted;
+    providerSelect.disabled = busy || !hasShellAccess() || !canChangeHosted || Boolean(editingId);
+    keyInput.disabled = busy || !hasShellAccess() || !canChangeHosted;
+    modelSelect.disabled = busy || !hasShellAccess() || !canChangeHosted;
+    validateButton.disabled = busy || !hasShellAccess() || !canChangeHosted;
+    validationEndButton.disabled = busy || !hasShellAccess() || !canChangeHosted;
+    saveButton.disabled = busy || !hasShellAccess() || !canChangeHosted;
     cancelButton.disabled = busy;
     cancelButton.textContent = latestStatus?.staged_connections?.some((entry) => entry.id === editingId)
       ? "Close" : "Cancel";
@@ -997,7 +1034,7 @@ function configureAiProvider() {
     formNode.hidden = true;
     instancesNode.hidden = false;
     document.querySelector("#local-models").hidden = false;
-    addButton.hidden = false;
+    addButton.hidden = !canChangeHosted;
     nameInput.value = "";
     keyInput.value = "";
     providerSelect.value = "openrouter";
@@ -1007,6 +1044,7 @@ function configureAiProvider() {
     if (liveRefreshWanted) scheduleLiveRefresh();
   };
   const showForm = (instance) => {
+    if (!canChangeHosted) return;
     formNode.hidden = false;
     instancesNode.hidden = true;
     document.querySelector("#local-models").hidden = true;
@@ -1024,11 +1062,10 @@ function configureAiProvider() {
     keyInput.focus();
     setBusy(false);
   };
-  // Rebuilding the list keeps the disclosures the person opened and the control they focused.
+  // Rebuilding the list keeps the control the person focused.
   const controlKey = (node) => [node.closest(".ai-provider-instance")?.dataset.offerId, node.tagName, node.textContent].join("\n");
   const renderInstances = (status) => {
     const connections = status && Array.isArray(status.connections) ? status.connections : [];
-    const opened = new Set([...instancesNode.querySelectorAll("details[open]")].map((node) => node.parentElement?.dataset.offerId));
     const focused = instancesNode.contains(document.activeElement) ? controlKey(document.activeElement) : "";
     instancesNode.replaceChildren();
     for (const connection of connections) {
@@ -1063,7 +1100,7 @@ function configureAiProvider() {
       disconnectButton.type = "button";
       disconnectButton.textContent = "Disconnect";
       disconnectButton.addEventListener("click", async () => {
-        if (!hasShellAccess()) return;
+        if (!hasShellAccess() || !canChangeHosted) return;
         setBusy(true);
         showState("", "");
         try {
@@ -1088,20 +1125,19 @@ function configureAiProvider() {
         : connection.egress_state === "paused" ? "External HTTPS paused"
         : "";
       if (state.textContent) title.append(state);
-      const more = document.createElement("details");
+      const more = document.createElement("div");
       more.className = "ai-provider-details";
-      more.open = opened.has(connection.id);
-      const summary = document.createElement("summary");
+      const summary = document.createElement("p");
       summary.textContent = "Details and access";
       const secondary = document.createElement("div");
       secondary.className = "system-inline-row";
-      if (connection.approval_state === "approved" || ["pending", "approved"].includes(connection.egress_approval_state)) {
+      if (canChangeHosted && (connection.approval_state === "approved" || ["pending", "approved"].includes(connection.egress_approval_state))) {
         const endApproval = document.createElement("button");
         endApproval.className = "pc2-btn pc2-btn-secondary";
         endApproval.type = "button";
         endApproval.textContent = "End hosted approval";
         endApproval.addEventListener("click", async () => {
-          if (!hasShellAccess()) return;
+          if (!hasShellAccess() || !canChangeHosted) return;
           endApproval.disabled = true;
           try {
             await hostedFetch("/api/apps/system/approval-lens/revoke", {
@@ -1117,13 +1153,14 @@ function configureAiProvider() {
         });
         secondary.append(endApproval);
       }
-      secondary.append(disconnectButton);
+      if (canChangeHosted) secondary.append(disconnectButton);
       more.append(summary, secondary);
       // A decision model saved by an earlier release cannot run Assistant
       // prompts; it stays listed so it can be disconnected.
-      if (connection.operation === "decision.evaluate") actions.append(replaceButton);
-      else actions.append(useButton, replaceButton);
-      card.append(title, detail, actions, more);
+      if (connection.operation !== "decision.evaluate") actions.append(useButton);
+      if (canChangeHosted) actions.append(replaceButton);
+      card.append(title, detail, actions);
+      if (canChangeHosted) card.append(more);
       instancesNode.append(card);
     }
     for (const staged of Array.isArray(status?.staged_connections) ? status.staged_connections : []) {
@@ -1147,7 +1184,7 @@ function configureAiProvider() {
       discard.type = "button";
       discard.textContent = "Discard staged key";
       discard.addEventListener("click", async () => {
-        if (!hasShellAccess()) return;
+        if (!hasShellAccess() || !canChangeHosted) return;
         discard.disabled = true;
         showState("Finishing any current key check, then removing the staged key.", "");
         try {
@@ -1162,15 +1199,25 @@ function configureAiProvider() {
           discard.disabled = false;
         }
       });
-      card.append(detail, resume, discard);
+      card.append(detail);
+      if (canChangeHosted) card.append(resume, discard);
       instancesNode.append(card);
     }
     if (focused) {
-      [...instancesNode.querySelectorAll("button, summary")].find((node) => controlKey(node) === focused)?.focus({ preventScroll: true });
+      [...instancesNode.querySelectorAll("button")].find((node) => controlKey(node) === focused)?.focus({ preventScroll: true });
     }
   };
   const applyStatus = (status) => {
+    const wasReadOnly = !canChangeHosted;
     latestStatus = status;
+    canChangeHosted = status?.can_change === true;
+    addButton.hidden = !canChangeHosted;
+    if (!canChangeHosted) {
+      hideForm();
+      showState(readOnlyMessage, "");
+    } else if (wasReadOnly) {
+      showState("", "");
+    }
     const egressNote = document.querySelector("#ai-provider-egress-note");
     egressNote.hidden = latestStatus.hosted_external_https !== "paused";
     egressNote.textContent = egressNote.hidden ? "" : "External HTTPS is paused on this Home.";
@@ -1209,7 +1256,7 @@ function configureAiProvider() {
     if (!liveRefreshTimer) liveRefreshTimer = window.setTimeout(runLiveRefresh, 250);
   };
   validationEndButton.addEventListener("click", async () => {
-    if (!hasShellAccess()) return;
+    if (!hasShellAccess() || !canChangeHosted) return;
     setBusy(true);
     try {
       await hostedFetch("/api/apps/system/approval-lens/revoke", {
@@ -1238,7 +1285,7 @@ function configureAiProvider() {
     showPrivacy(selectedOption ? selectedOption.dataset.privacy : "");
   });
   validateButton.addEventListener("click", async () => {
-    if (!hasShellAccess()) return;
+    if (!hasShellAccess() || !canChangeHosted) return;
     setBusy(true);
     showState("", "");
     // The check sends the typed key, or with a blank field a key staged by an earlier check.
@@ -1285,7 +1332,7 @@ function configureAiProvider() {
     }
   });
   saveButton.addEventListener("click", async () => {
-    if (!hasShellAccess()) return;
+    if (!hasShellAccess() || !canChangeHosted) return;
     setBusy(true);
     showState("", "");
     try {
@@ -1351,9 +1398,50 @@ function configurePasskeyAccess() {
     return;
   }
   if (accountListNode) {
+    configureAccountListPresses();
+    watchWalletSigninMethods(() => refreshAccountList().catch(error => showError(error)), homeParentOrigin);
+    walletAddButton?.addEventListener("click", () => changeWalletSignin("add"));
     accountListNode.addEventListener("click", onAccountListClick);
   }
   passkeyAddButton?.addEventListener("click", onPasskeyAdd);
+}
+
+function configureAccountListPresses() {
+  const accountControls = accountListNode.parentElement;
+  const pointers = new Map(), keys = new Set(), waiters = new Set();
+  let releasePending = false, cancelClick = false;
+  function finishPress() {
+    // Defer pending renders past this release event's listeners.
+    releasePending = true;
+    setTimeout(() => {
+      releasePending = false; cancelClick = false;
+      if (pointers.size || keys.size) return;
+      for (const resolve of waiters) resolve();
+      waiters.clear();
+    }, 0);
+  }
+  waitForAccountListRelease = () => pointers.size || keys.size || releasePending
+    ? new Promise(resolve => waiters.add(resolve)) : Promise.resolve();
+  accountControls.addEventListener('pointerdown', event => {
+    const control = event.target.closest('button, a') || event.target;
+    pointers.set(event.pointerId, control);
+    control.setPointerCapture(event.pointerId);
+  }, true);
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) document.addEventListener(type, event => {
+    const control = pointers.get(event.pointerId);
+    if (!control) return;
+    if (type === 'pointerup') cancelClick = !control.contains(document.elementFromPoint(event.clientX, event.clientY));
+    pointers.delete(event.pointerId); finishPress();
+  }, true);
+  accountControls.addEventListener('click', event => {
+    if (cancelClick && event.detail) {event.preventDefault(); event.stopImmediatePropagation();}
+  }, true);
+  accountControls.addEventListener('keydown', event => {if (event.key === ' ' || event.key === 'Enter') keys.add(event.key);}, true);
+  document.addEventListener('keyup', event => {if (keys.delete(event.key)) finishPress();}, true);
+  window.addEventListener('blur', () => {pointers.clear(); keys.clear(); finishPress();});
+  accountControls.addEventListener('focusout', event => {
+    if (keys.size && !accountControls.contains(event.relatedTarget)) {keys.clear(); finishPress();}
+  });
 }
 
 function configureRecoveryAccess() {
@@ -1405,11 +1493,9 @@ function configureTechnicalDetails() {
     return;
   }
   technicalInspectRefreshButton.disabled = !hasShellAccess();
-  technicalDetailsNode.addEventListener("toggle", () => {
-    if (technicalDetailsNode.open && technicalInspectEntries.length === 0 && hasShellAccess()) {
-      refreshTechnicalDetails().catch(onTechnicalDetailsError);
-    }
-  });
+  if (technicalInspectEntries.length === 0) {
+    showTechnicalInspectStatus("Select Refresh to load component details.", "");
+  }
   technicalInspectRefreshButton?.addEventListener("click", () => {
     refreshTechnicalDetails().catch(onTechnicalDetailsError);
   });
@@ -2485,20 +2571,163 @@ function joinWords(values) {
   return `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
 }
 
+function walletSigninEntries() {
+  return Array.isArray(walletSigninMethods.entries) ? walletSigninMethods.entries : [];
+}
+
+function emptyWalletSignin(principal = "") {
+  return {principal_id: principal, entries: [], apps_available: false, unavailable: false, paymentUnavailable: false};
+}
+
+function mergePaymentUnknownEntries(previous, incoming) {
+  const incomingList = Array.isArray(incoming) ? incoming : [];
+  const previousById = new Map();
+  for (const entry of previous) {
+    if (entry?.inventory_id) previousById.set(entry.inventory_id, entry);
+  }
+  const merged = incomingList.map((entry) => {
+    const prior = previousById.get(entry.inventory_id);
+    if (prior) previousById.delete(entry.inventory_id);
+    const priorUses = prior ? inventoryEntryUses(prior) : {payments: false, builtIn: false};
+    if (prior && (priorUses.payments || priorUses.builtIn) && !(entry.accounts || []).length) {
+      return {
+        ...entry,
+        accounts: prior.accounts,
+        wallet_display_name: entry.wallet_display_name || prior.wallet_display_name,
+        payment_unavailable: true,
+      };
+    }
+    return {...entry, payment_unavailable: true};
+  });
+  for (const prior of previousById.values()) {
+    const uses = inventoryEntryUses(prior);
+    if (uses.payments || uses.builtIn) merged.push({...prior, payment_unavailable: true});
+  }
+  return merged;
+}
+
+async function changeWalletSignin(action, methodId = "") {
+  const previousMethods = new Set(walletSigninEntries().map(entry => entry.sign_in?.proof_binding_id).filter(Boolean));
+  setWalletSigninNotice("");
+  const button=action==="add"?document.querySelector("#wallet-signin-add"):null;
+  if(button){button.setAttribute("aria-busy","true");}
+  try {
+    const result = await requestWalletSigninChange({action, methodId, token:apiHomeToken, origin:homeParentOrigin});
+    await refreshAccountList();
+    if (result?.status === "complete") {
+      const added = walletSigninEntries().find(entry => entry.sign_in && !previousMethods.has(entry.sign_in.proof_binding_id));
+      const addedName = added?.wallet_display_name || added?.accounts?.[0]?.wallet_display_name
+        || (added ? connectorName(added.sign_in?.connector || added.accounts?.[0]?.connector_id) : "Wallet");
+      setWalletSigninNotice(action === "add" ? `${addedName} added for sign-in.` : "Wallet removed from sign-in.");
+    }
+    if(result?.status === "unknown") showSigninListFailure("Home has not confirmed this change.",()=>changeWalletSignin(action,methodId),"Check again");
+    if(result?.status === "busy") showSigninListFailure("Finish the open wallet request before you start another change.",()=>changeWalletSignin(action,methodId));
+    if (["failed", "changed"].includes(result?.status)) showSigninListFailure("Home could not change this wallet.",()=>changeWalletSignin(action,methodId));
+  } catch (error) { showSigninListFailure("Home could not change this wallet.",()=>changeWalletSignin(action,methodId)); }
+  finally {if(button){button.removeAttribute("aria-busy");}}
+}
+
+function walletSigninNoticeNode() {
+  const notice = document.createElement('p'); notice.dataset.walletSigninNotice = '';
+  notice.className = 'wallet-signin-result'; notice.setAttribute('role', 'status');
+  notice.textContent = walletSigninNotice; return notice;
+}
+
+function setWalletSigninNotice(message) {
+  walletSigninNotice = message;
+  const wallets = accountListNode?.querySelector('.system-signin-wallets');
+  wallets?.querySelector('[data-wallet-signin-notice]')?.remove();
+  if (message) wallets?.querySelector('h3')?.after(walletSigninNoticeNode());
+}
+
+function showSigninListFailure(message, retryAction = () => refreshAccountList().catch(error => showError(error)), retryLabel = "Try again") {
+  const retry = document.createElement("button");
+  retry.type = "button"; retry.className = "system-button system-button-secondary";
+  retry.textContent = retryLabel; retry.onclick = retryAction;
+  const error = document.createElement("p"); error.textContent = message;
+  accountListNode.prepend(error, retry);
+}
+
 async function refreshAccountList() {
-  if (!accountListNode || !hasShellAccess()) {
+  if (!accountListNode || !hasShellAccess()) return;
+  const version = ++walletSigninListVersion;
+  let data;
+  try { data = await fetchJson("/api/auth/passkeys", {headers:shellHeaders()}); }
+  catch {
+    await waitForAccountListRelease();
+    if (version !== walletSigninListVersion) return;
+    accountListNode.replaceChildren();
+    showSigninListFailure("Home could not load sign-in methods.");
     return;
   }
-  const data = await fetchJson("/api/auth/passkeys", {
-    headers: shellHeaders(),
-  });
-  renderAccounts(Array.isArray(data.passkeys) ? data.passkeys : []);
+  const passkeys = Array.isArray(data.passkeys) ? data.passkeys : [];
+  const currentPrincipal = readText(passkeys.find((account) => account.current)?.principal_id);
+  let inventory = null;
+  let inventoryUnavailable = false;
+  try {
+    inventory = await readWalletInventory(apiHomeToken);
+  } catch {
+    inventoryUnavailable = true;
+  }
+  try {
+    await waitForAccountListRelease();
+    if (version !== walletSigninListVersion) return;
+    if (inventory && currentPrincipal && inventory.principal_id !== currentPrincipal) {
+      if (walletSigninMethods.principal_id !== currentPrincipal) {
+        walletSigninNotice = "";
+        walletSigninMethods = emptyWalletSignin(currentPrincipal);
+      }
+      renderAccounts(passkeys);
+      return;
+    }
+    if (inventory) {
+      if (walletSigninMethods.principal_id !== inventory.principal_id) {
+        walletSigninNotice = "";
+        walletSigninMethods = emptyWalletSignin(inventory.principal_id);
+      }
+      const incoming = Array.isArray(inventory.entries) ? inventory.entries : [];
+      const appsAvailable = inventory.apps_available !== false;
+      walletSigninMethods = {
+        principal_id: inventory.principal_id,
+        entries: appsAvailable ? incoming : mergePaymentUnknownEntries(walletSigninEntries(), incoming),
+        apps_available: appsAvailable,
+        unavailable: false,
+        paymentUnavailable: !appsAvailable,
+      };
+    } else {
+      if (currentPrincipal && walletSigninMethods.principal_id !== currentPrincipal) {
+        walletSigninNotice = "";
+        walletSigninMethods = emptyWalletSignin(currentPrincipal);
+      }
+      walletSigninMethods = {
+        principal_id: currentPrincipal || walletSigninMethods.principal_id,
+        entries: [],
+        apps_available: false,
+        unavailable: inventoryUnavailable,
+        paymentUnavailable: false,
+      };
+    }
+    renderAccounts(passkeys);
+    if (walletSigninMethods.unavailable) {
+      showSigninListFailure("Home could not load your wallets.");
+    } else if (walletSigninMethods.paymentUnavailable) {
+      showSigninListFailure("Home could not load payment wallets.");
+    }
+  } catch {
+    await waitForAccountListRelease();
+    if (version !== walletSigninListVersion) return;
+    walletSigninMethods = {principal_id: currentPrincipal, entries: [], apps_available: false, unavailable: true, paymentUnavailable: false};
+    renderAccounts(passkeys);
+    showSigninListFailure("Home could not load your wallets.");
+  }
 }
 
 function renderAccounts(accounts) {
   if (!accountListNode) {
     return;
   }
+  const focusedPasskey = accountListNode.contains(document.activeElement)
+    ? document.activeElement.dataset.passkeyRevoke : "";
   accountListNode.replaceChildren();
   const activeAccounts = accounts.filter((account) => !account.revoked_at);
   if (activeAccounts.length === 0) {
@@ -2513,150 +2742,252 @@ function renderAccounts(accounts) {
   const adminAccountCount = new Set(activeAccounts
     .filter((account) => readText(account.role) === "admin")
     .map((account) => readText(account.principal_id))).size;
-  const currentPrincipalId = readText(activeAccounts.find((account) => account.current)?.principal_id);
-  const table = document.createElement("table");
-  table.className = "account-table";
-  table.innerHTML = `
-    <thead>
-      <tr>
-        <th scope="col">Account</th>
-        <th scope="col">Role</th>
-        <th scope="col">Sign-in</th>
-        <th scope="col">Last used</th>
-        <th scope="col">Actions</th>
-      </tr>
-    </thead>
-  `;
-  const body = document.createElement("tbody");
-  for (const account of activeAccounts) {
-    body.append(accountRow(account, {
-      activeCount: activeAccounts.length,
-      adminPasskeyCount,
-      adminAccountCount,
-      currentPrincipalId,
-    }));
+  const currentPrincipalId = walletSigninMethods.principal_id || readText(activeAccounts.find((account) => account.current)?.principal_id);
+  const groups = new Map();
+  for (const passkey of activeAccounts) {
+    const id = readText(passkey.principal_id);
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(passkey);
   }
-  table.append(body);
-  accountListNode.append(table);
+  for (const [id, passkeys] of groups) {
+    const account = passkeys[0];
+    const block = document.createElement("section");
+    block.className = "account-block";
+    const header = document.createElement("div");
+    header.className = "account-header";
+    const identity = document.createElement("div");
+    identity.className = "account-identity";
+    const name = document.createElement("h2");
+    name.textContent = readText(account.display_name)
+      || (id === currentPrincipalId ? currentProfileName || "Current account" : "Account");
+    const role = document.createElement("span");
+    role.className = "account-role";
+    role.dataset.role = readText(account.role) || "guest";
+    role.textContent = passkeyRoleLabel(account.role) + (id === currentPrincipalId ? " · You" : "");
+    identity.append(name, role);
+    const accountActions = document.createElement("div");
+    accountActions.className = "account-header-actions";
+    header.append(identity, accountActions);
+    const table = document.createElement("table");
+    table.className = "account-table";
+    table.setAttribute("aria-label", `${name.textContent}: sign-in methods`);
+    table.innerHTML = `<thead><tr><th scope="col">Passkey</th><th scope="col">Last used</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>`;
+    const body = document.createElement("tbody");
+    const labels = passkeys.map(passkey => readText(passkey.added_from).split(" (added from ")[0] || "Passkey");
+    for (const [index, passkey] of passkeys.entries()) {
+      const label = labels[index];
+      const repeated = labels.filter(value => value === label).length > 1;
+      body.append(accountRow(passkey, {
+        adminPasskeyCount, adminAccountCount, currentPrincipalId,
+        accountPasskeyCount: passkeys.length,
+        accountActions: index === 0 ? accountActions : null,
+        methodName: repeated ? `${label} ${labels.slice(0, index + 1).filter(value => value === label).length}` : label,
+      }));
+    }
+    table.append(body);
+    block.append(header, table);
+    if (id === walletSigninMethods.principal_id) {
+      const wallets = document.createElement('section'); wallets.className = 'system-signin-wallets';
+      const heading = document.createElement('h3'); heading.textContent = 'Wallets for sign-in'; wallets.append(heading);
+      if (walletSigninNotice) wallets.append(walletSigninNoticeNode());
+      for (const entry of walletSigninEntries()) wallets.append(walletAccountRow(entry));
+      if (walletAddButton) {walletAddButton.className='el-button el-button-primary';wallets.append(walletAddButton);}
+      block.append(wallets);
+    }
+    accountListNode.append(block);
+  }
+  if (focusedPasskey) [...accountListNode.querySelectorAll('[data-passkey-revoke]')]
+    .find(control => control.dataset.passkeyRevoke === focusedPasskey)?.focus({preventScroll:true});
 }
 
 function accountRow(passkey, listState = {}) {
   const row = document.createElement("tr");
   row.className = "account-row";
-
-  const nameCell = accountCell("Account", "account-name");
+  const nameCell = accountCell("Passkey", "account-name");
   const nameWrap = document.createElement("div");
   nameWrap.className = "account-name-wrap";
-
   const title = document.createElement("strong");
-  const role = passkeyRoleLabel(passkey.role);
-  const label = readText(passkey.display_name)
-    || (passkey.current ? currentProfileName || "Current account" : "Account");
-  title.textContent = label;
-
+  title.className = "passkey-name";
+  title.textContent = listState.methodName;
   nameWrap.append(title);
+  const added = document.createElement("small");
+  added.className = "passkey-added";
+  added.textContent = `Added ${formatAccountDate(passkey.created_at)}`;
+  nameWrap.title = `${readText(passkey.added_from) || "Passkey"} · Added ${formatAccountDate(passkey.created_at)}`;
+  nameWrap.append(added);
+  if (passkey.current) {
+    const current = document.createElement("small");
+    current.className = "passkey-current";
+    current.textContent = "Current passkey";
+    nameWrap.append(current);
+  }
   nameCell.append(nameWrap);
-
-  const roleCell = accountCell("Role", "account-role-cell");
-  const roleBadge = document.createElement("span");
-  roleBadge.className = "account-role";
-  roleBadge.dataset.role = readText(passkey.role) || "guest";
-  roleBadge.textContent = passkey.current ? `${role} · current` : role;
-  roleCell.append(roleBadge);
-
-  const methodCell = accountCell("Sign-in", "account-method");
-  methodCell.textContent = "Passkey";
-
   const usedCell = accountCell("Last used", "account-used");
-  usedCell.textContent = passkey.last_used_at ? formatTimestamp(passkey.last_used_at) : "Not used yet";
-
+  usedCell.textContent = passkey.last_used_at ? formatAccountDate(passkey.last_used_at) : "Not used yet";
   const actions = document.createElement("div");
   actions.className = "account-actions";
-
   const passkeyRole = readText(passkey.role);
   const canManagePasskeyRoles = currentAccess.role === "admin";
   const adminAccountCount = Number(listState.adminAccountCount);
   const ownAccount = Boolean(listState.currentPrincipalId)
     && readText(passkey.principal_id) === listState.currentPrincipalId;
-  if (canManagePasskeyRoles && passkeyRole === "guest") {
+  if (listState.accountActions && canManagePasskeyRoles && passkeyRole === "guest") {
     const promote = document.createElement("button");
-    promote.className = "system-button system-button-secondary passkey-promote";
+    promote.className = "el-button passkey-promote";
     promote.type = "button";
     promote.textContent = "Make admin";
     promote.dataset.passkeyPromote = passkey.proof_binding_id || "";
     promote.disabled = !promote.dataset.passkeyPromote || !hasShellAccess();
-    actions.append(promote);
+    listState.accountActions.append(promote);
   }
-  if (canManagePasskeyRoles && passkeyRole === "admin" && !passkey.current && !ownAccount) {
+  if (listState.accountActions && canManagePasskeyRoles && passkeyRole === "admin" && !passkey.current && !ownAccount) {
     const demote = document.createElement("button");
-    demote.className = "system-button system-button-secondary passkey-demote";
+    demote.className = "el-button passkey-demote";
     demote.type = "button";
     demote.textContent = "Make guest";
     demote.dataset.passkeyDemote = passkey.proof_binding_id || "";
     demote.disabled = !demote.dataset.passkeyDemote || !hasShellAccess() || adminAccountCount <= 1;
-    if (adminAccountCount <= 1) {
-      demote.title = "At least one admin must remain.";
-    }
-    actions.append(demote);
+    if (adminAccountCount <= 1) demote.title = "At least one admin must remain.";
+    listState.accountActions.append(demote);
   }
-
   const remove = document.createElement("button");
-  remove.className = "system-button system-button-secondary passkey-remove";
+  remove.className = "el-button account-remove-action passkey-remove";
   remove.type = "button";
-  remove.textContent = "Remove";
+  remove.textContent = "Remove passkey";
   remove.dataset.passkeyRevoke = passkey.proof_binding_id || "";
   remove.dataset.current = passkey.current ? "true" : "false";
+  remove.dataset.accountName = readText(passkey.display_name);
+  remove.dataset.accountId = readText(passkey.principal_id);
+  remove.dataset.ownAccount = passkey.current || ownAccount ? "true" : "false";
   const protectsLastAdmin = readText(passkey.role) === "admin"
-    && Number(listState.adminPasskeyCount) <= 1
-    && Number(listState.activeCount) > 1;
+    && Number(listState.adminPasskeyCount) <= 1;
   remove.disabled = !remove.dataset.passkeyRevoke || !hasShellAccess() || protectsLastAdmin;
-  if (protectsLastAdmin) {
-    remove.title = "Remove guest passkeys before removing the last admin.";
-  }
+  const protectsLastPasskey = Number(listState.accountPasskeyCount) <= 1;
+  if (protectsLastPasskey) remove.disabled = true;
   actions.append(remove);
-
+  if (protectsLastAdmin || protectsLastPasskey) {
+    const explanation = document.createElement("p");
+    explanation.className = "passkey-removal-note";
+    explanation.id = `passkey-removal-${passkey.proof_binding_id}`;
+    explanation.textContent = protectsLastAdmin ? LAST_ADMIN_PASSKEY_REMOVAL_MESSAGE : "Keep one passkey, or remove the account.";
+    actions.append(explanation);
+    remove.title = explanation.textContent;
+    remove.setAttribute("aria-describedby", explanation.id);
+  }
+  if (protectsLastPasskey && (ownAccount || canManagePasskeyRoles)) {
+    const removeAccount = document.createElement("button");
+    removeAccount.className = "el-button account-remove-action account-remove";
+    removeAccount.type = "button";
+    removeAccount.textContent = "Remove account";
+    Object.assign(removeAccount.dataset, remove.dataset, { passkeyAccountRemove: remove.dataset.passkeyRevoke });
+    delete removeAccount.dataset.passkeyRevoke;
+    removeAccount.disabled = !removeAccount.dataset.passkeyAccountRemove || !hasShellAccess() || protectsLastAdmin;
+    const accountAction = document.createElement("div");
+    accountAction.className = "account-actions";
+    accountAction.append(removeAccount);
+    if (protectsLastAdmin) {
+      const reason = document.createElement("p");
+      reason.className = "passkey-removal-note";
+      reason.id = `account-removal-${passkey.proof_binding_id}`;
+      reason.textContent = "Add another admin account first.";
+      removeAccount.title = reason.textContent;
+      removeAccount.setAttribute("aria-describedby", reason.id);
+      accountAction.append(reason);
+    }
+    listState.accountActions.append(accountAction);
+  }
   const actionsCell = accountCell("Actions", "account-actions-cell");
   actionsCell.append(actions);
-
-  row.append(nameCell, roleCell, methodCell, usedCell, actionsCell);
+  row.append(nameCell, usedCell, actionsCell);
   return row;
+}
+
+function walletAccountRow(entry) {
+  const uses = inventoryEntryUses(entry);
+  const signIn = entry.sign_in;
+  const account = Array.isArray(entry.accounts) ? entry.accounts[0] : null;
+  const connector = walletConnectorKind(signIn?.connector || account?.connector_id || '');
+  const address = entry.address || signIn?.address || account?.address || '';
+  const row = document.createElement('div'); row.className = 'system-signin-wallet';
+  if (signIn?.proof_binding_id) row.dataset.walletMethod = signIn.proof_binding_id;
+  if (entry.inventory_id) row.dataset.walletInventoryId = entry.inventory_id;
+  const identity = document.createElement('div'); identity.className = 'system-wallet-identity';
+  const icon = document.createElement('img'); icon.alt = '';
+  icon.src = uses.builtIn ? '/apps/home/connection-wallet.png' : `/apps/home/connection-${connector || 'wallet'}.png`;
+  const copy = document.createElement('div'), title = document.createElement('strong'), addressNode = document.createElement('div');
+  const displayName = entry.wallet_display_name || account?.wallet_display_name
+    || (uses.builtIn ? 'Built-in address' : connectorName(connector));
+  title.textContent = displayName; title.dir = 'auto'; title.style.unicodeBidi = 'isolate';
+  addressNode.className = 'system-wallet-meta';
+  const code = document.createElement('code');
+  code.textContent = connector === 'unisat' || String(entry.chain_namespace || '').startsWith('bip122:')
+    ? `${address.slice(0,8)}…${address.slice(-6)}` : shortWalletAddress(address);
+  code.title = address;
+  const network = document.createElement('span');
+  network.textContent = inventoryNetworkLabel(entry, connector, signIn);
+  addressNode.append(code, network);
+  const useLine = document.createElement('div'); useLine.className = 'system-wallet-meta';
+  if (uses.builtIn) useLine.textContent = 'Payment address with passkey ownership';
+  else if (!uses.signIn) useLine.textContent = 'Sign-in can be added through Add wallet';
+  copy.append(title, addressNode); if (useLine.textContent) copy.append(useLine);
+  identity.append(icon, copy);
+  const actions = document.createElement('div'); actions.className = 'system-wallet-actions';
+  if (entry.inventory_id) {
+    const open = document.createElement('a'); open.href = '#wallet'; open.className = 'wallet-inventory-link'; open.textContent = 'Open Wallet';
+    open.onclick = event => {
+      event.preventDefault(); window.top.postMessage({type:'home:open-target', target:'wallet', homeToken:apiHomeToken,
+        query:{wallet_entry:entry.inventory_id}}, homeParentOrigin);
+    };
+    actions.append(open);
+  }
+  if (uses.signIn && signIn?.proof_binding_id) {
+    actions.append(walletSigninControls(signIn, {onAction:changeWalletSignin, buttonClass:'el-button'}));
+  }
+  row.append(identity, actions); return row;
+}
+
+function inventoryNetworkLabel(entry, connector, signIn) {
+  if (signIn) {
+    return (signIn.chain_id === 20 ? 'ESC' : walletNetwork(signIn)) + (connector === 'walletconnect' ? ' · WalletConnect' : '');
+  }
+  const namespace = entry.chain_namespace || '';
+  if (namespace === 'eip155:20') return 'ESC';
+  if (namespace === 'eip155:8453') return 'Base';
+  if (namespace.startsWith('bip122:')) return 'Bitcoin';
+  if (connector === 'walletconnect') return 'WalletConnect';
+  return connectorName(connector);
 }
 
 function accountCell(label, className) {
   const cell = document.createElement("td");
   cell.dataset.label = label;
-  if (className) {
-    cell.className = className;
-  }
+  cell.className = className;
   return cell;
 }
 
-function formatTimestamp(timestamp) {
+function formatAccountDate(timestamp) {
   const seconds = Number(timestamp);
-  if (!Number.isFinite(seconds) || seconds <= 0) {
-    return "recently";
-  }
-  return new Intl.DateTimeFormat(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(new Date(seconds * 1000));
+  return Number.isFinite(seconds) && seconds > 0
+    ? new Date(seconds * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })
+    : "recently";
 }
+
 
 async function onAccountListClick(event) {
   const button = event.target.closest([
     "[data-passkey-promote]",
     "[data-passkey-demote]",
     "[data-passkey-revoke]",
+    "[data-passkey-account-remove]",
   ].join(", "));
-  if (!button || !hasShellAccess()) {
+  if (!button || button.disabled || !hasShellAccess() || passkeyRemoveDialog.open) {
     return;
   }
   const promote = Boolean(button.dataset.passkeyPromote);
   const demote = Boolean(button.dataset.passkeyDemote);
+  const removeAccount = Boolean(button.dataset.passkeyAccountRemove);
   let action = "revoke";
-  let proofBindingId = readText(button.dataset.passkeyRevoke);
+  let proofBindingId = readText(button.dataset.passkeyRevoke || button.dataset.passkeyAccountRemove);
   if (promote) {
     action = "promote-admin";
     proofBindingId = readText(button.dataset.passkeyPromote);
@@ -2667,13 +2998,29 @@ async function onAccountListClick(event) {
   if (!proofBindingId) {
     return;
   }
-  const revokingCurrent = button.dataset.current === "true";
-  button.disabled = true;
-  showPasskeyStatus(promote || demote ? "Updating" : "Removing", "muted");
+  const revokingCurrent = button.dataset.current === "true" || removeAccount && button.dataset.ownAccount === "true";
   try {
+    if (!promote && !demote && !await confirmPasskeyRemoval(button)) {
+      // A summary refresh can replace the opener while its dialog is open.
+      const key = removeAccount ? "passkeyAccountRemove" : "passkeyRevoke";
+      [...accountListNode.querySelectorAll("button")]
+        .find(control => control.dataset[key] === proofBindingId)?.focus({preventScroll:true});
+      return;
+    }
+    button.disabled = true;
+    showPasskeyStatus("Confirm with your passkey.", "muted");
+    const request = removeAccount
+      ? { proof_binding_id: proofBindingId, account_id: button.dataset.accountId, remove_account: true }
+      : { proof_binding_id: proofBindingId };
+    const operation = promote ? "auth.account.promote" : demote ? "auth.account.demote"
+      : removeAccount ? "auth.account.remove" : "auth.passkey.remove";
+    const stepUpToken = removeAccount || !currentProofBindingId.startsWith("proof:passkey:")
+      ? await requestPasskeyStepUp(operation, request) : "";
+    showPasskeyStatus(promote || demote ? "Updating" : "Removing", "muted");
     await fetchJson(`/api/auth/passkeys/${encodeURIComponent(proofBindingId)}/${action}`, {
       method: "POST",
-      headers: shellHeaders(),
+      headers: shellHeaders({ "content-type": "application/json", ...(stepUpToken ? { "x-elastos-step-up-token": stepUpToken } : {}) }),
+      body: JSON.stringify(removeAccount ? { account_id: request.account_id, remove_account: true } : {}),
     });
     if (!promote && revokingCurrent) {
       apiHomeToken = "";
@@ -2685,9 +3032,49 @@ async function onAccountListClick(event) {
     }
     notifyHomeSummaryChanged();
   } catch (error) {
-    showPasskeyStatus(String(error.message || error), "error");
+    const removalRefusal = !promote && !demote && error.status === 409
+      && [LAST_ADMIN_PASSKEY_REMOVAL_MESSAGE, LAST_ACCOUNT_PASSKEY_REMOVAL_MESSAGE].includes(error.detail);
+    showPasskeyStatus(String(removalRefusal ? error.detail : error.message || error), "error");
     button.disabled = false;
+    if (error.status === 409) {
+      try {
+        await refreshAccountList();
+      } catch (refreshError) {
+        showPasskeyStatus(refreshError, "error");
+      }
+    }
   }
+}
+
+function confirmPasskeyRemoval(button) {
+  const ownAccount = button.dataset.ownAccount === "true";
+  const removeAccount = Boolean(button.dataset.passkeyAccountRemove);
+  const accountName = readText(button.dataset.accountName);
+  const item = removeAccount ? "account" : "passkey";
+  passkeyRemoveDialog.querySelector('#passkey-remove-title').textContent = removeAccount ? "Remove account?" : "Remove passkey?";
+  passkeyRemoveDialog.querySelector('button[value="remove"]').textContent = removeAccount ? "Remove account" : "Remove passkey";
+  passkeyRemoveDialog.querySelector('[data-field="passkey-remove-person"]').textContent =
+    ownAccount ? `Remove your ${item} from this Home?`
+      : accountName ? `Remove the ${item} for ${accountName} from this Home?`
+        : `Remove this ${item} from this Home?`;
+  const walletNote = passkeyRemoveDialog.querySelector('[data-field="passkey-remove-wallets"]');
+  walletNote.hidden = !removeAccount;
+  walletNote.textContent = "Home will remove this account’s passkeys and wallet sign-in access. All windows signed in to this account will be signed out.";
+  const currentNote = passkeyRemoveDialog.querySelector('[data-field="passkey-remove-current"]');
+  currentNote.hidden = removeAccount || button.dataset.current !== "true";
+  passkeyRemoveDialog.querySelector('[data-field="passkey-remove-sessions"]').hidden = removeAccount;
+  passkeyRemoveDialog.querySelector('[data-field="passkey-remove-copy"]').textContent =
+    ownAccount
+      ? "If a copy remains on your device, security key or in your password manager, you can delete it there."
+      : "If a copy remains on their device, security key or in their password manager, they can delete it there.";
+  passkeyRemoveDialog.returnValue = "cancel";
+  return new Promise((resolve) => {
+    passkeyRemoveDialog.addEventListener("close", () => {
+      resolve(passkeyRemoveDialog.returnValue === "remove");
+    }, { once: true });
+    passkeyRemoveDialog.showModal();
+    passkeyRemoveDialog.querySelector('button[value="cancel"]').focus({ preventScroll: true });
+  });
 }
 
 async function onPasskeyAdd() {
@@ -2773,11 +3160,11 @@ const RECOVERY_ROOT_CHECKED_SENTENCE = "No unencrypted file was found in your pr
 function recoveryAttentionNote(status) {
   const notes = [];
   if (status?.required_actions?.includes("finish_interrupted_principal_root_migration")) {
-    notes.push("An earlier encryption step did not finish. Home will not start again until it is finished or undone; reinstalling ElastOS does that, and your files are kept.");
+    notes.push('An earlier encryption step did not finish. Home will not start again until it is finished or undone. Reinstalling ElastOS does that and keeps your files. If the installer stops with "recovered an incomplete principal-root migration", run it once more.');
   }
   if (status?.required_actions?.includes("migrate_declared_plaintext_objects")) {
     const notStarting = status.protection_configured === true ? "; until they are, Home will not start again" : "";
-    notes.push(`Some files in your protected Home folders are not encrypted yet${notStarting}. Saving your Recovery Kit encrypts files of up to 16 MiB after you approve with your passkey; a larger file is named so you can move it out of your protected folders (Library takes uploads up to 100 MiB).`);
+    notes.push(`Some files in your protected Home folders are not encrypted yet${notStarting}. Save your Recovery Kit and confirm with your passkey to encrypt them. One save takes at most 64 files and 64 MiB in total, each file up to 16 MiB. If more are waiting, move some out of your protected Home folders, save, then move them back and save again. Move a file over 16 MiB out and upload it again in Library (up to 100 MiB).`);
   }
   const count = Number(status?.objects_needing_attention_count) || 0;
   const first = Array.isArray(status?.objects_needing_attention) ? status.objects_needing_attention[0] : null;
@@ -2837,7 +3224,7 @@ function setRecoveryStatus(status) {
     showRecoveryNote("Create or import a verified Recovery Kit before allowing public guests.", "muted");
   } else {
     showRecoveryStatus("Not set", "muted");
-    showRecoveryNote("Create a Recovery Kit before storing important data or funds.", "muted");
+    showRecoveryNote("Create a Recovery Kit before you keep funds here. Keep copies of important files elsewhere.", "muted");
   }
   setRecoveryButton("Create Recovery Kit", false);
 }
@@ -2865,18 +3252,19 @@ async function onRecoveryDownload(options = {}) {
       recoveryPasswordInput.value = "";
     }
     showRecoveryStatus("", "success");
-    const peopleIdentity = bundle && bundle.included && bundle.included.people_identity;
+    const peopleIdentity = bundle?.included?.people_identity === true;
+    await refreshSystemSummary().catch(() => {});
+    if (peopleIdentity) {
+      renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
+    }
     showRecoveryNote(
       peopleIdentity
-        ? `Recovery Kit downloaded as ${fileName}. Store it offline; it includes your signed People identity.`
+        ? `Recovery Kit downloaded as ${fileName}. Store it offline. It includes your Profile.`
         : `Recovery Kit downloaded as ${fileName}. Store it offline.`,
       "success"
     );
     setRecoveryButton("Download Recovery Kit", false);
     notifyHomeSummaryChanged();
-    await refreshSystemSummary().catch(() => {
-      showRecoveryNote(`Recovery Kit downloaded as ${fileName}. Store it offline. Refresh System to update setup status.`, "success");
-    });
     return true;
   } catch (error) {
     showRecoveryStatus("Not set", "error");
@@ -3096,8 +3484,8 @@ function recoveryImportSuccessMessage(response) {
   const people = response && response.people_identity_restore;
   if (people && readText(people.status) === "restored") {
     parts.push(people.contact_store_restored
-      ? "Restored your signed People identity and contacts."
-      : "Restored your signed People identity.");
+      ? "Restored your Profile and contacts."
+      : "Restored your Profile.");
     if (people.rebound_device === true) {
       parts.push("This device is now authorized for your Profile; contacts learn it automatically.");
     }
@@ -3622,6 +4010,7 @@ function setAccessPolicy(access) {
     guest_registration_enabled: access && access.guest_registration_enabled === true,
   };
   setGuestRegistrationControlState();
+  if (walletAddButton) walletAddButton.hidden = !hasShellAccess() || currentAccess.role !== "admin";
   // Only an owner (admin) adds passkeys; the server refuses anyone else.
   if (passkeyAddButton) {
     passkeyAddButton.hidden = !hasShellAccess() || currentAccess.role !== "admin";
@@ -3661,6 +4050,7 @@ function passkeyRoleLabel(role) {
 
 function setPasskeyAuthority(authority) {
   const proofBinding = readText(authority && authority.proof_binding_id);
+  currentProofBindingId = proofBinding;
   if (!proofBinding || !proofBinding.startsWith("proof:passkey:")) {
     return;
   }
@@ -3771,6 +4161,65 @@ async function onSourceChannelChange() {
   }
 }
 
+function focusUpdateCard() {
+  focusUpdateRequested = true;
+  if (runtimeUpdateNode && !runtimeUpdateNode.hidden) {
+    runtimeUpdateNode.scrollIntoView({ block: "center" });
+    runtimeUpdateNode.focus({ preventScroll: true });
+    focusUpdateRequested = false;
+  }
+}
+
+function backgroundSettingState(background) {
+  return JSON.stringify({ enabled: background?.enabled, readable: background?.readable, message: background?.message });
+}
+
+async function onBackgroundChange() {
+  if (backgroundBusy || !backgroundChoice || !runtimeUpdate?.background_checks) return;
+  const stateAtSave = backgroundSettingState(runtimeUpdate.background_checks);
+  backgroundBusy = true;
+  backgroundChoice.disabled = true;
+  try {
+    const settings = await fetchRuntimeUpdateJson({
+      method: "POST", headers: shellHeaders({ "content-type": "application/json" }), body: JSON.stringify({ enabled: backgroundChoice.checked }),
+    }, "/api/apps/system/update-background");
+    backgroundSaveError = "";
+    renderRuntimeUpdate({ ...runtimeUpdate, background_checks: settings });
+    renderUpdateNotice();
+  } catch (error) {
+    backgroundChoice.checked = runtimeUpdate.background_checks.enabled === true;
+    backgroundSaveState = stateAtSave;
+    backgroundSaveError = error.status === 401 || error.status === 403
+      ? "Sign in as an admin of this Home, then open System again from Home."
+      : error.status === 409
+        ? runtimeUpdate.background_checks.save_error
+        : "Home could not confirm your change. Try again.";
+    renderRuntimeUpdate(runtimeUpdate);
+    renderUpdateNotice();
+  } finally {
+    backgroundBusy = false;
+    backgroundChoice.disabled = false;
+  }
+}
+
+function configureUpdateNotice() {
+  backgroundChoice?.addEventListener("change", onBackgroundChange);
+  if (requestedSettingsTab === "about" && readQueryParam("focus") === "update") focusUpdateRequested = true;
+}
+
+function renderUpdateNotice() {
+  const background = runtimeUpdate?.background_checks;
+  const backgroundNode = document.querySelector("#update-background");
+  if (backgroundNode) backgroundNode.hidden = runtimeUpdateNode.hidden || !background;
+  if (background && backgroundChoice) {
+    backgroundChoice.checked = background.enabled === true;
+    backgroundChoice.disabled = backgroundBusy;
+    document.querySelector("#update-background-label").textContent = background.label;
+    document.querySelector("#update-background-message").textContent = backgroundSaveError || background.message;
+  }
+  if (focusUpdateRequested && !runtimeUpdateNode.hidden) focusUpdateCard();
+}
+
 function configureRuntimeUpdate() {
   sourceChannelChoice?.addEventListener("change", onSourceChannelChange);
   runtimeUpdateButton?.addEventListener("click", onRuntimeUpdateApply);
@@ -3827,7 +4276,18 @@ function runtimeUpdateControllerBusy() {
 }
 
 function renderRuntimeUpdate(update) {
+  const previous = runtimeUpdate?.controller;
   runtimeUpdate = update && typeof update === "object" ? update : null;
+  const current = runtimeUpdate?.controller;
+  // An atomic advisory-file replacement can leave one poll without counters.
+  // Keep this update's received count; the latest poll owns its total.
+  if (previous?.id && current?.id === previous.id
+    && ["staging", "downloading", "verifying"].includes(previous.phase)
+    && ["staging", "downloading", "verifying"].includes(current.phase)) {
+    runtimeUpdate = { ...runtimeUpdate, controller: { ...current,
+      completed_bytes: Math.max(previous.completed_bytes || 0, current.completed_bytes || 0),
+    } };
+  }
   if (!runtimeUpdateNode || !runtimeUpdateButton) return;
   const configured = runtimeUpdate?.configured === true;
   runtimeUpdateNode.hidden = !configured && !runtimeUpdatePending;
@@ -3856,17 +4316,29 @@ function renderRuntimeUpdate(update) {
     reloadForRuntimeUpdate();
     return;
   }
+  if (runtimeUpdateProgressNode) {
+    const show = ["staging", "downloading", "verifying"].includes(phase);
+    runtimeUpdateProgressNode.hidden = !show;
+    announceTransferProgress(runtimeUpdateProgressNode.parentElement, show ? controller?.completed_bytes ?? 0 : null, controller?.total_bytes, "Update download");
+    runtimeUpdateProgressNode.replaceChildren(...(show ? [createTransferProgress(controller?.completed_bytes, controller?.total_bytes, "Update download progress")] : []));
+  }
   const choice = runtimeUpdatePending?.intent || runtimeUpdate;
-  const inProgress = runtimeUpdatePending || ["staging", "downloading", "verifying", "restarting"].includes(phase);
-  setTextFields("update-current-version", readText(choice?.current_version) || readText(controller?.current_version));
-  setTextFields("update-new-version", readText(choice?.new_version) || readText(controller?.new_version));
+  const inProgress = runtimeUpdatePending ? Boolean(runtimeUpdatePending.stepUpToken)
+    : ["staging", "downloading", "verifying", "restarting"].includes(phase);
+  const newVersion = runtimeUpdatePending ? readText(choice?.new_version)
+    : inProgress ? readText(controller?.new_version) || readText(choice?.new_version)
+      : readText(choice?.new_version);
+  setTextFields("update-heading", newVersion && (inProgress || runtimeUpdatePending || runtimeUpdate?.available === true)
+    ? `${inProgress ? "Updating to" : "Update to"} ElastOS ${newVersion}` : "ElastOS update");
   const publisher = readText(runtimeUpdatePending?.publisher || runtimeUpdate?.publisher);
   setTextFields("update-publisher", publisher);
   setHiddenFields("update-publisher-row", !publisher);
-  const hideOffer = runtimeUpdate?.available !== true && !inProgress;
+  const hideOffer = runtimeUpdate?.available !== true && !inProgress && !runtimeUpdatePending;
   setHiddenFields("update-offer", hideOffer);
   const changes = updateNoteItems(runtimeUpdatePending?.changes || runtimeUpdate?.changes);
-  setHiddenFields("update-changes", hideOffer || (inProgress && !changes.length && runtimeUpdate?.available !== true));
+  const hideNotes = hideOffer || (inProgress && !changes.length && runtimeUpdate?.available !== true);
+  setHiddenFields("update-notes", hideNotes);
+  setHiddenFields("update-changes", hideNotes);
   setUpdateNotes(changes);
   const actionable = runtimeUpdateCanApply();
   runtimeUpdateButton.hidden = !actionable && !runtimeUpdatePending;
@@ -3880,7 +4352,7 @@ function renderRuntimeUpdate(update) {
       ? "Verify your passkey to start the update."
       : progress === "restarting" ? RUNTIME_UPDATE_RESTART_TEXT
         : ["downloading", "verifying"].includes(progress) ? readText(controller?.message)
-          || "Preparing the update. Home restarts when the update is ready."
+          || "Checking the update. Home restarts when the update is ready."
         : progress === "staging" ? "Checking the signed update. Keep Home open."
           : progress === "queued" ? "The update is queued. Keep Home open."
             : "Checking the update with Home. Keep Home open.");
@@ -3949,15 +4421,18 @@ function runtimeUpdateCanApply() {
 }
 
 function showRuntimeUpdateStatus(message) {
-  if (runtimeUpdateStatusNode) runtimeUpdateStatusNode.textContent = message;
+  if (runtimeUpdateStatusNode) runtimeUpdateStatusNode.textContent =
+    message === runtimeUpdate?.background_checks?.message && !backgroundSaveError ? "" : message;
 }
 
 function scheduleRuntimeUpdateRefresh(delay) {
   window.clearTimeout(runtimeUpdateTimer);
   if (!runtimeUpdateActive || (runtimeUpdate !== undefined && runtimeUpdate?.configured !== true && !runtimeUpdatePending)) return;
+  const phase = runtimeUpdateProgressPhase();
+  const downloading = ["queued", "staging", "downloading", "verifying"].includes(phase);
   runtimeUpdateTimer = window.setTimeout(pollRuntimeUpdate,
-    document.hidden ? 30_000 : delay ?? (runtimeUpdate?.controller?.phase === "restarting"
-      || (runtimeUpdateInProgressSeen && runtimeUpdateReconnects > 0) ? 2_000 : 5_000));
+    document.hidden ? 30_000 : delay ?? (phase === "restarting"
+      || (runtimeUpdateInProgressSeen && runtimeUpdateReconnects > 0) ? 2_000 : downloading ? 1_000 : 5_000));
 }
 
 async function pollRuntimeUpdate() {
@@ -4037,6 +4512,7 @@ async function onRuntimeUpdateApply() {
   try {
     pending.stepUpToken = await requestPasskeyStepUp("system.update.apply", intent);
     if (!runtimeUpdateActive || runtimeUpdatePending !== pending) return;
+    renderRuntimeUpdate(runtimeUpdate);
     const body = JSON.stringify({ ...intent, step_up_token: pending.stepUpToken });
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
@@ -4065,7 +4541,7 @@ async function onRuntimeUpdateApply() {
         : error.status === 410
           ? "This approval is no longer valid. Check for the update again and approve it once more."
         : error.status === 401 || error.status === 403
-          ? "Sign in as the Home owner to start the update."
+          ? "Sign in as an admin of this Home to start the update."
           : "The update could not start: the release was refused or verification failed. Select Update again.";
       runtimeUpdateFeedback = feedback;
     } else {
@@ -4192,7 +4668,7 @@ const HOSTED_KEY_CHECK_OUTCOMES = [
   [/Hosted external HTTPS is paused/, "External HTTPS is paused on this Home."],
   [/^request failed: 400 invalid (OpenRouter|Venice) key$/i, HOSTED_KEY_REJECTED],
   [/^request failed: 500 (OpenRouter|Venice) validation unavailable$/i, "The provider sent an unexpected response. Try again later."],
-  [/^request failed: 403 (admin passkey required|proof-bound passkey session required|.*fresh passkey|.*passkey step-up)/i, "Sign in with the Home admin passkey to check keys."],
+  [/^request failed: 403 (admin passkey required|proof-bound passkey session required|.*fresh passkey|.*passkey step-up)/i, "Sign in with an admin passkey to check keys."],
 ];
 
 function hostedProviderValidationError(value) {

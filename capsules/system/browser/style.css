@@ -418,6 +418,23 @@ code {
   line-height: 1.35;
 }
 
+#runtime-update-apply {
+  margin-top: 12px;
+}
+
+#update-background .pc2-card-row {
+  flex-direction: row;
+  align-items: center;
+}
+
+#update-background-label {
+  min-width: 0;
+}
+
+#runtime-update-progress {
+  margin-top: 10px;
+}
+
 .runtime-update-fields {
   margin: 12px 0 0;
 }
@@ -437,6 +454,7 @@ code {
 .runtime-update-fields dd {
   margin: 0;
   font-size: 12px;
+  text-align: right;
   overflow-wrap: anywhere;
 }
 
@@ -557,7 +575,7 @@ code {
 .ai-provider-instance .pc2-card-label { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
 .ai-provider-state { font-size: 11px; font-weight: 400; color: var(--el-soft); }
 .ai-provider-details { font-size: 12px; color: var(--el-muted); }
-.ai-provider-details summary { cursor: pointer; padding: 4px 0; }
+.ai-provider-details > p { padding: 4px 0; }
 .ai-provider-details p { overflow-wrap: anywhere; margin: 8px 0; }
 .model-management { justify-items: start; font-size: 12px; color: var(--el-muted); }
 .model-management > p:empty { display: none; }
@@ -580,7 +598,7 @@ code {
   outline: 2px solid color-mix(in srgb, var(--el-accent) 50%, transparent);
   outline-offset: 2px;
 }
-.model-details summary { cursor: pointer; }
+
 .model-identity { overflow-wrap: anywhere; }
 @media (max-width: 767.98px) {
   .ai-provider-form .pc2-card-row > .pc2-input { flex: none; }
@@ -945,24 +963,75 @@ input[type="file"].visually-hidden {
   font-size: 12px;
 }
 
+.account-toolbar,
+.account-add-actions,
+.account-header,
+.account-identity,
+.account-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.account-toolbar,
+.account-header {
+  justify-content: space-between;
+}
+
+.account-toolbar {
+  margin-bottom: 16px;
+}
+
+.account-add-actions {
+  gap: 8px;
+}
+
+.account-add-actions .system-button,
+.account-add-actions .el-button {
+  min-width: 108px;
+  min-height: 44px;
+}
+
 .account-list {
-  overflow-x: auto;
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.account-block {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--el-hairline);
+  border-radius: 8px;
+}
+
+.account-header {
+  padding: 16px;
+  border-bottom: 1px solid var(--el-hairline);
+}
+
+.account-identity {
+  min-width: 0;
+  gap: 8px;
+}
+
+.account-identity h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .account-table {
   width: 100%;
-  min-width: 34rem;
   border-collapse: collapse;
-  background: var(--el-inset);
-  border: 1px solid var(--el-hairline);
-  border-radius: 8px;
-  overflow: hidden;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .account-table th,
 .account-table td {
-  padding: 8px 10px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--el-hairline);
   text-align: left;
   vertical-align: middle;
@@ -970,10 +1039,9 @@ input[type="file"].visually-hidden {
 
 .account-table th {
   color: var(--el-muted);
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 
 .account-table tr:last-child td {
@@ -982,46 +1050,96 @@ input[type="file"].visually-hidden {
 
 .account-name-wrap {
   display: grid;
-  gap: 2px;
+  justify-items: start;
+  gap: 4px;
   min-width: 0;
-}
-
-.account-name-wrap strong,
-.account-name-wrap small {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .account-name-wrap strong {
   color: var(--el-text);
-  font-size: 12px;
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .account-name-wrap small,
 .account-used {
   color: var(--el-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
-.account-role {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  padding: 3px 7px;
-  border: 1px solid var(--el-hairline);
-  border-radius: 999px;
-  background: var(--el-inset);
-  color: var(--el-muted);
-  font-size: 11px;
+.account-used {
   white-space: nowrap;
 }
 
-.account-role[data-role="admin"] {
-  border-color: color-mix(in srgb, var(--el-brand) 45%, transparent);
-  background: color-mix(in srgb, var(--el-brand) 16%, transparent);
-  color: var(--el-brand-strong);
+.account-name-wrap .passkey-current {
+  color: var(--el-text);
+}
+
+.account-role {
+  color: var(--el-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.passkey-removal-note {
+  max-width: 13rem;
+  margin: 4px 0 0;
+  color: var(--el-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.account-block .system-button,
+.account-block .el-button {
+  min-height: 44px;
+}
+
+.account-block .account-remove-action {
+  min-height: 44px;
+  padding: 8px 12px;
+  white-space: nowrap;
+}
+
+:root .account-block button:focus-visible:not(:disabled),
+:root .account-add-actions button:focus-visible:not(:disabled) {
+  outline: 2px solid var(--el-focus);
+  outline-offset: 2px;
+}
+
+#passkey-remove-dialog {
+  box-sizing: border-box;
+  width: min(28rem, calc(100vw - 40px));
+  max-height: calc(100vh - 40px);
+  padding: 24px;
+  border: 1px solid var(--el-hairline);
+  border-radius: 14px;
+  background: var(--el-surface-raised);
+  color: var(--el-text);
+}
+
+#passkey-remove-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+#passkey-remove-dialog h2 {
+  margin: 0 0 16px;
+  font-size: 18px;
+}
+
+#passkey-remove-dialog p {
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.passkey-remove-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 20px;
 }
 
 .account-actions-cell {
@@ -1029,16 +1147,29 @@ input[type="file"].visually-hidden {
 }
 
 .account-actions {
-  display: inline-flex;
-  flex-wrap: nowrap;
-  gap: 4px;
-  justify-content: flex-end;
-  white-space: nowrap;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
 }
 
-.passkey-promote,
-.passkey-demote,
-.passkey-remove,
+.account-actions > button {
+  flex-shrink: 0;
+}
+
+.account-actions:has(.passkey-removal-note) {
+  min-width: 11rem;
+}
+
+.account-header-actions {
+  margin-left: auto;
+  justify-content: flex-end;
+}
+
+.account-block .signin-method-controls {
+  display: flex;
+  justify-content: flex-end;
+}
+
 .recovery-pending-actions .pc2-btn {
   padding: 4px 8px;
 }
@@ -1269,20 +1400,19 @@ input[type="file"].visually-hidden {
   background: var(--el-inset);
 }
 
-.technical-summary {
+.technical-heading {
   display: flex;
   align-items: center;
   min-height: 54px;
   padding: 10px 12px;
-  cursor: pointer;
 }
 
-.technical-summary:focus-visible {
+.technical-heading:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--el-brand) 50%, transparent);
   outline-offset: 2px;
 }
 
-.technical-summary > span {
+.technical-heading > span {
   display: grid;
   gap: 2px;
 }
@@ -1677,8 +1807,8 @@ input[type="file"].visually-hidden {
     min-width: 0;
   }
 
-  .account-list {
-    overflow-x: visible;
+  .account-header {
+    align-items: flex-start;
   }
 
   .account-table,
@@ -1695,28 +1825,37 @@ input[type="file"].visually-hidden {
   }
 
   .account-table tr {
-    margin-bottom: 6px;
-    padding: 8px;
-    border: 1px solid var(--el-hairline);
-    border-radius: 8px;
-    background: var(--el-inset);
+    padding: 16px;
+    border-bottom: 1px solid var(--el-hairline);
   }
 
-  .account-table td {
-    display: grid;
-    grid-template-columns: 5rem minmax(0, 1fr);
-    gap: 8px;
-    padding: 4px 0;
+  .account-table tr:last-child {
     border-bottom: 0;
   }
 
-  .account-table td::before {
-    content: attr(data-label);
-    color: var(--el-muted);
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0;
+  .account-table td {
+    padding: 0;
+    border: 0;
+  }
+
+  .account-table .account-used {
+    margin: 8px 0 12px;
+  }
+
+  .account-used::before {
+    content: "Last used: ";
+  }
+
+  .account-actions {
+    align-items: flex-start;
+  }
+
+  .account-header-actions {
+    margin-left: 0;
+  }
+
+  .account-block .signin-method-controls {
+    justify-content: start;
   }
 
   .network-row,
@@ -1872,6 +2011,25 @@ input[type="file"].visually-hidden {
   font-size: 16px;
 }
 
-:root[data-el-form-factor="phone"] [data-settings="models"] summary {
-  line-height: var(--el-touch-target);
+/* Wallet identities come from Runtime; System owns their account sign-in use. */
+.system-signin-wallets { padding:20px 16px; border-top:1px solid var(--el-hairline); }
+.system-signin-wallets h3 { font-size:14px; font-weight:600; margin:0 0 16px; }
+.system-signin-wallet { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 0; border-top:1px solid var(--el-hairline); }
+.system-wallet-identity { display:flex; align-items:center; gap:12px; min-width:0; }
+.system-wallet-identity img { width:26px; height:26px; object-fit:contain; }
+.system-wallet-identity strong { font-size:15px; font-weight:600; }
+.system-wallet-meta { display:flex; align-items:center; gap:12px; flex-wrap:wrap; color:var(--el-muted); margin-top:5px; font-size:12px; }
+.system-wallet-meta code { font-family:var(--el-font-mono); }
+.system-wallet-actions { display:flex; align-items:center; gap:20px; flex-shrink:0; font-size:var(--el-text-sm); }
+.wallet-inventory-link { color:var(--el-accent); text-decoration:underline; text-underline-offset:3px; white-space:nowrap; display:inline-flex; align-items:center; min-height:44px; }
+.wallet-inventory-link:focus-visible { outline:2px solid var(--el-accent); outline-offset:4px; }
+.system-signin-wallets>#wallet-signin-add { margin-top:16px; }
+@media(max-width:600px) {
+ .system-signin-wallet { align-items:flex-start; flex-wrap:wrap; }
+ .system-wallet-actions { margin-left:32px; width:calc(100% - 32px); justify-content:space-between; gap:8px; }
+ .system-wallet-actions .el-button { font-size:12px; }
+ .system-signin-wallets>#wallet-signin-add { width:100%; }
 }
+.system-wallet-actions .el-button,.system-signin-wallets>#wallet-signin-add { min-height:44px; }
+
+.wallet-signin-result { color:var(--el-ok); font-size:13px; margin:0 0 18px; }

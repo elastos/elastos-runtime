@@ -14,7 +14,11 @@
     <link rel="manifest" href="./manifest.webmanifest?v=home-20260805a" />
     <link rel="icon" href="./elastos-home-icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="./elastos-home-icon-192.png" />
+    <script src="./elastos-theme.js"></script>
+    <link rel="stylesheet" href="./elastos-ui.css" />
     <link rel="stylesheet" href="./style.css?v=home-20261021a" />
+    <link rel="stylesheet" href="./wallet-signin.css?v=wallet-signin-2" />
+    <link rel="stylesheet" href="./wallet-signin-connection.css" />
   </head>
   <body data-home-status="booting" data-home-shell="resolving" data-home-gui="resolving">
     <div class="home-host-shell">
@@ -27,7 +31,7 @@
           class="active-shell-frame"
           title="Active Home shell"
           sandbox="allow-downloads allow-forms allow-modals allow-pointer-lock allow-scripts"
-          allow="autoplay; fullscreen"
+          allow="autoplay; fullscreen *"
         ></iframe>
         <section
           id="shell-host-recovery"
@@ -76,28 +80,33 @@
               <p id="home-unlock-time" class="home-unlock-time"></p>
             </div>
             <div class="home-unlock-account">
-              <button id="home-unlock-person" class="home-unlock-person" type="button" aria-label="Unlock with passkey">
+              <button id="home-unlock-person" class="home-unlock-person" type="button" aria-label="Sign in">
                 <span class="home-unlock-avatar" aria-hidden="true">
                   <span id="home-unlock-monogram" class="home-unlock-avatar-monogram">e</span>
                 </span>
+                <span class="home-unlock-passkey-label">Sign in</span>
               </button>
               <p id="home-unlock-person-name" class="home-unlock-account-name" hidden></p>
               <p id="home-unlock-face-status" class="home-unlock-face-status" data-tone="muted" role="status" aria-live="polite" hidden></p>
               <button id="home-unlock-create" class="home-unlock-create" type="button" hidden>Create account</button>
-              <button id="home-recover-owner" class="home-unlock-recover" type="button">Recover this Home with your Recovery Kit</button>
+              <button id="home-recover-owner" class="home-unlock-recover" type="button" aria-label="Recover this Home with your Recovery Kit">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><path d="m4.93 4.93 4.24 4.24M14.83 14.83l4.24 4.24M14.83 9.17l4.24-4.24M4.93 19.07l4.24-4.24"/></svg>
+                <span>Recover</span>
+              </button>
             </div>
           </div>
         </div>
         <div class="home-unlock-card" role="dialog" aria-modal="true" aria-labelledby="home-unlock-title" aria-describedby="home-unlock-copy">
           <img class="home-unlock-logo" src="./elastos-logo.svg" alt="ElastOS" draggable="false" />
           <h1 id="home-unlock-title">Sign in</h1>
-          <p id="home-unlock-copy">Use your passkey to unlock your data, apps and desktop.</p>
+          <p id="home-unlock-copy">Use your passkey to sign in to your apps and desktop.</p>
           <fieldset id="home-enrollment-choice" hidden>
             <legend>Set up your identity</legend>
             <label for="home-enrollment-create"><input id="home-enrollment-create" type="radio" name="home-enrollment-purpose" value="create" aria-label="Create account" checked /> Create account</label>
             <label for="home-enrollment-recover"><input id="home-enrollment-recover" type="radio" name="home-enrollment-purpose" value="recover" aria-label="Recover account" /> Recover account</label>
           </fieldset>
           <div id="home-recovery-kit" hidden>
+            <p class="home-unlock-copy">Recovery removes this account’s other passkeys and wallet sign-in methods.</p>
             <label for="home-recovery-file">Recovery Kit</label>
             <input id="home-recovery-file" aria-label="Recovery Kit" class="home-unlock-input" type="file" accept=".json,application/json" />
             <label id="home-recovery-password-label" for="home-recovery-password" hidden>Recovery Kit password</label>
@@ -120,7 +129,7 @@
           <label id="home-owner-recovery-code-label" for="home-owner-recovery-code" hidden>Code from the terminal</label>
           <input id="home-owner-recovery-code" class="home-unlock-input" type="password" maxlength="128" autocomplete="off" spellcheck="false" hidden />
           <div class="home-unlock-actions">
-            <button id="home-unlock-primary" class="home-unlock-button" type="button">Use passkey</button>
+            <button id="home-unlock-primary" class="home-unlock-button" type="button">Sign in</button>
             <button id="home-unlock-secondary" class="home-unlock-button home-unlock-button-secondary" type="button" hidden>Create guest account</button>
             <button id="home-enrollment-dismiss" class="home-unlock-button home-unlock-button-secondary" type="button" hidden>Dismiss expired or invalid setup</button>
           </div>
@@ -207,6 +216,6 @@
       </section>
     </div>
 
-    <script type="module" src="./home-shell-host.js?v=home-links-20261101b"></script>
+    <script type="module" src="./home-shell-host.js?v=wallet-signin-2"></script>
   </body>
 </html>

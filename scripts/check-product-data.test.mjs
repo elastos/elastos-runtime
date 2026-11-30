@@ -1,3 +1,4 @@
+import {validateConnectionDisclosures} from './check-product-data.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -5,9 +6,41 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkProductData, parsePublishData, validatePublishData, validateCapsule, validateComponents, validateContracts } from "./check-product-data.mjs";
+import { checkProductData, validateProductWording, parsePublishData, validatePublishData, validateCapsule, validateComponents, validateContracts, walletViewAssets, validateWalletViewAssets } from "./check-product-data.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+
+test("product wording uses the rejected terms list across release, docs and capsule sources", () => {
+  const dir = mkdtempSync(join(tmpdir(), "product-wording-"));
+  try {
+    const put = (path, text) => {
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), text);
+    };
+    put("scripts/rejected-terms.txt", '# 2026-11-16, Anders: "phone wallet"\nphone wallet\nrejected phrase\n');
+    const paths = ["elastos/CHANGELOG.md", "scripts/walletconnect/adapter.mjs", "docs/nested/wallet.md", "capsules/app/browser/view.js", "capsules/app/browser/src/view.ts", "capsules/provider/src/lib.rs", "capsules/_shared/view.mjs"];
+    for (const path of paths) put(path, "Connect wallet");
+    put("capsules/app/vendor/sdk.js", "phone wallet");
+    put("capsules/app/browser/vendor/sdk.js", "phone wallet");
+    put("capsules/provider/target/cache.txt", "phone wallet");
+    validateProductWording(dir);
+    for (const path of paths) {
+      for (const text of ["Your PHONE WALLET.", "Your phone\nwallet.", "A rejected phrase."]) {
+        put(path, text);
+        assert.throws(() => validateProductWording(dir), error => error.message.includes(`${path}:1: rejected term`));
+      }
+      put(path, "Connect wallet");
+    }
+    validateProductWording(dir);
+    put("scripts/rejected-terms.txt", "# All former terms accepted by the owner.\n");
+    for (const path of paths) put(path, "WalletConnect");
+    validateProductWording(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shipped product wording contains no rejected terms", () => validateProductWording(root));
 const json = (path) => JSON.parse(readFileSync(resolve(root, path), "utf8"));
 const manifests = {};
 const paths = [];
@@ -37,7 +70,7 @@ for (const [name, mutate, message] of [
   ["missing shell required capsule", (_components, lists) => lists.shellRequired = lists.shellRequired.filter((name) => name !== "wallet-provider"), /shellRequired: missing Home capsule wallet-provider/],
   ["demo capsule in default publication", (_components, lists) => lists.shellDefault.push("gba-emulator"), /shellDefault: published capsules/],
   ["Home installation without publication parity", (value) => value.profiles.home.components = value.profiles.home.components.filter((name) => name !== "assistant"), /published capsules/],
-  ["different supported capsule sets", (_components, lists) => lists.shellRequired.push("key-provider"), /supported publish capsules must match/],
+  ["different supported capsule sets", (_components, lists) => lists.shellRequired.push("gba-emulator"), /supported publish capsules must match/],
 ]) {
   test(`publication data refuse ${name}`, () => {
     const value = clone(components), lists = clone(publish);
@@ -202,7 +235,7 @@ for (const [name, mutate, message] of [
   ["unknown profile component", (value) => value.profiles.home.components.push("missing-provider"), /unknown component/],
   ["missing Wallet dependency", (value) => value.profiles.home.components = value.profiles.home.components.filter((entry) => entry !== "wallet-provider"), /Wallet\/Browser dependency/],
   ["Elacity Player without its protected providers", (value) => value.profiles.home.components.push("elacity-player"), /must occur once/],
-  ...["services", "wallet-walletconnect", "content-block-graph-provider", "media-tools"].map((name) =>
+  ...["services", "content-block-graph-provider", "media-tools"].map((name) =>
     [`hidden ${name} in default Home`, (value) => value.profiles.home.components.push(name), /hidden in 0\.8\.0/]),
   ["hidden component no longer published", (value) => delete value.external["content-block-graph-provider"], /stays published for --with/],
   ["default public edge service", (value) => value.profiles.home.components.push("tunnel-provider"), /developer --with component/],
@@ -243,9 +276,18 @@ function dataFixture() {
         for (const size of [32, 64, 128, 256]) copyFileSync(resolve(root, dirname(path), value.icon, `icon-${size}.png`), resolve(directory, value.icon, `icon-${size}.png`));
       }
     }
-    for (const path of ["components.json", "capsules/home/browser/manifest.webmanifest", "capsules/home/browser/elastos-home-icon-192.png", "capsules/home/browser/elastos-home-icon-512.png", "scripts/publish-release.sh", "elastos/crates/elastos-server/src/publish.rs"]) {
+    mkdirSync(resolve(fixture, "docs"));
+    for (const path of ["scripts/rejected-terms.txt", "scripts/walletconnect/adapter.mjs", "elastos/CHANGELOG.md", "components.json", "capsules/home/browser/manifest.webmanifest", "capsules/home/browser/elastos-home-icon-192.png", "capsules/home/browser/elastos-home-icon-512.png", "scripts/publish-release.sh", "elastos/crates/elastos-server/src/publish.rs"]) {
       mkdirSync(dirname(resolve(fixture, path)), { recursive: true });
       copyFileSync(resolve(root, path), resolve(fixture, path));
+    }
+    for (const name of ['_shared', 'wallet-metamask/browser', 'wallet-unisat/browser', 'wallet-walletconnect/browser', 'home/browser']) {
+      for (const asset of walletViewAssets) {
+        if (name === 'home/browser' && ['wallet-connection-view.css','wallet-connection-loading.mjs'].includes(asset)) continue;
+        const path = `capsules/${name}/${asset}`;
+        mkdirSync(dirname(resolve(fixture, path)), { recursive: true });
+        copyFileSync(resolve(root, name === 'home/browser' ? `capsules/_shared/${asset}` : path), resolve(fixture, path));
+      }
     }
     return fixture;
   } catch (error) {
@@ -277,6 +319,27 @@ test("CLI exits unsuccessfully on a broken manifest and missing declared icon fi
   }
 });
 
+for (const [name, mutate, message] of [
+  ["duplicate release support entry", (source) => source.replace("SUPPORT_BINARY_ASSETS=(", "SUPPORT_BINARY_ASSETS=(\n    shell"), /shell exactly once/],
+  ["duplicate release provider on a shared line with a comment", (source) => source.replace("SUPPORT_BINARY_ASSETS=(", 'SUPPORT_BINARY_ASSETS=(\n    "media-provider" media-provider # duplicate'), /media-provider exactly once/],
+  ...["custody-provider", "media-provider", "protected-content-protect-provider", "protected-content-decrypt-provider"].map((provider) =>
+    [`missing required release provider ${provider}`, (source) => source.replace(`\n    ${provider}\n`, "\n"), new RegExp(`${provider} exactly once`)]),
+]) {
+  test(`product data CLI refuses ${name}`, () => {
+    const fixture = dataFixture();
+    try {
+      const source = mutate(shellPublish);
+      assert.notEqual(source, shellPublish);
+      writeFileSync(resolve(fixture, "scripts/publish-release.sh"), source);
+      const result = spawnSync(process.execPath, [resolve(root, "scripts/check-product-data.mjs"), fixture], { encoding: "utf8" });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, message);
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+}
+
 test("product data accepts a symlink alias for its repository root", () => {
   const fixture = dataFixture(), alias = `${fixture}-alias`;
   try {
@@ -286,6 +349,19 @@ test("product data accepts a symlink alias for its repository root", () => {
     rmSync(alias, { force: true });
     rmSync(fixture, { recursive: true, force: true });
   }
+});
+
+for (const asset of ['wallet-connection-view.mjs','wallet-connection-loading.mjs']) for (const kind of ['missing', 'drift', 'escaping symlink']) test(`product data refuses shared wallet view ${asset} ${kind}`, () => {
+  const fixture = dataFixture();
+  const path = resolve(fixture, 'capsules/wallet-unisat/browser', asset);
+  try {
+    if (kind === 'drift') writeFileSync(path, '// changed copy');
+    else {
+      rmSync(path);
+      if (kind === 'escaping symlink') symlinkSync(resolve(root, 'capsules/_shared', asset), path);
+    }
+    assert.throws(() => validateWalletViewAssets(fixture), /shared wallet view asset (missing|drift|stays in its capsule)/);
+  } finally { rmSync(fixture, {recursive:true, force:true}); }
 });
 
 for (const [name, path, type, message] of [
@@ -304,3 +380,20 @@ for (const [name, path, type, message] of [
     }
   });
 }
+
+
+test('Home, System and connector text stays visible', () => validateConnectionDisclosures(root));
+test('connection disclosure guard rejects markup, generated elements and custom toggles', () => {
+  const dir = mkdtempSync(join(tmpdir(),'connection-text-'));
+  try {
+    for (const name of ['home','system','wallet','wallet-metamask','wallet-unisat','wallet-walletconnect']) mkdirSync(join(dir,'capsules',name,'browser'),{recursive:true});
+    for (const name of ['home','system','wallet','wallet-metamask','wallet-unisat','wallet-walletconnect']) {
+      const folder=join(dir,'capsules',name,'browser');mkdirSync(folder,{recursive:true});
+      const path=join(folder,'view.mjs');
+      for (const source of ['<details>','<summary>','document.createElement("details")',"node('summary')",'Message details','<button aria-expanded="false">Show details</button>','<button data-toggle="details">More</button>']) {
+        writeFileSync(path,source);assert.throws(()=>validateConnectionDisclosures(dir),/connection text stays visible/);
+      }
+      writeFileSync(path,'<p>Request for Home</p>');validateConnectionDisclosures(dir);
+    }
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
