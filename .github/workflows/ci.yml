@@ -486,7 +486,7 @@ jobs:
           cargo build --release --manifest-path capsules/protected-content-protect-provider/Cargo.toml --target-dir capsules/protected-content-protect-provider/target
           cargo build --release --manifest-path capsules/protected-content-decrypt-provider/Cargo.toml --target-dir capsules/protected-content-decrypt-provider/target
           cargo build --release --manifest-path capsules/custody-provider/Cargo.toml --target-dir capsules/custody-provider/target
-      # Listing first builds the test binaries that cargo test then reuses.
+      # Listing first builds the test binaries; the test run then reuses them.
       # Listed after the run, the same chain from ring up recompiled for
       # about four minutes (test-elastos job 140083706503).
       - name: list workspace tests
