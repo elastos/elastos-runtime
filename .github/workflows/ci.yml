@@ -486,6 +486,16 @@ jobs:
           cargo build --release --manifest-path capsules/protected-content-protect-provider/Cargo.toml --target-dir capsules/protected-content-protect-provider/target
           cargo build --release --manifest-path capsules/protected-content-decrypt-provider/Cargo.toml --target-dir capsules/protected-content-decrypt-provider/target
           cargo build --release --manifest-path capsules/custody-provider/Cargo.toml --target-dir capsules/custody-provider/target
+      # Listing first builds the test binaries that cargo test then reuses.
+      # Listed after the run, the same chain from ring up recompiled for
+      # about four minutes (test-elastos job 140083706503).
+      - name: list workspace tests
+        working-directory: elastos
+        run: |
+          set -euo pipefail
+          cargo test --workspace -- --list | tee "${RUNNER_TEMP}/elastos-test-list.txt"
+          total=$(awk '/: test$/ {n++} END {print n+0}' "${RUNNER_TEMP}/elastos-test-list.txt")
+          echo "Workspace listed tests: ${total}" | tee -a "${GITHUB_STEP_SUMMARY}"
       - name: cargo test
         working-directory: elastos
         env:
@@ -495,13 +505,6 @@ jobs:
         run: cargo test --workspace --no-fail-fast
         # Network-sensitive tests are #[ignore] and won't run.
         # Run them explicitly with: cargo test --workspace -- --ignored
-      - name: list workspace tests
-        working-directory: elastos
-        run: |
-          set -euo pipefail
-          cargo test --workspace -- --list | tee "${RUNNER_TEMP}/elastos-test-list.txt"
-          total=$(awk '/: test$/ {n++} END {print n+0}' "${RUNNER_TEMP}/elastos-test-list.txt")
-          echo "Workspace listed tests: ${total}" | tee -a "${GITHUB_STEP_SUMMARY}"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
