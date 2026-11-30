@@ -420,6 +420,16 @@ jobs:
       - name: cargo clippy
         working-directory: elastos
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The x64 musl release check runs here, beside source-home-linux, instead
+      # of before its build on the run's critical path.
+      - name: install musl prerequisites
+        timeout-minutes: 13
+        env:
+          CI_APT_PACKAGES: musl-tools nasm pkg-config
+        run: bash scripts/ci-apt-prerequisites.sh
+      - name: check native musl release crates
+        timeout-minutes: 30
+        run: bash scripts/check-release-musl.sh x86_64-unknown-linux-musl
       - name: Rust compile cache statistics
         if: always() && env.RUSTC_WRAPPER == 'sccache'
         run: sccache --show-stats
@@ -985,7 +995,10 @@ jobs:
         id: apt-prerequisites
         timeout-minutes: 13
         run: bash scripts/ci-apt-prerequisites.sh
+      # x64 checks its musl set in lint, which runs beside this job; here it sat
+      # on the longest job's critical path. arm64 has no parallel arm64 job.
       - name: check native musl release crates
+        if: runner.arch == 'ARM64'
         timeout-minutes: 30
         run: |
           case "${{ runner.arch }}" in
