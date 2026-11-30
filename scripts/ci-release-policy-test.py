@@ -722,10 +722,18 @@ class ReleasePolicyTests(unittest.TestCase):
         root = WORKFLOW.parents[2]
         for job in ("source-home-linux", "source-home-linux-arm64"):
             gate, = [step for step in steps(job) if "name: check native musl release crates" in step]
-            self.assertIn("X64) target=x86_64-unknown-linux-musl", gate)
             self.assertIn("ARM64) target=aarch64-unknown-linux-musl", gate)
             self.assertIn('bash scripts/check-release-musl.sh "$target"', gate)
+            self.assertIn("if: runner.arch == 'ARM64'", gate)
             self.assertIn("timeout-minutes: 30", gate)
+        # x64 runs in lint, a required job beside source-home-linux.
+        self.assertEqual(field(JOBS["lint"], "runs-on"), "ubuntu-24.04")
+        gate, = [step for step in steps("lint") if "name: check native musl release crates" in step]
+        self.assertIn("run: bash scripts/check-release-musl.sh x86_64-unknown-linux-musl", gate)
+        self.assertIn("timeout-minutes: 30", gate)
+        apt, = [step for step in steps("lint") if "name: install musl prerequisites" in step]
+        self.assertIn("musl-tools", apt)
+        self.assertIn("run: bash scripts/ci-apt-prerequisites.sh", apt)
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)
             log = fixture / "commands.jsonl"
