@@ -368,6 +368,27 @@ const recoveryHome = elementForSelector("#shell-host-recovery-home");
 const guiFrameWindow = { postMessage() {} };
 activeShellFrame.contentWindow = guiFrameWindow;
 
+// The sign-in boot shows the GUI frame at once but still owes home:shell-ready:
+// a GUI whose page never mounts reaches recovery, and a late ready settles it.
+await waitFor(
+  () => activeShellFrame.hidden === false && bootMask.hidden === true,
+  "sign-in boot did not show the GUI frame while it starts",
+  () => ({ requests }),
+);
+const bootReadyTimers = [...pendingTimers.values()];
+assert(bootReadyTimers.length === 1, "sign-in boot armed no shell-ready deadline", { timers: pendingTimers.size });
+bootReadyTimers[0]();
+await flush(2);
+assert(recovery.hidden === false, "a sign-in boot that never reported ready did not show recovery");
+assert(activeShellFrame.hidden === true, "a sign-in boot that never reported ready left its empty frame visible");
+dispatchMessage(guiFrameWindow, { type: "home:shell-ready", homeToken: "gui-token" });
+await waitFor(
+  () => activeShellFrame.hidden === false && recovery.hidden === true && bootMask.hidden === true,
+  "a late shell-ready did not settle the stalled sign-in boot",
+  () => ({ requests, timers: pendingTimers.size }),
+);
+assert(pendingTimers.size === 0, "a settled sign-in boot kept a shell-ready deadline", { timers: pendingTimers.size });
+
 dispatchMessage(guiFrameWindow, {
   type: "home:active-shell-applied",
   activeShell: "home-cli",
