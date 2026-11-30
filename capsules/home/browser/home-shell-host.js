@@ -147,6 +147,14 @@ const pendingActiveShellReady = {
   route: "",
   timer: 0,
 };
+// A shell frame the sign-in boot navigated stays visible while it starts, but
+// still owes home:shell-ready: one whose page never mounts gets recovery
+// instead of staying an empty frame.
+const bootActiveShellReady = {
+  target: "",
+  route: "",
+  timer: 0,
+};
 const stalledActiveShellReady = {
   target: "",
   route: "",
@@ -1374,9 +1382,41 @@ function clearStalledActiveShellReady() {
   stalledActiveShellReady.route = "";
 }
 
+function clearBootActiveShellReady() {
+  if (bootActiveShellReady.timer) {
+    window.clearTimeout(bootActiveShellReady.timer);
+  }
+  bootActiveShellReady.target = "";
+  bootActiveShellReady.route = "";
+  bootActiveShellReady.timer = 0;
+}
+
 function resetActiveShellReadyState() {
   clearPendingActiveShellReady();
+  clearBootActiveShellReady();
   clearStalledActiveShellReady();
+}
+
+function armBootActiveShellReady(target, route, launchSeq) {
+  clearBootActiveShellReady();
+  bootActiveShellReady.target = target;
+  bootActiveShellReady.route = route;
+  bootActiveShellReady.timer = window.setTimeout(() => {
+    if (
+      shellState.activeShellRootLaunchSeq !== launchSeq ||
+      shellState.activeShellRootTarget !== target ||
+      shellState.activeShellRootRoute !== route ||
+      bootActiveShellReady.target !== target ||
+      bootActiveShellReady.route !== route
+    ) {
+      return;
+    }
+    clearBootActiveShellReady();
+    // The stalled state lets a late home:shell-ready still settle the shell.
+    stalledActiveShellReady.target = target;
+    stalledActiveShellReady.route = route;
+    showActiveShellError(target, "shell ready timeout");
+  }, ACTIVE_SHELL_READY_TIMEOUT_MS);
 }
 
 function armPendingActiveShellReady(target, route, launchSeq) {
@@ -1417,6 +1457,7 @@ function settleActiveShellReady(context) {
     context.targetId !== shellState.activeShellRootTarget ||
     !(
       pendingActiveShellReadyMatches(context.targetId, route) ||
+      (bootActiveShellReady.target === context.targetId && bootActiveShellReady.route === route) ||
       stalledActiveShellReadyMatches(context.targetId, route)
     )
   ) {
@@ -1716,7 +1757,8 @@ async function syncActiveShellRoot(summary, options = {}) {
     if (pendingActiveShellReady.target !== target) {
       clearStalledActiveShellReady();
     }
-    if (activeShellFrame && activeShellFrame.dataset.route !== launched.route) {
+    const freshFrame = Boolean(activeShellFrame) && activeShellFrame.dataset.route !== launched.route;
+    if (freshFrame) {
       activeShellFrame.hidden = pendingActiveShellReady.target === target;
       activeShellFrame.src = launched.route;
       activeShellFrame.dataset.route = launched.route;
@@ -1725,6 +1767,9 @@ async function syncActiveShellRoot(summary, options = {}) {
       armPendingActiveShellReady(target, launched.route, launchSeq);
     } else {
       hideHostBootMask();
+      if (freshFrame) {
+        armBootActiveShellReady(target, launched.route, launchSeq);
+      }
     }
   } catch (error) {
     if (shellState.activeShellRootLaunchSeq !== launchSeq) {
