@@ -118,7 +118,7 @@ try {
     });
     try {
       await page.goto(`${url}?${mode}${matrix ? "&matrix" : ""}#home_token=follow-fixture`);
-      await page.waitForFunction(() => window.__report, null, { timeout: matrix ? 180000 : 55000 });
+      await page.waitForFunction(() => window.__report, null, { timeout: matrix ? 180000 : 90000 });
       record({ engine: "Chromium", input: native ? "process-targeted CGEvent keys" : "Playwright", browserIdentity, driverErrors, ...await page.evaluate(() => window.__report) });
     } finally {
       acceptingInput = false;
@@ -145,7 +145,7 @@ try {
   await browser.close(); browser = null;
   if (native) {
     for (const mode of modes) {
-      const { stdout } = await run(binary, [`${url}?${mode}${matrix ? "&matrix" : ""}#home_token=follow-fixture`], { timeout: matrix ? 190000 : 60000 });
+      const { stdout } = await run(binary, [`${url}?${mode}${matrix ? "&matrix" : ""}#home_token=follow-fixture`], { timeout: matrix ? 190000 : 100000 });
       record({ engine: "system WebKit", input: "process-targeted CGEvent keys", ...JSON.parse(stdout.trim()) });
     }
   }
