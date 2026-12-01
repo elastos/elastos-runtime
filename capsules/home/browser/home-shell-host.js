@@ -84,6 +84,9 @@ let sessionCheckInFlight = null;
 let sessionCheckStartedAt = 0;
 const ACTIVE_SHELL_HINT_KEY = "elastos.home.active-shell-hint";
 const ACTIVE_SHELL_READY_TIMEOUT_MS = 5_000;
+// A cold sign-in boot loads the Home GUI's assets for the first time, so it
+// gets a longer home:shell-ready budget than a warm shell switch.
+const BOOT_ACTIVE_SHELL_READY_TIMEOUT_MS = 12_000;
 const HOME_CLI_SHELL_ID = "home-cli";
 const OPAQUE_CAPSULE_ORIGIN = "null";
 const OPAQUE_FRAME_TARGET = "*";
@@ -1416,7 +1419,7 @@ function armBootActiveShellReady(target, route, launchSeq) {
     stalledActiveShellReady.target = target;
     stalledActiveShellReady.route = route;
     showActiveShellError(target, "shell ready timeout");
-  }, ACTIVE_SHELL_READY_TIMEOUT_MS);
+  }, BOOT_ACTIVE_SHELL_READY_TIMEOUT_MS);
 }
 
 function armPendingActiveShellReady(target, route, launchSeq) {
