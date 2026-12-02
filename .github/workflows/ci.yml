@@ -646,7 +646,9 @@ jobs:
   test-capsules-browser:
     name: test-capsules-browser
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Covers the install (20) and smoke (25) step limits, so a slow apt mirror
+    # fails the step that is slow instead of cutting the smokes short.
+    timeout-minutes: 50
     needs: source-gate
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
