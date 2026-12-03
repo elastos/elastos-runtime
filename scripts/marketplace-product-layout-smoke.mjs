@@ -1653,6 +1653,9 @@ function startServer() {
       notFoundPaths.push(url.pathname);
       response.writeHead(404).end("not found");
     } catch (error) {
+      if (request.aborted || request.destroyed || response.destroyed || response.writableEnded) {
+        return;
+      }
       response.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
       response.end(error.stack || String(error));
     }
@@ -2203,7 +2206,10 @@ async function run() {
     });
     page.on("console", (message) => {
       if (message.type() === "error") {
-        consoleErrors.push(message.text());
+        consoleErrors.push({
+          text: message.text(),
+          url: message.location()?.url || "",
+        });
       }
     });
     page.on("response", async (response) => {
@@ -4226,16 +4232,18 @@ async function run() {
       metadataMisses.length > 0,
       "An item with no published document must be answered, not left hanging",
     );
+    const catalogErrorUrl = `http://127.0.0.1:${port}/api/capsules/catalog`;
+    const mediaErrorUrl = `http://127.0.0.1:${port}/api/provider/object/list_runtime_custody`;
     assert(
       unexpectedNonOk.length === 2
         && unexpectedNonOk.some((entry) =>
-          entry.url === `http://127.0.0.1:${port}/api/capsules/catalog`
+          entry.url === catalogErrorUrl
             && entry.status === 500
             && entry.token === errorToken
             && entry.method === "GET",
         )
         && unexpectedNonOk.some((entry) =>
-          entry.url === `http://127.0.0.1:${port}/api/provider/object/list_runtime_custody`
+          entry.url === mediaErrorUrl
             && entry.status === 500
             && entry.token === mediaErrorToken
             && entry.method === "POST",
@@ -4253,10 +4261,15 @@ async function run() {
     ];
     assert(listingRefusals.length === 4, "Each deliberate listing refusal must be answered once", listingRefusals);
     const unexpectedConsoleErrors = consoleErrors.filter(
-      (entry) => entry !== expectedConsoleError && entry !== expectedMetadataMiss && !expectedListingRefusals.includes(entry),
+      (entry) => entry.text !== expectedConsoleError && entry.text !== expectedMetadataMiss && !expectedListingRefusals.includes(entry.text),
     );
+    const consoleError500s = consoleErrors.filter((entry) => entry.text === expectedConsoleError);
+    const consoleError500Urls = new Set(consoleError500s.map((entry) => entry.url));
+    // Nested sandboxed iframes share one renderer page console, so Chromium can
+    // deliver Log.entryAdded on both CDP frame sessions for the same failed URL.
     assert(
-      consoleErrors.filter((entry) => entry === expectedConsoleError).length === 2,
+      consoleError500s.every((entry) => entry.url === catalogErrorUrl || entry.url === mediaErrorUrl)
+        && consoleError500Urls.size === 2,
       "Marketplace layout smoke must see only the deliberate catalog and media fixture console errors",
       consoleErrors,
     );
