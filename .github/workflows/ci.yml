@@ -392,7 +392,9 @@ jobs:
   lint:
     name: lint
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Clippy, the musl apt install and the x64 musl check share this job; a
+    # cold cache needs more than the 45 minutes clippy alone did.
+    timeout-minutes: 60
     needs: source-gate
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
