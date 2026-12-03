@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shlex
 import signal
 import subprocess
@@ -552,6 +553,27 @@ def crate_units(root, workspace, package, paths, lease):
 LARGE_FILE_LIMIT = 50 * 1024 * 1024
 
 
+def raise_open_file_limit(target=65536):
+    """Avoid macOS default 256-FD EMFILE failures in Rust and Playwright checks."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return
+    if soft >= target:
+        return
+    candidates = [target, 10240]
+    if hard != resource.RLIM_INFINITY:
+        candidates = [min(candidate, hard) for candidate in candidates]
+    for desired in candidates:
+        if desired <= soft:
+            continue
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+            return
+        except (OSError, ValueError):
+            continue
+
+
 def refuse_large_files(root):
     """GitHub refuses a push whose history adds a file over 100 MB, even if a
     later commit deletes it, and warns above 50 MB. Check this first, in seconds."""
@@ -601,6 +623,7 @@ def interrupted(signum, frame):
 
 def main():
     global GIT_LOCAL_ENV_VARS, PRIVATE_BUILD_DIR
+    raise_open_file_limit()
     if len(sys.argv) not in {1, 3}:
         raise GateError("use this gate directly, or pass Git's remote name and URL")
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))

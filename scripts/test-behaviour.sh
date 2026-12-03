@@ -50,7 +50,10 @@ fi
 
 shard=""
 list_only=0
-bail="${ELASTOS_TEST_BAIL:+1}"
+case "${ELASTOS_TEST_BAIL:-}" in
+  ""|0) bail="" ;;
+  *) bail=1 ;;
+esac
 while [ $# -gt 0 ]; do
   case "$1" in
     --shard=*) shard="${1#--shard=}" ;;
