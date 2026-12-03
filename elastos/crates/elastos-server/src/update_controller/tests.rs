@@ -3612,17 +3612,23 @@ async fn initial_home_loader_failure_names_the_private_log_and_keeps_the_install
         "{message}"
     );
     assert!(message.contains("before starting Home again"), "{message}");
+    // macOS can hide an exiting child's birth record before it is reaped.
     let spawned = controller.child.as_ref().map(|child| {
+        let _ = child.observed_exit().unwrap();
         let pid = child.pid();
-        (
-            pid,
-            process_start(pid).expect("owned child retains its kernel birth until reap"),
-        )
+        (pid, process_start(pid))
     });
     controller.stop_child().await.unwrap();
     assert!(controller.child.is_none());
     if let Some((pid, birth)) = spawned {
-        assert!(child::generation_gone(pid, &birth).unwrap());
+        if let Some(birth) = birth {
+            assert!(child::generation_gone(pid, &birth).unwrap());
+        }
+        assert_eq!(
+            child::observe_exit(pid).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert!(child::group_descendants(pid).unwrap().is_empty());
     }
     assert!(!controller.host_ready);
     assert!(!fixture.directory.join(STATUS).exists());
