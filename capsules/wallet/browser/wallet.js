@@ -656,6 +656,14 @@ async function refreshWalletMarketState() {
 
 function renderAll() {
   const scrollY = window.scrollY;
+  let signerAnchor = null;
+  for (const row of document.querySelectorAll("#wallet-methods [data-wallet-inventory-id].is-highlighted")) {
+    const bounds = row.getBoundingClientRect();
+    if (bounds.top < window.innerHeight && bounds.bottom > 0) {
+      signerAnchor = { id: row.dataset.walletInventoryId, top: bounds.top };
+      break;
+    }
+  }
   currentRequests = requestsWithDecisions(currentRequests);
   const allAccounts = buildViewAccounts();
   const pending = pendingWalletRequests(currentRequests);
@@ -668,7 +676,13 @@ function renderAll() {
   renderActivity(currentRequests);
   renderApprovalsBadge(pending.length);
   updateFlowButtons(allAccounts);
-  if (window.scrollY !== scrollY) window.scrollTo(0, scrollY);
+  const signerRow = signerAnchor && methodsRowForInventory(signerAnchor.id);
+  let restoredScrollY = scrollY;
+  if (signerRow) {
+    const top = signerRow.getBoundingClientRect().top;
+    restoredScrollY = window.scrollY + top - signerAnchor.top;
+  }
+  if (window.scrollY !== restoredScrollY) window.scrollTo(0, restoredScrollY);
 }
 
 function renderWalletReviewRequests() {
