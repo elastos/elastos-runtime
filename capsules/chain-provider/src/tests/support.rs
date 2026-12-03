@@ -326,6 +326,40 @@ pub(super) fn assert_json_strings_do_not_contain(value: &Value, needle: &str) {
     }
 }
 
+/// Synchronizes concurrent RPC handlers so neither answers until all expected
+/// peers have received their request.
+pub(super) struct RpcRendezvous {
+    arrived: std::sync::Mutex<usize>,
+    ready: std::sync::Condvar,
+    expected: usize,
+    timeout: Duration,
+}
+
+impl RpcRendezvous {
+    pub(super) fn new(expected: usize, timeout: Duration) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            arrived: std::sync::Mutex::new(0),
+            ready: std::sync::Condvar::new(),
+            expected,
+            timeout,
+        })
+    }
+
+    fn arrive(&self) -> bool {
+        let mut count = self.arrived.lock().unwrap();
+        *count += 1;
+        if *count >= self.expected {
+            self.ready.notify_all();
+            return true;
+        }
+        let (count, _) = self
+            .ready
+            .wait_timeout_while(count, self.timeout, |current| *current < self.expected)
+            .unwrap();
+        *count >= self.expected
+    }
+}
+
 /// One scripted HTTP answer from a source that may rate-limit.
 #[derive(Clone)]
 pub(super) enum ScriptedReply {
@@ -339,6 +373,8 @@ pub(super) enum ScriptedReply {
     Json(Value),
     /// The inner answer, given only after this wait: a slow source.
     Delayed(Duration, Box<ScriptedReply>),
+    /// The inner answer, given only once all expected sources arrive together.
+    Rendezvous(std::sync::Arc<RpcRendezvous>, Box<ScriptedReply>),
     /// No answer at all: a stalled source holds the connection open.
     Stall,
 }
@@ -350,6 +386,10 @@ impl ScriptedReply {
 
     pub(super) fn delayed(self, wait: Duration) -> Self {
         Self::Delayed(wait, Box::new(self))
+    }
+
+    pub(super) fn rendezvous(self, rendezvous: std::sync::Arc<RpcRendezvous>) -> Self {
+        Self::Rendezvous(rendezvous, Box::new(self))
     }
 }
 
@@ -384,6 +424,13 @@ fn write_scripted_reply(stream: &mut std::net::TcpStream, body: &[u8], reply: Sc
         ScriptedReply::Delayed(wait, reply) => {
             thread::sleep(wait);
             write_scripted_reply(stream, body, *reply);
+        }
+        ScriptedReply::Rendezvous(rendezvous, reply) => {
+            if rendezvous.arrive() {
+                write_scripted_reply(stream, body, *reply);
+            } else {
+                write_http_reply(stream, "504 Timed Out Waiting For Peer Source", "", "{}");
+            }
         }
         ScriptedReply::Stall => thread::sleep(Duration::from_secs(60)),
     }
