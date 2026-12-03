@@ -1453,20 +1453,14 @@ mod tests {
     fn projection_token_binds_resource_actor_and_unique_launch() {
         let data_dir = tempfile::tempdir().unwrap();
         let context = local_home_launch_token_context(data_dir.path()).unwrap();
-        let first = issue_home_projection_launch_token_with_context(
-            data_dir.path(),
-            "gba-ucity",
-            "gba-emulator",
-            &context,
-        )
-        .unwrap();
-        let second = issue_home_projection_launch_token_with_context(
-            data_dir.path(),
-            "gba-ucity",
-            "gba-emulator",
-            &context,
-        )
-        .unwrap();
+        let issued_at = now_ts();
+        let launch_context = HomeLaunchContext::projection("gba-ucity", "gba-emulator");
+        let first =
+            issue_home_launch_token_at(data_dir.path(), &launch_context, &context, issued_at, None)
+                .unwrap();
+        let second =
+            issue_home_launch_token_at(data_dir.path(), &launch_context, &context, issued_at, None)
+                .unwrap();
         let first_envelope = decode_launch_token(&first);
         let second_envelope = decode_launch_token(&second);
         assert_eq!(

@@ -139,4 +139,22 @@ if ! installed "$browser" playwright 1.60.0 || ! installed "$core" playwright-co
 fi
 export NODE_PATH="${browser}/node_modules"
 export BROWSER_OPERATOR_PLAYWRIGHT_CORE="${core}/node_modules/playwright-core"
-exec node scripts/run-node-tests.mjs ${bail:+--bail} "${selected_files[@]}"
+# The two real-input modes wait for native scrolling and quiet settlement.
+# Run their dedicated budget only in the shard that selects this smoke.
+remaining_files=()
+follow_selected=0
+for file in "${selected_files[@]}"; do
+  if [ "$file" = scripts/assistant-follow-input-browser-smoke.mjs ]; then
+    follow_selected=1
+  else
+    remaining_files+=("$file")
+  fi
+done
+if [ "$follow_selected" = 1 ]; then
+  # Allow 90 seconds per mode plus setup and cleanup, with completion supervision.
+  node scripts/run-node-tests.mjs --timeout=240000 ${bail:+--bail} scripts/assistant-follow-input-browser-smoke.mjs
+fi
+if [ "${#remaining_files[@]}" -eq 0 ]; then
+  exit 0
+fi
+exec node scripts/run-node-tests.mjs ${bail:+--bail} "${remaining_files[@]}"
