@@ -302,24 +302,51 @@ fn rights_evidence_that_would_arrive_expired_is_refused_with_its_own_code() {
     );
 }
 
+fn rights_script_rendezvous(
+    operation: &SignedRuntimeReleaseOperationV1,
+    rendezvous: std::sync::Arc<RpcRendezvous>,
+) -> Vec<ScriptedReply> {
+    let mut script = rights_script(operation, Duration::ZERO);
+    let eth_call = script.pop().unwrap();
+    script.push(eth_call.rendezvous(rendezvous));
+    script
+}
+
 #[test]
 fn rights_read_asks_its_sources_together() {
     let operation = protected_content_signed_operation();
-    let wait = Duration::from_millis(800);
-    let (first, _) = spawn_scripted_rpc_server(rights_script(&operation, wait));
-    let (second, _) = spawn_scripted_rpc_server(rights_script(&operation, wait));
+    // Neither source answers eth_call until both have received it, so asking
+    // one after the other times out instead of relying on wall-clock sleep.
+    let together = RpcRendezvous::new(2, Duration::from_secs(5));
+    let (first, _) = spawn_scripted_rpc_server(rights_script_rendezvous(
+        &operation,
+        std::sync::Arc::clone(&together),
+    ));
+    let (second, _) = spawn_scripted_rpc_server(rights_script_rendezvous(&operation, together));
     let (third, third_counter) = spawn_scripted_rpc_server(Vec::new());
     let mut provider = rights_provider(vec![first, second, third]);
     provider.now_unix_seconds = rights_evidence_now;
 
-    let started = Instant::now();
     ok_data(read_rights_evidence(&mut provider, &operation));
-    let elapsed = started.elapsed();
-    // One after the other the two slow sources take at least twice the wait.
-    assert!(elapsed < wait * 2, "rights read took {elapsed:?}");
     // Asking together does not ask more: two sources agreed, so the third
     // was never asked.
     assert_eq!(requests(&third_counter), 0);
+
+    // Proof that the rendezvous fails when fewer sources arrive together:
+    // demanding three concurrent eth_call arrivals while concurrency is two
+    // times out with 504 and yields insufficient observations.
+    let impossible = RpcRendezvous::new(3, Duration::from_millis(50));
+    let (lone_a, _) = spawn_scripted_rpc_server(rights_script_rendezvous(
+        &operation,
+        std::sync::Arc::clone(&impossible),
+    ));
+    let (lone_b, _) = spawn_scripted_rpc_server(rights_script_rendezvous(&operation, impossible));
+    let mut sequential_like = rights_provider(vec![lone_a, lone_b]);
+    sequential_like.now_unix_seconds = rights_evidence_now;
+    assert_eq!(
+        error_code(read_rights_evidence(&mut sequential_like, &operation)),
+        "insufficient_rights_observations"
+    );
 }
 
 #[test]

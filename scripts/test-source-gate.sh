@@ -45,25 +45,47 @@ product_ui() {
   node scripts/library-product-behavior-smoke.mjs
 }
 
+# Runs independent self-tests at the same time: every job waits for source-gate,
+# and serially these take 6-8 minutes. Each log prints whole, in list order,
+# after all have finished; any failure fails the section. Bash 3 compatible.
+run_together() {
+  local logs status=0 i=0 pids=() command
+  logs="$(mktemp -d)"
+  for command in "$@"; do
+    bash -c "$command" > "$logs/$i.log" 2>&1 &
+    pids+=("$!")
+    i=$((i + 1))
+  done
+  i=0
+  for command in "$@"; do
+    if wait "${pids[$i]}"; then echo "== PASS: $command"; else echo "== FAIL: $command"; status=1; fi
+    cat "$logs/$i.log"
+    i=$((i + 1))
+  done
+  rm -rf "$logs"
+  return "$status"
+}
+
 release() {
   node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-two-home.test.mjs
-  python3 scripts/ci-release-policy-test.py
-  python3 scripts/ci-installed-two-home-test.py
-  python3 scripts/ci-download-cache-test.py
-  python3 scripts/components-release-integrity-check.py --self-test
-  python3 scripts/publish-platform-artifacts-test.py
-  python3 scripts/release-platform-input-test.py
-  python3 scripts/prepare-release-platform-test.py
-  python3 scripts/browser-vm-linux-network.test.py
-  python3 scripts/browser-root-helper.test.py
-  python3 scripts/owned-removal-test.py
-  python3 scripts/setup-source-home-native-browser-test.py
-  bash scripts/setup-source-home-browser-artifacts-smoke.sh
-  python3 scripts/media-tools-build-test.py
-  python3 scripts/verify-linux-arm64-package-test.py
-  python3 scripts/verify-linux-engine-test.py
-  python3 scripts/update-hop-compare-test.py
-  python3 .github/scripts/release-mac-capacity-test.py
+  run_together \
+  "python3 scripts/ci-release-policy-test.py" \
+  "python3 scripts/ci-installed-two-home-test.py" \
+  "python3 scripts/ci-download-cache-test.py" \
+  "python3 scripts/components-release-integrity-check.py --self-test" \
+  "python3 scripts/publish-platform-artifacts-test.py" \
+  "python3 scripts/release-platform-input-test.py" \
+  "python3 scripts/prepare-release-platform-test.py" \
+  "python3 scripts/browser-vm-linux-network.test.py" \
+  "python3 scripts/browser-root-helper.test.py" \
+  "python3 scripts/owned-removal-test.py" \
+  "python3 scripts/setup-source-home-native-browser-test.py" \
+  "bash scripts/setup-source-home-browser-artifacts-smoke.sh" \
+  "python3 scripts/media-tools-build-test.py" \
+  "python3 scripts/verify-linux-arm64-package-test.py" \
+  "python3 scripts/verify-linux-engine-test.py" \
+  "python3 scripts/update-hop-compare-test.py" \
+  "python3 .github/scripts/release-mac-capacity-test.py"
 }
 
 case "${1:-all}" in

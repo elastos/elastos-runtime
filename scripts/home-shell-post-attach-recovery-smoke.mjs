@@ -5,6 +5,7 @@ const requests = [];
 const windowListeners = new Map();
 const localStorageValues = new Map();
 const pendingTimers = new Map();
+const pendingTimerDelays = new Map();
 let nextTimerId = 1;
 
 function addWindowEventListener(type, callback) {
@@ -278,6 +279,7 @@ globalThis.window = {
   clearInterval() {},
   clearTimeout(timerId) {
     pendingTimers.delete(Number(timerId));
+    pendingTimerDelays.delete(Number(timerId));
   },
   setInterval: () => 0,
   setTimeout(callback, delay = 0) {
@@ -287,6 +289,7 @@ globalThis.window = {
     }
     const timerId = nextTimerId++;
     pendingTimers.set(timerId, callback);
+    pendingTimerDelays.set(timerId, Number(delay));
     return timerId;
   },
 };
@@ -368,6 +371,30 @@ const recoveryHome = elementForSelector("#shell-host-recovery-home");
 const guiFrameWindow = { postMessage() {} };
 activeShellFrame.contentWindow = guiFrameWindow;
 
+// The sign-in boot shows the GUI frame at once but still owes home:shell-ready:
+// a GUI whose page never mounts reaches recovery, and a late ready settles it.
+await waitFor(
+  () => activeShellFrame.hidden === false && bootMask.hidden === true,
+  "sign-in boot did not show the GUI frame while it starts",
+  () => ({ requests }),
+);
+const bootReadyTimers = [...pendingTimers.values()];
+assert(bootReadyTimers.length === 1, "sign-in boot armed no shell-ready deadline", { timers: pendingTimers.size });
+assert([...pendingTimerDelays.values()][0] === 12_000, "a cold sign-in boot lost its longer shell-ready budget", {
+  delays: [...pendingTimerDelays.values()],
+});
+bootReadyTimers[0]();
+await flush(2);
+assert(recovery.hidden === false, "a sign-in boot that never reported ready did not show recovery");
+assert(activeShellFrame.hidden === true, "a sign-in boot that never reported ready left its empty frame visible");
+dispatchMessage(guiFrameWindow, { type: "home:shell-ready", homeToken: "gui-token" });
+await waitFor(
+  () => activeShellFrame.hidden === false && recovery.hidden === true && bootMask.hidden === true,
+  "a late shell-ready did not settle the stalled sign-in boot",
+  () => ({ requests, timers: pendingTimers.size }),
+);
+assert(pendingTimers.size === 0, "a settled sign-in boot kept a shell-ready deadline", { timers: pendingTimers.size });
+
 dispatchMessage(guiFrameWindow, {
   type: "home:active-shell-applied",
   activeShell: "home-cli",
@@ -389,6 +416,9 @@ assert(recovery.hidden === true, "post-attach recovery showed recovery before re
 const timeoutCallback = [...pendingTimers.values()][0];
 assert(typeof timeoutCallback === "function", "post-attach recovery did not arm the shell-ready timeout", {
   timers: pendingTimers.size,
+});
+assert([...pendingTimerDelays.values()][0] === 5_000, "a warm shell switch lost its 5-second shell-ready budget", {
+  delays: [...pendingTimerDelays.values()],
 });
 timeoutCallback();
 await flush(2);
