@@ -199,6 +199,56 @@ for (const engine of ['chromium','webkit']) {
 }
 
 for (const engine of ['chromium','webkit']) {
+  for (const scrollAway of [false,true]) {
+    test(`Wallet keeps ${scrollAway ? 'the reader scroll position' : 'the selected signer position'} when delayed balances render in ${engine}`, windowTestOptions(engine,30000), async()=>{
+      const f=await setup(engine,390);
+      let releaseBalances;
+      const balancesReleased=new Promise(resolve=>{releaseBalances=resolve;});
+      try {
+        await f.page.route('**/api/provider/chain/balance',async route=>{
+          await balancesReleased;
+          await route.continue();
+        });
+        f.fixture.state.connected=f.fixture.state.connected.filter(account=>account.connector_id!=='wallet-walletconnect');
+        const balanceRequested=f.page.waitForRequest(request=>new URL(request.url()).pathname==='/api/provider/chain/balance');
+        await f.system.locator('[data-wallet-method]').filter({hasText:'WalletConnect'}).getByRole('link',{name:'Open Wallet',exact:true}).click();
+        const row=f.wallet.locator('#wallet-methods [data-wallet-inventory-id].is-highlighted');
+        await row.waitFor();
+        await balanceRequested;
+        await row.evaluate(async()=>{
+          await document.fonts.ready;
+          await Promise.all(document.getAnimations().map(animation=>animation.finished));
+        });
+        const snapshot=()=>row.evaluate(node=>({top:node.getBoundingClientRect().top,bottom:node.getBoundingClientRect().bottom,
+          height:innerHeight,scrollY,scrollHeight:document.scrollingElement.scrollHeight,id:node.dataset.walletInventoryId}));
+        const revealed=await snapshot();
+        assert(revealed.top<revealed.height && revealed.bottom>0,'the requested signer is revealed before balance delivery');
+        assert.equal(await f.wallet.locator('#wallet-accounts .wallet-chip').count(),0,'balances are still held');
+        if(scrollAway) {
+          const bounds=await row.boundingBox();
+          await f.page.mouse.move(bounds.x+bounds.width/2,Math.min(bounds.y+bounds.height/2,revealed.height-1));
+          await f.page.mouse.wheel(0,-10000);
+          const frame=f.page.frames().find(frame=>frame.url().includes('/apps/wallet/?wallet_entry='));
+          await frame.waitForFunction(()=>scrollY===0);
+        }
+        const before=await snapshot();
+        if(scrollAway)assert(before.top>=before.height,'the reader has scrolled away from the highlighted signer');
+        releaseBalances();
+        await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-chip').filter({hasText:/125 ELA$/}).waitFor({state:'attached'});
+        const after=await snapshot();
+        assert(after.scrollHeight>before.scrollHeight,'delivered balances change the layout above the signer');
+        assert.equal(after.id,before.id);
+        if(scrollAway) {
+          assert.equal(after.scrollY,before.scrollY,'a refresh keeps the reader scroll position');
+          assert(after.top>=after.height,'a refresh does not reveal a signer the reader scrolled away from');
+        } else {
+          assert(Math.abs(after.top-before.top)<=1,'a refresh preserves the visible signer viewport position');
+          assert(after.top<after.height && after.bottom>0,'the selected signer remains in view');
+        }
+        assert.deepEqual(f.errors,[]);
+      } finally {releaseBalances();await f.close();}
+    });
+  }
   test(`System opens the restored signer area for a sign-in-only wallet in ${engine}`, windowTestOptions(engine,30000), async()=>{
     const f=await setup(engine,390);
     try {
