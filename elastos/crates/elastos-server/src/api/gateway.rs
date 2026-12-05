@@ -1162,6 +1162,10 @@ fn gateway_router_with_public_viewer(
             post(gateway_walletconnect::admission),
         )
         .route("/api/creator/channels", get(creator_channels))
+        .route(
+            "/api/protected-content/default-pool/connect",
+            post(protected_content_default_pool_connect),
+        )
         .route("/api/wallet/qr", post(wallet_receive_qr))
         .route(
             "/api/apps/wallet/wallet/managed",
@@ -1561,6 +1565,7 @@ fn gateway_router_with_public_viewer(
             crate::custody_surface::ROUTE_PUBLIC_IPFS,
             get(creator_public_ipfs_read),
         )
+        .route("/api/apps/creator/recovery", get(creator_recovery_status))
         .route("/api/apps/chat-room/summary", get(chat_room_summary))
         .route(
             "/api/apps/chat-room/direct/conversations",
