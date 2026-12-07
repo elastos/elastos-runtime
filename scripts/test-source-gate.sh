@@ -12,6 +12,12 @@ product_data() {
   bash scripts/vendor-ui-tokens.sh --check
   python3 scripts/check-carrier-vendor.py
   python3 scripts/check-carrier-vendor-test.py
+  python3 scripts/check-runtime-custody-boundary.py
+  python3 scripts/check-runtime-custody-boundary-test.py
+  python3 scripts/check-rust-file-size-ratchet.py
+  python3 scripts/check-rust-file-size-ratchet-test.py
+  python3 scripts/check-store-undo-safety.py
+  python3 scripts/check-store-undo-safety-test.py
   python3 scripts/check-shell-pipe-readers.py
   python3 scripts/check-shell-pipe-readers-test.py
   node scripts/check-product-data.mjs
