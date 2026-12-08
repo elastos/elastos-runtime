@@ -552,6 +552,34 @@ pub fn upsert_peer(data_dir: &Path, peer: OperatorPeer) -> Result<OperatorPeer> 
     with_operator_control_lock(data_dir, || upsert_peer_unlocked(data_dir, peer))
 }
 
+/// Refreshes a registered peer's connect ticket only if the peer still exists
+/// and its stored ticket matches `expected_ticket` from before the probe.
+pub(crate) fn refresh_peer_ticket_if_unchanged(
+    data_dir: &Path,
+    did: &str,
+    expected_ticket: &str,
+    new_ticket: &str,
+) -> Result<bool> {
+    validate_peer_did(did)?;
+    let expected = expected_ticket.trim();
+    let replacement = new_ticket.trim();
+    if expected.is_empty() || replacement.is_empty() || expected == replacement {
+        return Ok(false);
+    }
+    with_operator_control_lock(data_dir, || {
+        let mut config = load_operator_control(data_dir)?;
+        let Some(existing) = config.peers.iter_mut().find(|entry| entry.did == did) else {
+            return Ok(false);
+        };
+        if existing.connect_ticket.trim() != expected {
+            return Ok(false);
+        }
+        existing.connect_ticket = replacement.to_string();
+        save_operator_control_unlocked(data_dir, &config)?;
+        Ok(true)
+    })
+}
+
 /// Adds `action` to `did`'s allow list and keeps every other field and
 /// action, registering `did` when it is unknown. `upsert_peer` replaces a
 /// given allow list, so the list sent is the kept one plus `action`.

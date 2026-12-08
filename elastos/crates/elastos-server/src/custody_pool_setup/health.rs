@@ -12,7 +12,7 @@ use super::{
 use crate::carrier::{carrier_endpoint_matches_peer, decode_ticket_endpoints};
 use crate::custody_node_card::{answer_connect_ticket, node_card_from_answer, parse_node_card};
 use crate::operator_control::{
-    probe_remote_custody_node_card, upsert_peer, OperatorAnswer, OperatorPeer,
+    probe_remote_custody_node_card, refresh_peer_ticket_if_unchanged, OperatorAnswer, OperatorPeer,
 };
 
 /// A stopped or cross-network member gets enough time for relay dial
@@ -143,15 +143,10 @@ pub(crate) async fn pool_health(
         members.push(member);
     }
     refreshes.sort_by_key(|(share, _)| *share);
-    for (share, (did, new_ticket)) in refreshes {
-        if let Err(error) = upsert_peer(
-            data_dir,
-            OperatorPeer {
-                did,
-                connect_ticket: new_ticket,
-                ..OperatorPeer::default()
-            },
-        ) {
+    for (share, (did, expected_ticket, new_ticket)) in refreshes {
+        if let Err(error) =
+            refresh_peer_ticket_if_unchanged(data_dir, &did, &expected_ticket, &new_ticket)
+        {
             tracing::debug!(
                 share,
                 error = %format!("{error:#}"),
@@ -207,7 +202,7 @@ async fn probe_member(
     node_public_key_hex: String,
     stored_peer_ticket: Option<String>,
     close_before_return: bool,
-) -> (MemberHealthView, Option<(String, String)>) {
+) -> (MemberHealthView, Option<(String, String, String)>) {
     let probe = probe_remote_custody_node_card(
         &data_dir,
         &peer,
@@ -226,9 +221,9 @@ async fn probe_member(
                     let ticket = live_ticket.as_deref().unwrap_or(&peer.connect_ticket);
                     let (state, detail) = answered_state(&answer, ticket, &node_public_key_hex);
                     if state == MemberState::Online {
-                        if let Some(existing) = stored_peer_ticket {
+                        if let Some(existing) = stored_peer_ticket.filter(|t| !t.is_empty()) {
                             if let Some(new_ticket) = live_ticket.filter(|t| *t != existing) {
-                                refresh = Some((peer.did.clone(), new_ticket));
+                                refresh = Some((peer.did.clone(), existing, new_ticket));
                             }
                         }
                     }
@@ -264,5 +259,55 @@ fn answered_state(
         }
         Ok(_) => (MemberState::DifferentNode, None),
         Err(refusal) => (MemberState::NotAnswering, Some(refusal.code().to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operator_control::{load_operator_control, remove_peer, upsert_peer};
+
+    #[test]
+    fn health_ticket_refresh_only_updates_unchanged_existing_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
+        let did = elastos_identity::encode_did_key(&key.verifying_key()).unwrap();
+        upsert_peer(
+            dir.path(),
+            OperatorPeer {
+                did: did.clone(),
+                label: "member-1".into(),
+                connect_ticket: "ticket-v1".into(),
+                allow: vec!["content.replica".into()],
+                provides: vec!["custody".into()],
+                ..OperatorPeer::default()
+            },
+        )
+        .unwrap();
+
+        // Matching pre-probe ticket refreshes and preserves explicit peer fields.
+        assert!(
+            refresh_peer_ticket_if_unchanged(dir.path(), &did, "ticket-v1", "ticket-v2").unwrap()
+        );
+        let after_refresh = load_operator_control(dir.path()).unwrap();
+        assert_eq!(after_refresh.peers.len(), 1);
+        assert_eq!(after_refresh.peers[0].connect_ticket, "ticket-v2");
+        assert_eq!(after_refresh.peers[0].label, "member-1");
+        assert_eq!(after_refresh.peers[0].provides, vec!["custody"]);
+
+        // Late reply carrying stale expected ticket "ticket-v1" must NOT overwrite "ticket-v2".
+        assert!(
+            !refresh_peer_ticket_if_unchanged(dir.path(), &did, "ticket-v1", "ticket-stale")
+                .unwrap()
+        );
+        let after_race = load_operator_control(dir.path()).unwrap();
+        assert_eq!(after_race.peers[0].connect_ticket, "ticket-v2");
+
+        // Operator removes the peer before a late probe reply: refresh must NOT recreate it.
+        assert!(remove_peer(dir.path(), &did).unwrap().is_some());
+        assert!(
+            !refresh_peer_ticket_if_unchanged(dir.path(), &did, "ticket-v2", "ticket-v3").unwrap()
+        );
+        assert!(load_operator_control(dir.path()).unwrap().peers.is_empty());
     }
 }
