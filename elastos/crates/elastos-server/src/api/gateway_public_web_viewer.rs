@@ -247,6 +247,23 @@ pub struct CustodyOpenResult {
     pub part_count: u32,
 }
 
+/// The wallet, and optional mint, a verified viewer session is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustodySessionScope<'a> {
+    pub wallet: &'a str,
+    pub mint_id: Option<&'a str>,
+}
+
+impl CustodySessionScope<'_> {
+    /// True when this session may act for `wallet` on `mint_id`.
+    pub fn covers(&self, wallet: &str, mint_id: &str) -> bool {
+        self.wallet == wallet
+            && self
+                .mint_id
+                .is_none_or(|scoped| scoped.eq_ignore_ascii_case(mint_id))
+    }
+}
+
 #[async_trait::async_trait]
 pub trait PublicWebViewerBackend: Send + Sync {
     async fn verify_erc_ownership(
@@ -277,10 +294,15 @@ pub trait PublicWebViewerBackend: Send + Sync {
         Err(PublicWebViewerError::Backend)
     }
 
+    /// `session` is the verified viewer session the caller presented. An
+    /// implementation refuses a pending prepare that belongs to another
+    /// wallet, or to another mint when the session is mint-scoped, before
+    /// it releases anything.
     async fn open_custody_viewer(
         &self,
         _prepare_id: &str,
         _signature: &str,
+        _session: CustodySessionScope<'_>,
         _now: u64,
     ) -> Result<CustodyOpenResult, PublicWebViewerError> {
         Err(PublicWebViewerError::Backend)
@@ -725,6 +747,28 @@ impl ViewerState {
     }
 }
 
+impl ViewerState {
+    /// The viewer session (`session.v1`) presented as the bearer. Custody
+    /// tokens are not sessions and are refused.
+    fn session_claims(&self, headers: &HeaderMap) -> Result<SessionClaims, PublicWebViewerError> {
+        let claims = self.verify_token(bearer_token(headers)?)?;
+        if claims.schema != "elastos.public-web-viewer.session.v1" || claims.viewer_handle.is_some()
+        {
+            return Err(PublicWebViewerError::Unauthorized);
+        }
+        Ok(claims)
+    }
+}
+
+impl SessionClaims {
+    fn custody_scope(&self) -> CustodySessionScope<'_> {
+        CustodySessionScope {
+            wallet: &self.wallet,
+            mint_id: self.mint_id.as_deref(),
+        }
+    }
+}
+
 struct StreamGuard {
     state: Arc<ViewerState>,
     ip: IpAddr,
@@ -1137,6 +1181,11 @@ async fn custody_prepare(
         let wallet = normalize_wallet(&input.wallet)?;
         validate_custody_mint_id(&input.mint_id)?;
         state.check_ip_rate(ip)?;
+        let session = state.session_claims(&headers)?;
+        if !session.custody_scope().covers(&wallet, &input.mint_id) {
+            tracing::debug!("public viewer: custody prepare refused for the presented session");
+            return Err(PublicWebViewerError::Forbidden);
+        }
         state.check_wallet_rate(&wallet)?;
         let _capacity = state.acquire_stream(ip, &wallet)?;
         let prepared = state
@@ -1181,9 +1230,15 @@ async fn custody_open(
         {
             return Err(PublicWebViewerError::Unauthorized);
         }
+        let session = state.session_claims(&headers)?;
         let opened = state
             .backend
-            .open_custody_viewer(&input.prepare_id, &input.signature, state.now())
+            .open_custody_viewer(
+                &input.prepare_id,
+                &input.signature,
+                session.custody_scope(),
+                state.now(),
+            )
             .await?;
         let token = match state.issue_custody_token(&opened) {
             Ok(token) => token,
@@ -2002,6 +2057,7 @@ pub(in crate::api) mod tests {
             &self,
             prepare_id: &str,
             signature: &str,
+            session: CustodySessionScope<'_>,
             now: u64,
         ) -> Result<CustodyOpenResult, PublicWebViewerError> {
             let pending = self
@@ -2010,6 +2066,9 @@ pub(in crate::api) mod tests {
                 .unwrap()
                 .remove(prepare_id)
                 .ok_or(PublicWebViewerError::Unauthorized)?;
+            if !session.covers(&pending.wallet, &pending.mint_id) {
+                return Err(PublicWebViewerError::Forbidden);
+            }
             if pending.expires_at <= now
                 || recover_wallet_strict(&pending.signing_message, signature)? != pending.wallet
             {
@@ -2156,6 +2215,21 @@ pub(in crate::api) mod tests {
             .extension(ConnectInfo(address))
             .body(Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap()
+    }
+
+    fn authed_json_request(
+        uri: &str,
+        token: &str,
+        body: serde_json::Value,
+        origin: &str,
+        address: SocketAddr,
+    ) -> Request<Body> {
+        let mut request = json_request(uri, body, origin, address);
+        request.headers_mut().insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        request
     }
 
     fn stream_request(
@@ -2470,13 +2544,15 @@ pub(in crate::api) mod tests {
     async fn custody_flow_is_single_use_bounded_and_revoked_on_close() {
         let now = Arc::new(AtomicU64::new(1_800_000_000));
         let backend = MockBackend::new(true);
-        let (app, _) = app_and_state(enabled_config(), backend.clone(), now);
+        let (app, state) = app_and_state(enabled_config(), backend.clone(), now);
         let (key, wallet) = wallet_key(23);
+        let session = state.issue_token(&wallet, None).unwrap();
 
         let wrong_origin = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/prepare",
+                &session,
                 json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
                 "https://evil.example",
                 peer(1),
@@ -2487,8 +2563,9 @@ pub(in crate::api) mod tests {
 
         let prepare_response = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/prepare",
+                &session,
                 json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
                 ORIGIN_VALUE,
                 peer(1),
@@ -2500,8 +2577,9 @@ pub(in crate::api) mod tests {
 
         let high_s_prepare_response = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/prepare",
+                &session,
                 json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
                 ORIGIN_VALUE,
                 peer(1),
@@ -2511,8 +2589,9 @@ pub(in crate::api) mod tests {
         let high_s_prepared: CustodyPrepareResponse = response_json(high_s_prepare_response).await;
         let high_s = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/open",
+                &session,
                 json!({
                     "prepare_id": high_s_prepared.prepare_id,
                     "signature": high_s_signature(&key, &high_s_prepared.signing_message),
@@ -2525,8 +2604,9 @@ pub(in crate::api) mod tests {
         assert_eq!(high_s.status(), StatusCode::UNAUTHORIZED);
         let consumed_after_high_s = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/open",
+                &session,
                 json!({
                     "prepare_id": high_s_prepared.prepare_id,
                     "signature": sign(&key, &high_s_prepared.signing_message),
@@ -2540,8 +2620,9 @@ pub(in crate::api) mod tests {
 
         let open_response = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/open",
+                &session,
                 json!({
                     "prepare_id": prepared.prepare_id,
                     "signature": sign(&key, &prepared.signing_message),
@@ -2558,8 +2639,9 @@ pub(in crate::api) mod tests {
 
         let replay = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/open",
+                &session,
                 json!({
                     "prepare_id": prepared.prepare_id,
                     "signature": sign(&key, &prepared.signing_message),
@@ -2648,8 +2730,9 @@ pub(in crate::api) mod tests {
 
         backend.owner.store(false, Ordering::Release);
         let non_owner = app
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/prepare",
+                &session,
                 json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
                 ORIGIN_VALUE,
                 peer(3),
@@ -2657,6 +2740,154 @@ pub(in crate::api) mod tests {
             .await
             .unwrap();
         assert_eq!(non_owner.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn custody_prepare_and_open_require_the_buyer_session() {
+        const OTHER_CUSTODY_MINT: &str =
+            "2222222222222222222222222222222222222222222222222222222222222222";
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let backend = MockBackend::new(true);
+        let (app, state) = app_and_state(enabled_config(), backend.clone(), now);
+        let (key, wallet) = wallet_key(41);
+        let (_, other_wallet) = wallet_key(42);
+        let session = state.issue_token(&wallet, None).unwrap();
+        let scoped_session = state.issue_token(&wallet, Some(CUSTODY_MINT)).unwrap();
+        let other_mint_session = state
+            .issue_token(&wallet, Some(OTHER_CUSTODY_MINT))
+            .unwrap();
+        let other_wallet_session = state.issue_token(&other_wallet, None).unwrap();
+        let prepare_body = json!({ "wallet": wallet, "mint_id": CUSTODY_MINT });
+
+        // prepare: no bearer, a malformed bearer, another wallet, another mint.
+        let missing = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/prepare",
+                prepare_body.clone(),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        assert!(missing.headers().contains_key(WWW_AUTHENTICATE));
+        for (token, expected) in [
+            ("not-a-token", StatusCode::UNAUTHORIZED),
+            (other_wallet_session.as_str(), StatusCode::FORBIDDEN),
+            (other_mint_session.as_str(), StatusCode::FORBIDDEN),
+        ] {
+            let denied = app
+                .clone()
+                .oneshot(authed_json_request(
+                    "/custody/prepare",
+                    token,
+                    prepare_body.clone(),
+                    ORIGIN_VALUE,
+                    peer(1),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), expected);
+        }
+        assert!(backend.custody_pending.lock().unwrap().is_empty());
+
+        // A wallet-wide and a matching mint-scoped session both prepare.
+        let prepare = |token: String| {
+            let app = app.clone();
+            let body = prepare_body.clone();
+            async move {
+                let response = app
+                    .oneshot(authed_json_request(
+                        "/custody/prepare",
+                        &token,
+                        body,
+                        ORIGIN_VALUE,
+                        peer(1),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                response_json::<CustodyPrepareResponse>(response).await
+            }
+        };
+        let prepared = prepare(scoped_session.clone()).await;
+        let open_body = json!({
+            "prepare_id": prepared.prepare_id,
+            "signature": sign(&key, &prepared.signing_message),
+        });
+
+        // open: refused before the prepare is used, so the buyer can still open it.
+        let missing = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/open",
+                open_body.clone(),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        let custody_token = {
+            let opened = app
+                .clone()
+                .oneshot(authed_json_request(
+                    "/custody/open",
+                    &scoped_session,
+                    open_body,
+                    ORIGIN_VALUE,
+                    peer(1),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(opened.status(), StatusCode::OK);
+            response_json::<CustodyOpenResponse>(opened).await.token
+        };
+
+        // A custody token is not a session: it neither prepares nor opens.
+        let custody_as_session = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/prepare",
+                &custody_token,
+                prepare_body.clone(),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(custody_as_session.status(), StatusCode::UNAUTHORIZED);
+
+        // open with another wallet's or another mint's session is refused,
+        // and nothing is opened for it.
+        for (token, expected) in [
+            (&other_wallet_session, StatusCode::FORBIDDEN),
+            (&other_mint_session, StatusCode::FORBIDDEN),
+            (&custody_token, StatusCode::UNAUTHORIZED),
+        ] {
+            let prepared = prepare(session.clone()).await;
+            let sessions_before = backend.custody_sessions.lock().unwrap().len();
+            let denied = app
+                .clone()
+                .oneshot(authed_json_request(
+                    "/custody/open",
+                    token,
+                    json!({
+                        "prepare_id": prepared.prepare_id,
+                        "signature": sign(&key, &prepared.signing_message),
+                    }),
+                    ORIGIN_VALUE,
+                    peer(1),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), expected);
+            assert_eq!(
+                backend.custody_sessions.lock().unwrap().len(),
+                sessions_before
+            );
+        }
     }
 
     #[tokio::test]

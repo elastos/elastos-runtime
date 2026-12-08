@@ -34,7 +34,7 @@ use rand::RngCore as _;
 use serde_json::json;
 
 use super::gateway_public_web_viewer::{
-    CustodyOpenResult, CustodyPartRequest, CustodyPrepareResult, MediaRequest,
+    CustodyOpenResult, CustodyPartRequest, CustodyPrepareResult, CustodySessionScope, MediaRequest,
     PublicWebViewerBackend, PublicWebViewerError, StagedChunk,
 };
 use crate::protected_content_pool_open::{
@@ -379,6 +379,7 @@ impl GatewayPublicWebViewerBackend {
         &self,
         prepare_id: &str,
         signature: &str,
+        session: CustodySessionScope<'_>,
         now: u64,
     ) -> Result<CustodyOpenResult, PublicWebViewerError> {
         let (pending, evicted) = self.take_pending(prepare_id, now)?;
@@ -386,6 +387,10 @@ impl GatewayPublicWebViewerBackend {
             self.close_handle(&handle).await;
         }
         let pending = pending.ok_or(PublicWebViewerError::Unauthorized)?;
+        if !session.covers(&pending.wallet, &pending.mint_id_hex) {
+            self.close_handle(&pending.handle).await;
+            return Err(PublicWebViewerError::Forbidden);
+        }
         if pending.expires_at <= now {
             self.close_handle(&pending.handle).await;
             return Err(PublicWebViewerError::Unauthorized);
@@ -709,9 +714,10 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
         &self,
         prepare_id: &str,
         signature: &str,
+        session: CustodySessionScope<'_>,
         now: u64,
     ) -> Result<CustodyOpenResult, PublicWebViewerError> {
-        self.open(prepare_id, signature, now).await
+        self.open(prepare_id, signature, session, now).await
     }
 
     async fn read_custody_viewer(

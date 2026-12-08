@@ -41,7 +41,8 @@ backend verifies before it asks quorum holders for clear bytes:
 1. `POST /custody/prepare` — start a bounded read session for a mint the wallet
    owns. The caller sends the SIWE bearer token in the `Authorization` header.
 2. `POST /custody/open` — complete the session open after the rights signature
-   is validated. The JSON response includes a short-lived custody bearer token
+   is validated. The caller sends the same SIWE bearer token, for the same
+   wallet, in the `Authorization` header. The JSON response includes a short-lived custody bearer token
    (`elastos.public-web-viewer.custody-session.v1`) and a viewer session handle.
 3. `GET /media/<mint_id>` and `GET /object/<mint_id>/<chunk_index>` — stream one
    bounded part. Send the custody bearer from step 2 in the `Authorization:
