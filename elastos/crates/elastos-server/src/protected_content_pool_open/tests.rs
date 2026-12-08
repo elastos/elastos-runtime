@@ -1106,17 +1106,31 @@ async fn pending_resume_without_delivery_secret_starts_fresh() {
     let open = fn_body(RUNTIME_SOURCE, "open_runtime_custody_viewer");
     let resume_arm = open
         .find(
-            "RuntimeCustodyViewerLifecycleStatus::OpenPending\n                if record.pending_release.as_ref()",
+            "RuntimeCustodyViewerLifecycleStatus::OpenPending\n                if runtime_custody_pool_record_has_pending_continuations",
         )
         .expect("the resume arm");
     let resume_end = open[resume_arm..].find("=>").unwrap();
     let guard = &open[resume_arm..resume_arm + resume_end];
     assert!(guard.contains("runtime_custody_pool_record_has_secret(&record, viewer_now)"));
-    assert!(guard.contains("PoolPendingSessions::has_continuations"));
+    assert!(guard
+        .contains("runtime_custody_pool_record_has_pending_continuations(&record, viewer_now)"));
 }
 
 #[tokio::test]
 async fn legacy_pool_pending_record_is_readable_and_never_replayed() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rc2PoolPendingSessions {
+        #[allow(dead_code)]
+        servers_hex: Vec<String>,
+        #[allow(dead_code)]
+        session_ids_hex: Vec<String>,
+        #[allow(dead_code)]
+        recipient_public_keys_hex: Vec<String>,
+        #[allow(dead_code)]
+        attestations_b64: Vec<String>,
+    }
+
     let pool = pool(1);
     let servers = FakeServers::new(&pool);
     let ports = FakePorts::new(&pool, &[WalletMode::Pending]);
@@ -1125,24 +1139,28 @@ async fn legacy_pool_pending_record_is_readable_and_never_replayed() {
         .await
         .unwrap();
     let persisted = ports.persisted.lock().unwrap().pop().unwrap();
-    let mut legacy = serde_json::to_value(&persisted.sessions).unwrap();
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("continuations_b64")
-        .unwrap();
-    let sessions: PoolPendingSessions = serde_json::from_value(legacy).unwrap();
-    assert!(!sessions.has_continuations());
-    assert!(sessions.restore(&pool.resolved).is_none());
+    // Serialized pending sessions must match RC.2's strict 4-field schema on disk
+    // so Undo to RC.2 reads the pending record without hitting unknown fields.
+    let encoded = serde_json::to_vec(&persisted.sessions).unwrap();
+    let _: Rc2PoolPendingSessions = serde_json::from_slice(&encoded).unwrap();
+
+    // Missing in-memory continuations (e.g., process restart / Undo-then-upgrade)
+    // refuses replay and settles cleanly before opening fresh.
+    assert!(!keys.has_pending_continuations(&[0xff; 32], NOW));
+    assert!(persisted.sessions.restore(&pool.resolved, &[]).is_none());
+    let fresh_keys = PoolDeliveryKeys::default();
     let resume = PoolResume {
         wallet_request: persisted.wallet_request,
-        sessions,
+        sessions: persisted.sessions,
     };
-    assert!(
-        open_pool_viewer(context(&pool, &[], Some(resume)), &servers, &ports, &keys)
-            .await
-            .is_err()
-    );
+    assert!(open_pool_viewer(
+        context(&pool, &[], Some(resume)),
+        &servers,
+        &ports,
+        &fresh_keys
+    )
+    .await
+    .is_err());
     assert_eq!(ports.wallet_calls(), 1);
     assert!(ports.replays.lock().unwrap().is_empty());
     assert!(servers.opened().is_empty());
@@ -1767,10 +1785,18 @@ async fn pool_open_pending_request_for_another_chain_is_refused_before_the_walle
     let persisted = ports.persisted.lock().unwrap().pop().unwrap();
     let held = ports.fresh.lock().unwrap()[0].clone();
     // The same request on another chain, as an older pending record holds.
-    let delivery = keys
-        .with_entry(&handle(), |entry| entry.delivery_public_key().unwrap())
+    let (delivery, continuations) = keys
+        .with_entry(&handle(), |entry| {
+            (
+                entry.delivery_public_key().unwrap(),
+                entry.pending_continuations().to_vec(),
+            )
+        })
         .unwrap();
-    let prepared = persisted.sessions.restore(&pool.resolved).unwrap();
+    let prepared = persisted
+        .sessions
+        .restore(&pool.resolved, &continuations)
+        .unwrap();
     let other_chain = pool_rights_request(
         &pool.binding,
         RightsActionV1::View,

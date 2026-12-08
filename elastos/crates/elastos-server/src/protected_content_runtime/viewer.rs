@@ -1485,11 +1485,8 @@ pub(crate) async fn open_runtime_custody_viewer(
                 );
             }
             RuntimeCustodyViewerLifecycleStatus::OpenPending
-                if record.pending_release.as_ref().is_some_and(|pending| {
-                    pending.pool.as_ref().is_none_or(
-                        crate::protected_content_pool_open::PoolPendingSessions::has_continuations,
-                    )
-                }) && record.matches_runtime_session_binding(&runtime_session_binding)
+                if runtime_custody_pool_record_has_pending_continuations(&record, viewer_now)
+                    && record.matches_runtime_session_binding(&runtime_session_binding)
                     && !record.is_expired(viewer_now)
                     && runtime_custody_pool_record_has_secret(&record, viewer_now) =>
             {
@@ -2296,6 +2293,19 @@ fn runtime_custody_pool_record_has_secret(record: &RuntimeCustodyViewerRecord, n
     }
     record.viewer_session_handle_bytes().is_ok_and(|handle| {
         crate::protected_content_pool_open::PoolDeliveryKeys::global().contains(&handle, now)
+    })
+}
+
+fn runtime_custody_pool_record_has_pending_continuations(
+    record: &RuntimeCustodyViewerRecord,
+    now: u64,
+) -> bool {
+    if !record.is_pool() {
+        return true;
+    }
+    record.viewer_session_handle_bytes().is_ok_and(|handle| {
+        crate::protected_content_pool_open::PoolDeliveryKeys::global()
+            .has_pending_continuations(&handle, now)
     })
 }
 

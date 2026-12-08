@@ -98,6 +98,8 @@ pub(crate) struct PoolDeliveryEntry {
     /// The last clear part, kept for an identical Home retry when its viewer
     /// cursor could not be persisted.
     last_part: Option<(ViewerPartIndexV1, zeroize::Zeroizing<Vec<u8>>)>,
+    /// Opaque server continuations kept strictly in-memory while approval is pending.
+    pending_continuations: Vec<Vec<u8>>,
 }
 
 impl PoolDeliveryEntry {
@@ -116,7 +118,18 @@ impl PoolDeliveryEntry {
             lost,
             expires_at,
             last_part: None,
+            pending_continuations: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_pending_continuations(mut self, continuations: Vec<Vec<u8>>) -> Self {
+        self.pending_continuations = continuations;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_continuations(&self) -> &[Vec<u8>] {
+        &self.pending_continuations
     }
 
     pub(crate) fn delivery_public_key(&self) -> anyhow::Result<DeliveryPublicKeyBytesV1> {
@@ -160,6 +173,7 @@ impl std::fmt::Debug for PoolDeliveryEntry {
             .debug_struct("PoolDeliveryEntry")
             .field("secret", &"[redacted]")
             .field("servers", &self.servers.len())
+            .field("pending_continuations", &self.pending_continuations.len())
             .field("operation_hash", &self.operation_hash.is_some())
             .field("expires_at", &self.expires_at)
             .finish()
@@ -975,13 +989,19 @@ where
     // resume reuses all three; its delivery entry is live (the caller checked).
     let (prepared, delivery_public_key, fresh_rights, replay) = match &ctx.resume {
         Some(resume) => {
+            let (delivery_public_key, continuations) = keys
+                .with_entry(&ctx.handle, |entry| {
+                    (
+                        entry.delivery_public_key(),
+                        entry.pending_continuations.clone(),
+                    )
+                })
+                .ok_or_else(|| pool_unavailable("the delivery key is gone".into()))?;
+            let delivery_public_key = delivery_public_key?;
             let prepared = resume
                 .sessions
-                .restore(ctx.resolved)
+                .restore(ctx.resolved, &continuations)
                 .ok_or_else(|| pool_unavailable("the pending pool sessions are gone".into()))?;
-            let delivery_public_key = keys
-                .with_entry(&ctx.handle, |entry| entry.delivery_public_key())
-                .ok_or_else(|| pool_unavailable("the delivery key is gone".into()))??;
             (
                 prepared,
                 delivery_public_key,
@@ -1018,6 +1038,12 @@ where
                         .map(|server| server.prepared.session_id)
                         .collect(),
                     ctx.approval_expires_at,
+                )
+                .with_pending_continuations(
+                    prepared
+                        .iter()
+                        .map(|server| server.continuation.clone())
+                        .collect(),
                 ),
             );
             (prepared, delivery_public_key, Some(rights), None)
@@ -1247,6 +1273,7 @@ where
             entry.lost = vec![false; servers.len()];
             entry.operation_hash = Some(authenticated.operation_hash());
             entry.expires_at = session_end;
+            entry.pending_continuations.clear();
         })
         .ok_or_else(|| pool_unavailable("the delivery key is gone".into()))?;
         anyhow::Ok(PoolOpened {

@@ -7,9 +7,7 @@ use base64::Engine as _;
 use elastos_protected_content_contracts::{
     CanonicalContract, NodePublicKey, RecipientPublicKeyBytesV1, SignedPoolRecipientAttestationV2,
 };
-use elastos_protected_content_runtime::{
-    decode_pool_session_continuation, PoolSessionIdV1, PoolSessionPreparedV1, ResolvedPoolV1,
-};
+use elastos_protected_content_runtime::{PoolSessionIdV1, PoolSessionPreparedV1, ResolvedPoolV1};
 use serde::{Deserialize, Serialize};
 
 use super::{PoolDeliveryEntry, PoolPreparedServer, PoolViewerHandle};
@@ -52,6 +50,22 @@ impl PoolDeliveryKeys {
         }
     }
 
+    /// Whether `handle` has a live pending entry with in-memory continuations at `now`.
+    pub(crate) fn has_pending_continuations(&self, handle: &PoolViewerHandle, now: u64) -> bool {
+        let mut entries = self.lock();
+        match entries.get(handle) {
+            Some(entry) if now < entry.expires_at => {
+                !entry.servers.is_empty()
+                    && entry.pending_continuations.len() == entry.servers.len()
+            }
+            Some(_) => {
+                entries.remove(handle);
+                false
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn take(&self, handle: &PoolViewerHandle) -> Option<PoolDeliveryEntry> {
         self.lock().remove(handle)
     }
@@ -68,7 +82,9 @@ impl PoolDeliveryKeys {
 
 /// The pool part of a pending release (`RuntimeCustodyPendingRelease.pool`):
 /// the prepared sessions, so a resumed open replays the exact rights request
-/// to the same recipients. The delivery secret is not here.
+/// to the same recipients. Both the delivery secret and opaque server
+/// continuations live in-memory in [`PoolDeliveryKeys`] only, preserving
+/// exact JSON schema compatibility with prior releases.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PoolPendingSessions {
@@ -78,9 +94,6 @@ pub(crate) struct PoolPendingSessions {
     recipient_public_keys_hex: Vec<String>,
     /// Each server's `SignedPoolRecipientAttestationV2`, canonical, base64.
     attestations_b64: Vec<String>,
-    /// Opaque continuations returned by the prepared servers, in the same order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    continuations_b64: Vec<String>,
 }
 
 impl std::fmt::Debug for PoolPendingSessions {
@@ -98,7 +111,6 @@ impl PoolPendingSessions {
             session_ids_hex: Vec::with_capacity(prepared.len()),
             recipient_public_keys_hex: Vec::with_capacity(prepared.len()),
             attestations_b64: Vec::with_capacity(prepared.len()),
-            continuations_b64: Vec::with_capacity(prepared.len()),
         };
         for server in prepared {
             sessions
@@ -119,25 +131,22 @@ impl PoolPendingSessions {
                         .map_err(|_| anyhow::anyhow!("a pool attestation does not encode"))?,
                 ),
             );
-            sessions
-                .continuations_b64
-                .push(base64::engine::general_purpose::STANDARD.encode(&server.continuation));
         }
         Ok(sessions)
     }
 
-    /// A pre-v2 pending approval is tied to recipients that have no v2
-    /// continuation. The caller settles that Viewer before preparing it again.
-    pub(crate) fn has_continuations(&self) -> bool {
-        !self.servers_hex.is_empty() && self.continuations_b64.len() == self.servers_hex.len()
-    }
-
-    /// The prepared servers again, with each member read from `resolved`.
-    /// `None` when a server left the descriptor or a field does not decode:
-    /// the open then starts fresh.
-    pub(crate) fn restore(&self, resolved: &ResolvedPoolV1) -> Option<Vec<PoolPreparedServer>> {
+    /// The prepared servers again, with each member read from `resolved` and its
+    /// in-memory continuation paired from [`PoolDeliveryEntry`]. `None` when a
+    /// server left the descriptor, continuations are absent, or a field does
+    /// not decode: the open then settles and starts fresh.
+    pub(crate) fn restore(
+        &self,
+        resolved: &ResolvedPoolV1,
+        continuations: &[Vec<u8>],
+    ) -> Option<Vec<PoolPreparedServer>> {
         let count = self.servers_hex.len();
-        if !self.has_continuations()
+        if count == 0
+            || continuations.len() != count
             || self.session_ids_hex.len() != count
             || self.recipient_public_keys_hex.len() != count
             || self.attestations_b64.len() != count
@@ -146,6 +155,10 @@ impl PoolPendingSessions {
         }
         (0..count)
             .map(|index| {
+                let continuation = &continuations[index];
+                if continuation.is_empty() {
+                    return None;
+                }
                 let key: [u8; 32] = hex::decode(&self.servers_hex[index])
                     .ok()?
                     .try_into()
@@ -178,7 +191,7 @@ impl PoolPendingSessions {
                         recipient_public_key,
                         attestation,
                     },
-                    continuation: decode_pool_session_continuation(&self.continuations_b64[index])?,
+                    continuation: continuation.clone(),
                 })
             })
             .collect()
