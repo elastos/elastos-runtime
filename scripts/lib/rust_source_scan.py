@@ -147,122 +147,112 @@ def _consume_char_literal_end(text: str, i: int) -> int | None:
     return None
 
 
+_NORMAL_STOP_RE = re.compile(
+    r"//|/\*|\"|'|(?<![A-Za-z0-9_])(?:br|rb|r)#*\"|(?<![A-Za-z0-9_])b\""
+)
+_STRING_STOP_RE = re.compile(r'\\.|"')
+_BLOCK_COMMENT_TOKEN_RE = re.compile(r"/\*|\*/")
+_RAW_PREFIX_RE = re.compile(r"(br|rb|r)(#*)\"$")
+_NON_NEWLINE_RE = re.compile(r"[^\n]")
+
+
 def lex_lines(text: str) -> list[ProdLine]:
     """Lex Rust source into per-line comment-stripped and string-stripped forms."""
     lines_raw = text.splitlines()
     n = len(text)
-    block_depth = 0
-    in_string = False
-    raw_hashes: int | None = None
+    no_comments_parts: list[str] = []
+    no_str_parts: list[str] = []
 
-    no_comments_chars: list[str] = []
-    no_str_chars: list[str] = []
+    def append_blanked(seg: str, *, keep_comments: bool) -> None:
+        blanked = _NON_NEWLINE_RE.sub(" ", seg)
+        no_comments_parts.append(seg if keep_comments else blanked)
+        no_str_parts.append(blanked)
 
     i = 0
     while i < n:
-        ch = text[i]
-        if block_depth > 0:
-            if text[i : i + 2] == "/*":
-                block_depth += 1
-                no_comments_chars.append("  ")
-                no_str_chars.append("  ")
-                i += 2
-                continue
-            if text[i : i + 2] == "*/":
-                block_depth -= 1
-                no_comments_chars.append("  ")
-                no_str_chars.append("  ")
-                i += 2
-                continue
-            keep = "\n" if ch == "\n" else " "
-            no_comments_chars.append(keep)
-            no_str_chars.append(keep)
-            i += 1
-            continue
+        match = _NORMAL_STOP_RE.search(text, i)
+        if match is None:
+            tail = text[i:]
+            no_comments_parts.append(tail)
+            no_str_parts.append(tail)
+            break
 
-        if raw_hashes is not None:
-            if ch == '"' and text[i + 1 : i + 1 + raw_hashes] == "#" * raw_hashes:
-                no_comments_chars.append('"' + "#" * raw_hashes)
-                no_str_chars.append('"' + " " * raw_hashes)
-                i += 1 + raw_hashes
-                raw_hashes = None
-                continue
-            no_comments_chars.append(ch)
-            no_str_chars.append("\n" if ch == "\n" else " ")
-            i += 1
-            continue
+        start = match.start()
+        if start > i:
+            plain = text[i:start]
+            no_comments_parts.append(plain)
+            no_str_parts.append(plain)
 
-        if in_string:
-            if ch == "\\" and i + 1 < n:
-                nxt = text[i + 1]
-                no_comments_chars.append("\\" + nxt)
-                no_str_chars.append("\n" if nxt == "\n" else "  ")
-                i += 2
-                continue
-            if ch == '"':
-                no_comments_chars.append('"')
-                no_str_chars.append('"')
-                in_string = False
-                i += 1
-                continue
-            no_comments_chars.append(ch)
-            no_str_chars.append("\n" if ch == "\n" else " ")
-            i += 1
-            continue
-
-        # Normal code state
-        if text[i : i + 2] == "//":
-            while i < n and text[i] != "\n":
-                no_comments_chars.append(" ")
-                no_str_chars.append(" ")
-                i += 1
-            continue
-        if text[i : i + 2] == "/*":
-            block_depth = 1
-            no_comments_chars.append("  ")
-            no_str_chars.append("  ")
-            i += 2
-            continue
-
-        raw_match = _raw_string_prefix_hashes(text, i)
-        if raw_match is not None:
-            q_idx, hashes = raw_match
-            prefix = text[i : q_idx + 1]
-            no_comments_chars.append(prefix)
-            no_str_chars.append('"' + " " * (len(prefix) - 1))
-            raw_hashes = hashes
-            i = q_idx + 1
-            continue
-
-        if text[i : i + 2] == 'b"' and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            no_comments_chars.append('b"')
-            no_str_chars.append(' "')
-            in_string = True
-            i += 2
-            continue
-
-        if ch == '"':
-            no_comments_chars.append('"')
-            no_str_chars.append('"')
-            in_string = True
-            i += 1
-            continue
-
-        if ch == "'":
-            end_idx = _consume_char_literal_end(text, i)
+        token = match.group(0)
+        if token == "//":
+            nl = text.find("\n", start + 2)
+            end = n if nl == -1 else nl
+            append_blanked(text[start:end], keep_comments=False)
+            i = end
+        elif token == "/*":
+            depth = 1
+            pos = start + 2
+            while depth > 0:
+                cm = _BLOCK_COMMENT_TOKEN_RE.search(text, pos)
+                if cm is None:
+                    pos = n
+                    break
+                depth += 1 if cm.group(0) == "/*" else -1
+                pos = cm.end()
+            append_blanked(text[start:pos], keep_comments=False)
+            i = pos
+        elif token == "'":
+            end_idx = _consume_char_literal_end(text, start)
             if end_idx is not None:
-                lit = text[i:end_idx]
-                no_comments_chars.append(lit)
-                no_str_chars.append("'" + " " * (len(lit) - 2) + "'")
+                lit = text[start:end_idx]
+                no_comments_parts.append(lit)
+                no_str_parts.append("'" + " " * (len(lit) - 2) + "'")
                 i = end_idx
-                continue
+            else:
+                no_comments_parts.append("'")
+                no_str_parts.append("'")
+                i = start + 1
+        elif token == '"' or token == 'b"':
+            no_comments_parts.append(token)
+            no_str_parts.append('"' if token == '"' else ' "')
+            pos = match.end()
+            body_end = n
+            found_close = False
+            while pos < n:
+                sm = _STRING_STOP_RE.search(text, pos)
+                if sm is None:
+                    break
+                if sm.group(0) == '"':
+                    body_end = sm.start()
+                    found_close = True
+                    break
+                pos = sm.end()
+            append_blanked(text[match.end() : body_end], keep_comments=True)
+            if found_close:
+                no_comments_parts.append('"')
+                no_str_parts.append('"')
+                i = body_end + 1
+            else:
+                i = n
+        else:
+            raw_m = _RAW_PREFIX_RE.match(token)
+            assert raw_m is not None
+            hashes = len(raw_m.group(2))
+            closer = '"' + "#" * hashes
+            no_comments_parts.append(token)
+            no_str_parts.append('"' + " " * (len(token) - 1))
+            close_idx = text.find(closer, match.end())
+            if close_idx == -1:
+                append_blanked(text[match.end() :], keep_comments=True)
+                i = n
+            else:
+                append_blanked(text[match.end() : close_idx], keep_comments=True)
+                no_comments_parts.append(closer)
+                no_str_parts.append('"' + " " * hashes)
+                i = close_idx + len(closer)
 
-        no_comments_chars.append(ch)
-        no_str_chars.append(ch)
-        i += 1
-
-    nc_lines = "".join(no_comments_chars).splitlines()
-    ns_lines = "".join(no_str_chars).splitlines()
+    nc_lines = "".join(no_comments_parts).splitlines()
+    ns_lines = "".join(no_str_parts).splitlines()
     result: list[ProdLine] = []
     for idx, raw in enumerate(lines_raw):
         nc = nc_lines[idx] if idx < len(nc_lines) else ""

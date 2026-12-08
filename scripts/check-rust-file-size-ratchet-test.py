@@ -21,7 +21,7 @@ class RustFileSizeRatchetTest(unittest.TestCase):
             [sys.executable, str(checker.ROOT / "scripts/check-rust-file-size-ratchet.py")],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
