@@ -35,7 +35,7 @@ use serde_json::json;
 
 use super::gateway_public_web_viewer::{
     CustodyOpenResult, CustodyPartRequest, CustodyPrepareResult, CustodySessionScope, MediaRequest,
-    PublicWebViewerBackend, PublicWebViewerError, StagedChunk,
+    PendingLimits, PublicWebViewerBackend, PublicWebViewerError, StagedChunk,
 };
 use crate::protected_content_pool_open::{
     close_pool_viewer, device_issuer_of, epoch_node_transport, open_pool_viewer, pool_content_ref,
@@ -57,14 +57,118 @@ pub(crate) struct GatewayPublicWebViewerBackend {
     data_dir: PathBuf,
     registry: Option<Arc<ProviderRegistry>>,
     delivery_keys: PoolDeliveryKeys,
-    pending: Mutex<PendingStore>,
+    pending: Mutex<PendingStore<PendingCustodyOpen>>,
     sessions: Mutex<SessionStore>,
 }
 
-#[derive(Default)]
-struct PendingStore {
-    entries: HashMap<String, PendingCustodyOpen>,
+/// Prepared-but-unopened custody viewers. Live entries are never evicted to
+/// make room: a full store, or a wallet at its own cap, refuses the newcomer.
+/// Opening checks the caller's scope and takes the entry under one lock, so a
+/// caller outside the scope leaves the buyer's prepare untouched.
+struct PendingStore<T> {
+    entries: HashMap<String, T>,
     order: VecDeque<String>,
+}
+
+impl<T> Default for PendingStore<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+trait PendingEntry {
+    fn wallet(&self) -> &str;
+    fn mint_id_hex(&self) -> &str;
+    fn expires_at(&self) -> u64;
+    fn handle(&self) -> PoolViewerHandle;
+}
+
+impl<T: PendingEntry> PendingStore<T> {
+    /// Drops expired entries and returns their handles for closing.
+    fn purge_expired(&mut self, now: u64) -> Vec<PoolViewerHandle> {
+        let mut expired = Vec::new();
+        let previous = self.order.drain(..).collect::<Vec<_>>();
+        for id in previous {
+            match self.entries.get(&id) {
+                Some(entry) if entry.expires_at() > now => self.order.push_back(id),
+                Some(_) => {
+                    if let Some(entry) = self.entries.remove(&id) {
+                        expired.push(entry.handle());
+                    }
+                }
+                None => {}
+            }
+        }
+        expired
+    }
+
+    fn has_room(&self, wallet: &str, limits: PendingLimits) -> bool {
+        let total = limits.total.clamp(1, MAX_PUBLIC_VIEWER_SESSIONS);
+        let per_wallet = limits.per_wallet.clamp(1, total);
+        self.entries.len() < total
+            && self
+                .entries
+                .values()
+                .filter(|entry| entry.wallet() == wallet)
+                .count()
+                < per_wallet
+    }
+
+    fn insert(
+        &mut self,
+        prepare_id: String,
+        entry: T,
+        limits: PendingLimits,
+        now: u64,
+    ) -> (Result<(), T>, Vec<PoolViewerHandle>) {
+        let expired = self.purge_expired(now);
+        if !self.has_room(entry.wallet(), limits) {
+            return (Err(entry), expired);
+        }
+        self.order.push_back(prepare_id.clone());
+        self.entries.insert(prepare_id, entry);
+        (Ok(()), expired)
+    }
+
+    /// Takes the entry only when `session` covers its wallet and mint; any
+    /// refusal leaves it in place.
+    fn take(
+        &mut self,
+        prepare_id: &str,
+        session: CustodySessionScope<'_>,
+        now: u64,
+    ) -> (
+        Result<Option<T>, PublicWebViewerError>,
+        Vec<PoolViewerHandle>,
+    ) {
+        let expired = self.purge_expired(now);
+        let Some(entry) = self.entries.get(prepare_id) else {
+            return (Ok(None), expired);
+        };
+        if !session.covers(entry.wallet(), entry.mint_id_hex()) {
+            return (Err(PublicWebViewerError::Forbidden), expired);
+        }
+        self.order.retain(|id| id != prepare_id);
+        (Ok(self.entries.remove(prepare_id)), expired)
+    }
+}
+
+impl PendingEntry for PendingCustodyOpen {
+    fn wallet(&self) -> &str {
+        &self.wallet
+    }
+    fn mint_id_hex(&self) -> &str {
+        &self.mint_id_hex
+    }
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+    fn handle(&self) -> PoolViewerHandle {
+        self.handle
+    }
 }
 
 struct PendingCustodyOpen {
@@ -145,9 +249,27 @@ impl GatewayPublicWebViewerBackend {
         now: u64,
         session_ttl_secs: u64,
         expected_chain_id: u64,
-        max_pending: usize,
+        limits: PendingLimits,
     ) -> Result<CustodyPrepareResult, PublicWebViewerError> {
         let mint_id = parse_digest32(mint_id_text)?;
+        // Refuse before any pool work when this wallet or the gateway is at
+        // its pending cap; the insert below re-checks under the same lock.
+        {
+            let (expired, room) = {
+                let mut store = self
+                    .pending
+                    .lock()
+                    .map_err(|_| PublicWebViewerError::Backend)?;
+                let expired = store.purge_expired(now);
+                (expired, store.has_room(wallet, limits))
+            };
+            for handle in expired {
+                self.close_handle(&handle).await;
+            }
+            if !room {
+                return Err(PublicWebViewerError::Capacity);
+            }
+        }
         let registry = self.registry()?;
         let listing = load_runtime_custody_listing(&self.data_dir, mint_id)
             .map_err(|_| PublicWebViewerError::Backend)?
@@ -289,90 +411,27 @@ impl GatewayPublicWebViewerBackend {
             own_node_keys,
             expires_at,
         };
-        let evicted = match self.insert_pending(prepare_id.clone(), pending, max_pending, now) {
-            Ok(evicted) => evicted,
-            Err(error) => {
-                self.close_handle(&handle).await;
-                return Err(error);
-            }
-        };
-        for handle in evicted {
+        let outcome = self
+            .pending
+            .lock()
+            .map(|mut store| store.insert(prepare_id.clone(), pending, limits, now))
+            .ok();
+        let Some((inserted, expired)) = outcome else {
             self.close_handle(&handle).await;
+            return Err(PublicWebViewerError::Backend);
+        };
+        for handle in expired {
+            self.close_handle(&handle).await;
+        }
+        if inserted.is_err() {
+            self.close_handle(&handle).await;
+            return Err(PublicWebViewerError::Capacity);
         }
         Ok(CustodyPrepareResult {
             prepare_id,
             signing_message,
             expires_at,
         })
-    }
-
-    fn insert_pending(
-        &self,
-        prepare_id: String,
-        pending: PendingCustodyOpen,
-        max_pending: usize,
-        now: u64,
-    ) -> Result<Vec<PoolViewerHandle>, PublicWebViewerError> {
-        let cap = max_pending.clamp(1, MAX_PUBLIC_VIEWER_SESSIONS);
-        let mut store = self
-            .pending
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
-        let mut evicted = Vec::new();
-        let previous = store.order.drain(..).collect::<Vec<_>>();
-        for id in previous {
-            if store
-                .entries
-                .get(&id)
-                .is_some_and(|entry| entry.expires_at > now)
-            {
-                store.order.push_back(id);
-            } else if let Some(entry) = store.entries.remove(&id) {
-                evicted.push(entry.handle);
-            }
-        }
-        while store.entries.len() >= cap {
-            let oldest = store
-                .order
-                .pop_front()
-                .or_else(|| store.entries.keys().next().cloned())
-                .ok_or(PublicWebViewerError::Capacity)?;
-            if let Some(entry) = store.entries.remove(&oldest) {
-                evicted.push(entry.handle);
-            }
-        }
-        store.order.push_back(prepare_id.clone());
-        store.entries.insert(prepare_id, pending);
-        Ok(evicted)
-    }
-
-    fn take_pending(
-        &self,
-        prepare_id: &str,
-        now: u64,
-    ) -> Result<(Option<PendingCustodyOpen>, Vec<PoolViewerHandle>), PublicWebViewerError> {
-        let mut store = self
-            .pending
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
-        let previous = store.order.drain(..).collect::<Vec<_>>();
-        let mut evicted = Vec::new();
-        for id in previous {
-            if id == prepare_id {
-                continue;
-            }
-            if store
-                .entries
-                .get(&id)
-                .is_some_and(|entry| entry.expires_at > now)
-            {
-                store.order.push_back(id);
-            } else if let Some(entry) = store.entries.remove(&id) {
-                evicted.push(entry.handle);
-            }
-        }
-        let pending = store.entries.remove(prepare_id);
-        Ok((pending, evicted))
     }
 
     async fn open(
@@ -382,15 +441,17 @@ impl GatewayPublicWebViewerBackend {
         session: CustodySessionScope<'_>,
         now: u64,
     ) -> Result<CustodyOpenResult, PublicWebViewerError> {
-        let (pending, evicted) = self.take_pending(prepare_id, now)?;
-        for handle in evicted {
+        let (taken, expired) = {
+            let mut store = self
+                .pending
+                .lock()
+                .map_err(|_| PublicWebViewerError::Backend)?;
+            store.take(prepare_id, session, now)
+        };
+        for handle in expired {
             self.close_handle(&handle).await;
         }
-        let pending = pending.ok_or(PublicWebViewerError::Unauthorized)?;
-        if !session.covers(&pending.wallet, &pending.mint_id_hex) {
-            self.close_handle(&pending.handle).await;
-            return Err(PublicWebViewerError::Forbidden);
-        }
+        let pending = taken?.ok_or(PublicWebViewerError::Unauthorized)?;
         if pending.expires_at <= now {
             self.close_handle(&pending.handle).await;
             return Err(PublicWebViewerError::Unauthorized);
@@ -697,7 +758,7 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
         now: u64,
         session_ttl_secs: u64,
         expected_chain_id: u64,
-        max_pending: usize,
+        limits: PendingLimits,
     ) -> Result<CustodyPrepareResult, PublicWebViewerError> {
         self.prepare(
             wallet,
@@ -705,7 +766,7 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
             now,
             session_ttl_secs,
             expected_chain_id,
-            max_pending,
+            limits,
         )
         .await
     }
@@ -1690,5 +1751,131 @@ mod tests {
             backend.sessions.lock().unwrap().entries.len(),
             MAX_PUBLIC_VIEWER_SESSIONS
         );
+    }
+
+    struct FakePending {
+        wallet: &'static str,
+        mint: &'static str,
+        expires_at: u64,
+        handle: PoolViewerHandle,
+    }
+
+    impl PendingEntry for FakePending {
+        fn wallet(&self) -> &str {
+            self.wallet
+        }
+        fn mint_id_hex(&self) -> &str {
+            self.mint
+        }
+        fn expires_at(&self) -> u64 {
+            self.expires_at
+        }
+        fn handle(&self) -> PoolViewerHandle {
+            self.handle
+        }
+    }
+
+    const PENDING_MINT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const OTHER_PENDING_MINT: &str =
+        "2222222222222222222222222222222222222222222222222222222222222222";
+    const THIRD_WALLET: &str = "0x3333333333333333333333333333333333333333";
+
+    fn fake(wallet: &'static str, expires_at: u64, tag: u8) -> FakePending {
+        FakePending {
+            wallet,
+            mint: PENDING_MINT,
+            expires_at,
+            handle: [tag; 32],
+        }
+    }
+
+    fn scope<'a>(wallet: &'a str, mint_id: Option<&'a str>) -> CustodySessionScope<'a> {
+        CustodySessionScope { wallet, mint_id }
+    }
+
+    const ROOMY: PendingLimits = PendingLimits {
+        total: 8,
+        per_wallet: 8,
+    };
+
+    #[test]
+    fn pending_take_out_of_scope_leaves_the_prepare_for_its_buyer() {
+        let mut store = PendingStore::default();
+        let (inserted, _) = store.insert("p".to_string(), fake(WALLET, 100, 1), ROOMY, 10);
+        assert!(inserted.is_ok());
+        for refused in [
+            scope(OTHER_WALLET, None),
+            scope(WALLET, Some(OTHER_PENDING_MINT)),
+        ] {
+            let (taken, _) = store.take("p", refused, 10);
+            assert_eq!(taken.err(), Some(PublicWebViewerError::Forbidden));
+            assert!(store.entries.contains_key("p"));
+        }
+        let (taken, _) = store.take("p", scope(WALLET, Some(PENDING_MINT)), 10);
+        assert_eq!(taken.unwrap().map(|entry| entry.handle), Some([1; 32]));
+        let (again, _) = store.take("p", scope(WALLET, None), 10);
+        assert!(matches!(again, Ok(None)));
+    }
+
+    #[test]
+    fn pending_take_lets_exactly_one_authorized_open_win() {
+        let store = Arc::new(Mutex::new(PendingStore::default()));
+        let (inserted, _) =
+            store
+                .lock()
+                .unwrap()
+                .insert("p".to_string(), fake(WALLET, 100, 1), ROOMY, 10);
+        assert!(inserted.is_ok());
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let winners = (0..8)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let (taken, _) = store.lock().unwrap().take("p", scope(WALLET, None), 10);
+                    matches!(taken, Ok(Some(_)))
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn pending_store_refuses_at_capacity_and_never_evicts_live_prepares() {
+        let limits = PendingLimits {
+            total: 2,
+            per_wallet: 1,
+        };
+        let mut store = PendingStore::default();
+        assert!(store
+            .insert("a1".into(), fake(WALLET, 100, 1), limits, 10)
+            .0
+            .is_ok());
+        // The wallet is at its own cap: refused, its first prepare intact.
+        assert!(store
+            .insert("a2".into(), fake(WALLET, 100, 2), limits, 10)
+            .0
+            .is_err());
+        assert!(store
+            .insert("b1".into(), fake(OTHER_WALLET, 100, 3), limits, 10)
+            .0
+            .is_ok());
+        // The store is full: a third buyer is refused, nobody is evicted.
+        assert!(store
+            .insert("c1".into(), fake(THIRD_WALLET, 100, 4), limits, 10)
+            .0
+            .is_err());
+        assert!(store.entries.contains_key("a1") && store.entries.contains_key("b1"));
+        // Expired entries make room and are handed back for closing.
+        let (inserted, expired) =
+            store.insert("c1".into(), fake(THIRD_WALLET, 200, 4), limits, 100);
+        assert!(inserted.is_ok());
+        assert_eq!(expired.len(), 2);
+        assert_eq!(store.entries.len(), 1);
     }
 }
