@@ -32,6 +32,7 @@ pub(crate) use creator_recovery_escrow::{
     reserve_prepared_creator_recovery_wraps, CreatorRecoveryWrapReservation,
     PreparedCreatorRecoveryWraps,
 };
+pub(crate) use publish_engine::load_runtime_custody_mint_pool_with_renewal;
 pub(crate) use unfinished_mint::*;
 
 use std::collections::{BTreeMap, HashMap};
@@ -102,15 +103,14 @@ use elastos_protected_content_runtime::{
     ExclusiveFileLock, PersistedRuntimeMint, PersistedRuntimeReleaseOperation,
     RuntimeContentAvailabilityRequirement, RuntimeContentIdentityV1, RuntimeCustodyTerminalKind,
     RuntimeDecryptProvider, RuntimeMediaPreparationRecord, RuntimeMediaPreparationState,
-    RuntimeMintConfiguredCustodyProvider, RuntimeMintCoordinator, RuntimeMintCoordinatorError,
-    RuntimeMintCoordinatorOutcome, RuntimeMintCreatorStage, RuntimeMintCreatorState,
-    RuntimeMintCreatorTerminalEvidence, RuntimeMintDraft, RuntimeMintIntent,
-    RuntimeMintIntentRenditionV2, RuntimeMintJournal, RuntimeOpenViewerContentV1,
-    RuntimeOpenViewerSessionInput, RuntimePreparedRecipient, RuntimePreparedRecipientCancelResult,
-    RuntimeProtectedContentPurchaseIntent, RuntimePurchaseEffectAuthority,
-    RuntimeReleaseAuditRecord, RuntimeReleaseCoordinator, RuntimeReleaseCoordinatorOutcome,
-    RuntimeReleaseJournal, RuntimeReleaseJournalError, RuntimeReleaseTerminalResult,
-    RuntimeSelectedProvider, RuntimeVerifiedContentAvailability,
+    RuntimeMintConfiguredCustodyProvider, RuntimeMintCoordinatorError, RuntimeMintCreatorStage,
+    RuntimeMintCreatorState, RuntimeMintCreatorTerminalEvidence, RuntimeMintDraft,
+    RuntimeMintIntent, RuntimeMintIntentRenditionV2, RuntimeMintJournal,
+    RuntimeOpenViewerContentV1, RuntimeOpenViewerSessionInput, RuntimePreparedRecipient,
+    RuntimePreparedRecipientCancelResult, RuntimeProtectedContentPurchaseIntent,
+    RuntimePurchaseEffectAuthority, RuntimeReleaseAuditRecord, RuntimeReleaseCoordinator,
+    RuntimeReleaseCoordinatorOutcome, RuntimeReleaseJournal, RuntimeReleaseJournalError,
+    RuntimeReleaseTerminalResult, RuntimeSelectedProvider, RuntimeVerifiedContentAvailability,
     RuntimeVerifiedContentIdentityRootV1, RuntimeVerifiedPurchaseEffect, RuntimeViewerSession,
     RuntimeViewerSessionCloseResult,
 };
@@ -242,6 +242,7 @@ mod creator;
 mod custody;
 mod library_publish;
 mod listing;
+mod publish_engine;
 mod viewer;
 
 pub use self::creator::*;
@@ -747,6 +748,15 @@ pub(crate) fn load_runtime_custody_mint_pool(
             0 => anyhow::bail!(RUNTIME_CUSTODY_MINT_NO_POOL_MESSAGE),
             1 => Some(used.remove(0)),
             _ => anyhow::bail!(RUNTIME_CUSTODY_MINT_POOL_CHOICE_MESSAGE),
+        },
+    };
+    let chosen = match chosen {
+        Some(descriptor) => Some(descriptor),
+        None => match &own {
+            Some((composition, _)) => {
+                publish_engine::resolve_owner_pool_descriptor_for_mint(data_dir, composition, now)?
+            }
+            None => None,
         },
     };
     let pool = match chosen {
@@ -1672,44 +1682,6 @@ fn runtime_custody_composition_pool_did(composition: &RuntimeCustodyComposition)
     )
     .to_did_key()
     .ok()
-}
-
-fn remote_sealing_enabled(
-    data_dir: &Path,
-    existing: Option<&RuntimeMintIntent>,
-    setting: &str,
-) -> bool {
-    existing.is_none_or(|intent| !intent.provider_effect_started())
-        && read_home_config(data_dir)
-            .as_ref()
-            .and_then(|config| config.get(setting))
-            .and_then(toml::Value::as_bool)
-            == Some(true)
-}
-
-fn bind_remote_sealing_pool(
-    data_dir: &Path,
-    registry: &Arc<ProviderRegistry>,
-    source: (&str, &str, &str),
-    mint_pool: &mut RuntimeCustodyMintPool,
-    now: u64,
-) -> anyhow::Result<()> {
-    if mint_pool.used.is_none() {
-        let descriptor = crate::custody_pool_descriptor::owner_descriptor(data_dir, now)?
-            .map(SignedPoolDescriptorAnyV1::from)
-            .ok_or_else(|| anyhow::anyhow!(RUNTIME_CUSTODY_MINT_NO_POOL_MESSAGE))?;
-        let epoch = mint_pool.composition.signed_epoch.epoch_identity()?;
-        mint_pool.composition = runtime_custody_composition_for_pool(
-            data_dir,
-            Arc::clone(registry),
-            &descriptor,
-            Some(epoch),
-            now,
-        )?;
-        record_runtime_mint_attempt_pool(data_dir, source, Some(&descriptor))?;
-        mint_pool.used = Some(descriptor);
-    }
-    Ok(())
 }
 
 async fn finish_runtime_custody_remote_mint<

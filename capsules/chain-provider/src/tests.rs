@@ -3688,6 +3688,34 @@ fn resolve_protected_content_creator_mint_prices_in_the_token_that_was_chosen() 
         error_code(provider.handle(request(Some("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913")))),
         "invalid_protected_content_creator_mint_request"
     );
+
+    // When multiple pay tokens are offered, an omitted pay_token must be refused (#694).
+    let mut multi = ChainProvider::new();
+    let multi_usdc = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+    let mut multi_cfg = creator_mint_init_config(
+        "http://127.0.0.1:9".to_string(),
+        vec![
+            "https://rpc-a.example".into(),
+            "https://rpc-b.example".into(),
+        ],
+    );
+    multi_cfg["extra"]["protected_content_network"]["protected_content_creator_mint"]
+        ["pay_tokens"] = json!([
+        { "symbol": "ETH", "address": "0x0000000000000000000000000000000000000000", "decimals": 18 },
+        { "symbol": "USDC", "address": multi_usdc, "decimals": 6 }
+    ]);
+    assert!(matches!(
+        multi.handle(Request::Init { config: multi_cfg }),
+        Response::Ok { .. }
+    ));
+    assert_eq!(
+        error_code(multi.handle(request(None))),
+        "invalid_protected_content_creator_mint_request"
+    );
+    assert_eq!(
+        ok_data(multi.handle(request(Some(multi_usdc))))["pay_token"],
+        multi_usdc
+    );
 }
 
 /// A free mint carries the content id and nothing else.

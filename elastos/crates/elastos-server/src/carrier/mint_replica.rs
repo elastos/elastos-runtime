@@ -127,7 +127,7 @@ impl Drop for MintReplicaScope {
     }
 }
 
-pub(super) fn active_grant(data_dir: &Path, cid: &str, peer: &str, id: &str) -> Option<Value> {
+pub(crate) fn active_grant(data_dir: &Path, cid: &str, peer: &str, id: &str) -> Option<Value> {
     let now = now_secs();
     let active = ACTIVE
         .lock()

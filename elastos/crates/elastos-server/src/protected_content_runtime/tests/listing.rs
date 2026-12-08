@@ -895,7 +895,7 @@ fn shared_read_dataset_reads_only_metadata_json() {
     assert_eq!(dataset.kid, media_package.content_access_id);
     assert_eq!(dataset.content_cid, ContentAvailabilityTestProvider::CID);
     assert_eq!(dataset.mime_type, "video/mp4");
-    assert_eq!(dataset.name, "shared-proof.mp4");
+    assert_eq!(dataset.name, "Shared proof");
     assert_eq!(
         dataset.rights_policy_identity_base64,
         media_package.rights_policy_identity_base64
