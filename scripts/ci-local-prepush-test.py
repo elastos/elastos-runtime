@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import subprocess
 import sys
@@ -33,6 +34,26 @@ def fixture_environment(cwd):
     return environment
 
 
+class OpenFileLimitTests(unittest.TestCase):
+    def test_raise_open_file_limit_handles_host_limits_and_fallback(self):
+        cases = (
+            ((65536, 65536), (), None),
+            ((256, 4096), ((resource.RLIMIT_NOFILE, (4096, 4096)),), None),
+            ((256, resource.RLIM_INFINITY),
+             ((resource.RLIMIT_NOFILE, (65536, resource.RLIM_INFINITY)),), None),
+            ((256, resource.RLIM_INFINITY),
+             ((resource.RLIMIT_NOFILE, (65536, resource.RLIM_INFINITY)),
+              (resource.RLIMIT_NOFILE, (10240, resource.RLIM_INFINITY))),
+             [OSError("target refused"), None]),
+        )
+        for limits, expected_calls, side_effect in cases:
+            with self.subTest(limits=limits, side_effect=side_effect):
+                with mock.patch.object(resource, "getrlimit", return_value=limits), \
+                        mock.patch.object(resource, "setrlimit", side_effect=side_effect) as setrlimit:
+                    GATE.raise_open_file_limit()
+                self.assertEqual(tuple(call.args for call in setrlimit.call_args_list), expected_calls)
+
+
 class PrepushTests(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
@@ -45,6 +66,7 @@ class PrepushTests(unittest.TestCase):
         self.env = {**fixture_environment(self.tmp),
                     "PREPUSH_ROOT": str(self.root), "PREPUSH_LOG": str(self.log)}
         self.env.pop("CARGO_BUILD_BUILD_DIR", None)
+        self.env.pop("ELASTOS_TEST_BAIL", None)
         self.git("init", "-q", "-b", "develop")
         subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True, env=self.env)
         self.write("elastos/Cargo.toml", "[workspace]\n")
@@ -96,7 +118,8 @@ class PrepushTests(unittest.TestCase):
                                       "rustflags": os.environ.get("RUSTFLAGS"),
                                       "encoded_rustflags": os.environ.get("CARGO_ENCODED_RUSTFLAGS"),
                                       "git_env": [k for k in os.environ if k.startswith("GIT_")],
-                                      "provider_env": {k: v for k, v in os.environ.items() if k.startswith("ELASTOS_TEST_")}}) + "\\n")
+                                      "provider_env": {k: v for k, v in os.environ.items()
+                                                       if k.startswith("ELASTOS_TEST_") and k.endswith("_BIN")}}) + "\\n")
             if pathlib.Path(sys.argv[0]).name == "node":
                 if "--test" in args and os.environ.get("PREPUSH_BEHAVIOUR_FAIL"):
                     print("✖ failing tests:\\n✖ fixture behaviour")
@@ -558,8 +581,14 @@ class PrepushTests(unittest.TestCase):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("+ ./scripts/test-source-gate.sh", result.stdout)
+        self.assertIn("+ ./scripts/test-behaviour.sh --bail\n", result.stdout)
         self.assertLess(result.stdout.index("+ ./scripts/test-source-gate.sh"),
                         result.stdout.index("+ ./scripts/test-behaviour.sh"))
+        no_bail = self.invoke(extra={"ELASTOS_TEST_BAIL": "0"})
+        self.assertEqual(no_bail.returncode, 0, no_bail.stdout + no_bail.stderr)
+        self.assertIn("+ ./scripts/test-behaviour.sh\n", no_bail.stdout)
+        self.assertNotIn("+ ./scripts/test-behaviour.sh --bail", no_bail.stdout)
+        self.assertTrue(all(not command["provider_env"] for command in self.commands()))
 
     def test_shared_runtime_input_seeds_all_members(self):
         self.git("reset", "--hard", "HEAD~1")

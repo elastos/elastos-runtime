@@ -180,7 +180,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs: test-behaviour-shard
-    if: always()
+    if: always() && github.event_name != 'schedule' && needs.test-behaviour-shard.result != 'skipped'
     steps:
       - name: require every behaviour shard
         run: |
@@ -401,11 +401,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@72504271e02fb719eb4eb3eaece3a8e3d06f57c0 # 1.91.0
         with:
           components: clippy
+      - uses: ./.github/actions/normalize-rust-toolchain
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          cache-size: 350M
+          cache-size: 700M
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
@@ -457,6 +458,7 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
       - uses: dtolnay/rust-toolchain@72504271e02fb719eb4eb3eaece3a8e3d06f57c0 # 1.91.0
+      - uses: ./.github/actions/normalize-rust-toolchain
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
@@ -542,7 +544,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs: [test-capsules-rust, test-capsules-browser]
-    if: always()
+    if: always() && github.event_name != 'schedule' && !(needs.test-capsules-rust.result == 'skipped' && needs.test-capsules-browser.result == 'skipped')
     steps:
       - name: require capsule Rust tests and browser layout smokes
         run: |
@@ -563,11 +565,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@72504271e02fb719eb4eb3eaece3a8e3d06f57c0 # 1.91.0
         with:
           targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/normalize-rust-toolchain
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          cache-size: 700M
+          cache-size: 2G
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
@@ -756,6 +759,8 @@ jobs:
           fi
       - if: steps.should-run.outputs.run == 'true'
         uses: dtolnay/rust-toolchain@72504271e02fb719eb4eb3eaece3a8e3d06f57c0 # 1.91.0
+      - if: steps.should-run.outputs.run == 'true'
+        uses: ./.github/actions/normalize-rust-toolchain
       # Builds the host `elastos` binary the smoke script itself invokes
       # (identity show, node peer add, node status) -- same cache shape as
       # the test-elastos/lint jobs above.
@@ -933,6 +938,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@72504271e02fb719eb4eb3eaece3a8e3d06f57c0 # 1.91.0
         with:
           targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/normalize-rust-toolchain
       - name: free hosted runner disk
         # ARM64 shares these steps; only the Ubuntu x86-64 job needs this cleanup.
         if: github.job == 'source-home-linux'
@@ -951,10 +957,9 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ matrix.os }}-${{ runner.arch }}-source-home-registry-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v2-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
-          cache-directories: ${{ env.SCCACHE_DIR }}
           save-if: ${{ env.CI_SAVE_CACHE == 'true' }}
       - name: require 16 GiB free disk
         run: |
@@ -1282,11 +1287,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@72504271e02fb719eb4eb3eaece3a8e3d06f57c0 # 1.91.0
         with:
           targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/normalize-rust-toolchain
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          cache-size: 1100M
+          cache-size: 2G
       - name: verify compiler cache reuse and invalidation
         if: env.RUSTC_WRAPPER == 'sccache'
         run: python3 scripts/ci-rust-cache-smoke.py --output-json "$RUNNER_TEMP/source-home-cache-probe.json"
@@ -1607,19 +1613,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@72504271e02fb719eb4eb3eaece3a8e3d06f57c0 # 1.91.0
         with:
           targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/normalize-rust-toolchain
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          cache-size: 900M
+          cache-size: 2G
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ubuntu-24.04-${{ runner.arch }}-update-hop-source-home-registry-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ubuntu-24.04-${{ runner.arch }}-update-hop-source-home-registry-v2-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
-          cache-directories: ${{ env.SCCACHE_DIR }}
           save-if: ${{ env.CI_SAVE_CACHE == 'true' }}
       # Two Runtime builds, both releases' support and eight installed Homes need
       # more than the runner image leaves free; these preinstalled SDKs are unused.
