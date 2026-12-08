@@ -67,6 +67,8 @@ class PrepushTests(unittest.TestCase):
                     "PREPUSH_ROOT": str(self.root), "PREPUSH_LOG": str(self.log)}
         self.env.pop("CARGO_BUILD_BUILD_DIR", None)
         self.env.pop("ELASTOS_TEST_BAIL", None)
+        self.env.pop("CI", None)
+        self.env.pop("ELASTOS_PREPUSH_FULL_BEHAVIOUR", None)
         self.git("init", "-q", "-b", "develop")
         subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True, env=self.env)
         self.write("elastos/Cargo.toml", "[workspace]\n")
@@ -1400,6 +1402,11 @@ class PrepushTests(unittest.TestCase):
         self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
         self.assertNotIn("behaviour-scope=subset", forced.stdout)
         self.assertNotIn("behaviour-scope=skipped", forced.stdout)
+
+        ci_forced = self.invoke(extra={"CI": "true"})
+        self.assertEqual(ci_forced.returncode, 0, ci_forced.stdout + ci_forced.stderr)
+        self.assertNotIn("behaviour-scope=subset", ci_forced.stdout)
+        self.assertNotIn("behaviour-scope=skipped", ci_forced.stdout)
 
     def test_js_change_runs_full_behaviour_suite(self):
         self._install_listing_behaviour_stub(["scripts/unrelated.test.mjs"])
