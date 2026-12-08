@@ -190,6 +190,7 @@ verify:
     node scripts/run-node-tests.mjs scripts/chat-room-enter.test.mjs
     node scripts/run-node-tests.mjs capsules/library/browser/src/*.test.mjs
     node scripts/run-node-tests.mjs capsules/creator/browser/*.test.mjs
+    node scripts/run-node-tests.mjs capsules/system/browser/*.test.mjs
     node scripts/run-node-tests.mjs capsules/custody/browser/*.test.mjs
     node scripts/run-node-tests.mjs capsules/elacity-reader/browser/*.test.mjs
     node scripts/run-node-tests.mjs capsules/elacity-player/browser/*.test.mjs
