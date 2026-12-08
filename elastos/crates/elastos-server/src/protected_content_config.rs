@@ -140,6 +140,10 @@ fn load_public_web_viewer_config_with_env(
     if let Some(value) = public_web_viewer_env(&env, "SESSION_TTL_SECS")? {
         config.session_ttl_secs = parse_public_web_viewer_env(&value, "SESSION_TTL_SECS")?;
     }
+    if let Some(value) = public_web_viewer_env(&env, "LOGIN_SESSION_TTL_SECS")? {
+        config.login_session_ttl_secs =
+            parse_public_web_viewer_env(&value, "LOGIN_SESSION_TTL_SECS")?;
+    }
     if let Some(value) = public_web_viewer_env(&env, "GLOBAL_MAX_CONCURRENT_STREAMS")? {
         config.global_max_concurrent_streams =
             parse_public_web_viewer_env(&value, "GLOBAL_MAX_CONCURRENT_STREAMS")?;
@@ -1928,6 +1932,7 @@ pub(crate) mod tests {
             ("ELASTOS_PUBLIC_WEB_VIEWER_NONCE_TTL_SECS", "120"),
             ("ELASTOS_PUBLIC_WEB_VIEWER_MAX_PENDING_NONCES", "8"),
             ("ELASTOS_PUBLIC_WEB_VIEWER_SESSION_TTL_SECS", "180"),
+            ("ELASTOS_PUBLIC_WEB_VIEWER_LOGIN_SESSION_TTL_SECS", "1200"),
             (
                 "ELASTOS_PUBLIC_WEB_VIEWER_GLOBAL_MAX_CONCURRENT_STREAMS",
                 "10",
@@ -1965,6 +1970,7 @@ pub(crate) mod tests {
         assert_eq!(config.nonce_ttl_secs, 120);
         assert_eq!(config.max_pending_nonces, 8);
         assert_eq!(config.session_ttl_secs, 180);
+        assert_eq!(config.login_session_ttl_secs, 1200);
         assert_eq!(config.global_max_concurrent_streams, 10);
         assert_eq!(config.per_ip_max_concurrent_streams, 2);
         assert_eq!(config.per_wallet_max_concurrent_streams, 3);

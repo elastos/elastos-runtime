@@ -42,6 +42,10 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MAX_NONCE_TTL_SECS: u64 = 600;
 const MAX_SESSION_TTL_SECS: u64 = 300;
+/// Login sessions (`session.v1`) may outlive a custody session: they only let
+/// the wallet prepare, and every open still needs the wallet's own rights
+/// signature. Custody sessions stay capped at `MAX_SESSION_TTL_SECS`.
+const MAX_LOGIN_SESSION_TTL_SECS: u64 = 1800;
 const MAX_PENDING_NONCES: usize = 4096;
 const MAX_MESSAGE_BYTES: usize = 4096;
 const MAX_TOKEN_BYTES: usize = 4096;
@@ -63,6 +67,7 @@ pub struct PublicWebViewerConfig {
     pub nonce_ttl_secs: u64,
     pub max_pending_nonces: usize,
     pub session_ttl_secs: u64,
+    pub login_session_ttl_secs: u64,
     pub global_max_concurrent_streams: usize,
     pub per_ip_max_concurrent_streams: usize,
     pub per_wallet_max_concurrent_streams: usize,
@@ -82,6 +87,7 @@ impl Default for PublicWebViewerConfig {
             nonce_ttl_secs: 300,
             max_pending_nonces: 4096,
             session_ttl_secs: 300,
+            login_session_ttl_secs: 300,
             global_max_concurrent_streams: 64,
             per_ip_max_concurrent_streams: 8,
             per_wallet_max_concurrent_streams: 4,
@@ -135,6 +141,11 @@ impl PublicWebViewerConfig {
         if !(1..=MAX_SESSION_TTL_SECS).contains(&self.session_ttl_secs) {
             return Err(PublicWebViewerError::InvalidConfig(
                 "session TTL is outside the safe range",
+            ));
+        }
+        if !(1..=MAX_LOGIN_SESSION_TTL_SECS).contains(&self.login_session_ttl_secs) {
+            return Err(PublicWebViewerError::InvalidConfig(
+                "login session TTL is outside the safe range",
             ));
         }
         if self.expected_chain_id == 0
@@ -654,7 +665,7 @@ impl ViewerState {
             mint_id: mint_id.map(str::to_string),
             viewer_handle: None,
             issued_at,
-            expires_at: issued_at + self.config.session_ttl_secs,
+            expires_at: issued_at + self.config.login_session_ttl_secs,
             key_epoch: self.key_epoch,
         };
         self.sign_token_claims(&claims)
@@ -734,7 +745,12 @@ impl ViewerState {
             || claims.key_epoch != self.key_epoch
             || claims.issued_at > now.saturating_add(30)
             || claims.expires_at <= now
-            || claims.expires_at.saturating_sub(claims.issued_at) > self.config.session_ttl_secs
+            || claims.expires_at.saturating_sub(claims.issued_at)
+                > if legacy {
+                    self.config.login_session_ttl_secs
+                } else {
+                    self.config.session_ttl_secs
+                }
             || normalize_wallet(&claims.wallet).as_deref() != Ok(claims.wallet.as_str())
             || claims
                 .mint_id
@@ -1165,7 +1181,7 @@ async fn verify_inner(
     let token = state.issue_token(&pending.wallet, pending.mint_id.as_deref())?;
     Ok(VerifyResponse {
         token,
-        expires_at: state.now() + state.config.session_ttl_secs,
+        expires_at: state.now() + state.config.login_session_ttl_secs,
     })
 }
 
@@ -2888,6 +2904,123 @@ pub(in crate::api) mod tests {
                 sessions_before
             );
         }
+    }
+
+    #[test]
+    fn login_session_ttl_is_bounded_separately_from_custody_sessions() {
+        for (ttl, valid) in [(0, false), (1, true), (1800, true), (1801, false)] {
+            let config = PublicWebViewerConfig {
+                login_session_ttl_secs: ttl,
+                ..enabled_config()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "login TTL {ttl}");
+        }
+        let custody_over_cap = PublicWebViewerConfig {
+            session_ttl_secs: 301,
+            login_session_ttl_secs: 1800,
+            ..enabled_config()
+        };
+        assert!(custody_over_cap.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn login_session_outlives_custody_sessions_and_then_expires() {
+        let start = 1_800_000_000;
+        let now = Arc::new(AtomicU64::new(start));
+        let backend = MockBackend::new(true);
+        let config = PublicWebViewerConfig {
+            login_session_ttl_secs: 1800,
+            ..enabled_config()
+        };
+        let (app, _) = app_and_state(config, backend, Arc::clone(&now));
+        let (key, wallet) = wallet_key(51);
+
+        let challenge = challenge_for(&app, &wallet, None, peer(1)).await;
+        let verified = verify_for(&app, &key, &challenge, None, peer(1)).await;
+        assert_eq!(verified.status(), StatusCode::OK);
+        let verified: VerifyResponse = response_json(verified).await;
+        assert_eq!(verified.expires_at, start + 1800);
+
+        let prepare_and_open = |session: String| {
+            let app = app.clone();
+            let key = key.clone();
+            let wallet = wallet.clone();
+            async move {
+                let prepared = app
+                    .clone()
+                    .oneshot(authed_json_request(
+                        "/custody/prepare",
+                        &session,
+                        json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                        ORIGIN_VALUE,
+                        peer(1),
+                    ))
+                    .await
+                    .unwrap();
+                if prepared.status() != StatusCode::OK {
+                    return Err(prepared.status());
+                }
+                let prepared: CustodyPrepareResponse = response_json(prepared).await;
+                let opened = app
+                    .oneshot(authed_json_request(
+                        "/custody/open",
+                        &session,
+                        json!({
+                            "prepare_id": prepared.prepare_id,
+                            "signature": sign(&key, &prepared.signing_message),
+                        }),
+                        ORIGIN_VALUE,
+                        peer(1),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(opened.status(), StatusCode::OK);
+                Ok(response_json::<CustodyOpenResponse>(opened).await)
+            }
+        };
+
+        // Past the 300 s custody TTL the login session still prepares and
+        // opens; the custody session it opens stays within 300 s.
+        now.store(start + 1200, Ordering::Release);
+        let opened = prepare_and_open(verified.token.clone()).await.unwrap();
+        assert!(opened.expires_at <= start + 1200 + 300);
+
+        // The custody session expires on its own clock while the login
+        // session is still valid and can open a new one.
+        now.store(opened.expires_at - 1, Ordering::Release);
+        let read = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/object/{CUSTODY_MINT}/0"),
+                &opened.token,
+                peer(1),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+        now.store(opened.expires_at, Ordering::Release);
+        let expired_read = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/object/{CUSTODY_MINT}/0"),
+                &opened.token,
+                peer(1),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(expired_read.status(), StatusCode::UNAUTHORIZED);
+        assert!(prepare_and_open(verified.token.clone()).await.is_ok());
+
+        // The login session works up to its last second and not at expiry.
+        now.store(start + 1799, Ordering::Release);
+        assert!(prepare_and_open(verified.token.clone()).await.is_ok());
+        now.store(start + 1800, Ordering::Release);
+        assert_eq!(
+            prepare_and_open(verified.token).await.err(),
+            Some(StatusCode::UNAUTHORIZED)
+        );
     }
 
     #[tokio::test]
