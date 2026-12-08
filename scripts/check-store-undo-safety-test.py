@@ -43,10 +43,74 @@ class StoreUndoSafetyTest(unittest.TestCase):
                 "    id: String,\n"
                 "}\n"
             )
-            hits = checker.scan(root, allowlist=set())
+            hits = checker.scan(root, allowlist={})
             self.assertEqual(len(hits), 2)
             self.assertIn("RuntimeTransactionEffectExtensionStore", hits[0])
             self.assertIn("SavedPendingRequest", hits[1])
+
+    def test_rejects_cross_file_type_and_added_field_on_baseline_struct(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "elastos/crates/elastos-server/src/store_parent.rs"
+            child_dir = root / "elastos/crates/elastos-server/src/store_child"
+            child_dir.mkdir(parents=True)
+            parent.write_text(
+                'const PATH: &str = "store.json";\n'
+                "#[derive(Serialize, Deserialize)]\n"
+                "#[serde(deny_unknown_fields)]\n"
+                "struct StoreEnvelope {\n"
+                "    version: u32,\n"
+                "    embedded: EmbeddedRecord,\n"
+                "}\n"
+            )
+            child = child_dir / "pending.rs"
+            child.write_text(
+                "// No .json literal in this submodule!\n"
+                "#[derive(Serialize, Deserialize)]\n"
+                "#[serde(deny_unknown_fields)]\n"
+                "struct EmbeddedRecord {\n"
+                "    id: String,\n"
+                "}\n"
+            )
+            base_allowlist = {
+                ("elastos/crates/elastos-server/src/store_parent.rs", "StoreEnvelope"): frozenset(
+                    {"version", "embedded"}
+                ),
+            }
+            # New reachable deny_unknown_fields struct in submodule without .json literal fails.
+            hits = checker.scan(root, allowlist=base_allowlist)
+            self.assertEqual(len(hits), 1)
+            self.assertIn("EmbeddedRecord", hits[0])
+
+            # Adding a field to an already allowlisted struct fails too.
+            expanded_allowlist = dict(base_allowlist)
+            expanded_allowlist[
+                ("elastos/crates/elastos-server/src/store_child/pending.rs", "EmbeddedRecord")
+            ] = frozenset({"id"})
+            self.assertEqual(checker.scan(root, allowlist=expanded_allowlist), [])
+
+            child.write_text(
+                "#[derive(Serialize, Deserialize)]\n"
+                "#[serde(deny_unknown_fields)]\n"
+                "struct EmbeddedRecord {\n"
+                "    id: String,\n"
+                "    extra_v2: String,\n"
+                "}\n"
+            )
+            field_hits = checker.scan(root, allowlist=expanded_allowlist)
+            self.assertEqual(len(field_hits), 1)
+            self.assertIn("extra_v2", field_hits[0])
+
+            # Moving a baseline type under parent module preserves checks across relocation.
+            moved_allowlist = {
+                ("elastos/crates/elastos-server/src/store_parent.rs", "StoreEnvelope"): frozenset(
+                    {"version", "embedded"}
+                ),
+                ("elastos/crates/elastos-server/src/store_child.rs", "EmbeddedRecord"): frozenset(
+                    {"id", "extra_v2"}
+                ),
+            }
+            self.assertEqual(checker.scan(root, allowlist=moved_allowlist), [])
 
     def test_allows_deserialize_only_dto_and_json_in_comments_only(self):
         with tempfile.TemporaryDirectory() as tmp:
