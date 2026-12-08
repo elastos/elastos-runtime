@@ -1354,6 +1354,92 @@ class PrepushTests(unittest.TestCase):
                 process.send_signal(signal.SIGTERM)
                 process.communicate(timeout=7)
 
+    def _install_listing_behaviour_stub(self, listed_files):
+        list_path = self.root / "scripts/.behaviour-list"
+        self.write("scripts/.behaviour-list", "\n".join(listed_files) + "\n")
+        for rel in listed_files:
+            if not (self.root / rel).exists():
+                self.write(rel, "// fixture behaviour test\n")
+        self.write(
+            "scripts/test-behaviour.sh",
+            "#!/bin/sh\n"
+            'if [ "$1" = "--list" ]; then\n'
+            f'  cat "{list_path}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'exec node --test --test-timeout=60000 "$@"\n',
+        )
+        (self.root / "scripts/test-behaviour.sh").chmod(0o755)
+
+    def test_pure_rust_change_without_referencing_behaviour_skips_behaviour_suite(self):
+        self._install_listing_behaviour_stub(["scripts/unrelated.test.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("elastos/crates/server/src/lib.rs", "// pure rust change\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("behaviour-scope=skipped", result.stdout)
+        self.assertFalse(any(c["tool"] == "node" and "--test" in c["args"] for c in self.commands()))
+
+    def test_pure_rust_change_runs_only_referencing_behaviour_tests(self):
+        self.write("scripts/contract.test.mjs", 'const rs = "elastos/crates/server/src/lib.rs";\n')
+        self._install_listing_behaviour_stub(["scripts/contract.test.mjs", "scripts/unrelated.test.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("elastos/crates/server/src/lib.rs", "// referenced rust change\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("behaviour-scope=subset files=scripts/contract.test.mjs", result.stdout)
+        suite, = [c for c in self.commands() if c["tool"] == "node" and "--test" in c["args"]]
+        self.assertIn("scripts/contract.test.mjs", suite["args"])
+        self.assertNotIn("scripts/unrelated.test.mjs", suite["args"])
+
+        forced = self.invoke(extra={"ELASTOS_PREPUSH_FULL_BEHAVIOUR": "1"})
+        self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
+        self.assertNotIn("behaviour-scope=subset", forced.stdout)
+        self.assertNotIn("behaviour-scope=skipped", forced.stdout)
+
+    def test_js_change_runs_full_behaviour_suite(self):
+        self._install_listing_behaviour_stub(["scripts/unrelated.test.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("capsules/creator/browser/creator.js", "// ui change\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("behaviour-scope=skipped", result.stdout)
+        self.assertNotIn("behaviour-scope=subset", result.stdout)
+        self.assertTrue(any(c["tool"] == "node" and "--test" in c["args"] for c in self.commands()))
+
+    def test_markdown_change_runs_full_behaviour_suite(self):
+        self._install_listing_behaviour_stub(["scripts/storage-documentation.test.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("docs/VERSIONING.md", "updated release notes wording\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("behaviour-scope=skipped", result.stdout)
+        self.assertNotIn("behaviour-scope=subset", result.stdout)
+        self.assertTrue(any(c["tool"] == "node" and "--test" in c["args"] for c in self.commands()))
+
+    def test_rust_change_referenced_via_imported_helper_selects_entry_test(self):
+        self.write("scripts/lib/helper.mjs", 'export const rs = "elastos/crates/server/src/gateway_inbox.rs";\n')
+        self.write("scripts/inbox.test.mjs", 'import { rs } from "./lib/helper.mjs";\nconsole.log(rs);\n')
+        self._install_listing_behaviour_stub(["scripts/inbox.test.mjs", "scripts/unrelated.test.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("elastos/crates/server/src/gateway_inbox.rs", "// updated\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("behaviour-scope=subset files=scripts/inbox.test.mjs", result.stdout)
+        suite, = [c for c in self.commands() if c["tool"] == "node" and "--test" in c["args"]]
+        self.assertIn("scripts/inbox.test.mjs", suite["args"])
+        self.assertNotIn("scripts/unrelated.test.mjs", suite["args"])
+
 
 if __name__ == "__main__":
     unittest.main()
