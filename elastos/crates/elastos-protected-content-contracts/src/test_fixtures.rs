@@ -294,6 +294,7 @@ pub struct PoolReleaseSpecV1 {
     /// #388-2: `true` signs historical v1 recipient attestations (trust
     /// absent) for the frozen V-OP vectors. Writers emit v2, the default.
     pub v1_attestations: bool,
+    pub recipient_attestations: Option<Vec<SignedPoolRecipientAttestationV2>>,
     /// Plan B S4 session lifetime: the signed rights expiry; `None` is
     /// `now + 180`. The attestations stay at `now + 200`, so a later value
     /// lets the attestations cap the session.
@@ -322,6 +323,7 @@ impl PoolReleaseSpecV1 {
             v1_descriptor: false,
             v2_descriptor: false,
             v1_attestations: false,
+            recipient_attestations: None,
             rights_expires_at: None,
         }
     }
@@ -911,14 +913,22 @@ pub fn pool_release_fixture(spec: &PoolReleaseSpecV1) -> PoolReleaseFixtureV1 {
         .enumerate()
         .map(|(index, (_, server_seed))| {
             let recipient_key = spec.recipient_public_key(index);
-            let attestation = signed_attestation(
-                spec,
-                &bundle,
-                &binding,
-                runtime,
-                recipient_key,
-                *server_seed,
-            );
+            let attestation = spec
+                .recipient_attestations
+                .as_ref()
+                .and_then(|list| list.get(index))
+                .cloned()
+                .map(Into::into)
+                .unwrap_or_else(|| {
+                    signed_attestation(
+                        spec,
+                        &bundle,
+                        &binding,
+                        runtime,
+                        recipient_key,
+                        *server_seed,
+                    )
+                });
             PoolSessionRecipientV1::new(recipient_key, attestation)
                 .expect("fixture session recipient is valid")
         })

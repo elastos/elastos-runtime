@@ -28,6 +28,8 @@ fn custody_node_settings_are_the_d5_values() {
             releases_per_endpoint_per_minute: 30,
             releases_per_wallet_per_minute: 20,
             releases_per_kid_per_minute: 60,
+            prepares_per_endpoint_per_minute: 30,
+            prepares_per_node_per_minute: 240,
             pool_sessions_per_node: 64,
         }
     );
@@ -142,4 +144,25 @@ fn provider_root_cap_equals_max_pools() {
         .parse()
         .unwrap();
     assert_eq!(cap, CUSTODY_NODE_SETTINGS.max_pools);
+}
+
+#[test]
+fn prepare_limiter_bounds_endpoint_and_node_and_recovers() {
+    let settings = CustodyNodeSettingsV1 {
+        prepares_per_endpoint_per_minute: 2,
+        prepares_per_node_per_minute: 3,
+        ..CUSTODY_NODE_SETTINGS
+    };
+    let limiter = PoolPrepareLimiter::new(settings);
+    limiter.admit("did:key:a", NOW).unwrap();
+    limiter.admit("did:key:a", NOW + 1).unwrap();
+    assert_eq!(limiter.admit("did:key:a", NOW + 2), Err(RateLimited));
+    // Refusal above did not spend the shared node budget, so endpoint b can still use slot 3.
+    limiter.admit("did:key:b", NOW + 3).unwrap();
+    assert_eq!(limiter.admit("did:key:b", NOW + 4), Err(RateLimited));
+    assert_eq!(limiter.admit("did:key:c", NOW + 5), Err(RateLimited));
+    // Next minute window resets both endpoint and node budgets.
+    limiter
+        .admit("did:key:a", NOW + CUSTODY_RELEASE_WINDOW_SECS)
+        .unwrap();
 }

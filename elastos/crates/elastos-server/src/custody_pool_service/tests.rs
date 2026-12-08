@@ -11,6 +11,8 @@
 
 use super::*;
 
+use elastos_protected_content_runtime::PoolSessionPreparedV1;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicU8};
 
 use ed25519_dalek::Signer as _;
@@ -118,6 +120,32 @@ struct Published {
     files: BTreeMap<String, Vec<u8>>,
     /// Every part the round trip reads, in order.
     parts: Vec<ViewerPartIndexV1>,
+}
+
+fn media_v1_item_with_segment_count(seed: u8, segment_count: usize) -> Published {
+    use crate::protected_content_runtime::tests::media_components_with_segment_count;
+    let (init, segments) = media_components_with_segment_count(seed, segment_count);
+    let identity =
+        CencFmp4MediaIdentityV1::new_from_bytes(&init, &segments, MEDIA_MIME_TYPE, MEDIA_CODECS)
+            .unwrap();
+    let mut files = BTreeMap::new();
+    files.insert(
+        PROTECTED_CONTENT_IDENTITY_PATH.to_string(),
+        identity.canonical_bytes().unwrap(),
+    );
+    files.insert(PROTECTED_CONTENT_INIT_PATH.to_string(), init);
+    for (index, segment) in segments.iter().enumerate() {
+        files.insert(protected_content_segment_path(index), segment.clone());
+    }
+    Published {
+        cid: format!("bafy-media-v1-long-{seed:02x}-{segment_count}"),
+        identity: PoolContentIdentityV1::MediaV1(identity),
+        files,
+        parts: vec![
+            ViewerPartIndexV1::MediaV1Init,
+            ViewerPartIndexV1::MediaV1Segment(0),
+        ],
+    }
 }
 
 fn media_v1_item(seed: u8) -> Published {
@@ -271,7 +299,7 @@ impl Published {
         }
     }
 
-    /// The `session.prepare` fields, as a buyer Runtime sends them.
+    /// The `session.prepare.v2` fields, as a buyer Runtime sends them.
     fn prepare_fields(&self) -> Value {
         json!({
             "pool": pool_did().to_did_key().unwrap(),
@@ -499,11 +527,12 @@ impl FakeDecrypt {
 
 #[async_trait::async_trait]
 impl PoolSessionDecryptPort for FakeDecrypt {
-    async fn prepare_recipient_v2(
+    async fn prepare_stateless_recipient_v2(
         &self,
         request: &DecryptProviderRequestV1,
     ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
-        let json = self.record("prepare_recipient_v2", request);
+        let json = self.record("prepare_stateless_recipient_v2", request);
+        assert_eq!(json["stateless"], true);
         let n = self.0.next.fetch_add(1, Ordering::SeqCst) + 1;
         let key = RecipientPublicKeyBytesV1::new(xwing(0x10 + n)).unwrap();
         Ok(DecryptProviderResponseV1::new_prepared_recipient(
@@ -516,21 +545,18 @@ impl PoolSessionDecryptPort for FakeDecrypt {
         .unwrap())
     }
 
-    async fn open_viewer_session_v2(
+    async fn open_stateless_viewer_session_v2(
         &self,
         request: &DecryptProviderRequestV1,
     ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
-        let json = self.record("open_viewer_session_v2", request);
+        let json = self.record("open_stateless_viewer_session_v2", request);
+        assert_eq!(json["stateless"], true);
         let handle = handle_of(&json, "prepared_recipient_handle");
         let delivery: Vec<u8> =
             serde_json::from_value(json["delivery_public_key"].clone()).unwrap();
         let delivery = DeliveryPublicKeyBytesV1::new(delivery.try_into().unwrap()).unwrap();
         self.0.delivery.lock().unwrap().insert(handle, delivery);
-        Ok(DecryptProviderResponseV1::new_viewer_session_opened(
-            RuntimeReleaseAuditIdV1::new(Digest32::new([0x91; 32])).unwrap(),
-            handle,
-        )
-        .unwrap())
+        Ok(DecryptProviderResponseV1::new_viewer_session_opened(audit_of(&json), handle).unwrap())
     }
 
     async fn read_viewer_media_part_sealed(
@@ -547,18 +573,6 @@ impl PoolSessionDecryptPort for FakeDecrypt {
     ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
         let json = self.record("read_viewer_object_chunk_sealed", request);
         Ok(self.sealed(&json))
-    }
-
-    async fn cancel_prepared_recipient(
-        &self,
-        request: &DecryptProviderRequestV1,
-    ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
-        let json = self.record("cancel_prepared_recipient", request);
-        Ok(DecryptProviderResponseV1::new_cancelled_prepared_recipient(
-            audit_of(&json),
-            handle_of(&json, "prepared_recipient_handle"),
-        )
-        .unwrap())
     }
 
     async fn close_viewer_session(
@@ -804,7 +818,11 @@ impl Harness {
 
     /// One `provider_invoke` from the buyer's endpoint, through Carrier's
     /// inbound dispatch. Answers Carrier's whole reply.
-    async fn carrier(&self, op: &str, mut fields: Value) -> Value {
+    async fn carrier(&self, op: &str, fields: Value) -> Value {
+        self.carrier_from(op, fields, buyer_endpoint()).await
+    }
+
+    async fn carrier_from(&self, op: &str, mut fields: Value, endpoint: iroh::PublicKey) -> Value {
         fields["op"] = json!(op);
         fields["_runtime_invocation"] = carrier_envelope(op);
         let invoke = json!({
@@ -817,7 +835,7 @@ impl Harness {
         carrier_provider_invoke_registry(
             &self.registry,
             &invoke,
-            &buyer_endpoint(),
+            &endpoint,
             CarrierProviderCaller::Peer {
                 data_dir: self.peer_dir.path(),
                 network: None,
@@ -856,6 +874,7 @@ impl Harness {
 struct Prepared {
     session_id: [u8; 16],
     recipient: RecipientPublicKeyBytesV1,
+    continuation_b64: String,
 }
 
 impl Harness {
@@ -891,12 +910,13 @@ impl Harness {
             Prepared {
                 session_id,
                 recipient,
+                continuation_b64: data["continuation_b64"].as_str().unwrap().to_owned(),
             },
             data,
         )
     }
 
-    /// The buyer's `session.open` fields for `prepared`, and the released
+    /// The buyer's `session.open.v2` fields for `prepared`, and the released
     /// operation's hash.
     fn open_fields(
         &self,
@@ -909,6 +929,7 @@ impl Harness {
         let operation_hash = fixture.authenticated().operation_hash();
         let fields = json!({
             "session_id_hex": hex::encode(prepared.session_id),
+            "continuation_b64": prepared.continuation_b64,
             "operation_v2_b64": b64(&fixture.operation.canonical_bytes().unwrap()),
             "delivery_public_key_b64": b64(delivery.as_bytes()),
             "contributions_b64": contributions
@@ -916,6 +937,7 @@ impl Harness {
                 .map(|contribution| b64(&contribution.canonical_bytes().unwrap()))
                 .collect::<Vec<_>>(),
             "terminal_receipt_b64": b64(&receipt.canonical_bytes().unwrap()),
+            "prepare": item.prepare_fields(),
         });
         (fields, operation_hash)
     }
@@ -1148,8 +1170,16 @@ async fn session_round_trip_over_fake_carrier_for_each_kind() {
         let h = harness(false).await;
         let item = published(kind);
         h.round_trip(&item).await;
-        assert_eq!(h.decrypt.calls("prepare_recipient_v2"), 1, "{kind:?}");
-        assert_eq!(h.decrypt.calls("open_viewer_session_v2"), 1, "{kind:?}");
+        assert_eq!(
+            h.decrypt.calls("prepare_stateless_recipient_v2"),
+            1,
+            "{kind:?}"
+        );
+        assert_eq!(
+            h.decrypt.calls("open_stateless_viewer_session_v2"),
+            1,
+            "{kind:?}"
+        );
         let reads = h.decrypt.calls("read_viewer_media_part_sealed")
             + h.decrypt.calls("read_viewer_object_chunk_sealed");
         assert_eq!(reads, item.parts.len(), "{kind:?}");
@@ -1165,8 +1195,10 @@ async fn session_open_with_a_substituted_delivery_key_is_refused() {
     let item = published(PoolSessionContentKindV1::Object);
     h.source.publish(&item);
     let (prepared, _) = h.prepare(&item).await;
-    // The prepare staged the item (J4-F1); the refused open reads nothing.
-    let reads = h.source.reads().len();
+    assert!(
+        h.source.reads().is_empty(),
+        "prepare leaves content unstaged"
+    );
     // The wallet signed `DELIVERY_SEED`'s key; the open carries another.
     let (fields, operation_hash) = h.open_fields(
         &item,
@@ -1179,9 +1211,360 @@ async fn session_open_with_a_substituted_delivery_key_is_refused() {
         h.code(OP_CUSTODY_POOL_SESSION_OPEN, fields).await,
         PoolSessionRefusal::BindingMismatch.code()
     );
-    assert_eq!(h.decrypt.calls("open_viewer_session_v2"), 0);
+    assert_eq!(h.decrypt.calls("open_stateless_viewer_session_v2"), 0);
     // Nothing was fetched for the refused open.
-    assert_eq!(h.source.reads().len(), reads);
+    assert!(h.source.reads().is_empty());
+}
+
+#[tokio::test]
+async fn session_open_rejects_a_continuation_for_a_different_request() {
+    let h = harness(false).await;
+    let item = published(PoolSessionContentKindV1::Object);
+    h.source.publish(&item);
+    let (first, _) = h.prepare(&item).await;
+    let (second, _) = h.prepare(&item).await;
+    let (mut fields, _) = h.open_fields(&item, &first, delivery_public_key(DELIVERY_SEED));
+    fields["continuation_b64"] = json!(second.continuation_b64);
+    h.at(OPEN_AT);
+    assert_eq!(
+        h.code(OP_CUSTODY_POOL_SESSION_OPEN, fields).await,
+        INVALID_REQUEST
+    );
+    assert!(h.source.reads().is_empty());
+    assert_eq!(h.decrypt.calls("open_stateless_viewer_session_v2"), 0);
+}
+
+#[tokio::test]
+async fn long_media_v1_prepare_seals_a_bounded_continuation() {
+    use elastos_protected_content_provider_contracts::{
+        MAX_CENC_FMP4_MEDIA_IDENTITY_BYTES_V1, MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1,
+    };
+    use elastos_protected_content_runtime::{
+        decode_pool_session_continuation, MAX_POOL_SESSION_CONTINUATION_BYTES,
+    };
+
+    /// Matches `CARRIER_PROVIDER_REQUEST_MAX_BYTES` in `carrier.rs`.
+    const CARRIER_PROVIDER_REQUEST_MAX_BYTES: u64 = 1024 * 1024;
+    /// Matches `CARRIER_PEER_REQUEST_MAX_BYTES` in `carrier.rs`.
+    const CARRIER_PEER_REQUEST_MAX_BYTES: u64 = CARRIER_PROVIDER_REQUEST_MAX_BYTES + 64 * 1024;
+
+    const SEGMENT_COUNT: usize = 300;
+
+    let h = harness(false).await;
+    let item = media_v1_item_with_segment_count(0x77, SEGMENT_COUNT);
+    let identity_canonical = identity_bytes(&item.identity);
+    assert!(
+        identity_canonical.len() <= MAX_CENC_FMP4_MEDIA_IDENTITY_BYTES_V1,
+        "v1 media identity must stay within its contract cap; got {} bytes",
+        identity_canonical.len()
+    );
+    assert!(
+        identity_canonical.len() > 8 * 1024,
+        "fixture must exercise a large variable-width identity"
+    );
+
+    // Embedding the full prepare JSON (including base64 identity) at 300 segments
+    // exceeds the 32 KiB continuation cap; sealing the claims digest stays bounded.
+    let full_prepare_plaintext = serde_json::to_vec(&json!({
+        "session_id": hex::encode([0x77u8; 16]),
+        "handle": b64(&[0u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1]),
+        "recipient_public_key_b64": b64(&[0x11u8; 32]),
+        "prepare": item.prepare_fields(),
+    }))
+    .unwrap();
+    assert!(
+        full_prepare_plaintext.len() + 12 + 16 > MAX_POOL_SESSION_CONTINUATION_BYTES,
+        "uncompacted continuation overflows at {} segments; got {} plaintext bytes",
+        SEGMENT_COUNT,
+        full_prepare_plaintext.len()
+    );
+
+    h.source.publish(&item);
+    let (prepared, _) = h.prepare(&item).await;
+    let continuation =
+        decode_pool_session_continuation(&prepared.continuation_b64).expect("continuation decodes");
+    assert!(
+        !continuation.is_empty() && continuation.len() <= MAX_POOL_SESSION_CONTINUATION_BYTES,
+        "continuation must stay within the 32 KiB wire cap; got {} bytes",
+        continuation.len()
+    );
+
+    let (open_fields, _) = h.open_fields(&item, &prepared, delivery_public_key(DELIVERY_SEED));
+    let mut wire_request = open_fields.clone();
+    wire_request["op"] = json!(OP_CUSTODY_POOL_SESSION_OPEN);
+    let custody_request_bytes = serde_json::to_vec(&wire_request).unwrap();
+    assert!(
+        custody_request_bytes.len() as u64 <= CARRIER_PROVIDER_REQUEST_MAX_BYTES,
+        "session.open.v2 body must fit the Carrier provider request bound; got {} bytes",
+        custody_request_bytes.len()
+    );
+    let provider_invoke_line = serde_json::to_vec(&json!({
+        "op": "provider_invoke",
+        "source": RUNTIME_PROVIDER_ID,
+        "target": TARGET_CUSTODY_POOL,
+        "operation": OP_CUSTODY_POOL_SESSION_OPEN,
+        "transfer": "json",
+        "range": Value::Null,
+        "progress": Value::Null,
+        "request": wire_request,
+    }))
+    .unwrap();
+    assert!(
+        (provider_invoke_line.len() as u64) < CARRIER_PEER_REQUEST_MAX_BYTES,
+        "Carrier peer line must fit its envelope bound; got {} bytes",
+        provider_invoke_line.len()
+    );
+
+    // prepare attestation, open binding, decrypt release, and read guards.
+    h.round_trip(&item).await;
+}
+
+#[tokio::test]
+async fn session_open_requires_prepare_claims_in_the_request() {
+    let h = harness(false).await;
+    let item = published(PoolSessionContentKindV1::Object);
+    h.source.publish(&item);
+    let (prepared, _) = h.prepare(&item).await;
+    let (mut fields, _) = h.open_fields(&item, &prepared, delivery_public_key(DELIVERY_SEED));
+    fields.as_object_mut().unwrap().remove("prepare");
+    h.at(OPEN_AT);
+    assert_eq!(
+        h.code(OP_CUSTODY_POOL_SESSION_OPEN, fields).await,
+        INVALID_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn session_open_rejects_tampered_prepare_claims() {
+    let h = harness(false).await;
+    let item = published(PoolSessionContentKindV1::Object);
+    h.source.publish(&item);
+    let (prepared, _) = h.prepare(&item).await;
+    let (mut fields, _) = h.open_fields(&item, &prepared, delivery_public_key(DELIVERY_SEED));
+    fields["prepare"]["expires_at"] = json!(PREPARE_EXPIRES_AT + 1);
+    h.at(OPEN_AT);
+    assert_eq!(
+        h.code(OP_CUSTODY_POOL_SESSION_OPEN, fields).await,
+        INVALID_REQUEST
+    );
+    assert_eq!(h.decrypt.calls("open_stateless_viewer_session_v2"), 0);
+    assert!(h.source.reads().is_empty());
+}
+
+#[tokio::test]
+async fn session_continuation_is_bound_to_the_authenticated_endpoint() {
+    let h = harness(false).await;
+    let item = published(PoolSessionContentKindV1::Object);
+    h.source.publish(&item);
+    let (prepared, _) = h.prepare(&item).await;
+    let (fields, _) = h.open_fields(&item, &prepared, delivery_public_key(DELIVERY_SEED));
+    let other_endpoint = iroh::SecretKey::from_bytes(&[BUYER_ENDPOINT_SEED + 1; 32]).public();
+    h.at(OPEN_AT);
+    let reply = h
+        .carrier_from(OP_CUSTODY_POOL_SESSION_OPEN, fields, other_endpoint)
+        .await;
+    assert_eq!(reply["result"]["code"], INVALID_REQUEST, "{reply}");
+    assert!(h.source.reads().is_empty());
+}
+
+#[tokio::test]
+async fn prepare_v2_is_rate_limited_per_endpoint_and_per_node() {
+    let h = harness(false).await;
+    let item = published(PoolSessionContentKindV1::Object);
+    h.at(PREPARE_AT);
+    for _ in 0..CUSTODY_NODE_SETTINGS.prepares_per_endpoint_per_minute {
+        let reply = h
+            .call(OP_CUSTODY_POOL_SESSION_PREPARE, item.prepare_fields())
+            .await;
+        assert_eq!(reply["status"], "ok", "{reply}");
+    }
+    let refused = h
+        .code(OP_CUSTODY_POOL_SESSION_PREPARE, item.prepare_fields())
+        .await;
+    assert_eq!(refused, RATE_LIMITED_CODE);
+
+    let other_endpoint = iroh::SecretKey::from_bytes(&[BUYER_ENDPOINT_SEED + 1; 32]).public();
+    let other_reply = h
+        .carrier_from(
+            OP_CUSTODY_POOL_SESSION_PREPARE,
+            item.prepare_fields(),
+            other_endpoint,
+        )
+        .await;
+    assert_eq!(other_reply["result"]["status"], "ok", "{other_reply}");
+
+    h.at(PREPARE_AT + crate::custody_release_limits::CUSTODY_RELEASE_WINDOW_SECS);
+    let recovered = h
+        .call(OP_CUSTODY_POOL_SESSION_PREPARE, item.prepare_fields())
+        .await;
+    assert_eq!(recovered["status"], "ok", "{recovered}");
+    drop(h);
+
+    // Aggregate node-wide prepare budget stops distributed callers together.
+    let dir = safe_ancestor_tempdir();
+    let data_dir = dir.path().to_path_buf();
+    let decrypt = FakeDecrypt::default();
+    let ready = Arc::new(AtomicBool::new(true));
+    let descriptor = pool_descriptor_with(
+        &pool_bundle(xwing, NOW),
+        1,
+        ServePolicyV1::DEFAULT,
+        None,
+        runtime_issuer(BUYER_RUNTIME_SEED),
+        NOW,
+    )
+    .verify(NOW)
+    .unwrap();
+    let server = PoolSessionServer::new(
+        FakePolicy {
+            descriptor,
+            ready: ready.clone(),
+        },
+        decrypt,
+        ContentPlanePoolContentPort::new(FakeSource::default(), data_dir.clone()),
+        FakeAttest,
+    );
+    let node_limited = CustodyPoolServiceProvider::new(server, data_dir, ready, None)
+        .with_prepare_limiter(PoolPrepareLimiter::new(
+            crate::custody_release_limits::CustodyNodeSettingsV1 {
+                prepares_per_endpoint_per_minute: 5,
+                prepares_per_node_per_minute: 3,
+                ..CUSTODY_NODE_SETTINGS
+            },
+        ))
+        .with_clock(Arc::new(|| PREPARE_AT));
+    let peer_dir = safe_ancestor_tempdir();
+    std::fs::write(
+        peer_dir.path().join("config.toml"),
+        "protected_content = true\n",
+    )
+    .unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register_runtime_provider_target(TARGET_CUSTODY_POOL, Arc::new(node_limited))
+        .await
+        .unwrap();
+    let call_from = |seed: u8| {
+        let mut fields = item.prepare_fields();
+        fields["op"] = json!(OP_CUSTODY_POOL_SESSION_PREPARE);
+        fields["_runtime_invocation"] = carrier_envelope(OP_CUSTODY_POOL_SESSION_PREPARE);
+        let invoke = json!({
+            "source": RUNTIME_PROVIDER_ID,
+            "target": TARGET_CUSTODY_POOL,
+            "operation": OP_CUSTODY_POOL_SESSION_PREPARE,
+            "transfer": "json",
+            "request": fields,
+        });
+        let endpoint = iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        let registry = Arc::clone(&registry);
+        let peer_path = peer_dir.path().to_path_buf();
+        async move {
+            carrier_provider_invoke_registry(
+                &registry,
+                &invoke,
+                &endpoint,
+                CarrierProviderCaller::Peer {
+                    data_dir: &peer_path,
+                    network: None,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    for seed in 1..=3 {
+        assert_eq!(call_from(seed).await["result"]["status"], "ok");
+    }
+    let denied = call_from(4).await;
+    assert_eq!(denied["result"]["status"], "error", "{denied}");
+    assert_eq!(denied["result"]["code"], RATE_LIMITED_CODE, "{denied}");
+}
+
+#[test]
+fn continuation_keys_rotate_and_purge_expired_epochs() {
+    let ring = super::continuation::ContinuationKeyRing::default();
+    let item = published(PoolSessionContentKindV1::Object);
+    let fields = item.prepare_fields();
+    let source = PoolSessionSource {
+        local: false,
+        endpoint_did: crate::crypto::encode_did_key(
+            &signing_key(BUYER_ENDPOINT_SEED).verifying_key(),
+        )
+        .unwrap(),
+    };
+    let recipient_public_key = RecipientPublicKeyBytesV1::new(xwing(0x21)).unwrap();
+    let statement = PoolRecipientAttestationStatementV2::new(
+        pool_did(),
+        pool_bundle(xwing, NOW).epoch_identity().unwrap(),
+        node_public_key(SERVER_NODE),
+        item.binding(),
+        RightsActionV1::View,
+        recipient_public_key,
+        recipient_public_key
+            .key_identity(CUSTODY_X_WING_AES256GCM_SUITE_ID_V1)
+            .unwrap(),
+        runtime_issuer(BUYER_RUNTIME_SEED),
+        PREPARE_AT,
+        PREPARE_EXPIRES_AT,
+        elastos_protected_content_contracts::PoolTrustModeV1::WciOperated,
+        Vec::new(),
+    )
+    .unwrap();
+    let sig = signing_key(SERVER_NODE)
+        .sign(&statement.canonical_bytes().unwrap())
+        .to_bytes();
+    let prepared = PoolSessionPreparedV1 {
+        session_id: [0x12; 16],
+        recipient_public_key,
+        attestation: SignedPoolRecipientAttestationV2::new(statement, sig.to_vec()).unwrap(),
+    };
+
+    let epoch0 = 100u64;
+    let token0 = b64(&ring
+        .seal(&source, &fields, &prepared, [0x34; 32], epoch0)
+        .unwrap());
+    assert_eq!(ring.active_epoch_count(epoch0), 1);
+    assert_eq!(
+        ring.unseal(&source, &token0, epoch0).unwrap().session_id,
+        [0x12; 16]
+    );
+
+    let epoch1 = epoch0 + super::continuation::CONTINUATION_EPOCH_SECS;
+    assert_eq!(
+        ring.unseal(&source, &token0, epoch1).unwrap().session_id,
+        [0x12; 16]
+    );
+    let token1 = b64(&ring
+        .seal(&source, &fields, &prepared, [0x35; 32], epoch1)
+        .unwrap());
+    assert_eq!(ring.active_epoch_count(epoch1), 2);
+
+    let epoch2 = epoch1 + super::continuation::CONTINUATION_EPOCH_SECS;
+    assert_eq!(ring.unseal(&source, &token0, epoch2), Err(INVALID_REQUEST));
+    assert_eq!(ring.active_epoch_count(epoch2), 1);
+    assert_eq!(
+        ring.unseal(&source, &token1, epoch2).unwrap().session_id,
+        [0x12; 16]
+    );
+    let token2 = b64(&ring
+        .seal(&source, &fields, &prepared, [0x36; 32], epoch2)
+        .unwrap());
+    assert_eq!(ring.active_epoch_count(epoch2), 2);
+
+    // Stepping the clock back purges future epoch keys rather than keeping them resident.
+    assert_eq!(ring.unseal(&source, &token2, epoch0), Err(INVALID_REQUEST));
+    assert_eq!(ring.active_epoch_count(epoch0), 0);
+    assert_eq!(ring.unseal(&source, &token2, epoch2), Err(INVALID_REQUEST));
+}
+
+#[tokio::test]
+async fn pool_seal_ops_return_not_eligible_sealer() {
+    let h = harness(true).await;
+    assert_eq!(
+        h.code(crate::custody_surface::OP_CUSTODY_POOL_SEAL_OPEN, json!({}))
+            .await,
+        "not_eligible_sealer"
+    );
 }
 
 #[tokio::test]
@@ -1194,6 +1577,7 @@ async fn buyer_sees_no_key_material() {
         let mut expected: Vec<Vec<&str>> = vec![
             vec![
                 "attestation_b64",
+                "continuation_b64",
                 "recipient_public_key_b64",
                 "session_id_hex",
             ],

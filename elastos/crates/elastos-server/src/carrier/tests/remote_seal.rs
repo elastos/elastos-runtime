@@ -540,30 +540,18 @@ fn verify_remote_share_provisioning(
             retry.signed_provisioning.statement().provisioning_id()
         );
         assert_ne!(first.signed_provisioning, retry.signed_provisioning);
-        let first = loaded
-            .provision_remote_share(pool_did(), &first.to_json_vec().unwrap(), NOW)
-            .unwrap();
-        assert!(!first.already_stored());
-        let replay = loaded
-            .provision_remote_share(pool_did(), &retry.to_json_vec().unwrap(), later)
-            .unwrap();
-        assert!(replay.already_stored());
-        assert_eq!(first.provisioned(), replay.provisioned());
+        assert!(matches!(
+            loaded.provision_remote_share(pool_did(), &first.to_json_vec().unwrap(), NOW),
+            Err(custody_provider::RemoteShareWriteError::Refused)
+        ));
+        assert!(matches!(
+            loaded.provision_remote_share(pool_did(), &retry.to_json_vec().unwrap(), later),
+            Err(custody_provider::RemoteShareWriteError::Refused)
+        ));
         let store = NodeLocalShareStoreV1::new(
             recipient,
             data_root.join(custody_provider::NODE_SHARE_STORE_DIR),
         );
-        let stored = store
-            .load_node_share(
-                &identity,
-                loaded.expected_runtime_issuer,
-                &loaded.node_custody_secret,
-            )
-            .unwrap();
-        assert_eq!(stored, *first.provisioned());
-        assert_eq!(
-            stored.node_share().bound_content_access_id(),
-            Some(request.statement().content_access_id)
-        );
+        assert_eq!(store.count().unwrap(), 0);
     }
 }

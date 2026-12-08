@@ -32,6 +32,8 @@ use crate::wire::{
     MAX_SIGNED_RUNTIME_RELEASE_OPERATION_BYTES_V2, MAX_SIGNED_TERMINAL_RECEIPT_BYTES_V1,
 };
 
+mod pool_v2;
+
 pub const DECRYPT_PROVIDER_REQUEST_SCHEMA_V1: &str =
     "elastos.protected-content.decrypt-provider.request/v1";
 pub const DECRYPT_PROVIDER_RESPONSE_SCHEMA_V1: &str =
@@ -352,6 +354,8 @@ enum DecryptProviderRequestKindV1 {
     },
     PrepareRecipientV2 {
         schema: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stateless: bool,
         protected_content_binding: BindingBlobV1,
         audit_request_id: [u8; 32],
         action: u8,
@@ -360,6 +364,8 @@ enum DecryptProviderRequestKindV1 {
     },
     OpenViewerSessionV2 {
         schema: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stateless: bool,
         prepared_recipient_handle: OpaqueHandleV1,
         signed_runtime_release_operation: SignedRuntimeReleaseOperationV2BlobV1,
         delivery_public_key: Vec<u8>,
@@ -640,73 +646,6 @@ impl DecryptProviderRequestV1 {
                 DecryptProviderRequestOpV1::ReadViewerObjectChunkSealed
             }
         }
-    }
-
-    /// Plan B T3.1: a recipient for a V2 pool release. The request declares
-    /// the Runtime issuer whose release it awaits; the prepare lives until
-    /// `expires_at`, at most a recipient authorization's lifetime.
-    pub fn new_prepare_recipient_v2(
-        protected_content_binding: &ProtectedContentBindingV1,
-        audit_request_id: RuntimeReleaseAuditIdV1,
-        action: RightsActionV1,
-        runtime_operation_issuer: RuntimeOperationIssuerKeyV1,
-        expires_at: u64,
-    ) -> Result<Self, ContractError> {
-        let value = Self(DecryptProviderRequestKindV1::PrepareRecipientV2 {
-            schema: DECRYPT_PROVIDER_REQUEST_SCHEMA_V1.to_string(),
-            protected_content_binding: CanonicalBlob::from_contract(protected_content_binding)?,
-            audit_request_id: *audit_request_id.digest().as_bytes(),
-            action: action as u8,
-            runtime_operation_issuer: *runtime_operation_issuer.as_bytes(),
-            expires_at,
-        });
-        value.validate_structure()?;
-        Ok(value)
-    }
-
-    /// Plan B T3.1: opens a session over a V2 pool release. The provider
-    /// seals every part of it to `delivery_public_key`, whose identity the
-    /// wallet signed in the operation.
-    pub fn new_open_pool_viewer_session(
-        prepared_recipient_handle: [u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1],
-        signed_runtime_release_operation: &SignedRuntimeReleaseOperationV2,
-        delivery_public_key: &DeliveryPublicKeyBytesV1,
-        content_key_commitment: Digest32,
-        content: DecryptViewerContentV1<'_>,
-        signed_node_contributions: &[SignedNodeContributionV1],
-        signed_terminal_receipt: &SignedTerminalReceiptV1,
-    ) -> Result<Self, ContractError> {
-        let contributions = signed_node_contributions
-            .iter()
-            .map(CanonicalBlob::from_contract)
-            .collect::<Result<Vec<SignedNodeContributionBlobV1>, _>>()?;
-        let (
-            media_identity,
-            protected_init_segment,
-            object_identity,
-            framed_header,
-            media_identity_v2,
-            protected_init_segments,
-        ) = open_content_blobs(content)?;
-        let value = Self(DecryptProviderRequestKindV1::OpenViewerSessionV2 {
-            schema: DECRYPT_PROVIDER_REQUEST_SCHEMA_V1.to_string(),
-            prepared_recipient_handle: OpaqueHandleV1::new(prepared_recipient_handle)?,
-            signed_runtime_release_operation: CanonicalBlob::from_contract(
-                signed_runtime_release_operation,
-            )?,
-            delivery_public_key: delivery_public_key.as_bytes().to_vec(),
-            content_key_commitment: *content_key_commitment.as_bytes(),
-            media_identity,
-            protected_init_segment,
-            object_identity,
-            framed_header,
-            media_identity_v2,
-            protected_init_segments,
-            signed_node_contributions: CanonicalBlobList::new(contributions)?,
-            signed_terminal_receipt: CanonicalBlob::from_contract(signed_terminal_receipt)?,
-        });
-        value.validate_structure()?;
-        Ok(value)
     }
 
     /// Plan B T3.1: one media part of a V2 session, answered sealed.
@@ -1525,6 +1464,7 @@ impl DecryptProviderRequestV1 {
     ) -> Result<ValidatedDecryptProviderRequestV1, ContractError> {
         match self.0 {
             DecryptProviderRequestKindV1::PrepareRecipientV2 {
+                stateless,
                 protected_content_binding,
                 audit_request_id,
                 action,
@@ -1539,6 +1479,7 @@ impl DecryptProviderRequestV1 {
                 }
                 Ok(ValidatedDecryptProviderRequestV1(
                     ValidatedDecryptProviderRequestKindV1::PrepareRecipientV2 {
+                        stateless,
                         protected_content_binding: Box::new(protected_content_binding.decode()?),
                         audit_request_id: RuntimeReleaseAuditIdV1::new(Digest32::new(
                             audit_request_id,
@@ -1552,6 +1493,7 @@ impl DecryptProviderRequestV1 {
                 ))
             }
             DecryptProviderRequestKindV1::OpenViewerSessionV2 {
+                stateless,
                 prepared_recipient_handle,
                 signed_runtime_release_operation,
                 delivery_public_key,
@@ -1641,6 +1583,7 @@ impl DecryptProviderRequestV1 {
                     .map_err(|_| ContractError::InvalidField("signed_terminal_receipt"))?;
                 Ok(ValidatedDecryptProviderRequestV1(
                     ValidatedDecryptProviderRequestKindV1::OpenViewerSessionV2 {
+                        stateless,
                         prepared_recipient_handle,
                         authenticated_runtime_release_operation: Box::new(operation),
                         delivery_public_key: Box::new(delivery_public_key),
@@ -1761,6 +1704,7 @@ enum ValidatedDecryptProviderRequestKindV1 {
         framed_chunk: ObjectFramedChunkBlobV1,
     },
     PrepareRecipientV2 {
+        stateless: bool,
         protected_content_binding: Box<ProtectedContentBindingV1>,
         audit_request_id: RuntimeReleaseAuditIdV1,
         action: RightsActionV1,
@@ -1768,6 +1712,7 @@ enum ValidatedDecryptProviderRequestKindV1 {
         expires_at: u64,
     },
     OpenViewerSessionV2 {
+        stateless: bool,
         prepared_recipient_handle: OpaqueHandleV1,
         authenticated_runtime_release_operation: Box<AuthenticatedRuntimeReleaseOperationV2>,
         delivery_public_key: Box<DeliveryPublicKeyBytesV1>,
@@ -1963,6 +1908,20 @@ impl ValidatedDecryptProviderRequestV1 {
             }
             _ => Err(ContractError::InvalidField("expires_at")),
         }
+    }
+
+    /// Only validated V2 pool prepare and open can request stateless handling.
+    pub fn is_stateless(&self) -> bool {
+        matches!(
+            self.0,
+            ValidatedDecryptProviderRequestKindV1::PrepareRecipientV2 {
+                stateless: true,
+                ..
+            } | ValidatedDecryptProviderRequestKindV1::OpenViewerSessionV2 {
+                stateless: true,
+                ..
+            }
+        )
     }
 
     pub fn prepared_recipient_handle(
@@ -4071,6 +4030,29 @@ mod tests {
         );
         assert_eq!(validated.runtime_operation_issuer().unwrap(), declared);
         assert_eq!(validated.expires_at().unwrap(), now + 200);
+        assert!(!validated.is_stateless());
+        assert!(serde_json::from_slice::<serde_json::Value>(&bytes)
+            .unwrap()
+            .get("stateless")
+            .is_none());
+        let stateless = DecryptProviderRequestV1::new_prepare_stateless_recipient_v2(
+            &binding,
+            audit,
+            RightsActionV1::View,
+            declared,
+            now + 200,
+        )
+        .unwrap()
+        .to_json_vec()
+        .unwrap();
+        let validated =
+            ValidatedDecryptProviderRequestV1::decode_and_validate_declared_at(&stateless, now)
+                .unwrap();
+        assert!(validated.is_stateless());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stateless).unwrap()["stateless"],
+            true
+        );
         // The declared entry refuses a V1 op.
         let v1 = DecryptProviderRequestV1::new_prepare_recipient(
             &binding,

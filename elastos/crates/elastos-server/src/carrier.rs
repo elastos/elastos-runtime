@@ -64,6 +64,15 @@ const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 mod file_transfer;
 mod mint_replica;
 pub(crate) use mint_replica::MintReplicaScope;
+mod pool_wire;
+use pool_wire::carrier_answer_read_error;
+#[cfg(test)]
+use pool_wire::CARRIER_PROVIDER_DECISION_CODES;
+pub(crate) use pool_wire::{
+    carrier_provider_invoke_result, CarrierProviderDecision, CarrierTransportFailure,
+    CARRIER_CONTENT_NOT_FOUND, CARRIER_CONTENT_TOO_LARGE, CARRIER_PEER_REFUSED,
+    PEER_ROUTE_IN_TRANSIT,
+};
 #[path = "carrier_relay.rs"]
 mod relay;
 pub(crate) use file_transfer::fetch_file_from_trusted_source_to_bound;
@@ -9324,11 +9333,13 @@ impl CarrierProviderInvoker {
                 "Carrier loopback provider invocation failed: {err}"
             ))
         })?;
-        carrier_provider_invoke_result(response).map_err(|err| {
-            ProviderError::Provider(format!(
-                "Carrier loopback provider invocation failed: {err}"
-            ))
-        })
+        carrier_provider_invoke_result(&invocation.target, &invocation.op, response).map_err(
+            |err| {
+                ProviderError::Provider(format!(
+                    "Carrier loopback provider invocation failed: {err}"
+                ))
+            },
+        )
     }
 }
 
@@ -9873,107 +9884,6 @@ fn carrier_provider_invoke_message(
     })
 }
 
-/// A destination Runtime's decision, carried as one fixed token. The
-/// destination chose the token from a bounded set, so passing it through
-/// leaks no path, address or backend text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CarrierProviderDecision {
-    pub code: &'static str,
-}
-
-/// A peer refused a Content operation for this caller (not admitted, or the
-/// CID is not shared here).
-pub(crate) const CARRIER_PEER_REFUSED: &str = "unauthorized_provider_peer";
-/// The holder's whole-content read passed the requested bound.
-pub(crate) const CARRIER_CONTENT_TOO_LARGE: &str = "content_too_large";
-/// The holder holds the folder and it has no file at the asked path.
-pub(crate) const CARRIER_CONTENT_NOT_FOUND: &str = "content_not_found";
-/// A peer-DID call whose stream broke in transit, after the connect.
-pub(crate) const PEER_ROUTE_IN_TRANSIT: &str = "in_transit";
-
-const CARRIER_PROVIDER_DECISION_CODES: [&str; 11] = [
-    "denied",
-    "rate_limited",
-    "offer_unavailable",
-    "provider_failure",
-    "invalid_provider_invocation",
-    "unauthorized_provider_target",
-    CARRIER_PEER_REFUSED,
-    "provider_registry_unavailable",
-    CARRIER_CONTENT_TOO_LARGE,
-    CARRIER_CONTENT_NOT_FOUND,
-    crate::api::gateway::MODEL_AUTHORITY_TIMEOUT_CODE,
-];
-
-impl CarrierProviderDecision {
-    fn from_response(response: &serde_json::Value) -> Option<Self> {
-        let code = response.get("code").and_then(serde_json::Value::as_str)?;
-        CARRIER_PROVIDER_DECISION_CODES
-            .iter()
-            .find(|known| **known == code)
-            .map(|known| Self { code: known })
-    }
-}
-
-impl std::fmt::Display for CarrierProviderDecision {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.code)
-    }
-}
-
-/// Marks a Carrier stream that could not be opened, written or read to its
-/// end: a failure in transit, not an answer from the peer.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CarrierTransportFailure;
-
-impl std::fmt::Display for CarrierTransportFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Carrier stream failed in transit")
-    }
-}
-
-/// A failed read of a Carrier answer is in transit only when the stream broke
-/// (reset, lost connection, early end); an answer that is not valid UTF-8 or
-/// otherwise unreadable is the peer's bad answer and stays permanent.
-fn carrier_answer_read_error(error: std::io::Error) -> anyhow::Error {
-    use std::io::ErrorKind;
-    let broke = matches!(
-        error.kind(),
-        ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::NotConnected
-            | ErrorKind::BrokenPipe
-            | ErrorKind::UnexpectedEof
-            | ErrorKind::TimedOut
-    );
-    let error = anyhow::Error::new(error);
-    if broke {
-        error.context(CarrierTransportFailure)
-    } else {
-        error
-    }
-}
-
-impl std::error::Error for CarrierProviderDecision {}
-
-fn carrier_provider_invoke_result(response: serde_json::Value) -> Result<serde_json::Value> {
-    if response.get("ok").and_then(|value| value.as_bool()) == Some(true) {
-        return Ok(response
-            .get("result")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null));
-    }
-    let message = response
-        .get("error")
-        .and_then(|value| value.as_str())
-        .unwrap_or("Carrier provider invocation failed")
-        .to_string();
-    match CarrierProviderDecision::from_response(&response) {
-        Some(decision) => Err(anyhow::Error::new(decision).context(message)),
-        None => anyhow::bail!(message),
-    }
-}
-
 impl CarrierClient {
     /// Connects to a peer through an existing long-lived endpoint.
     ///
@@ -10387,7 +10297,7 @@ impl CarrierClient {
             );
         }
         let response: serde_json::Value = serde_json::from_str(line.trim())?;
-        let result = carrier_provider_invoke_result(response)?;
+        let result = carrier_provider_invoke_result(&invocation.target, &invocation.op, response)?;
         if let Some(relay) = request_used_relay {
             tracing::debug!(
                 target: "elastos_carrier_path",
@@ -10615,7 +10525,7 @@ pub(crate) mod tests {
         let decision = CarrierProviderDecision::from_response(&response)
             .expect("authority_timeout is a bounded Carrier decision");
         assert_eq!(decision.code, "authority_timeout");
-        let err = carrier_provider_invoke_result(response).unwrap_err();
+        let err = carrier_provider_invoke_result("", "", response).unwrap_err();
         assert_eq!(
             carrier_provider_public_invoke_error(0, &err),
             "ticket[0] authority_timeout"
@@ -11869,21 +11779,29 @@ pub(crate) mod tests {
         assert!(!invoke.contains("10.0.0.8"));
         assert!(!invoke.contains("root cause"));
 
-        let decision = carrier_provider_invoke_result(serde_json::json!({
-            "ok": false,
-            "code": "denied",
-            "error": "model grant is not active for /Users/owner/private",
-        }))
+        let decision = carrier_provider_invoke_result(
+            "",
+            "",
+            serde_json::json!({
+                "ok": false,
+                "code": "denied",
+                "error": "model grant is not active for /Users/owner/private",
+            }),
+        )
         .unwrap_err();
         let public = carrier_provider_public_invoke_error(0, &decision);
         assert_eq!(public, "ticket[0] denied");
         assert!(!public.contains("/Users/owner"));
 
-        let unknown_code = carrier_provider_invoke_result(serde_json::json!({
-            "ok": false,
-            "code": "backend_exploded_at_/tmp/x",
-            "error": "boom",
-        }))
+        let unknown_code = carrier_provider_invoke_result(
+            "",
+            "",
+            serde_json::json!({
+                "ok": false,
+                "code": "backend_exploded_at_/tmp/x",
+                "error": "boom",
+            }),
+        )
         .unwrap_err();
         assert_eq!(
             carrier_provider_public_invoke_error(1, &unknown_code),
@@ -11912,7 +11830,7 @@ pub(crate) mod tests {
             !holder_answer.to_string().contains("kubo"),
             "the token carries no backend text: {holder_answer}"
         );
-        let error = carrier_provider_invoke_result(holder_answer).unwrap_err();
+        let error = carrier_provider_invoke_result("", "", holder_answer).unwrap_err();
         let public = carrier_provider_public_invoke_error(0, &error);
         assert!(
             public.contains("not_found"),
@@ -11942,7 +11860,7 @@ pub(crate) mod tests {
             "code": "a_token_this_reader_does_not_know",
             "error": "words",
         });
-        let error = carrier_provider_invoke_result(answer).unwrap_err();
+        let error = carrier_provider_invoke_result("", "", answer).unwrap_err();
         let public = carrier_provider_public_invoke_error(0, &error);
         assert_eq!(public, "ticket[0] invoke failed");
         assert!(!carrier_read_refused(&anyhow::Error::new(

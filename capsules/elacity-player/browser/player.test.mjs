@@ -30,6 +30,7 @@ import {
   readOpenProgress,
   renditionHasImageTrack,
   singleFlight,
+  terminalOpenDetail,
   waitingMessage,
 } from "./player.js";
 
@@ -146,6 +147,15 @@ test("the typed open state is read from the answer, never from its sentence", ()
     false,
     "an unknown stage carries no resume policy, so it is not resumable here",
   );
+  const poolUpgrade = readOpenProgress(
+    progressPayload({
+      stage: "pool_home_update_required",
+      resumable: false,
+      awaits_person: false,
+    }),
+  );
+  assert.equal(poolUpgrade.resumable, false);
+  assert.equal(terminalOpenDetail(poolUpgrade), "This pool's Home needs an update.");
 });
 
 test("the waiting sentence names where to go, and is this player's own wording", () => {
@@ -1769,6 +1779,41 @@ test("read_ahead_segments outside 1..65535 or not a whole number is refused, and
   }
   assert.throws(() => parseViewerOpenData(openData({ read_ahead_segments: 6, extra: 1 }), MINT));
   assert.throws(() => parseViewerOpenDataV2(openDataV2({ read_ahead_segments: 6, extra: 1 }), MINT));
+});
+
+test("a pool home upgrade ends playback with terminal copy and no auto-resume", async () => {
+  const world = harness({
+    replies: [
+      {
+        ok: false,
+        payload: {
+          status: "error",
+          code: "library_error",
+          message: "This is not ready yet. Trying again...",
+          detail: "This pool's Home needs an update.",
+          open_progress: {
+            schema: OPEN_PROGRESS_SCHEMA,
+            stage: "pool_home_update_required",
+            resumable: false,
+            awaits_person: false,
+          },
+        },
+      },
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      partReply("init"),
+    ],
+  });
+
+  await world.controller.startPlayback();
+
+  const state = world.controller.getState();
+  assert.equal(state.failed, true);
+  assert.equal(state.retryOffered, false);
+  assert.match(world.overlayText(), /needs an update/i);
+  assert.doesNotMatch(world.overlayText(), /Trying again/i);
+  assert.equal(world.pendingTimers(), 0);
+  await world.tick();
+  assert.equal(world.requests.length, 1, "no second open_viewer without Retry");
 });
 
 // OPEN-LOOP F2: once the Wallet signed, a pool refusal ends the open. The

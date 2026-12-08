@@ -120,6 +120,11 @@ impl NodeLocalStoredShareV1 {
         self.bound_content_access_id
     }
 
+    /// The `(chain_id, rights_contract)` origin a share is bound to, when present.
+    pub const fn bound_rights_origin(&self) -> Option<(u64, [u8; 20])> {
+        self.bound_rights_origin
+    }
+
     pub fn key_envelope_identity(&self) -> &KeyEnvelopeIdentityV1 {
         &self.key_envelope_identity
     }

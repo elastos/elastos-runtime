@@ -373,25 +373,16 @@ impl NodeLocalShareStoreV1 {
         node_custody_secret: &NodeCustodySecretKeyV1,
         now: u64,
     ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
-        let prepare = || {
-            if admission.descriptor.pool() != &expected_pool {
-                return Err(crate::CustodyError::BindingMismatch("remote_share_pool"));
-            }
-            let binding = remote_share_binding(admission, record, now)?;
-            let prepared = self.prepare_node_share(
+        let prepared = self
+            .prepare_remote_node_share(
                 record,
                 signed_provisioning,
-                binding.signing_issuer,
+                admission,
+                expected_pool,
                 node_custody_secret,
                 now,
-            )?;
-            let bytes = admission.canonical_bytes()?;
-            if bytes.len() > MAX_REMOTE_SHARE_ADMISSION_BYTES_V1 {
-                return Err(NodeLocalShareStoreErrorV1::Unavailable.into());
-            }
-            Ok(self.bind_pool_slot(prepared, binding, ShareAuthority::Remote(bytes)))
-        };
-        let prepared = prepare().map_err(NodeShareProvisionErrorV1::RefusedBeforeWrite)?;
+            )
+            .map_err(NodeShareProvisionErrorV1::RefusedBeforeWrite)?;
         self.commit_pool_share(prepared, node_custody_secret)
     }
 
@@ -400,13 +391,97 @@ impl NodeLocalShareStoreV1 {
         prepared: PreparedNodeShareV1,
         node_custody_secret: &NodeCustodySecretKeyV1,
     ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
+        let admits_new_entry = prepared.node_share.bound_rights_origin().is_some();
+        self.commit_pool_share_with_admission(prepared, node_custody_secret, admits_new_entry)
+    }
+
+    fn commit_pool_share_with_admission(
+        &self,
+        prepared: PreparedNodeShareV1,
+        node_custody_secret: &NodeCustodySecretKeyV1,
+        admits_new_entry: bool,
+    ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
         self.ensure_root_dir()
             .map_err(|error| NodeShareProvisionErrorV1::StoreUncertain(error.into()))?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path)
             .map_err(|error| NodeShareProvisionErrorV1::StoreUncertain(error.into()))?;
         self.cleanup_stale_temps()
             .map_err(|error| NodeShareProvisionErrorV1::StoreUncertain(error.into()))?;
-        self.write_once_pool_entry(prepared, node_custody_secret)
+        self.write_once_pool_entry(prepared, node_custody_secret, admits_new_entry)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_legacy_pool_share(
+        &self,
+        record: &CustodyNodeProvisioningRecordV1,
+        signed_provisioning: &SignedRuntimeCustodyProvisioningV1,
+        mint_share: &SignedPoolMintShareAnyV1,
+        node_custody_secret: &NodeCustodySecretKeyV1,
+        now: u64,
+    ) -> PoolProvisionedNodeShareV1 {
+        assert!(matches!(mint_share, SignedPoolMintShareAnyV1::V1(_)));
+        let prepared = self
+            .prepare_pool_node_share(
+                record,
+                signed_provisioning,
+                mint_share,
+                node_custody_secret,
+                now,
+            )
+            .unwrap();
+        self.commit_pool_share_with_admission(prepared, node_custody_secret, true)
+            .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_legacy_remote_share(
+        &self,
+        record: &CustodyNodeProvisioningRecordV1,
+        signed_provisioning: &SignedRuntimeCustodyProvisioningV1,
+        admission: &RemoteShareAdmissionV1,
+        expected_pool: PoolDidV1,
+        node_custody_secret: &NodeCustodySecretKeyV1,
+        now: u64,
+    ) -> PoolProvisionedNodeShareV1 {
+        let prepared = self
+            .prepare_remote_node_share(
+                record,
+                signed_provisioning,
+                admission,
+                expected_pool,
+                node_custody_secret,
+                now,
+            )
+            .unwrap();
+        self.commit_pool_share_with_admission(prepared, node_custody_secret, true)
+            .unwrap()
+    }
+
+    fn prepare_remote_node_share(
+        &self,
+        record: &CustodyNodeProvisioningRecordV1,
+        signed_provisioning: &SignedRuntimeCustodyProvisioningV1,
+        admission: &RemoteShareAdmissionV1,
+        expected_pool: PoolDidV1,
+        node_custody_secret: &NodeCustodySecretKeyV1,
+        now: u64,
+    ) -> Result<PreparedNodeShareV1, crate::CustodyError> {
+        if admission.descriptor.pool() != &expected_pool {
+            return Err(crate::CustodyError::BindingMismatch("remote_share_pool"));
+        }
+        let binding = remote_share_binding(admission, record, now)?;
+        let prepared = self.prepare_node_share(
+            record,
+            signed_provisioning,
+            binding.signing_issuer,
+            node_custody_secret,
+            now,
+        )?;
+        let bytes = admission.canonical_bytes()?;
+        if bytes.len() > MAX_REMOTE_SHARE_ADMISSION_BYTES_V1 {
+            return Err(NodeLocalShareStoreErrorV1::Unavailable.into());
+        }
+        Ok(self.bind_pool_slot(prepared, binding, ShareAuthority::Remote(bytes)))
     }
 
     fn prepare_pool_node_share(
@@ -464,6 +539,7 @@ impl NodeLocalShareStoreV1 {
         &self,
         prepared: PreparedNodeShareV1,
         node_custody_secret: &NodeCustodySecretKeyV1,
+        admits_new_entry: bool,
     ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
         let PreparedNodeShareV1 {
             entry,
@@ -503,6 +579,7 @@ impl NodeLocalShareStoreV1 {
                 .map_err(uncertain)?;
                 if stored.node_share().bound_content_access_id()
                     != node_share.bound_content_access_id()
+                    || stored.receipt().provisioning_id() != receipt.provisioning_id()
                     || existing.record_bytes != entry.record_bytes
                 {
                     return Err(refused(NodeLocalShareStoreErrorV1::Conflict.into()));
@@ -516,6 +593,11 @@ impl NodeLocalShareStoreV1 {
             Err(_) => {
                 return Err(uncertain(NodeLocalShareStoreErrorV1::Unavailable.into()));
             }
+        }
+        // New slots require a bound rights origin (chain id and rights contract);
+        // an existing slot may still answer an exact retry above.
+        if !admits_new_entry {
+            return Err(refused(NodeLocalShareStoreErrorV1::Conflict.into()));
         }
         // An item is held once: a record a V1 share or another slot already
         // holds for this key envelope is refused, so no Home takes another
@@ -1983,9 +2065,20 @@ mod tests {
         assert!(persist(&admission, POOL_AUTHORITY_SEED, NOW)
             .unwrap_err()
             .proves_not_stored());
+        // Fresh unbound remote-seal share admission is refused before writing a new slot.
+        assert!(persist(&admission, 0x55, NOW)
+            .unwrap_err()
+            .proves_not_stored());
         assert_eq!(store.count().unwrap(), 0);
-        let accepted = persist(&admission, 0x55, NOW).unwrap();
-        assert!(!accepted.already_stored());
+        // Existing stored records stay readable and accept valid retries.
+        let accepted = store.seed_legacy_remote_share(
+            &record,
+            &signed_provisioning(&record, 0x55, 0x63, NOW, NOW + 60),
+            &admission,
+            pool_did(),
+            &secret,
+            NOW,
+        );
         let slot = accepted.provisioned().receipt().slot_hash();
         let original_bytes = std::fs::read(store.record_path(slot)).unwrap();
         assert!(original_bytes.starts_with(REMOTE_STORE_MAGIC));

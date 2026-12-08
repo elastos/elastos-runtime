@@ -4025,7 +4025,55 @@ impl ListedItem {
         )
         .unwrap();
         let (minter_key, _) = elastos_identity::derive_did(&[minter_seed; 32]);
-        let statement = elastos_protected_content_contracts::PoolMintShareStatementV1::new(
+        let chain_id: u64 = package
+            .chain_namespace
+            .strip_prefix("eip155:")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let rights_contract: [u8; 20] = hex::decode(package.ledger.trim_start_matches("0x"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let minted_item = elastos_protected_content_runtime::RuntimeMintedItemV1::from_parts(
+            &package.chain_namespace,
+            &package.ledger,
+            &package.token_id,
+            &package.seller_address,
+        )
+        .unwrap();
+        let provisional_policy = elastos_protected_content_contracts::RightsPolicyBodyV1::new(
+            synthetic.encrypted_content().clone(),
+            own_kid,
+            elastos_protected_content_contracts::RightsActionV1::View,
+            elastos_protected_content_contracts::RightsSubjectSourceV1::WalletAddress,
+            chain_id,
+            elastos_protected_content_contracts::EvmContractAddressV1::new(rights_contract)
+                .unwrap(),
+            elastos_protected_content_contracts::EvmFunctionSelectorV1::new([
+                0x12, 0x34, 0x56, 0x78,
+            ])
+            .unwrap(),
+            elastos_protected_content_contracts::EvmRightsMethodAbiV1::HasAccessByContentIdAddressBytes16,
+            elastos_protected_content_contracts::RightsObservationFinalityV1::finalized(),
+        )
+        .unwrap();
+        let sealed_policy = provisional_policy
+            .sealed_for_item(minted_item.expected_item())
+            .unwrap();
+        package.schema = "elastos.protected-content.portable-listing/v2".to_string();
+        package.rights_policy_identity_base64 = base64::engine::general_purpose::STANDARD.encode(
+            provisional_policy
+                .policy_identity()
+                .unwrap()
+                .canonical_bytes()
+                .unwrap(),
+        );
+        package.sealed_rights_policy_base64 = Some(
+            base64::engine::general_purpose::STANDARD
+                .encode(sealed_policy.canonical_bytes().unwrap()),
+        );
+        let statement = elastos_protected_content_contracts::PoolMintShareStatementV2::new(
             pool,
             elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1::new(
                 minter_key.verifying_key().to_bytes(),
@@ -4033,6 +4081,8 @@ impl ListedItem {
             .unwrap(),
             envelope,
             kid.unwrap_or(own_kid),
+            chain_id,
+            rights_contract,
         )
         .unwrap();
         use ed25519_dalek::Signer as _;
@@ -4042,7 +4092,7 @@ impl ListedItem {
             .to_vec();
         package.pool_mint_share_b64 = Some(
             base64::engine::general_purpose::STANDARD.encode(
-                elastos_protected_content_contracts::SignedPoolMintShareV1::new(
+                elastos_protected_content_contracts::SignedPoolMintShareV2::new(
                     statement, signature,
                 )
                 .unwrap()

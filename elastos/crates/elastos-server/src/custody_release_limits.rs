@@ -30,6 +30,8 @@ pub(crate) struct CustodyNodeSettingsV1 {
     pub releases_per_endpoint_per_minute: u32,
     pub releases_per_wallet_per_minute: u32,
     pub releases_per_kid_per_minute: u32,
+    pub prepares_per_endpoint_per_minute: u32,
+    pub prepares_per_node_per_minute: u32,
     /// Pool viewer sessions this node holds at most, within the decrypt
     /// capsule's own session bound (L11).
     pub pool_sessions_per_node: usize,
@@ -40,6 +42,8 @@ pub(crate) const CUSTODY_NODE_SETTINGS: CustodyNodeSettingsV1 = CustodyNodeSetti
     releases_per_endpoint_per_minute: 30,
     releases_per_wallet_per_minute: 20,
     releases_per_kid_per_minute: 60,
+    prepares_per_endpoint_per_minute: 30,
+    prepares_per_node_per_minute: 240,
     pool_sessions_per_node: 64,
 };
 
@@ -133,6 +137,45 @@ impl CustodyReleaseLimiter {
         self.kids.check(&kid_key, now).map_err(|_| RateLimited)?;
         self.wallets.record(&wallet_key, now);
         self.kids.record(&kid_key, now);
+        Ok(())
+    }
+}
+
+const POOL_PREPARE_NODE_KEY: &str = "pool-prepare-node";
+
+/// Admission budgets for `session.prepare.v2`: per-caller endpoint limit and
+/// a node-wide ceiling checked together so a refused call consumes neither.
+pub(crate) struct PoolPrepareLimiter {
+    admission: Mutex<()>,
+    endpoints: ProfileRateLimiter,
+    node: ProfileRateLimiter,
+}
+
+impl PoolPrepareLimiter {
+    pub(crate) fn new(settings: CustodyNodeSettingsV1) -> Self {
+        let limiter = |per_minute: u32| {
+            ProfileRateLimiter::new(per_minute as usize, CUSTODY_RELEASE_WINDOW_SECS)
+        };
+        Self {
+            admission: Mutex::new(()),
+            endpoints: limiter(settings.prepares_per_endpoint_per_minute),
+            node: limiter(settings.prepares_per_node_per_minute),
+        }
+    }
+
+    pub(crate) fn admit(&self, endpoint_key: &str, now: u64) -> Result<(), RateLimited> {
+        let _admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.endpoints
+            .check(endpoint_key, now)
+            .map_err(|_| RateLimited)?;
+        self.node
+            .check(POOL_PREPARE_NODE_KEY, now)
+            .map_err(|_| RateLimited)?;
+        self.endpoints.record(endpoint_key, now);
+        self.node.record(POOL_PREPARE_NODE_KEY, now);
         Ok(())
     }
 }

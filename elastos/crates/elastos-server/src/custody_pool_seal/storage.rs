@@ -1,9 +1,11 @@
 //! Shared host storage charges for a remote seal's spool and private import.
 
+#[cfg(test)]
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::Arc;
 
 use crate::protected_content_runtime::{
@@ -16,6 +18,7 @@ const STAGING_CHARGE: &str = "staging-bytes";
 const IMPORT_CHARGE: &str = "import-bytes";
 const IMPORT_SETTLED: &str = "import-settled";
 const CREATOR: &str = "creator";
+#[cfg(test)]
 const EXPIRES_AT: &str = "expires-at";
 const SPOOL: &str = "publish-payload";
 const STORAGE_UNAVAILABLE: &str = "host_storage_unavailable";
@@ -30,14 +33,15 @@ const LOCAL_STORAGE_OWNER: &str = "local-runtime";
 /// The last user removes the staging charge only after the spool is gone.
 /// The import charge is durable because Kubo can write blocks before an
 /// error or a lost reply. It remains part of the host's storage total.
+#[cfg(test)]
 pub(crate) struct RemoteSealStorage {
     root: PathBuf,
     spool: PathBuf,
     staging_bytes: u64,
 }
 
+#[cfg(test)]
 impl RemoteSealStorage {
-    #[cfg(test)]
     pub(crate) async fn reserve(
         data_dir: &Path,
         staging_bytes: u64,
@@ -45,6 +49,7 @@ impl RemoteSealStorage {
         Self::reserve_for_creator(data_dir, LOCAL_STORAGE_OWNER, staging_bytes, u64::MAX).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn reserve_for_creator(
         data_dir: &Path,
         creator: &str,
@@ -61,6 +66,7 @@ impl RemoteSealStorage {
         .await
     }
 
+    #[cfg(test)]
     async fn reserve_with_quota(
         data_dir: &Path,
         creator: &str,
@@ -131,10 +137,12 @@ impl RemoteSealStorage {
         &self.spool
     }
 
+    #[cfg(test)]
     pub(super) fn charge_root(&self) -> &Path {
         &self.root
     }
 
+    #[cfg(test)]
     pub(super) fn staging_bytes(&self) -> u64 {
         self.staging_bytes
     }
@@ -203,6 +211,7 @@ pub(crate) fn settle_spool_import(data_dir: &Path, spool: &Path) -> anyhow::Resu
     write_owner_only_bytes(&root.join(IMPORT_SETTLED), b"1")
 }
 
+#[cfg(test)]
 impl Drop for RemoteSealStorage {
     fn drop(&mut self) {
         let import = read_charge(&self.root.join(IMPORT_CHARGE));
@@ -231,6 +240,7 @@ impl Drop for RemoteSealStorage {
     }
 }
 
+#[cfg(test)]
 pub(super) fn staging_reservation(
     layout: &elastos_protected_content_contracts::ClearLayoutV1,
 ) -> anyhow::Result<u64> {
@@ -341,6 +351,7 @@ fn creator_storage_bytes(data_dir: &Path, creator: &str) -> anyhow::Result<u64> 
     Ok(total)
 }
 
+#[cfg(test)]
 pub(super) fn garbage_collect_expired_unsealed(
     data_dir: &Path,
     now: u64,
@@ -390,6 +401,7 @@ pub(super) fn garbage_collect_expired_unsealed(
     Ok(removed)
 }
 
+#[cfg(test)]
 struct ActiveRoots {
     paths: BTreeSet<PathBuf>,
     canonical: BTreeSet<PathBuf>,
@@ -397,6 +409,7 @@ struct ActiveRoots {
     identities: BTreeSet<(u64, u64)>,
 }
 
+#[cfg(test)]
 impl ActiveRoots {
     fn new(paths: &BTreeSet<PathBuf>) -> anyhow::Result<Self> {
         let mut canonical = BTreeSet::new();
@@ -432,13 +445,13 @@ impl ActiveRoots {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn file_identity(metadata: &fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt as _;
     (metadata.dev(), metadata.ino())
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn remove_tree_no_follow(path: &Path, expected: &fs::Metadata) -> anyhow::Result<()> {
     use elastos_common::owned_removal::{remove_owned, FileIdentity};
 

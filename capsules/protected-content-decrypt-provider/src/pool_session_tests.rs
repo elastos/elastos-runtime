@@ -563,6 +563,320 @@ impl V2Session {
     }
 }
 
+#[test]
+fn stateless_pool_prepare_holds_no_slot_and_opens_the_original_sealed_session() {
+    let mut provider = configured_provider();
+    let item = pool_item(Kind::Object, None);
+    let audit = RuntimeReleaseAuditIdV1::new(Digest32::new([0xa1; 32])).unwrap();
+    let prepare = DecryptProviderRequestV1::new_prepare_stateless_recipient_v2(
+        &item.binding(),
+        audit,
+        RightsActionV1::View,
+        support::runtime_issuer(POOL_RUNTIME_SEED),
+        NOW + 250,
+    )
+    .unwrap();
+    let prepared = typed(send(&mut provider, &prepare, PREPARE_AT));
+    assert_eq!(
+        prepared.status(),
+        DecryptProviderResponseStatusV1::PreparedRecipient
+    );
+    assert_eq!(prepared, typed(send(&mut provider, &prepare, PREPARE_AT)));
+    let state = provider.state.as_ref().unwrap();
+    assert!(state.prepared_by_handle.is_empty());
+    assert!(state.prepared_replays.is_empty());
+    assert!(state.viewer_by_handle.is_empty());
+    assert!(state.open_replays.is_empty());
+
+    let release = pool_release(&item, prepared.recipient_public_key().unwrap());
+    let delivery = delivery_secret(DELIVERY_SEED);
+    let handle = *prepared.prepared_recipient_handle().unwrap();
+    let open = DecryptProviderRequestV1::new_open_stateless_pool_viewer_session(
+        handle,
+        &release.fixture.operation,
+        &delivery.public_key().unwrap(),
+        item.commitment(),
+        item.content(),
+        &release.contributions,
+        &release.receipt,
+    )
+    .unwrap();
+    let mut other_process = configured_provider();
+    assert_eq!(
+        failure_code(send(&mut other_process, &open, OPEN_AT)),
+        ProviderFailureCodeV1::HandleAbsent
+    );
+    let _other_prepared = typed(send(&mut other_process, &prepare, PREPARE_AT));
+    assert_eq!(
+        failure_code(send(&mut other_process, &open, OPEN_AT)),
+        ProviderFailureCodeV1::BindingMismatch
+    );
+    assert!(other_process
+        .state
+        .as_ref()
+        .unwrap()
+        .viewer_by_handle
+        .is_empty());
+    let mut session = V2Session {
+        provider,
+        item,
+        release,
+        delivery,
+        handle,
+    };
+    assert_eq!(
+        failure_code(session.open_answer()),
+        ProviderFailureCodeV1::HandleAbsent
+    );
+    let opened = typed(send(&mut session.provider, &open, OPEN_AT));
+    assert_eq!(
+        opened.status(),
+        DecryptProviderResponseStatusV1::ViewerSessionOpened
+    );
+    assert_eq!(opened.viewer_session_handle().unwrap(), &handle);
+    assert_eq!(opened, typed(send(&mut session.provider, &open, OPEN_AT)));
+    let state = session.provider.state.as_ref().unwrap();
+    assert!(state.prepared_by_handle.is_empty());
+    assert!(state.prepared_replays.is_empty());
+    assert_eq!(state.open_replays.len(), 1);
+    assert_eq!(state.viewer_by_handle.len(), 1);
+    let part = session.read_chunk(0, OPEN_AT);
+    assert!(!session
+        .open_part(part, ViewerPartIndexV1::ObjectChunk(0))
+        .is_empty());
+}
+
+#[test]
+fn stateless_epoch_keys_rotate_and_purge_expired_epochs() {
+    let mut provider = configured_provider();
+    let item = pool_item(Kind::Object, None);
+    let old_expires_at = NOW + 250;
+    let old_epoch = old_expires_at / STATELESS_KEY_EPOCH_SECS;
+    let old_prepare = DecryptProviderRequestV1::new_prepare_stateless_recipient_v2(
+        &item.binding(),
+        RuntimeReleaseAuditIdV1::new(Digest32::new([0xb1; 32])).unwrap(),
+        RightsActionV1::View,
+        support::runtime_issuer(POOL_RUNTIME_SEED),
+        old_expires_at,
+    )
+    .unwrap();
+    let old_prepared = typed(send(&mut provider, &old_prepare, PREPARE_AT));
+    assert_eq!(
+        provider
+            .state
+            .as_ref()
+            .unwrap()
+            .stateless_recipient_keys
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![old_epoch]
+    );
+    let release = pool_release(&item, old_prepared.recipient_public_key().unwrap());
+    let delivery = delivery_secret(DELIVERY_SEED);
+    let old_handle = *old_prepared.prepared_recipient_handle().unwrap();
+    let old_open = DecryptProviderRequestV1::new_open_stateless_pool_viewer_session(
+        old_handle,
+        &release.fixture.operation,
+        &delivery.public_key().unwrap(),
+        item.commitment(),
+        item.content(),
+        &release.contributions,
+        &release.receipt,
+    )
+    .unwrap();
+
+    // Advance into the following epoch so `old_epoch` is strictly below the active epoch.
+    let next_now = (old_epoch + 1) * STATELESS_KEY_EPOCH_SECS;
+    let next_expires_at = next_now + 200;
+    let next_epoch = next_expires_at / STATELESS_KEY_EPOCH_SECS;
+    assert!(next_epoch > old_epoch);
+    let next_prepare = DecryptProviderRequestV1::new_prepare_stateless_recipient_v2(
+        &item.binding(),
+        RuntimeReleaseAuditIdV1::new(Digest32::new([0xb2; 32])).unwrap(),
+        RightsActionV1::View,
+        support::runtime_issuer(POOL_RUNTIME_SEED),
+        next_expires_at,
+    )
+    .unwrap();
+    let next_prepared = typed(send(&mut provider, &next_prepare, next_now));
+    assert_eq!(
+        next_prepared.status(),
+        DecryptProviderResponseStatusV1::PreparedRecipient
+    );
+    let epochs = provider
+        .state
+        .as_ref()
+        .unwrap()
+        .stateless_recipient_keys
+        .keys()
+        .copied()
+        .collect::<Vec<_>>();
+    assert_eq!(epochs, vec![next_epoch]);
+    assert_eq!(
+        failure_code(send(&mut provider, &old_open, OPEN_AT)),
+        ProviderFailureCodeV1::HandleAbsent
+    );
+}
+
+#[test]
+fn stateless_epoch_keys_purge_future_epochs_when_clock_steps_back() {
+    let mut provider = configured_provider();
+    let item = pool_item(Kind::Object, None);
+    let future_expires_at = NOW + 250;
+    let future_epoch = future_expires_at / STATELESS_KEY_EPOCH_SECS;
+    let future_prepare = DecryptProviderRequestV1::new_prepare_stateless_recipient_v2(
+        &item.binding(),
+        RuntimeReleaseAuditIdV1::new(Digest32::new([0xb3; 32])).unwrap(),
+        RightsActionV1::View,
+        support::runtime_issuer(POOL_RUNTIME_SEED),
+        future_expires_at,
+    )
+    .unwrap();
+    let future_prepared = typed(send(&mut provider, &future_prepare, PREPARE_AT));
+    assert_eq!(
+        provider
+            .state
+            .as_ref()
+            .unwrap()
+            .stateless_recipient_keys
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![future_epoch]
+    );
+    let release = pool_release(&item, future_prepared.recipient_public_key().unwrap());
+    let delivery = delivery_secret(DELIVERY_SEED);
+    let future_handle = *future_prepared.prepared_recipient_handle().unwrap();
+    let future_open = DecryptProviderRequestV1::new_open_stateless_pool_viewer_session(
+        future_handle,
+        &release.fixture.operation,
+        &delivery.public_key().unwrap(),
+        item.commitment(),
+        item.content(),
+        &release.contributions,
+        &release.receipt,
+    )
+    .unwrap();
+
+    // Step the clock backward by 3 epochs so `future_epoch` exceeds `active_epoch + 1`.
+    let past_now = NOW - (3 * STATELESS_KEY_EPOCH_SECS);
+    let past_expires_at = past_now + 250;
+    let past_epoch = past_expires_at / STATELESS_KEY_EPOCH_SECS;
+    let back_prepare = DecryptProviderRequestV1::new_prepare_stateless_recipient_v2(
+        &item.binding(),
+        RuntimeReleaseAuditIdV1::new(Digest32::new([0xb4; 32])).unwrap(),
+        RightsActionV1::View,
+        support::runtime_issuer(POOL_RUNTIME_SEED),
+        past_expires_at,
+    )
+    .unwrap();
+    let back_prepared = typed(send(&mut provider, &back_prepare, past_now));
+    assert_eq!(
+        back_prepared.status(),
+        DecryptProviderResponseStatusV1::PreparedRecipient
+    );
+    let epochs = provider
+        .state
+        .as_ref()
+        .unwrap()
+        .stateless_recipient_keys
+        .keys()
+        .copied()
+        .collect::<Vec<_>>();
+    assert_eq!(epochs, vec![past_epoch]);
+    assert_eq!(
+        failure_code(send(&mut provider, &future_open, OPEN_AT)),
+        ProviderFailureCodeV1::HandleAbsent
+    );
+}
+
+#[test]
+fn per_wallet_open_replay_limit_isolates_unrelated_wallets() {
+    let mut provider = configured_provider();
+    let item = pool_item(Kind::Object, None);
+    let delivery = delivery_secret(DELIVERY_SEED);
+    let delivery_pk = delivery.public_key().unwrap();
+
+    let open_for_wallet = |provider: &mut DecryptProvider, wallet_seed: u8, idx: u8| {
+        let mut audit_bytes = [0x30u8; 32];
+        audit_bytes[0] = wallet_seed;
+        audit_bytes[1] = idx;
+        let prepare_audit = RuntimeReleaseAuditIdV1::new(Digest32::new(audit_bytes)).unwrap();
+        let mut spec = item.spec(None, &delivery);
+        spec.wallet_seed = wallet_seed;
+        spec.audit_request_id = idx;
+        let base_fixture = pool_release_fixture(&spec);
+        let prepare = DecryptProviderRequestV1::new_prepare_stateless_recipient_v2(
+            &base_fixture.binding,
+            prepare_audit,
+            RightsActionV1::View,
+            support::runtime_issuer(POOL_RUNTIME_SEED),
+            NOW + 250,
+        )
+        .unwrap();
+        let prepared = typed(send(provider, &prepare, PREPARE_AT));
+        let recipient_key = prepared.recipient_public_key().unwrap();
+        let handle = *prepared.prepared_recipient_handle().unwrap();
+        spec.recipient_public_keys = Some(vec![recipient_key]);
+        let fixture = pool_release_fixture(&spec);
+        let contributions = [1u8, 2]
+            .into_iter()
+            .map(|node| node_contribution(&fixture, &item.envelope, node))
+            .collect::<Vec<_>>();
+        let receipt = terminal_receipt(&fixture, &contributions, POOL_RUNTIME_SEED);
+        let open = DecryptProviderRequestV1::new_open_stateless_pool_viewer_session(
+            handle,
+            &fixture.operation,
+            &delivery_pk,
+            item.commitment(),
+            item.content(),
+            &contributions,
+            &receipt,
+        )
+        .unwrap();
+        let opened = typed(send(provider, &open, OPEN_AT));
+        (
+            handle,
+            fixture.operation.statement().audit_request_id(),
+            opened,
+        )
+    };
+
+    for idx in 0..MAX_OPEN_REPLAYS_PER_WALLET_V1 {
+        let (handle, audit_id, opened) = open_for_wallet(&mut provider, 0x21, (idx + 1) as u8);
+        assert_eq!(
+            opened.status(),
+            DecryptProviderResponseStatusV1::ViewerSessionOpened
+        );
+        let close = DecryptProviderRequestV1::new_close_viewer_session(audit_id, handle).unwrap();
+        assert_eq!(
+            typed(send(&mut provider, &close, OPEN_AT)).status(),
+            DecryptProviderResponseStatusV1::ClosedViewerSession
+        );
+    }
+
+    let (_, _, blocked) = open_for_wallet(
+        &mut provider,
+        0x21,
+        (MAX_OPEN_REPLAYS_PER_WALLET_V1 + 1) as u8,
+    );
+    assert_eq!(
+        blocked.failure_code(),
+        Ok(ProviderFailureCodeV1::BackendUnavailable)
+    );
+
+    let (_, _, unrelated_wallet) = open_for_wallet(
+        &mut provider,
+        0x22,
+        (MAX_OPEN_REPLAYS_PER_WALLET_V1 + 2) as u8,
+    );
+    assert_eq!(
+        unrelated_wallet.status(),
+        DecryptProviderResponseStatusV1::ViewerSessionOpened
+    );
+}
+
 /// The clear bytes a V1 segment decrypts to under `cek`, through the same
 /// custody functions the provider uses.
 fn expected_v1_segment(

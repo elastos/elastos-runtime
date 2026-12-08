@@ -20,6 +20,7 @@ import {
   createReaderController,
   readOpenProgress,
   singleFlight,
+  terminalOpenDetail,
   waitingMessage,
 } from "./reader.js";
 
@@ -77,6 +78,16 @@ test("the typed open state is read from the answer, never from its sentence", ()
     progressPayload({ stage: "denied", resumable: false, awaits_person: false }),
   );
   assert.equal(denied.resumable, false);
+
+  const poolUpgrade = readOpenProgress(
+    progressPayload({
+      stage: "pool_home_update_required",
+      resumable: false,
+      awaits_person: false,
+    }),
+  );
+  assert.equal(poolUpgrade.resumable, false);
+  assert.equal(terminalOpenDetail(poolUpgrade), "This pool's Home needs an update.");
 });
 
 test("the waiting sentence names where to go, and is this reader's own wording", () => {
@@ -1109,6 +1120,22 @@ const POOL_CONTENT_UNAVAILABLE = {
   },
 };
 
+const POOL_HOME_UPDATE_REQUIRED = {
+  ok: false,
+  payload: {
+    status: "error",
+    code: "library_error",
+    message: "Could not open this item right now. Try again shortly.",
+    detail: "This pool's Home needs an update.",
+    open_progress: {
+      schema: OPEN_PROGRESS_SCHEMA,
+      stage: "pool_home_update_required",
+      resumable: false,
+      awaits_person: false,
+    },
+  },
+};
+
 test("a dropped read is re-asked on its own a few times within seconds, then stalls until the expiry", async () => {
   let seen = null;
   const world = harness({
@@ -1196,6 +1223,27 @@ test("after early pool retries exhaust the stall copy is terminal, not reconnect
   } catch {
     // dispose ends the open
   }
+});
+
+test("a pool home upgrade ends the open with terminal copy and no auto-resume", async () => {
+  const world = harness({ replies: [POOL_HOME_UPDATE_REQUIRED, openReply(), partReply()] });
+
+  await world.controller.open();
+
+  const state = world.controller.getState();
+  assert.equal(state.failed, true);
+  assert.equal(state.retryOffered, false);
+  assert.equal(state.waiting, false);
+  assert.match(world.statusText(), /needs an update/i);
+  assert.doesNotMatch(world.statusText(), /Try again shortly/i);
+  assert.equal(world.pendingTimers(), 0);
+  await world.tick();
+  await world.tick();
+  assert.deepEqual(
+    world.requests.map((request) => request.url),
+    ["/api/provider/object/open_viewer"],
+    "no second open_viewer without Retry",
+  );
 });
 
 test("a pool refusal after the approval shows Try again and opens nothing on its own", async () => {

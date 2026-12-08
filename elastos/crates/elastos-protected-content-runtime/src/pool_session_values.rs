@@ -204,6 +204,8 @@ pub enum PoolSessionRefusal {
     BindingMismatch,
     ContentUnavailable,
     DecryptUnavailable,
+    PoolHomeUpdateRequired,
+    RateLimited,
 }
 
 impl PoolSessionRefusal {
@@ -219,6 +221,8 @@ impl PoolSessionRefusal {
             Self::BindingMismatch => "binding_mismatch",
             Self::ContentUnavailable => "content_unavailable",
             Self::DecryptUnavailable => "decrypt_unavailable",
+            Self::PoolHomeUpdateRequired => "pool_home_update_required",
+            Self::RateLimited => "rate_limited",
         }
     }
 }

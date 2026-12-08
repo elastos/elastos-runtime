@@ -40,6 +40,7 @@ use crate::pool_test_support::{delivery_public_key, release_for, xwing};
 const NOW: u64 = 2_000_000_000;
 const RUNTIME_SEED: u8 = 0x43;
 const DELIVERY_SEED: u8 = 0x5e;
+const CONTINUATION: [u8; 16] = [0xa1; 16];
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -671,6 +672,19 @@ fn server(seed: u8) -> PoolMemberV2 {
         .clone()
 }
 
+#[test]
+fn prepare_claims_sha256_changes_when_a_claim_field_changes() {
+    let fixture = release();
+    let base = prepare_request(&fixture);
+    let baseline = pool_session_prepare_claims_sha256(&base).unwrap();
+    let mut changed = base;
+    changed.content.cid = "bafy-other-cid".to_string();
+    assert_ne!(
+        pool_session_prepare_claims_sha256(&changed).unwrap(),
+        baseline
+    );
+}
+
 fn prepare_request(fixture: &PoolReleaseFixtureV1) -> PoolSessionPrepareV1 {
     let identity = PoolContentIdentityV1::Object(crate::test_object::object_identity(0x21));
     PoolSessionPrepareV1 {
@@ -712,6 +726,7 @@ fn prepare_answer(fixture: &PoolReleaseFixtureV1, server_seed: u8, signer_seed: 
         "session_id_hex": hex::encode([0x07; 16]),
         "recipient_public_key_b64": b64(recipient.as_bytes()),
         "attestation_b64": b64(&attestation.canonical_bytes().unwrap()),
+        "continuation_b64": b64(&CONTINUATION),
     })
 }
 
@@ -816,7 +831,14 @@ async fn unreadable_answer_after_open_is_no_exact_result() {
         let transport = FakeTransport::answering(vec![Ok(answer.clone())]);
         let client = PoolSessionClient::new(&transport);
         assert_eq!(
-            client.open(&server(1), &request).await,
+            client
+                .open(
+                    &server(1),
+                    &prepare_request(&fixture),
+                    &request,
+                    &CONTINUATION
+                )
+                .await,
             Err(PoolTransportError::NoExactResult),
             "{answer}"
         );
@@ -869,7 +891,48 @@ async fn unreadable_answer_after_open_is_no_exact_result() {
 }
 
 #[tokio::test]
-async fn client_encodes_the_rev3_prepare_and_open_fields() {
+async fn client_requires_a_bounded_continuation_before_open() {
+    let fixture = release();
+    let prepare = prepare_request(&fixture);
+    let valid = prepare_answer(&fixture, 1, 1);
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("continuation_b64");
+    let oversized = vec![0xa1; MAX_POOL_SESSION_CONTINUATION_BYTES + 1];
+    let mut answers = vec![Ok(missing)];
+    for invalid in [json!(""), json!("not base64!"), json!(b64(&oversized))] {
+        let mut answer = valid.clone();
+        answer["continuation_b64"] = invalid;
+        answers.push(Ok(answer));
+    }
+    let boundary = vec![0xa1; MAX_POOL_SESSION_CONTINUATION_BYTES];
+    let mut answer = valid;
+    answer["continuation_b64"] = json!(b64(&boundary));
+    answers.push(Ok(answer));
+
+    let transport = FakeTransport::answering(answers);
+    let client = PoolSessionClient::new(&transport);
+    for _ in 0..4 {
+        assert_eq!(
+            client.prepare(&server(1), &prepare).await,
+            Err(PoolTransportError::NoExactResult)
+        );
+    }
+    let (_, continuation) = client.prepare(&server(1), &prepare).await.unwrap();
+    assert_eq!(continuation, boundary);
+    let request = open_request(&fixture);
+    for invalid in [&[][..], oversized.as_slice()] {
+        assert_eq!(
+            client
+                .open(&server(1), &prepare_request(&fixture), &request, invalid)
+                .await,
+            Err(PoolTransportError::Refused("invalid_request".into()))
+        );
+    }
+    assert_eq!(transport.calls.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn client_uses_v2_prepare_and_replays_its_continuation_in_v2_open() {
     let fixture = release();
     let expiry = fixture.operation.statement().session_expires_at();
     let descriptor_bytes = descriptor(1, ServePolicyV1::DEFAULT, None)
@@ -895,9 +958,10 @@ async fn client_encodes_the_rev3_prepare_and_open_fields() {
     );
     assert_eq!(body, json!({ "pool": pool_did().to_did_key().unwrap() }));
 
-    // session.prepare: the typed content reference (F4).
+    // session.prepare.v2 returns the typed recipient and continuation.
     let prepare = prepare_request(&fixture);
-    let prepared = client.prepare(&node, &prepare).await.unwrap();
+    let (prepared, continuation) = client.prepare(&node, &prepare).await.unwrap();
+    assert_eq!(continuation, CONTINUATION);
     assert_eq!(prepared.session_id, [0x07; 16]);
     assert_eq!(
         prepared.recipient_public_key,
@@ -906,11 +970,7 @@ async fn client_encodes_the_rev3_prepare_and_open_fields() {
     let (route, op, class, body) = transport.last_call();
     assert_eq!(
         (&route, op, class),
-        (
-            node.route(),
-            POOL_OP_SESSION_PREPARE,
-            PoolCallClass::Control
-        )
+        (node.route(), "session.prepare.v2", PoolCallClass::Control)
     );
     assert_eq!(
         object_keys(&body),
@@ -955,23 +1015,28 @@ async fn client_encodes_the_rev3_prepare_and_open_fields() {
         [0xcc; 32]
     );
 
-    // session.open: the delivery public key (F3); the answer is the
-    // operation's expiry (F6).
+    // session.open.v2 pairs the delivery public key and the continuation.
     let open = open_request(&fixture);
-    let opened = client.open(&node, &open).await.unwrap();
+    let opened = client
+        .open(&node, &prepare_request(&fixture), &open, &continuation)
+        .await
+        .unwrap();
     assert_eq!(opened.expires_at, expiry);
     let (_, op, class, body) = transport.last_call();
-    assert_eq!((op, class), (POOL_OP_SESSION_OPEN, PoolCallClass::Control));
+    assert_eq!((op, class), ("session.open.v2", PoolCallClass::Control));
     assert_eq!(
         object_keys(&body),
         [
+            "continuation_b64",
             "contributions_b64",
             "delivery_public_key_b64",
             "operation_v2_b64",
+            "prepare",
             "session_id_hex",
             "terminal_receipt_b64"
         ]
     );
+    assert_eq!(b64_decode(&body["continuation_b64"]), CONTINUATION);
     assert_eq!(body["session_id_hex"], hex::encode([0x07; 16]));
     assert_eq!(
         b64_decode(&body["delivery_public_key_b64"]),

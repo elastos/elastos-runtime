@@ -22,9 +22,10 @@ use base64::Engine as _;
 use elastos_protected_content_contracts::{
     CanonicalContract, DeliveryPublicKeyBytesV1, Digest32, NodePublicKey, PoolDidV1,
     PoolRecipientAttestationStatementV2, PoolSessionContentKindV1, ProtectedContentBindingV1,
-    RightsActionV1, RuntimeOperationIssuerKeyV1, SignedNodeContributionV1,
-    SignedPoolRecipientAttestationV2, SignedRuntimeReleaseOperationV2, SignedTerminalReceiptV1,
-    VerifiedPoolDescriptorV1, ViewerPartIndexV1, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+    RecipientPublicKeyBytesV1, RightsActionV1, RuntimeOperationIssuerKeyV1,
+    SignedNodeContributionV1, SignedPoolRecipientAttestationV2, SignedRuntimeReleaseOperationV2,
+    SignedTerminalReceiptV1, VerifiedPoolDescriptorV1, ViewerPartIndexV1,
+    PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
 };
 use elastos_protected_content_provider_contracts::{
     cenc_dash_merkle_audit_path, cenc_dash_segment_leaf_hash, CencDashMediaIdentityV2,
@@ -33,10 +34,11 @@ use elastos_protected_content_provider_contracts::{
     MAX_VIEWER_MEDIA_PART_BYTES_V1,
 };
 use elastos_protected_content_runtime::{
-    PoolContentIdentityV1, PoolSessionAttestPort, PoolSessionContentPort, PoolSessionContentRefV1,
-    PoolSessionDecryptPort, PoolSessionOpenV1, PoolSessionPolicyPort, PoolSessionPrepareV1,
-    PoolSessionReadV1, PoolSessionRefusal, PoolSessionServer, PoolSessionSource,
-    PoolStagedContentV1, PoolStagedOpenV1, PoolStagedPartV1, RuntimeProviderCallError,
+    pool_session_prepare_claims_sha256, PoolContentIdentityV1, PoolSessionAttestPort,
+    PoolSessionContentPort, PoolSessionContentRefV1, PoolSessionDecryptPort, PoolSessionOpenV1,
+    PoolSessionPolicyPort, PoolSessionPrepareV1, PoolSessionReadV1, PoolSessionRefusal,
+    PoolSessionServer, PoolSessionSource, PoolStagedContentV1, PoolStagedOpenV1, PoolStagedPartV1,
+    RuntimeProviderCallError,
 };
 use elastos_runtime::provider::{
     Provider, ProviderError, ProviderInvocationTransport, ProviderRegistry, ResourceRequest,
@@ -46,7 +48,8 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::custody_release_limits::{
-    RuntimeInvocationSource, CUSTODY_NODE_SETTINGS, RUNTIME_LOCAL_ENDPOINT_KEY,
+    PoolPrepareLimiter, RuntimeInvocationSource, CUSTODY_NODE_SETTINGS, RATE_LIMITED_CODE,
+    RUNTIME_LOCAL_ENDPOINT_KEY,
 };
 use crate::custody_surface::{
     declared_ops, OP_CUSTODY_POOL_DESCRIBE, OP_CUSTODY_POOL_SESSION_CLOSE,
@@ -181,14 +184,14 @@ impl RegistryPoolDecryptPort {
 
 #[async_trait::async_trait]
 impl PoolSessionDecryptPort for RegistryPoolDecryptPort {
-    async fn prepare_recipient_v2(
+    async fn prepare_stateless_recipient_v2(
         &self,
         request: &DecryptProviderRequestV1,
     ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
         self.invoke(request).await
     }
 
-    async fn open_viewer_session_v2(
+    async fn open_stateless_viewer_session_v2(
         &self,
         request: &DecryptProviderRequestV1,
     ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
@@ -203,13 +206,6 @@ impl PoolSessionDecryptPort for RegistryPoolDecryptPort {
     }
 
     async fn read_viewer_object_chunk_sealed(
-        &self,
-        request: &DecryptProviderRequestV1,
-    ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
-        self.invoke(request).await
-    }
-
-    async fn cancel_prepared_recipient(
         &self,
         request: &DecryptProviderRequestV1,
     ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
@@ -819,9 +815,13 @@ mod staged_range_tests {
 // The provider
 // ---------------------------------------------------------------------------
 
+mod continuation;
+use continuation::ContinuationKeyRing;
+
 pub(crate) struct CustodyPoolServiceProvider<P, D, C, A> {
     server: PoolSessionServer<P, D, C, A>,
-    remote_seals: crate::custody_pool_seal::RemoteObjectSealService,
+    continuation_keys: ContinuationKeyRing,
+    prepare_limiter: PoolPrepareLimiter,
     data_dir: PathBuf,
     decrypt_ready: Arc<AtomicBool>,
     /// Where readiness is read; `None` keeps the flag as set (tests).
@@ -845,12 +845,19 @@ where
     ) -> Self {
         Self {
             server,
-            remote_seals: Default::default(),
+            continuation_keys: ContinuationKeyRing::default(),
+            prepare_limiter: PoolPrepareLimiter::new(CUSTODY_NODE_SETTINGS),
             data_dir,
             decrypt_ready,
             registry,
             clock: Arc::new(crate::auth::now_ts),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_prepare_limiter(mut self, limiter: PoolPrepareLimiter) -> Self {
+        self.prepare_limiter = limiter;
+        self
     }
 
     #[cfg(test)]
@@ -876,15 +883,7 @@ where
     ) -> Result<Value, &'static str> {
         let now = (self.clock)();
         if crate::custody_surface::is_pool_seal_op(op) {
-            let registry = self
-                .registry
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .ok_or("not_eligible_sealer")?;
-            return self
-                .remote_seals
-                .answer(&self.data_dir, &registry, op, request, source, now)
-                .await;
+            return Err("not_eligible_sealer");
         }
         let request = &request;
         let refusal = |refusal: PoolSessionRefusal| refusal.code();
@@ -900,21 +899,54 @@ where
                 )
             }
             OP_CUSTODY_POOL_SESSION_PREPARE => {
-                let prepared = self
+                let endpoint = if source.local {
+                    RUNTIME_LOCAL_ENDPOINT_KEY
+                } else {
+                    source.endpoint_did.as_str()
+                };
+                if self.prepare_limiter.admit(endpoint, now).is_err() {
+                    return Err(RATE_LIMITED_CODE);
+                }
+                let (prepared, handle) = self
                     .server
-                    .prepare(prepare_request(request)?, source, now)
+                    .prepare_stateless(prepare_request(request)?, source, now)
                     .await
                     .map_err(refusal)?;
+                let continuation = self
+                    .continuation_keys
+                    .seal(source, request, &prepared, handle, now)?;
                 Ok(json!({
                     "session_id_hex": hex::encode(prepared.session_id),
                     "recipient_public_key_b64": b64(prepared.recipient_public_key.as_bytes()),
                     "attestation_b64": b64(&prepared.attestation.canonical_bytes().map_err(|_| INVALID_REQUEST)?),
+                    "continuation_b64": b64(&continuation),
                 }))
             }
             OP_CUSTODY_POOL_SESSION_OPEN => {
+                let token = str_field(request, "continuation_b64")?;
+                let continuation = self.continuation_keys.unseal(source, token, now)?;
+                let prepare = prepare_request(request.get("prepare").ok_or(INVALID_REQUEST)?)?;
+                let claims_sha256 = hex::encode(
+                    pool_session_prepare_claims_sha256(&prepare).map_err(|_| INVALID_REQUEST)?,
+                );
+                if claims_sha256 != continuation.prepare_claims_sha256_hex {
+                    return Err(INVALID_REQUEST);
+                }
+                let open = open_request(request)?;
+                if continuation.session_id != open.session_id {
+                    return Err(INVALID_REQUEST);
+                }
+                let recipient = RecipientPublicKeyBytesV1::new(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(continuation.recipient_public_key_b64)
+                        .ok()
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .ok_or(INVALID_REQUEST)?,
+                )
+                .map_err(|_| INVALID_REQUEST)?;
                 let opened = self
                     .server
-                    .open(open_request(request)?, source, now)
+                    .open_stateless(open, source, now, prepare, continuation.handle, recipient)
                     .await
                     .map_err(refusal)?;
                 Ok(json!({ "expires_at": opened.expires_at }))

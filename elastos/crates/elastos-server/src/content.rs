@@ -2640,6 +2640,7 @@ pub(crate) async fn publish_directory_via_provider_with_kind_and_requirements(
 }
 
 /// Stream a verified, Runtime-owned protected package through Content.
+#[cfg(test)]
 pub(crate) async fn publish_staged_protected_content(
     registry: &ProviderRegistry,
     dir: &Path,
@@ -2685,6 +2686,7 @@ async fn publish_directory_with_file_cids(
     published_directory_cids(&response)
 }
 
+#[cfg(test)]
 fn published_directory_cids(
     response: &Value,
 ) -> anyhow::Result<(String, BTreeMap<String, String>)> {
