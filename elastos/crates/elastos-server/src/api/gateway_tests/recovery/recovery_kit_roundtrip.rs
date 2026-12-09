@@ -301,6 +301,21 @@ async fn roundtrip_creator_records(count: usize, journey: RecoveryJourney) {
         .unwrap()
         .unwrap();
         assert!(handoff_before.protectors == handoff_after.protectors);
+        let coverage = crate::auth::load_creator_kit_export_coverage(
+            root,
+            &principal.principal_id,
+            &principal.localhost_root,
+        )
+        .unwrap();
+        let crate::auth::CreatorKitExportCoverage::Recorded(mint_ids) = coverage else {
+            panic!("the saved local archive must record its exact creator wrap coverage");
+        };
+        let mut expected_mint_ids = entries
+            .iter()
+            .map(|entry| entry["mint_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        expected_mint_ids.sort();
+        assert_eq!(mint_ids, expected_mint_ids);
     }
 
     for (index, file) in files.into_iter().enumerate() {

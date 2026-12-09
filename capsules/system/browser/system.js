@@ -3190,6 +3190,20 @@ function recoveryAttentionNote(status) {
     const more = count > 1 ? ` And ${count - 1} more.` : "";
     notes.push(`${count} file(s) in your protected Home folders need attention: ${readText(first.action)}${more}`);
   }
+  const creator = status?.creator_kit_coverage;
+  if (creator?.status === "outdated") {
+    const items = creator.missing_count === 1 ? "1 minted item" : `${creator.missing_count} minted items`;
+    notes.push(`Recovery records for ${items} are missing from your last kit. Save a new Recovery Kit to include them.`);
+  } else if (creator?.status === "unknown" && creator.finalized_count > 0) {
+    notes.push("Home cannot verify which creator recovery records your earlier kit includes. Save a new kit to record its coverage.");
+  } else if (creator?.status === "unavailable") {
+    if (creator.unavailable_count > 0) {
+      const items = creator.unavailable_count === 1 ? "1 minted item" : `${creator.unavailable_count} minted items`;
+      notes.push(`Recovery records for ${items} are unavailable on this Home. A new kit can include the other available records.`);
+    } else {
+      notes.push("Home could not check creator Recovery Kit coverage.");
+    }
+  }
   return notes.join(" ");
 }
 
@@ -3230,7 +3244,7 @@ function setRecoveryStatus(status) {
   if (configured && downloadAvailable) {
     showRecoveryStatus("", "success");
     const checked = status.root_encrypted === true ? `${RECOVERY_ROOT_CHECKED_SENTENCE} ` : "";
-    showRecoveryNote(`${checked}Saves your Profile, Home recovery authority, and included Wallet keys after passkey verification. Keep your files backed up separately.`, "muted");
+    showRecoveryNote(`${checked}Saves your Profile, Home recovery authority, included Wallet keys, and available creator recovery records after passkey verification. Keep your files backed up separately.`, "muted");
     setRecoveryButton("Download Recovery Kit", false);
     return;
   }
@@ -3291,8 +3305,15 @@ async function onRecoveryDownload(options = {}) {
     if (peopleIdentity) {
       renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
     }
-    if (saveToHome) setRecoveryStatus(status);
-    else setRecoveryButton("Download Recovery Kit", false);
+    const freshStatus = await fetchJson("/api/auth/recovery/status?include_local_archive=true", {
+      headers: shellHeaders(),
+    }).catch(() => null);
+    if (!isActive()) return true;
+    if (freshStatus) {
+      setRecoveryStatus(freshStatus);
+    } else {
+      setRecoveryButton("Download Recovery Kit", false);
+    }
     showRecoveryNote(note, "success");
     notifyHomeSummaryChanged();
     return true;
