@@ -1447,6 +1447,37 @@ class PrepushTests(unittest.TestCase):
         self.assertIn("scripts/inbox.test.mjs", suite["args"])
         self.assertNotIn("scripts/unrelated.test.mjs", suite["args"])
 
+    def test_dot_segment_literals_do_not_expand_parent_directories(self):
+        self.write("elastos/crates/common/src/lib.rs", 'pub const HELPER: &str = "scripts/lib/helper.py";\n')
+        self.write("scripts/lib/helper.py", 'CUR = "."\nPARENT = ".."\n')
+        self.write("scripts/lib/unrelated.mjs", 'export const script = "scripts/unrelated-script.sh";\n')
+        self.write("scripts/unrelated-script.sh", "#!/bin/sh\necho initial\n")
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("scripts/unrelated-script.sh", "#!/bin/sh\necho updated\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cargo_ops = [c["args"][0] for c in self.commands() if c["tool"] == "cargo"]
+        self.assertNotIn("test", cargo_ops)
+        self.assertNotIn("clippy", cargo_ops)
+        self.assertIn("fmt", cargo_ops)
+
+    def test_comment_script_mentions_do_not_trigger_rust_units(self):
+        self.write("elastos/crates/server/src/lib.rs", 'pub const SMOKE: &str = "scripts/smoke-helper.mjs";\n')
+        self.write("scripts/smoke-helper.mjs", "// uses scripts/commented-only.sh\nexport const ok = true;\n")
+        self.write("scripts/commented-only.sh", "#!/bin/sh\necho initial\n")
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("scripts/commented-only.sh", "#!/bin/sh\necho updated\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cargo_ops = [c["args"][0] for c in self.commands() if c["tool"] == "cargo"]
+        self.assertNotIn("test", cargo_ops)
+        self.assertNotIn("clippy", cargo_ops)
+        self.assertIn("fmt", cargo_ops)
+
 
 if __name__ == "__main__":
     unittest.main()

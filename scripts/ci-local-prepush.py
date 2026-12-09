@@ -224,7 +224,12 @@ def referenced_inputs(root, source, folder, files, directories):
     else:
         single = r"'((?:\\[^\r\n]|[^'\\\r\n])*)'"
         literals = [double or single for double, single in re.findall(quoted + "|" + single, text)]
-    literals += re.findall(r"\bscripts/[\w./-]+", text)
+    comment_prefix = "//" if source.suffix in {".rs", ".js", ".mjs"} else "#"
+    non_comment = "\n".join(
+        line for line in text.splitlines()
+        if not line.lstrip().startswith(comment_prefix)
+    )
+    literals += re.findall(r"\bscripts/[\w./-]+", non_comment)
     if source.suffix == ".sh":
         # Shell helpers often join a computed script directory with a literal
         # suffix, for example $(dirname "${BASH_SOURCE[0]}")/helper.py.
@@ -237,6 +242,8 @@ def referenced_inputs(root, source, folder, files, directories):
         if literal.startswith("/../"):
             literal = literal.lstrip("/")  # concat!(env!("CARGO_MANIFEST_DIR"), "/../../../...")
         if Path(literal).is_absolute() or "$" in literal or "{" in literal:
+            continue
+        if all(part in {"", ".", ".."} for part in literal.split("/")):
             continue
         if source.suffix == ".rs" and "/" not in literal and Path(literal).suffix in {".sh", ".py", ".mjs", ".js"}:
             # Chained joins can split the repository scripts directory from
