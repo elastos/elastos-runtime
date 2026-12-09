@@ -4,7 +4,7 @@ fn provider_body(value: serde_json::Value) -> Body {
     Body::from(serde_json::to_vec(&value).unwrap())
 }
 
-async fn set_mock_wallet_transaction_default(
+pub(super) async fn set_mock_wallet_transaction_default(
     wallet_provider: &MockWalletProvider,
     principal_id: &str,
     chain_namespace: &str,
@@ -22,7 +22,7 @@ async fn set_mock_wallet_transaction_default(
     }));
 }
 
-fn protected_content_gateway_mock_test_guard() -> &'static tokio::sync::Mutex<()> {
+pub(super) fn protected_content_gateway_mock_test_guard() -> &'static tokio::sync::Mutex<()> {
     static GUARD: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     GUARD.get_or_init(|| tokio::sync::Mutex::new(()))
 }
@@ -32,7 +32,7 @@ const ELACITY_READER_CAPSULE_ID_FOR_TEST: &str = "elacity-reader";
 const RUNTIME_PORTABLE_LISTING_TEST_CID: &str =
     "bafybeibwzif2r5tn7z7cq4f5a2mmepmab4s4m5a2hqu5v4f4uzkd3t2u7m";
 
-async fn post_library(
+pub(super) async fn post_library(
     app: axum::Router,
     token: &str,
     op: &str,
@@ -755,7 +755,7 @@ async fn assert_runtime_custody_dash_media_reads(
     }
 }
 
-fn enable_protected_content(data_dir: &std::path::Path) {
+pub(super) fn enable_protected_content(data_dir: &std::path::Path) {
     std::fs::write(data_dir.join("config.toml"), "protected_content = true\n").unwrap();
 }
 
@@ -850,7 +850,7 @@ async fn assert_runtime_custody_publish_error(
     payload
 }
 
-async fn put_library_upload(
+pub(super) async fn put_library_upload(
     app: axum::Router,
     token: &str,
     uri: &str,

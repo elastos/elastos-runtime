@@ -580,13 +580,56 @@ async fn buy_offer_retries_a_reverted_buy_at_unchanged_terms_as_a_new_attempt() 
     );
 }
 
-/// R21's other half: an attempt still waiting on the Wallet is alive. The
-/// chain's terms moving does not retire it -- the contract enforces the
-/// recorded terms, so a late approval can never charge different ones. A press
-/// on the new terms is told an attempt is in progress (R28); a press on the
-/// recorded terms resumes it.
+const MOVED_NATIVE_OFFER_PRICE: &str = "0x2386f26fc10001";
+
+fn move_native_offer(env: &ListingEnv) -> Value {
+    env.chain.lock().unwrap().offers = Some(json!([{
+        "seller": LISTING_NATIVE_SELLER,
+        "quantity": "0x1",
+        "price": MOVED_NATIVE_OFFER_PRICE,
+        "pay_token": LISTING_NATIVE_PAY_TOKEN,
+    }]));
+    buy_offer_body(
+        LISTING_NATIVE_SELLER,
+        MOVED_NATIVE_OFFER_PRICE,
+        LISTING_NATIVE_PAY_TOKEN,
+    )
+}
+
 #[tokio::test]
-async fn buy_offer_keeps_resuming_a_pending_attempt_when_chain_terms_move() {
+async fn buy_offer_closes_a_stale_unsigned_managed_approval() {
+    let env = buy_env().await;
+    let (_, first) = env.buy_offer(native_buy_body()).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "purchase_approval",
+        "{first}"
+    );
+    let old = env.market_purchase().unwrap();
+    let body = move_native_offer(&env);
+
+    let (_, moved) = env.buy_offer(native_buy_body()).await;
+    assert_refused(&moved, "terms_changed");
+    assert_eq!(moved["current"]["price"], MOVED_NATIVE_OFFER_PRICE);
+    assert!(env.market_purchase().is_none());
+    assert!(env.wallet.approvals.lock().await.iter().any(|approval| {
+        approval["request_id"].as_str() == Some(old.acquisition_stage.approval_request_id.as_str())
+            && approval["status"] == "rejected"
+            && approval["signed_result"].is_null()
+    }));
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+
+    let (_, fresh) = env.buy_offer(body).await;
+    assert_eq!(
+        fresh["buy_progress"]["stage"], "purchase_approval",
+        "{fresh}"
+    );
+    assert_ne!(env.market_purchase().unwrap().attempt_id, old.attempt_id);
+    assert_eq!(env.wallet_transaction_requests().await, 2);
+    assert!(chain_ops(&env, "broadcast_transaction").is_empty());
+}
+
+#[tokio::test]
+async fn buy_offer_keeps_the_original_attempt_if_the_wallet_signs_before_rejection() {
     let env = buy_env().await;
     let (_, first) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
@@ -594,30 +637,84 @@ async fn buy_offer_keeps_resuming_a_pending_attempt_when_chain_terms_move() {
         "{first}"
     );
     let recorded = env.market_purchase().unwrap();
-    env.chain.lock().unwrap().offers = Some(json!([{
-        "seller": LISTING_NATIVE_SELLER,
-        "quantity": "0x1",
-        "price": "0x2386f26fc10001",
-        "pay_token": LISTING_NATIVE_PAY_TOKEN,
-    }]));
-    let (_, moved) = env
-        .buy_offer(buy_offer_body(
-            LISTING_NATIVE_SELLER,
-            "0x2386f26fc10001",
-            LISTING_NATIVE_PAY_TOKEN,
-        ))
-        .await;
+    let body = move_native_offer(&env);
+    *env.wallet.reject_behaviour.lock().await = MockRejectBehaviour::ApprovedFirst;
+
+    let (_, moved) = env.buy_offer(body).await;
     assert_refused(&moved, "attempt_in_progress");
-    assert_eq!(moved["current"]["price"], LISTING_NATIVE_PRICE, "{moved}");
-    let (_, again) = env.buy_offer(native_buy_body()).await;
-    assert_eq!(
-        again["buy_progress"]["stage"], "purchase_approval",
-        "{again}"
-    );
+    assert_eq!(moved["current"]["price"], LISTING_NATIVE_PRICE);
+    assert_eq!(env.market_purchase().unwrap(), recorded);
+    assert!(env.wallet.approvals.lock().await.iter().any(|approval| {
+        approval["request_id"].as_str()
+            == Some(recorded.acquisition_stage.approval_request_id.as_str())
+            && approval["status"] == "completed"
+            && approval["signed_result"]["signed_transaction"].is_string()
+    }));
     assert_eq!(env.wallet_transaction_requests().await, 1);
-    let mut resumed = env.market_purchase().unwrap();
-    resumed.updated_at = recorded.updated_at;
-    assert_eq!(resumed, recorded, "the same attempt, on its recorded terms");
+    assert!(chain_ops(&env, "broadcast_transaction").is_empty());
+}
+
+#[tokio::test]
+async fn buy_offer_keeps_a_stale_connector_handoff() {
+    let env = buy_env().await;
+    for account in env.wallet.accounts.lock().await.iter_mut() {
+        account["connector_id"] = json!("wallet-metamask");
+        account["proof_type"] = json!("siwe");
+        account["signing_status"] = json!("external_connector_available");
+    }
+    env.buy_offer(native_buy_body()).await;
+    let old = env.market_purchase().unwrap();
+    {
+        let mut approvals = env.wallet.approvals.lock().await;
+        let approval = approvals
+            .iter_mut()
+            .find(|approval| {
+                approval["request_id"].as_str()
+                    == Some(old.acquisition_stage.approval_request_id.as_str())
+            })
+            .unwrap();
+        approval["status"] = json!("approved");
+        approval["approved_at"] = json!(crate::auth::now_ts());
+    }
+
+    let body = move_native_offer(&env);
+    let (_, moved) = env.buy_offer(body).await;
+    assert_refused(&moved, "attempt_in_progress");
+    assert_eq!(env.market_purchase().unwrap(), old);
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+    assert!(chain_ops(&env, "broadcast_transaction").is_empty());
+}
+
+#[tokio::test]
+async fn buy_offer_closes_a_stale_unsigned_allowance_approval() {
+    let env = buy_env().await;
+    let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
+    let (_, first) = env.buy_offer(body.clone()).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "allowance_approval",
+        "{first}"
+    );
+    let old = env.market_purchase().unwrap();
+    move_native_offer(&env);
+
+    let (_, moved) = env.buy_offer(body).await;
+    assert_refused(&moved, "terms_changed");
+    assert_eq!(moved["current"], Value::Null);
+    assert!(env.market_purchase().is_none());
+    assert!(env.wallet.approvals.lock().await.iter().any(|approval| {
+        approval["request_id"].as_str()
+            == Some(
+                old.approval_stage
+                    .as_ref()
+                    .unwrap()
+                    .approval_request_id
+                    .as_str(),
+            )
+            && approval["status"] == "rejected"
+            && approval["signed_result"].is_null()
+    }));
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+    assert!(chain_ops(&env, "broadcast_transaction").is_empty());
 }
 
 /// A catalog row as the index states the item, before this Home says
@@ -956,6 +1053,122 @@ async fn buy_offer_concurrent_first_presses_raise_one_effect() {
     let (_, done) = env.buy_offer(native_buy_body()).await;
     assert_eq!(done["status"], "ok", "{done}");
     assert_eq!(env.wallet_transaction_requests().await, 1);
+}
+
+#[tokio::test]
+async fn buy_offer_prepare_failure_does_not_block_a_new_offer() {
+    let env = buy_env().await;
+    env.chain.lock().unwrap().prepare_unavailable = true;
+    let (_, failed) = env.buy_offer(native_buy_body()).await;
+    assert_eq!(failed["status"], "error", "{failed}");
+    assert!(env.market_purchase().is_none());
+    assert_eq!(env.wallet_transaction_requests().await, 0);
+
+    env.chain.lock().unwrap().prepare_unavailable = false;
+    let (_, fresh) = env
+        .buy_offer(buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN))
+        .await;
+    assert_eq!(
+        fresh["buy_progress"]["stage"], "allowance_approval",
+        "{fresh}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+}
+
+#[tokio::test]
+async fn buy_offer_resends_only_the_approved_transaction_until_it_is_mined() {
+    let env = buy_env().await;
+    env.buy_offer(native_buy_body()).await;
+    let attempt = env.market_purchase().unwrap();
+    env.wallet.complete_latest_transaction_approval().await;
+
+    // The node refuses the first send and both lookup methods see no
+    // transaction. The same approval must drive the next broadcast.
+    {
+        let mut chain = env.chain.lock().unwrap();
+        chain.broadcast_error = Some("insufficient funds for gas".to_string());
+        chain.transaction_unseen = true;
+    }
+    let (_, refused) = env.buy_offer(native_buy_body()).await;
+    assert_eq!(refused["status"], "error", "{refused}");
+    env.chain.lock().unwrap().broadcast_error = None;
+    let (_, waiting) = env.buy_offer(native_buy_body()).await;
+    assert_eq!(
+        waiting["buy_progress"]["stage"], "chain_settlement",
+        "{waiting}"
+    );
+    assert_eq!(
+        env.market_purchase().unwrap().attempt_id,
+        attempt.attempt_id
+    );
+    let sends = chain_ops(&env, "broadcast_transaction");
+    assert_eq!(sends.len(), 2);
+    assert_eq!(
+        sends[0]["signed_transaction"],
+        sends[1]["signed_transaction"]
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+
+    {
+        let mut chain = env.chain.lock().unwrap();
+        chain.transaction_unseen = false;
+        chain.has_access = true;
+    }
+    let (_, done) = env.buy_offer(native_buy_body()).await;
+    assert_eq!(done["status"], "ok", "{done}");
+    assert_eq!(chain_ops(&env, "broadcast_transaction").len(), 2);
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+}
+
+#[tokio::test]
+async fn buy_offer_preserves_mined_allowance_when_buy_prepare_fails() {
+    let env = buy_env().await;
+    let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
+    let (_, first) = env.buy_offer(body.clone()).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "allowance_approval",
+        "{first}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().prepare_unavailable = true;
+    let (_, buy_prepare_failed) = env.buy_offer(body.clone()).await;
+    assert_eq!(
+        buy_prepare_failed["status"], "error",
+        "{buy_prepare_failed}"
+    );
+    let preserved = env
+        .market_purchase()
+        .expect("mined allowance attempt must remain persisted when buy prepare fails");
+    match &preserved.progress {
+        crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
+            confirmed_approval,
+            confirmed_buy,
+        } => {
+            assert!(
+                confirmed_approval.is_some(),
+                "confirmed allowance must stay preserved"
+            );
+            assert!(confirmed_buy.is_none());
+        }
+        other => panic!("expected Pending progress, got {other:?}"),
+    }
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+
+    env.chain.lock().unwrap().prepare_unavailable = false;
+    let (_, resumed) = env.buy_offer(body.clone()).await;
+    assert_eq!(
+        resumed["buy_progress"]["stage"], "purchase_approval",
+        "{resumed}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 2);
+
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().has_access = true;
+    let (_, done) = env.buy_offer(body).await;
+    assert_eq!(done["status"], "ok", "{done}");
+    assert_eq!(env.wallet_transaction_requests().await, 2);
 }
 
 /// R26: a slow driver of an older attempt that sees its buy reverted may

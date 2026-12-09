@@ -28,6 +28,8 @@ import {
   copyTextToClipboard,
   libraryHandoffFromQueryObject,
   libraryHandoffApplyPlan,
+  feeReplacementStatusCopy,
+  FEE_REPLACEMENT_GENERIC_COPY,
   LIBRARY_HANDOFF_BUSY_MESSAGE,
   collectUnfinishedProtectionFolderUris,
   mergeUnfinishedProtectionAnswers,
@@ -2021,4 +2023,84 @@ test("safeLocalStorage handles sandboxed iframes whose localStorage getter throw
   assert.equal(storage, null);
   assert.equal(recoveryBundleNudgeVisible(storage), true);
   assert.doesNotThrow(() => dismissRecoveryBundleNudge(storage));
+});
+
+test("creator feeReplacementStatusCopy and effectPendingFrom validate replacement effects", () => {
+  const pending = "Home is still waiting to confirm this replacement. Check again shortly.";
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "awaiting_confirmation",
+      message: pending,
+      code: "protected_content_transaction_evidence_pending",
+    }),
+    pending,
+  );
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "error",
+      message: "upstream detail",
+    }),
+    FEE_REPLACEMENT_GENERIC_COPY,
+  );
+  const effectId = `transaction-effect:sha256:${"ab".repeat(32)}`;
+  assert.equal(
+    effectPendingFrom({
+      effect_pending: { reason: "chain_settlement", awaits_person: false, fee_replacement: { effect_id: effectId } },
+    }).feeReplacementEffectId,
+    effectId,
+  );
+  assert.equal(
+    effectPendingFrom({
+      effect_pending: { reason: "chain_settlement", awaits_person: false, fee_replacement: { effect_id: "bad" } },
+    }).feeReplacementEffectId,
+    undefined,
+  );
+});
+
+test("creator unfinished dialog suppresses Resume for reverted/cannot-land tx and offers saved resume for custody_saved/escrow_incomplete", () => {
+  const model = unfinishedDialogModel({
+    unfinished: [
+      {
+        uri: "localhost://Users/p/Creator/a.mp4",
+        name: "a.mp4",
+        mint_id: "aa".repeat(32),
+        stage: "transaction_reverted",
+        recoverable: true,
+        resume: "recorded_terms",
+        can_start_over: true,
+        terms: null,
+      },
+      {
+        uri: "localhost://Users/p/Creator/b.mp4",
+        name: "b.mp4",
+        mint_id: "",
+        stage: "escrow_incomplete",
+        recoverable: true,
+        resume: "recorded_terms",
+        can_start_over: true,
+        terms: { copies: "0x1", price: "0x0", channel: "elacity", royalties: [] },
+      },
+    ],
+  }, []);
+  assert.match(model.items[1].line, /This attempt is saved\. Choose Resume to continue\./);
+  const fakeDoc = () => {
+    const create = (tag) => ({
+      tagName: tag,
+      className: "",
+      type: "",
+      textContent: "",
+      children: [],
+      append(...nodes) { this.children.push(...nodes); },
+      addEventListener() {},
+    });
+    return { createElement: create };
+  };
+  const rendered = renderUnfinishedDialog(fakeDoc(), model, { onResume: () => {}, onStartOver: () => {} });
+  const list = rendered.children[1];
+  const firstButtons = list.children[0].children.at(-1).children.map((btn) => btn.textContent);
+  const secondButtons = list.children[1].children.at(-1).children.map((btn) => btn.textContent);
+  assert.deepEqual(firstButtons, ["Start over"]);
+  assert.deepEqual(secondButtons, ["Resume", "Start over"]);
+  const rows = failureDetailRows({ attemptConflict: { reason: "custody_saved", canStartOver: false } });
+  assert.ok(rows.some((r) => /saved while custody Homes finish/i.test(r.value)));
 });

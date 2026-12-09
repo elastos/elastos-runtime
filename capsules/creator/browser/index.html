@@ -243,6 +243,18 @@
       </details>
 
       <div id="recovery-actions" class="success-actions hidden"></div>
+      <details id="fee-replacement" hidden>
+        <summary>Use a replacement transaction hash</summary>
+        <form novalidate>
+          <div class="field">
+            <label for="fee-replacement-hash">Replacement transaction hash</label>
+            <input id="fee-replacement-hash" name="replacement_hash" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128">
+          </div>
+          <p class="hint">Use the new hash from your wallet if you sped up this transaction.</p>
+          <button class="btn" type="submit">Check transaction</button>
+          <p class="status" role="status"></p>
+        </form>
+      </details>
 
       <section id="success-panel" class="success-panel hidden">
         <p id="success-title" class="success-title">Listed for sale.</p>

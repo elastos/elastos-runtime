@@ -398,6 +398,30 @@ const BUY_STAGES = [
  * is a failure rather than a wait. Waiting on a state this app cannot read
  * would leave a person watching a spinner that no answer will ever end.
  */
+export function feeReplacementEffectFrom(progress) {
+  const effectId = progress?.fee_replacement?.effect_id;
+  return typeof effectId === "string" && /^transaction-effect:sha256:[0-9a-f]{64}$/.test(effectId)
+    ? { feeReplacementEffectId: effectId }
+    : {};
+}
+
+export const FEE_REPLACEMENT_GENERIC_COPY =
+  "Runtime could not verify this replacement. Check the hash and try again.";
+
+/** Safe copy for `/api/apps/protected-content/fee-replacement` without upstream text. */
+export function feeReplacementStatusCopy(body) {
+  if (body?.status === "verified") return "";
+  const typed = body?.status;
+  if (
+    (typed === "awaiting_confirmation" || typed === "rejected_candidate" || typed === "unavailable")
+    && typeof body?.message === "string"
+    && body.message
+  ) {
+    return body.message;
+  }
+  return FEE_REPLACEMENT_GENERIC_COPY;
+}
+
 export function buyOutcomeFromAnswer(answer) {
   const progress = answer && typeof answer === "object" ? answer.buy_progress : null;
   if (
@@ -424,6 +448,7 @@ export function buyOutcomeFromAnswer(answer) {
     stage: progress.stage,
     awaitsPerson: progress.awaits_person,
     connectorId,
+    ...feeReplacementEffectFrom(progress),
   };
 }
 

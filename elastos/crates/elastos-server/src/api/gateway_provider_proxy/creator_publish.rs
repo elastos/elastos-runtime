@@ -97,7 +97,7 @@ fn runtime_custody_creator_may_issue_approval(reissue: bool) -> bool {
 /// typed answer beneath it says what is actually being waited for and whether
 /// anyone has to act. `WalletApproval` on an external signer is the only case
 /// that asks anything of the creator.
-fn runtime_custody_creator_effect_pending(
+pub(super) fn runtime_custody_creator_effect_pending(
     pending: crate::protected_content_runtime::RuntimeCustodyEffectPending,
     line: u32,
 ) -> anyhow::Error {
@@ -1124,7 +1124,7 @@ fn protected_content_publish_request(operation: &str, body: &[u8]) -> bool {
             .is_some_and(|request| request.get("protection").is_some())
 }
 
-async fn resolve_runtime_custody_creator_account(
+pub(super) async fn resolve_runtime_custody_creator_account(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
     wallet_account_id: &str,
@@ -1198,7 +1198,7 @@ pub(in crate::api::gateway) async fn resolve_runtime_custody_creator_mint_source
 /// has already settled is a replay, not a refusal. Only a mint that has
 /// recorded terms and raised nothing can safely be stopped over a changed
 /// default, which is why the question is not asked here.
-async fn resolve_runtime_custody_bound_creator_account(
+pub(super) async fn resolve_runtime_custody_bound_creator_account(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
     account_id: &str,
@@ -1417,11 +1417,13 @@ pub(crate) async fn resolve_runtime_custody_creator_publish_binding(
             }
         }
     }
-    let account = resolve_runtime_custody_wallet_default_account(
+    let account = super::creator_publish_reconcile::resolve_pending_or_default_creator_account(
         state,
         authority,
+        principal_id,
+        object_uri,
+        source_storage,
         &source.chain_namespace,
-        RUNTIME_CUSTODY_CREATOR_UNAVAILABLE_MESSAGE,
     )
     .await?;
     Ok(RuntimeCustodyCreatorPublishBinding {
@@ -1637,65 +1639,12 @@ fn runtime_custody_hex_quantity_to_u64(value: &str) -> anyhow::Result<u64> {
         .map_err(|_| creator_mint_unavailable_missing!()())
 }
 
-/// Decimal string from a canonical `0x` quantity. A price is `uint256` on
-/// chain, so it is widened to `u128` and rendered as text rather than parsed
-/// into anything narrower.
-/// The creator's price in the base units of the token they chose.
-///
-/// The decimals come from the deployment's own list of offered tokens, which
-/// is the only place they are stated, so the number that reaches the chain and
-/// the number the creator typed cannot disagree about scale. A token this
-/// deployment does not offer has unknown decimals and is refused rather than
-/// guessed at.
-///
-/// `native_amount_to_hex_quantity` does the arithmetic: exact integer work
-/// that rejects an amount more precise than its token, and the same conversion
-/// the Wallet's own send path uses. One implementation, not two.
-fn runtime_custody_creator_price_base_units(
-    source: &ResolvedProtectedContentCreatorMintSource,
-    chosen_pay_token: &str,
-    price: &str,
-) -> anyhow::Result<String> {
-    let chosen = chosen_pay_token.trim();
-    let token = if chosen.is_empty() {
-        source.pay_tokens.first()
-    } else {
-        source
-            .pay_tokens
-            .iter()
-            .find(|token| token.address.eq_ignore_ascii_case(chosen))
-    };
-    let decimals = match token {
-        Some(token) => u32::from(token.decimals),
-        // A deployment that offers no list priced in its chain's own coin,
-        // which every EVM states at eighteen.
-        None if chosen.is_empty() => RUNTIME_CUSTODY_NATIVE_PAY_TOKEN_DECIMALS,
-        None => {
-            tracing::warn!(
-                line = line!(),
-                pay_token = %chosen,
-                "runtime custody creator mint: pay token is not offered by this deployment"
-            );
-            return Err(creator_mint_unavailable_missing!()());
-        }
-    };
-    native_amount_to_hex_quantity(price, decimals).map_err(|(_, message)| {
-        tracing::warn!(
-            line = line!(),
-            decimals,
-            reason = %message,
-            "runtime custody creator mint: price is not an amount of the chosen token"
-        );
-        // The creator's own words about their own number, kept beneath the
-        // stable sentence: "supports at most 6 decimal places" is actionable
-        // where "unavailable" is not.
-        anyhow::anyhow!(message).context(RUNTIME_CUSTODY_CREATOR_UNAVAILABLE_MESSAGE)
-    })
-}
-
 /// Every EVM prices its own coin at eighteen decimals.
 pub(in crate::api::gateway) const RUNTIME_CUSTODY_NATIVE_PAY_TOKEN_DECIMALS: u32 = 18;
 
+/// Decimal string from a canonical `0x` quantity. A price is `uint256` on
+/// chain, so it is widened to `u128` and rendered as text rather than parsed
+/// into anything narrower.
 fn runtime_custody_hex_quantity_to_decimal(value: &str) -> anyhow::Result<String> {
     u128::from_str_radix(value.trim().trim_start_matches("0x"), 16)
         .map(|parsed| parsed.to_string())
@@ -2232,8 +2181,14 @@ pub(super) fn runtime_custody_creator_transaction_request(
 /// whose content id the chain's own binding confirms is bound, ends as
 /// `already_minted` ([`RuntimeCustodyCreatorMintBlocked::reverted_as_duplicate`]).
 /// Every other failure stays what it was.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mint receipt resolution carries effect, creator state, plan, and hash context"
+)]
 async fn resolve_runtime_custody_creator_mint_receipt(
     state: &GatewayState,
+    principal_id: &str,
+    effect_id: &str,
     mint_id: Digest32,
     creator_state: &elastos_protected_content_runtime::RuntimeMintCreatorState,
     creator_address: &str,
@@ -2286,7 +2241,17 @@ async fn resolve_runtime_custody_creator_mint_receipt(
                 );
                 return Err(anyhow::Error::new(blocked));
             }
-            return Err(creator_mint_chain_error(error, line!()));
+            return Err(
+                super::creator_publish_reconcile::map_creator_mint_receipt_error(
+                    state,
+                    principal_id,
+                    effect_id,
+                    transaction_hash,
+                    error,
+                    line!(),
+                )
+                .await?,
+            );
         }
     };
     let receipt: ResolvedProtectedContentMintReceipt =
@@ -2469,13 +2434,44 @@ pub(crate) async fn runtime_custody_publish_via_gateway(
     input: crate::protected_content_runtime::RuntimeCustodyLibrarySourceInput,
     terms_source: crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource,
 ) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
+    if terms_source == crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Requested
+    {
+        super::creator_publish_reconcile::save_pending_terms_before_escrow(
+            state,
+            authority,
+            &input.principal_id,
+            &input.object_uri,
+            &input.source_storage,
+            &input.wallet_account_id,
+            &input.wallet_account_address,
+            &input.copies,
+            &input.price,
+            &input.channel,
+            &input.pay_token,
+            input.listing.as_ref(),
+            input.pool_did.as_deref(),
+        )
+        .await?;
+    }
+    let principal_id = input.principal_id.clone();
+    let object_uri = input.object_uri.clone();
+    let source_storage = input.source_storage.clone();
     let (facts, prepared_input) =
         crate::protected_content_runtime::publish_runtime_custody_library_source(
             &state.data_dir,
             Arc::clone(&registry),
             input,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            super::creator_publish_reconcile::map_escrow_error_with_pending_terms(
+                &state.data_dir,
+                &principal_id,
+                &object_uri,
+                &source_storage,
+                error,
+            )
+        })?;
     let mut tail_input =
         crate::protected_content_runtime::RuntimeCustodyCreatorTailInput::from(&prepared_input);
     tail_input.terms_source = terms_source;
@@ -2495,6 +2491,28 @@ pub(crate) async fn runtime_custody_publish_object_via_gateway(
     input: crate::protected_content_runtime::RuntimeCustodyLibraryPublishObjectInput,
     terms_source: crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource,
 ) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
+    if terms_source == crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Requested
+    {
+        super::creator_publish_reconcile::save_pending_terms_before_escrow(
+            state,
+            authority,
+            &input.principal_id,
+            &input.object_uri,
+            &input.source_storage,
+            &input.wallet_account_id,
+            &input.wallet_account_address,
+            &input.copies,
+            &input.price,
+            &input.channel,
+            &input.pay_token,
+            input.listing.as_ref(),
+            input.pool_did.as_deref(),
+        )
+        .await?;
+    }
+    let principal_id = input.principal_id.clone();
+    let object_uri = input.object_uri.clone();
+    let source_storage = input.source_storage.clone();
     let mut tail_input =
         crate::protected_content_runtime::RuntimeCustodyCreatorTailInput::from(&input);
     tail_input.terms_source = terms_source;
@@ -2503,7 +2521,16 @@ pub(crate) async fn runtime_custody_publish_object_via_gateway(
         Arc::clone(&registry),
         input,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        super::creator_publish_reconcile::map_escrow_error_with_pending_terms(
+            &state.data_dir,
+            &principal_id,
+            &object_uri,
+            &source_storage,
+            error,
+        )
+    })?;
     runtime_custody_publish_creator_tail_from_facts(state, authority, registry, tail_input, facts)
         .await
 }
@@ -2592,7 +2619,7 @@ async fn runtime_custody_publish_creator_tail_from_facts(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
     registry: Arc<ProviderRegistry>,
-    input: crate::protected_content_runtime::RuntimeCustodyCreatorTailInput,
+    mut input: crate::protected_content_runtime::RuntimeCustodyCreatorTailInput,
     facts: crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
 ) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
     let mint_journal = crate::protected_content_runtime::runtime_mint_journal(&state.data_dir);
@@ -2618,81 +2645,44 @@ async fn runtime_custody_publish_creator_tail_from_facts(
         return Err(creator_mint_unavailable_missing!()());
     }
     let (desired_terms, price_hex, ledger) = match input.terms_source {
-        // Resume runs from the record and nothing else: the person typed
-        // nothing, and whatever the request carries about terms is not read.
+        // Resume runs from the record (or saved pre-escrow pending terms)
+        // and nothing else: whatever the request carries about terms is not read.
         crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Recorded => {
-            let recorded = mint
+            let pending = crate::protected_content_runtime::pending_terms::load(
+                &state.data_dir,
+                &input.principal_id,
+                &input.object_uri,
+                &input.source_storage,
+            )?;
+            let recorded = match mint
                 .creator_state()
                 .map(|state| state.desired_terms().clone())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        crate::protected_content_runtime::RUNTIME_CUSTODY_CREATOR_NOTHING_TO_RESUME_MESSAGE
-                    )
-                })?;
+                .or_else(|| pending.as_ref().map(|entry| entry.desired_terms.clone()))
+            {
+                Some(terms) => terms,
+                None => anyhow::bail!(
+                    crate::protected_content_runtime::RUNTIME_CUSTODY_CREATOR_NOTHING_TO_RESUME_MESSAGE
+                ),
+            };
+            if input.listing.is_none() {
+                if let Some(saved_listing) = pending.and_then(|entry| entry.listing) {
+                    input.listing = Some(saved_listing);
+                }
+            }
             let price_hex = recorded.price().to_string();
             let ledger = recorded.ledger().to_string();
             (recorded, price_hex, ledger)
         }
         crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Requested => {
-            // The creator's royalty split is part of the recorded terms, not of
-            // the request alone: a retry compares desired terms and re-encodes
-            // the chain call from them, so a split held only in the request
-            // could differ between attempts and silently change what the
-            // transaction pays out. Absent means the chain default, a single
-            // payee.
-            let royalties = input
-                .listing
-                .as_ref()
-                .map(|listing| {
-                    listing
-                        .royalties
-                        .iter()
-                        .map(|royalty| {
-                            elastos_protected_content_runtime::RuntimeMintRoyaltyShare::new(
-                                royalty.address.clone(),
-                                royalty.units,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .transpose()
-                .map_err(creator_mint_unavailable!())?
-                .unwrap_or_default();
-            // The access method travels with the royalty split for the same
-            // reason: it is a term the chain call is re-encoded from on a retry,
-            // not a description of the asset. A mint with no listing keeps the
-            // pre-listing behaviour, which was buy once.
-            let (access_method, reseller_cut) = input
-                .listing
-                .as_ref()
-                .map(|listing| (listing.access_method, listing.reseller_cut))
-                .unwrap_or_default();
-            // The channel and token the creator chose. Mint terms, so they
-            // arrive beside copies and price rather than inside the optional
-            // listing: a mint with no marketplace listing still has to settle
-            // somewhere.
-            let (ledger, chosen_pay_token) = (input.channel.clone(), input.pay_token.clone());
-            // The creator's price arrives as an amount of the token they chose,
-            // and is scaled here because this is where that token's decimals
-            // are known. The page used to scale it and then declare which
-            // decimals it had used, which made the declaration something to
-            // verify rather than something true -- and a page that got it
-            // wrong priced a sale a million-fold under.
-            let price_hex =
-                runtime_custody_creator_price_base_units(&source, &chosen_pay_token, &input.price)?;
-            let desired_terms =
-                elastos_protected_content_runtime::RuntimeMintCreatorDesiredTerms::new(
-                    creator_account.account_id.clone(),
-                    input.copies.clone(),
-                    price_hex.clone(),
-                    royalties,
-                    access_method,
-                    reseller_cut,
-                    ledger.clone(),
-                    chosen_pay_token,
-                )
-                .map_err(creator_mint_unavailable!())?;
-            (desired_terms, price_hex, ledger)
+            super::creator_publish_reconcile::build_requested_creator_terms(
+                &source,
+                &creator_account.account_id,
+                &input.copies,
+                &input.price,
+                &input.channel,
+                &input.pay_token,
+                input.listing.as_ref(),
+            )?
         }
     };
     // A new mint at other terms meets an earlier attempt. One that sent
@@ -2844,6 +2834,12 @@ async fn runtime_custody_publish_creator_tail_from_facts(
             mint = mint_journal
                 .bind_creator_state(facts.mint_id, creator_state.clone())
                 .map_err(creator_mint_unavailable!())?;
+            crate::protected_content_runtime::pending_terms::clear(
+                &state.data_dir,
+                &input.principal_id,
+                &input.object_uri,
+                &input.source_storage,
+            );
             creator_state
         }
     };
@@ -2927,6 +2923,12 @@ async fn runtime_custody_publish_creator_tail_from_facts(
             .await
             .map_err(|(_, message)| anyhow::anyhow!(message))?;
     let reissue = match existing {
+        RuntimeTransactionEffectProgress::FinalizedCreatorRevert => {
+            return Err(crate::protected_content_runtime::RuntimeCustodyAttemptConflict::transaction_reverted());
+        }
+        RuntimeTransactionEffectProgress::StaleNonceRetired => {
+            return Err(crate::protected_content_runtime::RuntimeCustodyAttemptConflict::transaction_cannot_land());
+        }
         RuntimeTransactionEffectProgress::Unknown
         | RuntimeTransactionEffectProgress::ClosedWithoutSignature => true,
         RuntimeTransactionEffectProgress::InConnector(_) => {
@@ -3075,6 +3077,15 @@ async fn complete_runtime_custody_creator_finality(
                 anyhow::Error::new(closed).context(RUNTIME_CUSTODY_CREATOR_UNAVAILABLE_MESSAGE)
             );
         }
+        Err((status, message))
+            if status == StatusCode::CONFLICT
+                && message
+                    == super::gateway_transaction_effects::TRANSACTION_EFFECT_CANNOT_LAND =>
+        {
+            return Err(
+                crate::protected_content_runtime::RuntimeCustodyAttemptConflict::transaction_cannot_land(),
+            );
+        }
         // Signed and sent, and the Chain's sources have not seen it yet. Asking
         // again reconciles the same transaction; nothing is signed or sent.
         Err(error) if chain_has_not_seen_transaction(&error) => {
@@ -3085,6 +3096,11 @@ async fn complete_runtime_custody_creator_finality(
             );
             return Err(runtime_custody_creator_effect_pending(
                 crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_chain_settlement()
+                    .with_fee_replacement(runtime_fee_replacement_effect_id(
+                        state,
+                        principal_id,
+                        effect_binding.effect_id(),
+                    ))
                     .with_progress(
                         crate::protected_content_runtime::runtime_custody_creator_progress_with_public_metadata(
                             &mint,
@@ -3109,6 +3125,11 @@ async fn complete_runtime_custody_creator_finality(
     if completion.receipt.is_none() || completion.completion_pending {
         return Err(runtime_custody_creator_effect_pending(
             crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_chain_settlement()
+                .with_fee_replacement(runtime_fee_replacement_effect_id(
+                    state,
+                    principal_id,
+                    effect_binding.effect_id(),
+                ))
                 .with_progress(
                     crate::protected_content_runtime::runtime_custody_creator_progress_with_public_metadata(
                         &mint,
@@ -3139,6 +3160,8 @@ async fn complete_runtime_custody_creator_finality(
     // probe rather than being kept unused; a resale path builds what it needs.
     let receipt = resolve_runtime_custody_creator_mint_receipt(
         state,
+        principal_id,
+        effect_binding.effect_id(),
         facts.mint_id,
         &creator_state,
         &creator_account.address,
@@ -3437,6 +3460,12 @@ fn creator_finality_observed_state(
         }
         RuntimeTransactionEffectProgress::ClosedWithoutSignature => {
             crate::protected_content_runtime::CreatorFinalityObservedState::ClosedWithoutSignature
+        }
+        RuntimeTransactionEffectProgress::FinalizedCreatorRevert => {
+            crate::protected_content_runtime::CreatorFinalityObservedState::FinalizedRevert
+        }
+        RuntimeTransactionEffectProgress::StaleNonceRetired => {
+            crate::protected_content_runtime::CreatorFinalityObservedState::CannotLand
         }
         RuntimeTransactionEffectProgress::Signed => {
             crate::protected_content_runtime::CreatorFinalityObservedState::Signed

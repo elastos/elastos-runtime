@@ -811,6 +811,188 @@ fn external_transaction_handoff_with_expiry(
     ));
 }
 
+#[test]
+fn external_fee_replacement_chain_outcome_binds_replacement_and_rejects_managed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal_id = "person:local:alice";
+    let connector = "wallet-metamask";
+    let external_address = "0x3333333333333333333333333333333333333333";
+    let external_account_id = format!("wallet:eip155:20:{external_address}");
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            connector,
+            WalletProviderOperationV2::LinkVerifiedAccount {
+                proof_binding_id: format!("proof:eip155:20:{external_address}"),
+                chain_namespace: "eip155:20".into(),
+                address: external_address.into(),
+                proof_type: "siwe".into(),
+                label: None,
+                provider_id: None,
+                wallet_peer_name: None,
+            },
+        ),
+        Response::Ok { .. }
+    ));
+
+    let original_hash = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    let replacement_hash = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    let mut payload = transaction_intent_payload(external_address);
+    payload["page_url"] = json!("https://ela.city/cinema/view/test");
+    payload["origin"] = json!("https://ela.city");
+    payload["network"] = json!({ "id": "esc-mainnet" });
+    let (request_id, payload_hash) = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "system",
+        WalletProviderOperationV2::RequestApproval {
+            account_id: external_account_id.clone(),
+            chain_namespace: "eip155:20".into(),
+            intent: "transaction_intent".into(),
+            resource: "elastos://chain/esc-mainnet/broadcast_transaction".into(),
+            reason: "Buy protected content".into(),
+            payload,
+            expires_at: now_ts().saturating_add(APPROVAL_REQUEST_TTL_SECS),
+        },
+    ) {
+        Response::Ok { data: Some(data) } => (
+            data["approval_request"]["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            data["approval_request"]["payload_hash"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        ),
+        other => panic!("expected approval request, got {other:?}"),
+    };
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            connector,
+            WalletProviderOperationV2::ApproveConnectorHandoff {
+                request_id: request_id.clone(),
+                reason: "Buy protected content".into(),
+            },
+        ),
+        Response::Ok { .. }
+    ));
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            connector,
+            WalletProviderOperationV2::CompleteConnectorHandoff {
+                request_id: request_id.clone(),
+                payload_hash,
+                signature: None,
+                signature_type: None,
+                public_key: None,
+                signer: external_address.into(),
+                transaction_hash: Some(original_hash.into()),
+            },
+        ),
+        Response::Ok { .. }
+    ));
+
+    let valid_outcome = ValidatedChainOutcomeV1 {
+        schema: elastos_wallet_contract::VALIDATED_CHAIN_OUTCOME_SCHEMA.to_string(),
+        approval_request_id: request_id.clone(),
+        account_id: external_account_id.clone(),
+        chain_namespace: "eip155:20".into(),
+        network: elastos_wallet_contract::PublicNetwork::new("esc-mainnet").unwrap(),
+        binding: ValidatedChainOutcomeBindingV1::ExternalConnector {
+            connector_id: connector.into(),
+            originating_address: external_address.into(),
+        },
+        transaction_hash: replacement_hash.into(),
+        chain_observation: json!({
+            "schema": "elastos.chain.protected-content-fee-replacement/v1",
+            "network": "esc-mainnet",
+            "original_hash": original_hash,
+            "receipt": {
+                "transactionHash": replacement_hash,
+                "status": "0x1",
+                "blockNumber": "0x2a"
+            },
+            "replacement": {
+                "hash": replacement_hash,
+                "from": external_address
+            }
+        }),
+        confirmed_at: now_ts(),
+    };
+
+    let mut wrong_original = valid_outcome.clone();
+    wrong_original.chain_observation["original_hash"] =
+        json!("0x3333333333333333333333333333333333333333333333333333333333333333");
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            "system",
+            WalletProviderOperationV2::AttachValidatedChainOutcome {
+                outcome: wrong_original,
+            },
+        ),
+        Response::Error { ref code, .. } if code == "chain_outcome_conflict"
+    ));
+
+    let mut wrong_from = valid_outcome.clone();
+    wrong_from.chain_observation["replacement"]["from"] =
+        json!("0x4444444444444444444444444444444444444444");
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            "system",
+            WalletProviderOperationV2::AttachValidatedChainOutcome {
+                outcome: wrong_from,
+            },
+        ),
+        Response::Error { ref code, .. } if code == "chain_outcome_conflict"
+    ));
+
+    let mut managed_spoof = valid_outcome.clone();
+    managed_spoof.binding = ValidatedChainOutcomeBindingV1::ManagedSigned {
+        signed_transaction_sha256: format!("sha256:{}", "a".repeat(64)),
+    };
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            "system",
+            WalletProviderOperationV2::AttachValidatedChainOutcome {
+                outcome: managed_spoof,
+            },
+        ),
+        Response::Error { ref code, .. } if code == "chain_outcome_conflict"
+    ));
+
+    for _ in 0..2 {
+        match invoke_wallet(
+            &mut provider,
+            principal_id,
+            "system",
+            WalletProviderOperationV2::AttachValidatedChainOutcome {
+                outcome: valid_outcome.clone(),
+            },
+        ) {
+            Response::Ok { data: Some(data) } => {
+                assert_eq!(
+                    data["approval_request"]["validated_chain_outcome"]["transaction_hash"],
+                    replacement_hash
+                );
+            }
+            other => panic!("expected idempotent fee replacement outcome, got {other:?}"),
+        }
+    }
+}
+
 /// A lapsed approval is replaced by its retry, not duplicated beside it.
 ///
 /// The request id is derived from what is being approved, so a second attempt

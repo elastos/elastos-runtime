@@ -567,6 +567,19 @@ button {
   box-shadow: var(--shadow-hover);
 }
 
+#fee-replacement-dialog {
+  width: min(520px, calc(100% - 24px));
+  padding: 0;
+}
+
+#fee-replacement-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+
+#fee-replacement-dialog .store-import-input {
+  width: 100%;
+}
+
 .modal-header {
   position: relative;
   display: flex;
@@ -817,6 +830,8 @@ button {
 
 .offer-row-action {
   flex: 0 0 auto;
+  display: grid;
+  gap: 6px;
 }
 
 .offer-row-empty {

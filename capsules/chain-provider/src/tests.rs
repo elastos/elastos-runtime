@@ -34,6 +34,7 @@ use sha3::Digest as _;
 use x_wing::kem::{Decapsulator as _, KeyExport as _};
 use x_wing::TryKeyInit as _;
 
+mod fee_replacement;
 mod item_finality;
 mod mint_revert;
 mod rate_limit;

@@ -967,11 +967,32 @@ export function effectPendingFrom(envelope) {
   if (!pending || typeof pending !== "object") {
     return null;
   }
+  const effectId = pending.fee_replacement?.effect_id;
   return {
     reason: String(pending.reason || ""),
     awaitsPerson: pending.awaits_person === true,
     connectorId: pending.connector_id ? String(pending.connector_id) : "",
+    ...(typeof effectId === "string" && /^transaction-effect:sha256:[0-9a-f]{64}$/.test(effectId)
+      ? { feeReplacementEffectId: effectId }
+      : {}),
   };
+}
+
+export const FEE_REPLACEMENT_GENERIC_COPY =
+  "Runtime could not verify this replacement. Check the hash and try again.";
+
+/** Safe copy for `/api/apps/protected-content/fee-replacement` without upstream text. */
+export function feeReplacementStatusCopy(body) {
+  if (body?.status === "verified") return "";
+  const typed = body?.status;
+  if (
+    (typed === "awaiting_confirmation" || typed === "rejected_candidate" || typed === "unavailable")
+    && typeof body?.message === "string"
+    && body.message
+  ) {
+    return body.message;
+  }
+  return FEE_REPLACEMENT_GENERIC_COPY;
 }
 
 /**
@@ -1179,6 +1200,9 @@ export function failureDetailRows(error) {
       source_changed: "this file is not the one it started from",
       authority_changed: "it started under another account or setup",
       dispatch_uncertain: "a request it sent has an unknown outcome",
+      custody_saved: "this attempt is saved while custody Homes finish. Choose Resume when they are ready",
+      transaction_reverted: "the chain finalized the failed transaction",
+      transaction_cannot_land: "its wallet nonce was already used",
       approval_open: "its approval is still open. Decline it in Wallet, then try again, or resume it",
       listing_unreadable: "its listing could not be read, so it is kept as it is",
     };
@@ -1230,6 +1254,8 @@ const UNFINISHED_STAGE_LABELS = {
   transaction_sent: "Chain confirmation",
   transaction_unconfirmed: "Chain confirmation",
   transaction_mined: "Assemble listing",
+  transaction_reverted: "Transaction failed",
+  transaction_cannot_land: "Transaction cannot land",
   listing_not_assembled: "Assemble listing",
 };
 
@@ -1343,7 +1369,7 @@ export function unfinishedDialogModel(answer, payTokens) {
         Object.hasOwn(UNFINISHED_STAGE_LABELS, entry.stage)
           ? UNFINISHED_STAGE_LABELS[entry.stage]
           : "an unfinished step"
-      }.`,
+      }.${entry.stage === "escrow_incomplete" ? " This attempt is saved. Choose Resume to continue." : ""}`,
       termsText: entry.resume === "recorded_terms"
         ? formatRecordedTerms(entry.terms, payTokens)
         : "Its terms were not recorded yet, so you will enter them again.",
@@ -1378,12 +1404,17 @@ export function renderUnfinishedDialog(doc, model, { onResume, onStartOver }) {
     }
     const actions = doc.createElement("div");
     actions.className = "success-actions";
-    const resume = doc.createElement("button");
-    resume.className = "btn";
-    resume.type = "button";
-    resume.textContent = "Resume";
-    resume.addEventListener("click", () => onResume(item.entry));
-    actions.append(resume);
+    if (
+      item.entry.stage !== "transaction_reverted"
+      && item.entry.stage !== "transaction_cannot_land"
+    ) {
+      const resume = doc.createElement("button");
+      resume.className = "btn";
+      resume.type = "button";
+      resume.textContent = "Resume";
+      resume.addEventListener("click", () => onResume(item.entry));
+      actions.append(resume);
+    }
     if (item.canStartOver) {
       const startOver = doc.createElement("button");
       startOver.className = "btn btn-secondary";
@@ -1838,6 +1869,7 @@ function bootCreatorApp() {
   let resumeTarget = null;
   // Asks for the last run again ("Check again"), whichever kind it was.
   let retryLast = null;
+  let feeReplacement = null;
   // Settles once the host has said which tokens a price may be in, which is
   // what a recorded price is read back in.
   let channelsReady = Promise.resolve();
@@ -2213,6 +2245,7 @@ function bootCreatorApp() {
   // Show which file a continued mint is about, in the same place a picked
   // file shows.
   function showResumeTarget(entry, meta) {
+    if (feeReplacement?.uri !== entry.uri) showFeeReplacement();
     selectedFile = null;
     libraryHandoffActive = false;
     resumeTarget = {
@@ -2438,6 +2471,7 @@ function bootCreatorApp() {
 
   function onFile(file) {
     if (!file || submitting) return;
+    showFeeReplacement();
     selectedFile = file;
     resumeTarget = null;
     libraryHandoffRevision = "";
@@ -3181,6 +3215,7 @@ function bootCreatorApp() {
         // escrow as still running, because the budget happened to be spent, is
         // how a finished stage came to look unfinished.
         applyServerProgress(error.progress);
+        showFeeReplacement(pending.feeReplacementEffectId, targetUri);
         phase = pendingPhase(phase, pending, Date.now());
         if (phase.waitedMs >= pendingBudgetMs(phase)) {
           // Say what actually happened: this page stopped asking. The wait may
@@ -3320,6 +3355,7 @@ function bootCreatorApp() {
   // keeps the account it started with and that account may no longer be the
   // one they would choose today.
   function showSuccess(mintId, settled, shareLink = "") {
+    showFeeReplacement();
     listed = true;
     finalityPending = false;
     refreshRecoveryBundleNudge();
@@ -3404,6 +3440,63 @@ function bootCreatorApp() {
     clearFailureDetails();
     renderFailureDetails(error);
     renderResumeAction();
+    showFeeReplacement(pending?.feeReplacementEffectId, lastTargetUri);
+  }
+
+  function showFeeReplacement(effectId, uri) {
+    if (effectId && uri && feeReplacement?.effectId === effectId && feeReplacement.uri === uri) return;
+    const panel = document.querySelector("#fee-replacement");
+    if (!panel) return;
+    panel.hidden = !effectId || !uri;
+    const form = panel.querySelector("form");
+    form.reset();
+    form.querySelector("button").disabled = false;
+    form.querySelector("[role=status]").textContent = "";
+    panel.open = false;
+    const pending = panel.hidden ? null : { effectId, uri };
+    feeReplacement = pending;
+    form.onsubmit = pending ? async (event) => {
+      event.preventDefault();
+      const button = form.querySelector("button");
+      if (button.disabled || feeReplacement !== pending || lastTargetUri !== uri) return;
+      const status = form.querySelector("[role=status]");
+      const replacementHash = form.elements.replacement_hash.value.trim();
+      if (!/^0x[0-9a-fA-F]{64}$/.test(replacementHash)) {
+        status.textContent = "Enter a transaction hash with 0x followed by 64 hexadecimal characters.";
+        return;
+      }
+      button.disabled = true;
+      status.textContent = "Checking the replacement transaction…";
+      try {
+        const response = await fetch("/api/apps/protected-content/fee-replacement", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-elastos-home-token": homeToken },
+          body: JSON.stringify({ effect_id: effectId, replacement_hash: replacementHash }),
+        });
+        const body = await response.json();
+        if (!response.ok || body.status !== "verified") {
+          if (feeReplacement !== pending) return;
+          status.textContent = feeReplacementStatusCopy(body);
+          button.disabled = false;
+          return;
+        }
+      } catch {
+        if (feeReplacement !== pending) return;
+        status.textContent = feeReplacementStatusCopy(null);
+        button.disabled = false;
+        return;
+      }
+      if (feeReplacement !== pending || lastTargetUri !== uri) return;
+      status.textContent = "Replacement verified. Checking the listing…";
+      if (!submitting && retryLast) {
+        try {
+          await retryLast();
+        } catch (error) {
+          if (error?.pending) showPending(error.pending, error);
+          else showFailure(error);
+        }
+      }
+    } : null;
   }
 
   // Resuming is protecting the same file again, which picks the same mint back
@@ -3554,6 +3647,7 @@ function bootCreatorApp() {
   // tells the creator nothing they can act on. Everything else the server said
   // goes behind the disclosure rather than into the sentence.
   function showFailure(error) {
+    showFeeReplacement();
     if (!error?.pending) {
       finalityPending = false;
     }
@@ -3572,6 +3666,7 @@ function bootCreatorApp() {
 
   function resetForAnotherFile() {
     if (submitting || finalityPending) return;
+    showFeeReplacement();
     selectedFile = null;
     resumeTarget = null;
     retryLast = null;

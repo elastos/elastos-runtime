@@ -9,6 +9,7 @@
 
 mod creator_finality_watcher;
 mod creator_recovery_escrow;
+pub(crate) mod pending_terms;
 #[cfg(test)]
 mod pool_mint_tests;
 pub mod remote_dash_source;
@@ -239,12 +240,14 @@ macro_rules! release_unavailable_missing {
 }
 
 mod creator;
+mod creator_progress;
 mod custody;
 mod library_publish;
 mod listing;
 mod viewer;
 
 pub use self::creator::*;
+pub(crate) use self::creator_progress::*;
 pub use self::custody::*;
 pub use self::library_publish::*;
 pub(crate) use self::listing::*;

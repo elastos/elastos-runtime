@@ -22,7 +22,7 @@ use super::super::gateway_tests::cs_child_saves::{
 };
 use super::*;
 
-const STORE_FILE: &str = ".AppData/ElastOS/Runtime/transaction-effects.json";
+const STORE_FILE: &str = ".AppData/ElastOS/Runtime/transaction-effects-v2.json";
 const EFFECT_ID: &str =
     "transaction-effect:sha256:c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5";
 const ADDRESS: &str = "0x00000000000000000000000000000000000000c5";
@@ -53,10 +53,13 @@ fn small_store(authority: &RuntimeWalletAuthority) -> RuntimeTransactionEffectSt
         wallet_transaction_hash: None,
         signed_result: None,
         receipt: None,
+        external_fee_recovery: None,
         requested_audit_completed: false,
         projection_completed: false,
         completion_audit_completed: false,
         completion_error: None,
+        finalized_creator_revert: false,
+        stale_nonce_retired: false,
         created_at: 1_700_000_000,
         updated_at: 1_700_000_000,
     };

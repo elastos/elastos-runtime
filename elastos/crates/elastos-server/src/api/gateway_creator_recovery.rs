@@ -123,6 +123,12 @@ async fn runtime_custody_creator_effect_progress(
             Ok(RuntimeTransactionEffectProgress::Mined) => {
                 RuntimeCustodyCreatorEffectProgress::Mined
             }
+            Ok(RuntimeTransactionEffectProgress::FinalizedCreatorRevert) => {
+                RuntimeCustodyCreatorEffectProgress::FinalizedRevert
+            }
+            Ok(RuntimeTransactionEffectProgress::StaleNonceRetired) => {
+                RuntimeCustodyCreatorEffectProgress::CannotLand
+            }
             Ok(RuntimeTransactionEffectProgress::InConnector(connector)) => {
                 RuntimeCustodyCreatorEffectProgress::InConnector { connector }
             }
@@ -430,6 +436,18 @@ pub(crate) async fn runtime_custody_unfinished_mint_via_gateway(
         source_storage,
     )?
     else {
+        if let Some(pending) = crate::protected_content_runtime::pending_terms::load(
+            &state.data_dir,
+            principal_id,
+            object_uri,
+            source_storage,
+        )? {
+            return Ok(RuntimeCustodyUnfinishedMintOutcome::Unfinished(
+                crate::protected_content_runtime::pending_terms::unfinished_json(
+                    &pending.desired_terms,
+                ),
+            ));
+        }
         return Ok(RuntimeCustodyUnfinishedMintOutcome::Nothing);
     };
     let attempt = crate::protected_content_runtime::runtime_custody_creator_attempt_lock(
@@ -438,6 +456,12 @@ pub(crate) async fn runtime_custody_unfinished_mint_via_gateway(
     );
     let _attempt = attempt.lock().await;
     // Read again under the lock: a publish may have moved it since the scan.
+    let pending = crate::protected_content_runtime::pending_terms::load(
+        &state.data_dir,
+        principal_id,
+        object_uri,
+        source_storage,
+    )?;
     let Some(mint) = crate::protected_content_runtime::runtime_custody_open_mint_for_source(
         &state.data_dir,
         principal_id,
@@ -445,15 +469,37 @@ pub(crate) async fn runtime_custody_unfinished_mint_via_gateway(
         source_storage,
     )?
     else {
+        if let Some(pending) = pending {
+            return Ok(RuntimeCustodyUnfinishedMintOutcome::Unfinished(
+                crate::protected_content_runtime::pending_terms::unfinished_json(
+                    &pending.desired_terms,
+                ),
+            ));
+        }
         return Ok(RuntimeCustodyUnfinishedMintOutcome::Nothing);
     };
     let Some(stage) = classify_runtime_custody_creator_attempt(state, authority, &mint).await?
     else {
+        if let Some(pending) = pending {
+            if mint.custody_terminal()
+                == Some(elastos_protected_content_runtime::RuntimeCustodyTerminalKind::AbortedPartialProvision)
+            {
+                return Ok(RuntimeCustodyUnfinishedMintOutcome::Unfinished(
+                    crate::protected_content_runtime::pending_terms::unfinished_json(
+                        &pending.desired_terms,
+                    ),
+                ));
+            }
+        }
         return Ok(RuntimeCustodyUnfinishedMintOutcome::Nothing);
     };
     if stage.recoverable() {
         return Ok(RuntimeCustodyUnfinishedMintOutcome::Unfinished(
-            crate::protected_content_runtime::runtime_custody_unfinished_mint_json(&mint, stage),
+            crate::protected_content_runtime::runtime_custody_unfinished_mint_with_pending_json(
+                &mint,
+                stage,
+                pending.as_ref().map(|entry| &entry.desired_terms),
+            ),
         ));
     }
     match archive_runtime_custody_creator_attempt_locked(

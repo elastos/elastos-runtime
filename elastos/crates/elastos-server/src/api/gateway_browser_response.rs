@@ -127,9 +127,9 @@ pub(in crate::api::gateway) async fn browser_provider_resource_result(
         })
 }
 
-pub(in crate::api::gateway) fn provider_response_error_message(
+pub(in crate::api::gateway) fn provider_response_admission_error(
     response: &serde_json::Value,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let mut current = response;
     for _ in 0..4 {
         match current.get("status").and_then(|value| value.as_str()) {
@@ -137,12 +137,14 @@ pub(in crate::api::gateway) fn provider_response_error_message(
                 let code = current
                     .get("code")
                     .and_then(|value| value.as_str())
-                    .unwrap_or("provider_error");
+                    .unwrap_or("provider_error")
+                    .to_string();
                 let message = current
                     .get("message")
                     .and_then(|value| value.as_str())
-                    .unwrap_or("provider returned an error");
-                return Some(format!("{code}: {message}"));
+                    .unwrap_or("provider returned an error")
+                    .to_string();
+                return Some((code, message));
             }
             Some("ok") => {
                 let data = current.get("data").filter(|value| value.is_object())?;
@@ -152,4 +154,10 @@ pub(in crate::api::gateway) fn provider_response_error_message(
         }
     }
     None
+}
+
+pub(in crate::api::gateway) fn provider_response_error_message(
+    response: &serde_json::Value,
+) -> Option<String> {
+    provider_response_admission_error(response).map(|(code, message)| format!("{code}: {message}"))
 }

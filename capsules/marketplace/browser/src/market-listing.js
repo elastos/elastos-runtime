@@ -1,3 +1,5 @@
+import { feeReplacementEffectFrom } from "./listing.js";
+
 // The market listing contract, as Runtime publishes it, and the buy_offer
 // answer contract, as Runtime answers it.
 //
@@ -275,7 +277,7 @@ export function parseBuyOfferAnswer(value) {
   ) {
     const connectorId = typeof progress.connector_id === "string" ? progress.connector_id : "";
     if (progress.resumable) {
-      return { kind: "wait", stage: progress.stage, awaitsPerson: progress.awaits_person, connectorId };
+      return { kind: "wait", stage: progress.stage, awaitsPerson: progress.awaits_person, connectorId, ...feeReplacementEffectFrom(progress) };
     }
     return { kind: "failed", stage: progress.stage, awaitsPerson: false, connectorId };
   }

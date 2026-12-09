@@ -1282,11 +1282,14 @@ mod buy_offer;
 mod collaboration_presence;
 mod content_sandbox;
 mod creator_channels;
+#[cfg(unix)]
+mod creator_pending_terms;
 pub(in crate::api) mod cs_child_saves;
 #[cfg(unix)]
 mod custody;
 mod documents;
 mod esp;
+mod fee_replacement_route;
 mod frontdoor;
 #[path = "../gateway_browser_route_tests.rs"]
 mod gateway_browser_route_tests;

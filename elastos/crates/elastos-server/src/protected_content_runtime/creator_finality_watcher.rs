@@ -530,6 +530,8 @@ pub(crate) fn creator_finality_publication_recorded(
 pub(crate) enum CreatorFinalityObservedState {
     Awaiting,
     ClosedWithoutSignature,
+    FinalizedRevert,
+    CannotLand,
     Signed,
     Mined,
     Settled,
@@ -549,7 +551,9 @@ pub(crate) const fn creator_finality_action(
 ) -> CreatorFinalityAction {
     match observed {
         CreatorFinalityObservedState::Awaiting => CreatorFinalityAction::Wait,
-        CreatorFinalityObservedState::ClosedWithoutSignature => CreatorFinalityAction::Deactivate,
+        CreatorFinalityObservedState::ClosedWithoutSignature
+        | CreatorFinalityObservedState::FinalizedRevert
+        | CreatorFinalityObservedState::CannotLand => CreatorFinalityAction::Deactivate,
         CreatorFinalityObservedState::Signed
         | CreatorFinalityObservedState::Mined
         | CreatorFinalityObservedState::Settled => CreatorFinalityAction::Advance,

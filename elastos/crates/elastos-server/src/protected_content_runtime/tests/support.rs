@@ -8153,3 +8153,153 @@ async fn availability_test_receipts_stamp_fixed_or_at_issue() {
         "{stamped} is not the issue time"
     );
 }
+
+#[cfg(unix)]
+struct ToggleableMintCustodyProvider {
+    expected_issuer: RuntimeOperationIssuerKeyV1,
+    nodes: Vec<NodePublicKey>,
+    second_home_online: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl Provider for ToggleableMintCustodyProvider {
+    async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider(
+            "toggleable custody is invoke-only".to_string(),
+        ))
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec![CUSTODY_PROVIDER_ID]
+    }
+
+    fn name(&self) -> &'static str {
+        CUSTODY_PROVIDER_ID
+    }
+
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        let mut inner = request.clone();
+        if let Some(object) = inner.as_object_mut() {
+            object.remove("_runtime_invocation");
+        }
+        if inner.get("op").and_then(Value::as_str) != Some("provision_node_share") {
+            return Err(ProviderError::Provider(
+                "expected provision_node_share".to_string(),
+            ));
+        }
+        let bytes =
+            serde_json::to_vec(&inner).map_err(|e| ProviderError::Provider(e.to_string()))?;
+        let now = crate::auth::now_ts();
+        for (index, node) in self.nodes.iter().enumerate() {
+            let Ok(validated) = ValidatedCustodyProviderRequestV1::decode_and_validate_at(
+                &bytes,
+                self.expected_issuer,
+                *node,
+                now,
+            ) else {
+                continue;
+            };
+            if index > 0 && !self.second_home_online.load(Ordering::SeqCst) {
+                return Err(ProviderError::Provider("custody home offline".to_string()));
+            }
+            let provision = validated
+                .provision_node_share()
+                .map_err(|_| ProviderError::Provider("provision request invalid".to_string()))?;
+            let response = CustodyProviderResponseV1::new_provisioned(provision)
+                .map_err(|_| ProviderError::Provider("provision response invalid".to_string()))?;
+            let value = serde_json::from_slice(
+                &response
+                    .to_json_vec()
+                    .map_err(|e| ProviderError::Provider(e.to_string()))?,
+            )
+            .map_err(|e| ProviderError::Provider(e.to_string()))?;
+            return Ok(ok_provider_response(value));
+        }
+        Err(ProviderError::Provider(
+            "provision did not match selected node".to_string(),
+        ))
+    }
+}
+
+/// Install an in-process pool composition and scripted object-protect +
+/// custody providers so a gateway publish test can simulate `< 2` custody Homes
+/// reachable and then recover without external provider binaries.
+#[cfg(unix)]
+pub(crate) async fn install_toggleable_object_escrow_for_test(
+    data_dir: &Path,
+    registry: &Arc<ProviderRegistry>,
+    plaintext: &[u8],
+    second_home_online: Arc<AtomicBool>,
+) {
+    owner_only_dir(data_dir);
+    write_device_key(data_dir, 0x21);
+    let (epoch, composition_now) = write_library_publish_test_composition(data_dir);
+    let committee = validated_custody_committee_for_epoch(&epoch, composition_now);
+    let mut script = Vec::new();
+    for _ in 0..2 {
+        let (mut sealer, header) =
+            PayloadSealerV1::open("application/pdf", plaintext.len() as u64).unwrap();
+        script.push(Ok(ok_typed_protect_provider_response(
+            ProtectProviderResponseV1::new_object_opened(&header).unwrap(),
+        )));
+        for (index, chunk) in plaintext.chunks(1_048_576).enumerate() {
+            let framed = sealer.seal_chunk(index as u32, chunk).unwrap();
+            script.push(Ok(ok_typed_protect_provider_response(
+                ProtectProviderResponseV1::new_object_chunk_protected(&framed).unwrap(),
+            )));
+        }
+        let sealed = sealer.finish_unprovisioned().unwrap();
+        let envelope = provision_custody_envelope(
+            sealed.encrypted_content_identity().clone(),
+            sealed.content_key(),
+            &committee,
+        )
+        .unwrap();
+        let identity = ChunkedPayloadObjectIdentityV1::new(
+            sealed.encrypted_content_identity().clone(),
+            "application/pdf",
+            plaintext.len() as u64,
+            u32::try_from(header.len()).unwrap(),
+        )
+        .unwrap();
+        script.push(Ok(ok_typed_protect_provider_response(
+            ProtectProviderResponseV1::new_object_finalized(
+                &identity,
+                envelope.manifest().content_key_commitment(),
+                &envelope,
+            )
+            .unwrap(),
+        )));
+        script.push(closed_protect_response());
+    }
+    let protect = Arc::new(ObjectProtectTestProvider {
+        responses: Mutex::new(script.into()),
+        ops: Mutex::new(Vec::new()),
+    });
+    registry
+        .register_runtime_provider_target(PROTECT_PROVIDER_ID, protect)
+        .await
+        .unwrap();
+    registry
+        .register_runtime_provider_target(
+            CUSTODY_PROVIDER_ID,
+            Arc::new(ToggleableMintCustodyProvider {
+                expected_issuer: derived_device_runtime_issuer(0x21),
+                nodes: epoch
+                    .statement()
+                    .nodes()
+                    .iter()
+                    .map(|n| n.node_public_key())
+                    .collect(),
+                second_home_online,
+            }),
+        )
+        .await
+        .unwrap();
+    registry
+        .set_carrier_invoker(Arc::new(LoopbackCustodyCarrierInvoker {
+            registry: Arc::downgrade(registry),
+        }))
+        .await;
+}
