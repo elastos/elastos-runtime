@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import subprocess
 import sys
@@ -33,6 +34,26 @@ def fixture_environment(cwd):
     return environment
 
 
+class OpenFileLimitTests(unittest.TestCase):
+    def test_raise_open_file_limit_handles_host_limits_and_fallback(self):
+        cases = (
+            ((65536, 65536), (), None),
+            ((256, 4096), ((resource.RLIMIT_NOFILE, (4096, 4096)),), None),
+            ((256, resource.RLIM_INFINITY),
+             ((resource.RLIMIT_NOFILE, (65536, resource.RLIM_INFINITY)),), None),
+            ((256, resource.RLIM_INFINITY),
+             ((resource.RLIMIT_NOFILE, (65536, resource.RLIM_INFINITY)),
+              (resource.RLIMIT_NOFILE, (10240, resource.RLIM_INFINITY))),
+             [OSError("target refused"), None]),
+        )
+        for limits, expected_calls, side_effect in cases:
+            with self.subTest(limits=limits, side_effect=side_effect):
+                with mock.patch.object(resource, "getrlimit", return_value=limits), \
+                        mock.patch.object(resource, "setrlimit", side_effect=side_effect) as setrlimit:
+                    GATE.raise_open_file_limit()
+                self.assertEqual(tuple(call.args for call in setrlimit.call_args_list), expected_calls)
+
+
 class PrepushTests(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
@@ -45,6 +66,9 @@ class PrepushTests(unittest.TestCase):
         self.env = {**fixture_environment(self.tmp),
                     "PREPUSH_ROOT": str(self.root), "PREPUSH_LOG": str(self.log)}
         self.env.pop("CARGO_BUILD_BUILD_DIR", None)
+        self.env.pop("ELASTOS_TEST_BAIL", None)
+        self.env.pop("CI", None)
+        self.env.pop("ELASTOS_PREPUSH_FULL_BEHAVIOUR", None)
         self.git("init", "-q", "-b", "develop")
         subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True, env=self.env)
         self.write("elastos/Cargo.toml", "[workspace]\n")
@@ -96,7 +120,8 @@ class PrepushTests(unittest.TestCase):
                                       "rustflags": os.environ.get("RUSTFLAGS"),
                                       "encoded_rustflags": os.environ.get("CARGO_ENCODED_RUSTFLAGS"),
                                       "git_env": [k for k in os.environ if k.startswith("GIT_")],
-                                      "provider_env": {k: v for k, v in os.environ.items() if k.startswith("ELASTOS_TEST_")}}) + "\\n")
+                                      "provider_env": {k: v for k, v in os.environ.items()
+                                                       if k.startswith("ELASTOS_TEST_") and k.endswith("_BIN")}}) + "\\n")
             if pathlib.Path(sys.argv[0]).name == "node":
                 if "--test" in args and os.environ.get("PREPUSH_BEHAVIOUR_FAIL"):
                     print("✖ failing tests:\\n✖ fixture behaviour")
@@ -558,8 +583,14 @@ class PrepushTests(unittest.TestCase):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("+ ./scripts/test-source-gate.sh", result.stdout)
+        self.assertIn("+ ./scripts/test-behaviour.sh --bail\n", result.stdout)
         self.assertLess(result.stdout.index("+ ./scripts/test-source-gate.sh"),
                         result.stdout.index("+ ./scripts/test-behaviour.sh"))
+        no_bail = self.invoke(extra={"ELASTOS_TEST_BAIL": "0"})
+        self.assertEqual(no_bail.returncode, 0, no_bail.stdout + no_bail.stderr)
+        self.assertIn("+ ./scripts/test-behaviour.sh\n", no_bail.stdout)
+        self.assertNotIn("+ ./scripts/test-behaviour.sh --bail", no_bail.stdout)
+        self.assertTrue(all(not command["provider_env"] for command in self.commands()))
 
     def test_shared_runtime_input_seeds_all_members(self):
         self.git("reset", "--hard", "HEAD~1")
@@ -1324,6 +1355,128 @@ class PrepushTests(unittest.TestCase):
             if process.poll() is None:
                 process.send_signal(signal.SIGTERM)
                 process.communicate(timeout=7)
+
+    def _install_listing_behaviour_stub(self, listed_files):
+        list_path = self.root / "scripts/.behaviour-list"
+        self.write("scripts/.behaviour-list", "\n".join(listed_files) + "\n")
+        for rel in listed_files:
+            if not (self.root / rel).exists():
+                self.write(rel, "// fixture behaviour test\n")
+        self.write(
+            "scripts/test-behaviour.sh",
+            "#!/bin/sh\n"
+            'if [ "$1" = "--list" ]; then\n'
+            f'  cat "{list_path}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'exec node --test --test-timeout=60000 "$@"\n',
+        )
+        (self.root / "scripts/test-behaviour.sh").chmod(0o755)
+
+    def test_pure_rust_change_without_referencing_behaviour_skips_behaviour_suite(self):
+        self._install_listing_behaviour_stub(["scripts/unrelated.test.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("elastos/crates/server/src/lib.rs", "// pure rust change\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("behaviour-scope=skipped", result.stdout)
+        self.assertFalse(any(c["tool"] == "node" and "--test" in c["args"] for c in self.commands()))
+
+    def test_pure_rust_change_runs_only_referencing_behaviour_tests(self):
+        self.write("scripts/contract.test.mjs", 'const rs = "elastos/crates/server/src/lib.rs";\n')
+        self._install_listing_behaviour_stub(["scripts/contract.test.mjs", "scripts/unrelated.test.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("elastos/crates/server/src/lib.rs", "// referenced rust change\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("behaviour-scope=subset files=scripts/contract.test.mjs", result.stdout)
+        suite, = [c for c in self.commands() if c["tool"] == "node" and "--test" in c["args"]]
+        self.assertIn("scripts/contract.test.mjs", suite["args"])
+        self.assertNotIn("scripts/unrelated.test.mjs", suite["args"])
+
+        forced = self.invoke(extra={"ELASTOS_PREPUSH_FULL_BEHAVIOUR": "1"})
+        self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
+        self.assertNotIn("behaviour-scope=subset", forced.stdout)
+        self.assertNotIn("behaviour-scope=skipped", forced.stdout)
+
+        ci_forced = self.invoke(extra={"CI": "true"})
+        self.assertEqual(ci_forced.returncode, 0, ci_forced.stdout + ci_forced.stderr)
+        self.assertNotIn("behaviour-scope=subset", ci_forced.stdout)
+        self.assertNotIn("behaviour-scope=skipped", ci_forced.stdout)
+
+    def test_js_change_runs_full_behaviour_suite(self):
+        self._install_listing_behaviour_stub(["scripts/unrelated.test.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("capsules/creator/browser/creator.js", "// ui change\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("behaviour-scope=skipped", result.stdout)
+        self.assertNotIn("behaviour-scope=subset", result.stdout)
+        self.assertTrue(any(c["tool"] == "node" and "--test" in c["args"] for c in self.commands()))
+
+    def test_markdown_change_runs_full_behaviour_suite(self):
+        self._install_listing_behaviour_stub(["scripts/storage-documentation.test.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("docs/VERSIONING.md", "updated release notes wording\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("behaviour-scope=skipped", result.stdout)
+        self.assertNotIn("behaviour-scope=subset", result.stdout)
+        self.assertTrue(any(c["tool"] == "node" and "--test" in c["args"] for c in self.commands()))
+
+    def test_rust_change_referenced_via_imported_helper_selects_entry_test(self):
+        self.write("scripts/lib/helper.mjs", 'export const rs = "elastos/crates/server/src/gateway_inbox.rs";\n')
+        self.write("scripts/inbox.test.mjs", 'import { rs } from "./lib/helper.mjs";\nconsole.log(rs);\n')
+        self._install_listing_behaviour_stub(["scripts/inbox.test.mjs", "scripts/unrelated.test.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("elastos/crates/server/src/gateway_inbox.rs", "// updated\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("behaviour-scope=subset files=scripts/inbox.test.mjs", result.stdout)
+        suite, = [c for c in self.commands() if c["tool"] == "node" and "--test" in c["args"]]
+        self.assertIn("scripts/inbox.test.mjs", suite["args"])
+        self.assertNotIn("scripts/unrelated.test.mjs", suite["args"])
+
+    def test_dot_segment_literals_do_not_expand_parent_directories(self):
+        self.write("elastos/crates/common/src/lib.rs", 'pub const HELPER: &str = "scripts/lib/helper.py";\n')
+        self.write("scripts/lib/helper.py", 'CUR = "."\nPARENT = ".."\n')
+        self.write("scripts/lib/unrelated.mjs", 'export const script = "scripts/unrelated-script.sh";\n')
+        self.write("scripts/unrelated-script.sh", "#!/bin/sh\necho initial\n")
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("scripts/unrelated-script.sh", "#!/bin/sh\necho updated\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cargo_ops = [c["args"][0] for c in self.commands() if c["tool"] == "cargo"]
+        self.assertNotIn("test", cargo_ops)
+        self.assertNotIn("clippy", cargo_ops)
+        self.assertIn("fmt", cargo_ops)
+
+    def test_comment_script_mentions_do_not_trigger_rust_units(self):
+        self.write("elastos/crates/server/src/lib.rs", 'pub const SMOKE: &str = "scripts/smoke-helper.mjs";\n')
+        self.write("scripts/smoke-helper.mjs", "// uses scripts/commented-only.sh\nexport const ok = true;\n")
+        self.write("scripts/commented-only.sh", "#!/bin/sh\necho initial\n")
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("scripts/commented-only.sh", "#!/bin/sh\necho updated\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cargo_ops = [c["args"][0] for c in self.commands() if c["tool"] == "cargo"]
+        self.assertNotIn("test", cargo_ops)
+        self.assertNotIn("clippy", cargo_ops)
+        self.assertIn("fmt", cargo_ops)
 
 
 if __name__ == "__main__":

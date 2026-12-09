@@ -33,7 +33,7 @@ function reachesPlaywright(path,base,seen=new Set()){
 
 function webkitEntries(base=root,entrypoints){
  const suite=readFileSync(resolve(root,'scripts/test-behaviour.sh'),'utf8');
- const command=suite.split('\n').find(line=>line.startsWith('exec node scripts/run-node-tests.mjs '));
+ const command=suite.split('\n').find(line=>line.startsWith('exec node scripts/run-node-tests.mjs ')||line.startsWith('RUNNER_SCRIPT="scripts/run-node-tests.mjs '));
  assert.ok(command,'the behaviour suite exposes its entry points');
  const listMatch=suite.match(/all_files=\(([\s\S]*?)\)/);
  assert.ok(listMatch,'the behaviour suite exposes its explicit file list');
