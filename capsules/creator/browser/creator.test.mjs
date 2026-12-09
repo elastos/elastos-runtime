@@ -36,11 +36,13 @@ import {
   awaitHomeOpenTargetAck,
   creatorSystemSecurityOpenMessage,
   creatorSystemSecurityOpenPayload,
+  creatorRecoveryCoverageNotice,
   listingShareLink,
   protectSubmitDisabled,
   dismissRecoveryBundleNudge,
   recoveryBundleNudgeVisible,
   RECOVERY_BUNDLE_NUDGE_STORAGE_KEY,
+  RECOVERY_COVERAGE_NUDGE_STORAGE_KEY,
   safeLocalStorage,
   royaltySplitValidation,
   defaultPoolConnectIntent,
@@ -1634,7 +1636,7 @@ test("a pool share refusal gives Creator the cause without a wallet, storage or 
   const response = {
     status: "error",
     code: "library_error",
-    message: "A hosting pool node declined the key share for this file.",
+    message: "A custody Home in this hosting pool declined the key share for this file.",
     pool_node_refused: { code: "provisioning_refused" },
   };
   const error = { message: response.message, poolNodeRefused: creator.poolNodeRefusedFrom(response) };
@@ -1866,11 +1868,11 @@ test("STAB-33: a pool node's storage refusal names the pool and the host action,
     assert.match(creatorPublicErrorMessage("Runtime custody mint failed", { poolNodeRefused: refused }), /storage/);
     const rows = failureDetailRows({ message: "Runtime custody mint failed", poolNodeRefused: refused });
     assert.ok(
-      rows.some((row) => row.label === "Pool" && row.value === "did:key:zpool"),
+      rows.some((row) => row.label === "Hosting pool" && row.value === "did:key:zpool"),
       JSON.stringify(rows),
     );
     assert.ok(
-      rows.some((row) => row.label === "Pool node" && /storage/.test(row.value) && /try again/i.test(row.value)),
+      rows.some((row) => row.label === "Custody Home" && /storage/.test(row.value) && /try again/i.test(row.value)),
       JSON.stringify(rows),
     );
   }
@@ -2103,4 +2105,39 @@ test("creator unfinished dialog suppresses Resume for reverted/cannot-land tx an
   assert.deepEqual(secondButtons, ["Resume", "Start over"]);
   const rows = failureDetailRows({ attemptConflict: { reason: "custody_saved", canStartOver: false } });
   assert.ok(rows.some((r) => /saved while custody Homes finish/i.test(r.value)));
+  assert.ok(rows.every((r) => !/^cannot continue:/i.test(r.value)));
+});
+
+test("failureDetailRows avoids raw snake_case codes on unknown states and Creator HTML shows permanence hint", () => {
+  const rows = failureDetailRows({
+    progress: { stages: [{ name: "future_stage", state: "weird_state" }] },
+    publicMetadata: { code: "unexpected_meta_err" },
+    creatorMint: { state: "unknown_mint_state", mintId: "aa".repeat(32) },
+    attemptConflict: { reason: "unknown_conflict_reason", canStartOver: false },
+  });
+  for (const row of rows) {
+    assert.doesNotMatch(row.value, /future_stage|weird_state|unexpected_meta_err|unknown_mint_state|unknown_conflict_reason/);
+  }
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /Minting on Base is permanent and cannot be undone once confirmed\./);
+  assert.doesNotMatch(html, /get those files back/);
+});
+
+test("creatorRecoveryCoverageNotice surfaces outdated coverage even after pre-mint dismissal and re-surfaces on count change", () => {
+  const store = new Map();
+  const storage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => { store.set(k, v); },
+  };
+  dismissRecoveryBundleNudge(storage);
+  assert.equal(recoveryBundleNudgeVisible(storage, { listed: true, recoveryConfigured: true }), false);
+  const outdatedOne = { status: "outdated", missing_count: 1, finalized_count: 1, unavailable_count: 0 };
+  const noticeOne = creatorRecoveryCoverageNotice(outdatedOne);
+  assert.match(noticeOne.text, /1 minted item/);
+  assert.equal(recoveryBundleNudgeVisible(storage, { listed: true, recoveryConfigured: true, creatorKitCoverage: outdatedOne }), true);
+  dismissRecoveryBundleNudge(storage, outdatedOne);
+  assert.equal(store.get(RECOVERY_COVERAGE_NUDGE_STORAGE_KEY), noticeOne.fingerprint);
+  assert.equal(recoveryBundleNudgeVisible(storage, { listed: true, recoveryConfigured: true, creatorKitCoverage: outdatedOne }), false);
+  const outdatedTwo = { status: "outdated", missing_count: 2, finalized_count: 2, unavailable_count: 0 };
+  assert.equal(recoveryBundleNudgeVisible(storage, { listed: true, recoveryConfigured: true, creatorKitCoverage: outdatedTwo }), true);
 });

@@ -16051,7 +16051,7 @@ async fn reverted_library_buy_does_not_block_a_market_purchase() {
     )
     .await;
     assert_eq!(reverted["status"], "error", "{reverted}");
-    assert_eq!(reverted["code"], "library_error", "{reverted}");
+    assert_eq!(reverted["code"], "transaction_reverted", "{reverted}");
     assert!(
         crate::protected_content_runtime::load_runtime_custody_purchase(
             buyer.runtime.path(),

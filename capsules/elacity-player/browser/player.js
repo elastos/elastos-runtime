@@ -59,6 +59,19 @@ const LATE_READ_RETRY_MS = 15_000;
 // until the rights expiry. Try again stays offered the whole time.
 export const EARLY_READ_RETRIES = 3;
 export const EARLY_READ_RETRY_MS = 5_000;
+const HOST_RETRY_COPY = "Reconnecting to another custody Home...";
+const BUYER_INTERNAL_MESSAGE = /\b(runtime|custody|decrypt server|eligible storage)\b/i;
+
+export function buyerFacingPlayerMessage(message, fallback, { code, hostRetryActive } = {}) {
+  const text = String(message || "").trim();
+  if (code === POOL_READ_UNAVAILABLE && hostRetryActive) {
+    return HOST_RETRY_COPY;
+  }
+  if (!text || BUYER_INTERNAL_MESSAGE.test(text)) {
+    return fallback;
+  }
+  return text;
+}
 
 /** Wire identity of the state Runtime answers an unfinished open with. */
 export const OPEN_PROGRESS_SCHEMA = "elastos.protected-content.open-progress/v1";
@@ -990,7 +1003,7 @@ export function createPlayerController({
    * it at most `LATE_READ_RETRIES` times, and only the Runtime's typed
    * `pool_session_renewal_required` reopens.
    */
-  function stallRead(error, wakeInMs) {
+  function stallRead(error, wakeInMs, { hostRetryActive = false } = {}) {
     return new Promise((resolve) => {
       reopenWake = resolve;
       cancelResume();
@@ -1000,7 +1013,10 @@ export function createPlayerController({
           wakeReopen();
         }, wakeInMs);
       }
-      const message = error instanceof Error && error.message ? error.message : MEDIA_UNAVAILABLE;
+      const message = buyerFacingPlayerMessage(error?.message, MEDIA_UNAVAILABLE, {
+        code: error?.code,
+        hostRetryActive,
+      });
       showOverlay(message, "error", { label: RETRY_LABEL, run: wakeReopen });
     });
   }
@@ -1058,6 +1074,7 @@ export function createPlayerController({
         }
         const untilExpiry = current.expiresAt - nowSeconds();
         let wakeInMs = null;
+        let hostRetryActive = false;
         if (untilExpiry > 0) {
           // J3-F10 (D6): a read the pool dropped (Runtime's typed transient
           // code) is asked again within seconds, a few times; then, and for
@@ -1066,6 +1083,7 @@ export function createPlayerController({
           wakeInMs = untilExpiry * 1000;
           if (error?.code === POOL_READ_UNAVAILABLE && earlyWakes < EARLY_READ_RETRIES) {
             earlyWakes += 1;
+            hostRetryActive = true;
             wakeInMs = Math.min(wakeInMs, EARLY_READ_RETRY_MS);
           }
         } else if (lateWakes < LATE_READ_RETRIES) {
@@ -1073,7 +1091,7 @@ export function createPlayerController({
           wakeInMs = LATE_READ_RETRY_MS;
         }
         stalled = true;
-        await stallRead(error, wakeInMs);
+        await stallRead(error, wakeInMs, { hostRetryActive });
         cancelResume();
         if (disposed || closed || failed) throw stopped();
         showOverlay("Loading media...");
@@ -1335,7 +1353,10 @@ export function createPlayerController({
     // gets the same choice, unless it is a refusal asking again cannot change.
     // A reopen at rights expiry already waited through its own stages.
     if (!error?.renewal && progress?.resumable && scheduleResume(progress)) return;
-    const message = error instanceof Error && error.message ? error.message : MEDIA_UNAVAILABLE;
+    const message = buyerFacingPlayerMessage(error?.message, MEDIA_UNAVAILABLE, {
+      code: error?.code,
+      hostRetryActive: false,
+    });
     await fail(message, { retry: progress ? progress.resumable : error?.final !== true });
   }
 

@@ -1149,6 +1149,14 @@ button {
   letter-spacing: 0;
 }
 
+.store-nav-policy-note {
+  margin: 4px 0 6px;
+  padding: 0 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 /* What a purchase is waiting for, beside the item's own facts. */
 .store-row-buy-note {
   color: var(--text-secondary);
@@ -2060,4 +2068,9 @@ button {
 :root[data-el-form-factor="phone"] .technical-details > summary {
   min-height: var(--el-touch-target);
   padding: 12px 0;
+}
+
+:root[data-el-form-factor="phone"] #fee-replacement-dialog .store-import-input {
+  min-height: var(--el-touch-target);
+  font-size: 16px;
 }

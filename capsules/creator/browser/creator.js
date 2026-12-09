@@ -145,6 +145,43 @@ const NATIVE_PRICE_DECIMALS = 18;
 const MANUAL_CHANNEL_VALUE = "__manual__";
 
 export const RECOVERY_BUNDLE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-bundle-nudge.dismissed/v1";
+export const RECOVERY_COVERAGE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-coverage-nudge.dismissed/v1";
+
+export function creatorRecoveryCoverageNotice(coverage) {
+  if (!coverage || typeof coverage !== "object") {
+    return null;
+  }
+  const status = String(coverage.status || "").trim();
+  const missingCount = Number(coverage.missing_count) || 0;
+  const finalizedCount = Number(coverage.finalized_count) || 0;
+  const unavailableCount = Number(coverage.unavailable_count) || 0;
+  if (status === "outdated") {
+    const items = missingCount === 1 ? "1 minted item" : `${missingCount} minted items`;
+    return {
+      fingerprint: `outdated:${missingCount}:${finalizedCount}:${unavailableCount}`,
+      eyebrow: "Update Recovery Kit",
+      text: `Recovery records for ${items} are missing from your last Recovery Kit. Save a new Recovery Kit to include them. Keep copies of your files backed up separately.`,
+    };
+  }
+  if (status === "unknown" && finalizedCount > 0) {
+    return {
+      fingerprint: `unknown:${missingCount}:${finalizedCount}:${unavailableCount}`,
+      eyebrow: "Update Recovery Kit",
+      text: "Home cannot verify which creator recovery records your earlier Recovery Kit includes. Save a new Recovery Kit to record its coverage. Keep copies of your files backed up separately.",
+    };
+  }
+  if (status === "unavailable") {
+    const text = unavailableCount > 0
+      ? `Recovery records for ${unavailableCount === 1 ? "1 minted item" : `${unavailableCount} minted items`} are unavailable on this Home. A new Recovery Kit can include the other available records. Keep copies of your files backed up separately.`
+      : "Home could not check creator Recovery Kit coverage. Refresh System and try again.";
+    return {
+      fingerprint: `unavailable:${missingCount}:${finalizedCount}:${unavailableCount}`,
+      eyebrow: "Recovery Kit check",
+      text,
+    };
+  }
+  return null;
+}
 
 const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
 const LOCALHOST_LIBRARY_URI_PREFIX = "localhost://";
@@ -283,11 +320,11 @@ export async function copyTextToClipboard(text, doc = document) {
 export function creatorPublicErrorMessage(message, error) {
   switch (error?.poolNodeRefused?.code) {
     case "provisioning_refused":
-      return "A hosting pool node declined the key share for this file.";
+      return "A custody Home in this hosting pool declined the key share for this file.";
     case "storage_full":
-      return "A hosting pool node has run out of storage.";
+      return "A custody Home in this hosting pool has run out of storage.";
     case "storage_max_unset":
-      return "A hosting pool node needs a storage limit before it can accept this file.";
+      return "A custody Home in this hosting pool needs a storage limit before it can accept this file.";
   }
   if (error?.walletDefault) {
     return "Open Wallet and check the default account for this network, then try again.";
@@ -347,8 +384,19 @@ export function safeLocalStorage(win = globalThis) {
   }
 }
 
-/** Whether the one-time Recovery Bundle nudge should show before the first mint. */
-export function recoveryBundleNudgeVisible(storage, { listed = false, recoveryConfigured = false } = {}) {
+/** Whether the Recovery Kit nudge (or outdated coverage warning) should show. */
+export function recoveryBundleNudgeVisible(
+  storage,
+  { listed = false, recoveryConfigured = false, creatorKitCoverage = null } = {},
+) {
+  const coverageNotice = creatorRecoveryCoverageNotice(creatorKitCoverage);
+  if (coverageNotice) {
+    try {
+      return storage?.getItem(RECOVERY_COVERAGE_NUDGE_STORAGE_KEY) !== coverageNotice.fingerprint;
+    } catch {
+      return true;
+    }
+  }
   if (listed || recoveryConfigured) {
     return false;
   }
@@ -359,8 +407,13 @@ export function recoveryBundleNudgeVisible(storage, { listed = false, recoveryCo
   }
 }
 
-export function dismissRecoveryBundleNudge(storage) {
+export function dismissRecoveryBundleNudge(storage, creatorKitCoverage = null) {
   try {
+    const coverageNotice = creatorRecoveryCoverageNotice(creatorKitCoverage);
+    if (coverageNotice) {
+      storage?.setItem(RECOVERY_COVERAGE_NUDGE_STORAGE_KEY, coverageNotice.fingerprint);
+      return;
+    }
     storage?.setItem(RECOVERY_BUNDLE_NUDGE_STORAGE_KEY, "1");
   } catch {
     // localStorage may be unavailable in some frames.
@@ -1128,7 +1181,13 @@ export function failureDetailRows(error) {
     const reading = { pending: "not started", active: "in progress", done: "done", err: "failed" };
     push(
       "Progress",
-      stages.map((stage) => `${naming[stage.name] || stage.name}: ${reading[stage.state] || stage.state}`).join(", "),
+      stages
+        .map((stage) => {
+          const label = Object.hasOwn(naming, stage.name) ? naming[stage.name] : "Publishing step";
+          const status = Object.hasOwn(reading, stage.state) ? reading[stage.state] : "not complete";
+          return `${label}: ${status}`;
+        })
+        .join(", "),
     );
   }
 
@@ -1136,7 +1195,7 @@ export function failureDetailRows(error) {
   if (publicMetadata) {
     const reading = Object.hasOwn(PUBLIC_METADATA_FAILURES, publicMetadata.code)
       ? PUBLIC_METADATA_FAILURES[publicMetadata.code]
-      : publicMetadata.code;
+      : "the metadata could not be published";
     push("Public metadata", `${reading}. No approval was raised, so you can try again`);
   }
 
@@ -1147,13 +1206,13 @@ export function failureDetailRows(error) {
         ? "its host storage is full"
         : poolNodeRefused.code === "storage_max_unset"
           ? "its host has no storage maximum set"
-          : poolNodeRefused.code;
+          : "its storage needs attention";
     push(
-      "Pool node",
-      `a node in this item's pool refused the key share: ${why}. ` +
-        "Ask that node's Home to free storage or raise its storage maximum, then try again",
+      "Custody Home",
+      `a custody Home in this item's hosting pool refused the key share: ${why}. ` +
+        "Ask that custody Home to free storage or raise its storage maximum, then try again",
     );
-    push("Pool", poolNodeRefused.poolDid);
+    push("Hosting pool", poolNodeRefused.poolDid);
   }
 
   const mint = error?.creatorMint;
@@ -1163,7 +1222,7 @@ export function failureDetailRows(error) {
       approval_outstanding: "waiting for a wallet approval already raised",
       already_minted: "already minted and listed",
     };
-    push("Existing attempt", states[mint.state] || mint.state);
+    push("Existing attempt", Object.hasOwn(states, mint.state) ? states[mint.state] : "recorded on this Home");
     push("Its listing id", mint.mintId);
     if (mint.recordedCopies || mint.recordedPrice) {
       push("Its recorded terms", `${mint.recordedCopies} copies at ${mint.recordedPrice}`);
@@ -1172,7 +1231,7 @@ export function failureDetailRows(error) {
       push(
         "Differs in",
         mint.differingTerms
-          .map((term) => (Object.hasOwn(TERM_NAMES, term) ? TERM_NAMES[term] : term))
+          .map((term) => (Object.hasOwn(TERM_NAMES, term) ? TERM_NAMES[term] : "terms"))
           .join(", "),
       );
     }
@@ -1211,19 +1270,23 @@ export function failureDetailRows(error) {
       wallet_unreachable: "Wallet could not be reached to confirm its approval. Resume it to continue",
       not_on_record: "its approval is not on record here. Resume it to continue",
     };
-    let why = Object.hasOwn(reasons, conflict.reason) ? reasons[conflict.reason] : conflict.reason;
+    let why = Object.hasOwn(reasons, conflict.reason)
+      ? reasons[conflict.reason]
+      : "a previous protection attempt exists for this file";
     if (conflict.reason === "approval_open" && Object.hasOwn(causes, conflict.cause)) {
       why = causes[conflict.cause];
     }
     if (conflict.reason === "approval_in_connector") {
       why = `its approval went to ${conflict.connector || "an external wallet"}, which may have signed it. Resume it to finish`;
     }
-    push(
-      "Earlier attempt",
-      conflict.canStartOver
+    const summary = conflict.reason === "custody_saved"
+      ? (conflict.canStartOver
+        ? `${why}, or Start over to protect it again`
+        : why)
+      : (conflict.canStartOver
         ? `cannot continue: ${why}. Start over to protect it again`
-        : `cannot continue: ${why}`,
-    );
+        : `cannot continue: ${why}`);
+    push("Earlier attempt", summary);
   }
   if (error?.approvalClosed) {
     push("Approval", "closed without completing, so this attempt can never settle");
@@ -1748,6 +1811,8 @@ function bootCreatorApp() {
     shell: document.querySelector("#creator-shell"),
 
     recoveryBundleNudge: document.querySelector("#recovery-bundle-nudge"),
+    recoveryBundleNudgeEyebrow: document.querySelector("#recovery-bundle-nudge-eyebrow"),
+    recoveryBundleNudgeText: document.querySelector("#recovery-bundle-nudge-text"),
     recoveryBundleOpenSystem: document.querySelector("#recovery-bundle-open-system"),
     recoveryBundleDismiss: document.querySelector("#recovery-bundle-dismiss"),
 
@@ -1850,6 +1915,7 @@ function bootCreatorApp() {
   // Covers wallet approval, chain settlement, and in-flight publish work.
   let finalityPending = false;
   let recoveryConfigured = false;
+  let creatorKitCoverage = null;
   // Interval id while a publish is in flight, so the side-channel progress
   // poll is stopped whether the publish succeeds, fails or throws.
   let progressPoll = null;
@@ -1915,8 +1981,12 @@ function bootCreatorApp() {
       });
       const body = await response.json().catch(() => ({}));
       recoveryConfigured = response.ok && body.recovery_configured === true;
+      creatorKitCoverage = response.ok && body.creator_kit_coverage && typeof body.creator_kit_coverage === "object"
+        ? body.creator_kit_coverage
+        : null;
     } catch {
       recoveryConfigured = false;
+      creatorKitCoverage = null;
     }
   }
 
@@ -2042,9 +2112,30 @@ function bootCreatorApp() {
     if (!els.recoveryBundleNudge) {
       return;
     }
+    const coverageNotice = creatorRecoveryCoverageNotice(creatorKitCoverage);
+    if (coverageNotice) {
+      if (els.recoveryBundleNudgeEyebrow) {
+        els.recoveryBundleNudgeEyebrow.textContent = coverageNotice.eyebrow;
+      }
+      if (els.recoveryBundleNudgeText) {
+        els.recoveryBundleNudgeText.textContent = coverageNotice.text;
+      }
+    } else {
+      if (els.recoveryBundleNudgeEyebrow) {
+        els.recoveryBundleNudgeEyebrow.textContent = "Before your first mint";
+      }
+      if (els.recoveryBundleNudgeText) {
+        els.recoveryBundleNudgeText.textContent =
+          "Save your Recovery Kit before your first sale. It backs up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.";
+      }
+    }
     const show =
       !recoveryBundleNudgeDismissed &&
-      recoveryBundleNudgeVisible(safeLocalStorage(window), { listed, recoveryConfigured });
+      recoveryBundleNudgeVisible(safeLocalStorage(window), {
+        listed,
+        recoveryConfigured,
+        creatorKitCoverage,
+      });
     els.recoveryBundleNudge.classList.toggle("hidden", !show);
   }
 
@@ -2433,7 +2524,7 @@ function bootCreatorApp() {
     });
     els.recoveryBundleDismiss?.addEventListener("click", () => {
       recoveryBundleNudgeDismissed = true;
-      dismissRecoveryBundleNudge(safeLocalStorage(window));
+      dismissRecoveryBundleNudge(safeLocalStorage(window), creatorKitCoverage);
       refreshRecoveryBundleNudge();
     });
     els.copyListingLinkButton?.addEventListener("click", () => {

@@ -372,6 +372,58 @@ export function marketListingLinkFromInput(value) {
   return listingUriFromInput(text);
 }
 
+const LISTING_LEDGER_HEX = /^0x[0-9a-fA-F]{40}$/;
+const LISTING_TOKEN_ID_DEC = /^(?:0|[1-9][0-9]*)$/;
+const LISTING_TOKEN_ID_HEX = /^0x[0-9a-fA-F]{1,64}$/;
+const UINT256_LIMIT = 1n << 256n;
+
+/**
+ * Parse a listing link pasted into Marketplace Open link into the start
+ * parameter `/api/apps/marketplace/listing` expects: either
+ * `{ token_uri }` for CID/URI links or `{ item: { ledger, token_id } }` for
+ * `https://base.ela.city/.../0x<ledger>/<tokenId>` URLs.
+ */
+export function marketListingStartFromInput(value) {
+  const tokenUri = marketListingLinkFromInput(value);
+  if (tokenUri) {
+    return { token_uri: tokenUri };
+  }
+  const text = String(value ?? "").trim();
+  if (!text.startsWith("https://")) {
+    return null;
+  }
+  try {
+    const url = new URL(text);
+    if (url.protocol !== "https:" || url.hostname !== "base.ela.city") {
+      return null;
+    }
+    const parts = url.pathname.split("/").filter(Boolean);
+    for (let i = 0; i + 1 < parts.length; i += 1) {
+      const ledger = parts[i];
+      const rawTokenId = parts[i + 1];
+      if (!LISTING_LEDGER_HEX.test(ledger)) {
+        continue;
+      }
+      if (!LISTING_TOKEN_ID_DEC.test(rawTokenId) && !LISTING_TOKEN_ID_HEX.test(rawTokenId)) {
+        continue;
+      }
+      const parsed = BigInt(rawTokenId);
+      if (parsed < 0n || parsed >= UINT256_LIMIT) {
+        continue;
+      }
+      return {
+        item: {
+          ledger: ledger.toLowerCase(),
+          token_id: `0x${parsed.toString(16)}`,
+        },
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 // The stages Runtime reports while a purchase settles, and what each one means
 // for the person in front of the screen. Spelled as Runtime spells them, from
 // `elastos.protected-content.buy-progress/v1`.

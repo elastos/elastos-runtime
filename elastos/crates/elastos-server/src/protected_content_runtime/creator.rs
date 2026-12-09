@@ -312,7 +312,7 @@ impl std::error::Error for RuntimeCustodyElsewhere {}
 
 /// Plan B T4.7: the code stays `custody_elsewhere`; its words say what to do.
 pub(crate) const RUNTIME_CUSTODY_ELSEWHERE_MESSAGE: &str =
-    "This item's pool cannot be reached from this Home yet. Add the pool in Custody.";
+    "This item's hosting pool cannot be reached from this Home yet. Add the hosting pool in Custody.";
 
 /// OPEN-LOOP F2: a pool open that failed after the Wallet signed. The signed
 /// rights were spent on its one release (rev14), so asking again would mean a

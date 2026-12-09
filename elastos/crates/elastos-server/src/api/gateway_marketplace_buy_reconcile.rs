@@ -55,7 +55,8 @@ pub(super) async fn runtime_market_await_buy_evidence(
     )
     .await
     {
-        let failure = purchase_unavailable_missing_for_reconcile();
+        let failure =
+            runtime_market_buy_refused(RuntimeMarketBuyRefusal::TransactionReverted, line!());
         return runtime_market_buy_reverted(state, purchase, failure).await;
     }
     reconcile_legacy_protected_content_purchase(
@@ -73,12 +74,6 @@ pub(super) async fn runtime_market_await_buy_evidence(
         ),
         line!(),
     )
-}
-
-fn purchase_unavailable_missing_for_reconcile() -> anyhow::Error {
-    tracing::warn!(line = line!(), "Runtime custody purchase failed closed");
-    anyhow::anyhow!("{}:{}", file!(), line!())
-        .context(crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE)
 }
 
 /// A saved attempt can ask for an unsigned stage only while its original

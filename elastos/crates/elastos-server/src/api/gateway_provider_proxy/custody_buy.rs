@@ -899,9 +899,9 @@ pub(in crate::api::gateway) fn runtime_custody_buy_stage_answer(
         RuntimeCustodyPurchaseStageOutcome::HandoffExpired => anyhow::Error::new(
             RuntimeCustodyApprovalClosed::new(RuntimeCustodyApprovalClosedReason::HandoffExpired),
         ),
-        RuntimeCustodyPurchaseStageOutcome::CannotLand => anyhow::anyhow!(
-            "The earlier purchase transaction can no longer land because its wallet nonce was already used. Buy again to make a new request.",
-        ),
+        RuntimeCustodyPurchaseStageOutcome::CannotLand => {
+            runtime_market_buy_refused(RuntimeMarketBuyRefusal::TransactionCannotLand, line)
+        }
         // A refusal is not a wait. It keeps the unavailable message rather than
         // the pending one, so a caller polling for settlement stops.
         RuntimeCustodyPurchaseStageOutcome::Declined => anyhow::Error::new(
@@ -1578,8 +1578,9 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         };
         if runtime_market_receipt_reverted(approval_completion.receipt.as_ref()) {
             retire_runtime_listing_attempt(state, &purchase)?;
-            return Err(purchase_unavailable!()(
-                "The allowance transaction failed. Buy again to make a new request.",
+            return Err(runtime_market_buy_refused(
+                RuntimeMarketBuyRefusal::AllowanceReverted,
+                line!(),
             ));
         }
         let Some(confirmed_approval) = confirmed_stage(approval_completion) else {

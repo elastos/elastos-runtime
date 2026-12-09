@@ -33,6 +33,13 @@ pub(crate) enum RuntimeMarketBuyRefusal {
     /// is the recorded attempt's offer, or `None` when the purchase in
     /// progress is not a market offer the page can show.
     AttemptInProgress { current: Option<serde_json::Value> },
+    /// A mined buy transaction reverted on chain (effect spent, nothing paid).
+    TransactionReverted,
+    /// A mined token allowance transaction reverted on chain.
+    AllowanceReverted,
+    /// An unsigned or timed-out purchase transaction can no longer land because
+    /// its wallet nonce was already spent.
+    TransactionCannotLand,
 }
 
 impl RuntimeMarketBuyRefusal {
@@ -46,6 +53,9 @@ impl RuntimeMarketBuyRefusal {
                 crate::protected_content_runtime::RuntimeCustodyElsewhere::CODE
             }
             Self::AttemptInProgress { .. } => "attempt_in_progress",
+            Self::TransactionReverted => "transaction_reverted",
+            Self::AllowanceReverted => "allowance_reverted",
+            Self::TransactionCannotLand => "transaction_cannot_land",
         }
     }
 
@@ -1362,8 +1372,9 @@ async fn drive_runtime_market_purchase(
         };
         if runtime_market_receipt_reverted(approval_completion.receipt.as_ref()) {
             retire_runtime_market_attempt(state, &purchase)?;
-            return Err(anyhow::anyhow!(
-                "The allowance transaction failed. Buy again to make a new request.",
+            return Err(runtime_market_buy_refused(
+                RuntimeMarketBuyRefusal::AllowanceReverted,
+                line!(),
             ));
         }
         let Some(confirmed_approval) = confirmed_stage(approval_completion) else {
@@ -1447,7 +1458,8 @@ async fn drive_runtime_market_purchase(
             }
         };
         if runtime_market_receipt_reverted(buy_completion.receipt.as_ref()) {
-            let failure = purchase_unavailable_missing!()();
+            let failure =
+                runtime_market_buy_refused(RuntimeMarketBuyRefusal::TransactionReverted, line!());
             return Err(runtime_market_buy_reverted(state, &purchase, failure).await);
         }
         let Some(confirmed_buy) = confirmed_stage(buy_completion) else {
@@ -1482,7 +1494,8 @@ async fn drive_runtime_market_purchase(
     )
     .await?;
     if runtime_market_receipt_reverted(Some(&confirmed_buy.chain_observation)) {
-        let failure = purchase_unavailable_missing!()();
+        let failure =
+            runtime_market_buy_refused(RuntimeMarketBuyRefusal::TransactionReverted, line!());
         return Err(runtime_market_buy_reverted(state, &purchase, failure).await);
     }
     // Step 7: the purchase is complete once the chain grants the buyer

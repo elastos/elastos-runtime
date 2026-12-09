@@ -102,7 +102,9 @@ pub(in crate::api::gateway) fn runtime_listing_buy_reverted(
         "runtime custody purchase: the buy transaction was mined and reverted"
     );
     match retire_runtime_listing_attempt(state, purchase) {
-        Ok(()) => purchase_unavailable_missing!()(),
+        Ok(()) => {
+            super::runtime_market_buy_refused(RuntimeMarketBuyRefusal::TransactionReverted, line!())
+        }
         Err(error) => error,
     }
 }

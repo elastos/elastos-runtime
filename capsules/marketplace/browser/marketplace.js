@@ -10,6 +10,7 @@ import {
   uint256Decimal,
   viewerForListing,
   marketListingLinkFromInput,
+  marketListingStartFromInput,
   runtimeListingStateCopy,
   feeReplacementStatusCopy,
 } from "./src/listing.js";
@@ -1218,6 +1219,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     document.querySelectorAll('[data-destination="media"]').forEach((node) => {
       node.hidden = !state.protectedContent;
     });
+    const mediaOffNote = document.querySelector?.("#media-off-note");
+    if (mediaOffNote) {
+      mediaOffNote.hidden = state.appLoading || Boolean(state.appLoadError) || state.protectedContent;
+    }
     if (!state.protectedContent && state.destination === "media") selectDestination("discover", { silent: true });
   }
 
@@ -2814,9 +2819,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return "Manifest checked";
     }
     if (!detailed) {
-      return "Host availability checked";
+      return "Hosting pool availability checked";
     }
-    return `${availability.observedReplicas}/${availability.requiredReplicas} replicas checked`;
+    return `${availability.observedReplicas}/${availability.requiredReplicas} custody Homes checked`;
   }
 
   function accessStateLabel(accessState) {
@@ -3366,6 +3371,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       <footer class="modal-footer">
         <div class="modal-footer-price"></div>
         <div class="modal-footer-actions">
+          ${elsewhere
+            ? `<button class="modal-btn primary" type="button" data-action="connect-default-pool" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Connect default hosting pool</button>`
+            : ""}
           ${download
             ? `<button class="modal-btn primary" type="button" data-action="download-market-copy"${downloadState.busy ? ' disabled aria-busy="true" aria-disabled="true"' : ""}>${escapeHtml(downloadState.label)}</button>`
             : ""}
@@ -3537,6 +3545,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (kind === "already_owned") {
       return "You already own this.";
     }
+    if (kind === "transaction_reverted" || kind === "allowance_reverted" || kind === "transaction_cannot_land") {
+      return buyRefusalCopy({ code: kind }) || "The purchase did not finish.";
+    }
     return "This listing no longer matches the item.";
   }
 
@@ -3646,7 +3657,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         renderOfferSheetIfShowing(listing.item);
         return;
       }
-      if (outcome.kind === "own_offer" || outcome.kind === "already_owned" || outcome.kind === "asset_mismatch") {
+      if (
+        outcome.kind === "own_offer"
+        || outcome.kind === "already_owned"
+        || outcome.kind === "asset_mismatch"
+        || outcome.kind === "transaction_reverted"
+        || outcome.kind === "allowance_reverted"
+        || outcome.kind === "transaction_cannot_land"
+      ) {
         pendingOfferBuys.delete(key);
         showToast(offerBareOutcomeMessage(outcome.kind), true);
         renderOfferSheetIfShowing(listing.item);
@@ -3815,6 +3833,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         // here once adoption has written the mint (D10) -- reloading is
         // what lets that merge happen; nothing here invents a way to open it.
         await Promise.all([loadMediaData(), loadCatalogItems()]);
+      }
+      if (els.detailModal.classList.contains("active") && offerSheetShowingItem(result.listing.item)) {
+        openOfferSheet(result.listing, { properties: currentOfferSheetProperties });
       }
       render();
     } catch (error) {
@@ -4011,8 +4032,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // `ListingObject`, which opens the offer sheet instead -- nothing here
   // decides that an item is genuine either way.
   async function importListing(value) {
-    const link = marketLinkFromInput(value);
-    if (!link) {
+    const start = typeof marketStartFromInput === "function"
+      ? marketStartFromInput(value)
+      : (() => {
+        const link = marketLinkFromInput(value);
+        return link ? { token_uri: link } : null;
+      })();
+    if (!start) {
       showToast("That does not look like a listing link.", true);
       return;
     }
@@ -4030,8 +4056,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const actionId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
         : `listing-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-      const result = await readMarketListing({ token_uri: link }, actionId);
-      if (result.legacy) {
+      const result = await readMarketListing(start, actionId);
+      const link = start.token_uri || "";
+      if (result.legacy && link) {
         await postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId);
         els.importInput.value = "";
         showToast("Listing added.", false);
@@ -4059,6 +4086,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // Runtime is asked anything.
   function marketLinkFromInput(value) {
     return marketListingLinkFromInput(value);
+  }
+
+  function marketStartFromInput(value) {
+    return marketListingStartFromInput(value);
   }
 
   function openInboxFromMarketplace() {

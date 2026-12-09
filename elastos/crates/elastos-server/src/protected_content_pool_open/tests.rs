@@ -2905,7 +2905,7 @@ fn assert_final_after_approval(error: &anyhow::Error) {
     );
     assert_eq!(
         error.to_string(),
-        "This file isn't available from the pool right now. Try again later."
+        "This file isn't available from its hosting pool right now. Try again later."
     );
     let envelope = crate::library::provider_error_from_for_test(error);
     assert_eq!(envelope["code"], "content_unavailable", "{envelope}");

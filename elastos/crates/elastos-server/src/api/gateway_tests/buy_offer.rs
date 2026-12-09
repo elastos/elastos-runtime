@@ -537,7 +537,7 @@ async fn buy_offer_retires_an_attempt_whose_buy_reverted() {
     env.chain.lock().unwrap().revert_receipt = true;
     let (_, answer) = env.buy_offer(native_buy_body()).await;
     assert_eq!(answer["status"], "error", "{answer}");
-    assert_eq!(answer["code"], "library_error", "{answer}");
+    assert_eq!(answer["code"], "transaction_reverted", "{answer}");
     assert!(env.market_purchase().is_none());
 }
 
@@ -552,7 +552,7 @@ async fn buy_offer_retries_a_reverted_buy_at_unchanged_terms_as_a_new_attempt() 
     env.wallet.complete_latest_transaction_approval().await;
     env.chain.lock().unwrap().revert_receipt = true;
     let (_, failed) = env.buy_offer(native_buy_body()).await;
-    assert_eq!(failed["code"], "library_error", "{failed}");
+    assert_eq!(failed["code"], "transaction_reverted", "{failed}");
     assert!(env.market_purchase().is_none());
 
     env.chain.lock().unwrap().revert_receipt = false;
@@ -2162,4 +2162,24 @@ async fn buy_offer_completes_a_kidless_purchase_on_item_access_evidence() {
             && *block == "latest"));
     assert!(chain_ops(&env, "resolve_protected_content_purchase_access").is_empty());
     assert_eq!(env.wallet_transaction_requests().await, 1);
+}
+
+#[tokio::test]
+async fn buy_offer_returns_typed_allowance_reverted_and_cannot_land_codes() {
+    let env = buy_env().await;
+    let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
+    let (_, first) = env.buy_offer(body.clone()).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "allowance_approval",
+        "{first}"
+    );
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().revert_receipt = true;
+    let (_, reverted) = env.buy_offer(body).await;
+    assert_eq!(reverted["status"], "error", "{reverted}");
+    assert_eq!(reverted["code"], "allowance_reverted", "{reverted}");
+    assert!(env.market_purchase().is_none());
+    let err = anyhow::Error::new(RuntimeMarketBuyRefusal::TransactionCannotLand);
+    let rendered = crate::library::provider_error_from_for_test(&err);
+    assert_eq!(rendered["code"], "transaction_cannot_land", "{rendered}");
 }

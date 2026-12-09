@@ -193,15 +193,15 @@ impl std::fmt::Display for RuntimeCustodyUnresolved {
 impl std::error::Error for RuntimeCustodyUnresolved {}
 
 pub(crate) const RUNTIME_CUSTODY_UNRESOLVED_MESSAGE: &str =
-    "This item's pool cannot be reached from this Home yet. Add the pool in Custody.";
+    "This item's hosting pool cannot be reached from this Home yet. Add the hosting pool in Custody.";
 
 pub(crate) const RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE: &str =
-    "This file isn't available from the pool right now. Try again later.";
+    "This file isn't available from its hosting pool right now. Try again later.";
 
 /// Plan B T4.4: the item's pool resolves, but none of its nodes can serve
 /// this Home now. Not resumable; the viewer offers Retry (S4-Q16).
 pub(crate) const RUNTIME_CUSTODY_NO_ELIGIBLE_SERVER_MESSAGE: &str =
-    "No node of this item's pool can play it now. Try again later.";
+    "No custody Home in this item's hosting pool can open it now. Try again later.";
 
 pub(crate) const RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE: &str =
     "Runtime custody content availability is unavailable";
