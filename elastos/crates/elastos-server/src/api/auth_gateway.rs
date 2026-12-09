@@ -498,17 +498,13 @@ pub async fn recovery_status(
     match recovery_status_inner(&state, &headers).await {
         Ok(response) if query.include_local_archive => {
             let mut status = json!(response);
-            status["local_archive_export_available"] = json!(
-                crate::recovery_kit_transfer::export_available(&state.data_dir)
-            );
-            status["creator_kit_coverage"] = json!(
-                crate::protected_content_runtime::creator_kit_coverage_status_async(
-                    &state.data_dir,
-                    &response.principal_id,
-                    &response.localhost_root,
-                )
-                .await
-            );
+            super::auth_recovery_local::enrich_recovery_status(
+                &state.data_dir,
+                &response.principal_id,
+                &response.localhost_root,
+                &mut status,
+            )
+            .await;
             Json(status).into_response()
         }
         Ok(response) => Json(response).into_response(),
@@ -4542,7 +4538,7 @@ fn audit_recovery_kit_rejection(
     Ok(())
 }
 
-fn require_active_principal_for_context(
+pub(in crate::api) fn require_active_principal_for_context(
     state: &GatewayState,
     context: &super::gateway::HomeLaunchTokenContext,
 ) -> anyhow::Result<crate::auth::PrincipalRecord> {
@@ -5968,19 +5964,19 @@ pub(in crate::api) fn auth_error_response(err: anyhow::Error) -> Response {
 }
 
 #[derive(Debug, Default)]
-struct AuditEventInput<'a> {
-    event_type: &'a str,
-    principal_id: Option<String>,
-    proof_binding_id: Option<String>,
-    session_id: Option<String>,
-    challenge_id: Option<String>,
-    capsule_id: Option<String>,
-    result: &'a str,
-    reason: &'a str,
-    occurred_at: u64,
+pub(in crate::api) struct AuditEventInput<'a> {
+    pub(in crate::api) event_type: &'a str,
+    pub(in crate::api) principal_id: Option<String>,
+    pub(in crate::api) proof_binding_id: Option<String>,
+    pub(in crate::api) session_id: Option<String>,
+    pub(in crate::api) challenge_id: Option<String>,
+    pub(in crate::api) capsule_id: Option<String>,
+    pub(in crate::api) result: &'a str,
+    pub(in crate::api) reason: &'a str,
+    pub(in crate::api) occurred_at: u64,
 }
 
-fn audit_event(input: AuditEventInput<'_>) -> RuntimeAuditEventV1 {
+pub(in crate::api) fn audit_event(input: AuditEventInput<'_>) -> RuntimeAuditEventV1 {
     RuntimeAuditEventV1 {
         schema: RuntimeAuditEventV1::SCHEMA.to_string(),
         event_id: format!("audit:{}", random_hex(16)),

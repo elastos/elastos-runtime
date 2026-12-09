@@ -298,3 +298,45 @@ test("System surfaces outdated, unknown, and unavailable creator Recovery Kit co
   assert.equal(current.status, "");
   assert.match(current.note, /available creator recovery records/);
 });
+
+test("System labels saved plain-text and encrypted local Recovery Kits and reveals remove list", () => {
+  const created = [];
+  const childrenByNode = new Map();
+  const makeNode = (tag) => ({
+    tag,
+    children: [],
+    dataset: {},
+    replaceChildren() { this.children = []; },
+    append(...items) { this.children.push(...items); },
+  });
+  const container = makeNode("div");
+  const context = vm.createContext({
+    recoverySaveLocalButton: {},
+    recoveryLocalArchivesNode: container,
+    document: { createElement: makeNode },
+    recoveryProfileStatus: "ready",
+    recoveryProfileRequired: false,
+    readText: value => typeof value === "string" ? value.trim() : "",
+    showRecoveryStatus: () => {},
+    showRecoveryNote: () => {},
+    setRecoveryButton: () => {},
+  });
+  const plainSha = "a".repeat(64);
+  const encSha = "b".repeat(64);
+  vm.runInContext(`${controller}\nsetRecoveryStatus(${JSON.stringify({
+    ...ready,
+    local_saved_archives: [
+      { folder: "recovery-kit-transfer", sha256: plainSha, filename: `${plainSha}.json`, bytes: 4096, kind: "bundle", encrypted: false },
+      { folder: "recovery-kit-transfer", sha256: encSha, filename: `${encSha}.json`, bytes: 2048, kind: "package", encrypted: true },
+    ],
+  })});`, context);
+  assert.equal(container.hidden, false);
+  const serialized = JSON.stringify(container.children);
+  assert.match(serialized, /Plain text \(not encrypted; no password was set\)/);
+  assert.match(serialized, /Password-protected/);
+  assert.match(serialized, /Remove from Home computer/);
+
+  vm.runInContext(`setRecoveryStatus(${JSON.stringify({ ...ready, local_saved_archives: [] })});`, context);
+  assert.equal(container.hidden, true);
+  assert.equal(container.children.length, 0);
+});

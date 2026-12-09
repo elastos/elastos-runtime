@@ -881,3 +881,240 @@ async fn request_budget_preserves_the_owners_account_and_recovery_records() {
     );
     assert!(sidecar_hashes(&sidecars) == wraps_before);
 }
+
+#[tokio::test]
+async fn local_saved_archives_list_isolate_principals_and_require_step_up_to_remove() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let _memory =
+        crate::recovery_kit_transfer::test_memory::set(root, Some(observed_test_memory(4 << 30)));
+    let app = gateway_router(wallet_test_state(root).await);
+    let owner = passkey_authority_with_name(root, Some("owner"));
+    let principal =
+        crate::auth::load_principal_for_proof_binding(root, &owner.proof_binding_id).unwrap();
+    store_owner_passkey(root, &principal);
+
+    crate::recovery_kit_transfer::run(crate::recovery_kit_transfer::Command::EnableExport, root)
+        .unwrap();
+    let system_token = owner.system_token.as_str();
+
+    // Save one plain-text archive (no password) and one password-protected archive locally.
+    let plain_file = export_file(&app, root, system_token, &principal, None, true).await;
+    let encrypted_file =
+        export_file(&app, root, system_token, &principal, Some(PASSWORD), true).await;
+    let plain_sha = plain_file["bundle"]["sha256"].as_str().unwrap().to_string();
+    let enc_sha = encrypted_file["package"]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Status listing includes both without leaking HMAC capability.
+    let status_resp = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri("/api/auth/recovery/status?include_local_archive=true")
+                .header("x-elastos-home-token", system_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = json_ok(status_resp).await;
+    let list = status["local_saved_archives"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(!status["local_saved_archives"]
+        .to_string()
+        .contains("capability"));
+    let plain_row = list.iter().find(|e| e["sha256"] == plain_sha).unwrap();
+    let enc_row = list.iter().find(|e| e["sha256"] == enc_sha).unwrap();
+    assert_eq!(plain_row["encrypted"], false);
+    assert_eq!(plain_row["kind"], "bundle");
+    assert_eq!(enc_row["encrypted"], true);
+    assert_eq!(enc_row["kind"], "package");
+
+    // Another principal cannot list or remove owner's saved archives (same response as absent digest).
+    let other_listed = crate::recovery_kit_transfer::list_saved_archives(
+        root,
+        Some(("person:other", &principal.localhost_root)),
+    )
+    .unwrap();
+    assert!(other_listed.is_empty());
+    assert!(!crate::recovery_kit_transfer::remove_saved_archive(
+        root,
+        &plain_sha,
+        Some(("person:other", &principal.localhost_root)),
+    )
+    .unwrap());
+    assert!(archive_path(root, &plain_file["bundle"]).exists());
+    let missing_sha = "0".repeat(64);
+    assert!(!crate::recovery_kit_transfer::remove_saved_archive(
+        root,
+        &missing_sha,
+        Some((&principal.principal_id, &principal.localhost_root)),
+    )
+    .unwrap());
+    let missing_http = json_ok(
+        app.clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri("/api/auth/recovery/local-archives/remove")
+                    .header("x-elastos-home-token", system_token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sha256": missing_sha,
+                            "step_up_token": step_up_token_for_app_context(
+                                root,
+                                SYSTEM_CAPSULE_ID,
+                                system_token,
+                                "auth.full-recovery-bundle.local-remove",
+                                &json!({ "sha256": missing_sha }),
+                            )
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(missing_http["removed"], 0);
+
+    // Invalid / path-traversal identifiers are rejected fail-closed.
+    assert!(
+        crate::recovery_kit_transfer::remove_saved_archive(root, "../etc/passwd", None).is_err()
+    );
+    let bad_http = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/auth/recovery/local-archives/remove")
+                .header("x-elastos-home-token", system_token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "sha256": "../bad", "step_up_token": "bogus" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_http.status(), StatusCode::BAD_REQUEST);
+
+    // Wrong or missing step-up token refuses removal.
+    let no_step_up = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/auth/recovery/local-archives/remove")
+                .header("x-elastos-home-token", system_token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "sha256": plain_sha, "step_up_token": "not-valid" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!no_step_up.status().is_success());
+    assert!(archive_path(root, &plain_file["bundle"]).exists());
+
+    // Valid step-up removes only the named archive while keeping encrypted archive & .local-export-enabled.
+    let intent = json!({ "sha256": plain_sha });
+    let step_up = step_up_token_for_app_context(
+        root,
+        SYSTEM_CAPSULE_ID,
+        system_token,
+        "auth.full-recovery-bundle.local-remove",
+        &intent,
+    );
+    let removed = json_ok(
+        app.clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri("/api/auth/recovery/local-archives/remove")
+                    .header("x-elastos-home-token", system_token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "sha256": plain_sha, "step_up_token": step_up }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(removed["removed"], 1);
+    assert!(!archive_path(root, &plain_file["bundle"]).exists());
+    assert!(!root
+        .join("recovery-kit-transfer")
+        .join(format!("{plain_sha}.reference.json"))
+        .exists());
+    assert!(archive_path(root, &encrypted_file["package"]).exists());
+    assert!(crate::recovery_kit_transfer::export_available(root));
+
+    // CLI List & Remove --all clean up remaining archives and still keep export enabled.
+    crate::recovery_kit_transfer::run(crate::recovery_kit_transfer::Command::List, root).unwrap();
+    crate::recovery_kit_transfer::run(
+        crate::recovery_kit_transfer::Command::Remove {
+            sha256: None,
+            all: true,
+        },
+        root,
+    )
+    .unwrap();
+    assert!(!archive_path(root, &encrypted_file["package"]).exists());
+    assert!(crate::recovery_kit_transfer::export_available(root));
+    assert!(
+        crate::recovery_kit_transfer::list_saved_archives(root, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Storage validation failure must not leak the host's absolute path in HTTP responses.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let transfer_dir = root.join("recovery-kit-transfer");
+        let original_mode = fs::metadata(&transfer_dir).unwrap().permissions().mode();
+        fs::set_permissions(&transfer_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let all_step_up = step_up_token_for_app_context(
+            root,
+            SYSTEM_CAPSULE_ID,
+            system_token,
+            "auth.full-recovery-bundle.local-remove",
+            &json!({ "all": true }),
+        );
+        let err_resp = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri("/api/auth/recovery/local-archives/remove")
+                    .header("x-elastos-home-token", system_token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "all": true, "step_up_token": all_step_up }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        fs::set_permissions(&transfer_dir, fs::Permissions::from_mode(original_mode)).unwrap();
+        assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(err_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        let body_text = std::str::from_utf8(&body).unwrap();
+        assert!(
+            !body_text.contains(&root.display().to_string()),
+            "HTTP error must not leak absolute path: {body_text}"
+        );
+    }
+}
