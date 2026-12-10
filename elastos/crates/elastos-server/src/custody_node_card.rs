@@ -82,6 +82,10 @@ pub(crate) struct NodeCardAnswer {
     provides: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ipfs_peer_id: Option<String>,
+    /// Live Carrier connect ticket, included only when requested by the caller
+    /// so older clients with strict deserializers stay wire-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) connect_ticket: Option<String>,
 }
 
 /// A card that passed every check, with the descriptor it carries.
@@ -259,6 +263,7 @@ pub(crate) fn local_node_card_answer(
         node: base64::engine::general_purpose::STANDARD.encode(&card.node_bytes),
         provides: card.provides,
         ipfs_peer_id: card.ipfs_peer_id,
+        connect_ticket: None,
     }))
 }
 
@@ -374,6 +379,15 @@ pub(crate) fn node_card_from_answer(
         &answer.provides,
         answer.ipfs_peer_id.as_deref(),
     )
+}
+
+pub(crate) fn answer_connect_ticket(answer: &serde_json::Value) -> Option<String> {
+    answer
+        .get("connect_ticket")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|ticket| !ticket.is_empty())
+        .map(str::to_string)
 }
 
 /// One SHA-256 shown two ways: `short` to compare by eye, `full` to copy.
