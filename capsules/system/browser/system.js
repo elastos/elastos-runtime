@@ -6,6 +6,7 @@ import {
   gatePreviewAuditView,
   inspectActionRequestValidation,
   provenanceView,
+  publicIpfsStatusView,
 } from "./esp-projections.mjs";
 import { createHomeClipboardClient } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 import { createHomeBackgroundImage } from "/apps/home/home-background-image.js?v=home-20261101d";
@@ -490,6 +491,8 @@ function renderSystemSummary(systemSummary) {
   acceptAppearance(appearance);
   setRuntimeState(runtime);
   setSourceState(source);
+  const publicIpfsView = publicIpfsStatusView(systemSummary.public_ipfs);
+  setField("public-ipfs-status", publicIpfsView.text, "Off", publicIpfsView.detail || publicIpfsView.text);
   // A full setting snapshot owns feedback invalidation before either status draws.
   if (backgroundSettingState(systemSummary.runtime_update?.background_checks) !== backgroundSaveState) backgroundSaveError = "";
   renderRuntimeUpdate(systemSummary.runtime_update);

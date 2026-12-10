@@ -813,11 +813,19 @@ defaults:
 |---|---|---|
 | `public_ipfs_bootstrap` | Kubo's own bootstrap list | first contacts on the IPFS network |
 | `public_ipfs_peers` | Elacity's node, `/ip4/34.77.31.164/udp/4001/quic-v1/p2p/12D3KooWNieM3HRBJdVqaQucZEJdqA3oWKrKf3Gx3hp2cmtR9GNK` | preferred peers the store keeps connected |
-| `public_ipfs_swarm_port` | `4001` | the swarm port, TCP and QUIC |
+| `public_ipfs_swarm_port` | `4001` (with deterministic fallback `4100..=4899`) | the swarm port, TCP and QUIC |
 
 Each address ends in `/p2p/<peer ID>`. A list in `config.toml` replaces its
 default. The bootstrap list can be empty only when the peer list is not. When
-the swarm port is in use, the store reads as not ready and names the port.
+the preferred swarm port (`4001`) is already in use (for instance by a second
+local Home), the store probes a deterministic repo-hashed starting slot in
+`4100..=4899` (never `/tcp/0`), records the bound port and
+`preferred_port_busy` state in `ipfs-public-coords.json`, and surfaces both the
+bound fallback port notice and any startup failure detail in Creator and
+System. If the preferred port becomes free on a later start or that slot is
+occupied, selection uses the free port or next open slot in `4100..=4899`; if
+the preferred port and all fallback ports are busy, the store stays `not_ready`
+with the error surfaced in UI.
 
 **Availability.** The public store serves the metadata only while the Home is
 on. While the Home is offline, the metadata is available only from IPFS nodes

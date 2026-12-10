@@ -55,6 +55,7 @@ import {
   summarizeRoyaltyRows,
   targetUriFor,
   uploadPlan,
+  publicIpfsPortNotice,
   resolveOfferedPayToken,
   nextCurrencyAfterReset,
   displayedCurrencyMatchesTerms,
@@ -2024,6 +2025,41 @@ test("safeLocalStorage handles sandboxed iframes whose localStorage getter throw
   assert.equal(storage, null);
   assert.equal(recoveryBundleNudgeVisible(storage), true);
   assert.doesNotThrow(() => dismissRecoveryBundleNudge(storage));
+});
+
+test("publicIpfsPortNotice and gate detail surface fallback ports and not-ready reasons (#702)", async () => {
+  assert.equal(publicIpfsPortNotice({ store: { preferred_port_busy: false, swarm_port: 4001 } }), "");
+  const notice = publicIpfsPortNotice({
+    store: { preferred_port_busy: true, preferred_swarm_port: 4001, swarm_port: 4321 },
+  });
+  assert.match(notice, /4321/);
+  assert.match(notice, /4001/);
+  assert.doesNotMatch(notice, /stays the same across restarts/i);
+
+  const views = [];
+  const flow = creator.createPublicIpfsGateFlow({
+    readStatus: async () => ({
+      gate_open: true,
+      admin: true,
+      consent_enabled: true,
+      withdrawing: false,
+      store: {
+        liveness: "down",
+        ready: false,
+        peers: 0,
+        detail: "The public IPFS swarm port 4001 and all fallback ports 4100-4899 are in use",
+      },
+    }),
+    show: (view) => views.push(view),
+    openCreator: () => {},
+    openInbox: () => {},
+    offerUnfinished: () => Promise.resolve(),
+    wait: { timeoutMs: 20, intervalMs: 5 },
+  });
+  await flow.start();
+  const timeoutView = views.at(-1);
+  assert.equal(timeoutView?.gate, "timeout");
+  assert.match(timeoutView?.detail || "", /fallback ports 4100-4899/);
 });
 
 test("multi-mint session preserves selected currencies across reset and refuses mismatches (#694)", () => {
