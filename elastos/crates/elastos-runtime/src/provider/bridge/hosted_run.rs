@@ -191,10 +191,17 @@ pub(super) fn confined_run_response_accepted(
     response: &serde_json::Value,
     expected_run_id: &str,
 ) -> bool {
-    response["status"] == "ok"
-        && response["data"]["run_id"].as_str() == Some(expected_run_id)
+    if response["status"] != "ok" {
+        return false;
+    }
+    // Minimal confined probe binaries acknowledge `runs_create` with `{"status":"ok"}`.
+    // When a structured `data` envelope is returned, enforce matching `run_id` and active status.
+    let Some(data) = response.get("data").filter(|value| !value.is_null()) else {
+        return true;
+    };
+    data["run_id"].as_str() == Some(expected_run_id)
         && matches!(
-            response["data"]["status"].as_str(),
+            data["status"].as_str(),
             Some("prepared" | "running" | "reconciling")
         )
 }

@@ -3751,6 +3751,30 @@ mod tests {
             &bogus_run_id,
             "request:protocol-invalid"
         ));
+        assert!(hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"ok"}),
+            &bogus_run_id
+        ));
+        assert!(!hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"unknown"}),
+            &bogus_run_id
+        ));
+        assert!(!hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"ok","data":{}}),
+            &bogus_run_id
+        ));
+        assert!(!hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"ok","data":{"run_id":"wrong","status":"running"}}),
+            &bogus_run_id
+        ));
+        assert!(!hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"ok","data":{"run_id":bogus_run_id,"status":"completed"}}),
+            &bogus_run_id
+        ));
+        assert!(hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"ok","data":{"run_id":bogus_run_id,"status":"running"}}),
+            &bogus_run_id
+        ));
         server.await.unwrap();
 
         // Case 4: Duplicate attempts for the same run_id: cancelling a dispatched attempt
