@@ -5675,7 +5675,24 @@ pub(crate) mod tests {
             .into_iter()
             .find(|p| p.did == alice.peer.did)
             .unwrap();
-        assert_eq!(stored.connect_ticket, alice.peer.connect_ticket);
+        assert_ne!(stored.connect_ticket, stale_ticket);
+        let refreshed = decode_ticket_endpoints(&stored.connect_ticket);
+        assert_eq!(refreshed.len(), 1);
+        assert!(crate::carrier::carrier_endpoint_matches_peer(
+            &refreshed[0],
+            &alice.peer.did
+        ));
+        let dead_addr = iroh::TransportAddr::Ip(gone_addr.parse().unwrap());
+        assert!(
+            !refreshed[0].addrs.contains(&dead_addr),
+            "refreshed ticket must drop stale dead endpoint"
+        );
+        assert!(
+            live.addrs
+                .iter()
+                .all(|addr| refreshed[0].addrs.contains(addr)),
+            "refreshed ticket must retain live endpoint addresses: live={live:?} refreshed={refreshed:?}"
+        );
         assert_eq!(stored.label, "Alice-ops");
         assert_eq!(
             stored.allow,
