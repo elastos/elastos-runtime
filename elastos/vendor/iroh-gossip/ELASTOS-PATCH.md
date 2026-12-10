@@ -27,3 +27,5 @@ The standalone workspace keeps intermediates in its own target directory. Its
 independent lock graph cannot replace Home dependencies in the shared cache.
 
 The added [workspace] table gives the packaged crate an independent test workspace.
+
+`GossipApi::wait_topic_left` (`Request::WaitTopicLeft`), `RegisteredGossipAddressLookup` adoption, replacement stop `no_disconnect` suppression, `Dialer::shutdown`, and bounded `Actor::run` task teardown ensure deterministic topic leave completion and actor shutdown without dangling background tasks.
