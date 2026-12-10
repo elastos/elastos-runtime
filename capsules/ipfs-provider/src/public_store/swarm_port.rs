@@ -161,8 +161,16 @@ mod tests {
     fn select_public_swarm_port_skips_excluded_ports_deterministically() {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("ipfs-public");
-        let preferred_holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let preferred = preferred_holder.local_addr().unwrap().port();
+        let preferred = (0..16)
+            .find_map(|_| {
+                let port = std::net::TcpListener::bind(("0.0.0.0", 0))
+                    .ok()?
+                    .local_addr()
+                    .ok()?
+                    .port();
+                swarm_port_free(port).is_ok().then_some(port)
+            })
+            .expect("free ephemeral preferred port");
 
         let (first, first_busy) = select_public_swarm_port(preferred, &repo).unwrap();
         assert!(!first_busy);
