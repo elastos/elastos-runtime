@@ -26,6 +26,10 @@ const MAX_STDIO_BYTES: usize = 1024 * 1024;
 /// 2 s segments under the 5 Mb/s VBV ceiling stay well below it.
 const MAX_PREPARED_PART_BYTES: u64 = 2 * 1024 * 1024 - 64 * 1024;
 const PART_TOO_LARGE_MESSAGE: &str = "a prepared media part exceeds the 2 MiB part limit";
+/// `-version` answers at once; a tool that cannot load its libraries fails
+/// at once too. The bound only stops a tool that hangs.
+const TOOL_SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+const TOOL_SELF_CHECK_MAX_STDIO_BYTES: usize = 64 * 1024;
 /// How often the stall monitor rescans the prepared output. Long media yields
 /// thousands of parts, so the scan must not run on every 10 ms wait tick.
 const OUTPUT_MONITOR_SCAN_INTERVAL: Duration = Duration::from_millis(250);
@@ -93,6 +97,16 @@ impl ProviderResponse {
             code,
             message,
             data: Some(json!({"operation_settled": settled})),
+        }
+    }
+
+    /// A settled failure with its fixed reason code, so the Runtime can say
+    /// what went wrong without parsing a sentence.
+    fn settled_failure(reason: &'static str, message: &'static str) -> Self {
+        Self::Error {
+            code: INTERNAL_ERROR_CODE,
+            message,
+            data: Some(json!({"operation_settled": true, "reason": reason})),
         }
     }
 }
@@ -318,15 +332,58 @@ enum AudioPlan {
     },
 }
 
-/// Why a prepare failed. Every failure reads the same to the caller except an
-/// oversized part, which the creator can act on.
-#[derive(Debug, PartialEq, Eq)]
+/// Why a prepare failed. Each kind but `Failed` reaches the caller as a fixed
+/// reason code, so a broken tool never reads as a fault in the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrepareError {
+    /// No reason the caller can act on: an operation root or file system fault.
     Failed,
     PartTooLarge,
+    /// ffmpeg or ffprobe cannot run at all, for any source.
+    ToolsUnavailable,
+    /// ffprobe ran but could not read the source as media.
+    ProbeFailed,
+    /// ffmpeg ran but could not convert the source.
+    TranscodeFailed,
+    /// A tool stopped making progress and was ended.
+    Stalled,
 }
 
 impl From<()> for PrepareError {
+    fn from((): ()) -> Self {
+        Self::Failed
+    }
+}
+
+impl PrepareError {
+    /// The fixed reason code and sentence a settled failure carries. Never a
+    /// tool's own output or a local path.
+    fn reason(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Failed => None,
+            Self::PartTooLarge => Some(("part_too_large", PART_TOO_LARGE_MESSAGE)),
+            Self::ToolsUnavailable => Some(("tools_unavailable", "media tools are unavailable")),
+            Self::ProbeFailed => Some(("probe_failed", "the source could not be read as media")),
+            Self::TranscodeFailed => {
+                Some(("transcode_failed", "the source could not be converted"))
+            }
+            Self::Stalled => Some(("stalled", "media preparation stopped making progress")),
+        }
+    }
+}
+
+/// Why a bounded tool run failed, before the step that ran it gives it meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandFailure {
+    /// The tool could not be started.
+    CannotStart,
+    /// The timeout passed without progress, and the tool was ended.
+    Stalled,
+    /// Any other failure: a non-zero exit, a signal, or oversized output.
+    Failed,
+}
+
+impl From<()> for CommandFailure {
     fn from((): ()) -> Self {
         Self::Failed
     }
@@ -340,6 +397,8 @@ struct MonitoredOutputUsage {
 
 pub struct MediaProvider {
     state: Option<ConfiguredMediaProvider>,
+    /// Whether both configured tools answered `-version` at init.
+    tools_available: bool,
 }
 
 impl Default for MediaProvider {
@@ -350,7 +409,10 @@ impl Default for MediaProvider {
 
 impl MediaProvider {
     pub fn new() -> Self {
-        Self { state: None }
+        Self {
+            state: None,
+            tools_available: false,
+        }
     }
 
     fn handle_frame(&mut self, frame: &[u8]) -> (ProviderResponse, bool) {
@@ -394,8 +456,10 @@ impl MediaProvider {
 
     fn init(&mut self, config: Value) -> ProviderResponse {
         self.state = None;
+        self.tools_available = false;
         match load_provider_state(config) {
             Ok(state) => {
+                self.tools_available = media_tools_run(&state, &mut |_| {});
                 self.state = Some(state);
                 self.status()
             }
@@ -411,6 +475,7 @@ impl MediaProvider {
             "protocol_version": PROTOCOL_VERSION,
             "version": PROVIDER_VERSION,
             "configured": self.state.is_some(),
+            "tools_available": self.state.is_some() && self.tools_available,
             "supported_operations": ["status", "prepare"],
         }))
     }
@@ -433,17 +498,18 @@ impl MediaProvider {
             Ok(output) if operation_settled => {
                 ProviderResponse::ok(serde_json::to_value(output).unwrap_or(Value::Null))
             }
-            Err(PrepareError::PartTooLarge) if operation_settled => {
-                ProviderResponse::settled_error(INTERNAL_ERROR_CODE, PART_TOO_LARGE_MESSAGE, true)
-            }
+            Err(error) if operation_settled => match error.reason() {
+                Some((reason, message)) => ProviderResponse::settled_failure(reason, message),
+                None => ProviderResponse::settled_error(
+                    INTERNAL_ERROR_CODE,
+                    "media preparation failed",
+                    true,
+                ),
+            },
             Ok(_) | Err(_) => ProviderResponse::settled_error(
                 INTERNAL_ERROR_CODE,
-                if operation_settled {
-                    "media preparation failed"
-                } else {
-                    "media preparation settlement is unknown"
-                },
-                operation_settled,
+                "media preparation settlement is unknown",
+                false,
             ),
         }
     }
@@ -547,7 +613,7 @@ fn run_ffprobe_observed(
     state: &ConfiguredMediaProvider,
     input_path: &Path,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
-) -> Result<ValidatedProbeOutput, ()> {
+) -> Result<ValidatedProbeOutput, PrepareError> {
     let mut cmd = Command::new(&state.ffprobe_path);
     cmd.arg("-v")
         .arg("error")
@@ -566,15 +632,66 @@ fn run_ffprobe_observed(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = run_bounded_command_observed(
+    let output = match run_bounded_command_observed(
         cmd,
         state.timeout,
         state.max_stdio_bytes,
         None,
         observe_lifecycle,
-    )?;
-    let probe = serde_json::from_slice::<ProbeOutput>(&output.stdout).map_err(|_| ())?;
-    validate_probe_output(&probe)
+    ) {
+        Ok(output) => output,
+        Err(failure) => {
+            return Err(tool_failure(
+                &state.ffprobe_path,
+                failure,
+                PrepareError::ProbeFailed,
+                observe_lifecycle,
+            ))
+        }
+    };
+    let probe = serde_json::from_slice::<ProbeOutput>(&output.stdout)
+        .map_err(|_| PrepareError::ProbeFailed)?;
+    validate_probe_output(&probe).map_err(|()| PrepareError::ProbeFailed)
+}
+
+/// What a failed tool run means. A tool that fails `-version` too is broken
+/// for every source, which is a different fault from this source's.
+fn tool_failure(
+    tool: &Path,
+    failure: CommandFailure,
+    source_fault: PrepareError,
+    observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
+) -> PrepareError {
+    match failure {
+        CommandFailure::CannotStart => PrepareError::ToolsUnavailable,
+        CommandFailure::Stalled => PrepareError::Stalled,
+        CommandFailure::Failed if !media_tool_runs(tool, observe_lifecycle) => {
+            PrepareError::ToolsUnavailable
+        }
+        CommandFailure::Failed => source_fault,
+    }
+}
+
+fn media_tools_run(
+    state: &ConfiguredMediaProvider,
+    observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
+) -> bool {
+    media_tool_runs(&state.ffprobe_path, observe_lifecycle)
+        && media_tool_runs(&state.ffmpeg_path, observe_lifecycle)
+}
+
+/// Whether `tool -version` starts and exits successfully, within a short bound.
+fn media_tool_runs(tool: &Path, observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent)) -> bool {
+    let mut cmd = Command::new(tool);
+    cmd.arg("-version").stdin(Stdio::null());
+    run_bounded_command_observed(
+        cmd,
+        TOOL_SELF_CHECK_TIMEOUT,
+        TOOL_SELF_CHECK_MAX_STDIO_BYTES,
+        None,
+        observe_lifecycle,
+    )
+    .is_ok()
 }
 
 fn run_ffmpeg_observed(
@@ -583,7 +700,7 @@ fn run_ffmpeg_observed(
     prepared_dir: &Path,
     probe: &ValidatedProbeOutput,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
-) -> Result<(), ()> {
+) -> Result<(), PrepareError> {
     let manifest_path = prepared_dir.join("manifest.mpd");
     let mut cmd = Command::new(&state.ffmpeg_path);
     cmd.arg("-nostdin")
@@ -683,14 +800,20 @@ fn run_ffmpeg_observed(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    run_bounded_command_observed(
+    if let Err(failure) = run_bounded_command_observed(
         cmd,
         state.timeout,
         state.max_stdio_bytes,
         Some(PreparedOutputMonitor { root: prepared_dir }),
         observe_lifecycle,
-    )
-    .map(|_| ())?;
+    ) {
+        return Err(tool_failure(
+            &state.ffmpeg_path,
+            failure,
+            PrepareError::TranscodeFailed,
+            observe_lifecycle,
+        ));
+    }
     if manifest_path.exists() {
         fs::remove_file(&manifest_path).map_err(|_| ())?;
     }
@@ -703,9 +826,9 @@ fn run_bounded_command_observed(
     max_stdio_bytes: usize,
     monitor: Option<PreparedOutputMonitor<'_>>,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
-) -> Result<BoundedCommandOutput, ()> {
+) -> Result<BoundedCommandOutput, CommandFailure> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|_| ())?;
+    let mut child = cmd.spawn().map_err(|_| CommandFailure::CannotStart)?;
     observe_lifecycle(CommandLifecycleEvent::Spawned {
         child_id: child.id(),
     });
@@ -713,14 +836,14 @@ fn run_bounded_command_observed(
         Some(stdout) => stdout,
         None => {
             terminate_child(&mut child, observe_lifecycle)?;
-            return Err(());
+            return Err(CommandFailure::Failed);
         }
     };
     let stderr = match child.stderr.take() {
         Some(stderr) => stderr,
         None => {
             terminate_child(&mut child, observe_lifecycle)?;
-            return Err(());
+            return Err(CommandFailure::Failed);
         }
     };
     let stdout_thread = spawn_stdio_reader(stdout, max_stdio_bytes);
@@ -742,7 +865,7 @@ fn wait_for_child(
     stderr_thread: thread::JoinHandle<Result<Vec<u8>, ()>>,
     monitor: Option<PreparedOutputMonitor<'_>>,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
-) -> Result<BoundedCommandOutput, ()> {
+) -> Result<BoundedCommandOutput, CommandFailure> {
     // Without a monitor the timeout bounds the whole run. With one it is a
     // stall timeout: any change in the monitored output counts as progress
     // and restarts the clock, so the media's length is never capped.
@@ -760,7 +883,7 @@ fn wait_for_child(
                     Ok(stdout) => stdout_output = Some(stdout),
                     Err(()) => {
                         terminate_and_join(child, None, stderr_thread.take(), observe_lifecycle)?;
-                        return Err(());
+                        return Err(CommandFailure::Failed);
                     }
                 }
             }
@@ -771,7 +894,7 @@ fn wait_for_child(
                     Ok(stderr) => stderr_output = Some(stderr),
                     Err(()) => {
                         terminate_and_join(child, stdout_thread.take(), None, observe_lifecycle)?;
-                        return Err(());
+                        return Err(CommandFailure::Failed);
                     }
                 }
             }
@@ -796,7 +919,7 @@ fn wait_for_child(
                             stderr_thread.take(),
                             observe_lifecycle,
                         )?;
-                        return Err(());
+                        return Err(CommandFailure::Failed);
                     }
                 }
             }
@@ -810,7 +933,7 @@ fn wait_for_child(
                     stderr_thread.take(),
                     observe_lifecycle,
                 )?;
-                return Err(());
+                return Err(CommandFailure::Failed);
             }
         };
         match status {
@@ -827,7 +950,7 @@ fn wait_for_child(
                 return if status.success() {
                     Ok(BoundedCommandOutput { stdout })
                 } else {
-                    Err(())
+                    Err(CommandFailure::Failed)
                 };
             }
             None if last_progress.elapsed() >= timeout => {
@@ -837,7 +960,7 @@ fn wait_for_child(
                     stderr_thread.take(),
                     observe_lifecycle,
                 )?;
-                return Err(());
+                return Err(CommandFailure::Stalled);
             }
             None => std::thread::sleep(Duration::from_millis(10)),
         }

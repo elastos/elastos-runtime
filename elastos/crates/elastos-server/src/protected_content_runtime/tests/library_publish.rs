@@ -266,6 +266,66 @@ async fn runtime_media_preparation_settled_failure_is_terminal_and_cleans_stagin
     assert!(fs::read_dir(staging_root).unwrap().next().is_none());
 }
 
+/// The provider's reason reaches the caller as a typed failure with a plain
+/// sentence, so a broken tool no longer reads as "could not protect the file".
+/// An unknown code keeps the generic failure.
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_media_preparation_settled_failure_keeps_the_provider_reason() {
+    for (code, expected) in [
+        (
+            "tools_unavailable",
+            Some(RuntimeMediaPreparationFailure::ToolsUnavailable),
+        ),
+        (
+            "probe_failed",
+            Some(RuntimeMediaPreparationFailure::ProbeFailed),
+        ),
+        (
+            "transcode_failed",
+            Some(RuntimeMediaPreparationFailure::TranscodeFailed),
+        ),
+        ("stalled", Some(RuntimeMediaPreparationFailure::Stalled)),
+        (
+            "part_too_large",
+            Some(RuntimeMediaPreparationFailure::PartTooLarge),
+        ),
+        ("not_a_known_code", None),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (data_dir, staging_root) = setup_media_preparation_root(temp.path());
+        let input = media_preparation_source_input(temp.path(), "person:local:media-reason");
+        let provider = Arc::new(TestMediaPreparationProvider {
+            staging_root: staging_root.clone(),
+            requests: Mutex::new(Vec::new()),
+            response: TestMediaPreparationResponse::SettledFailureWithReason(code),
+        });
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_runtime_provider_target(MEDIA_PROVIDER_ID, provider.clone())
+            .await
+            .unwrap();
+
+        let error = prepare_runtime_custody_library_source(&data_dir, registry.as_ref(), &input)
+            .await
+            .expect_err("a settled provider failure fails the preparation");
+        let typed = error.downcast_ref::<RuntimeCustodyMediaPreparationFailed>();
+        assert_eq!(typed.map(|failed| failed.failure()), expected, "{code}");
+        match expected {
+            Some(failure) => {
+                assert_eq!(error.to_string(), failure.sentence(), "{code}");
+                assert_eq!(typed.unwrap().as_json()["reason"], code);
+                assert!(!error.to_string().contains(code), "{code}");
+            }
+            None => assert_eq!(
+                error.to_string(),
+                "Runtime custody media preparation failed"
+            ),
+        }
+        assert!(fs::read_dir(staging_root).unwrap().next().is_none());
+    }
+}
+
 #[tokio::test]
 async fn runtime_custody_library_publish_fails_closed_without_composition() {
     let temp = tempfile::tempdir().unwrap();

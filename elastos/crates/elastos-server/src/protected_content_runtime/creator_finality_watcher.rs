@@ -636,6 +636,10 @@ where
                 clear_creator_finality_watch_if_current(&state.data_dir, &watch)?;
             }
             Ok(CreatorFinalityAdvance::Pending) => {}
+            Err(error) if super::is_expected_wait(&error) => tracing::debug!(
+                mint_id = %hex::encode(mint_id.as_bytes()),
+                "creator finality watcher: still waiting for finality"
+            ),
             Err(error) => tracing::warn!(
                 mint_id = %hex::encode(mint_id.as_bytes()),
                 error = %error,

@@ -69,6 +69,8 @@ pub(super) const TEST_PREPARED_AUDIO: TestPreparedRendition = TestPreparedRendit
 pub(super) enum TestMediaPreparationResponse {
     Prepared(&'static [TestPreparedRendition]),
     SettledFailure,
+    /// A settled failure carrying the provider's reason code.
+    SettledFailureWithReason(&'static str),
     UnknownSettlement,
 }
 
@@ -3077,6 +3079,12 @@ impl Provider for TestMediaPreparationProvider {
                 "message": "media preparation failed",
                 "data": {"operation_settled": true},
             })),
+            TestMediaPreparationResponse::SettledFailureWithReason(reason) => Ok(json!({
+                "status": "error",
+                "code": "internal_error",
+                "message": "media tools are unavailable",
+                "data": {"operation_settled": true, "reason": reason},
+            })),
             TestMediaPreparationResponse::UnknownSettlement => Err(ProviderError::Provider(
                 "media preparation transport failed".to_string(),
             )),
@@ -3177,6 +3185,12 @@ pub(super) fn safe_ancestor_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(&base).unwrap()
 }
 
+/// A self-contained native tool for this system, tagged so fixtures differ.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn native(tag: &[u8]) -> Vec<u8> {
+    super::super::native_media_tool_for_test(tag, &[])
+}
+
 #[cfg(unix)]
 pub(super) fn write_media_prerequisite(path: &Path, bytes: &[u8], mode: u32) {
     fs::write(path, bytes).unwrap();
@@ -3191,8 +3205,12 @@ pub(super) fn media_config_path(data_dir: &Path) -> PathBuf {
 #[cfg(unix)]
 pub(super) fn prepare_test_media_prerequisite(data_dir: &Path, root: &Path) {
     owner_only_dir(root);
-    write_media_prerequisite(&root.join("ffmpeg"), b"ffmpeg-private-test", 0o700);
-    write_media_prerequisite(&root.join("ffprobe"), b"ffprobe-private-test", 0o700);
+    write_media_prerequisite(&root.join("ffmpeg"), &native(b"ffmpeg-private-test"), 0o700);
+    write_media_prerequisite(
+        &root.join("ffprobe"),
+        &native(b"ffprobe-private-test"),
+        0o700,
+    );
     prepare_runtime_media_provider_prerequisite(data_dir, root, MediaToolsTrust::MustMatch)
         .unwrap();
 }

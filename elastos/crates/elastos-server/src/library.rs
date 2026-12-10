@@ -9807,7 +9807,11 @@ fn provider_error_from(code: &str, error: &anyhow::Error) -> Value {
     let text = error.to_string();
     let hidden = hides_a_local_path(&text) || is_raw_fault(error);
     if hidden || error.chain().nth(1).is_some() {
-        tracing::warn!("Library request failed: {error:#}");
+        if crate::protected_content_runtime::is_expected_wait(error) {
+            tracing::debug!("Library request is waiting: {error:#}");
+        } else {
+            tracing::warn!("Library request failed: {error:#}");
+        }
     }
     let message = if hidden {
         LIBRARY_INTERNAL_ERROR_MESSAGE
@@ -9889,6 +9893,12 @@ fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
     // The typed error's own sentence. It is product text for the caller.
     // A generic cause chain stays in the Runtime log.
     let mut typed_sentence = None;
+    if let Some(failed) = error
+        .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyMediaPreparationFailed>(
+    ) {
+        response["media_preparation"] = failed.as_json();
+        typed_sentence = Some(failed.to_string());
+    }
     if let Some(blocked) =
         error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorMintBlocked>()
     {
@@ -10027,7 +10037,11 @@ fn provider_error_with_detail(code: &str, error: &anyhow::Error, detail: String)
     let text = error.to_string();
     let hidden = hides_a_local_path(&text) || is_raw_fault(error);
     if hidden || error.chain().nth(1).is_some() {
-        tracing::warn!("Library request failed: {error:#}");
+        if crate::protected_content_runtime::is_expected_wait(error) {
+            tracing::debug!("Library request is waiting: {error:#}");
+        } else {
+            tracing::warn!("Library request failed: {error:#}");
+        }
     }
     let message = if hidden {
         LIBRARY_INTERNAL_ERROR_MESSAGE
@@ -10598,6 +10612,42 @@ mod tests {
     /// over the old shared sentence is `awaits_person`: one of these needs the
     /// creator to go and approve something, and the other needs them to do
     /// nothing at all.
+    /// A failed media preparation answers with its fixed reason code and the
+    /// sentence for it, never with the generic "could not protect" text.
+    #[test]
+    fn provider_error_from_carries_the_media_preparation_reason() {
+        use crate::protected_content_runtime::{
+            RuntimeCustodyMediaPreparationFailed, RuntimeMediaPreparationFailure,
+        };
+        let failure = RuntimeMediaPreparationFailure::ToolsUnavailable;
+        let value = super::provider_error_from(
+            "library_error",
+            &anyhow::Error::new(RuntimeCustodyMediaPreparationFailed::new(failure)),
+        );
+        assert_eq!(value["media_preparation"]["reason"], "tools_unavailable");
+        assert_eq!(value["message"], failure.sentence());
+    }
+
+    /// Waiting for a wallet or for finality is the expected state of a mint,
+    /// not a fault: it is told apart so the log keeps WARN for real failures.
+    #[test]
+    fn an_expected_wait_is_told_apart_from_a_failure() {
+        use crate::protected_content_runtime::{
+            is_expected_wait, provider_refusal_is_expected_wait, RuntimeCustodyEffectPending,
+        };
+        let pending = anyhow::Error::new(RuntimeCustodyEffectPending::awaiting_finality(1))
+            .context("Runtime custody creator mint is pending exact Wallet or Chain settlement");
+        assert!(is_expected_wait(&pending));
+        assert!(!is_expected_wait(&anyhow::anyhow!(
+            "chain provider is unavailable"
+        )));
+        assert!(provider_refusal_is_expected_wait("item_binding_not_final"));
+        assert!(provider_refusal_is_expected_wait(
+            "protected_content_mint_receipt_pending"
+        ));
+        assert!(!provider_refusal_is_expected_wait("internal_error"));
+    }
+
     #[test]
     fn provider_error_from_carries_the_typed_effect_pending_state() {
         let external =

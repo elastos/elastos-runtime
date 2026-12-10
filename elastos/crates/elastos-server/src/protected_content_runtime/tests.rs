@@ -84,11 +84,12 @@ use super::{
     RuntimeCustodyComposition, RuntimeCustodyCompositionConfigFile,
     RuntimeCustodyConfirmedPurchaseStage, RuntimeCustodyLibraryPublishInput,
     RuntimeCustodyLibraryPublishObjectInput, RuntimeCustodyLibrarySourceInput,
-    RuntimeCustodyPurchaseAccessEvidenceRecord, RuntimeCustodyPurchaseProgress,
-    RuntimeCustodyPurchaseRecord, RuntimeCustodyPurchaseStageRecord, RuntimeCustodyRegistryAdapter,
+    RuntimeCustodyMediaPreparationFailed, RuntimeCustodyPurchaseAccessEvidenceRecord,
+    RuntimeCustodyPurchaseProgress, RuntimeCustodyPurchaseRecord,
+    RuntimeCustodyPurchaseStageRecord, RuntimeCustodyRegistryAdapter,
     RuntimeCustodyRouteBindingConfig, RuntimeCustodyRouteTransportConfig,
     RuntimeCustodyTerminalPurchaseRecord, RuntimeDecryptRegistryAdapter,
-    RuntimeLibraryMediaPreparation, SignedMediaToolDigests,
+    RuntimeLibraryMediaPreparation, RuntimeMediaPreparationFailure, SignedMediaToolDigests,
     CHAIN_PROTECTED_CONTENT_POLICY_SCHEMA_V1, CUSTODY_COMPOSITION_SCHEMA_V1, CUSTODY_PROVIDER_ID,
     CUSTODY_PROVIDER_OPERATIONS, MAX_CHAIN_PROVIDER_CONFIG_BYTES, MEDIA_PROVIDER_CONFIG_SCHEMA_V1,
     MEDIA_PROVIDER_ID, MEDIA_PROVIDER_MAX_INPUT_BYTES_V1, MEDIA_PROVIDER_TIMEOUT_MS_V1,
@@ -398,6 +399,7 @@ mod provider_status_compatibility {
                         "protocol_version": "elastos.media-provider/v1",
                         "version": "0.7.2-alpha.5",
                         "configured": true,
+                        "tools_available": true,
                         "supported_operations": ["status", "prepare"],
                     }
                 }),
@@ -405,6 +407,22 @@ mod provider_status_compatibility {
                 "media-provider",
             ),
         ]
+    }
+
+    /// Broken tools do not stop the media provider from registering: every
+    /// prepare then names the cause. Only a non-boolean value is refused.
+    #[test]
+    fn media_status_accepts_unavailable_tools_and_refuses_a_garbled_flag() {
+        let [.., (status, check, label)] = cases();
+        assert_eq!(label, "media-provider");
+        let mut unavailable = status.clone();
+        unavailable["data"]["tools_available"] = json!(false);
+        check(&unavailable).unwrap();
+        for garbled in [Value::Null, json!("yes"), json!(1)] {
+            let mut invalid = status.clone();
+            invalid["data"]["tools_available"] = garbled;
+            assert!(check(&invalid).is_err());
+        }
     }
 
     #[test]

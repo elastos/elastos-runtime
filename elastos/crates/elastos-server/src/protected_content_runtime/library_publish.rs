@@ -961,12 +961,22 @@ pub(super) async fn prepare_runtime_custody_library_source(
     let output = match invoke_runtime_media_provider_prepare(registry, record.operation_id()).await
     {
         Ok(output) => output,
-        Err(RuntimeMediaProviderPrepareError::Settled) => {
+        Err(RuntimeMediaProviderPrepareError::Settled(failure)) => {
             journal
                 .mark_media_preparation_failed(record.request_id())
                 .map_err(|_| anyhow::anyhow!(RUNTIME_MEDIA_PREPARATION_RECONCILIATION_MESSAGE))?;
             let _ = fs::remove_dir_all(&operation_root);
-            anyhow::bail!("Runtime custody media preparation failed");
+            tracing::warn!(
+                operation_id = %hex::encode(record.operation_id().as_bytes()),
+                reason = failure.map_or("unknown", RuntimeMediaPreparationFailure::code),
+                "media preparation failed"
+            );
+            match failure {
+                Some(failure) => {
+                    return Err(RuntimeCustodyMediaPreparationFailed::new(failure).into())
+                }
+                None => anyhow::bail!("Runtime custody media preparation failed"),
+            }
         }
         Err(RuntimeMediaProviderPrepareError::Unknown) => {
             anyhow::bail!(RUNTIME_MEDIA_PREPARATION_RECONCILIATION_MESSAGE);

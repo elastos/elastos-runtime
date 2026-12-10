@@ -1904,6 +1904,7 @@ dependencies = [
  "memchr",
  "nix 0.31.3",
  "noq",
+ "object",
  "p256",
  "postcard",
  "protected-content-protect-provider",

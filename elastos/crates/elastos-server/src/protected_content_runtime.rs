@@ -238,10 +238,37 @@ macro_rules! release_unavailable_missing {
     };
 }
 
+/// Chain answers that mean "not final yet": a wait every mint goes through,
+/// not a fault.
+const CHAIN_FINALITY_WAIT_CODES: &[&str] = &[
+    "item_binding_not_final",
+    "protected_content_mint_receipt_pending",
+];
+
+/// Whether a provider refusal code is an expected wait rather than a failure,
+/// so it is logged below WARN.
+pub(crate) fn provider_refusal_is_expected_wait(code: &str) -> bool {
+    CHAIN_FINALITY_WAIT_CODES.contains(&code)
+}
+
+/// Whether an error is a typed wait (a wallet, the chain or finality), which
+/// is the expected state of a mint in progress rather than a failure.
+pub(crate) fn is_expected_wait(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<RuntimeCustodyEffectPending>()
+        .is_some()
+        || error
+            .downcast_ref::<RuntimeMintSealAwaitingFinality>()
+            .is_some()
+}
+
 mod creator;
 mod custody;
 mod library_publish;
 mod listing;
+mod media_tool_linkage;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) use self::media_tool_linkage::native_media_tool_for_test;
 mod publish_engine;
 mod viewer;
 
@@ -1057,7 +1084,11 @@ pub(crate) async fn invoke_json_provider_classified(
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("no message");
-            tracing::warn!(%target, %op, %code, %message, "provider rejected the request");
+            if provider_refusal_is_expected_wait(code) {
+                tracing::debug!(%target, %op, %code, "provider answered: not final yet");
+            } else {
+                tracing::warn!(%target, %op, %code, %message, "provider rejected the request");
+            }
             Err(ProviderInvocationFailure::Refused {
                 code: code.to_string(),
                 message: message.to_string(),

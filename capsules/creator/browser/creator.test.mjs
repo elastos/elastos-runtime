@@ -1702,6 +1702,18 @@ test("Creator names the wallet step only when the server reports an account prob
   assert.equal(creatorPublicErrorMessage("Choose a file."), "Choose a file.");
 });
 
+// The Runtime answers a failed media preparation with the sentence for its
+// reason; Creator must show it, not fold it into the generic failure.
+test("Creator shows the media preparation reason the server gives", () => {
+  const tools =
+    "This Home's media tools are not working, so it cannot prepare video or audio. The Home's operator needs to reinstall them.";
+  assert.equal(creatorPublicErrorMessage(tools), tools);
+  assert.equal(
+    creatorPublicErrorMessage("Runtime custody media preparation failed"),
+    "This Home could not protect the file.",
+  );
+});
+
 test("a pool share refusal gives Creator the cause without a wallet, storage or retry action", () => {
   const response = {
     status: "error",

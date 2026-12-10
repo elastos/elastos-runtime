@@ -1911,6 +1911,27 @@ pub(crate) enum MediaToolsTrust {
     SignedRelease(SignedMediaToolDigests),
 }
 
+/// Refuse a supplied tool that is not a self-contained native executable, before
+/// any private state changes. A tool linked to a package manager's libraries
+/// stops starting when that package manager upgrades. The tool is only read.
+fn require_self_contained_media_tool(
+    source: &mut RuntimeMediaToolSource,
+    name: &str,
+) -> anyhow::Result<()> {
+    source.file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::by_ref(&mut source.file)
+            .take(MAX_MEDIA_PROVIDER_IMPORTED_TOOL_BYTES + 1),
+        &mut bytes,
+    )?;
+    source.file.seek(SeekFrom::Start(0))?;
+    match super::media_tool_linkage::media_tool_linkage_refusal(&bytes) {
+        Some(reason) => Err(invalid_media_provider_config(format!("{name} {reason}"))),
+        None => Ok(()),
+    }
+}
+
 /// Whether a private import exists and either tool differs from the supplied pair.
 pub(crate) fn runtime_media_import_differs(
     data_dir: &Path,
@@ -1936,6 +1957,8 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
     // Open the complete supplied pair before creating or changing private state.
     let mut ffmpeg = open_runtime_media_tool(tools_dir, "ffmpeg")?;
     let mut ffprobe = open_runtime_media_tool(tools_dir, "ffprobe")?;
+    require_self_contained_media_tool(&mut ffmpeg, "ffmpeg")?;
+    require_self_contained_media_tool(&mut ffprobe, "ffprobe")?;
     match fs::symlink_metadata(runtime_media_provider_config_path(data_dir)) {
         Ok(_) => {
             load_runtime_media_provider_bridge_config(data_dir)?.ok_or_else(|| {
@@ -4024,9 +4047,95 @@ pub(super) enum RuntimeLibraryMediaPreparation {
 }
 
 pub(super) enum RuntimeMediaProviderPrepareError {
-    Settled,
+    /// The provider settled the operation as failed, with its reason when it
+    /// gave a known one.
+    Settled(Option<RuntimeMediaPreparationFailure>),
     Unknown,
 }
+
+/// Why the media provider could not prepare a source: the fixed reason codes
+/// it reports. Each has a plain sentence for the creator; tool output and
+/// local paths never reach it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeMediaPreparationFailure {
+    ToolsUnavailable,
+    ProbeFailed,
+    TranscodeFailed,
+    Stalled,
+    PartTooLarge,
+}
+
+impl RuntimeMediaPreparationFailure {
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "tools_unavailable" => Some(Self::ToolsUnavailable),
+            "probe_failed" => Some(Self::ProbeFailed),
+            "transcode_failed" => Some(Self::TranscodeFailed),
+            "stalled" => Some(Self::Stalled),
+            "part_too_large" => Some(Self::PartTooLarge),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ToolsUnavailable => "tools_unavailable",
+            Self::ProbeFailed => "probe_failed",
+            Self::TranscodeFailed => "transcode_failed",
+            Self::Stalled => "stalled",
+            Self::PartTooLarge => "part_too_large",
+        }
+    }
+
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::ToolsUnavailable => {
+                "This Home's media tools are not working, so it cannot prepare video or audio. The Home's operator needs to reinstall them."
+            }
+            Self::ProbeFailed => {
+                "This Home could not read this file as video or audio. Check that the file plays."
+            }
+            Self::TranscodeFailed => {
+                "This Home could not convert this file for streaming. Check that the file plays to the end."
+            }
+            Self::Stalled => {
+                "Converting this file stopped making progress, so this Home ended it."
+            }
+            Self::PartTooLarge => {
+                "A converted part of this file is over the 2 MiB part limit, so this Home cannot protect it."
+            }
+        }
+    }
+}
+
+/// A media preparation the provider settled as failed for a known reason.
+/// Its text is the sentence for that reason; `as_json` carries the code.
+#[derive(Debug)]
+pub struct RuntimeCustodyMediaPreparationFailed {
+    failure: RuntimeMediaPreparationFailure,
+}
+
+impl RuntimeCustodyMediaPreparationFailed {
+    pub fn new(failure: RuntimeMediaPreparationFailure) -> Self {
+        Self { failure }
+    }
+
+    pub fn failure(&self) -> RuntimeMediaPreparationFailure {
+        self.failure
+    }
+
+    pub fn as_json(&self) -> Value {
+        json!({"reason": self.failure.code()})
+    }
+}
+
+impl std::fmt::Display for RuntimeCustodyMediaPreparationFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.failure.sentence())
+    }
+}
+
+impl std::error::Error for RuntimeCustodyMediaPreparationFailed {}
 
 pub(super) fn runtime_media_staging_root(data_dir: &Path) -> PathBuf {
     data_dir
@@ -4254,9 +4363,10 @@ pub(super) async fn invoke_runtime_media_provider_prepare(
         Some("ok") => response
             .get("data")
             .cloned()
-            .ok_or(RuntimeMediaProviderPrepareError::Settled)
+            .ok_or(RuntimeMediaProviderPrepareError::Settled(None))
             .and_then(|data| {
-                serde_json::from_value(data).map_err(|_| RuntimeMediaProviderPrepareError::Settled)
+                serde_json::from_value(data)
+                    .map_err(|_| RuntimeMediaProviderPrepareError::Settled(None))
             }),
         Some("error")
             if response
@@ -4265,7 +4375,17 @@ pub(super) async fn invoke_runtime_media_provider_prepare(
                 .and_then(Value::as_bool)
                 == Some(true) =>
         {
-            Err(RuntimeMediaProviderPrepareError::Settled)
+            let reason = response
+                .get("data")
+                .and_then(|data| data.get("reason"))
+                .and_then(Value::as_str);
+            tracing::debug!(
+                reason = reason.unwrap_or("none"),
+                "media provider settled the preparation as failed"
+            );
+            Err(RuntimeMediaProviderPrepareError::Settled(
+                reason.and_then(RuntimeMediaPreparationFailure::from_code),
+            ))
         }
         _ => Err(RuntimeMediaProviderPrepareError::Unknown),
     }
