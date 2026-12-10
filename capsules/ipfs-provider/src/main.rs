@@ -6538,7 +6538,25 @@ mod tests {
                     held.push(socket);
                     continue;
                 }
-                let body = r#"{"ID":"fixture-peer","Addresses":["/ip4/127.0.0.1/tcp/4001"]}"#;
+                let swarm_port = fs::read(repo_dir.join("config"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|cfg| {
+                        cfg.pointer("/Addresses/Swarm/0")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(public_store::parse_multiaddr_swarm_port)
+                    })
+                    .unwrap_or(4001);
+                let body = serde_json::json!({
+                    "ID": "fixture-peer",
+                    "Addresses": [
+                        format!("/ip4/127.0.0.1/tcp/{swarm_port}"),
+                        format!("/ip4/127.0.0.1/udp/{swarm_port}/quic-v1"),
+                        format!("/ip6/::1/tcp/{swarm_port}"),
+                        format!("/ip6/::1/udp/{swarm_port}/quic-v1"),
+                    ]
+                })
+                .to_string();
                 let _ = socket.write_all(
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -6840,7 +6858,7 @@ mod tests {
             ],
             bootstrap: vec![PUBLIC_TEST_BOOTSTRAP.into()],
         };
-        apply_public_store_config(&mut config, &settings, 5123).unwrap();
+        apply_public_store_config(&mut config, &settings, settings.swarm_port, 5123).unwrap();
         let expected = serde_json::json!({
             "Identity": {"PeerID": "12D3KooWfixture", "PrivKey": "secret"},
             "Addresses": {"API": "/ip4/127.0.0.1/tcp/5123", "Gateway": [],
@@ -7249,6 +7267,7 @@ mod tests {
             root.path().join(PUBLIC_COORD_FILE),
             serde_json::to_vec(&serde_json::json!({
                 "mode": "public", "pid": gone_pid, "identity": identity,
+                "swarm_port": 4001, "preferred_swarm_port": 4001, "preferred_port_busy": false
             }))
             .unwrap(),
         )
@@ -7373,6 +7392,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn public_swarm_port_in_use_is_not_ready() {
+        // When the preferred port is occupied, public start deterministically selects
+        // a stable fallback port in 4100..=4899 (#702) and starts cleanly; if start
+        // fails, `status` surfaces `last_error`.
         let root = tempfile::tempdir().unwrap();
         let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let port = held.local_addr().unwrap().port();
@@ -7382,22 +7404,27 @@ mod tests {
             Response::Ok { .. }
         ));
         provider.kubo_binary = Some(kubo_fixture(root.path()));
-        let started = Instant::now();
+        let api = serve_fixture_api(root.path().join(PUBLIC_REPO_DIR), false);
         let response = provider.handle(request(serde_json::json!({"op": "ensure_started"})));
-        let elapsed = started.elapsed();
+        let status = provider.handle(request(serde_json::json!({"op": "status"})));
         stop_fixture_daemon(&mut provider);
+        api.finish();
         drop(held);
-        assert_eq!(error_code(&response), "not_ready");
-        assert!(
-            error_message(&response).contains(&port.to_string()),
-            "{response:?}"
-        );
-        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
-        assert!(!root
-            .path()
-            .join(PUBLIC_REPO_DIR)
-            .with_extension("args")
-            .exists());
+        let Response::Ok { data: Some(data) } = response else {
+            panic!("expected fallback start success, got: {response:?}");
+        };
+        let fallback_port = data["swarm_port"].as_u64().unwrap() as u16;
+        assert_ne!(fallback_port, port);
+        assert!((public_store::PUBLIC_FALLBACK_PORT_START
+            ..public_store::PUBLIC_FALLBACK_PORT_START + public_store::PUBLIC_FALLBACK_PORT_COUNT)
+            .contains(&fallback_port));
+        assert_eq!(data["preferred_swarm_port"], port);
+        assert_eq!(data["preferred_port_busy"], true);
+        let Response::Ok { data: Some(st) } = status else {
+            panic!("expected status ok, got: {status:?}");
+        };
+        assert_eq!(st["swarm_port"], fallback_port);
+        assert_eq!(st["preferred_port_busy"], true);
     }
 
     #[test]
@@ -8025,5 +8052,188 @@ mod tests {
         checks.unwrap();
         assert!(matches!(shutdown, Response::Ok { .. }), "{shutdown:?}");
         assert!(!public_coord_path(root.path()).exists());
+    }
+
+    #[test]
+    fn public_swarm_fallback_port_is_deterministic_per_repo_and_in_range() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let repo_a = dir_a.path().join(PUBLIC_REPO_DIR);
+        let repo_b = dir_b.path().join(PUBLIC_REPO_DIR);
+
+        let slot_a1 = public_store::deterministic_fallback_port_slot(&repo_a);
+        let slot_a2 = public_store::deterministic_fallback_port_slot(&repo_a);
+        assert_eq!(slot_a1, slot_a2);
+        assert!((public_store::PUBLIC_FALLBACK_PORT_START
+            ..public_store::PUBLIC_FALLBACK_PORT_START + public_store::PUBLIC_FALLBACK_PORT_COUNT)
+            .contains(&slot_a1));
+        // After directory creation, canonical resolution still picks the exact same slot.
+        fs::create_dir_all(&repo_a).unwrap();
+        assert_eq!(
+            public_store::deterministic_fallback_port_slot(&repo_a),
+            slot_a1
+        );
+
+        // Hold an ephemeral preferred port with TCP so select_public_swarm_port falls back.
+        let holder = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let busy_preferred = holder.local_addr().unwrap().port();
+        let (chosen, preferred_busy) =
+            public_store::select_public_swarm_port(busy_preferred, &repo_a).unwrap();
+        assert!(preferred_busy);
+        assert_ne!(chosen, busy_preferred);
+        assert!((public_store::PUBLIC_FALLBACK_PORT_START
+            ..public_store::PUBLIC_FALLBACK_PORT_START + public_store::PUBLIC_FALLBACK_PORT_COUNT)
+            .contains(&chosen));
+        // Calling twice while the same condition holds yields the identical deterministic port.
+        let (chosen2, preferred_busy2) =
+            public_store::select_public_swarm_port(busy_preferred, &repo_a).unwrap();
+        assert_eq!((chosen, preferred_busy), (chosen2, preferred_busy2));
+        // Distinct repo generally maps to a distinct deterministic slot (when slots don't collide).
+        let _slot_b = public_store::deterministic_fallback_port_slot(&repo_b);
+    }
+
+    /// Real 2-node Kubo integration test for #702:
+    /// 1. Hold preferred port so Node A chooses a deterministic fallback port in 4100..=4899.
+    /// 2. Restart Node A and confirm it selects the exact same deterministic fallback port.
+    /// 3. Start real Kubo Node B, dial Node A on that fallback port, and fetch a pinned CID.
+    #[test]
+    #[ignore = "needs ELASTOS_TEST_KUBO"]
+    #[cfg(unix)]
+    fn public_mode_fallback_port_stable_across_restarts_and_peer_fetch_real_kubo() {
+        let kubo = PathBuf::from(std::env::var("ELASTOS_TEST_KUBO").expect("ELASTOS_TEST_KUBO"));
+        let holder = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let busy_preferred = holder.local_addr().unwrap().port();
+
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+
+        let start_node_a = || {
+            let mut node = IpfsProvider::new();
+            let init = node.init(public_config_with(
+                root_a.path(),
+                busy_preferred,
+                &[],
+                &["/ip4/127.0.0.1/udp/4001/quic-v1/p2p/12D3KooWNieM3HRBJdVqaQucZEJdqA3oWKrKf3Gx3hp2cmtR9GNK"],
+            ));
+            assert!(matches!(init, Response::Ok { .. }), "{init:?}");
+            node.kubo_binary = Some(kubo.clone());
+            node.public.as_mut().unwrap().config_hook = Some(confine_kubo_to_loopback);
+            node
+        };
+
+        let mut node_a = start_node_a();
+        let started_a1 = node_a.handle(request(serde_json::json!({"op": "ensure_started"})));
+        let Response::Ok { data: Some(data1) } = started_a1 else {
+            panic!("first start failed: {started_a1:?}");
+        };
+        let peer_a = data1["peer_id"].as_str().unwrap().to_string();
+        let port1 = data1["swarm_port"].as_u64().unwrap() as u16;
+        assert_eq!(data1["preferred_port_busy"], true);
+        assert_eq!(data1["preferred_swarm_port"], busy_preferred);
+        assert!((public_store::PUBLIC_FALLBACK_PORT_START
+            ..public_store::PUBLIC_FALLBACK_PORT_START + public_store::PUBLIC_FALLBACK_PORT_COUNT)
+            .contains(&port1));
+        let coord: PublicCoord =
+            serde_json::from_slice(&fs::read(root_a.path().join(PUBLIC_COORD_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(coord.swarm_port, Some(port1));
+        assert!(coord.preferred_port_busy);
+
+        assert!(matches!(
+            node_a.handle(Request::Shutdown),
+            Response::Ok { .. }
+        ));
+
+        // Restart Node A while preferred port is still occupied -> must get the exact same fallback port.
+        let mut node_a2 = start_node_a();
+        let started_a2 = node_a2.handle(request(serde_json::json!({"op": "ensure_started"})));
+        let Response::Ok { data: Some(data2) } = started_a2 else {
+            panic!("second start failed: {started_a2:?}");
+        };
+        assert_eq!(data2["swarm_port"].as_u64().unwrap() as u16, port1);
+        assert_eq!(data2["preferred_port_busy"], true);
+        assert_eq!(data2["peer_id"].as_str().unwrap(), peer_a);
+
+        // Pin payload bytes via private store CAR -> public_import_car -> public_pin on Node A.
+        let mut private_a = cold_fixture_provider(root_a.path());
+        private_a.kubo_binary = Some(kubo.clone());
+        let payload = br#"{"hello":"elastos-702-fallback-peer-fetch"}"#;
+        let added = private_a.add_bytes(&BASE64.encode(payload), "test.json", true);
+        let Response::Ok {
+            data: Some(added_data),
+        } = added
+        else {
+            panic!("private add: {added:?}");
+        };
+        let cid = added_data["cid"].as_str().unwrap().to_string();
+        let exported = private_a.handle(request(serde_json::json!({
+            "op": "runtime_export_car", "cid": cid, "max_bytes": 1024 * 1024,
+        })));
+        let Response::Ok {
+            data: Some(exp_data),
+        } = exported
+        else {
+            panic!("export: {exported:?}");
+        };
+        let car_b64 = exp_data["car_base64"].as_str().unwrap();
+        assert!(matches!(
+            node_a2.handle(request(serde_json::json!({
+                "op": "runtime_public_import_car", "root": cid, "car_base64": car_b64,
+            }))),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            node_a2.handle(request(
+                serde_json::json!({"op": "runtime_public_pin", "cid": cid})
+            )),
+            Response::Ok { .. }
+        ));
+        stop_fixture_daemon(&mut private_a);
+
+        // Start real Kubo Node B, dial Node A on /ip4/127.0.0.1/tcp/<port1>/p2p/<peer_a>, and fetch CID.
+        let mut node_b = IpfsProvider::new();
+        assert!(matches!(
+            node_b.init(public_config_with(
+                root_b.path(),
+                free_swarm_port(),
+                &[],
+                &["/ip4/127.0.0.1/udp/4002/quic-v1/p2p/12D3KooWNieM3HRBJdVqaQucZEJdqA3oWKrKf3Gx3hp2cmtR9GNK"],
+            )),
+            Response::Ok { .. }
+        ));
+        node_b.kubo_binary = Some(kubo);
+        node_b.public.as_mut().unwrap().config_hook = Some(confine_kubo_to_loopback);
+        assert!(matches!(
+            node_b.handle(request(serde_json::json!({"op": "ensure_started"}))),
+            Response::Ok { .. }
+        ));
+
+        let dial_addr = format!("/ip4/127.0.0.1/tcp/{port1}/p2p/{peer_a}");
+        let connected = ureq::post(&kubo_rpc_url(
+            node_b.api_port,
+            "swarm/connect",
+            &[("arg", &dial_addr)],
+        ))
+        .timeout(Duration::from_secs(15))
+        .call();
+        assert!(
+            connected.is_ok(),
+            "node B swarm/connect to fallback port failed: {connected:?}"
+        );
+
+        let fetched = ureq::post(&kubo_rpc_url(node_b.api_port, "cat", &[("arg", &cid)]))
+            .timeout(Duration::from_secs(15))
+            .call()
+            .expect("node B must fetch pinned CID from node A over fallback port");
+        let mut fetched_bytes = Vec::new();
+        use std::io::Read as _;
+        fetched
+            .into_reader()
+            .read_to_end(&mut fetched_bytes)
+            .unwrap();
+        assert_eq!(fetched_bytes.as_slice(), payload);
+
+        let _ = node_b.handle(Request::Shutdown);
+        let _ = node_a2.handle(Request::Shutdown);
     }
 }

@@ -7866,36 +7866,38 @@ pub(super) async fn system_summary(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
-    let authority =
-        match require_runtime_wallet_authority(&state.data_dir, &headers, &[SYSTEM_CAPSULE_ID]) {
-            Ok(authority) => authority,
-            Err(err) => return system_error_response(err),
-        };
-    let context = authority.home_launch_context();
+    match build_system_summary(&state, &headers).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(err) => system_error_response(err),
+    }
+}
 
+async fn build_system_summary(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> anyhow::Result<SystemSummaryResponse> {
+    let authority =
+        require_runtime_wallet_authority(&state.data_dir, headers, &[SYSTEM_CAPSULE_ID])?;
+    let context = authority.home_launch_context();
     let host_log_allowed = acts_for_host(&state.data_dir, context.proof_binding_id.as_deref());
-    let (runtime, wallet_accounts, wallet_approvals, runtime_log, runtime_update) = tokio::join!(
+    let (runtime, wallet_accounts, wallet_approvals, runtime_log, runtime_update, public_ipfs) = tokio::join!(
         home_runtime_summary(&state.data_dir),
-        system_wallet_accounts_summary(&state, &authority),
-        system_wallet_approvals_summary(&state, &authority, false),
+        system_wallet_accounts_summary(state, &authority),
+        system_wallet_approvals_summary(state, &authority, false),
         async {
-            // The Runtime audit log covers the whole host (#404).
             if host_log_allowed {
-                system_runtime_log(&state.data_dir).await
-            } else {
-                SystemRuntimeLogSummary {
-                    note: Some("Only an admin can see Home activity.".to_string()),
-                    ..SystemRuntimeLogSummary::default()
-                }
+                return system_runtime_log(&state.data_dir).await;
+            }
+            SystemRuntimeLogSummary {
+                note: Some("Only an admin can see Home activity.".to_string()),
+                ..SystemRuntimeLogSummary::default()
             }
         },
-        system_runtime_update_summary(&state.data_dir, &context)
+        system_runtime_update_summary(&state.data_dir, &context),
+        super::gateway_public_ipfs::system_public_ipfs_summary(state)
     );
-    Json(SystemSummaryResponse {
-        identity: match load_gateway_identity_summary_for_context(&state.data_dir, &context) {
-            Ok(identity) => identity,
-            Err(err) => return system_error_response(err),
-        },
+    Ok(SystemSummaryResponse {
+        identity: load_gateway_identity_summary_for_context(&state.data_dir, &context)?,
         authority: home_authority_summary(&context),
         access: system_access_summary(&state.data_dir, &context),
         home: HomeCapsuleIdentity {
@@ -7906,18 +7908,15 @@ pub(super) async fn system_summary(
             id: SYSTEM_CAPSULE_ID.to_string(),
             route: SYSTEM_ROUTE.to_string(),
         },
-        appearance: match home_appearance_summary(&state.data_dir, &context) {
-            Ok(appearance) => appearance,
-            Err(err) => return system_error_response(err),
-        },
+        appearance: home_appearance_summary(&state.data_dir, &context)?,
         source: system_source_summary(&state.data_dir, &runtime),
         runtime_update,
         runtime,
         wallet_accounts,
         wallet_approvals,
         runtime_log,
+        public_ipfs: Some(public_ipfs),
     })
-    .into_response()
 }
 
 fn system_source_summary(
