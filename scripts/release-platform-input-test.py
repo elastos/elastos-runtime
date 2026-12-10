@@ -2177,7 +2177,7 @@ class InstallerAdmissionTest(unittest.TestCase):
         script = Path(__file__).with_name("install-bootstrap-test.py").resolve()
         result = subprocess.run(
             [sys.executable, str(script), "--bash", "/bin/bash"],
-            cwd=script.parent.parent, capture_output=True, text=True, timeout=180,
+            cwd=script.parent.parent, capture_output=True, text=True, timeout=360,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

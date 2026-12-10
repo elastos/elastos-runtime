@@ -173,3 +173,50 @@ function canonicalJson(value) {
   }
   return JSON.stringify(value) ?? "null";
 }
+
+export function publicIpfsStatusView(publicIpfs) {
+  if (!publicIpfs || typeof publicIpfs !== "object" || publicIpfs.offered !== true) {
+    return {
+      text: "Off",
+      detail: "Public metadata sharing is disabled on this Home.",
+      tone: "muted",
+    };
+  }
+  if (publicIpfs.consent_enabled !== true) {
+    return {
+      text: "Waiting for consent",
+      detail: "Approve metadata sharing in Inbox to start the public IPFS node.",
+      tone: "muted",
+    };
+  }
+  const detail = typeof publicIpfs.detail === "string" ? publicIpfs.detail.trim() : "";
+  if (publicIpfs.liveness === "running" && publicIpfs.ready === true) {
+    if (publicIpfs.preferred_port_busy === true && publicIpfs.swarm_port) {
+      const preferred = publicIpfs.preferred_swarm_port || 4001;
+      return {
+        text: `Running on fallback port ${publicIpfs.swarm_port} (${publicIpfs.peers || 0} peers)`,
+        detail: `Preferred port ${preferred} was in use; listening on fallback port ${publicIpfs.swarm_port}.`,
+        tone: "warn",
+      };
+    }
+    const portSuffix = publicIpfs.swarm_port ? ` on port ${publicIpfs.swarm_port}` : "";
+    return {
+      text: `Ready${portSuffix} (${publicIpfs.peers || 0} peers)`,
+      detail: "",
+      tone: "ok",
+    };
+  }
+  if (publicIpfs.liveness === "unknown") {
+    return {
+      text: detail ? `Status unavailable: ${detail}` : "Status unavailable",
+      detail,
+      tone: "muted",
+    };
+  }
+  const stateLabel = publicIpfs.liveness === "running" ? "Starting" : "Not ready";
+  return {
+    text: detail ? `${stateLabel}: ${detail}` : stateLabel,
+    detail,
+    tone: "error",
+  };
+}
