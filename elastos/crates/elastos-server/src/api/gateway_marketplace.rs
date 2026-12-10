@@ -76,6 +76,20 @@ pub(super) async fn protected_content_default_pool_connect(
         return system_error_response(error);
     }
     if pool_state == DefaultConnectionState::DefaultPool {
+        let now = now_ts();
+        if crate::custody_pool_resolver::has_expired_known_pool(&state.data_dir, now) {
+            let Some(registry) = state.provider_registry.clone() else {
+                return super::gateway_custody::custody_refusal_response("pool_unreachable", None);
+            };
+            drop(write);
+            crate::custody_pool_resolver::renew_expired_known_pools(&state.data_dir, registry, now)
+                .await;
+            if crate::custody_pool_resolver::has_expired_known_pool(&state.data_dir, now_ts()) {
+                return super::gateway_custody::custody_refusal_response("pool_unreachable", None);
+            }
+            return Json(serde_json::json!({"connected": true, "configured": true}))
+                .into_response();
+        }
         return Json(serde_json::json!({"connected": false, "configured": true})).into_response();
     }
     let Some(registry) = state.provider_registry.clone() else {

@@ -2008,6 +2008,21 @@ mod tests {
         assert_eq!(replay.mint_id, facts.mint_id);
         assert_eq!(replay.content_cid, facts.content_cid);
         assert_eq!(transport.calls.lock().unwrap().len(), 3);
+        let mut changed_object = input.clone();
+        changed_object.wallet_account_id = "different-wallet".into();
+        let object_err =
+            publish_runtime_custody_library_object_content(&home, registry.clone(), changed_object)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            object_err
+                .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyAttemptConflict>()
+                .map(|conflict| conflict.reason()),
+            Some(
+                crate::protected_content_runtime::RuntimeCustodyAttemptConflictReason::AuthorityChanged
+            )
+        );
+        assert_eq!(transport.calls.lock().unwrap().len(), 3);
 
         std::fs::write(
             home.join("config.toml"),
@@ -2062,10 +2077,16 @@ mod tests {
         assert_eq!(replay.mint_id, facts.mint_id);
         let mut changed = media;
         changed.wallet_account_id = "different-wallet".into();
-        assert!(
-            publish_runtime_custody_library_object(&home, registry, changed)
-                .await
-                .is_err()
+        let dash_err = publish_runtime_custody_library_object(&home, registry, changed)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            dash_err
+                .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyAttemptConflict>()
+                .map(|conflict| conflict.reason()),
+            Some(
+                crate::protected_content_runtime::RuntimeCustodyAttemptConflictReason::AuthorityChanged
+            )
         );
         assert_eq!(transport.calls.lock().unwrap().len(), 6);
     }

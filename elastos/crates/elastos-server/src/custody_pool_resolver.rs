@@ -27,7 +27,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -591,6 +592,79 @@ pub(crate) async fn refresh_known_pools<T: PoolSessionTransport>(
     refresh_known_pool_entries(data_dir, client, due, None, now).await
 }
 
+static EXPIRED_POOL_RENEW_COOLDOWN: LazyLock<Mutex<BTreeMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Returns `true` when at least one saved known custody pool descriptor has reached
+/// or passed its expiry timestamp at `now` (#692).
+pub(crate) fn has_expired_known_pool(data_dir: &Path, now: u64) -> bool {
+    let Ok(file) = load_known_pools(data_dir) else {
+        return false;
+    };
+    file.pools.iter().any(|entry| {
+        entry
+            .descriptor()
+            .is_some_and(|descriptor| descriptor.expires_at() <= now)
+    })
+}
+
+/// Attempts to renew expired (and near-expiry) known pool descriptors within `budget`.
+/// Returns the number of descriptors updated; times out or returns `0` cleanly when
+/// peers are unreachable so callers stay responsive and fail closed.
+pub(crate) async fn renew_expired_known_pools_with_budget(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    now: u64,
+    budget: Duration,
+) -> usize {
+    let client = PoolSessionClient::new(RegistryPoolSessionTransport::new(data_dir, registry));
+    match tokio::time::timeout(budget, refresh_known_pools(data_dir, &client, now)).await {
+        Ok(Ok(count)) => count,
+        Ok(Err(error)) => {
+            tracing::debug!(error = %format!("{error:#}"), "expired known pools were not renewed");
+            0
+        }
+        Err(_) => {
+            tracing::debug!("expired known pool renewal timed out");
+            0
+        }
+    }
+}
+
+/// Renews expired known pool descriptors using the standard single-round node budget.
+pub(crate) async fn renew_expired_known_pools(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    now: u64,
+) -> usize {
+    let budget = Duration::from_millis(POOL_CONNECT_TIMEOUT_MS + POOL_RELEASE_REPLY_WAIT_MS);
+    renew_expired_known_pools_with_budget(data_dir, registry, now, budget).await
+}
+
+/// Renews expired known pool descriptors with a bounded per-Home cooldown so UI/directory
+/// endpoints never stall for 20s on every page load while a pool is unreachable (#692).
+pub(crate) async fn renew_expired_known_pools_with_cooldown(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    now: u64,
+    budget: Duration,
+    cooldown_secs: u64,
+) -> usize {
+    let key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if cooldown_secs > 0 {
+        let mut guard = EXPIRED_POOL_RENEW_COOLDOWN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&last) = guard.get(&key) {
+            if now < last.saturating_add(cooldown_secs) {
+                return 0;
+            }
+        }
+        guard.insert(key, now);
+    }
+    renew_expired_known_pools_with_budget(data_dir, registry, now, budget).await
+}
+
 /// The shared describe/verify/monotonic-store path. A release refresh must
 /// answer with the item's exact envelope bundle. Expiry maintenance can
 /// renew a descriptor without looking for a particular asset.
@@ -792,9 +866,15 @@ impl PoolResolverSource for KnownPoolSource {
         // aggregate budget. Describe carries only each known pool's DID.
         let mut targets = Vec::new();
         for entry in &file.pools {
-            let Some(verified) = entry
-                .descriptor()
-                .and_then(|signed| signed.verify(now).ok())
+            let Some(signed) = entry.descriptor() else {
+                continue;
+            };
+            // Expired v3 descriptors keep continuity metadata/hints so the first open
+            // after a lapse can renew directly from the pool before failing (#692).
+            let Some(verified) = signed
+                .verify(now)
+                .ok()
+                .or_else(|| signed.verify_for_release_continuity(now).ok())
             else {
                 continue;
             };

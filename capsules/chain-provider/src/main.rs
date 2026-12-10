@@ -105,6 +105,7 @@ impl ProtectedContentAccessMethod {
 /// encoding and the price check need.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedPayToken {
+    symbol: String,
     address: String,
     decimals: u8,
 }
@@ -119,6 +120,7 @@ fn protected_content_pay_token_choices(
 ) -> Vec<ResolvedPayToken> {
     if mint.pay_tokens.is_empty() {
         return vec![ResolvedPayToken {
+            symbol: PROTECTED_CONTENT_NATIVE_PAY_TOKEN_SYMBOL.to_string(),
             address: normalize_evm_address(&mint.pay_token),
             decimals: PROTECTED_CONTENT_NATIVE_PAY_TOKEN_DECIMALS,
         }];
@@ -126,21 +128,10 @@ fn protected_content_pay_token_choices(
     mint.pay_tokens
         .iter()
         .map(|token| ResolvedPayToken {
+            symbol: token.symbol.clone(),
             address: normalize_evm_address(&token.address),
             decimals: token.decimals,
         })
-        .collect()
-}
-
-/// What each offered pay token is called, in the same order as the choices.
-/// Display only -- the address is what is encoded and what is checked.
-fn protected_content_pay_token_symbols(mint: &ProtectedContentCreatorMintMethod) -> Vec<String> {
-    if mint.pay_tokens.is_empty() {
-        return vec![PROTECTED_CONTENT_NATIVE_PAY_TOKEN_SYMBOL.to_string()];
-    }
-    mint.pay_tokens
-        .iter()
-        .map(|token| token.symbol.clone())
         .collect()
 }
 
@@ -155,6 +146,12 @@ fn resolve_protected_content_pay_token(
 ) -> Result<ResolvedPayToken, String> {
     let choices = protected_content_pay_token_choices(mint);
     let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        if choices.len() > 1 {
+            return Err(
+                "pay_token must be explicitly specified when multiple pay tokens are offered"
+                    .to_string(),
+            );
+        }
         return choices
             .first()
             .cloned()
@@ -1674,9 +1671,8 @@ impl ChainProvider {
             // price in.
             "pay_tokens": protected_content_pay_token_choices(mint)
                 .into_iter()
-                .zip(protected_content_pay_token_symbols(mint))
-                .map(|(token, symbol)| json!({
-                    "symbol": symbol,
+                .map(|token| json!({
+                    "symbol": token.symbol,
                     "address": token.address,
                     "decimals": token.decimals,
                 }))

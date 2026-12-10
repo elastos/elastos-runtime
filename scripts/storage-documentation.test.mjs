@@ -431,7 +431,7 @@ test("Security Recovery Kit export markers, product name, and storage table cell
   assert.equal(recoveryKitKind({ schema: "elastos.full-recovery-bundle/v1" }), "bundle");
   assert.equal(recoveryKitKind({ schema: "elastos.full-recovery-bundle.package/v1" }), "package");
   assert.deepEqual([...gateway.matchAll(/"\/api\/auth\/recovery\/([^"\n]+)"/g)].map((match) => match[1]),
-    ["status", "full-export", "full-import"]);
+    ["status", "full-export", "local-archives/remove", "full-import"]);
   assert.match(auth, /"data_kit": kit,/);
   assert.match(auth, /"wallet_recovery_keys": wallet_recovery_keys,/);
   assert.match(auth, /\.insert\("people_identity"\.to_string\(\), people_identity\)/);

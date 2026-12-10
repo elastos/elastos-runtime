@@ -27,8 +27,13 @@ SOURCE = WORKFLOW.read_text()
 SOURCE_GATE = (WORKFLOW.parents[2] / "scripts/test-source-gate.sh").read_text()
 CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
+LOCAL_NORMALIZE_ACTION = "./.github/actions/normalize-rust-toolchain"
+NORMALIZE_ACTION = WORKFLOW.parents[1] / "actions/normalize-rust-toolchain/action.yml"
 UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules-rust"}
 SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux"}
+SCCACHE_LOCAL_ONLY_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux"}
+SCCACHE_SAVED_JOBS = {"lint", "test-elastos", "test-capsules-rust", "source-home-macos"}
+RUST_CACHE_JOBS = UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS | {"custody-harness-smoke"}
 AGGREGATOR_JOBS = {"test-behaviour": ("test-behaviour-shard",),
                    "test-capsules": ("test-capsules-rust", "test-capsules-browser")}
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
@@ -75,17 +80,60 @@ def evaluate(expression, context):
     expression = re.sub(r"(?:github|inputs|env|steps|matrix|needs)\.[\w.-]+",
                         lambda match: repr(context[match[0]]), expression)
     return eval(expression, {"__builtins__": {}},
-                {"startsWith": str.startswith, "true": True, "false": False})
+                {"startsWith": str.startswith, "always": lambda: True, "true": True, "false": False})
 
 
-def validate_action_pins(source, cache_action):
+def job_needs(job, workflow_jobs=JOBS):
+    block = workflow_jobs[job]
+    match = re.search(r"(?m)^    needs: (.*)$", block)
+    if not match:
+        return []
+    text = match.group(1).strip()
+    if text.startswith("["):
+        return [part.strip() for part in text[1:-1].split(",")]
+    return [text]
+
+
+def effective_schedule_runs(context, workflow_jobs=JOBS):
+    """Whether each job effectively runs, propagating skipped needs through the DAG."""
+    results = {}
+    for _ in range(len(workflow_jobs) + 1):
+        changed = False
+        for job in workflow_jobs:
+            ctx = {**context}
+            for dep in workflow_jobs:
+                status = results.get(dep, "skipped")
+                ctx[f"needs.{dep}.result"] = status
+                if status != "success":
+                    ctx[f"needs.{dep}.outputs.run"] = ""
+            has_always = bool(re.search(r"(?m)^    if:.*\balways\(\)", workflow_jobs[job]))
+            if not job_runs(job, ctx, workflow_jobs):
+                status = "skipped"
+            elif has_always:
+                status = "success"
+            else:
+                deps = job_needs(job, workflow_jobs)
+                status = "skipped" if any(results.get(dep, "skipped") != "success" for dep in deps) else "success"
+            if results.get(job) != status:
+                changed = True
+                results[job] = status
+        if not changed:
+            break
+    return {job: results[job] == "success" for job in workflow_jobs}
+
+
+def job_effectively_runs(job, context, workflow_jobs=JOBS):
+    return effective_schedule_runs(context, workflow_jobs)[job]
+
+
+def validate_action_pins(source, cache_action, normalize_action):
     commits = {}
-    for index, block in enumerate((source, cache_action)):
+    for index, block in enumerate((source, cache_action, normalize_action)):
         uses = re.findall(r"(?m)^\s+(?:- )?uses: (\S+)(.*)$", block)
         if not uses and index == 0:
             raise AssertionError("missing action pins")
         for action, comment in uses:
-            if index == 0 and action == LOCAL_CACHE_ACTION:
+            if index == 0 and action in (LOCAL_CACHE_ACTION, LOCAL_NORMALIZE_ACTION):
                 continue
             if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", action):
                 raise AssertionError(f"unrecognized local action or mutable action: {action}")
@@ -145,6 +193,143 @@ def run_compile_cache_fixture(source, download_status=0, server_status=0,
         daemon = dict(line.split("=", 1) for line in (root / "server").read_text().splitlines()
                       if "=" in line) if (root / "server").exists() else None
         return result.returncode, exports, daemon
+
+
+def run_normalize_toolchain_fixture(channel="1.91.0", host_triple="x86_64-unknown-linux-gnu",
+                                    toolchains=None, components=None, targets=None):
+    """Run the normalize action against stateful fake rustup and rustc shims."""
+    source = NORMALIZE_ACTION.read_text()
+    script = textwrap.dedent(source.split("      run: |\n", 1)[1])
+    if toolchains is None:
+        toolchains = [
+            f"{channel}-{host_triple}",
+            f"1.100.0-{host_triple}",
+            f"1.100.1-{host_triple} (active)",
+            f"stable-{host_triple}",
+        ]
+    components = list(components or ["cargo", "clippy", "rustfmt"])
+    targets = list(targets or [host_triple, "wasm32-unknown-unknown"])
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel = "{channel}"\ncomponents = ["rustfmt", "clippy"]\n')
+        shims = root / "shims"
+        shims.mkdir()
+        state = root / "toolchains"
+        state.write_text(("\n".join(toolchains) + "\n") if toolchains else "")
+        default_file = root / "default_toolchain"
+        initial_default = next((line.split()[0] for line in toolchains if "(default)" in line), "")
+        default_file.write_text(initial_default)
+        meta_dir = root / "meta"
+        meta_dir.mkdir()
+        for entry in toolchains:
+            name = entry.split()[0]
+            if name.startswith(f"{channel}-"):
+                (meta_dir / f"{name}.components").write_text("\n".join(components) + "\n")
+                (meta_dir / f"{name}.targets").write_text("\n".join(targets) + "\n")
+        log = root / "uninstall.log"
+        install_log = root / "install.log"
+        (shims / "rustup").write_text(textwrap.dedent(f"""\
+            #!/bin/bash
+            set -euo pipefail
+            case "$1" in
+              toolchain)
+                case "$2" in
+                  list)
+                    if [ "$#" = 2 ]; then
+                      cat "$STATE"
+                    else
+                      exit 1
+                    fi
+                    ;;
+                  install)
+                    shift 2
+                    echo "installed $*" >> "$INSTALL_LOG"
+                    [ "$#" -ge 1 ] || exit 1
+                    tc="$1-{host_triple}"
+                    shift
+                    if ! grep -qE "^${{tc}}([[:space:]]|\\$)" "$STATE" 2>/dev/null; then
+                      if [ -f "$STATE" ]; then
+                        grep -v "^no installed toolchains$" "$STATE" > "$STATE.tmp" || true
+                        mv "$STATE.tmp" "$STATE"
+                      fi
+                      echo "$tc" >> "$STATE"
+                      {{
+                        printf "cargo\\n"
+                        while [ "$#" -gt 0 ]; do
+                          case "$1" in
+                            --component)
+                              shift
+                              [ "$#" -gt 0 ] || exit 1
+                              printf '%s\\n' "$1"
+                              shift
+                              ;;
+                            --profile)
+                              shift
+                              [ "$#" -gt 0 ] || exit 1
+                              shift
+                              ;;
+                            *) shift ;;
+                          esac
+                        done
+                      }} | LC_ALL=C sort -u > "$META_DIR/${{tc}}.components"
+                      printf "{host_triple}\\n" > "$META_DIR/${{tc}}.targets"
+                    fi
+                    ;;
+                  uninstall)
+                    echo "$3" >> "$UNINSTALL_LOG"
+                    awk -v target="$3" '$1 != target' "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+                    rm -f "$META_DIR/$3.components" "$META_DIR/$3.targets"
+                    ;;
+                  *) exit 1 ;;
+                esac
+                ;;
+              default)
+                tc=$(awk -v ch="$2" '$1 == ch || index($1, ch "-") == 1 {{print $1; exit}}' "$STATE")
+                [ -n "$tc" ] || exit 1
+                printf '%s' "$tc" > "$DEFAULT_FILE"
+                awk -v def="$tc" '{{
+                  name = $1
+                  if (name == def) print name " (default)"
+                  else print name
+                }}' "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+                ;;
+              show) exit 0 ;;
+              *) exit 1 ;;
+            esac
+            """))
+        (shims / "rustc").write_text(textwrap.dedent("""\
+            #!/bin/bash
+            set -euo pipefail
+            active=$(cat "$DEFAULT_FILE" 2>/dev/null || true)
+            [ -n "$active" ] || exit 1
+            ver=${active%%-*}
+            echo "rustc ${ver} (f8297e351 2025-10-28)"
+            echo "binary: rustc"
+            echo "commit-hash: f8297e3510000000000000000000000000000000"
+            echo "commit-date: 2025-10-28"
+            echo "host: ${active#${ver}-}"
+            echo "release: ${ver}"
+            echo "LLVM version: 19.1.7"
+            for i in $(seq 1 2000); do
+              echo "meta-${i}: padding-to-exceed-pipe-buffer-size-0123456789abcdef"
+            done
+            """))
+        for path in (shims / "rustup", shims / "rustc"):
+            path.chmod(0o700)
+        env = {**os.environ, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}",
+               "STATE": str(state), "DEFAULT_FILE": str(default_file), "META_DIR": str(meta_dir),
+               "UNINSTALL_LOG": str(log), "INSTALL_LOG": str(install_log)}
+        result = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True,
+                                cwd=root, timeout=10)
+        uninstalled = log.read_text().splitlines() if log.exists() else []
+        installed = install_log.read_text().splitlines() if install_log.exists() else []
+        remaining = state.read_text().splitlines() if state.exists() else []
+        active = default_file.read_text().strip() if default_file.exists() else ""
+        kept_components = (meta_dir / f"{active}.components").read_text().splitlines() \
+            if (meta_dir / f"{active}.components").exists() else []
+        kept_targets = (meta_dir / f"{active}.targets").read_text().splitlines() \
+            if (meta_dir / f"{active}.targets").exists() else []
+        return result.returncode, uninstalled, installed, remaining, active, kept_components, kept_targets
 
 
 # event, workflow ref, ref type, checkout override, caches
@@ -629,9 +814,11 @@ def validate_journey_builds(source, release_source):
             if evaluate(field(profile, "if"), context) != expected:
                 raise AssertionError(f"journey profile changes shipped build: {job} {event} {ref}")
         cache, = [step for step in job_steps if "Swatinem/rust-cache@" in step]
-        # Only the action's content-addressed sccache objects join Cargo inputs.
+        # Only jobs whose sccache working set fits cache eviction save SCCACHE_DIR;
+        # source-home-linux x64/arm64 cache Cargo registry inputs only.
+        expected_dirs = [] if job in SCCACHE_LOCAL_ONLY_JOBS else ["${{ env.SCCACHE_DIR }}"]
         if field(cache, "cache-targets") != "false" or "source-home-registry" not in cache or \
-                re.findall(r"(?m)^\s*cache-directories: (.*)$", cache) != ["${{ env.SCCACHE_DIR }}"]:
+                re.findall(r"(?m)^\s*cache-directories: (.*)$", cache) != expected_dirs:
             raise AssertionError(f"source journey cache contains build artifacts: {job}")
         fresh, = [step for step in job_steps if 'test ! -e "$directory"' in step]
         if re.search(r"(?m)^        if:", fresh):
@@ -949,7 +1136,7 @@ class ReleasePolicyTests(unittest.TestCase):
         action = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
         for path in (WORKFLOW, WORKFLOW.parent / "release-package.yml", action):
             for uses in re.findall(r"(?m)^\s*(?:- )?uses: (\S+)", path.read_text()):
-                if uses == LOCAL_CACHE_ACTION:
+                if uses in (LOCAL_CACHE_ACTION, LOCAL_NORMALIZE_ACTION):
                     continue
                 self.assertRegex(uses, r"^[\w./-]+@[0-9a-f]{40}$", str(path))
         setup_source = action.read_text()
@@ -1131,18 +1318,104 @@ class ReleasePolicyTests(unittest.TestCase):
             registry, = [index for index, step in enumerate(job_steps) if "Swatinem/rust-cache@" in step]
             # The trusted registry cache restores and saves the action's local objects.
             self.assertLess(setup, registry, job)
-            self.assertEqual(field(job_steps[registry], "cache-directories"), "${{ env.SCCACHE_DIR }}", job)
+            if job in SCCACHE_LOCAL_ONLY_JOBS:
+                self.assertEqual(re.findall(r"(?m)^\s*cache-directories: (.*)$", job_steps[registry]), [], job)
+            else:
+                self.assertEqual(field(job_steps[registry], "cache-directories"), "${{ env.SCCACHE_DIR }}", job)
 
-    def test_sccache_cache_budget_fits_github_10gb_cap(self):
-        """Combined sccache budgets must leave room for Cargo registries and non-Rust caches under GitHub's 10 GB cap."""
-        total_mib = 0
-        for job in UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS:
-            setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
-            size = field(setup, "cache-size")
-            match = re.fullmatch(r"([1-9][0-9]*)([MG])", size)
-            self.assertIsNotNone(match, f"{job} invalid cache-size: {size}")
-            total_mib += int(match[1]) * (1024 if match[2] == "G" else 1)
-        self.assertLessEqual(total_mib, 6500, f"combined sccache budget {total_mib} MiB risks evicting macOS/test-elastos under GitHub's 10 GB cap")
+    def test_repository_cache_inventory_fits_github_10gb_cap(self):
+        """Every cache writer is allowlisted; hard sccache caps plus measured baselines total 7866 MiB <= 8200 MiB.
+
+        Hard SCCACHE_CACHE_SIZE limits govern SCCACHE_SAVED_JOBS (5646 MiB); non-sccache target-build, Cargo
+        registry, apt (run_id-keyed), kubo, llama, and previous-release writers are itemized against live
+        measured baselines rather than hard per-directory eviction limits.
+        """
+        # Maps (job, prefix-key) -> (expected cache-targets, expected cache-directories, non-sccache baseline MiB)
+        expected_rust_cache_writers = {
+            ("lint", "${{ runner.os }}-elastos-bd" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("test-elastos", "${{ runner.os }}-elastos-test-bd" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("test-capsules-rust", "${{ runner.os }}-capsules-bd" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("custody-harness-smoke", "${{ runner.os }}-custody-smoke-bd" + RUST_CACHE_KEY): (None, "target-build", 140 + 750),
+            ("source-home-linux", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v2" + RUST_CACHE_KEY): ("false", None, 140),
+            ("source-home-linux-arm64", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v2" + RUST_CACHE_KEY): ("false", None, 140),
+            ("source-home-macos", "${{ runner.os }}-source-home-registry" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("update-hop-linux", "ubuntu-24.04-${{ runner.arch }}-update-hop-source-home-registry-v2" + RUST_CACHE_KEY): ("false", None, 140),
+        }
+        # Maps (job, step name, key) -> (expected path, measured baseline MiB)
+        expected_save_cache_writers = {
+            ("engine-llama-amd64", "save pinned AMD64 engine", "${{ steps.engine-cache.outputs.cache-primary-key }}"):
+                ("${{ runner.temp }}/llama-amd64-bundle", 10),
+            ("engine-llama-arm64", "save pinned ARM64 engine", "${{ steps.engine-cache.outputs.cache-primary-key }}"):
+                ("${{ runner.temp }}/llama-arm64-bundle", 10),
+            ("source-home-linux", "save Ubuntu prerequisite archives",
+             "apt-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-apt-prerequisites.sh') }}-${{ env.CI_APT_PACKAGES }}-${{ github.run_id }}"):
+                ("/var/cache/apt/archives/*.deb", 70),
+            ("source-home-linux", "save verified Kubo inputs", "${{ steps.kubo-pin.outputs.key }}"):
+                ("${{ steps.kubo-pin.outputs.paths }}", 55),
+            ("source-home-linux-arm64", "save Ubuntu prerequisite archives",
+             "apt-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-apt-prerequisites.sh') }}-${{ env.CI_APT_PACKAGES }}-${{ github.run_id }}"):
+                ("/var/cache/apt/archives/*.deb", 45),
+            ("source-home-linux-arm64", "save verified Kubo inputs", "${{ steps.kubo-pin.outputs.key }}"):
+                ("${{ steps.kubo-pin.outputs.paths }}", 40),
+            ("source-home-macos", "save verified Kubo inputs", "${{ steps.kubo-pin.outputs.key }}"):
+                ("${{ steps.kubo-pin.outputs.paths }}", 40),
+            ("source-home-macos", "save the pinned published release",
+             "previous-release-${{ hashFiles('scripts/update-hop-previous-release.json') }}"):
+                ("${{ runner.temp }}/previous-release-cache", 80),
+        }
+
+        def optional_field(block, name):
+            match = re.search(rf"(?m)^\s*{re.escape(name)}: ([^\n]+)$", block)
+            return match[1] if match else None
+
+        writers = []
+        for job in JOBS:
+            for step in steps(job):
+                if re.search(r"(?:^|\s)uses:\s*(?:Swatinem/rust-cache@|actions/cache(?:/save)?@)", step):
+                    writers.append((job, step))
+        self.assertTrue(writers, "expected cache writers in ci.yml")
+        rust_writers = []
+        save_writers = []
+        for job, step in writers:
+            if "Swatinem/rust-cache@" in step:
+                rust_writers.append((
+                    (job, field(step, "prefix-key")),
+                    (optional_field(step, "cache-targets"), optional_field(step, "cache-directories")),
+                ))
+            else:
+                save_writers.append((
+                    (job, field(step, "name"), field(step, "key")),
+                    optional_field(step, "path"),
+                ))
+        self.assertEqual(len(rust_writers), 8, "unexpected Swatinem/rust-cache instance count")
+        self.assertEqual(len(save_writers), 8, "unexpected actions/cache writer instance count")
+        self.assertEqual(sorted(identity for identity, _ in rust_writers), sorted(expected_rust_cache_writers))
+        self.assertEqual(sorted(identity for identity, _ in save_writers), sorted(expected_save_cache_writers))
+        for identity, actual_shape in rust_writers:
+            exp_targets, exp_dirs, _ = expected_rust_cache_writers[identity]
+            self.assertEqual(actual_shape, (exp_targets, exp_dirs), identity)
+        for identity, actual_path in save_writers:
+            exp_path, _ = expected_save_cache_writers[identity]
+            self.assertEqual(actual_path, exp_path, identity)
+        self.assertEqual(len({prefix for (_, prefix), _ in rust_writers}), 7,
+                         "expected seven distinct Swatinem/rust-cache job blocks")
+
+        def size_mib(text):
+            match = re.fullmatch(r"([1-9][0-9]*)([MG])", text)
+            self.assertIsNotNone(match, f"invalid cache-size: {text}")
+            return int(match[1]) * (1024 if match[2] == "G" else 1)
+
+        persisted_sccache = sum(
+            size_mib(field([step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step][0], "cache-size"))
+            for job in SCCACHE_SAVED_JOBS)
+        self.assertEqual(persisted_sccache, 5646)
+        rust_baselines = sum(baseline for _, _, baseline in expected_rust_cache_writers.values())
+        self.assertEqual(rust_baselines, 1870)
+        non_rust_baselines = sum(baseline for _, baseline in expected_save_cache_writers.values())
+        self.assertEqual(non_rust_baselines, 350)
+        total_mib = persisted_sccache + rust_baselines + non_rust_baselines
+        self.assertEqual(total_mib, 7866)
+        self.assertLessEqual(total_mib, 8200, f"repository cache inventory {total_mib} MiB exceeds budget")
 
     def test_sccache_failures_leave_normal_builds_enabled(self):
         source = CACHE_ACTION.read_text()
@@ -1655,15 +1928,93 @@ class ReleasePolicyTests(unittest.TestCase):
                     self.fail(f"{job} uses actions/cache, which also saves from PR runs")
 
     def test_every_action_is_pinned_to_one_commit_with_its_version(self):
-        validate_action_pins(SOURCE, CACHE_ACTION.read_text())
+        validate_action_pins(SOURCE, CACHE_ACTION.read_text(), NORMALIZE_ACTION.read_text())
 
     def test_action_pins_reject_unknown_local_and_mutable_nested_actions(self):
-        action = CACHE_ACTION.read_text()
+        cache = CACHE_ACTION.read_text()
+        normalize = NORMALIZE_ACTION.read_text()
         with self.assertRaisesRegex(AssertionError, "unrecognized local action"):
-            validate_action_pins(SOURCE.replace(LOCAL_CACHE_ACTION, "./.github/actions/unknown"), action)
-        nested = action + "    - uses: actions/github-script@v7\n"
+            validate_action_pins(SOURCE.replace(LOCAL_CACHE_ACTION, "./.github/actions/unknown"), cache, normalize)
+        nested = cache + "    - uses: actions/github-script@v7\n"
         with self.assertRaisesRegex(AssertionError, "mutable action"):
-            validate_action_pins(SOURCE, nested)
+            validate_action_pins(SOURCE, nested, normalize)
+        nested_normalize = normalize.replace(
+            "    - shell: bash",
+            "    - uses: actions/github-script@v7 # v7\n    - shell: bash", 1)
+        with self.assertRaisesRegex(AssertionError, "mutable action"):
+            validate_action_pins(SOURCE, cache, nested_normalize)
+
+    def test_normalize_rust_toolchain_runs_before_rust_cache_in_every_job(self):
+        for job in RUST_CACHE_JOBS:
+            job_steps = steps(job)
+            caches = [index for index, step in enumerate(job_steps) if "Swatinem/rust-cache@" in step]
+            if not caches:
+                continue
+            normalize, = [index for index, step in enumerate(job_steps)
+                          if f"uses: {LOCAL_NORMALIZE_ACTION}" in step or LOCAL_NORMALIZE_ACTION in step]
+            self.assertLess(normalize, caches[0], job)
+
+    def test_normalize_rust_toolchain_fixture_uninstalls_extra_toolchains(self):
+        normalize_source = NORMALIZE_ACTION.read_text()
+        self.assertNotIn("| head", normalize_source)
+        self.assertNotIn("| grep", normalize_source)
+        for triple in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"):
+            with self.subTest(triple=triple, mode="extra-toolchains"):
+                status, uninstalled, installed, remaining, active, comps, targets = run_normalize_toolchain_fixture(
+                    host_triple=triple,
+                    toolchains=[
+                        f"1.91.0-{triple}",
+                        f"1.100.0-{triple}",
+                        f"1.100.1-{triple} (active)",
+                        f"stable-{triple} (default)",
+                    ],
+                )
+                self.assertEqual(status, 0)
+                self.assertEqual(installed, [])
+                self.assertEqual(set(uninstalled), {
+                    f"1.100.0-{triple}",
+                    f"1.100.1-{triple}",
+                    f"stable-{triple}",
+                })
+                self.assertEqual(remaining, [f"1.91.0-{triple} (default)"])
+                self.assertEqual(active, f"1.91.0-{triple}")
+                self.assertEqual(comps, ["cargo", "clippy", "rustfmt"])
+                self.assertEqual(targets, [triple, "wasm32-unknown-unknown"])
+            with self.subTest(triple=triple, mode="empty-toolchains"):
+                status, uninstalled, installed, remaining, active, comps, targets = run_normalize_toolchain_fixture(
+                    host_triple=triple,
+                    toolchains=[],
+                )
+                self.assertEqual(status, 0)
+                self.assertEqual(installed, ["installed 1.91.0 --profile minimal --component rustfmt --component clippy"])
+                self.assertEqual(uninstalled, [])
+                self.assertEqual(remaining, [f"1.91.0-{triple} (default)"])
+                self.assertEqual(active, f"1.91.0-{triple}")
+                self.assertEqual(comps, ["cargo", "clippy", "rustfmt"])
+                self.assertEqual(targets, [triple])
+            with self.subTest(triple=triple, mode="no-installed-toolchains"):
+                status, uninstalled, installed, remaining, active, comps, targets = run_normalize_toolchain_fixture(
+                    host_triple=triple,
+                    toolchains=["no installed toolchains"],
+                )
+                self.assertEqual(status, 0)
+                self.assertEqual(installed, ["installed 1.91.0 --profile minimal --component rustfmt --component clippy"])
+                self.assertEqual(uninstalled, [])
+                self.assertEqual(remaining, [f"1.91.0-{triple} (default)"])
+                self.assertEqual(active, f"1.91.0-{triple}")
+                self.assertEqual(comps, ["cargo", "clippy", "rustfmt"])
+                self.assertEqual(targets, [triple])
+        with self.subTest(mode="duplicate-pinned"):
+            status, uninstalled, installed, remaining, _, _, _ = run_normalize_toolchain_fixture(
+                toolchains=[
+                    "1.91.0-x86_64-unknown-linux-gnu",
+                    "1.91.0-aarch64-unknown-linux-gnu",
+                ],
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(installed, [])
+            self.assertEqual(uninstalled, [])
+            self.assertEqual(len(remaining), 2)
 
     def test_source_home_cache_action_follows_actual_event_policy(self):
         action = CACHE_ACTION.read_text()
@@ -1678,7 +2029,8 @@ class ReleasePolicyTests(unittest.TestCase):
             setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
             job_source = "\n".join(steps(job))
             self.assertNotIn("SCCACHE_", job_source.split(setup, 1)[0])
-            self.assertLess(job_source.index("uses: dtolnay/rust-toolchain@"), job_source.index(setup))
+            self.assertLess(job_source.index("uses: dtolnay/rust-toolchain@"), job_source.index(LOCAL_NORMALIZE_ACTION))
+            self.assertLess(job_source.index(LOCAL_NORMALIZE_ACTION), job_source.index(setup))
             self.assertLess(job_source.index(setup), job_source.index("scripts/setup-source-home.sh"))
             statistics, = [step for step in steps(job) if step.startswith("name: Rust compile cache statistics\n")]
             self.assertEqual(field(statistics, "if"), "always() && env.RUSTC_WRAPPER == 'sccache'")
@@ -1871,15 +2223,44 @@ class ReleasePolicyTests(unittest.TestCase):
             "github.repository": "elastos/elastos-runtime",
             "github.event.pull_request.head.repo.full_name": "",
         }
+        effective = effective_schedule_runs(context)
+        self.assertTrue(effective["cargo-audit"], "cargo-audit")
+        self.assertIsNone(re.search(r"(?m)^    needs: ", JOBS["cargo-audit"]))
         for job in JOBS:
-            needs = re.search(r"(?m)^    needs: (.*)$", JOBS[job])
             if job == "cargo-audit":
-                self.assertTrue(job_runs(job, context), job)
-                self.assertIsNone(needs, job)
-            elif not needs:
-                self.assertFalse(job_runs(job, context), f"{job} must be skipped on schedule")
+                continue
+            self.assertFalse(effective[job], f"{job} must be skipped on schedule")
+        for job in AGGREGATOR_JOBS:
+            mutated = {**JOBS, job: re.sub(r"(?m)^    if:.*$", "    if: always()", JOBS[job], count=1)}
+            self.assertTrue(effective_schedule_runs(context, mutated)[job],
+                            f"bare always() regression on {job} must be caught")
         self.assertTrue(job_runs("cargo-audit-diff", {"github.event_name": "pull_request"}))
         self.assertTrue(job_runs("cargo-audit-diff", {"github.event_name": "merge_group"}))
+
+    def test_aggregator_jobs_skip_on_schedule_and_all_skipped_but_fail_on_partial_failure(self):
+        all_skipped = {
+            "needs.test-behaviour-shard.result": "skipped",
+            "needs.test-capsules-rust.result": "skipped",
+            "needs.test-capsules-browser.result": "skipped",
+        }
+        for job in AGGREGATOR_JOBS:
+            self.assertFalse(job_runs(job, {"github.event_name": "schedule", **all_skipped}), job)
+            self.assertFalse(job_runs(job, {"github.event_name": "pull_request", **all_skipped}), job)
+            for event in ("pull_request", "merge_group", "push"):
+                for result in ("success", "failure"):
+                    context = {
+                        "github.event_name": event,
+                        "needs.test-behaviour-shard.result": result,
+                        "needs.test-capsules-rust.result": result,
+                        "needs.test-capsules-browser.result": result,
+                    }
+                    self.assertTrue(job_runs(job, context), (job, event, result))
+        for rust_result, browser_result in (("failure", "skipped"), ("skipped", "failure"), ("success", "failure")):
+            self.assertTrue(job_runs("test-capsules", {
+                "github.event_name": "pull_request",
+                "needs.test-capsules-rust.result": rust_result,
+                "needs.test-capsules-browser.result": browser_result,
+            }), (rust_result, browser_result))
 
     def run_cancel_watcher(self, polls):
         """Run the watcher shell against successive job lists; return (status, cancels, polls used)."""

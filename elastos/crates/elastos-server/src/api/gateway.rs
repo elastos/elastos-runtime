@@ -874,6 +874,10 @@ fn gateway_router_with_public_viewer(
             "/api/auth/recovery/full-export",
             post(super::auth_gateway::full_recovery_bundle_export),
         )
+        .route(
+            "/api/auth/recovery/local-archives/remove",
+            post(super::auth_recovery_local::remove_local_recovery_archives),
+        )
         .merge(
             Router::new()
                 .route(
