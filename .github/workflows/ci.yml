@@ -406,7 +406,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          cache-size: 700M
+          cache-size: 350M
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
@@ -481,6 +481,7 @@ jobs:
       - name: cargo test
         working-directory: elastos
         env:
+          ELASTOS_TEST_WORKSPACE_FEATURES: '1'
           ELASTOS_TEST_PROTECT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-protect-provider/target/release/protected-content-protect-provider
           ELASTOS_TEST_DECRYPT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
@@ -539,17 +540,47 @@ jobs:
             exit 1
           fi
 
+  check-release-musl:
+    name: check-release-musl (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    needs: source-gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+    env:
+      CI_APT_PACKAGES: musl-tools nasm pkg-config
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@72504271e02fb719eb4eb3eaece3a8e3d06f57c0 # 1.91.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: ./.github/actions/normalize-rust-toolchain
+      - name: install host prerequisites
+        timeout-minutes: 13
+        run: bash scripts/ci-apt-prerequisites.sh
+      - name: check native musl release crates
+        timeout-minutes: 30
+        run: bash scripts/check-release-musl.sh "${{ matrix.target }}"
+
   test-capsules:
     name: test-capsules
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [test-capsules-rust, test-capsules-browser]
-    if: always() && github.event_name != 'schedule' && !(needs.test-capsules-rust.result == 'skipped' && needs.test-capsules-browser.result == 'skipped')
+    needs: [test-capsules-rust, test-capsules-browser, check-release-musl]
+    if: always() && github.event_name != 'schedule' && !(needs.test-capsules-rust.result == 'skipped' && needs.test-capsules-browser.result == 'skipped' && needs.check-release-musl.result == 'skipped')
     steps:
-      - name: require capsule Rust tests and browser layout smokes
+      - name: require capsule Rust tests, browser layout smokes, and musl release checks
         run: |
-          if [ "${{ needs.test-capsules-rust.result }}" != "success" ] || [ "${{ needs.test-capsules-browser.result }}" != "success" ]; then
-            echo "::error::test-capsules-rust=${{ needs.test-capsules-rust.result }} test-capsules-browser=${{ needs.test-capsules-browser.result }}"
+          if [ "${{ needs.test-capsules-rust.result }}" != "success" ] || [ "${{ needs.test-capsules-browser.result }}" != "success" ] || [ "${{ needs.check-release-musl.result }}" != "success" ]; then
+            echo "::error::test-capsules-rust=${{ needs.test-capsules-rust.result }} test-capsules-browser=${{ needs.test-capsules-browser.result }} check-release-musl=${{ needs.check-release-musl.result }}"
             exit 1
           fi
 
@@ -922,6 +953,7 @@ jobs:
         run: |
           echo "CARGO_PROFILE_RELEASE_LTO=false" >> "$GITHUB_ENV"
           echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=1" >> "$GITHUB_ENV"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
@@ -949,7 +981,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          cache-size: 1100M
+          cache-size: 1050M
       - name: verify compiler cache reuse and invalidation
         if: env.RUSTC_WRAPPER == 'sccache'
         run: python3 scripts/ci-rust-cache-smoke.py --output-json "$RUNNER_TEMP/source-home-cache-probe.json"
@@ -957,9 +989,11 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v2-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: ${{ runner.arch == 'X64' && 'linux-x64-source-home' || '' }}
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
+          cache-directories: ${{ runner.arch == 'X64' && env.SCCACHE_DIR || '' }}
           save-if: ${{ env.CI_SAVE_CACHE == 'true' }}
       - name: require 16 GiB free disk
         run: |
@@ -990,15 +1024,6 @@ jobs:
         id: apt-prerequisites
         timeout-minutes: 13
         run: bash scripts/ci-apt-prerequisites.sh
-      - name: check native musl release crates
-        timeout-minutes: 30
-        run: |
-          case "${{ runner.arch }}" in
-            X64) target=x86_64-unknown-linux-musl ;;
-            ARM64) target=aarch64-unknown-linux-musl ;;
-            *) exit 1 ;;
-          esac
-          bash scripts/check-release-musl.sh "$target"
       - name: save Ubuntu prerequisite archives
         if: env.CI_USE_CACHE == 'true' && env.CI_SAVE_CACHE == 'true' && steps.apt-prerequisites.outputs.changed == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -1278,6 +1303,7 @@ jobs:
         run: |
           echo "CARGO_PROFILE_RELEASE_LTO=false" >> "$GITHUB_ENV"
           echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=1" >> "$GITHUB_ENV"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
@@ -1292,7 +1318,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          cache-size: 2G
+          cache-size: 1800M
       - name: verify compiler cache reuse and invalidation
         if: env.RUSTC_WRAPPER == 'sccache'
         run: python3 scripts/ci-rust-cache-smoke.py --output-json "$RUNNER_TEMP/source-home-cache-probe.json"
@@ -1596,14 +1622,15 @@ jobs:
     steps:
       - name: set job build directories
         run: |
-          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/update-hop-linux-target" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/update-hop-linux-build" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/source-home-linux-target" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/source-home-linux-build" >> "$GITHUB_ENV"
       # Published tarballs keep the shipped Cargo release profile.
       - name: use CI journey release profile
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/develop')
         run: |
           echo "CARGO_PROFILE_RELEASE_LTO=false" >> "$GITHUB_ENV"
           echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=1" >> "$GITHUB_ENV"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
@@ -1618,15 +1645,17 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          cache-size: 2G
+          cache-size: 1050M
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ubuntu-24.04-${{ runner.arch }}-update-hop-source-home-registry-v2-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
-          # Cache Cargo inputs; journey artifacts start fresh.
+          prefix-key: ubuntu-24.04-${{ runner.arch }}-source-home-registry-v3-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: linux-x64-source-home
+          # Read-only consumer of source-home-linux's x64 sccache; journey artifacts start fresh.
           cache-targets: false
-          save-if: ${{ env.CI_SAVE_CACHE == 'true' }}
+          cache-directories: ${{ env.SCCACHE_DIR }}
+          save-if: false
       # Two Runtime builds, both releases' support and eight installed Homes need
       # more than the runner image leaves free; these preinstalled SDKs are unused.
       - name: free hosted runner disk
