@@ -920,3 +920,61 @@ fn public_inbox_line_only_when_offered() {
         "creator requests wallet approval for Create protected-content creator listing."
     );
 }
+
+#[tokio::test]
+async fn public_mint_metadata_omits_profile_did_and_source_filename() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let secret_filename = "secret-source-clip.mp4";
+    let tail = public_tail(0xb7, secret_filename, false).await;
+    let profile_did = crate::protected_content_runtime::load_runtime_custody_profile_did(
+        &tail.data_dir,
+        &tail.input.principal_id,
+    )
+    .unwrap();
+    assert!(tail.input.object_uri.contains(secret_filename));
+    assert!(tail.input.listing.is_none());
+
+    let _ = tail.run().await;
+    let metadata_cid = tail
+        .mint()
+        .creator_state()
+        .expect("mint creator_state must persist public metadata CID")
+        .metadata_cid()
+        .to_string();
+
+    let fetch_file = |path: &str| {
+        let registry = tail.registry.clone();
+        let cid = metadata_cid.clone();
+        let path = path.to_string();
+        async move {
+            let res = registry
+                .send_raw(
+                    "content",
+                    &json!({ "op": "fetch", "cid": cid, "path": path }),
+                )
+                .await
+                .unwrap();
+            let b64 = res["data"]["data"].as_str().unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+
+    let manifest = fetch_file("manifest.json").await;
+    assert!(
+        manifest.get("name").is_none(),
+        "public manifest.json must not disclose source filename: {manifest}"
+    );
+    assert!(
+        manifest.get("publisher_profile_did").is_none(),
+        "public manifest.json must not disclose publisher_profile_did: {manifest}"
+    );
+    let elacity_meta = fetch_file("metadata.json").await;
+    assert_eq!(elacity_meta["name"], "Untitled");
+    assert!(!manifest.to_string().contains(&profile_did));
+    assert!(!manifest.to_string().contains(secret_filename));
+    assert!(!elacity_meta.to_string().contains(&profile_did));
+    assert!(!elacity_meta.to_string().contains(secret_filename));
+}

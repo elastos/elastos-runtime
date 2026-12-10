@@ -56,13 +56,16 @@ const ELACITY_MCO_SCHEMA: &str =
 const ELACITY_ACCESS_TOKEN_SCHEMA: &str = "https://raw.githubusercontent.com/Elacity/wiki/main/metadata/schemas/access-token/v1.0/schema.json";
 const ELACITY_ROYALTY_SCHEMA: &str =
     "https://raw.githubusercontent.com/Elacity/wiki/main/metadata/schemas/royalty/v1.0/schema.json";
+const ELACITY_DISTRIBUTION_RIGHT_SCHEMA: &str =
+    "https://raw.githubusercontent.com/Elacity/wiki/main/metadata/schemas/distribution-right/v1.0/schema.json";
 
-/// Token-type filenames, named by the 32-byte token id in hex. Token 1 is the
-/// Access Token and token 2 the Royalty Share.
+/// Token-type filenames, named by the 32-byte token id in hex.
 pub(crate) const ACCESS_TOKEN_FILE: &str =
     "0000000000000000000000000000000000000000000000000000000000000001.json";
 pub(crate) const ROYALTY_SHARE_FILE: &str =
     "0000000000000000000000000000000000000000000000000000000000000002.json";
+pub(crate) const DISTRIBUTION_RIGHT_FILE: &str =
+    "0000000000000000000000000000000000000000000000000000000000000003.json";
 
 /// Everything the folder needs that is not the creator's own listing copy.
 pub(crate) struct ElacityMetadataInputs<'a> {
@@ -91,13 +94,15 @@ pub(crate) struct ElacityMetadataInputs<'a> {
     pub copies: u64,
     /// Price in base units, decimal.
     pub price: &'a str,
+    /// Payment token contract address (`0x0000...` for native coin) matching `price`.
+    pub payment_token: &'a str,
+    /// Payment token decimals matching `price`.
+    pub payment_decimals: u8,
     /// Cover image reference (`ipfs://…`), empty when the creator sent none.
     pub image: &'a str,
     /// The custody committee the release protocol must reach, as public
     /// identity facts only.
     pub protection: Value,
-    /// Fallback display name when the creator supplied no listing at all.
-    pub fallback_name: &'a str,
     /// RFC 3339 timestamp for `createdAt`. Passed in rather than read from a
     /// clock here so the same inputs always produce the same folder, which is
     /// what lets a test compare one byte for byte.
@@ -203,14 +208,14 @@ pub(crate) fn elacity_metadata_files(
     let title = listing
         .map(|listing| listing.title.as_str())
         .filter(|title| !title.is_empty())
-        .unwrap_or(inputs.fallback_name);
+        .unwrap_or("Untitled");
     let description = listing.map_or("", |listing| listing.description.as_str());
     let category = listing.map_or("", |listing| listing.category.as_str());
     let tags: Vec<String> = listing
         .map(|listing| listing.tags.clone())
         .unwrap_or_default();
 
-    let files = vec![
+    let mut files = vec![
         (
             "metadata.json".to_string(),
             metadata_json(inputs, title, description, category, &tags, listing),
@@ -242,6 +247,12 @@ pub(crate) fn elacity_metadata_files(
             ),
         ),
     ];
+    if inputs.access_method != elastos_protected_content_runtime::RuntimeMintAccessMethod::Free {
+        files.push((
+            DISTRIBUTION_RIGHT_FILE.to_string(),
+            distribution_right_json(inputs, title),
+        ));
+    }
 
     files
         .into_iter()
@@ -444,12 +455,8 @@ fn contract_json(inputs: &ElacityMetadataInputs<'_>, title: &str) -> Value {
             "channel": inputs.ledger,
             "initialPrice": {
                 "value": inputs.price,
-                // Native currency. A non-native pay token would name its own
-                // contract and decimals here; this Runtime mints against the
-                // native token only, so stating anything else would be a claim
-                // the chain does not back.
-                "paymentToken": "0x0000000000000000000000000000000000000000",
-                "paymentDecimals": 18,
+                "paymentToken": inputs.payment_token,
+                "paymentDecimals": inputs.payment_decimals,
             },
         },
         "attributes": [
@@ -528,6 +535,30 @@ fn token_type_json(
     value
 }
 
+fn distribution_right_json(inputs: &ElacityMetadataInputs<'_>, title: &str) -> Value {
+    let media_class = format!(
+        "http://mpeg.org/{}",
+        elacity_content_category(inputs.content_type)
+    );
+    let mut value = token_type_json(
+        ELACITY_DISTRIBUTION_RIGHT_SCHEMA,
+        "DistributionRight",
+        "Distribution Right",
+        "Allow owner to distribute the content via trade",
+        inputs,
+        title,
+        None,
+    );
+    value["properties"]["contract"] = json!({
+        "class": "Distribute",
+        "type": "Distribute",
+        "identifier": "http://mpeg.org/resell3",
+        "actedBy": "http://mpeg.org/Consumer",
+        "actedOver": [media_class],
+    });
+    value
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,6 +577,8 @@ mod tests {
             authority: "0x00000000000000000000000000000000000000aa",
             copies: 1000,
             price: "100000",
+            payment_token: "0x0000000000000000000000000000000000000000",
+            payment_decimals: 18,
             image: "ipfs://bafycidofcover",
             protection: runtime_custody_protection(
                 2,
@@ -558,7 +591,6 @@ mod tests {
                     pool_mint_share: None,
                 },
             ),
-            fallback_name: "protected-runtime-proof.png",
             created_at: "2026-09-22T13:45:00Z",
         }
     }
@@ -654,6 +686,7 @@ mod tests {
                 "contract.json",
                 ACCESS_TOKEN_FILE,
                 ROYALTY_SHARE_FILE,
+                DISTRIBUTION_RIGHT_FILE,
             ]
         );
     }
@@ -685,18 +718,93 @@ mod tests {
     }
 
     /// Without listing terms the folder is still valid and still indexable: the
-    /// name falls back to the object's own, and nothing claims a title,
-    /// description or cover the creator never gave.
+    /// name falls back to `"Untitled"`, and nothing claims a description or
+    /// cover the creator never gave (#698).
     #[test]
     fn a_publish_without_listing_terms_still_produces_an_indexable_folder() {
         let files = elacity_metadata_files(None, &inputs()).unwrap();
         let metadata = parse(&files, "metadata.json");
-        assert_eq!(metadata["name"], "protected-runtime-proof.png");
+        assert_eq!(metadata["name"], "Untitled");
         assert_eq!(metadata["description"], "");
         assert_eq!(metadata["category"], "");
         assert_eq!(metadata["properties"]["tags"], json!([]));
         assert_eq!(metadata["properties"]["adult"], false);
         assert_eq!(metadata["properties"]["licensing"], Value::Null);
+    }
+
+    #[test]
+    fn contract_states_usdc_and_native_payment_tokens_and_decimals() {
+        let native_files = elacity_metadata_files(None, &inputs()).unwrap();
+        let native_contract = parse(&native_files, "contract.json");
+        assert_eq!(
+            native_contract["properties"]["initialPrice"]["paymentToken"],
+            "0x0000000000000000000000000000000000000000"
+        );
+        assert_eq!(
+            native_contract["properties"]["initialPrice"]["paymentDecimals"],
+            18
+        );
+
+        let mut usdc_inputs = inputs();
+        usdc_inputs.price = "1500000";
+        usdc_inputs.payment_token = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+        usdc_inputs.payment_decimals = 6;
+        let usdc_files = elacity_metadata_files(None, &usdc_inputs).unwrap();
+        let usdc_contract = parse(&usdc_files, "contract.json");
+        assert_eq!(
+            usdc_contract["properties"]["initialPrice"]["value"],
+            "1500000"
+        );
+        assert_eq!(
+            usdc_contract["properties"]["initialPrice"]["paymentToken"],
+            "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        );
+        assert_eq!(
+            usdc_contract["properties"]["initialPrice"]["paymentDecimals"],
+            6
+        );
+    }
+
+    #[test]
+    fn distribution_right_metadata_emitted_for_paid_mints_and_omitted_for_free() {
+        use elastos_protected_content_runtime::RuntimeMintAccessMethod as Method;
+        for method in [Method::BuyOnce, Method::BuyAndResell] {
+            let mut paid = inputs();
+            paid.access_method = method;
+            paid.reseller_cut = matches!(method, Method::BuyAndResell).then_some(900);
+            let files = elacity_metadata_files(None, &paid).unwrap();
+            let dist = parse(&files, DISTRIBUTION_RIGHT_FILE);
+            assert_eq!(dist["schema"], ELACITY_DISTRIBUTION_RIGHT_SCHEMA);
+            assert_eq!(dist["type"], "DistributionRight");
+            assert_eq!(dist["properties"]["kid"], paid.kid_0x);
+            assert_eq!(
+                dist["properties"]["contract"]["identifier"],
+                "http://mpeg.org/resell3"
+            );
+        }
+
+        let mut free = inputs();
+        free.access_method = Method::Free;
+        free.reseller_cut = None;
+        let free_files = elacity_metadata_files(None, &free).unwrap();
+        assert!(!free_files
+            .iter()
+            .any(|(name, _)| name == DISTRIBUTION_RIGHT_FILE));
+    }
+
+    #[test]
+    fn consent_wording_names_the_fields_published() {
+        let wording = crate::public_metadata_consent::CONSENT_WORDING;
+        for term in [
+            "title",
+            "description",
+            "cover",
+            "price",
+            "terms",
+            "wallet address",
+        ] {
+            assert!(wording.contains(term), "CONSENT_WORDING missing {term}");
+        }
     }
 
     /// The custody descriptor is public identity only. Anything that could

@@ -19,7 +19,9 @@ use std::collections::{HashMap, HashSet};
 
 use sha2::Digest;
 
-use crate::protected_content_elacity_metadata::{ACCESS_TOKEN_FILE, ROYALTY_SHARE_FILE};
+use crate::protected_content_elacity_metadata::{
+    ACCESS_TOKEN_FILE, DISTRIBUTION_RIGHT_FILE, ROYALTY_SHARE_FILE,
+};
 
 const DAG_PB: u64 = 0x70;
 const RAW: u64 = 0x55;
@@ -40,6 +42,7 @@ pub(crate) const PUBLIC_FOLDER_FILES: &[&str] = &[
     "contract.json",
     ACCESS_TOKEN_FILE,
     ROYALTY_SHARE_FILE,
+    DISTRIBUTION_RIGHT_FILE,
     "manifest.json",
     crate::content::CONTENT_OBJECT_MANIFEST_PATH,
 ];

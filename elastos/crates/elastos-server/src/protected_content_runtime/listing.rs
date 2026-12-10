@@ -596,14 +596,16 @@ pub(super) struct DecodedRuntimePortableAsset {
 #[serde(deny_unknown_fields)]
 struct RuntimePortableMetadata {
     schema: String,
-    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     mime_type: String,
     codecs: String,
     encrypted_content_cid: String,
     content_access_id: String,
     protected_content_identity: String,
     mint_id: String,
-    publisher_profile_did: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publisher_profile_did: Option<String>,
     /// Mirrors [`RuntimePortableListingPackage`]'s pair exactly (same order,
     /// same skip-when-absent rule), so a media metadata document keeps its
     /// pre-object bytes and `verify_runtime_portable_metadata` can compare
@@ -1136,7 +1138,7 @@ async fn verify_runtime_portable_metadata(
     registry: &ProviderRegistry,
     package: &RuntimePortableListingPackage,
     decoded: &DecodedRuntimePortableAsset,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     // `manifest.json` is where the runtime's document lives in a listing
     // published since the Elacity folder took the `metadata.json` name. Older
     // listings have it at `metadata.json` with no siblings, so that name is
@@ -1160,11 +1162,18 @@ async fn verify_runtime_portable_metadata(
     // refuses an asset whose metadata disagrees. Checking it here turns a
     // listing that would fail silently on chain into one that fails where the
     // cause is legible. Only a listing folder has the document to check.
+    let mut public_metadata_name = None;
     if is_listing_folder {
         let (_, listing_bytes) =
             fetch_runtime_portable_file(registry, &package.metadata_cid, "metadata.json").await?;
         let listing: serde_json::Value = serde_json::from_slice(&listing_bytes)
             .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
+        public_metadata_name = listing
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
         let expected_kid = format!("0x{}", package.content_access_id.trim_start_matches("0x"));
         if listing.get("kid").and_then(serde_json::Value::as_str) != Some(expected_kid.as_str()) {
             anyhow::bail!("Runtime custody portable listing is invalid");
@@ -1188,14 +1197,20 @@ async fn verify_runtime_portable_metadata(
         || manifest.schema != "elastos.content.object.manifest/v1"
         || manifest.kind != "directory"
         || metadata.schema != "elastos.protected-content.metadata/v1"
-        || metadata.name != package.display_name
+        || metadata
+            .name
+            .as_deref()
+            .is_some_and(|name| name != package.display_name)
         || metadata.mime_type != decoded.content_identity.content_type()
         || metadata.codecs != runtime_portable_content_codecs(&decoded.content_identity)
         || metadata.encrypted_content_cid != package.content_cid
         || metadata.content_access_id != package.content_access_id
         || metadata.protected_content_identity != package.content_id
         || metadata.mint_id != package.mint_id
-        || metadata.publisher_profile_did != package.publisher_profile_did
+        || metadata
+            .publisher_profile_did
+            .as_deref()
+            .is_some_and(|did| did != package.publisher_profile_did)
         || metadata.media_identity_base64 != package.media_identity_base64
         || metadata.content_identity_base64 != package.content_identity_base64
         || metadata.key_envelope_identity_base64 != package.key_envelope_identity_base64
@@ -1204,7 +1219,7 @@ async fn verify_runtime_portable_metadata(
     {
         anyhow::bail!("Runtime custody portable listing is invalid");
     }
-    Ok(())
+    Ok(public_metadata_name)
 }
 
 async fn verify_runtime_portable_chain(
@@ -1976,7 +1991,7 @@ pub(crate) async fn import_runtime_custody_listing(
     )
     .await;
     stage.result(&result);
-    result?;
+    let public_metadata_name = result?;
     let mut stage = crate::action_trace::Stage::new("chain_verification", "chain");
     let result = tracing::Instrument::instrument(
         verify_runtime_portable_chain(&registry, &package),
@@ -2005,6 +2020,9 @@ pub(crate) async fn import_runtime_custody_listing(
         elastos_protected_content_runtime::RuntimeAvailabilityEvidenceV1::VerifiedFetch(_)
     ) {
         let mut local = package;
+        if let Some(public_name) = public_metadata_name {
+            local.display_name = public_name;
+        }
         local.mint_id = hex::encode(draft.mint_id().as_bytes());
         // The original creator and token URI were chain-verified above.
         // Use adoption's account attribution without trusting an outer

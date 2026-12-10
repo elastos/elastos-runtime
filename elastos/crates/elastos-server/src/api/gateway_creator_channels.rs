@@ -88,7 +88,21 @@ pub(in crate::api::gateway) async fn creator_channels(
                 // that never had to know it should not learn it to fill a
                 // picker. It is resolved and used entirely inside the Runtime.
                 object.insert("payTokens".to_string(), serde_json::json!(pay_tokens));
-                // Plan B S7-lite T7.7: the pools this Home may mint into.
+                // Plan B S7-lite T7.7: renew expired known pools with a short budget + cooldown (#692).
+                if let Some(registry) = state.provider_registry.as_ref() {
+                    let now = now_ts();
+                    if crate::custody_pool_resolver::has_expired_known_pool(&state.data_dir, now) {
+                        let _ =
+                            crate::custody_pool_resolver::renew_expired_known_pools_with_cooldown(
+                                &state.data_dir,
+                                Arc::clone(registry),
+                                now,
+                                std::time::Duration::from_secs(2),
+                                60,
+                            )
+                            .await;
+                    }
+                }
                 object.insert(
                     "pools".to_string(),
                     serde_json::json!(

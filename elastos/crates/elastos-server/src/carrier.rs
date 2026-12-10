@@ -65,6 +65,8 @@ mod endpoint_drain;
 mod file_transfer;
 use endpoint_drain::CarrierEndpointDrain;
 mod mint_replica;
+#[cfg(test)]
+pub(crate) use mint_replica::active_grant as active_mint_replica_grant;
 pub(crate) use mint_replica::MintReplicaScope;
 mod peer_cache;
 use peer_cache::PeerClientCache;
@@ -3632,8 +3634,14 @@ async fn stage_member_copy(
         .fold(manifest_bytes.len() as u64, |total, file| {
             total.saturating_add(file.size)
         });
-    // PR2-F1: the copy is charged to the host storage account before any
-    // file is fetched, and stays charged until its staged files are gone.
+    // PR2-F1: reclaim any expired prelisting orphans before checking capacity,
+    // then charge the staged copy to the host storage account before fetching files.
+    crate::custody_consent::prelisting_gc::reclaim_expired_prelisting_copies_if_needed(
+        data_dir,
+        registry,
+        now_secs(),
+    )
+    .await;
     let staging = match crate::custody_consent::MemberCopyStaging::reserve(data_dir, bytes, || {
         member_copy_held(data_dir, cid)
     })
@@ -3687,20 +3695,8 @@ fn member_copy_held(data_dir: &Path, cid: &str) -> bool {
         .is_some()
 }
 
-/// Commits one copy for `pool` under the one owned host admission that
-/// charges it to the host storage account (once per CID across pools), and
-/// that a pool's withdrawal also holds. Nothing seen before the lock is
-/// trusted. Inside it, in order:
-/// 1. the served pool is asked for again (MC-F2): a pool stopped after the
-///    pull was admitted keeps nothing;
-/// 2. the pin is looked at again (M0R2-F2): an absent CID needs `staged`
-///    bytes (`Ok(false)` asks for them); a present one is borrowed;
-/// 3. the copy's record is written first, as its reservation (MC-F3): a
-///    full or unwritable record pins nothing. The copy owns its pin only
-///    when the CID was absent just before this commit's pin;
-/// 4. an absent CID's staged bytes are imported and checked to be `cid`,
-///    then the idempotent pin runs. A failure removes the record this commit
-///    added only once the pin is proven absent (M0R1-F4).
+/// Commits a member copy inside the host share write lock (re-checks pool & quota,
+/// borrows existing pins or imports+pins absent CIDs, and cleans up failed reservations).
 async fn commit_member_copy(
     registry: &Arc<ProviderRegistry>,
     data_dir: &Path,
@@ -3722,6 +3718,12 @@ async fn commit_member_copy(
         borrowed: false,
         prelisting: ask.mint_expires_at.is_some(),
     };
+    crate::custody_consent::prelisting_gc::reclaim_expired_prelisting_copies_if_needed(
+        data_dir,
+        &registry,
+        now_secs(),
+    )
+    .await;
     let record_dir = data_dir.to_path_buf();
     // Staged bytes are already charged, and stay so until the staged files
     // are gone, after the record that charges the kept copy is written.
@@ -3734,17 +3736,30 @@ async fn commit_member_copy(
             if ask.pool(&record_dir).as_deref() != Some(record.pool_fingerprint.as_str()) {
                 return Ok(serde_json::json!({ "status": "error", "code": "pool_withdrawn" }));
             }
+            if record.prelisting
+                && crate::custody_consent::prelisting_gc::prelisting_minter_quota_exceeded_for_dir(
+                    &record_dir,
+                    &record.owner_did,
+                    &record.pool_fingerprint,
+                    &record.cid,
+                    record.bytes,
+                    now_secs(),
+                )
+            {
+                return Ok(serde_json::json!({
+                    "status": "error",
+                    "code": "prelisting_quota_exceeded",
+                    "message": "minter prelisting replica quota exceeded for this pool",
+                }));
+            }
             let cid = record.cid.clone();
             let pool = record.pool_fingerprint.clone();
-            // An unknown pin state decides nothing: neither who owns the
-            // pin nor that the bytes are missing. Asked again later.
             let Some(present) = local_cid_pinned(&registry, &cid).await else {
                 return Ok(serde_json::json!({ "status": "error", "code": "pin_state_unknown" }));
             };
             if !present && staged.is_none() {
                 return Ok(serde_json::json!({ "status": "error", "code": "needs_bytes" }));
             }
-            // A borrowed pin must name the same folder that passed the mint checks.
             if present && ask.mint_expires_at.is_some() {
                 let Some(staged) = staged.as_ref() else {
                     return Ok(serde_json::json!({"status":"error","code":"needs_bytes"}));
@@ -3759,32 +3774,15 @@ async fn commit_member_copy(
                 .map_err(|error| ProviderError::Provider(format!("{error:#}")))?;
             let kept = async {
                 if let (false, Some(staged)) = (present, staged) {
-                    match crate::content::import_complete_local_object(
-                        &registry,
-                        staged.staging.path(),
-                    )
-                    .await?
-                    {
+                    match crate::content::import_complete_local_object(&registry, staged.staging.path()).await? {
                         Some(imported) if imported == cid => {}
-                        Some(_) => {
-                            return Ok(Some(
-                                serde_json::json!({ "status": "error", "code": "cid_mismatch" }),
-                            ))
-                        }
-                        None => {
-                            return Err(ProviderError::Provider(
-                                "the staged copy is not complete".into(),
-                            ))
-                        }
+                        Some(_) => return Ok(Some(serde_json::json!({ "status": "error", "code": "cid_mismatch" }))),
+                        None => return Err(ProviderError::Provider("the staged copy is not complete".into())),
                     }
                 }
-                let pinned = registry
-                    .send_raw("ipfs", &serde_json::json!({ "op": "pin", "cid": cid }))
-                    .await?;
+                let pinned = registry.send_raw("ipfs", &serde_json::json!({ "op": "pin", "cid": cid })).await?;
                 if pinned.get("status").and_then(|value| value.as_str()) != Some("ok") {
-                    return Err(ProviderError::Provider(
-                        "the copy could not be pinned".into(),
-                    ));
+                    return Err(ProviderError::Provider("the copy could not be pinned".into()));
                 }
                 Ok(None)
             }
@@ -3792,19 +3790,14 @@ async fn commit_member_copy(
             match kept {
                 Ok(None) => Ok(serde_json::json!({ "status": "ok" })),
                 failed => {
-                    // M0R1-F4: the reservation goes only once the pin is
-                    // proven absent. A pin that landed although its answer
-                    // failed or was lost is the copy, kept and recorded; an
-                    // unknown pin state keeps the reservation until it is.
+                    // M0R1-F4: remove reservation only when pin is proven absent.
                     let pinned = local_cid_pinned(&registry, &cid).await;
                     if pinned == Some(true) && failed.is_err() {
                         warn!("carrier: a copy's pin answered badly but holds; it is kept");
                         return Ok(serde_json::json!({ "status": "ok" }));
                     }
                     if reserved && pinned == Some(false) {
-                        if let Err(error) =
-                            crate::custody_consent::forget_member_copy(&record_dir, &cid, &pool)
-                        {
+                        if let Err(error) = crate::custody_consent::forget_member_copy(&record_dir, &cid, &pool) {
                             warn!(error = %format!("{error:#}"), "carrier: a failed copy's reservation was not removed");
                         }
                     } else if reserved {
