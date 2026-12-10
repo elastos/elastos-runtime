@@ -288,7 +288,7 @@ pub(super) async fn ensure(
         .ok_or_else(refused)?;
     crate::protected_content_runtime::verify_mint_replica_directory(
         staged.staging.path(),
-        &staged.manifest,
+        staged.manifest.as_ref().ok_or_else(refused)?,
         &share,
     )
     .map_err(|_| refused())?;

@@ -639,7 +639,7 @@ const RUNTIME_CUSTODY_ROYALTY_TOTAL_UNITS: u32 = 950;
 /// Upper bound on a cover thumbnail, before base64. Large enough for a real
 /// cover, small enough that a publish cannot be used to push arbitrary bulk
 /// through the metadata directory.
-const RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Validated listing terms. Distinct from the request type so nothing
 /// downstream can reach an unvalidated field.

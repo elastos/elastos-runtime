@@ -972,11 +972,12 @@ pub(crate) fn runtime_custody_creator_progress_with_public_metadata(
 
 /// When a creator's listing is expected to complete: the expected finality
 /// lag after its finality watch was recorded (the wallet transaction), or
-/// after `now` when no watch is readable. A lag longer than usual reads as
-/// "any moment now", never a time gone by.
+/// after `now` when no watch is readable or it names a later time. A lag
+/// longer than usual reads as "any moment now", never a time gone by.
 pub(crate) fn creator_finality_ready_at(watch_recorded_at: Option<u64>, now: u64) -> u64 {
     watch_recorded_at
         .unwrap_or(now)
+        .min(now)
         .saturating_add(RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS)
         .max(now.saturating_add(60))
 }

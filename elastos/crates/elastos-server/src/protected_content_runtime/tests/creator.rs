@@ -2816,6 +2816,8 @@ fn creator_finality_ready_at_counts_from_the_watch_and_is_never_past() {
     assert_eq!(creator_finality_ready_at(Some(1_000), 1_100), 1_000 + lag);
     // No readable watch: from now.
     assert_eq!(creator_finality_ready_at(None, 5_000), 5_000 + lag);
+    // A watch time ahead of this clock counts from now, never later.
+    assert_eq!(creator_finality_ready_at(Some(9_000), 5_000), 5_000 + lag);
     // A lag longer than usual reads as "any moment now".
     assert_eq!(
         creator_finality_ready_at(Some(1_000), 1_000 + lag + 600),
