@@ -456,6 +456,10 @@ struct RateStore {
     /// SIWE challenge/verify budget, kept apart from the playback budgets so
     /// unauthenticated login traffic cannot spend them.
     preauth_ips: HashMap<IpAddr, u32>,
+    /// `/custody/close` allowance, kept apart from every playback budget so
+    /// releasing a session is never refused because playback is saturated.
+    close_ips: HashMap<IpAddr, u32>,
+    close_wallets: HashMap<String, u32>,
 }
 
 impl RateStore {
@@ -465,8 +469,26 @@ impl RateStore {
             self.ips.clear();
             self.wallets.clear();
             self.preauth_ips.clear();
+            self.close_ips.clear();
+            self.close_wallets.clear();
         }
     }
+}
+
+/// One per-minute counter: refuses at `limit`, and refuses a new key once
+/// `max_keys` distinct keys are tracked this minute.
+fn charge_minute<Key: Eq + std::hash::Hash + Clone>(
+    counts: &mut HashMap<Key, u32>,
+    key: &Key,
+    limit: u32,
+    max_keys: usize,
+) -> Result<(), PublicWebViewerError> {
+    let count = counts.get(key).copied().unwrap_or(0);
+    if count >= limit || (!counts.contains_key(key) && counts.len() >= max_keys) {
+        return Err(PublicWebViewerError::TooManyRequests);
+    }
+    counts.insert(key.clone(), count + 1);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -552,6 +574,34 @@ impl ViewerState {
         }
         rates.preauth_ips.insert(ip, ip_count + 1);
         Ok(())
+    }
+
+    fn check_close_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
+        let mut rates = self
+            .rates
+            .lock()
+            .map_err(|_| PublicWebViewerError::Backend)?;
+        rates.roll(self.now() / 60);
+        charge_minute(
+            &mut rates.close_ips,
+            &ip,
+            self.config.per_ip_requests_per_min,
+            self.config.max_pending_nonces,
+        )
+    }
+
+    fn check_close_wallet_rate(&self, wallet: &str) -> Result<(), PublicWebViewerError> {
+        let mut rates = self
+            .rates
+            .lock()
+            .map_err(|_| PublicWebViewerError::Backend)?;
+        rates.roll(self.now() / 60);
+        charge_minute(
+            &mut rates.close_wallets,
+            &wallet.to_string(),
+            self.config.per_wallet_requests_per_min,
+            self.config.max_pending_nonces,
+        )
     }
 
     fn check_wallet_rate(&self, wallet: &str) -> Result<(), PublicWebViewerError> {
@@ -1348,11 +1398,12 @@ async fn custody_close(
 ) -> Response {
     let result = async {
         required_origin(&state.config, &headers)?;
+        // Close has its own bounded allowance and takes no stream slot: a
+        // saturated playback budget must never keep a session open.
         let ip = client_ip(&state.config, peer, &headers)?;
-        state.check_ip_rate(ip)?;
+        state.check_close_ip_rate(ip)?;
         let claims = state.verify_token(bearer_token(&headers)?)?;
-        state.check_wallet_rate(&claims.wallet)?;
-        let _capacity = state.acquire_stream(ip, &claims.wallet)?;
+        state.check_close_wallet_rate(&claims.wallet)?;
         let mint_id = claims
             .mint_id
             .as_deref()
@@ -3143,7 +3194,7 @@ pub(in crate::api) mod tests {
     }
 
     #[tokio::test]
-    async fn custody_open_and_close_respect_wallet_rate_and_stream_caps() {
+    async fn custody_open_respects_playback_limits_and_close_has_its_own_allowance() {
         let now = Arc::new(AtomicU64::new(1_800_000_000));
         let mut config = enabled_config();
         config.per_wallet_max_concurrent_streams = 1;
@@ -3196,7 +3247,7 @@ pub(in crate::api) mod tests {
         let first: CustodyOpenResponse = response_json(first).await;
         let second = prepare().await;
 
-        // While the wallet's one stream is busy, open and close are refused.
+        // While the wallet's one stream is busy, open is refused; close is not.
         let held = app
             .clone()
             .oneshot(stream_request(
@@ -3211,12 +3262,10 @@ pub(in crate::api) mod tests {
         let busy_open = app.clone().oneshot(open(second)).await.unwrap();
         assert_eq!(busy_open.status(), StatusCode::TOO_MANY_REQUESTS);
         let busy_close = app.clone().oneshot(close(&first.token)).await.unwrap();
-        assert_eq!(busy_close.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(busy_close.status(), StatusCode::NO_CONTENT);
         drop(held);
-        let closed = app.clone().oneshot(close(&first.token)).await.unwrap();
-        assert_eq!(closed.status(), StatusCode::NO_CONTENT);
 
-        // The wallet rate applies to open and close too.
+        // The wallet rate applies to open.
         now.store(1_800_000_000 + 120, Ordering::Release);
         let mut rated = enabled_config();
         rated.per_wallet_requests_per_min = 1;
@@ -3250,7 +3299,8 @@ pub(in crate::api) mod tests {
             .unwrap();
         assert_eq!(rated_open.status(), StatusCode::TOO_MANY_REQUESTS);
 
-        // Budget of two: prepare and open pass, close is the third call.
+        // Budget of two: prepare and open spend the playback budget, and close
+        // still succeeds from its own allowance, which is itself bounded.
         let mut rated = enabled_config();
         rated.per_wallet_requests_per_min = 2;
         let now = Arc::new(AtomicU64::new(1_800_000_000 + 240));
@@ -3284,8 +3334,101 @@ pub(in crate::api) mod tests {
             .unwrap();
         assert_eq!(opened.status(), StatusCode::OK);
         let opened: CustodyOpenResponse = response_json(opened).await;
-        let rated_close = app.oneshot(close(&opened.token)).await.unwrap();
-        assert_eq!(rated_close.status(), StatusCode::TOO_MANY_REQUESTS);
+        let mut closes = Vec::new();
+        for _ in 0..3 {
+            closes.push(
+                app.clone()
+                    .oneshot(close(&opened.token))
+                    .await
+                    .unwrap()
+                    .status(),
+            );
+        }
+        assert_eq!(
+            closes,
+            [
+                StatusCode::NO_CONTENT,
+                StatusCode::UNAUTHORIZED,
+                StatusCode::TOO_MANY_REQUESTS
+            ]
+        );
+        // Without a bearer, close is refused.
+        let unauthenticated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/custody/close")
+                    .header(ORIGIN, ORIGIN_VALUE)
+                    .extension(ConnectInfo(peer(2)))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn close_allowance_per_ip_is_bounded_and_separate_from_playback() {
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let mut config = enabled_config();
+        config.per_ip_requests_per_min = 2;
+        let (app, state) = app_and_state(config, MockBackend::new(true), now);
+        let (_, wallet) = wallet_key(46);
+        // Spend the IP's playback budget.
+        let token = direct_token(&state, &wallet, MINT);
+        for _ in 0..2 {
+            let _ = app
+                .clone()
+                .oneshot(stream_request(
+                    &format!("/object/{MINT}/0"),
+                    &token,
+                    peer(7),
+                    None,
+                ))
+                .await
+                .unwrap();
+        }
+        let spent = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/object/{MINT}/0"),
+                &token,
+                peer(7),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(spent.status(), StatusCode::TOO_MANY_REQUESTS);
+        // Close from that IP still reaches authentication, twice, then its own
+        // bound refuses it.
+        let mut closes = Vec::new();
+        for _ in 0..3 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/custody/close")
+                        .header(ORIGIN, ORIGIN_VALUE)
+                        .header(AUTHORIZATION, "Bearer not-a-token")
+                        .extension(ConnectInfo(peer(7)))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            closes.push(response.status());
+        }
+        assert_eq!(
+            closes,
+            [
+                StatusCode::UNAUTHORIZED,
+                StatusCode::UNAUTHORIZED,
+                StatusCode::TOO_MANY_REQUESTS
+            ]
+        );
     }
 
     #[tokio::test]
