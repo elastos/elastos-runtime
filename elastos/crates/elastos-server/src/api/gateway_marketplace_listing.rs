@@ -609,6 +609,17 @@ pub(crate) async fn runtime_market_buy_item_custody(
             return MarketItemCustody::Unknown;
         }
     };
+    if let Some(registry) = state.provider_registry.as_ref() {
+        let now = crate::auth::now_ts();
+        if crate::custody_pool_resolver::has_expired_known_pool(&state.data_dir, now) {
+            crate::custody_pool_resolver::renew_expired_known_pools(
+                &state.data_dir,
+                Arc::clone(registry),
+                now,
+            )
+            .await;
+        }
+    }
     let mut verified_item = item.clone();
     verified_item.kid = proven;
     verified_market_item_custody(

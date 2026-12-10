@@ -63,6 +63,7 @@ const recoveryImportInput = document.querySelector("#recovery-import");
 const recoveryPasswordInput = document.querySelector("#recovery-password");
 const recoveryStatusNode = document.querySelector('[data-field="recovery-status"]');
 const recoveryNoteNode = document.querySelector('[data-field="recovery-note"]');
+const recoveryLocalArchivesNode = document.querySelector("#recovery-local-archives");
 const recoveryPendingNode = document.querySelector("#recovery-pending");
 const recoveryPendingTextNode = document.querySelector('[data-field="recovery-pending-text"]');
 const recoveryAttachButton = document.querySelector("#recovery-attach");
@@ -1479,6 +1480,15 @@ function configureRecoveryAccess() {
     }
     if (recoveryCancelButton) {
       recoveryCancelButton.addEventListener("click", clearRecoveryPending);
+    }
+    if (recoveryLocalArchivesNode) {
+      recoveryLocalArchivesNode.addEventListener("click", (event) => {
+        const button = event.target?.closest?.("[data-remove-local-archive]");
+        const sha256 = readText(button?.dataset?.removeLocalArchive);
+        if (sha256) {
+          onRemoveLocalArchive(sha256);
+        }
+      });
     }
   }
 }
@@ -3193,11 +3203,86 @@ function recoveryAttentionNote(status) {
     const more = count > 1 ? ` And ${count - 1} more.` : "";
     notes.push(`${count} file(s) in your protected Home folders need attention: ${readText(first.action)}${more}`);
   }
+  const creator = status?.creator_kit_coverage;
+  if (creator?.status === "outdated") {
+    const items = creator.missing_count === 1 ? "1 minted item" : `${creator.missing_count} minted items`;
+    notes.push(`Recovery records for ${items} are missing from your last kit. Save a new Recovery Kit to include them.`);
+  } else if (creator?.status === "unknown" && creator.finalized_count > 0) {
+    notes.push("Home cannot verify which creator recovery records your earlier kit includes. Save a new kit to record its coverage.");
+  } else if (creator?.status === "unavailable") {
+    if (creator.unavailable_count > 0) {
+      const items = creator.unavailable_count === 1 ? "1 minted item" : `${creator.unavailable_count} minted items`;
+      notes.push(`Recovery records for ${items} are unavailable on this Home. A new kit can include the other available records.`);
+    } else {
+      notes.push("Home could not check creator Recovery Kit coverage. Refresh System and try again.");
+    }
+  }
   return notes.join(" ");
+}
+
+function formatLocalArchiveBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KiB`;
+  return `${n} B`;
+}
+
+function localArchiveSummaryText(archive) {
+  const size = formatLocalArchiveBytes(archive?.bytes);
+  const sizePart = size ? ` (${size})` : "";
+  const folder = readText(archive?.folder) || "recovery-kit-transfer";
+  const filename = readText(archive?.filename);
+  const pathText = filename ? `${folder}/${filename}` : folder;
+  const security = archive?.encrypted === true
+    ? "Password-protected — stays on this Home computer until removed."
+    : "Plain text (not encrypted; no password was set) — stays on this Home computer until removed.";
+  return { pathText, metaText: `${sizePart ? `Size${sizePart}. ` : ""}${security}` };
+}
+
+function renderLocalRecoveryArchives(archives) {
+  const list = Array.isArray(archives)
+    ? archives.filter((item) => item && typeof item === "object" && /^[0-9a-f]{64}$/.test(readText(item.sha256)))
+    : [];
+  if (typeof recoveryLocalArchivesNode !== "object" || recoveryLocalArchivesNode === null) return;
+  recoveryLocalArchivesNode.hidden = list.length === 0;
+  if (typeof recoveryLocalArchivesNode.replaceChildren !== "function" || typeof document?.createElement !== "function") {
+    return;
+  }
+  recoveryLocalArchivesNode.replaceChildren();
+  if (list.length === 0) return;
+  const heading = document.createElement("div");
+  heading.className = "recovery-local-archives-title";
+  heading.textContent = "Saved Recovery Kits on this Home computer";
+  recoveryLocalArchivesNode.append(heading);
+  for (const item of list) {
+    const row = document.createElement("div");
+    row.className = "recovery-local-archive-row";
+    const info = document.createElement("div");
+    info.className = "recovery-local-archive-info";
+    const pathLine = document.createElement("div");
+    pathLine.className = "recovery-local-archive-path";
+    const summary = localArchiveSummaryText(item);
+    pathLine.textContent = summary.pathText;
+    const meta = document.createElement("div");
+    meta.className = "pc2-card-sublabel recovery-local-archive-meta";
+    meta.textContent = summary.metaText;
+    info.append(pathLine, meta);
+    const removeButton = document.createElement("button");
+    removeButton.className = "pc2-btn pc2-btn-secondary";
+    removeButton.type = "button";
+    removeButton.dataset.removeLocalArchive = readText(item.sha256);
+    removeButton.textContent = "Remove from Home computer";
+    row.append(info, removeButton);
+    recoveryLocalArchivesNode.append(row);
+  }
 }
 
 function setRecoveryStatus(status) {
   if (recoverySaveLocalButton) recoverySaveLocalButton.hidden = status?.local_archive_export_available !== true;
+  if (typeof renderLocalRecoveryArchives === "function") {
+    renderLocalRecoveryArchives(status?.local_saved_archives);
+  }
   if (status && typeof status === "object") {
     recoveryStatusSnapshot = status;
   }
@@ -3233,7 +3318,7 @@ function setRecoveryStatus(status) {
   if (configured && downloadAvailable) {
     showRecoveryStatus("", "success");
     const checked = status.root_encrypted === true ? `${RECOVERY_ROOT_CHECKED_SENTENCE} ` : "";
-    showRecoveryNote(`${checked}Saves your Profile, Home recovery authority, and included Wallet keys after passkey verification. Keep your files backed up separately.`, "muted");
+    showRecoveryNote(`${checked}Saves your Profile, Home recovery authority, included Wallet keys, and available creator recovery records after passkey verification. Keep your files backed up separately.`, "muted");
     setRecoveryButton("Download Recovery Kit", false);
     return;
   }
@@ -3278,7 +3363,10 @@ async function onRecoveryDownload(options = {}) {
       if (bundle?.schema !== LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA || !recoveryKitKind(bundle)
         || bundle.filename !== `${bundle.sha256}.json` || bundle.principal_id !== status.principal_id
         || bundle.localhost_root !== status.localhost_root) throw new Error("Home could not confirm the saved archive.");
-      note = `Copy recovery-kit-transfer/${bundle.filename} from this Home’s data directory to private offline storage. On the destination Home computer, run elastos recovery-kit stage --file <path> with the archive’s path. Choose the new reference file in Home or System. Keep the archive offline.`;
+      const protectionNote = bundle.kind === "bundle"
+        ? ` This saved file is plain text (not encrypted because no password was set) and stays on this Home computer until removed. After copying it offline, choose Remove from Home computer below or run elastos recovery-kit remove --sha256 ${bundle.sha256}.`
+        : ` After copying it offline, choose Remove from Home computer below or run elastos recovery-kit remove --sha256 ${bundle.sha256}.`;
+      note = `Copy recovery-kit-transfer/${bundle.filename} from this Home’s data directory to private offline storage.${protectionNote} On the destination Home computer, run elastos recovery-kit stage --file <path> with the archive’s path. Choose the new reference file in Home or System. Keep the archive offline.`;
     } else {
       if (bundle?.schema === LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA) throw new Error("Home returned a reference instead of the requested Recovery Kit file.");
       const fileName = downloadRecoveryKit(bundle);
@@ -3294,8 +3382,15 @@ async function onRecoveryDownload(options = {}) {
     if (peopleIdentity) {
       renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
     }
-    if (saveToHome) setRecoveryStatus(status);
-    else setRecoveryButton("Download Recovery Kit", false);
+    const freshStatus = await fetchJson("/api/auth/recovery/status?include_local_archive=true", {
+      headers: shellHeaders(),
+    }).catch(() => null);
+    if (!isActive()) return true;
+    if (freshStatus) {
+      setRecoveryStatus(freshStatus);
+    } else {
+      setRecoveryButton("Download Recovery Kit", false);
+    }
     showRecoveryNote(note, "success");
     notifyHomeSummaryChanged();
     return true;
@@ -3331,6 +3426,49 @@ async function onRecoveryDownload(options = {}) {
     recoveryExportBusy = false;
     if (recoveryProfileName) recoveryProfileName.readOnly = false;
     setRecoveryButton(recoveryDownloadButton.textContent, recoveryProfileStatus === "unavailable");
+  }
+}
+
+async function onRemoveLocalArchive(sha256) {
+  if (!hasShellAccess() || !/^[0-9a-f]{64}$/.test(readText(sha256)) || recoveryExportBusy) {
+    return false;
+  }
+  recoveryExportBusy = true;
+  setRecoveryButton(recoveryDownloadButton?.textContent || "Download Recovery Kit", true);
+  try {
+    const stepUpToken = await requestPasskeyStepUp(
+      "auth.full-recovery-bundle.local-remove",
+      { sha256 },
+    );
+    await fetchJson("/api/auth/recovery/local-archives/remove", {
+      method: "POST",
+      headers: shellHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify({ sha256, step_up_token: stepUpToken }),
+    });
+    const freshStatus = await fetchJson("/api/auth/recovery/status?include_local_archive=true", {
+      headers: shellHeaders(),
+    }).catch(() => null);
+    if (freshStatus) {
+      setRecoveryStatus(freshStatus);
+    } else {
+      setRecoveryButton("Download Recovery Kit", false);
+    }
+    showRecoveryNote("Saved Recovery Kit removed from this Home computer.", "success");
+    notifyHomeSummaryChanged();
+    return true;
+  } catch (error) {
+    const cancelled = error?.name === "NotAllowedError" || error?.name === "AbortError"
+      || /cancelled|canceled|not allowed/i.test(readText(error?.message));
+    if (cancelled) {
+      if (recoveryStatusSnapshot) setRecoveryStatus(recoveryStatusSnapshot);
+      showRecoveryNote("Removing saved Recovery Kit was cancelled.", "muted");
+    } else {
+      showRecoveryNote(publicSystemError(error, "Could not remove saved Recovery Kit."), "error");
+    }
+    return false;
+  } finally {
+    recoveryExportBusy = false;
+    setRecoveryButton(recoveryDownloadButton?.textContent || "Download Recovery Kit", recoveryProfileStatus === "unavailable");
   }
 }
 

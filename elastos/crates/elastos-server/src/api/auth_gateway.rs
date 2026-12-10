@@ -498,9 +498,13 @@ pub async fn recovery_status(
     match recovery_status_inner(&state, &headers).await {
         Ok(response) if query.include_local_archive => {
             let mut status = json!(response);
-            status["local_archive_export_available"] = json!(
-                crate::recovery_kit_transfer::export_available(&state.data_dir)
-            );
+            super::auth_recovery_local::enrich_recovery_status(
+                &state.data_dir,
+                &response.principal_id,
+                &response.localhost_root,
+                &mut status,
+            )
+            .await;
             Json(status).into_response()
         }
         Ok(response) => Json(response).into_response(),
@@ -2555,6 +2559,7 @@ async fn full_recovery_bundle_export_approved(
         )
         .map_err(RecoveryKitPreparationRefused::from_activation_error)?;
     let creator_recovery_wrap_count = creator_recovery_wraps.len();
+    let creator_mint_ids = crate::auth::creator_kit_coverage_mint_ids(&creator_recovery_wraps);
     let people_identity = people_identity_for_full_bundle(
         &state.data_dir,
         &principal.principal_id,
@@ -2563,19 +2568,8 @@ async fn full_recovery_bundle_export_approved(
     let people_identity_included = people_identity.is_some();
     // This identity comes from the verified bundle being returned, not a later
     // Profile read or the caller's proposed name.
-    let profile_coverage = people_identity
-        .as_ref()
-        .map(|identity| {
-            let profile_did = identity
-                .pointer("/profile_authority_bundle/signed_profile/payload/profile_did")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("verified recovery Profile identity is missing"))?;
-            Ok::<_, anyhow::Error>(elastos_runtime::auth::RecoveryProfileCoverageV1 {
-                profile_did: profile_did.to_string(),
-                exported_at: now,
-            })
-        })
-        .transpose()?;
+    let profile_coverage =
+        crate::auth::profile_coverage_from_people_identity(people_identity.as_ref(), now)?;
     let mut bundle = json!({
         "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
         "bundle_id": format!("bundle:{}", random_hex(16)),
@@ -2646,7 +2640,7 @@ async fn full_recovery_bundle_export_approved(
             "full recovery bundle downloaded after fresh passkey verification",
         )
     };
-    crate::auth::append_audit_event(
+    crate::auth::record_full_recovery_kit_export(
         &state.data_dir,
         audit_event(AuditEventInput {
             event_type,
@@ -2658,15 +2652,12 @@ async fn full_recovery_bundle_export_approved(
             occurred_at: now,
             ..AuditEventInput::default()
         }),
+        &kit,
+        profile_coverage,
+        &creator_mint_ids,
+        input.save_to_home,
+        now,
     )?;
-    if !input.save_to_home {
-        crate::auth::mark_recovery_kit_handed_to_person(
-            &state.data_dir,
-            &kit,
-            profile_coverage,
-            now,
-        )?;
-    }
     Ok(value)
 }
 
@@ -4547,7 +4538,7 @@ fn audit_recovery_kit_rejection(
     Ok(())
 }
 
-fn require_active_principal_for_context(
+pub(in crate::api) fn require_active_principal_for_context(
     state: &GatewayState,
     context: &super::gateway::HomeLaunchTokenContext,
 ) -> anyhow::Result<crate::auth::PrincipalRecord> {
@@ -5973,19 +5964,19 @@ pub(in crate::api) fn auth_error_response(err: anyhow::Error) -> Response {
 }
 
 #[derive(Debug, Default)]
-struct AuditEventInput<'a> {
-    event_type: &'a str,
-    principal_id: Option<String>,
-    proof_binding_id: Option<String>,
-    session_id: Option<String>,
-    challenge_id: Option<String>,
-    capsule_id: Option<String>,
-    result: &'a str,
-    reason: &'a str,
-    occurred_at: u64,
+pub(in crate::api) struct AuditEventInput<'a> {
+    pub(in crate::api) event_type: &'a str,
+    pub(in crate::api) principal_id: Option<String>,
+    pub(in crate::api) proof_binding_id: Option<String>,
+    pub(in crate::api) session_id: Option<String>,
+    pub(in crate::api) challenge_id: Option<String>,
+    pub(in crate::api) capsule_id: Option<String>,
+    pub(in crate::api) result: &'a str,
+    pub(in crate::api) reason: &'a str,
+    pub(in crate::api) occurred_at: u64,
 }
 
-fn audit_event(input: AuditEventInput<'_>) -> RuntimeAuditEventV1 {
+pub(in crate::api) fn audit_event(input: AuditEventInput<'_>) -> RuntimeAuditEventV1 {
     RuntimeAuditEventV1 {
         schema: RuntimeAuditEventV1::SCHEMA.to_string(),
         event_id: format!("audit:{}", random_hex(16)),
@@ -6209,6 +6200,63 @@ mod tests {
         (mint_id, wrap)
     }
 
+    #[test]
+    fn creator_kit_coverage_tracks_the_exact_latest_export_and_failed_markers() {
+        use crate::auth::CreatorKitExportCoverage;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        let principal_id = "person:local:creator-coverage";
+        let protection = crate::auth::store_test_principal_root_protection(data_dir, principal_id);
+        let root = &protection.localhost_root;
+        let kit = crate::auth::recovery_kit_from_archive(
+            data_dir,
+            protection.protectors[0].archive.as_ref().unwrap(),
+        )
+        .unwrap();
+        let read =
+            || crate::auth::load_creator_kit_export_coverage(data_dir, principal_id, root).unwrap();
+        assert!(matches!(read(), CreatorKitExportCoverage::Unknown));
+
+        let first = "11".repeat(32);
+        let second = "22".repeat(32);
+        for ids in [&[first.clone(), second.clone()][..], &[first.clone()][..]] {
+            crate::auth::mark_recovery_kit_handed_to_person(
+                data_dir,
+                &kit,
+                None,
+                ids,
+                2_000_000_000,
+            )
+            .unwrap();
+            let CreatorKitExportCoverage::Recorded(kept) = read() else {
+                panic!("export must record coverage");
+            };
+            assert_eq!(kept, ids);
+        }
+        crate::auth::mark_recovery_kit_handed_to_person(
+            data_dir,
+            &kit,
+            None,
+            &[second.clone(), second],
+            2_000_000_001,
+        )
+        .unwrap();
+        assert!(matches!(read(), CreatorKitExportCoverage::Unavailable));
+
+        let mut mismatched_kit = kit.clone();
+        mismatched_kit.protector_id = "missing-protector".to_string();
+        assert!(crate::auth::mark_recovery_kit_handed_to_person(
+            data_dir,
+            &mismatched_kit,
+            None,
+            std::slice::from_ref(&first),
+            2_000_000_002,
+        )
+        .is_err());
+        assert!(matches!(read(), CreatorKitExportCoverage::Unavailable));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn full_recovery_export_handler_includes_encrypted_creator_recovery_wrap() {
@@ -6250,8 +6298,8 @@ mod tests {
             FullRecoveryBundleExportRequest {
                 profile_display_name: None,
                 schema: FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA.to_string(),
-                principal_id: owner.principal_id,
-                localhost_root: owner.localhost_root,
+                principal_id: owner.principal_id.clone(),
+                localhost_root: owner.localhost_root.clone(),
                 label: Some("Creator recovery export".to_string()),
                 step_up_token,
                 download_password: None,
@@ -6260,6 +6308,17 @@ mod tests {
         )
         .await
         .unwrap();
+
+        let coverage = crate::auth::load_creator_kit_export_coverage(
+            temp.path(),
+            &owner.principal_id,
+            &owner.localhost_root,
+        )
+        .unwrap();
+        let crate::auth::CreatorKitExportCoverage::Recorded(mint_ids) = coverage else {
+            panic!("the successful export must record its exact creator wrap coverage");
+        };
+        assert_eq!(mint_ids, vec![hex::encode(mint_id.as_bytes())]);
 
         let entries = bundle["creator_recovery_wraps"].as_array().unwrap();
         assert_eq!(entries.len(), 1);

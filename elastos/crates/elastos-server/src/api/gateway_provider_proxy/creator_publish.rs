@@ -290,14 +290,12 @@ pub(crate) struct ResolvedProtectedContentVerifiedListing {
 #[derive(Serialize)]
 struct RuntimeCustodyCreatorMetadata<'a> {
     schema: &'static str,
-    name: &'a str,
     mime_type: &'a str,
     codecs: &'a str,
     encrypted_content_cid: &'a str,
     content_access_id: String,
     protected_content_identity: &'a str,
     mint_id: String,
-    publisher_profile_did: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     media_identity_base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1463,14 +1461,13 @@ pub(crate) async fn resolve_runtime_custody_creator_publish_binding(
 async fn publish_runtime_custody_creator_metadata(
     registry: &ProviderRegistry,
     data_dir: &std::path::Path,
-    object_uri: &str,
     facts: &crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
     mint: &elastos_protected_content_runtime::PersistedRuntimeMint,
-    publisher_profile_did: &str,
     listing: Option<&crate::library::RuntimeCustodyListingTerms>,
     plaintext_bytes: u64,
     creator_address: &str,
     source: &ResolvedProtectedContentCreatorMintSource,
+    desired_terms: &elastos_protected_content_runtime::RuntimeMintCreatorDesiredTerms,
     copies_hex: &str,
     price_hex: &str,
     ledger: &str,
@@ -1482,7 +1479,6 @@ async fn publish_runtime_custody_creator_metadata(
         )?;
     let metadata = RuntimeCustodyCreatorMetadata {
         schema: "elastos.protected-content.metadata/v1",
-        name: runtime_custody_metadata_name(object_uri),
         mime_type: draft.content_identity().content_type(),
         codecs: &crate::protected_content_runtime::runtime_portable_content_codecs(
             draft.content_identity(),
@@ -1491,7 +1487,6 @@ async fn publish_runtime_custody_creator_metadata(
         content_access_id: format!("0x{}", hex::encode(draft.content_access_id().as_bytes())),
         protected_content_identity: &facts.content_id,
         mint_id: hex::encode(draft.mint_id().as_bytes()),
-        publisher_profile_did,
         media_identity_base64,
         content_identity_base64,
         key_envelope_identity_base64: base64::engine::general_purpose::STANDARD
@@ -1542,6 +1537,8 @@ async fn publish_runtime_custody_creator_metadata(
     let pool_mint_share =
         crate::protected_content_runtime::runtime_pool_mint_record(data_dir, draft.mint_id())?
             .map(|record| record.mint_share_base64);
+    let (payment_token, payment_decimals) =
+        resolve_runtime_custody_creator_pay_token(source, desired_terms.pay_token())?;
     let inputs = crate::protected_content_elacity_metadata::ElacityMetadataInputs {
         encrypted_content_cid: &facts.content_cid,
         content_type: draft.content_identity().content_type(),
@@ -1557,6 +1554,8 @@ async fn publish_runtime_custody_creator_metadata(
             .unwrap_or_default(),
         copies: runtime_custody_hex_quantity_to_u64(copies_hex)?,
         price: &runtime_custody_hex_quantity_to_decimal(price_hex)?,
+        payment_token: &payment_token,
+        payment_decimals,
         image: &image,
         protection: {
             let mut protection =
@@ -1582,17 +1581,9 @@ async fn publish_runtime_custody_creator_metadata(
             protection["rights_policy_seal_required"] = serde_json::Value::Bool(true);
             protection
         },
-        fallback_name: runtime_custody_metadata_name(object_uri),
         created_at: &crate::protected_content_elacity_metadata::rfc3339_utc(crate::auth::now_ts()),
-        // From the mint's RECORDED terms, not the request: the document must
-        // describe the mint that is actually being encoded, and a retry
-        // re-encodes from these.
-        access_method: mint.creator_state().map_or_else(Default::default, |state| {
-            state.desired_terms().access_method()
-        }),
-        reseller_cut: mint
-            .creator_state()
-            .and_then(|state| state.desired_terms().reseller_cut()),
+        access_method: desired_terms.access_method(),
+        reseller_cut: desired_terms.reseller_cut(),
     };
     for (name, file_bytes) in
         crate::protected_content_elacity_metadata::elacity_metadata_files(listing, &inputs)?
@@ -1651,35 +1642,51 @@ fn runtime_custody_hex_quantity_to_u64(value: &str) -> anyhow::Result<u64> {
 /// `native_amount_to_hex_quantity` does the arithmetic: exact integer work
 /// that rejects an amount more precise than its token, and the same conversion
 /// the Wallet's own send path uses. One implementation, not two.
-fn runtime_custody_creator_price_base_units(
+fn resolve_runtime_custody_creator_pay_token(
     source: &ResolvedProtectedContentCreatorMintSource,
     chosen_pay_token: &str,
-    price: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, u8)> {
     let chosen = chosen_pay_token.trim();
-    let token = if chosen.is_empty() {
-        source.pay_tokens.first()
-    } else {
-        source
-            .pay_tokens
-            .iter()
-            .find(|token| token.address.eq_ignore_ascii_case(chosen))
-    };
-    let decimals = match token {
-        Some(token) => u32::from(token.decimals),
-        // A deployment that offers no list priced in its chain's own coin,
-        // which every EVM states at eighteen.
-        None if chosen.is_empty() => RUNTIME_CUSTODY_NATIVE_PAY_TOKEN_DECIMALS,
-        None => {
+    if chosen.is_empty() {
+        if source.pay_tokens.len() > 1 {
+            tracing::warn!(
+                offered = source.pay_tokens.len(),
+                "runtime custody creator mint: pay_token must be named when multiple pay tokens are offered"
+            );
+            return Err(creator_mint_unavailable_missing!()());
+        }
+        return Ok(source.pay_tokens.first().map_or_else(
+            || {
+                (
+                    "0x0000000000000000000000000000000000000000".to_string(),
+                    RUNTIME_CUSTODY_NATIVE_PAY_TOKEN_DECIMALS as u8,
+                )
+            },
+            |token| (token.address.clone(), token.decimals),
+        ));
+    }
+    source
+        .pay_tokens
+        .iter()
+        .find(|token| token.address.eq_ignore_ascii_case(chosen))
+        .map(|token| (token.address.clone(), token.decimals))
+        .ok_or_else(|| {
             tracing::warn!(
                 line = line!(),
                 pay_token = %chosen,
                 "runtime custody creator mint: pay token is not offered by this deployment"
             );
-            return Err(creator_mint_unavailable_missing!()());
-        }
-    };
-    native_amount_to_hex_quantity(price, decimals).map_err(|(_, message)| {
+            creator_mint_unavailable_missing!()()
+        })
+}
+
+fn runtime_custody_creator_price_base_units(
+    source: &ResolvedProtectedContentCreatorMintSource,
+    chosen_pay_token: &str,
+    price: &str,
+) -> anyhow::Result<String> {
+    let (_, decimals) = resolve_runtime_custody_creator_pay_token(source, chosen_pay_token)?;
+    native_amount_to_hex_quantity(price, u32::from(decimals)).map_err(|(_, message)| {
         tracing::warn!(
             line = line!(),
             decimals,
@@ -1981,13 +1988,6 @@ fn listing_copy_holders(
         return holders;
     }
     crate::custody_pool_descriptor::pool_copy_holders(data_dir, pool, crate::auth::now_ts())
-}
-
-fn runtime_custody_metadata_name(object_uri: &str) -> &str {
-    object_uri
-        .rsplit('/')
-        .find(|segment| !segment.is_empty())
-        .unwrap_or("protected-content")
 }
 
 fn runtime_custody_creator_effect_binding(
@@ -2811,22 +2811,16 @@ async fn runtime_custody_publish_creator_tail_from_facts(
     let creator_state = match mint.creator_state().cloned() {
         Some(existing) => existing,
         None => {
-            let publisher_profile_did =
-                crate::protected_content_runtime::load_runtime_custody_profile_did(
-                    &state.data_dir,
-                    &input.principal_id,
-                )?;
             let (metadata_cid, token_uri) = publish_runtime_custody_creator_metadata(
                 registry.as_ref(),
                 &state.data_dir,
-                &input.object_uri,
                 &facts,
                 &mint,
-                &publisher_profile_did,
                 input.listing.as_ref(),
                 input.plaintext_bytes,
                 &creator_account.address,
                 &source,
+                &desired_terms,
                 &input.copies,
                 // The scaled price, not the amount the creator typed: this
                 // document states a price in the pay token's base units, which

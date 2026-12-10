@@ -1178,6 +1178,42 @@ input[type="file"].visually-hidden {
   margin-top: 10px;
 }
 
+.recovery-local-archives {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.recovery-local-archives-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--el-muted);
+}
+
+.recovery-local-archive-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.recovery-local-archive-info {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.recovery-local-archive-path {
+  font-family: var(--el-font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.recovery-local-archive-row .pc2-btn {
+  min-height: 44px;
+  padding: 8px 12px;
+}
+
 [data-field="recovery-status"] {
   flex-shrink: 0;
   max-width: 40%;

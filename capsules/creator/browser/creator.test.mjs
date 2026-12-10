@@ -56,6 +56,9 @@ import {
   targetUriFor,
   uploadPlan,
   publicIpfsPortNotice,
+  resolveOfferedPayToken,
+  nextCurrencyAfterReset,
+  displayedCurrencyMatchesTerms,
 } from "./creator.js";
 import * as creator from "./creator.js";
 
@@ -2057,4 +2060,34 @@ test("publicIpfsPortNotice and gate detail surface fallback ports and not-ready 
   const timeoutView = views.at(-1);
   assert.equal(timeoutView?.gate, "timeout");
   assert.match(timeoutView?.detail || "", /fallback ports 4100-4899/);
+});
+
+test("multi-mint session preserves selected currencies across reset and refuses mismatches (#694)", () => {
+  const basePayTokens = [
+    { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 },
+    { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6 },
+  ];
+  let displayed = "USDC";
+  let token = resolveOfferedPayToken(basePayTokens, displayed);
+  assert.equal(token?.symbol, "USDC");
+  displayed = nextCurrencyAfterReset(basePayTokens, displayed);
+  assert.equal(displayed, "USDC");
+  assert.equal(
+    displayedCurrencyMatchesTerms(basePayTokens, displayed, { payToken: basePayTokens[1].address }),
+    true,
+  );
+
+  displayed = "ETH";
+  token = resolveOfferedPayToken(basePayTokens, displayed);
+  assert.equal(token?.symbol, "ETH");
+  assert.equal(
+    displayedCurrencyMatchesTerms(basePayTokens, displayed, { payToken: basePayTokens[0].address }),
+    true,
+  );
+  assert.equal(
+    displayedCurrencyMatchesTerms(basePayTokens, "USDC", { payToken: basePayTokens[0].address }),
+    false,
+  );
+  assert.equal(resolveOfferedPayToken(basePayTokens, "ELA"), null);
+  assert.equal(nextCurrencyAfterReset(basePayTokens, "ELA"), "ETH");
 });

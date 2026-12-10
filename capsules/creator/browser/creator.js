@@ -728,6 +728,26 @@ export function scaleAmountToBaseUnits(amount, decimals, label = "This token") {
   return scaled;
 }
 
+export function resolveOfferedPayToken(payTokens, displayedSymbol) {
+  const list = Array.isArray(payTokens) ? payTokens : [];
+  const selected = String(displayedSymbol || "");
+  if (!selected) return null;
+  return list.find((token) => token && token.symbol === selected) || null;
+}
+
+export function nextCurrencyAfterReset(payTokens, currentSymbol) {
+  const list = Array.isArray(payTokens) ? payTokens : [];
+  const existing = resolveOfferedPayToken(list, currentSymbol);
+  if (existing) return existing.symbol;
+  return list[0]?.symbol || "";
+}
+
+export function displayedCurrencyMatchesTerms(payTokens, displayedSymbol, terms) {
+  const token = resolveOfferedPayToken(payTokens, displayedSymbol);
+  if (!token || !terms) return false;
+  return String(terms.payToken || "").toLowerCase() === String(token.address || "").toLowerCase();
+}
+
 /**
  * Builds the exact request body `publishOnce` sends to
  * `/api/provider/object/publish`. This is the one place the publish payload
@@ -2198,9 +2218,6 @@ function bootCreatorApp() {
     }
     showResumeTarget(entry, "Already in your Library · enter its terms, then choose Protect and list");
     prefillTerms(entry.terms);
-    if (!els.title.value.trim()) {
-      els.title.value = entry.name.replace(/\.[^.]+$/, "");
-    }
     setStatus("The earlier attempt was set aside. Review the terms, then choose Protect and list.");
     refreshSubmitEnabled();
   }
@@ -2272,9 +2289,6 @@ function bootCreatorApp() {
   function prepareEnterTerms(entry) {
     if (submitting) return;
     showResumeTarget(entry, "Already in your Library · enter its terms, then choose Protect and list");
-    if (!els.title.value.trim()) {
-      els.title.value = entry.name.replace(/\.[^.]+$/, "");
-    }
     setStatus("");
     refreshSubmitEnabled();
   }
@@ -2470,9 +2484,6 @@ function bootCreatorApp() {
     els.dropMetaText.textContent = `${humanSize(file.size)} · ${mime} · ${opensIn}`;
     els.dropBadge.textContent = kind;
     els.dropBadge.classList.remove("hidden");
-    if (!els.title.value.trim()) {
-      els.title.value = file.name.replace(/\.[^.]+$/, "");
-    }
     const isMedia = kind === "media";
     els.previewSettings.classList.toggle("hidden", !isMedia);
     els.previewEnabled.checked = isMedia;
@@ -2849,6 +2860,7 @@ function bootCreatorApp() {
       refreshSubmitEnabled();
       return;
     }
+    const previous = els.currency.value;
     els.currency.replaceChildren();
     for (const token of offeredPayTokens) {
       const option = document.createElement("option");
@@ -2856,7 +2868,7 @@ function bootCreatorApp() {
       option.textContent = token.symbol;
       els.currency.append(option);
     }
-    els.currency.value = offeredPayTokens[0].symbol;
+    els.currency.value = nextCurrencyAfterReset(offeredPayTokens, previous);
     refreshSubmitEnabled();
   }
 
@@ -2914,8 +2926,7 @@ function bootCreatorApp() {
   // eighteen-decimal mint.
   function selectedPayToken() {
     const selected = els.currency ? els.currency.value : "";
-    const found = offeredPayTokens.find((token) => token.symbol === selected);
-    return found || offeredPayTokens[0] || null;
+    return resolveOfferedPayToken(offeredPayTokens, selected);
   }
 
   function resellerCutDeciPercent() {
@@ -3056,6 +3067,10 @@ function bootCreatorApp() {
     }
     const terms = validCopiesAndPrice();
     if (!terms) return;
+    if (!displayedCurrencyMatchesTerms(offeredPayTokens, els.currency ? els.currency.value : "", terms)) {
+      setStatus("Displayed currency does not match the selected payment token.", "err");
+      return;
+    }
     finalityPending = true;
     submitting = true;
     refreshSubmitEnabled();
@@ -3614,7 +3629,7 @@ function bootCreatorApp() {
 
     els.copiesInput.value = "";
     els.priceInput.value = "";
-    els.currency.value = "ELA";
+    els.currency.value = nextCurrencyAfterReset(offeredPayTokens, els.currency.value);
     els.resellerCut.value = "90";
     seedDefaultRoyaltyRows();
 
