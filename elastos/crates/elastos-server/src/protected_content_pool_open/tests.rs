@@ -1815,6 +1815,74 @@ fn pool_open_replayed_request_for_another_chain_is_refused_before_the_wallet() {
     assert!(RUNTIME_SOURCE.contains("            |request| expected(request),"));
 }
 
+/// The public viewer's prepare window, at the default custody session TTL,
+/// builds a rights request inside the contract lifetime. The rights request
+/// is issued 5 s behind `now`, so a full 300 s window overran it.
+#[test]
+fn public_viewer_prepare_window_builds_a_rights_request_within_its_lifetime() {
+    let pool = pool(1);
+    let default_ttl =
+        crate::api::gateway_public_web_viewer::PublicWebViewerConfig::default().session_ttl_secs;
+    // A real pool server attests until the caller's approval window
+    // (`PoolSessionPrepareV1::expires_at`); the fixture attests for 200 s
+    // from the `now` it is given, so start it where it ends at the window.
+    let seed = 2;
+    let recipient_key = recipient_public_key(xwing, 0x20 + seed);
+    let statement = recipient_attestation_statement_for_key(
+        &pool.bundle,
+        &pool.binding,
+        device_issuer(),
+        recipient_key,
+        seed,
+        NOW + default_ttl - 200,
+    );
+    let attestation = SignedPoolRecipientAttestationV2::new(
+        statement.clone(),
+        signing_key(seed)
+            .sign(&statement.canonical_bytes().unwrap())
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let prepared = vec![PoolPreparedServer {
+        member: pool
+            .resolved
+            .descriptor
+            .member(node_public_key(seed))
+            .unwrap()
+            .clone(),
+        prepared: PoolSessionPreparedV1 {
+            session_id: [seed; 16],
+            recipient_public_key: recipient_key,
+            attestation,
+        },
+    }];
+    assert_eq!(prepared[0].attestation_expires_at(), NOW + default_ttl);
+    let delivery = delivery_key();
+    let build = |approval_expires_at| {
+        pool_rights_request(
+            &pool.binding,
+            RightsActionV1::View,
+            &prepared,
+            &delivery,
+            NOW,
+            approval_expires_at,
+            POLICY_CHAIN,
+        )
+    };
+    // The old window, `now + session_ttl_secs`, overran the lifetime.
+    assert!(build(NOW + default_ttl).is_err());
+    let approval =
+        crate::api::gateway_public_web_viewer_item::prepare_approval_expires_at(NOW, default_ttl)
+            .unwrap();
+    let rights = build(approval).unwrap();
+    assert_eq!(rights.expires_at(), approval);
+    assert!(
+        rights.expires_at() - rights.issued_at()
+            <= elastos_protected_content_contracts::MAX_RIGHTS_REQUEST_LIFETIME_SECS
+    );
+}
+
 /// R5 (a): bytes that are not a current V2 request (a pre-alignment or
 /// truncated layout) never reach the Wallet.
 #[tokio::test]

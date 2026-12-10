@@ -37,6 +37,9 @@ use super::gateway_public_web_viewer::{
     CustodyOpenResult, CustodyPartRequest, CustodyPrepareResult, CustodySessionScope, MediaRequest,
     PendingLimits, PublicWebViewerBackend, PublicWebViewerError, StagedChunk,
 };
+use crate::api::gateway_public_web_viewer_item::{
+    describe_content, prepare_approval_expires_at, resolve_local_mint, ViewerChainAsset,
+};
 use crate::protected_content_pool_open::{
     close_pool_viewer, device_issuer_of, epoch_node_transport, open_pool_viewer, pool_content_ref,
     read_pool_viewer, sign_release_operation_v2_with, sign_terminal_receipt_v2_with,
@@ -330,8 +333,7 @@ impl GatewayPublicWebViewerBackend {
         let audit_request_id = RuntimeReleaseAuditIdV1::new(Digest32::new(random_nonzero_32()))
             .map_err(|_| PublicWebViewerError::Backend)?;
         let prepare_id = hex::encode(random_nonzero_32());
-        let expires_at = now
-            .checked_add(session_ttl_secs)
+        let expires_at = prepare_approval_expires_at(now, session_ttl_secs)
             .ok_or(PublicWebViewerError::Backend)?;
         let capture = Mutex::new(PrepareCapture::default());
         let ports = PreparePorts {
@@ -465,7 +467,10 @@ impl GatewayPublicWebViewerBackend {
             }
         };
         let identity = pending.draft.content_identity().clone();
-        let (content_kind, part_count) = match content_shape(&identity) {
+        let shape = content_shape(&identity).and_then(|(kind, count)| {
+            describe_content(&identity).map(|content| (kind, count, content))
+        });
+        let (content_kind, part_count, content) = match shape {
             Ok(shape) => shape,
             Err(error) => {
                 self.close_handle(&pending.handle).await;
@@ -499,6 +504,7 @@ impl GatewayPublicWebViewerBackend {
             expires_at: opened.expires_at,
             content_kind: content_kind.to_string(),
             part_count,
+            content,
         })
     }
 
@@ -749,6 +755,14 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
         // A SIWE session proves browser identity and access only. A WCI read
         // also needs the distinct rights signature obtained by custody/open.
         Err(PublicWebViewerError::Unauthorized)
+    }
+
+    async fn resolve_custody_mint(
+        &self,
+        asset: &ViewerChainAsset,
+        expected_chain_id: u64,
+    ) -> Result<String, PublicWebViewerError> {
+        resolve_local_mint(&self.data_dir, expected_chain_id, asset)
     }
 
     async fn prepare_custody_viewer(
