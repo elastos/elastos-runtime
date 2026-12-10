@@ -6,7 +6,10 @@ The package's licences and source files are preserved. Registry marker files
 `.cargo-ok` and `.cargo_vcs_info.json` are omitted.
 
 The standalone lock file uses `url` 2.5.9 and `form_urlencoded` 1.2.3 to address
-RUSTSEC-2026-0592. The vendor provenance records this dependency update.
+RUSTSEC-2026-0592. It also uses `serde_json` 1.0.157 to address
+RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659, and its
+`data-encoding-macro-internal` dependency now resolves to `syn` 2.0.119. The
+vendor provenance records these dependency updates.
 
 The library emits only an `rlib`. Runtime and capsule workspaces share a build
 directory with different profiles; Cargo's combined `lib` and `cdylib` outputs

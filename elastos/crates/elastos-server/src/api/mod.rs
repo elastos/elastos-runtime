@@ -6,6 +6,7 @@
 //! - Health and status endpoints
 
 pub mod auth_gateway;
+pub mod auth_recovery_local;
 pub mod browser_capsules;
 pub mod browser_engine_protocol;
 mod browser_profile_reset;

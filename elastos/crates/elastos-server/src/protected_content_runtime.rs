@@ -17,20 +17,20 @@ pub(crate) mod tests;
 mod unfinished_mint;
 
 pub(crate) use creator_finality_watcher::*;
-#[cfg(test)]
-pub(crate) use creator_recovery_escrow::{
-    creator_recovery_space_for_test, prepare_creator_recovery_wraps_from_bundle,
-    restore_prepared_creator_recovery_wraps,
-};
 #[allow(
     unused_imports,
     reason = "the Full Recovery Bundle owner consumes this export when its owned file is in scope"
 )]
 pub(crate) use creator_recovery_escrow::{
-    export_creator_recovery_wraps_with_budget, load_creator_recovery_wrap,
-    preflight_creator_recovery_wraps, prepare_creator_recovery_wraps_with_budget,
-    reserve_prepared_creator_recovery_wraps, CreatorRecoveryWrapReservation,
-    PreparedCreatorRecoveryWraps,
+    creator_kit_coverage_status_async, export_creator_recovery_wraps_with_budget,
+    load_creator_recovery_wrap, preflight_creator_recovery_wraps,
+    prepare_creator_recovery_wraps_with_budget, reserve_prepared_creator_recovery_wraps,
+    CreatorRecoveryWrapReservation, PreparedCreatorRecoveryWraps,
+};
+#[cfg(test)]
+pub(crate) use creator_recovery_escrow::{
+    creator_recovery_space_for_test, prepare_creator_recovery_wraps_from_bundle,
+    restore_prepared_creator_recovery_wraps,
 };
 pub(crate) use publish_engine::load_runtime_custody_mint_pool_with_renewal;
 pub(crate) use unfinished_mint::*;

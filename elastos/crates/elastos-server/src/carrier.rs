@@ -60,12 +60,16 @@ use crate::sources::{
 };
 
 const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
+mod endpoint_drain;
 #[path = "carrier_file.rs"]
 mod file_transfer;
+use endpoint_drain::CarrierEndpointDrain;
 mod mint_replica;
 #[cfg(test)]
 pub(crate) use mint_replica::active_grant as active_mint_replica_grant;
 pub(crate) use mint_replica::MintReplicaScope;
+mod peer_cache;
+use peer_cache::PeerClientCache;
 #[path = "carrier_relay.rs"]
 mod relay;
 pub(crate) use file_transfer::fetch_file_from_trusted_source_to_bound;
@@ -778,6 +782,7 @@ pub struct GossipState {
     browser_exit_network: Option<crate::collaboration_network::VerifiedCollaborationNetworkProfile>,
     browser_exit_reservations: browser_exit::BrowserExitReservations,
     browser_engine_probe_slots: Arc<tokio::sync::Semaphore>,
+    provider_registry: Option<Weak<ProviderRegistry>>,
 }
 
 impl GossipState {
@@ -792,6 +797,7 @@ impl GossipState {
             browser_exit_network: None,
             browser_exit_reservations: browser_exit::BrowserExitReservations::default(),
             browser_engine_probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            provider_registry: None,
             endpoint,
             gossip_handler: CarrierGossipHandler::new(gossip.clone()),
             gossip,
@@ -1341,6 +1347,10 @@ async fn rebuild_carrier_gossip(state: &mut GossipState) -> Result<usize> {
         }
         None
     };
+    state.endpoint.network_change().await;
+    if let Some(registry) = state.provider_registry.as_ref().and_then(Weak::upgrade) {
+        registry.reset_carrier_peer_cache().await;
+    }
     let replacement =
         spawn_carrier_gossip_for(&state.endpoint, state.community_hub, approved_relay);
     state.gossip = replacement.clone();
@@ -1910,6 +1920,30 @@ async fn bind_short_lived_carrier_dial_bound(
     bind_addr: Option<std::net::SocketAddr>,
 ) -> anyhow::Result<(Endpoint, iroh::EndpointAddr)> {
     let selected = relay::ClientSettings::configured()?;
+    bind_short_lived_carrier_dial_with_settings(addr, bind_addr, selected).await
+}
+
+#[cfg(test)]
+pub(crate) async fn bind_short_lived_carrier_dial_with_relay(
+    addr: iroh::EndpointAddr,
+    relay: Option<url::Url>,
+) -> anyhow::Result<(Endpoint, iroh::EndpointAddr)> {
+    bind_short_lived_carrier_dial_with_settings(
+        addr,
+        None,
+        relay::ClientSettings {
+            relay,
+            certificate: None,
+        },
+    )
+    .await
+}
+
+async fn bind_short_lived_carrier_dial_with_settings(
+    addr: iroh::EndpointAddr,
+    bind_addr: Option<std::net::SocketAddr>,
+    selected: relay::ClientSettings,
+) -> anyhow::Result<(Endpoint, iroh::EndpointAddr)> {
     let network = if selected.relay.is_some() {
         CarrierNodeNetwork::Public
     } else {
@@ -2054,6 +2088,29 @@ pub(crate) async fn start_isolated_carrier_node_with_registry(
     .await
 }
 
+#[cfg(test)]
+pub(crate) async fn start_carrier_node_with_relay(
+    signing_key: &ed25519_dalek::SigningKey,
+    did: &str,
+    data_dir: PathBuf,
+    relay: url::Url,
+) -> Result<CarrierNode> {
+    start_carrier_node_with_network(
+        signing_key,
+        did,
+        data_dir,
+        None,
+        CarrierNetworkPolicy {
+            network: CarrierNodeNetwork::Public,
+            relay: Some(relay),
+            certificate: None,
+        },
+        Some("127.0.0.1:0".parse()?),
+        &[],
+    )
+    .await
+}
+
 struct CarrierNetworkPolicy {
     network: CarrierNodeNetwork,
     relay: Option<url::Url>,
@@ -2175,6 +2232,7 @@ async fn start_carrier_node_with_network(
         state.direct_only = network == CarrierNodeNetwork::Isolated;
         state.community_hub = community_hub;
         state.relay_lookups = Some(policy);
+        state.provider_registry = provider_registry.clone();
         state.gossip_handler.clone()
     };
 
@@ -9193,7 +9251,7 @@ pub struct CarrierProviderInvoker {
     peer_endpoint: Option<Endpoint>,
     relay_pin: Option<iroh::RelayUrl>,
     provider_registry: Weak<ProviderRegistry>,
-    peer_clients: Mutex<BTreeMap<iroh::PublicKey, Arc<CarrierClient>>>,
+    peer_clients: PeerClientCache,
 }
 
 #[derive(Debug, Clone)]
@@ -9266,24 +9324,18 @@ impl CarrierProviderInvoker {
         addr: iroh::EndpointAddr,
         timeout_secs: u64,
     ) -> Result<Arc<CarrierClient>> {
-        let peer = addr.id;
-        if let Some(client) = self.peer_clients.lock().await.get(&peer).cloned() {
-            return Ok(client);
-        }
-        let client = Arc::new(
-            CarrierClient::connect_known_endpoint(peer_endpoint, addr, timeout_secs).await?,
-        );
-        let mut peers = self.peer_clients.lock().await;
-        Ok(peers.entry(peer).or_insert_with(|| client.clone()).clone())
+        self.peer_clients
+            .connected_client(peer_endpoint, addr, timeout_secs)
+            .await
     }
 
     async fn forget_peer(&self, peer: iroh::PublicKey) {
-        self.peer_clients.lock().await.remove(&peer);
+        self.peer_clients.forget(peer).await;
     }
 
     #[cfg(test)]
     async fn retained_peer_count(&self) -> usize {
-        self.peer_clients.lock().await.len()
+        self.peer_clients.len().await
     }
 
     async fn invoke_loopback_provider(
@@ -9356,6 +9408,10 @@ fn carrier_provider_public_invoke_error(index: usize, err: &anyhow::Error) -> St
 
 #[async_trait::async_trait]
 impl ProviderCarrierInvoker for CarrierProviderInvoker {
+    async fn reset_cached_peers(&self) {
+        self.peer_clients.reset().await;
+    }
+
     async fn invoke_carrier_provider(
         &self,
         route: &ProviderCarrierRoute,
@@ -9721,8 +9777,26 @@ impl std::fmt::Display for CarrierProviderResponseTimeout {
 
 impl std::error::Error for CarrierProviderResponseTimeout {}
 
-fn carrier_endpoint_matches_peer(endpoint: &iroh::EndpointAddr, peer_did: &str) -> bool {
+pub(crate) fn carrier_endpoint_matches_peer(endpoint: &iroh::EndpointAddr, peer_did: &str) -> bool {
     did_to_public_key(peer_did).is_some_and(|public_key| endpoint.id == public_key)
+}
+
+pub(crate) fn connection_route_kind(conn: &iroh::endpoint::Connection) -> Option<&'static str> {
+    let paths = conn.paths();
+    let classify = |path: &iroh::endpoint::Path<'_>| -> Option<&'static str> {
+        if path.is_ip() {
+            Some("direct")
+        } else if path.is_relay() {
+            Some("relay")
+        } else {
+            None
+        }
+    };
+    paths
+        .iter()
+        .find(|path| path.is_selected())
+        .and_then(|path| classify(&path))
+        .or_else(|| paths.iter().find_map(|path| classify(&path)))
 }
 
 // Its raw fetch methods are still crate-visible; component bytes go through
@@ -9734,65 +9808,9 @@ pub struct CarrierClient {
     endpoint_drain: Option<CarrierEndpointDrain>,
 }
 
-/// The bound short-lived endpoint keeps one close task through dial and use.
-/// Dropping a dial or close waiter signals that task and leaves it running.
-struct CarrierEndpointDrain {
-    signal: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-}
-
-impl CarrierEndpointDrain {
-    fn new(close: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
-        let (signal, shutdown) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            let _ = shutdown.await;
-            close.await;
-        });
-        Self {
-            signal: std::sync::Mutex::new(Some(signal)),
-            task: Mutex::new(Some(task)),
-        }
-    }
-
-    async fn close(&self) {
-        self.signal
-            .lock()
-            .expect("Carrier close signal poisoned")
-            .take();
-        let mut task = self.task.lock().await;
-        if let Some(running) = task.as_mut() {
-            if let Err(error) = running.await {
-                warn!(%error, "temporary Carrier endpoint close task failed");
-            }
-        }
-        task.take();
-    }
-    // Update cleanup owns a finite wait. The endpoint keeps draining after that
-    // wait because cancelling iroh's partially started close strands its socket.
-    async fn close_with_deadline(&self, deadline: Duration) -> Result<()> {
-        self.signal
-            .lock()
-            .expect("Carrier close signal poisoned")
-            .take();
-        let close = async {
-            let mut task = self.task.lock().await;
-            let Some(running) = task.as_mut() else {
-                return Ok(());
-            };
-            let result = running.await.context("drain update endpoint");
-            task.take();
-            result
-        };
-        match tokio::time::timeout(deadline, close).await {
-            Ok(result) => result,
-            Err(error) => {
-                warn!(
-                    timeout_seconds = deadline.as_secs(),
-                    "update endpoint close timed out; continuing drain in background"
-                );
-                Err(anyhow::Error::new(error).context(crate::update::UpdateSourceUnavailable))
-            }
-        }
+impl CarrierClient {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
     }
 }
 
@@ -16989,6 +17007,149 @@ pub(crate) mod tests {
             assert_eq!(fixture.remote_requests.lock().unwrap().len(), expected);
         }
         assert_eq!(invoker.retained_peer_count().await, 1);
+
+        shutdown_test_carrier_node(fixture.remote_node).await;
+        shutdown_test_carrier_node(fixture.local_node).await;
+    }
+
+    #[tokio::test]
+    async fn test_connect_ticket_route_replaces_closed_cached_peer_client() {
+        let fixture = peer_did_route_fixture(82, 83).await;
+        let invoker = Arc::new(CarrierProviderInvoker::with_carrier_endpoint_and_registry(
+            fixture.local_node.endpoint.clone(),
+            Arc::downgrade(&fixture.local_registry),
+        ));
+        fixture
+            .local_registry
+            .set_carrier_invoker(invoker.clone())
+            .await;
+
+        let first = fixture
+            .local_registry
+            .invoke_provider(connect_ticket_invocation(
+                fixture.remote_addr.clone(),
+                &fixture.remote_did,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first["status"], "ok");
+        assert_eq!(invoker.retained_peer_count().await, 1);
+
+        let cached = invoker
+            .peer_clients
+            .get(&fixture.remote_addr.id)
+            .await
+            .expect("cached client must exist after invoke");
+        cached.conn.close(0u32.into(), b"simulate network drop");
+        assert!(cached.is_closed());
+
+        let second = fixture
+            .local_registry
+            .invoke_provider(connect_ticket_invocation(
+                fixture.remote_addr.clone(),
+                &fixture.remote_did,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second["status"], "ok");
+        assert_eq!(fixture.remote_requests.lock().unwrap().len(), 2);
+        assert_eq!(invoker.retained_peer_count().await, 1);
+        let refreshed = invoker
+            .peer_clients
+            .get(&fixture.remote_addr.id)
+            .await
+            .expect("reconnected client must replace closed cache entry");
+        assert!(!refreshed.is_closed());
+
+        shutdown_test_carrier_node(fixture.remote_node).await;
+        shutdown_test_carrier_node(fixture.local_node).await;
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_carrier_gossip_resets_cached_provider_peers() {
+        let fixture = peer_did_route_fixture(84, 85).await;
+        let invoker = Arc::new(CarrierProviderInvoker::with_carrier_endpoint_and_registry(
+            fixture.local_node.endpoint.clone(),
+            Arc::downgrade(&fixture.local_registry),
+        ));
+        fixture
+            .local_registry
+            .set_carrier_invoker(invoker.clone())
+            .await;
+        fixture
+            .local_node
+            .gossip_state
+            .lock()
+            .await
+            .provider_registry = Some(Arc::downgrade(&fixture.local_registry));
+
+        let first = fixture
+            .local_registry
+            .invoke_provider(connect_ticket_invocation(
+                fixture.remote_addr.clone(),
+                &fixture.remote_did,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first["status"], "ok");
+        assert_eq!(invoker.retained_peer_count().await, 1);
+
+        rebuild_carrier_gossip(&mut *fixture.local_node.gossip_state.lock().await)
+            .await
+            .unwrap();
+        assert_eq!(invoker.retained_peer_count().await, 0);
+
+        let second = fixture
+            .local_registry
+            .invoke_provider(connect_ticket_invocation(
+                fixture.remote_addr.clone(),
+                &fixture.remote_did,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second["status"], "ok");
+        assert_eq!(fixture.remote_requests.lock().unwrap().len(), 2);
+        assert_eq!(invoker.retained_peer_count().await, 1);
+
+        shutdown_test_carrier_node(fixture.remote_node).await;
+        shutdown_test_carrier_node(fixture.local_node).await;
+    }
+
+    #[tokio::test]
+    async fn test_in_flight_dial_does_not_repopulate_cache_after_reset() {
+        let fixture = peer_did_route_fixture(86, 87).await;
+        let invoker = Arc::new(CarrierProviderInvoker::with_carrier_endpoint_and_registry(
+            fixture.local_node.endpoint.clone(),
+            Arc::downgrade(&fixture.local_registry),
+        ));
+        let (dial_started_tx, dial_started_rx) = tokio::sync::oneshot::channel();
+        let (allow_finish_tx, allow_finish_rx) = tokio::sync::oneshot::channel();
+
+        let dial_invoker = Arc::clone(&invoker);
+        let endpoint = fixture.local_node.endpoint.clone();
+        let addr = fixture.remote_addr.clone();
+        let dial_task = tokio::spawn(async move {
+            dial_invoker
+                .peer_clients
+                .connected_client_with(addr.id, async move {
+                    let _ = dial_started_tx.send(());
+                    let _ = allow_finish_rx.await;
+                    CarrierClient::connect_known_endpoint(&endpoint, addr, 5).await
+                })
+                .await
+        });
+
+        dial_started_rx.await.unwrap();
+        invoker.reset_cached_peers().await;
+        let _ = allow_finish_tx.send(());
+
+        let stale_client = dial_task.await.unwrap().unwrap();
+        assert!(!stale_client.is_closed());
+        assert_eq!(
+            invoker.retained_peer_count().await,
+            0,
+            "pre-rebuild in-flight dial must not repopulate cleared cache"
+        );
 
         shutdown_test_carrier_node(fixture.remote_node).await;
         shutdown_test_carrier_node(fixture.local_node).await;

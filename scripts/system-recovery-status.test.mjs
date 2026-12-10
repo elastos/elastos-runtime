@@ -252,11 +252,91 @@ test("full Recovery Kit import sends a fresh passkey approval bound to the exact
   assert(!JSON.stringify(approvals.at(-1)).includes(ref.capability));
 });
 
-test("recovery download restores status after a non-cancel failure", () => {
+test("recovery download restores status after a non-cancel failure and refreshes after success", () => {
   const fragment = source.slice(
     source.indexOf("async function onRecoveryDownload("),
     source.indexOf("async function onRecoveryImport("),
   );
   assert.match(fragment, /recoveryStatusSnapshot/);
   assert.match(fragment, /showRecoveryStatus\("Error", "error"\)/);
+  assert.doesNotMatch(fragment, /if\s*\(saveToHome\)\s*setRecoveryStatus\(status\)/);
+  assert.match(fragment, /freshStatus[\s\S]*setRecoveryStatus\(freshStatus\)/);
+});
+
+test("System surfaces outdated, unknown, and unavailable creator Recovery Kit coverage", () => {
+  const outdated = render({
+    ...ready,
+    creator_kit_coverage: { status: "outdated", finalized_count: 2, missing_count: 1, unavailable_count: 0 },
+  });
+  assert.equal(outdated.status, "Needs attention");
+  assert.match(outdated.note, /1 minted item.*missing from your last kit/);
+
+  const unknown = render({
+    ...ready,
+    creator_kit_coverage: { status: "unknown", finalized_count: 1, missing_count: 0, unavailable_count: 0 },
+  });
+  assert.equal(unknown.status, "Needs attention");
+  assert.match(unknown.note, /cannot verify which creator recovery records/);
+
+  const unavailableCount = render({
+    ...ready,
+    creator_kit_coverage: { status: "unavailable", finalized_count: 2, missing_count: 2, unavailable_count: 2 },
+  });
+  assert.equal(unavailableCount.status, "Needs attention");
+  assert.match(unavailableCount.note, /2 minted items are unavailable/);
+
+  const unavailableCheck = render({
+    ...ready,
+    creator_kit_coverage: { status: "unavailable", finalized_count: 0, missing_count: 0, unavailable_count: 0 },
+  });
+  assert.match(unavailableCheck.note, /could not check creator Recovery Kit coverage/);
+
+  const current = render({
+    ...ready,
+    creator_kit_coverage: { status: "current", finalized_count: 1, missing_count: 0, unavailable_count: 0 },
+  });
+  assert.equal(current.status, "");
+  assert.match(current.note, /available creator recovery records/);
+});
+
+test("System labels saved plain-text and encrypted local Recovery Kits and reveals remove list", () => {
+  const created = [];
+  const childrenByNode = new Map();
+  const makeNode = (tag) => ({
+    tag,
+    children: [],
+    dataset: {},
+    replaceChildren() { this.children = []; },
+    append(...items) { this.children.push(...items); },
+  });
+  const container = makeNode("div");
+  const context = vm.createContext({
+    recoverySaveLocalButton: {},
+    recoveryLocalArchivesNode: container,
+    document: { createElement: makeNode },
+    recoveryProfileStatus: "ready",
+    recoveryProfileRequired: false,
+    readText: value => typeof value === "string" ? value.trim() : "",
+    showRecoveryStatus: () => {},
+    showRecoveryNote: () => {},
+    setRecoveryButton: () => {},
+  });
+  const plainSha = "a".repeat(64);
+  const encSha = "b".repeat(64);
+  vm.runInContext(`${controller}\nsetRecoveryStatus(${JSON.stringify({
+    ...ready,
+    local_saved_archives: [
+      { folder: "recovery-kit-transfer", sha256: plainSha, filename: `${plainSha}.json`, bytes: 4096, kind: "bundle", encrypted: false },
+      { folder: "recovery-kit-transfer", sha256: encSha, filename: `${encSha}.json`, bytes: 2048, kind: "package", encrypted: true },
+    ],
+  })});`, context);
+  assert.equal(container.hidden, false);
+  const serialized = JSON.stringify(container.children);
+  assert.match(serialized, /Plain text \(not encrypted; no password was set\)/);
+  assert.match(serialized, /Password-protected/);
+  assert.match(serialized, /Remove from Home computer/);
+
+  vm.runInContext(`setRecoveryStatus(${JSON.stringify({ ...ready, local_saved_archives: [] })});`, context);
+  assert.equal(container.hidden, true);
+  assert.equal(container.children.length, 0);
 });
