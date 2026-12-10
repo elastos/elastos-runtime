@@ -11,6 +11,7 @@ use elastos_protected_content_contracts::Digest32;
 use elastos_protected_content_runtime::RuntimeContentIdentityV1;
 use serde::{Deserialize, Serialize};
 
+use super::gateway::gateway_marketplace_listing::token_uri_folder_cid;
 use super::gateway_public_web_viewer::PublicWebViewerError;
 use crate::protected_content_runtime::{
     load_runtime_custody_listing, runtime_custody_listing_chain_index,
@@ -124,8 +125,8 @@ pub(crate) fn decimal_uint256_to_hex(value: &str) -> Option<String> {
 
 /// The mint this gateway holds a listing for at (`ledger`, `token_id`) on
 /// `expected_chain_id`. An item with no local listing, or with more than one
-/// mint, is not found; a `metadata_uri` that is not the listing's token URI
-/// is refused.
+/// mint, is not found; a `metadata_uri` that names another IPFS folder than
+/// the listing's token URI, or no folder at all, is refused.
 pub(crate) fn resolve_local_mint(
     data_dir: &Path,
     expected_chain_id: u64,
@@ -158,8 +159,11 @@ pub(crate) fn resolve_local_mint(
         let listing = load_runtime_custody_listing(data_dir, Digest32::new(digest))
             .map_err(|_| PublicWebViewerError::Backend)?
             .ok_or(PublicWebViewerError::NotFound)?;
-        if listing.package.token_uri != metadata_uri {
-            tracing::debug!("public viewer: metadata_uri differs from the listing token URI");
+        // The chain and the marketplace name the folder's `metadata.json`;
+        // a listing may store the folder itself. Both name one folder CID.
+        let listed = token_uri_folder_cid(&listing.package.token_uri);
+        if listed.is_none() || listed != token_uri_folder_cid(metadata_uri) {
+            tracing::debug!("public viewer: metadata_uri names another folder than the listing");
             return Err(PublicWebViewerError::Forbidden);
         }
     }
@@ -368,14 +372,61 @@ mod tests {
             ),
             Ok(mint_hex.clone())
         );
-        assert_eq!(
-            resolve_local_mint(&data_dir, 8453, &asset(ledger, "1", Some(uri))),
-            Ok(mint_hex)
-        );
-        assert_eq!(
-            resolve_local_mint(&data_dir, 8453, &asset(ledger, "1", Some("ipfs://another"))),
-            Err(PublicWebViewerError::Forbidden)
-        );
+        // The fixture stores `ipfs://<cid>/metadata.json`. The chain and the
+        // marketplace may name the file or the folder; both are one item.
+        let cid = record.package.metadata_cid.clone();
+        assert_eq!(uri, format!("ipfs://{cid}/metadata.json"));
+        let other_cid = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+        let refused = [
+            format!("ipfs://{other_cid}"),
+            format!("ipfs://{other_cid}/metadata.json"),
+            "ipfs://another".to_string(),
+            format!("https://ipfs.io/ipfs/{cid}/metadata.json"),
+        ];
+        let check = |token_id: &str, mint_hex: &str| {
+            for named in [
+                format!("ipfs://{cid}"),
+                format!("ipfs://{cid}/metadata.json"),
+            ] {
+                assert_eq!(
+                    resolve_local_mint(&data_dir, 8453, &asset(ledger, token_id, Some(&named))),
+                    Ok(mint_hex.to_string()),
+                    "{named}"
+                );
+            }
+            for named in &refused {
+                assert_eq!(
+                    resolve_local_mint(&data_dir, 8453, &asset(ledger, token_id, Some(named))),
+                    Err(PublicWebViewerError::Forbidden),
+                    "{named}"
+                );
+            }
+        };
+        check("1", &mint_hex);
+
+        // A listing that stores the folder itself, as Home 4's do.
+        let folder_mint = Digest32::new([0x05; 32]);
+        let mut folder =
+            crate::protected_content_runtime::tests::runtime_custody_listing_record_for_test(
+                folder_mint,
+                "person:local:creator",
+                "Film",
+                1,
+            );
+        folder.package.token_id = "0x3".to_string();
+        folder.package.token_uri = format!("ipfs://{cid}");
+        if let crate::protected_content_runtime::RuntimeCustodyListingOrigin::LocalCreator {
+            package_sha256,
+            ..
+        } = &mut folder.origin
+        {
+            *package_sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                serde_json::to_vec(&folder.package).unwrap(),
+            ));
+        }
+        crate::protected_content_runtime::persist_runtime_custody_listing(&data_dir, &folder)
+            .unwrap();
+        check("3", &hex::encode(folder_mint.as_bytes()));
         for (chain_id, ledger, token_id) in [
             (8453, ledger, "2"),
             (8453, "0x0000000000000000000000000000000000000023", "1"),

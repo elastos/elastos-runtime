@@ -102,7 +102,7 @@ mod gateway_marketplace_buy;
 #[path = "gateway_marketplace_directory.rs"]
 mod gateway_marketplace_directory;
 #[path = "gateway_marketplace_listing.rs"]
-mod gateway_marketplace_listing;
+pub(crate) mod gateway_marketplace_listing;
 #[path = "gateway_model_remote.rs"]
 mod gateway_model_remote;
 #[path = "gateway_model_service.rs"]
