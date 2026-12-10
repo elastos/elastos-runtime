@@ -127,6 +127,7 @@ impl std::ops::Deref for Gossip {
 enum LocalActorMessage {
     HandleConnection(Connection),
     Shutdown { reply: oneshot::Sender<()> },
+    Stop { reply: oneshot::Sender<()> },
 }
 
 #[allow(missing_docs)]
@@ -154,6 +155,8 @@ pub(crate) struct Inner {
     _actor_handle: AbortOnDropHandle<()>,
     max_message_size: usize,
     metrics: Arc<Metrics>,
+    address_lookup: GossipAddressLookup,
+    no_disconnect: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ProtocolHandler for Gossip {
@@ -246,6 +249,17 @@ impl Builder {
     /// This has to run inside a tokio runtime. The actor stops when you drop the last clone of
     /// the returned [`Gossip`].
     pub fn spawn(self, endpoint: Endpoint) -> Gossip {
+        self.spawn_inner(endpoint, true)
+    }
+
+    /// Spawn a gossip actor without registering its address lookup on `endpoint` yet.
+    ///
+    /// Call [`Gossip::adopt_address_lookup_from`] once the actor is committed.
+    pub fn spawn_detached(self, endpoint: Endpoint) -> Gossip {
+        self.spawn_inner(endpoint, false)
+    }
+
+    fn spawn_inner(self, endpoint: Endpoint, attach_lookup: bool) -> Gossip {
         let metrics = Arc::new(Metrics::default());
         let address_lookup = GossipAddressLookup::with_filter(self.received_addr_filter);
 
@@ -254,20 +268,24 @@ impl Builder {
         // so it's fine if we only add our `GossipAddressLookup` for the non-closed
         // case. The alternative would be to return a `Result` from `spawn`,
         // but as long as this is the only direct error case, it seem unwarranted.
-        if let Ok(endpoint_addr_lookup) = endpoint.address_lookup().as_ref() {
-            endpoint_addr_lookup.add(address_lookup.clone());
+        if attach_lookup {
+            if let Ok(endpoint_addr_lookup) = endpoint.address_lookup().as_ref() {
+                endpoint_addr_lookup.add(address_lookup.registered());
+            }
         }
         let (mut actor, rpc_tx, local_tx) = Actor::new(
             endpoint,
             self.config,
             metrics.clone(),
             self.alpn,
-            address_lookup,
+            address_lookup.clone(),
         );
         actor.send_queue_size =
             queue::queue_size(self.send_queue.size, actor.state.max_message_size());
         let me = actor.endpoint.id().fmt_short();
         let max_message_size = actor.state.max_message_size();
+
+        let no_disconnect = actor.no_disconnect.clone();
 
         let actor_handle = task::spawn(actor.run().instrument(error_span!("gossip", %me)));
 
@@ -280,6 +298,8 @@ impl Builder {
                 _actor_handle: AbortOnDropHandle::new(actor_handle),
                 max_message_size,
                 metrics,
+                address_lookup,
+                no_disconnect,
             }
             .into(),
         }
@@ -370,6 +390,15 @@ impl Gossip {
         self.inner.max_message_size
     }
 
+    /// Atomically swaps `staged`'s address lookup state into the live lookup slot
+    /// registered on this gossip instance's endpoint, without removing or clearing
+    /// any registered endpoint address lookup services.
+    pub fn adopt_address_lookup_from(&self, staged: &Gossip) {
+        self.inner
+            .address_lookup
+            .adopt_from(&staged.inner.address_lookup);
+    }
+
     /// Handle an incoming [`Connection`].
     ///
     /// The connection should be an accepted, server-side connection.
@@ -395,6 +424,27 @@ impl Gossip {
         let shutdown = LocalActorMessage::Shutdown { reply };
         // The actor is gone or about to go, which is what the caller asks for.
         if self.inner.local_tx.send(shutdown).await.is_ok() {
+            reply_rx.await.ok();
+        }
+        Ok(())
+    }
+
+    /// Marks this gossip instance so any topic closure on stop suppresses `Disconnect`.
+    pub fn disable_disconnect_on_stop(&self) {
+        self.inner
+            .no_disconnect
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Stops the gossip actor immediately without sending `Disconnect` messages.
+    ///
+    /// Used when locally replacing the actor under the same endpoint identity so
+    /// a late `Disconnect` cannot remove the replacement actor's rejoined peers.
+    pub async fn stop_without_disconnect(&self) -> Result<(), Error> {
+        self.disable_disconnect_on_stop();
+        let (reply, reply_rx) = oneshot::channel();
+        let stop = LocalActorMessage::Stop { reply };
+        if self.inner.local_tx.send(stop).await.is_ok() {
             reply_rx.await.ok();
         }
         Ok(())
@@ -447,6 +497,10 @@ struct Actor {
     scratch_touched_peers: Vec<EndpointId>,
     /// Scratch buffer for use in [`Self::handle_proto_event`].
     scratch_aborted_peers: Vec<EndpointId>,
+    /// Reply channel held until [`Self::run`] drops all connection state.
+    stop_reply: Option<oneshot::Sender<()>>,
+    /// Suppresses `ProtoCommand::Quit` (`Disconnect`) when stopping in favor of a replacement actor.
+    no_disconnect: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Actor {
@@ -499,6 +553,8 @@ impl Actor {
             follow_ups: Default::default(),
             scratch_touched_peers: Vec::new(),
             scratch_aborted_peers: Vec::new(),
+            stop_reply: None,
+            no_disconnect: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         (actor, rpc_tx, local_tx)
@@ -508,8 +564,17 @@ impl Actor {
         let mut addr_update_stream = self.setup();
 
         let mut i = 0;
-        while self.event_loop(&mut addr_update_stream, i).await {
+        while self.stop_reply.is_none() && self.event_loop(&mut addr_update_stream, i).await {
             i += 1;
+        }
+        let stop_reply = self.stop_reply.take();
+        drop(addr_update_stream);
+        self.dialer.shutdown().await;
+        self.connection_tasks.shutdown().await;
+        self.topic_event_forwarders.shutdown().await;
+        drop(self);
+        if let Some(reply) = stop_reply {
+            let _ = reply.send(());
         }
     }
 
@@ -521,7 +586,12 @@ impl Actor {
                 self.quit_queue.extend(self.topics.keys().copied());
                 self.process_quit_queue();
                 debug!("all topics quit, stop gossip actor");
-                reply.send(()).ok();
+                self.stop_reply = Some(reply);
+                false
+            }
+            Some(LocalActorMessage::Stop { reply }) => {
+                debug!("stopping gossip actor without leaving topics");
+                self.stop_reply = Some(reply);
                 false
             }
             Some(LocalActorMessage::HandleConnection(conn)) => {
@@ -808,6 +878,7 @@ impl Actor {
                 let TopicState {
                     event_sender,
                     command_receiver_count,
+                    ..
                 } = self.topics.entry(topic_id).or_default();
                 let mut sender_dead = false;
                 for neighbor in self.state.neighbors(&topic_id) {
@@ -842,6 +913,27 @@ impl Actor {
                 let max_content = proto::topic::max_content_size(max_message_size);
                 msg.tx.send(max_content).await.ok();
             }
+            RpcMessage::WaitTopicLeft(msg) => {
+                let topic_id = msg.inner.topic_id;
+                if let Some(state) = self.topics.get_mut(&topic_id) {
+                    if !state.still_needed() {
+                        self.quit_queue.push_back(topic_id);
+                        self.process_quit_queue();
+                    }
+                }
+                if let Some(state) = self.topics.get_mut(&topic_id) {
+                    state.leave_waiters.retain(|w| !w.is_closed());
+                    match oneshot::Sender::try_from(msg.tx) {
+                        Ok(tx) => state.leave_waiters.push(tx),
+                        Err(remote_tx) => {
+                            tracing::debug!(%topic_id, "ignoring remote WaitTopicLeft request on active topic");
+                            drop(remote_tx);
+                        }
+                    }
+                } else {
+                    msg.tx.send(()).await.ok();
+                }
+            }
         }
     }
 
@@ -852,11 +944,26 @@ impl Actor {
 
     fn process_quit_queue(&mut self) {
         while let Some(topic_id) = self.quit_queue.pop_front() {
+            if self
+                .no_disconnect
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                if let Some(state) = self.topics.remove(&topic_id) {
+                    for waiter in state.leave_waiters {
+                        let _ = waiter.send(());
+                    }
+                    tracing::debug!(%topic_id, "actor stopping for replacement; skipping quit Disconnect");
+                }
+                continue;
+            }
             self.handle_in_event_inner(
                 InEvent::Command(topic_id, ProtoCommand::Quit),
                 Instant::now(),
             );
-            if self.topics.remove(&topic_id).is_some() {
+            if let Some(state) = self.topics.remove(&topic_id) {
+                for waiter in state.leave_waiters {
+                    let _ = waiter.send(());
+                }
                 tracing::debug!(%topic_id, "publishers and subscribers gone; unsubscribing");
             }
         }
@@ -1181,6 +1288,7 @@ struct TopicState {
     ///
     /// A receiver remains counted until the actor processes its end.
     command_receiver_count: usize,
+    leave_waiters: Vec<oneshot::Sender<()>>,
 }
 
 impl Default for TopicState {
@@ -1189,6 +1297,7 @@ impl Default for TopicState {
         Self {
             command_receiver_count: 0,
             event_sender,
+            leave_waiters: Vec::new(),
         }
     }
 }
@@ -1577,6 +1686,12 @@ impl Dialer {
         self.pending_dials.contains(&endpoint)
     }
 
+    /// Cancels all in-flight dial tasks and clears pending dial tracking.
+    async fn shutdown(&mut self) {
+        self.pending.shutdown().await;
+        self.pending_dials.clear();
+    }
+
     /// Waits for the next dial operation to complete.
     async fn next_conn(
         &mut self,
@@ -1705,12 +1820,18 @@ pub(crate) mod tests {
             endpoint
                 .address_lookup()
                 .expect("endpoint is not closed")
-                .add(address_lookup.clone());
+                .add(address_lookup.registered());
 
-            let (actor, to_actor_tx, conn_tx) =
-                Actor::new(endpoint, config, metrics.clone(), None, address_lookup);
+            let (actor, to_actor_tx, conn_tx) = Actor::new(
+                endpoint,
+                config,
+                metrics.clone(),
+                None,
+                address_lookup.clone(),
+            );
             let max_message_size = actor.state.max_message_size();
 
+            let no_disconnect = actor.no_disconnect.clone();
             let _actor_handle = AbortOnDropHandle::new(task::spawn(n0_future::future::pending()));
             let gossip = Self {
                 inner: Inner {
@@ -1719,6 +1840,8 @@ pub(crate) mod tests {
                     _actor_handle,
                     max_message_size,
                     metrics,
+                    address_lookup,
+                    no_disconnect,
                 }
                 .into(),
             };
@@ -5700,7 +5823,17 @@ pub(crate) mod tests {
                 !actor.event_loop(&mut addresses, 0).await,
                 "round {round}: the actor did not stop"
             );
-            reply_rx.try_recv().std_context("no shutdown reply")?;
+            assert!(
+                actor.stop_reply.is_some(),
+                "round {round}: shutdown reply must wait for actor teardown"
+            );
+            drop(addresses);
+            let run_task = task::spawn(actor.run());
+            timeout(Duration::from_secs(2), reply_rx)
+                .await
+                .std_context("shutdown timeout")?
+                .std_context("no shutdown reply")?;
+            run_task.await.std_context("actor run task")?;
         }
         Ok(())
     }
