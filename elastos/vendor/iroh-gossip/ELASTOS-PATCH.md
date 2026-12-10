@@ -6,7 +6,9 @@ Licences and packaged sources are preserved.
 
 The standalone lock file uses `url` 2.5.9 and `form_urlencoded` 1.2.3 to address
 RUSTSEC-2026-0592. Its `data-encoding-macro-internal` dependency now resolves to
-`syn` 2.0.119. The vendor provenance records these dependency changes.
+`syn` 2.0.119. It also uses `serde_json` 1.0.157 to address
+RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659. The vendor
+provenance records these dependency changes.
 
 The library emits only an `rlib`. Runtime and capsule workspaces share a build
 directory with different profiles; Cargo's combined `rlib` and `cdylib` outputs

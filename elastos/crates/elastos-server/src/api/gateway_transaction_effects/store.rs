@@ -282,20 +282,9 @@ impl RuntimeTransactionEffectStore {
         if self.effects.len() < MAX_TRANSACTION_EFFECTS {
             return Ok(());
         }
-        let Some((index, _)) = self
-            .effects
-            .iter()
-            .enumerate()
-            .filter(|(_, effect)| {
-                effect.state == TransactionEffectState::Complete
-                    || effect.finalized_creator_revert
-                    || effect.stale_nonce_retired
-            })
-            .min_by_key(|(_, effect)| effect.updated_at)
-        else {
+        if !evict_oldest_reclaimable(&mut self.effects) {
             anyhow::bail!("transaction effect capacity is full");
-        };
-        self.effects.remove(index);
+        }
         Ok(())
     }
 
@@ -318,6 +307,12 @@ impl RuntimeTransactionEffectStore {
 }
 
 impl RuntimeTransactionEffect {
+    pub(super) fn is_reclaimable(&self) -> bool {
+        self.state == TransactionEffectState::Complete
+            || self.finalized_creator_revert
+            || self.stale_nonce_retired
+    }
+
     /// Nothing durable came of this effect yet: nothing was signed, sent or
     /// mined. Past this, asking again could put a second transaction on chain
     /// for one intent, and forgetting the attempt could lose track of one.
@@ -565,12 +560,15 @@ impl RuntimeTransactionEffect {
             if replacement.get("schema").and_then(Value::as_str)
                 != Some(EXTERNAL_FEE_REPLACEMENT_SCHEMA)
                 || replacement.get("network").and_then(Value::as_str) != Some(self.network.as_str())
-                || replacement.get("original_hash").and_then(Value::as_str) != Some(original_hash)
+                || !replacement
+                    .get("original_hash")
+                    .and_then(Value::as_str)
+                    .is_some_and(|hash| hash.eq_ignore_ascii_case(original_hash))
                 || replacement_hash.eq_ignore_ascii_case(original_hash)
-                || replacement
+                || !replacement
                     .pointer("/receipt/transactionHash")
                     .and_then(Value::as_str)
-                    != Some(replacement_hash)
+                    .is_some_and(|hash| hash.eq_ignore_ascii_case(replacement_hash))
                 || replacement
                     .pointer("/receipt/status")
                     .and_then(Value::as_str)
@@ -883,7 +881,7 @@ pub(super) fn transaction_effect_read_error(err: anyhow::Error) -> (StatusCode, 
     )
 }
 
-fn merge_transaction_effect_stores(
+pub(super) fn merge_transaction_effect_stores(
     principal_id: &str,
     v2: RuntimeTransactionEffectStore,
     v1: RuntimeTransactionEffectStore,
@@ -908,9 +906,10 @@ fn merge_transaction_effect_stores(
             merged.push(legacy);
         }
     }
-    if merged.len() > MAX_TRANSACTION_EFFECTS {
-        merged.sort_by_key(|effect| std::cmp::Reverse(effect.updated_at));
-        merged.truncate(MAX_TRANSACTION_EFFECTS);
+    while merged.len() > MAX_TRANSACTION_EFFECTS {
+        if !evict_oldest_reclaimable(&mut merged) {
+            anyhow::bail!("transaction effect store exceeds its bounded capacity");
+        }
     }
     let store = RuntimeTransactionEffectStore {
         schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
@@ -919,6 +918,19 @@ fn merge_transaction_effect_stores(
     };
     store.validate(principal_id)?;
     Ok(store)
+}
+
+fn evict_oldest_reclaimable(effects: &mut Vec<RuntimeTransactionEffect>) -> bool {
+    let Some((index, _)) = effects
+        .iter()
+        .enumerate()
+        .filter(|(_, effect)| effect.is_reclaimable())
+        .min_by_key(|(_, effect)| effect.updated_at)
+    else {
+        return false;
+    };
+    effects.remove(index);
+    true
 }
 
 fn read_v2_transaction_effect_store(

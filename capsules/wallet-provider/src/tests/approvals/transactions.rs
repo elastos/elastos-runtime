@@ -1436,6 +1436,107 @@ fn managed_bitcoin_account_is_refused_for_an_evm_transaction() {
     assert!(provider.store.approval_requests.is_empty());
 }
 
+#[test]
+fn validate_chain_outcome_accepts_mixed_case_observation_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal_id = "person:local:alice";
+    let (account_id, address) = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::CreateManagedAccount {
+            chain_namespace: "eip155:20".into(),
+            label: None,
+            create_new: false,
+        },
+    ) {
+        Response::Ok { data: Some(data) } => (
+            data["account"]["account_id"].as_str().unwrap().to_string(),
+            data["account"]["address"].as_str().unwrap().to_string(),
+        ),
+        other => panic!("expected managed account, got {other:?}"),
+    };
+    let mut payload = transaction_intent_payload(&address);
+    payload["network"] = json!({ "id": "esc-mainnet" });
+    let request_id = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "system",
+        WalletProviderOperationV2::RequestApproval {
+            account_id: account_id.clone(),
+            chain_namespace: "eip155:20".into(),
+            intent: "transaction_intent".into(),
+            resource: "elastos://chain/esc-mainnet/broadcast_transaction".into(),
+            reason: "Send EVM transaction".into(),
+            payload,
+            expires_at: now_ts().saturating_add(APPROVAL_REQUEST_TTL_SECS),
+        },
+    ) {
+        Response::Ok { data: Some(data) } => data["approval_request"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        other => panic!("expected transaction approval request, got {other:?}"),
+    };
+    let (signed_transaction, transaction_hash) = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "system",
+        WalletProviderOperationV2::ApproveAndSignManaged {
+            request_id: request_id.clone(),
+            reason: "Approved transaction".into(),
+        },
+    ) {
+        Response::Ok { data: Some(data) } => (
+            data["signed_transaction"].as_str().unwrap().to_string(),
+            data["approval_request"]["signed_result"]["transaction_hash"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        ),
+        other => panic!("expected managed transaction signature, got {other:?}"),
+    };
+    let upper_hash = format!(
+        "0x{}",
+        transaction_hash
+            .trim_start_matches("0x")
+            .to_ascii_uppercase()
+    );
+    let signed_bytes = hex::decode(signed_transaction.trim_start_matches("0x")).unwrap();
+    let outcome = ValidatedChainOutcomeV1 {
+        schema: elastos_wallet_contract::VALIDATED_CHAIN_OUTCOME_SCHEMA.to_string(),
+        approval_request_id: request_id.clone(),
+        account_id,
+        chain_namespace: "eip155:20".into(),
+        network: elastos_wallet_contract::PublicNetwork::new("esc-mainnet").unwrap(),
+        binding: ValidatedChainOutcomeBindingV1::ManagedSigned {
+            signed_transaction_sha256: format!(
+                "sha256:{}",
+                hex::encode(sha2::Sha256::digest(signed_bytes))
+            ),
+        },
+        transaction_hash: upper_hash.clone(),
+        chain_observation: json!({
+            "schema": "elastos.chain.broadcast_receipt/v1",
+            "network": "esc-mainnet",
+            "transaction_hash": upper_hash,
+            "receipt": { "transactionHash": upper_hash },
+            "transaction": { "hash": upper_hash },
+        }),
+        confirmed_at: now_ts(),
+    };
+    match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "system",
+        WalletProviderOperationV2::AttachValidatedChainOutcome { outcome },
+    ) {
+        Response::Ok { .. } => {}
+        other => panic!("expected mixed-case chain outcome to attach, got {other:?}"),
+    }
+}
+
 /// The `v` field of a signed legacy transaction: the seventh RLP list item.
 fn legacy_transaction_v(signed_transaction: &str) -> u64 {
     let bytes = hex::decode(signed_transaction.trim_start_matches("0x")).unwrap();

@@ -224,7 +224,12 @@ def referenced_inputs(root, source, folder, files, directories):
     else:
         single = r"'((?:\\[^\r\n]|[^'\\\r\n])*)'"
         literals = [double or single for double, single in re.findall(quoted + "|" + single, text)]
-    literals += re.findall(r"\bscripts/[\w./-]+", text)
+    comment_prefix = "//" if source.suffix in {".rs", ".js", ".mjs"} else "#"
+    non_comment = "\n".join(
+        line for line in text.splitlines()
+        if not line.lstrip().startswith(comment_prefix)
+    )
+    literals += re.findall(r"\bscripts/[\w./-]+", non_comment)
     if source.suffix == ".sh":
         # Shell helpers often join a computed script directory with a literal
         # suffix, for example $(dirname "${BASH_SOURCE[0]}")/helper.py.
@@ -237,6 +242,8 @@ def referenced_inputs(root, source, folder, files, directories):
         if literal.startswith("/../"):
             literal = literal.lstrip("/")  # concat!(env!("CARGO_MANIFEST_DIR"), "/../../../...")
         if Path(literal).is_absolute() or "$" in literal or "{" in literal:
+            continue
+        if all(part in {"", ".", ".."} for part in literal.split("/")):
             continue
         if source.suffix == ".rs" and "/" not in literal and Path(literal).suffix in {".sh", ".py", ".mjs", ".js"}:
             # Chained joins can split the repository scripts directory from
@@ -587,16 +594,129 @@ def refuse_large_files(root):
                         "remove them from the commits that add them): " + ", ".join(sorted(set(large))[:5]))
 
 
+def is_non_behaviour_path(path):
+    """True only when a changed path cannot alter JS/UI/browser/script behaviour directly."""
+    if not path or product_input(path):
+        return False
+    parts = Path(path).parts
+    if {"templates", "fixtures", "scripts", "tools", ".github", ".githooks", "browser"}.intersection(parts):
+        return False
+    if path.startswith(("elastos/esp/", "elastos/wit/", "elastos/config/")):
+        return False
+    if path in {"rust-toolchain.toml", ".cargo/config.toml"}:
+        return False
+    if path.startswith("elastos/vendor/"):
+        return True
+    name = Path(path).name
+    return name in {"Cargo.toml", "Cargo.lock"} or Path(path).suffix in {".rs", ".txt"}
+
+
+_JS_REL_IMPORT_RE = re.compile(
+    r"""(?:from\s*|import\s*\(\s*|require\s*\(\s*)["'](\.[^"']+\.m?js)["']"""
+)
+_JS_REPO_IMPORT_RE = re.compile(r"""["']((?:scripts|capsules)/[^"']+\.m?js)["']""")
+
+
+def _js_import_closure(root, entry_file, memo):
+    root_resolved = root.resolve()
+    entry_resolved = entry_file.resolve()
+    cached = memo.get(entry_resolved)
+    if cached is not None:
+        return cached
+    closure = []
+    seen = set()
+    stack = [entry_resolved]
+    while stack:
+        current = stack.pop()
+        if current in seen or not current.is_file():
+            continue
+        seen.add(current)
+        closure.append(current)
+        text = current.read_text(errors="replace")
+        for match in _JS_REL_IMPORT_RE.finditer(text):
+            candidate = (current.parent / match.group(1)).resolve()
+            if candidate.is_relative_to(root_resolved) and candidate.is_file() and candidate not in seen:
+                stack.append(candidate)
+        for match in _JS_REPO_IMPORT_RE.finditer(text):
+            candidate = (root_resolved / match.group(1)).resolve()
+            if candidate.is_relative_to(root_resolved) and candidate.is_file() and candidate not in seen:
+                stack.append(candidate)
+    memo[entry_resolved] = closure
+    return closure
+
+
+def behaviour_scope(root, paths):
+    """Conservatively narrow local test-behaviour.sh on pure Rust/doc/lock diffs.
+
+    GitHub Actions still runs the full 4-shard matrix on every PR. Any JS/UI,
+    script, template, config, or uncertain change runs the full local suite.
+    """
+    if os.environ.get("ELASTOS_PREPUSH_FULL_BEHAVIOUR") == "1" or os.environ.get("CI") or not paths:
+        return ("full", [])
+    if not all(is_non_behaviour_path(path) for path in paths):
+        return ("full", [])
+    script = root / "scripts/test-behaviour.sh"
+    if not script.is_file() or "--list" not in script.read_text(errors="replace"):
+        return ("full", [])
+    list_env = os.environ.copy()
+    for name in GIT_LOCAL_ENV_VARS:
+        list_env.pop(name, None)
+    listed = subprocess.run(
+        ["./scripts/test-behaviour.sh", "--list"],
+        cwd=root, env=list_env, capture_output=True, text=True,
+    )
+    if listed.returncode != 0:
+        return ("full", [])
+    candidates = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    if not candidates:
+        return ("full", [])
+    tracked = {root / path for path in paths_from_git(root, "ls-files", "-z")}
+    changed = {root / path for path in paths}
+    tracked |= changed
+    directories = {
+        parent for path in tracked for parent in path.parents
+        if parent.is_relative_to(root) and len(parent.relative_to(root).parts) >= 2
+    }
+    matched = []
+    generic_names = {"lib.rs", "main.rs", "mod.rs", "tests.rs", "Cargo.toml"}
+    specific_names = {Path(path).name for path in paths if Path(path).name not in generic_names}
+    closure_memo = {}
+    for rel in candidates:
+        bf = root / rel
+        if not bf.is_file():
+            return ("full", [])
+        for member in _js_import_closure(root, bf, closure_memo):
+            refs = referenced_inputs(root, member, member.parent, tracked, directories)
+            if refs.intersection(changed):
+                matched.append(rel)
+                break
+            text = member.read_text(errors="replace")
+            if any(path in text for path in paths) or any(name in text for name in specific_names):
+                matched.append(rel)
+                break
+    if matched:
+        return ("subset", sorted(set(matched)))
+    return ("skip", [])
+
+
 def gates(root, paths, lease):
     refuse_large_files(root)
     run(["git", "diff", "--check", "origin/develop...HEAD"], root)
     # Run the fast source-gate proofs before the multi-minute behaviour suite.
     run(["./scripts/test-source-gate.sh"], root)
     # Fail fast on the first broken behaviour file locally unless caller sets ELASTOS_TEST_BAIL=0.
-    behaviour = ["./scripts/test-behaviour.sh"]
-    if os.environ.get("ELASTOS_TEST_BAIL") != "0":
-        behaviour.append("--bail")
-    run(behaviour, root)
+    bail_enabled = os.environ.get("ELASTOS_TEST_BAIL") != "0"
+    mode, files = behaviour_scope(root, paths)
+    if mode == "skip":
+        print("behaviour-scope=skipped reason=rust-or-doc-only-no-referencing-behaviour-tests", flush=True)
+    else:
+        behaviour = ["./scripts/test-behaviour.sh"]
+        if bail_enabled:
+            behaviour.append("--bail")
+        if mode == "subset":
+            print("behaviour-scope=subset files=" + ",".join(files), flush=True)
+            behaviour.extend(["--", *files])
+        run(behaviour, root)
     workspaces = touched_workspaces(root, paths, lease)
     formats = {root / "elastos", root / "capsules/chain-provider", *workspaces}
     for workspace in sorted(formats):

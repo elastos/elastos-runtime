@@ -51,7 +51,7 @@ pub(super) fn validate_chain_outcome_target(
         {
             return Err("validated Chain outcome transaction hash mismatch".to_string());
         }
-    } else if signed_tx_hash != outcome.transaction_hash.as_str() {
+    } else if !signed_tx_hash.eq_ignore_ascii_case(&outcome.transaction_hash) {
         return Err("validated Chain outcome transaction hash mismatch".to_string());
     }
     if request
@@ -216,7 +216,7 @@ fn validate_chain_observation_binding(outcome: &ValidatedChainOutcomeV1) -> Resu
         .or_else(|| observation.get("hash"))
         .and_then(Value::as_str)
         .ok_or_else(|| "validated Chain observation is missing its transaction hash".to_string())?;
-    if outer_hash != outcome.transaction_hash {
+    if !outer_hash.eq_ignore_ascii_case(&outcome.transaction_hash) {
         return Err("validated Chain observation transaction hash mismatch".to_string());
     }
     if let Some(nested_hash) = observation
@@ -224,7 +224,7 @@ fn validate_chain_observation_binding(outcome: &ValidatedChainOutcomeV1) -> Resu
         .and_then(|receipt| receipt.get("transactionHash"))
         .and_then(Value::as_str)
     {
-        if nested_hash != outcome.transaction_hash {
+        if !nested_hash.eq_ignore_ascii_case(&outcome.transaction_hash) {
             return Err("validated Chain receipt payload hash mismatch".to_string());
         }
     }
@@ -233,7 +233,7 @@ fn validate_chain_observation_binding(outcome: &ValidatedChainOutcomeV1) -> Resu
         .and_then(|transaction| transaction.get("hash"))
         .and_then(Value::as_str)
     {
-        if nested_hash != outcome.transaction_hash {
+        if !nested_hash.eq_ignore_ascii_case(&outcome.transaction_hash) {
             return Err("validated Chain transaction payload hash mismatch".to_string());
         }
     }

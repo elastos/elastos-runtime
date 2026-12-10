@@ -50,22 +50,57 @@ fi
 
 shard=""
 list_only=0
+lanes_only=0
 case "${ELASTOS_TEST_BAIL:-}" in
   ""|0) bail="" ;;
   *) bail=1 ;;
 esac
+explicit_files=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --shard=*) shard="${1#--shard=}" ;;
     --list) list_only=1 ;;
+    --lanes) lanes_only=1 ;;
     --bail) bail=1 ;;
-    *)
-      echo "usage: $0 [inputs | [--list] [--bail] [--shard=K/N]]" >&2
+    --)
+      shift
+      while [ $# -gt 0 ]; do
+        explicit_files+=("$1")
+        shift
+      done
+      break
+      ;;
+    -*)
+      echo "usage: $0 [inputs | [--list] [--lanes] [--bail] [--shard=K/N] [-- FILE...]]" >&2
       exit 2
+      ;;
+    *)
+      explicit_files+=("$1")
       ;;
   esac
   shift
 done
+
+if [ "$lanes_only" = 1 ] && [ -n "$shard" ]; then
+  echo "cannot combine --lanes with --shard" >&2
+  exit 2
+fi
+if [ "$lanes_only" = 1 ] && [ "$list_only" = 1 ]; then
+  echo "cannot combine --lanes with --list" >&2
+  exit 2
+fi
+if [ "${#explicit_files[@]}" -gt 0 ]; then
+  if [ -n "$shard" ] || [ "$lanes_only" = 1 ]; then
+    echo "cannot combine explicit test files with --shard or --lanes" >&2
+    exit 2
+  fi
+  for file in "${explicit_files[@]}"; do
+    if [[ "$file" = /* ]] || [[ "$file" =~ (^|/)\.\.(/|$) ]] || [ ! -f "$file" ]; then
+      echo "invalid behaviour test file: $file" >&2
+      exit 2
+    fi
+  done
+fi
 
 all_files=(
   elastos/esp/projections.test.mjs
@@ -93,7 +128,9 @@ all_files=(
 )
 
 selected_files=()
-if [ -n "$shard" ]; then
+if [ "${#explicit_files[@]}" -gt 0 ]; then
+  selected_files=("${explicit_files[@]}")
+elif [ -n "$shard" ]; then
   if [[ ! "$shard" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
     echo "invalid --shard specification: $shard (expected K/N with 1 <= K <= N)" >&2
     exit 2
@@ -136,10 +173,285 @@ if [ "$list_only" = 1 ]; then
   exit 0
 fi
 
+RUNNER_SCRIPT="scripts/run-node-tests.mjs "
+
+run_behaviour_lanes() {
+  local mode="$1"
+  local bail_flag="$2"
+  shift 2
+  exec env ELASTOS_TEST_RUNNER_CMD="node ${RUNNER_SCRIPT}" python3 - "$mode" "$bail_flag" "$@" <<'PY'
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+mode = sys.argv[1]
+bail = sys.argv[2] == "1"
+files = sys.argv[3:]
+runner_cmd = shlex.split(os.environ.get("ELASTOS_TEST_RUNNER_CMD", "")) or ["node"]
+
+# Browser/smoke marker tokens: any matching test stays strictly serialized in
+# the single browser lane so two WebKit/Chromium instances never contend.
+BROWSER_TOKENS = (
+    "playwright",
+    "chromium",
+    "webkit",
+    "firefox",
+    "launchBrowser",
+    "withBrowserLaunchRecovery",
+    "BROWSER_OPERATOR_PLAYWRIGHT_CORE",
+    "ELASTOS_BROWSER_LAUNCH_LEDGER",
+    "browser-fixture",
+    "wallet-connection-browser-fixture",
+    "browser-operator-client",
+    "product-smoke-browser",
+    "createBrowserLaunchRun",
+)
+BROWSER_RE = re.compile("|".join(re.escape(token) for token in BROWSER_TOKENS))
+JS_REL_IMPORT_RE = re.compile(
+    r"""(?:from\s*|import\s*\(\s*|require\s*\(\s*)["'](\.[^"']+\.m?js)["']"""
+)
+JS_REPO_IMPORT_RE = re.compile(r"""["']((?:scripts|capsules)/[^"']+\.m?js)["']""")
+ROOT_REAL = os.path.realpath(".")
+CLOSURE_CACHE = {}
+
+
+def js_closure(entry_path):
+    start = os.path.realpath(entry_path)
+    if start in CLOSURE_CACHE:
+        return CLOSURE_CACHE[start]
+    seen = set()
+    stack = [start]
+    out = []
+    while stack:
+        current = stack.pop()
+        if current in seen or not os.path.isfile(current):
+            continue
+        seen.add(current)
+        out.append(current)
+        with open(current, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        parent = os.path.dirname(current)
+        for rel in JS_REL_IMPORT_RE.findall(text):
+            cand = os.path.realpath(os.path.join(parent, rel))
+            if cand.startswith(ROOT_REAL + os.sep) and os.path.isfile(cand) and cand not in seen:
+                stack.append(cand)
+        for repo_rel in JS_REPO_IMPORT_RE.findall(text):
+            cand = os.path.realpath(os.path.join(ROOT_REAL, repo_rel))
+            if cand.startswith(ROOT_REAL + os.sep) and os.path.isfile(cand) and cand not in seen:
+                stack.append(cand)
+    CLOSURE_CACHE[start] = out
+    return out
+
+
+def is_browser_entry(entry_path):
+    for member in js_closure(entry_path):
+        if member.endswith("-smoke.mjs"):
+            return True
+        with open(member, "r", encoding="utf-8", errors="replace") as fh:
+            if BROWSER_RE.search(fh.read()):
+                return True
+    return False
+
+
+lanes = {"browser": [], "release-publish": [], "node": []}
+for path in files:
+    if path == "scripts/release-publish.test.mjs":
+        lanes["release-publish"].append(path)
+    elif path.endswith("-smoke.mjs") or is_browser_entry(path):
+        lanes["browser"].append(path)
+    else:
+        lanes["node"].append(path)
+
+if mode == "print":
+    print(json.dumps(lanes))
+    sys.exit(0)
+
+interrupted_sig = None
+
+
+def handle_signal(signum, _frame):
+    global interrupted_sig
+    if interrupted_sig is None:
+        interrupted_sig = signum
+
+
+for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(sig, handle_signal)
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def terminate_groups(active_map):
+    if not active_map:
+        return
+    entries = list(active_map.values())
+    for proc, _, _ in entries:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None and not group_alive(proc.pid) for proc, _, _ in entries):
+            break
+        time.sleep(0.05)
+    for proc, out_fp, err_fp in entries:
+        if proc.poll() is None or group_alive(proc.pid):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            kill_deadline = time.monotonic() + 1.0
+            while group_alive(proc.pid) and time.monotonic() < kill_deadline:
+                time.sleep(0.05)
+        for fp in (out_fp, err_fp):
+            try:
+                fp.close()
+            except OSError:
+                pass
+    active_map.clear()
+
+
+ordered_lanes = [name for name in ("browser", "release-publish", "node") if lanes[name]]
+with tempfile.TemporaryDirectory(prefix="behaviour-lanes-") as work_dir:
+    outer_ledger = os.environ.get("ELASTOS_BROWSER_LAUNCH_LEDGER")
+    if outer_ledger:
+        ledger_path = outer_ledger
+    else:
+        ledger_path = os.path.join(work_dir, "relaunches")
+        fd = os.open(ledger_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
+    child_env = os.environ.copy()
+    child_env["ELASTOS_BROWSER_LAUNCH_LEDGER"] = ledger_path
+
+    active = {}
+    logs = {}
+    failed_lanes = []
+
+    try:
+        counts = ", ".join(f"{name}={len(lanes[name])}" for name in ordered_lanes)
+        sys.stdout.write(f"[behaviour-lanes] starting {counts}\n")
+        sys.stdout.flush()
+        for name in ordered_lanes:
+            if interrupted_sig is not None:
+                break
+            out_path = os.path.join(work_dir, f"{name}.out")
+            err_path = os.path.join(work_dir, f"{name}.err")
+            logs[name] = (out_path, err_path)
+            out_fp = open(out_path, "w", encoding="utf-8")
+            err_fp = open(err_path, "w", encoding="utf-8")
+            cmd = list(runner_cmd)
+            if bail:
+                cmd.append("--bail")
+            cmd.extend(lanes[name])
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=out_fp,
+                    stderr=err_fp,
+                    env=child_env,
+                    start_new_session=True,
+                )
+            except BaseException:
+                out_fp.close()
+                err_fp.close()
+                raise
+            active[name] = (proc, out_fp, err_fp)
+
+        while interrupted_sig is None and active:
+            if bail and failed_lanes:
+                break
+            finished_any = False
+            for name in list(active):
+                proc, out_fp, err_fp = active[name]
+                rc = proc.poll()
+                if rc is None:
+                    continue
+                finished_any = True
+                active.pop(name)
+                if group_alive(proc.pid):
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                out_fp.close()
+                err_fp.close()
+                out_path, err_path = logs[name]
+                sys.stdout.write(f"=== behaviour lane: {name} (exit {rc}) ===\n")
+                with open(out_path, "r", encoding="utf-8", errors="replace") as fh:
+                    out_text = fh.read()
+                if out_text:
+                    sys.stdout.write(out_text)
+                    if not out_text.endswith("\n"):
+                        sys.stdout.write("\n")
+                sys.stdout.flush()
+                with open(err_path, "r", encoding="utf-8", errors="replace") as fh:
+                    err_text = fh.read()
+                if err_text:
+                    sys.stderr.write(err_text)
+                    if not err_text.endswith("\n"):
+                        sys.stderr.write("\n")
+                    sys.stderr.flush()
+                if rc != 0:
+                    failed_lanes.append((name, rc))
+            if not finished_any and active and not (bail and failed_lanes):
+                time.sleep(0.05)
+    finally:
+        terminate_groups(active)
+
+    if interrupted_sig is not None:
+        sys.exit(128 + interrupted_sig)
+
+    budget_ok = True
+    if not outer_ledger:
+        with open(ledger_path, "r", encoding="utf-8", errors="replace") as fh:
+            events = [line for line in fh.read().splitlines() if line.strip()]
+        relaunches = len(events)
+        budget_ok = relaunches <= 3
+        sys.stdout.write(
+            f"Browser launch summary: {relaunches} relaunch(es); limit 3; {'PASS' if budget_ok else 'FAIL'}\n"
+        )
+        sys.stdout.flush()
+
+    if failed_lanes or not budget_ok:
+        rc = failed_lanes[0][1] if failed_lanes else 1
+        sys.exit(rc if rc > 0 else 1)
+PY
+}
+
+if [ "$lanes_only" = 1 ]; then
+  run_behaviour_lanes print 0 "${selected_files[@]}"
+  exit 0
+fi
+
 if ! installed "$browser" playwright 1.60.0 || ! installed "$core" playwright-core 1.59.1; then
   echo "Browser test inputs are missing: run \`just test-behaviour-inputs\` first." >&2
   exit 1
 fi
 export NODE_PATH="${browser}/node_modules"
 export BROWSER_OPERATOR_PLAYWRIGHT_CORE="${core}/node_modules/playwright-core"
-exec node scripts/run-node-tests.mjs ${bail:+--bail} "${selected_files[@]}"
+
+if [ -n "$shard" ] || [ "${#explicit_files[@]}" -gt 0 ] || [ "${ELASTOS_BEHAVIOUR_LANES:-3}" = "1" ]; then
+  read -ra runner_cmd <<< "node ${RUNNER_SCRIPT}"
+  exec "${runner_cmd[@]}" ${bail:+--bail} "${selected_files[@]}"
+fi
+
+run_behaviour_lanes run "${bail:-0}" "${selected_files[@]}"

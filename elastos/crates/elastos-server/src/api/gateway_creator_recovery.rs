@@ -27,7 +27,12 @@ pub(in crate::api::gateway) async fn creator_recovery_status(
     };
     match super::super::auth_gateway::principal_root_recovery_status_for_context(&state, &context) {
         Ok(status) => Json(serde_json::json!({
-            "recovery_configured": status.recovery_configured
+            "recovery_configured": status.recovery_configured,
+            "creator_kit_coverage": crate::protected_content_runtime::creator_kit_coverage_status_async(
+                &state.data_dir,
+                &status.principal_id,
+                &status.localhost_root,
+            ).await,
         }))
         .into_response(),
         Err(err) => system_error_response(err),

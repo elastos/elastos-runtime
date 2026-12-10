@@ -226,6 +226,16 @@ fn read_creator_finality_watch_path(path: &Path) -> anyhow::Result<CreatorFinali
     Ok(watch)
 }
 
+pub(super) fn creator_finality_watch_principal(
+    data_dir: &Path,
+    mint_id: Digest32,
+) -> anyhow::Result<String> {
+    Ok(
+        read_creator_finality_watch_path(&creator_finality_watch_path(data_dir, mint_id))?
+            .principal_id,
+    )
+}
+
 /// Persist before binding the effect in the mint journal. `replace_existing`
 /// is true only while no journal effect exists, so a retry can replace a watch
 /// left before effect creation with its current launch authority.

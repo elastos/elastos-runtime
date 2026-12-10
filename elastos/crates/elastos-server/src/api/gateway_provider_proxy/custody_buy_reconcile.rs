@@ -51,7 +51,7 @@ pub(in crate::api::gateway) async fn confirm_recorded_purchase_stage(
             && receipt
                 .pointer("/receipt/transactionHash")
                 .and_then(Value::as_str)
-                == Some(confirmed.chain_transaction.as_str())
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&confirmed.chain_transaction))
         {
             return Ok(
                 crate::protected_content_runtime::RuntimeCustodyConfirmedPurchaseStage {

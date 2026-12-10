@@ -1,32 +1,52 @@
 use super::*;
 
-pub(super) fn runtime_custody_creator_price_base_units(
+/// Resolve `(token_address, decimals)` for a creator's chosen payment token.
+pub(super) fn resolve_runtime_custody_creator_pay_token(
     source: &ResolvedProtectedContentCreatorMintSource,
     chosen_pay_token: &str,
-    price: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, u8)> {
     let chosen = chosen_pay_token.trim();
-    let token = if chosen.is_empty() {
-        source.pay_tokens.first()
-    } else {
-        source
-            .pay_tokens
-            .iter()
-            .find(|token| token.address.eq_ignore_ascii_case(chosen))
-    };
-    let decimals = match token {
-        Some(token) => u32::from(token.decimals),
-        None if chosen.is_empty() => RUNTIME_CUSTODY_NATIVE_PAY_TOKEN_DECIMALS,
-        None => {
+    if chosen.is_empty() {
+        if source.pay_tokens.len() > 1 {
+            tracing::warn!(
+                offered = source.pay_tokens.len(),
+                "runtime custody creator mint: pay_token must be named when multiple pay tokens are offered"
+            );
+            return Err(creator_mint_unavailable_missing!()());
+        }
+        return Ok(source.pay_tokens.first().map_or_else(
+            || {
+                (
+                    "0x0000000000000000000000000000000000000000".to_string(),
+                    RUNTIME_CUSTODY_NATIVE_PAY_TOKEN_DECIMALS as u8,
+                )
+            },
+            |token| (token.address.clone(), token.decimals),
+        ));
+    }
+    source
+        .pay_tokens
+        .iter()
+        .find(|token| token.address.eq_ignore_ascii_case(chosen))
+        .map(|token| (token.address.clone(), token.decimals))
+        .ok_or_else(|| {
             tracing::warn!(
                 line = line!(),
                 pay_token = %chosen,
                 "runtime custody creator mint: pay token is not offered by this deployment"
             );
-            return Err(creator_mint_unavailable_missing!()());
-        }
-    };
-    native_amount_to_hex_quantity(price, decimals).map_err(|(_, message)| {
+            creator_mint_unavailable_missing!()()
+        })
+}
+
+/// The creator's price in the base units of the token they chose.
+pub(super) fn runtime_custody_creator_price_base_units(
+    source: &ResolvedProtectedContentCreatorMintSource,
+    chosen_pay_token: &str,
+    price: &str,
+) -> anyhow::Result<String> {
+    let (_, decimals) = resolve_runtime_custody_creator_pay_token(source, chosen_pay_token)?;
+    native_amount_to_hex_quantity(price, u32::from(decimals)).map_err(|(_, message)| {
         tracing::warn!(
             line = line!(),
             decimals,

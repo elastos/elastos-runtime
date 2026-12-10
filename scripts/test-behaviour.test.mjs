@@ -153,3 +153,232 @@ test("behaviour sharding rejects malformed or out-of-range shard arguments", () 
     assert.notEqual(result.status, 0, `expected failure for ${bad}`);
   }
 });
+
+test("behaviour lanes form an exact disjoint partition keeping browser tests serial", () => {
+  const full = spawnSync("bash", [script, "--list"], { encoding: "utf8", timeout: 10_000 });
+  assert.equal(full.status, 0, full.stderr);
+  const all = full.stdout.trim().split("\n").filter(Boolean);
+
+  const lanesResult = spawnSync("bash", [script, "--lanes"], { encoding: "utf8", timeout: 10_000 });
+  assert.equal(lanesResult.status, 0, lanesResult.stderr);
+  const lanes = JSON.parse(lanesResult.stdout);
+
+  assert.deepEqual(lanes["release-publish"], ["scripts/release-publish.test.mjs"]);
+  assert.ok(lanes.browser.length > 50, "expected browser lane to contain browser/smoke tests");
+  assert.ok(lanes.node.length > 20, "expected pure-node lane to contain non-browser tests");
+
+  const combined = [...lanes.browser, ...lanes["release-publish"], ...lanes.node];
+  assert.equal(new Set(combined).size, combined.length, "lanes must be disjoint");
+  assert.deepEqual([...combined].sort(), [...all].sort(), "lanes must equal full suite");
+
+  for (const runtimeBrowserTest of ["scripts/wallet-runtime-fix1.test.mjs", "scripts/wallet-runtime-lane.test.mjs"]) {
+    assert.ok(lanes.browser.includes(runtimeBrowserTest), `${runtimeBrowserTest} must stay in serial browser lane`);
+    assert.ok(!lanes.node.includes(runtimeBrowserTest), `${runtimeBrowserTest} must not leak into parallel node lane`);
+  }
+  for (const file of lanes.browser) {
+    if (!file.endsWith("-smoke.mjs")) {
+      continue;
+    }
+    assert.ok(lanes.browser.includes(file), `smoke ${file} must stay in serial browser lane`);
+  }
+  const collectImports = (entry, seen = new Set()) => {
+    const abs = new URL(`../${entry}`, import.meta.url).pathname;
+    if (seen.has(abs)) return [];
+    seen.add(abs);
+    const text = readFileSync(abs, "utf8");
+    const out = [{ path: entry, text }];
+    const dir = entry.includes("/") ? entry.slice(0, entry.lastIndexOf("/")) : ".";
+    for (const match of text.matchAll(/(?:from\s*|import\s*\(\s*|require\s*\(\s*)["'](\.[^"']+\.m?js)["']/g)) {
+      const target = new URL(match[1], `file://${new URL(`../${dir}/`, import.meta.url).pathname}`).pathname;
+      const rootDir = new URL("..", import.meta.url).pathname;
+      if (target.startsWith(rootDir)) {
+        try {
+          out.push(...collectImports(target.slice(rootDir.length), seen));
+        } catch {}
+      }
+    }
+    return out;
+  };
+  for (const file of lanes.node) {
+    assert.ok(!file.endsWith("-smoke.mjs"), `smoke ${file} leaked into node lane`);
+    for (const member of collectImports(file)) {
+      assert.doesNotMatch(member.text, /\b(playwright|chromium|webkit|firefox|launchBrowser)\b/, `${file} -> ${member.path}`);
+    }
+  }
+});
+
+test("behaviour explicit file mode rejects invalid combinations and paths", () => {
+  for (const args of [
+    ["--shard=1/4", "--", "scripts/test-behaviour.test.mjs"],
+    ["--lanes", "--", "scripts/test-behaviour.test.mjs"],
+    ["--", "../outside.mjs"],
+    ["--", "scripts/does-not-exist-test.mjs"],
+  ]) {
+    const result = spawnSync("bash", [script, ...args], { encoding: "utf8", timeout: 10_000 });
+    assert.notEqual(result.status, 0, `expected failure for ${args.join(" ")}`);
+  }
+  const subset = spawnSync("bash", [script, "--list", "--", "scripts/test-behaviour.test.mjs"], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(subset.status, 0, subset.stderr);
+  assert.deepEqual(subset.stdout.trim().split("\n"), ["scripts/test-behaviour.test.mjs"]);
+});
+
+test("behaviour lanes enforce the global limit-3 relaunch budget across lanes", t => {
+  const root = mkdtempSync(join(tmpdir(), "behaviour-lanes-budget-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const inputs = join(root, "inputs");
+  for (const [prefix, pkg, version] of [
+    ["browser", "playwright", "1.60.0"],
+    ["core", "playwright-core", "1.59.1"],
+  ]) {
+    const dir = join(inputs, prefix, "node_modules", pkg);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ version }));
+  }
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  writeFileSync(join(root, "scripts", "release-publish.test.mjs"), "// pure node\n");
+  writeFileSync(join(root, "scripts", "a.test.mjs"), "// pure node\n");
+  writeFileSync(join(root, "scripts", "b-smoke.mjs"), "// browser smoke\n");
+  writeFileSync(join(root, "scripts", "run-node-tests.mjs"), `
+    import { appendFileSync } from "node:fs";
+    const ledger = process.env.ELASTOS_BROWSER_LAUNCH_LEDGER;
+    const files = process.argv.slice(2).filter(arg => !arg.startsWith("-"));
+    if (files.some(f => f.includes("b-smoke"))) {
+      appendFileSync(ledger, "relaunch-1\\nrelaunch-2\\n");
+    } else if (files.some(f => f.includes("release-publish"))) {
+      appendFileSync(ledger, "relaunch-3\\nrelaunch-4\\n");
+    }
+  `);
+  const customScript = join(root, "scripts", "test-behaviour.sh");
+  const patched = readFileSync(script, "utf8")
+    .replace(
+      /all_files=\([\s\S]*?\n\)/,
+      "all_files=(scripts/a.test.mjs scripts/release-publish.test.mjs scripts/b-smoke.mjs)",
+    );
+  writeFileSync(customScript, patched, { mode: 0o755 });
+  const env = { ...process.env, BEHAVIOUR_INPUTS: inputs };
+  delete env.ELASTOS_BROWSER_LAUNCH_LEDGER;
+  delete env.ELASTOS_BEHAVIOUR_LANES;
+  const result = spawnSync("bash", [customScript], { cwd: root, env, encoding: "utf8", timeout: 10_000 });
+  assert.notEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Browser launch summary: 4 relaunch\(es\); limit 3; FAIL/);
+});
+
+test("behaviour lanes kill detached TERM-resistant descendants on SIGTERM to script PID", async t => {
+  const { spawn } = await import("node:child_process");
+  const root = mkdtempSync(join(tmpdir(), "behaviour-lanes-sigterm-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const inputs = join(root, "inputs");
+  for (const [prefix, pkg, version] of [["browser", "playwright", "1.60.0"], ["core", "playwright-core", "1.59.1"]]) {
+    const dir = join(inputs, prefix, "node_modules", pkg);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ version }));
+  }
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  const pidFile = join(root, "descendant.pid");
+  writeFileSync(join(root, "scripts", "a.test.mjs"), "// pure node\n");
+  writeFileSync(join(root, "scripts", "run-node-tests.mjs"), `
+    import { writeFileSync } from "node:fs";
+    import { spawn } from "node:child_process";
+    const child = spawn(process.execPath, ["-e", 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'], { stdio: "ignore" });
+    writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    setInterval(() => {}, 1000);
+  `);
+  const customScript = join(root, "scripts", "test-behaviour.sh");
+  writeFileSync(
+    customScript,
+    readFileSync(script, "utf8").replace(/all_files=\([\s\S]*?\n\)/, "all_files=(scripts/a.test.mjs)"),
+    { mode: 0o755 },
+  );
+  const env = { ...process.env, BEHAVIOUR_INPUTS: inputs };
+  delete env.ELASTOS_BROWSER_LAUNCH_LEDGER;
+  delete env.ELASTOS_BEHAVIOUR_LANES;
+  const proc = spawn("bash", [customScript], { cwd: root, env, stdio: "ignore" });
+  const deadline = Date.now() + 8000;
+  let childPid = null;
+  while (Date.now() < deadline) {
+    try {
+      const raw = readFileSync(pidFile, "utf8").trim();
+      if (raw) {
+        childPid = Number(raw);
+        break;
+      }
+    } catch {}
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.ok(childPid > 0, "descendant process must start");
+  process.kill(proc.pid, "SIGTERM");
+  const code = await new Promise(resolve => proc.once("exit", status => resolve(status)));
+  assert.notEqual(code, 0);
+  assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" }, "detached descendant must be dead");
+});
+
+test("source-gate release preserves stdout/stderr, drains peers on failure, and reaps SIGTERM descendants", async t => {
+  const { spawn } = await import("node:child_process");
+  const sourceGateScript = fileURLToPath(new URL("./test-source-gate.sh", import.meta.url));
+  const raw = readFileSync(sourceGateScript, "utf8");
+  const fnStart = raw.indexOf("run_parallel_release()");
+  const fnEnd = raw.indexOf("\nrelease()", fnStart);
+  const runParallelFn = raw.slice(fnStart, fnEnd);
+
+  const root = mkdtempSync(join(tmpdir(), "source-gate-drain-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const peerMarker = join(root, "peer-cleanup.done");
+  writeFileSync(join(root, "job0.mjs"), 'console.log("job0-out"); console.error("job0-err");\n');
+  writeFileSync(join(root, "job1.mjs"), 'console.log("job1-out"); console.error("job1-err"); process.exit(3);\n');
+  writeFileSync(
+    join(root, "job2.mjs"),
+    `import { writeFileSync } from "node:fs"; console.log("job2-out"); setTimeout(() => { writeFileSync(${JSON.stringify(peerMarker)}, "cleaned"); }, 250);\n`,
+  );
+  const harness = join(root, "harness.sh");
+  writeFileSync(harness, `#!/usr/bin/env bash
+set -euo pipefail
+${runParallelFn}
+run_parallel_release \\
+  "node ${join(root, "job0.mjs")}" \\
+  "node ${join(root, "job1.mjs")}" \\
+  "node ${join(root, "job2.mjs")}"
+`, { mode: 0o755 });
+  const res = spawnSync("bash", [harness], { encoding: "utf8", env: { ...process.env, ELASTOS_SOURCE_GATE_JOBS: "4" }, timeout: 10_000 });
+  assert.equal(res.status, 3, res.stderr);
+  assert.match(res.stdout, /job0-out/);
+  assert.match(res.stdout, /job1-out/);
+  assert.match(res.stdout, /job2-out/);
+  assert.doesNotMatch(res.stdout, /job0-err|job1-err/);
+  assert.match(res.stderr, /job0-err/);
+  assert.match(res.stderr, /job1-err/);
+  assert.match(res.stderr, /source-gate release FAILED \(exit 3\)/);
+  assert.equal(readFileSync(peerMarker, "utf8"), "cleaned", "peer job must drain instead of being killed mid-cleanup");
+
+  const pidFile = join(root, "term-resistant.pid");
+  writeFileSync(
+    join(root, "term.mjs"),
+    `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);\n`,
+  );
+  const termHarness = join(root, "term.sh");
+  writeFileSync(termHarness, `#!/usr/bin/env bash
+set -euo pipefail
+${runParallelFn}
+run_parallel_release "node ${join(root, "term.mjs")}"
+`, { mode: 0o755 });
+  const termProc = spawn("bash", [termHarness], { env: { ...process.env, ELASTOS_SOURCE_GATE_JOBS: "2" }, stdio: "ignore" });
+  const deadline = Date.now() + 8000;
+  let jobPid = null;
+  while (Date.now() < deadline) {
+    try {
+      const s = readFileSync(pidFile, "utf8").trim();
+      if (s) {
+        jobPid = Number(s);
+        break;
+      }
+    } catch {}
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.ok(jobPid > 0, "release job must start");
+  process.kill(termProc.pid, "SIGTERM");
+  const exitCode = await new Promise(resolve => termProc.once("exit", code => resolve(code)));
+  assert.notEqual(exitCode, 0);
+  assert.throws(() => process.kill(jobPid, 0), { code: "ESRCH" }, "TERM-resistant job must be killed on SIGTERM");
+});

@@ -1,14 +1,7 @@
-//! Custody consent, node side: whether this Home offers custody to its People
-//! contacts, the requests pool owners send it, and its admin's decision on
-//! each one.
-//!
-//! Gateway-free: the Custody app and Inbox routes adapt it, and the custody
-//! message plane calls [`NodeConsentHandler`], which also hands decisions on
-//! this Home's own requests to `custody_owner_requests`. A Home serves at
-//! most eight pools (Plan B T2.2, D5), one custody root each. Who a root
-//! serves comes only from that root's trusted issuer (`custody_root_trust_at`),
-//! never from the offer, the request or the served-pools files. An owner's
-//! issuer is derived from the verified signer of its request.
+//! Custody consent, node side: People contacts, owner requests, served pools
+//! (max 8 per Home, issuer verified from signed request), and member copy accounting.
+
+pub(crate) mod prelisting_gc;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1900,14 +1893,8 @@ pub(crate) struct MemberCopyV1 {
     pub(crate) owner_did: String,
     pub(crate) pool_fingerprint: String,
     pub(crate) bytes: u64,
-    /// M0R2-F2: the pin is borrowed: `cid` was already pinned here when this
-    /// copy committed, so the copy charges the pool's duty but does not own
-    /// the pin, and Stop never unpins it. A copy whose commit pinned an absent
-    /// `cid` owns its pin. Written only when set, so an owned copy keeps the
-    /// record's earlier shape.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) borrowed: bool,
-    /// A mint copy starts serving peers when its verified listing arrives.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) prelisting: bool,
 }
@@ -1986,7 +1973,9 @@ pub(crate) fn member_copy(data_dir: &Path, cid: &str) -> anyhow::Result<Option<M
 /// pools need is kept until neither does. `Ok(true)` when this call added
 /// the record, so a failed keep removes only what it added (MC-F3).
 pub(crate) fn record_member_copy(data_dir: &Path, copy: MemberCopyV1) -> anyhow::Result<bool> {
-    update_member_copies(data_dir, |copies| {
+    let cid = copy.cid.clone();
+    let pool = copy.pool_fingerprint.clone();
+    let (added, effective_prelisting) = update_member_copies(data_dir, |copies| {
         if let Some(kept) = copies
             .iter_mut()
             .find(|kept| kept.cid == copy.cid && kept.pool_fingerprint == copy.pool_fingerprint)
@@ -1995,11 +1984,20 @@ pub(crate) fn record_member_copy(data_dir: &Path, copy: MemberCopyV1) -> anyhow:
             kept.borrowed &= copy.borrowed;
             kept.prelisting &= copy.prelisting;
             kept.bytes = copy.bytes;
-            return Ok(false);
+            return Ok((false, kept.prelisting));
         }
+        let prelisting = copy.prelisting;
         copies.push(copy);
-        Ok(true)
-    })
+        Ok((true, prelisting))
+    })?;
+    prelisting_gc::sync_prelisting_expiry_on_record(
+        data_dir,
+        &pool,
+        &cid,
+        crate::auth::now_ts(),
+        effective_prelisting,
+    )?;
+    Ok(added)
 }
 
 /// Removes the record of `cid` for `pool` alone: a keep that reserved it and
@@ -2008,7 +2006,8 @@ pub(crate) fn forget_member_copy(data_dir: &Path, cid: &str, pool: &str) -> anyh
     update_member_copies(data_dir, |copies| {
         copies.retain(|copy| !(copy.cid == cid && copy.pool_fingerprint == pool));
         Ok(())
-    })
+    })?;
+    prelisting_gc::forget_prelisting_expiry(data_dir, pool, cid)
 }
 
 /// STAB-49 (J5-6): at start, a copy record whose pin is proven absent (a
@@ -2018,6 +2017,9 @@ pub(crate) fn forget_member_copy(data_dir: &Path, cid: &str, pool: &str) -> anyh
 /// commit is, so a keep in progress is never cut. An unknown pin state keeps
 /// the record.
 pub(crate) async fn reconcile_member_copy_pins(registry: &ProviderRegistry, data_dir: &Path) {
+    let _ =
+        prelisting_gc::sweep_expired_prelisting_copies(data_dir, registry, crate::auth::now_ts())
+            .await;
     let cids: std::collections::BTreeSet<String> = match member_copies(data_dir) {
         Ok(copies) => copies.into_iter().map(|copy| copy.cid).collect(),
         Err(error) => {

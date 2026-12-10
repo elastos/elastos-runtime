@@ -229,7 +229,18 @@ async fn creator_recovery_route_reports_only_its_principals_recovery_status() {
         }
         let (status, answer) = commerce_request(&app, &creator, ROUTE, None).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
-        assert_eq!(answer, json!({ "recovery_configured": configured }));
+        assert_eq!(
+            answer,
+            json!({
+                "recovery_configured": configured,
+                "creator_kit_coverage": {
+                    "status": "unknown",
+                    "finalized_count": 0,
+                    "missing_count": 0,
+                    "unavailable_count": 0
+                }
+            })
+        );
     }
     for actor in [MARKETPLACE_CAPSULE_ID, INBOX_CAPSULE_ID] {
         let launch = projection_launch_token_for_authority_context(data, actor, &owner);

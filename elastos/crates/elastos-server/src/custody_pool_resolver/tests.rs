@@ -7,7 +7,8 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use elastos_protected_content_contracts::test_fixtures::{
-    key_envelope_for, pool_bundle, pool_descriptor_with, pool_did, runtime_issuer, signing_key,
+    key_envelope_for, pool_bundle, pool_bundle_with, pool_descriptor_routed, pool_descriptor_with,
+    pool_did, runtime_issuer, signing_key,
 };
 use elastos_protected_content_contracts::{
     CustodyEpochIssuerKeyV1, Digest32, EncryptedContentIdentityV1, PoolAddressAnyV1, PoolAddressV1,
@@ -1269,5 +1270,186 @@ async fn live_same_epoch_refresh_has_one_budget_and_keeps_offline_cache() {
     assert_eq!(
         started.elapsed(),
         std::time::Duration::from_millis(POOL_CONNECT_TIMEOUT_MS + POOL_RELEASE_REPLY_WAIT_MS)
+    );
+}
+
+fn sign_v3_window_routed(
+    bundle: elastos_protected_content_contracts::PoolEpochBundleV1,
+    sequence: u64,
+    issued_at: u64,
+    expires_at: u64,
+) -> (SignedPoolDescriptorAnyV1, String) {
+    use ed25519_dalek::Signer as _;
+    use elastos_protected_content_contracts::test_fixtures::POOL_AUTHORITY_SEED;
+    use elastos_protected_content_contracts::{PoolDescriptorStatementV3, SignedPoolDescriptorV3};
+
+    let member_did = |seed: u8| {
+        crate::carrier::public_key_to_did(&iroh::SecretKey::from_bytes(&[0x90 + seed; 32]).public())
+            .unwrap()
+    };
+    let base = pool_descriptor_routed(
+        &bundle,
+        sequence,
+        issued_at,
+        POOL_AUTHORITY_SEED,
+        &member_did,
+    );
+    let bootstrap_did = base.statement().members()[0].route().peer_did().to_string();
+    let statement = PoolDescriptorStatementV3::new(
+        *base.statement().pool(),
+        sequence,
+        base.statement().epochs().to_vec(),
+        base.statement().members().to_vec(),
+        *base.statement().serve_policy(),
+        base.statement().mint_policy().clone(),
+        issued_at,
+        expires_at,
+        base.statement().trust_mode(),
+    )
+    .unwrap();
+    let signature = signing_key(POOL_AUTHORITY_SEED)
+        .sign(&statement.canonical_bytes().unwrap())
+        .to_bytes()
+        .to_vec();
+    let signed = SignedPoolDescriptorV3::new(statement, signature)
+        .unwrap()
+        .into();
+    let route = PoolMemberRouteV2::new(bootstrap_did).unwrap();
+    let addr = crate::custody_pool_descriptor::encode_pool_address(
+        &PoolAddressV2::new(*base.statement().pool(), route).unwrap(),
+    )
+    .unwrap();
+    (signed, addr)
+}
+
+#[tokio::test]
+async fn expired_known_pool_renews_on_first_open_and_fails_closed_when_unreachable() {
+    let now = crate::auth::now_ts();
+    let issued = now.saturating_sub(30 * 86_400);
+    let bundle = pool_bundle_with(xwing, issued, Some((issued, now + 86_400)), None);
+    let item = key_envelope_for(
+        &bundle,
+        &EncryptedContentIdentityV1::new(Digest32::new([0x2d; 32]), 4096).unwrap(),
+    );
+    let (expired, addr) = sign_v3_window_routed(bundle.clone(), 1, issued, now - 60);
+    let (renewed, _) = sign_v3_window_routed(bundle, 2, now, now + 7 * 86_400);
+    assert!(expired.verify(now).is_err());
+    assert!(renewed.verify(now).is_ok());
+
+    let (_temp_reader, reader) = data_dir();
+    let write = crate::custody_consent::lock_custody_writes().await;
+    keep_known_pool_for_test(&write, &reader, &addr, &expired, issued).unwrap();
+    drop(write);
+    assert!(has_expired_known_pool(&reader, now));
+
+    // Unreachable pool must fail closed when attempting first open.
+    let (_temp_offline, _offline_dir) = data_dir();
+    let silent = Arc::new(SilentDescriptorCarrier(Default::default()));
+    let offline_reg = Arc::new(ProviderRegistry::new());
+    offline_reg.set_carrier_invoker(silent).await;
+    let short_budget_err = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        home_pool_resolver(&reader, offline_reg).resolve(&item, &[], now),
+    )
+    .await;
+    if let Ok(resolved) = short_budget_err {
+        assert!(
+            resolved.is_err(),
+            "expired unreachable pool must fail closed"
+        );
+    }
+
+    // Reachable pool renews on the first open without failing first.
+    let (_temp_owner, owner) = data_dir();
+    let (registry, served) = serving_descriptor(owner, renewed.clone()).await;
+    let resolved = home_pool_resolver(&reader, registry)
+        .resolve(&item, &[], now)
+        .await
+        .expect("first open after lapse must renew and resolve on the first try");
+    assert_eq!(resolved.signed, renewed);
+    assert!(!has_expired_known_pool(&reader, now));
+    assert!(served.describe_calls.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn expired_known_pool_renews_via_helpers_and_cooldown_bounds_creator_wait() {
+    let now = crate::auth::now_ts();
+    let issued = now.saturating_sub(30 * 86_400);
+    let bundle = pool_bundle_with(xwing, issued, Some((issued, now + 86_400)), None);
+    let item = key_envelope_for(
+        &bundle,
+        &EncryptedContentIdentityV1::new(Digest32::new([0x2e; 32]), 4096).unwrap(),
+    );
+    let (expired, addr) = sign_v3_window_routed(bundle.clone(), 1, issued, now - 60);
+    let (renewed, _) = sign_v3_window_routed(bundle, 2, now, now + 7 * 86_400);
+
+    let (_temp_reader, reader) = data_dir();
+    let write = crate::custody_consent::lock_custody_writes().await;
+    keep_known_pool_for_test(&write, &reader, &addr, &expired, issued).unwrap();
+    drop(write);
+
+    // Expired cached descriptor cannot resolve Buy or Mint until renewed.
+    assert!(
+        crate::protected_content_runtime::runtime_custody_pool_for_key_envelope_cached(
+            &reader, &item, now,
+        )
+        .is_err()
+    );
+
+    // Unreachable cooldown renewal bounds wait well below 20s and suppresses immediate retry.
+    let silent = Arc::new(SilentDescriptorCarrier(Default::default()));
+    let offline_reg = Arc::new(ProviderRegistry::new());
+    offline_reg.set_carrier_invoker(silent.clone()).await;
+    let started = std::time::Instant::now();
+    let renewed_count = renew_expired_known_pools_with_cooldown(
+        &reader,
+        Arc::clone(&offline_reg),
+        now,
+        std::time::Duration::from_millis(80),
+        60,
+    )
+    .await;
+    assert_eq!(renewed_count, 0);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(silent.0.load(Ordering::SeqCst), 1);
+
+    let second = renew_expired_known_pools_with_cooldown(
+        &reader,
+        offline_reg,
+        now + 10,
+        std::time::Duration::from_millis(80),
+        60,
+    )
+    .await;
+    assert_eq!(second, 0);
+    assert_eq!(
+        silent.0.load(Ordering::SeqCst),
+        1,
+        "cooldown must avoid hitting unreachable peer again on every Creator load"
+    );
+
+    // Reachable renewal refreshes the stored descriptor so Mint & cached Buy routes succeed.
+    let (_temp_owner, owner) = data_dir();
+    let (registry, _) = serving_descriptor(owner, renewed.clone()).await;
+    assert_eq!(
+        renew_expired_known_pools(&reader, registry.clone(), now).await,
+        1
+    );
+    assert!(!has_expired_known_pool(&reader, now));
+    assert_eq!(
+        crate::protected_content_runtime::runtime_custody_pool_for_key_envelope_cached(
+            &reader, &item, now,
+        )
+        .unwrap()
+        .signed,
+        renewed
+    );
+    let mint_pool = crate::protected_content_runtime::load_runtime_custody_mint_pool(
+        &reader, registry, None, None,
+    )
+    .expect("mint pool selection must succeed once renewed");
+    assert_eq!(
+        mint_pool.used.as_ref().map(|d| d.sequence()),
+        Some(renewed.sequence())
     );
 }

@@ -2563,4 +2563,174 @@ mod approved_request_resume_tests {
             RuntimeTransactionEffectProgress::StaleNonceRetired
         );
     }
+
+    #[tokio::test]
+    async fn v1_v2_merge_evicts_oldest_reclaimable_and_refuses_to_drop_unresolved() {
+        let make_effect = |fill: &str, state_str: &str, updated_at: u64| {
+            let mut value = json!({
+                "schema": TRANSACTION_EFFECT_SCHEMA,
+                "effect_id": format!("transaction-effect:sha256:{fill}"),
+                "source": NATIVE_TRANSACTION_SOURCE,
+                "authority": {
+                    "principal_id": "principal:test",
+                    "session_id": "session:s",
+                    "grant_id": "grant:g",
+                    "actor": CREATOR_CAPSULE_ID,
+                    "launch_id": "launch:l",
+                },
+                "request_sha256": fill,
+                "request_binding": { "method": "eth_sendTransaction" },
+                "approval_request_id": format!("wallet-request:sha256:{fill}"),
+                "wallet_request_sha256": format!("request:sha256:{fill}"),
+                "approval_expires_at": now_ts().saturating_add(600),
+                "approval_reason": "Creator mint",
+                "account_id": "wallet:eip155:20:0x1111111111111111111111111111111111111111",
+                "address": "0x1111111111111111111111111111111111111111",
+                "chain_namespace": "eip155:20",
+                "network": "esc-mainnet",
+                "intent": { "to": "0x2222222222222222222222222222222222222222", "value": "0x0", "data": "0x" },
+                "state": state_str,
+                "requested_audit_completed": true,
+                "projection_completed": state_str == "complete",
+                "completion_audit_completed": state_str == "complete",
+                "created_at": 1_700_000_000u64,
+                "updated_at": updated_at
+            });
+            if state_str == "complete" {
+                let hash = format!("0x{}", "a".repeat(64));
+                value["wallet_binding"] = json!({
+                    "kind": "external_connector",
+                    "connector_id": "wallet-metamask",
+                    "originating_address": "0x1111111111111111111111111111111111111111"
+                });
+                value["wallet_transaction_hash"] = json!(hash);
+                value["receipt"] = json!({
+                    "schema": "elastos.chain.broadcast_receipt/v1",
+                    "network": "esc-mainnet",
+                    "transaction_hash": hash
+                });
+            }
+            serde_json::from_value::<RuntimeTransactionEffect>(value).unwrap()
+        };
+
+        let mut v2_effects = Vec::new();
+        for i in 0..127 {
+            let fill = format!("{i:064x}");
+            v2_effects.push(make_effect(&fill, "prepared", 1_700_001_000));
+        }
+        let newer_v1_pending = make_effect(&format!("{:064x}", 127), "prepared", 1_700_002_000);
+        let newest_completed = make_effect(&format!("{:064x}", 128), "complete", 1_700_009_000);
+
+        let merged = merge_transaction_effect_stores(
+            "principal:test",
+            RuntimeTransactionEffectStore {
+                schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
+                principal_id: "principal:test".to_string(),
+                effects: v2_effects.clone(),
+            },
+            RuntimeTransactionEffectStore {
+                schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
+                principal_id: "principal:test".to_string(),
+                effects: vec![newer_v1_pending.clone(), newest_completed],
+            },
+        )
+        .unwrap();
+        assert_eq!(merged.effects.len(), MAX_TRANSACTION_EFFECTS);
+        assert!(merged
+            .effects
+            .iter()
+            .any(|e| e.effect_id == newer_v1_pending.effect_id));
+
+        // 129 unresolved effects must fail closed rather than silently dropping one.
+        let extra_a = make_effect(&format!("{:064x}", 200), "prepared", 1_700_000_001);
+        let extra_b = make_effect(&format!("{:064x}", 201), "prepared", 1_700_000_002);
+        let overflow = merge_transaction_effect_stores(
+            "principal:test",
+            RuntimeTransactionEffectStore {
+                schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
+                principal_id: "principal:test".to_string(),
+                effects: v2_effects,
+            },
+            RuntimeTransactionEffectStore {
+                schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
+                principal_id: "principal:test".to_string(),
+                effects: vec![extra_a, extra_b],
+            },
+        );
+        assert!(overflow.is_err());
+    }
+
+    #[tokio::test]
+    async fn external_fee_replacement_accepts_mixed_case_original_and_receipt_hashes() {
+        let lower_orig = format!("0x{}", "ab".repeat(32));
+        let upper_orig = format!("0x{}", "AB".repeat(32));
+        let lower_repl = format!("0x{}", "cd".repeat(32));
+        let upper_repl = format!("0x{}", "CD".repeat(32));
+        let to_addr = "0x2222222222222222222222222222222222222222";
+        let from_addr = "0x1111111111111111111111111111111111111111";
+        let effect_val = json!({
+            "schema": TRANSACTION_EFFECT_SCHEMA,
+            "effect_id": format!("transaction-effect:sha256:{}", "e".repeat(64)),
+            "source": NATIVE_TRANSACTION_SOURCE,
+            "authority": {
+                "principal_id": "principal:test",
+                "session_id": "session:s",
+                "grant_id": "grant:g",
+                "actor": CREATOR_CAPSULE_ID,
+                "launch_id": "launch:l",
+            },
+            "request_sha256": "e".repeat(64),
+            "request_binding": {
+                "method": "eth_sendTransaction",
+                "metadata": { "product_operation": "protected_content_purchase_buy" }
+            },
+            "approval_request_id": format!("wallet-request:sha256:{}", "e".repeat(64)),
+            "wallet_request_sha256": format!("request:sha256:{}", "e".repeat(64)),
+            "approval_expires_at": now_ts().saturating_add(600),
+            "approval_reason": "Creator mint",
+            "account_id": format!("wallet:eip155:20:{from_addr}"),
+            "address": from_addr,
+            "chain_namespace": "eip155:20",
+            "network": "esc-mainnet",
+            "intent": { "to": to_addr, "value": "0x0", "data": "0x" },
+            "state": "broadcast_in_flight",
+            "wallet_binding": {
+                "kind": "external_connector",
+                "connector_id": "wallet-metamask",
+                "originating_address": from_addr
+            },
+            "wallet_transaction_hash": lower_orig,
+            "external_fee_recovery": {
+                "replacement": {
+                    "schema": EXTERNAL_FEE_REPLACEMENT_SCHEMA,
+                    "network": "esc-mainnet",
+                    "original_hash": upper_orig,
+                    "replacement": {
+                        "schema": EXTERNAL_TRANSACTION_OBSERVATION_SCHEMA,
+                        "network": "esc-mainnet",
+                        "chain_id": 20,
+                        "hash": lower_repl,
+                        "from": from_addr,
+                        "to": to_addr,
+                        "value": "0x0",
+                        "input": "0x",
+                        "nonce": "0x1"
+                    },
+                    "receipt": {
+                        "transactionHash": upper_repl,
+                        "status": "0x1",
+                        "blockNumber": "0x10",
+                        "blockHash": format!("0x{}", "ff".repeat(32))
+                    }
+                }
+            },
+            "requested_audit_completed": true,
+            "projection_completed": false,
+            "completion_audit_completed": false,
+            "created_at": 1_700_000_000u64,
+            "updated_at": 1_700_000_001u64
+        });
+        let effect: RuntimeTransactionEffect = serde_json::from_value(effect_val).unwrap();
+        effect.validate("principal:test").unwrap();
+    }
 }

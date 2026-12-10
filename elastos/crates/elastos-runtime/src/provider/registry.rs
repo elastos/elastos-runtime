@@ -676,6 +676,10 @@ pub trait ProviderCarrierInvoker: Send + Sync {
         invocation: &ProviderInvocation,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError>;
+
+    /// Clear cached remote Carrier peer connections (for example after a
+    /// network-change rebuild) so the next provider call dials fresh routes.
+    async fn reset_cached_peers(&self) {}
 }
 
 impl std::fmt::Display for ProviderError {
@@ -942,6 +946,14 @@ impl ProviderRegistry {
     /// Register the Runtime-owned Carrier provider-plane invoker.
     pub async fn set_carrier_invoker(&self, invoker: Arc<dyn ProviderCarrierInvoker>) {
         *self.carrier_invoker.write().await = Some(invoker);
+    }
+
+    /// Drop cached remote Carrier peer connections on the registered invoker.
+    pub async fn reset_carrier_peer_cache(&self) {
+        let invoker = self.carrier_invoker.read().await.clone();
+        if let Some(invoker) = invoker {
+            invoker.reset_cached_peers().await;
+        }
     }
 
     /// Register a provider for its schemes

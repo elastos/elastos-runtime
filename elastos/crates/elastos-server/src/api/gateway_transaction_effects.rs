@@ -1088,7 +1088,7 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                 connector_id,
                 originating_address: effect.address.clone(),
             });
-            effect.wallet_transaction_hash = Some(external_hash.to_string());
+            effect.wallet_transaction_hash = Some(external_hash.to_ascii_lowercase());
             effect.signed_result = Some(signed_result);
             effect.state = TransactionEffectState::BroadcastInFlight;
             effect.completion_error = None;
