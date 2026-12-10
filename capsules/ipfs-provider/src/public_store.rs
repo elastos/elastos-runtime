@@ -16,9 +16,12 @@ pub(crate) use swarm_port::{
 };
 pub(crate) use swarm_port::{select_public_swarm_port_excluding, swarm_port_free};
 
+use super::kubo_runtime::{self, KuboRuntime, StartingChild, CHILD_POLL_INTERVAL, MIN_REAP_WAIT};
+#[cfg(test)]
+use super::try_flock_exclusive;
 use super::{
-    kubo_rpc_url, repo_lock_is_free, rewrite_kubo_config, try_flock_exclusive, IpfsProvider,
-    KuboState, Request, Response, BASE64, HEALTH_POLL_INTERVAL, PROVIDER_VERSION,
+    kubo_rpc_url, repo_lock_is_free, rewrite_kubo_config, IpfsProvider, KuboState, Request,
+    Response, BASE64, HEALTH_POLL_INTERVAL, PROVIDER_VERSION,
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -53,9 +56,6 @@ pub(crate) const PUBLIC_TERM_WAIT: Duration = Duration::from_secs(3);
 pub(crate) const PUBLIC_SHUTDOWN_BOUND: Duration = Duration::from_millis(4400);
 /// Time kept back from a failed start to kill and reap the child.
 const START_STOP_RESERVE: Duration = Duration::from_millis(1000);
-/// The least time a kill gets to reap, even past the deadline.
-const MIN_REAP_WAIT: Duration = Duration::from_millis(200);
-const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const HEALTH_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One public metadata CAR (cover plus folder) is at most this size.
@@ -489,9 +489,6 @@ pub(crate) struct PublicStore {
     pub(crate) settings: PublicInit,
     pub(crate) active_swarm_port: Option<u16>,
     pub(crate) preferred_port_busy: bool,
-    pub(crate) last_start_error: Option<String>,
-    /// The flocked startup lock, held while this provider owns Kubo.
-    lock: Option<fs::File>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_done: Option<mpsc::Receiver<()>>,
     /// Test-only config changes after the public settings, which keep a real
@@ -526,8 +523,6 @@ impl PublicStore {
             settings,
             active_swarm_port: None,
             preferred_port_busy: false,
-            last_start_error: None,
-            lock: None,
             stderr_tail: Arc::new(Mutex::new(Vec::new())),
             stderr_done: None,
             #[cfg(test)]
@@ -604,7 +599,7 @@ impl IpfsProvider {
     /// Whether the owned Kubo still runs. A child that exited is reaped here,
     /// with its coord, so the next EnsureStarted starts a new one.
     pub(crate) fn public_running(&mut self) -> bool {
-        let Some(child) = self.kubo_child.as_mut() else {
+        let Some(child) = self.runtime.child_mut() else {
             return false;
         };
         match child.try_wait() {
@@ -613,7 +608,6 @@ impl IpfsProvider {
                 let pid = child.id();
                 tracing::warn!(pid, %status, "public Kubo exited");
                 self.public_child_reaped(pid);
-                self.state = KuboState::Cold;
                 false
             }
             Err(error) => {
@@ -621,7 +615,6 @@ impl IpfsProvider {
                 let pid = child.id();
                 tracing::warn!(pid, %error, "public Kubo exit check failed");
                 self.public_child_reaped(pid);
-                self.state = KuboState::Cold;
                 false
             }
         }
@@ -629,7 +622,7 @@ impl IpfsProvider {
 
     /// Answers `not_ready` unless the owned Kubo runs and answered health.
     fn public_ready(&mut self) -> Result<(), Response> {
-        if self.public_running() && self.state == KuboState::Ready {
+        if self.public_running() && self.runtime.is_ready() {
             Ok(())
         } else {
             Err(not_ready("The public IPFS store is not started"))
@@ -637,61 +630,27 @@ impl IpfsProvider {
     }
 
     /// Forgets a reaped child: its coord goes when it still names that child,
-    /// and the startup lock is released.
+    /// and the startup lock is released by transitioning runtime to `Cold`.
     fn public_child_reaped(&mut self, pid: u32) {
-        self.kubo_child = None;
-        let path = public_coord_path(&self.data_dir);
-        let ours = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<PublicCoord>(&bytes).ok())
-            .is_some_and(|coord| coord.pid == pid);
-        if ours {
-            let _ = fs::remove_file(&path);
-        }
-        self.public_store().lock = None;
-    }
-
-    /// Kills a child that failed to start and reaps it by `deadline`, or
-    /// shortly after when the deadline has passed.
-    fn kill_failed_start(&mut self, deadline: Instant) {
-        self.stop_owned_kubo(Duration::ZERO, deadline.max(Instant::now() + MIN_REAP_WAIT));
-        self.state = KuboState::Error;
+        kubo_runtime::remove_owned_coord(&public_coord_path(&self.data_dir), true, pid);
+        self.runtime = KuboRuntime::cold();
     }
 
     /// Stops the owned child: SIGTERM and up to `term_wait` (when not zero),
     /// then SIGKILL, and reaps it by `bound`. Only this child is signalled.
     /// Returns whether it was reaped.
     fn stop_owned_kubo(&mut self, term_wait: Duration, bound: Instant) -> bool {
-        let Some(child) = self.kubo_child.as_mut() else {
+        let Some(mut child) = self.runtime.take_child() else {
             return true;
         };
         let pid = child.id();
-        let exited = |child: &mut std::process::Child, until: Instant| loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return true,
-                Ok(None) if Instant::now() < until => std::thread::sleep(CHILD_POLL_INTERVAL),
-                _ => return false,
-            }
-        };
-        let mut reaped = false;
-        if !term_wait.is_zero() {
-            #[cfg(unix)]
-            if let Some(target) = rustix::process::Pid::from_raw(pid as i32) {
-                // A concurrent exit makes this fail; the poll still reaps it.
-                let _ = rustix::process::kill_process(target, rustix::process::Signal::TERM);
-            }
-            reaped = exited(child, (Instant::now() + term_wait).min(bound));
-        }
-        if !reaped {
-            // A concurrent exit can make kill fail; the poll still reaps it.
-            let _ = child.kill();
-            reaped = exited(child, bound);
-        }
+        let reaped = kubo_runtime::stop_and_reap_child(&mut child, term_wait, bound);
         if reaped {
             tracing::debug!(pid, "public Kubo stopped and reaped");
             self.public_child_reaped(pid);
         } else {
             tracing::warn!(pid, "public Kubo was not reaped in its bound; coord kept");
+            self.runtime.restore_unreaped_child(child, None, None);
         }
         reaped
     }
@@ -701,8 +660,8 @@ impl IpfsProvider {
     pub(crate) fn public_shutdown(&mut self) -> Response {
         let bound = Instant::now() + PUBLIC_SHUTDOWN_BOUND;
         let reaped = self.stop_owned_kubo(PUBLIC_TERM_WAIT, bound);
-        self.state = KuboState::Cold;
         if reaped {
+            self.runtime = KuboRuntime::cold();
             Response::ok(json!({"message": "ipfs-provider shutting down"}))
         } else {
             Response::error("stop_pending", "The public Kubo was not reaped in time")
@@ -711,13 +670,18 @@ impl IpfsProvider {
 
     pub(crate) fn public_ensure_started(&mut self, deadline: Instant) -> Response {
         if let Err(error) = self.public_start(deadline) {
-            self.public_store().last_start_error = Some(error.clone());
+            if !self.runtime.is_unreaped() {
+                self.runtime = if self.runtime.wire_state() == KuboState::Error {
+                    KuboRuntime::error(error.clone())
+                } else {
+                    KuboRuntime::cold_with_error(error.clone())
+                };
+            }
             tracing::warn!(%error, "public IPFS store not ready");
             return not_ready(&error);
         }
-        self.public_store().last_start_error = None;
         // The identity read shares the start's deadline.
-        let identity = public_rpc(self.api_port, "id", &[], None, deadline)
+        let identity = public_rpc(self.runtime.api_port(), "id", &[], None, deadline)
             .and_then(|response| read_json(response, deadline));
         if let Ok(id) = identity.as_ref() {
             if let Some(bound) = bound_swarm_port_from_id(id) {
@@ -734,7 +698,7 @@ impl IpfsProvider {
         };
         match identity {
             Ok(id) if id["ID"].as_str().is_some_and(|id| !id.is_empty()) => Response::ok(json!({
-                "state": self.state,
+                "state": self.runtime.wire_state(),
                 "runtime_store_mode": "public",
                 "peer_id": id["ID"],
                 "swarm_addrs": id["Addresses"].as_array().cloned().unwrap_or_default(),
@@ -743,11 +707,31 @@ impl IpfsProvider {
                 "preferred_port_busy": preferred_port_busy,
             })),
             _ => {
+                // Identity failure must kill the spawned Kubo, remove its coord,
+                // and release the flock only if reaped cleanly.
                 let err = "The public Kubo returned no peer identity".to_string();
-                self.public_store().last_start_error = Some(err.clone());
+                let _ = self.retire_to_error(
+                    deadline.max(Instant::now() + kubo_runtime::MIN_REAP_WAIT),
+                    Some(&err),
+                );
                 not_ready(&err)
             }
         }
+    }
+
+    fn fail_starting_public(
+        &mut self,
+        mut starting: StartingChild,
+        lock: &mut Option<fs::File>,
+        deadline: Instant,
+        err: String,
+    ) -> String {
+        if starting.kill_and_reap(deadline.max(Instant::now() + MIN_REAP_WAIT)) {
+            self.runtime = KuboRuntime::error(err.clone());
+        } else {
+            self.runtime = starting.into_unreaped(lock.take(), err.clone());
+        }
+        err
     }
 
     /// Starts the public Kubo as this provider's child, inside `deadline`.
@@ -755,7 +739,7 @@ impl IpfsProvider {
     /// on or stopped, and a repo another process holds is never opened.
     pub(crate) fn public_start(&mut self, deadline: Instant) -> Result<(), String> {
         if self.public_running() {
-            if self.state == KuboState::Ready {
+            if self.runtime.is_ready() {
                 return Ok(());
             }
             // An owned child that never became ready is replaced only once reaped.
@@ -763,12 +747,12 @@ impl IpfsProvider {
                 return Err("The previous public Kubo is not reaped yet".into());
             }
         }
-        self.state = KuboState::Cold;
+        self.runtime = KuboRuntime::cold();
         let binary = self
             .kubo_binary
             .clone()
             .ok_or("kubo not found. Run: elastos setup --with kubo")?;
-        let lock = open_public_lock(&self.data_dir)?;
+        let mut lock = Some(open_public_lock(&self.data_dir)?);
         let repo = self.data_dir.join(PUBLIC_REPO_DIR);
         let repo_exists = public_repo_marked(&repo)?;
         clear_stale_public_coord(&self.data_dir)?;
@@ -799,7 +783,6 @@ impl IpfsProvider {
                 let store = self.public_store();
                 store.active_swarm_port = Some(swarm_port);
                 store.preferred_port_busy = preferred_port_busy;
-                store.last_start_error = None;
             }
             let api_port =
                 super::bind_free_port().map_err(|e| format!("Failed to bind API port: {e}"))?;
@@ -835,7 +818,7 @@ impl IpfsProvider {
                 }
             }
 
-            let mut child = Command::new(&binary)
+            let child = Command::new(&binary)
                 .args(public_daemon_args(api_port))
                 .env("IPFS_PATH", &repo)
                 .stdin(Stdio::null())
@@ -843,12 +826,10 @@ impl IpfsProvider {
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("Failed to spawn kubo: {e}"))?;
-            let pid = child.id();
-            let (tail, done) = drain_stderr(child.stderr.take());
-            self.kubo_child = Some(child);
-            self.api_port = api_port;
-            self.gateway_port = 0;
-            self.state = KuboState::Starting;
+            let mut starting = StartingChild::new_public(child, &self.data_dir, api_port);
+            starting.set_reap_deadline(deadline);
+            let pid = starting.pid();
+            let (tail, done) = drain_stderr(starting.take_stderr());
             {
                 let store = self.public_store();
                 store.stderr_tail = tail;
@@ -860,10 +841,8 @@ impl IpfsProvider {
             let identity = match process_identity(pid) {
                 Ok(Some(identity)) => identity,
                 other => {
-                    self.kill_failed_start(deadline);
-                    return Err(format!(
-                        "public Kubo pid {pid} has no process identity: {other:?}"
-                    ));
+                    let err = format!("public Kubo pid {pid} has no process identity: {other:?}");
+                    return Err(self.fail_starting_public(starting, &mut lock, deadline, err));
                 }
             };
             let coord = PublicCoord {
@@ -875,8 +854,7 @@ impl IpfsProvider {
                 preferred_port_busy,
             };
             if let Err(error) = write_public_coord(&self.data_dir, &coord) {
-                self.kill_failed_start(deadline);
-                return Err(error);
+                return Err(self.fail_starting_public(starting, &mut lock, deadline, error));
             }
             tracing::info!(
                 pid,
@@ -886,13 +864,18 @@ impl IpfsProvider {
                 preferred_port_busy,
                 "spawned public Kubo"
             );
-            match self.public_await_health(pid, api_port, swarm_port, deadline) {
+            match self.public_await_health(&mut starting, swarm_port, deadline) {
                 Ok(()) => {
-                    self.public_store().lock = Some(lock);
+                    self.runtime = starting.commit_ready(lock.take());
                     return Ok(());
                 }
                 Err(err) => {
-                    self.kill_failed_start(deadline);
+                    let reaped =
+                        starting.kill_and_reap(deadline.max(Instant::now() + MIN_REAP_WAIT));
+                    if !reaped {
+                        self.runtime = starting.into_unreaped(lock.take(), err.clone());
+                        return Err(err);
+                    }
                     let port_conflict = swarm_port_free(swarm_port).is_err()
                         || err.contains(&format!("on swarm port {swarm_port}"))
                         || (err.contains(&format!(":{swarm_port}:"))
@@ -910,20 +893,37 @@ impl IpfsProvider {
                         excluded.insert(swarm_port);
                         continue;
                     }
+                    self.runtime = KuboRuntime::error(err.clone());
                     return Err(err);
                 }
             }
         }
-        Err("public Kubo failed to bind any public swarm port within startup retries".into())
+        let err =
+            "public Kubo failed to bind any public swarm port within startup retries".to_string();
+        self.runtime = KuboRuntime::error(err.clone());
+        Err(err)
+    }
+
+    fn fail_public_health(
+        &mut self,
+        starting: &mut StartingChild,
+        reap_bound: Instant,
+        err: String,
+    ) -> String {
+        if starting.kill_and_reap(reap_bound) {
+            self.runtime = KuboRuntime::error(err.clone());
+        }
+        err
     }
 
     fn public_await_health(
         &mut self,
-        pid: u32,
-        api_port: u16,
+        starting: &mut StartingChild,
         swarm_port: u16,
         deadline: Instant,
     ) -> Result<(), String> {
+        let pid = starting.pid();
+        let api_port = starting.api_port();
         let require_ipv6 = swarm_port::ipv6_swarm_available();
         let started = Instant::now();
         let health_deadline = deadline
@@ -931,17 +931,35 @@ impl IpfsProvider {
             .unwrap_or(deadline)
             .max(started);
         let health = kubo_rpc_url(api_port, "id", &[]);
+        let reap_bound = deadline.max(Instant::now() + MIN_REAP_WAIT);
         loop {
-            if !self.public_running() {
-                let tail = self.public_stderr_tail(deadline);
-                self.state = KuboState::Error;
-                return Err(format!("public Kubo exited during startup{tail}"));
+            match starting.try_wait_exited() {
+                Ok(None) => {}
+                Ok(Some(status)) => {
+                    tracing::warn!(pid, %status, "public Kubo exited");
+                    let tail = self.public_stderr_tail(deadline);
+                    return Err(self.fail_public_health(
+                        starting,
+                        reap_bound,
+                        format!("public Kubo exited during startup{tail}"),
+                    ));
+                }
+                Err(error) => {
+                    tracing::warn!(pid, %error, "public Kubo exit check failed");
+                    let tail = self.public_stderr_tail(deadline);
+                    return Err(self.fail_public_health(
+                        starting,
+                        reap_bound,
+                        format!("public Kubo exited during startup{tail}"),
+                    ));
+                }
             }
             let remaining = health_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                self.kill_failed_start(deadline);
-                return Err(format!(
-                    "public Kubo pid {pid} was not ready within the start deadline"
+                return Err(self.fail_public_health(
+                    starting,
+                    reap_bound,
+                    format!("public Kubo pid {pid} was not ready within the start deadline"),
                 ));
             }
             match ureq::post(&health)
@@ -952,27 +970,28 @@ impl IpfsProvider {
                     let id = match response.into_json::<Value>() {
                         Ok(id) => id,
                         Err(err) => {
-                            self.kill_failed_start(deadline);
-                            return Err(format!(
-                                "public Kubo /api/v0/id returned invalid JSON: {err}"
+                            return Err(self.fail_public_health(
+                                starting,
+                                reap_bound,
+                                format!("public Kubo /api/v0/id returned invalid JSON: {err}"),
                             ));
                         }
                     };
                     if let Some(missing) =
                         swarm_port::missing_required_swarm_binding(&id, swarm_port, require_ipv6)
                     {
-                        self.kill_failed_start(deadline);
-                        if missing == "Addresses" {
-                            return Err("public Kubo /api/v0/id returned no Addresses list".into());
-                        }
-                        return Err(format!(
-                            "public Kubo failed to bind {missing} on swarm port {swarm_port}"
-                        ));
+                        let err = if missing == "Addresses" {
+                            "public Kubo /api/v0/id returned no Addresses list".to_string()
+                        } else {
+                            format!(
+                                "public Kubo failed to bind {missing} on swarm port {swarm_port}"
+                            )
+                        };
+                        return Err(self.fail_public_health(starting, reap_bound, err));
                     }
                     if let Some(bound) = bound_swarm_port_from_id(&id) {
                         self.record_bound_swarm_port(bound);
                     }
-                    self.state = KuboState::Ready;
                     tracing::info!(
                         pid,
                         seconds = started.elapsed().as_secs_f64(),
@@ -1012,23 +1031,23 @@ impl IpfsProvider {
     fn public_status(&mut self) -> Response {
         let running = self.public_running();
         let identity = if running { self.kubo_identity() } else { None };
-        let (swarm_port, preferred_swarm_port, preferred_port_busy, last_error) =
+        let (swarm_port, preferred_swarm_port, preferred_port_busy) =
             if let Some(store) = self.public.as_ref() {
                 (
                     store.active_swarm_port,
                     Some(store.settings.swarm_port),
                     store.preferred_port_busy,
-                    store.last_start_error.clone(),
                 )
             } else {
-                (None, None, false, None)
+                (None, None, false)
             };
+        let last_error = self.runtime.last_error().map(str::to_string);
         Response::ok(json!({
             "version": PROVIDER_VERSION,
-            "state": self.state,
+            "state": self.runtime.wire_state(),
             "runtime_store_mode": "public",
             "api_endpoint": if running { Some(self.api_url()) } else { None },
-            "kubo_pid": self.kubo_child.as_ref().map(std::process::Child::id),
+            "kubo_pid": self.runtime.child_pid(),
             "peer_id": identity.as_ref().map(|(id, _)| id.clone()),
             "swarm_addrs": identity.as_ref().map(|(_, addrs)| addrs.clone()),
             "swarm_port": swarm_port,
@@ -1043,7 +1062,7 @@ impl IpfsProvider {
             return response;
         }
         let deadline = Instant::now() + PUBLIC_READ_DEADLINE;
-        let body = public_rpc(self.api_port, "swarm/peers", &[], None, deadline)
+        let body = public_rpc(self.runtime.api_port(), "swarm/peers", &[], None, deadline)
             .and_then(|response| read_json(response, deadline));
         match body {
             Ok(body) => {
@@ -1089,7 +1108,7 @@ impl IpfsProvider {
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let content_type = format!("multipart/form-data; boundary={boundary}");
         let imported = public_rpc(
-            self.api_port,
+            self.runtime.api_port(),
             "dag/import",
             &[
                 ("pin-roots", "false"),
@@ -1115,8 +1134,9 @@ impl IpfsProvider {
         if let Err(response) = self.public_ready() {
             return response;
         }
+        let api_port = self.runtime.api_port();
         let pinned = public_rpc(
-            self.api_port,
+            api_port,
             "pin/add",
             &[("arg", cid), ("recursive", "true"), ("offline", "true")],
             None,
@@ -1125,7 +1145,7 @@ impl IpfsProvider {
         .and_then(|response| read_json(response, deadline))
         .and_then(|_| {
             public_rpc(
-                self.api_port,
+                api_port,
                 "pin/ls",
                 &[("arg", cid), ("type", "recursive"), ("offline", "true")],
                 None,
@@ -1158,7 +1178,7 @@ impl IpfsProvider {
         }
         // Awaited to the end of Kubo's event stream.
         let provided = public_rpc(
-            self.api_port,
+            self.runtime.api_port(),
             "routing/provide",
             &[("arg", cid)],
             None,
@@ -1536,7 +1556,7 @@ mod tests {
                 Some(true),
                 "{listener:?}: startup lock must remain held across retry"
             );
-            assert_eq!(provider.state, KuboState::Ready);
+            assert_eq!(provider.runtime.wire_state(), KuboState::Ready);
             let status = match provider.public_status() {
                 Response::Ok { data: Some(data) } => data,
                 other => panic!("{listener:?}: expected ok status: {other:?}"),
@@ -1593,7 +1613,6 @@ mod tests {
             });
 
             let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-            let pid = child.id();
             let mut provider = IpfsProvider::new();
             let init = provider.init(serde_json::json!({
                 "base_path": root.path(),
@@ -1605,16 +1624,17 @@ mod tests {
                 }
             }));
             assert!(matches!(init, Response::Ok { .. }), "{label}: {init:?}");
-            provider.kubo_child = Some(child);
-            provider.api_port = api_port;
-            provider.state = KuboState::Starting;
+            let mut starting = StartingChild::new_public(child, root.path(), api_port);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            starting.set_reap_deadline(deadline);
 
             let err = provider
-                .public_await_health(pid, api_port, 4001, Instant::now() + Duration::from_secs(5))
+                .public_await_health(&mut starting, 4001, deadline)
                 .expect_err(label);
             assert!(err.contains(expected_err), "{label}: got {err}");
-            assert_eq!(provider.state, KuboState::Error, "{label}");
-            assert!(provider.kubo_child.is_none(), "{label}");
+            assert_eq!(provider.runtime.wire_state(), KuboState::Error, "{label}");
+            assert!(provider.runtime.child_pid().is_none(), "{label}");
+            assert!(!starting.has_child(), "{label}");
             let _ = server.join();
         }
     }
@@ -1672,9 +1692,8 @@ mod tests {
             Some(true),
             "startup lock must still be held when attempt 2 starts"
         );
-        assert!(
-            open_public_lock(root.path()).is_ok(),
-            "lock must be released after failure"
-        );
+        if let Err(err) = open_public_lock(root.path()) {
+            panic!("lock must be released after failure: {err}");
+        }
     }
 }

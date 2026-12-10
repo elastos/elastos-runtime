@@ -2114,7 +2114,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    fn install_verified_custody_provider(data_dir: &Path, script: &[u8]) -> PathBuf {
+    pub(crate) fn install_verified_custody_provider(data_dir: &Path, script: &[u8]) -> PathBuf {
         let bin_dir = data_dir.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let binary = bin_dir.join("custody-provider");

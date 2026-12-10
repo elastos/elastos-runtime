@@ -1182,3 +1182,42 @@ async fn a_notice_waits_for_this_homes_signing_scope() {
     .unwrap();
     assert_eq!(bob_state().state, NoticeState::Pending);
 }
+
+#[test]
+fn notice_member_rejects_skipped_with_delivered_descriptor_on_load_and_decode() {
+    let bad = NoticeMemberV1 {
+        share: 2,
+        recipient_home: Some("did:elastos:home-2".to_string()),
+        recipient_profile_did: Some("did:elastos:profile-2".to_string()),
+        recipient_name: Some("Bob".to_string()),
+        state: NoticeState::Skipped,
+        code: Some("not_contact".to_string()),
+        descriptor: Some(DescriptorDeliveryV1 {
+            sequence: 1,
+            state: NoticeState::Delivered,
+            code: None,
+        }),
+    };
+    let err = NoticeMemberLifecycle::from_v1(&bad)
+        .expect_err("Skipped member with Delivered descriptor must be rejected");
+    assert!(err.to_string().contains("skipped notice member"), "{err:#}");
+
+    let dir = safe_ancestor_tempdir();
+    let data_dir = dir.path().join("data");
+    owner_only_dir(&data_dir);
+    let file = PoolNoticesFileV1 {
+        schema: NOTICES_SCHEMA_V1.to_string(),
+        fingerprint_full: "sha256:test".to_string(),
+        local_profile_did: "did:elastos:admin".to_string(),
+        members: vec![bad],
+    };
+    crate::protected_content_runtime::write_owner_only_bytes(
+        &notices_path(&data_dir),
+        &serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        load_set(&data_dir).is_err(),
+        "load_set must fail closed when disk JSON contains Skipped + descriptor"
+    );
+}
