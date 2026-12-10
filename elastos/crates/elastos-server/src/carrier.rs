@@ -3074,23 +3074,33 @@ pub(crate) async fn admit_carrier_peer_content_fetch(
     if let Some(grant) = request.get("mint_replica") {
         let peer =
             public_key_to_did(source).map_err(|_| carrier_peer_refusal("invalid mint member"))?;
-        return if request
+        let nonce = grant.pointer("/payload/nonce").and_then(|v| v.as_str());
+        let path_ok = request
             .get("path")
             .and_then(|v| v.as_str())
-            .is_some_and(|path| !path.is_empty() && validate_carrier_content_path(path).is_ok())
-            && grant
-                .pointer("/payload/nonce")
-                .and_then(|v| v.as_str())
+            .is_some_and(|path| !path.is_empty() && validate_carrier_content_path(path).is_ok());
+        if path_ok
+            && nonce
                 .and_then(|id| mint_replica::active_grant(data_dir, cid, &peer, id))
                 .as_ref()
                 == Some(grant)
         {
-            Ok(())
-        } else {
-            Err(carrier_peer_refusal(
-                "this Home is not offering this mint copy",
-            ))
+            return Ok(());
+        }
+        let reason = match nonce {
+            _ if !path_ok => "invalid_path",
+            None => "grant_without_nonce",
+            Some(id) => mint_replica::refusal_reason(data_dir, cid, &peer, id, grant),
         };
+        debug!(
+            reason,
+            cid,
+            peer = %peer,
+            "carrier: refused a member's read of a mint copy"
+        );
+        return Err(carrier_peer_refusal(
+            "this Home is not offering this mint copy",
+        ));
     }
     let audience = validate_content_cid(cid)
         .ok()
@@ -3161,17 +3171,25 @@ async fn admit_member_copy_read(
     cid: &str,
     count_read: bool,
 ) -> std::result::Result<(), serde_json::Value> {
-    let not_shared = || carrier_peer_refusal("this Home does not share this content");
+    let not_shared = |reason: &'static str| {
+        debug!(
+            reason,
+            cid,
+            peer = %public_key_to_did(source).unwrap_or_default(),
+            "carrier: refused a peer's read of content this Home does not share"
+        );
+        carrier_peer_refusal("this Home does not share this content")
+    };
     if validate_content_cid(cid).is_err() {
-        return Err(not_shared());
+        return Err(not_shared("invalid_cid"));
     }
     let copies = crate::custody_consent::served_member_copies(data_dir, cid);
     if copies.is_empty() {
-        return Err(not_shared());
+        return Err(not_shared("not_published_or_kept_here"));
     }
     match local_cid_pinned(registry, cid).await {
         Some(true) => {}
-        Some(false) => return Err(not_shared()),
+        Some(false) => return Err(not_shared("copy_not_pinned")),
         // STAB-43 (J4-F6): a pin state that cannot be read now decides
         // nothing; the reader may ask again (not a final refusal).
         None => {
@@ -3183,7 +3201,7 @@ async fn admit_member_copy_read(
         }
     }
     if count_read {
-        let peer = public_key_to_did(source).map_err(|_| not_shared())?;
+        let peer = public_key_to_did(source).map_err(|_| not_shared("invalid_peer"))?;
         let now = now_secs();
         // STAB-12 (J4-F4, A2-F6; D7): the copy's own pool reads it without
         // a limit: its owner and its current members, which serve pool

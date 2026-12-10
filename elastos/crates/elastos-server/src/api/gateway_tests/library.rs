@@ -10102,6 +10102,10 @@ async fn test_runtime_custody_creator_resume_assembles_the_listing_of_a_settled_
         .expect("a mint whose seal is waiting on finality must remain pending");
     assert_eq!(pending.reason_label(), "chain_settlement");
     assert!(!pending.awaits_person());
+    // The finality wait is typed, with an expected time that is never past.
+    let wire = pending.as_json();
+    assert_eq!(wire["wait"], "finality");
+    assert!(wire["ready_at"].as_u64().unwrap() > crate::auth::now_ts());
     assert!(fx
         .mint(facts.mint_id)
         .creator_state()

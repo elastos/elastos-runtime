@@ -376,6 +376,9 @@ pub enum PublicWebViewerError {
     Unauthorized,
     Forbidden,
     NotFound,
+    /// Prepare named an item this Home holds no listing for. Still a 404,
+    /// with a stable code and a short hint; it names nothing beyond that.
+    NotListedHere,
     TooManyRequests,
     Capacity,
     RangeNotSatisfiable(u64),
@@ -390,7 +393,7 @@ impl fmt::Display for PublicWebViewerError {
             }
             Self::Unauthorized => formatter.write_str("authentication required"),
             Self::Forbidden => formatter.write_str("access denied"),
-            Self::NotFound => formatter.write_str("not found"),
+            Self::NotFound | Self::NotListedHere => formatter.write_str("not found"),
             Self::TooManyRequests => formatter.write_str("request rate exceeded"),
             Self::Capacity => formatter.write_str("viewer capacity reached"),
             Self::RangeNotSatisfiable(_) => formatter.write_str("requested range is unavailable"),
@@ -409,7 +412,7 @@ impl PublicWebViewerError {
             }
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
             Self::Forbidden => (StatusCode::FORBIDDEN, self.to_string()),
-            Self::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
+            Self::NotFound | Self::NotListedHere => (StatusCode::NOT_FOUND, self.to_string()),
             Self::TooManyRequests | Self::Capacity => {
                 (StatusCode::TOO_MANY_REQUESTS, self.to_string())
             }
@@ -419,7 +422,17 @@ impl PublicWebViewerError {
                 "viewer backend unavailable".to_string(),
             ),
         };
-        let mut response = (status, Json(json!({ "error": message }))).into_response();
+        let body = if matches!(self, Self::NotListedHere) {
+            json!({
+                "error": message,
+                "code": "item_not_listed_here",
+                "hint": "This Home does not list this item yet. Its owner can add it in \
+                         Marketplace with Add listing, using the item's listing link.",
+            })
+        } else {
+            json!({ "error": message })
+        };
+        let mut response = (status, Json(body)).into_response();
         if matches!(self, Self::Unauthorized) {
             response.headers_mut().insert(
                 WWW_AUTHENTICATE,
@@ -2233,7 +2246,7 @@ pub(in crate::api) mod tests {
                 || asset.ledger != CUSTODY_LEDGER
                 || asset.token_id != CUSTODY_TOKEN_ID_HEX
             {
-                return Err(PublicWebViewerError::NotFound);
+                return Err(PublicWebViewerError::NotListedHere);
             }
             if asset
                 .metadata_uri
@@ -3054,6 +3067,28 @@ pub(in crate::api) mod tests {
         let prepared: serde_json::Value = response_json(response).await;
         assert_eq!(prepared["mint_id"], json!(CUSTODY_MINT));
         assert_eq!(prepared["server_time"], json!(clock));
+
+        // Every other 404 keeps its plain body.
+        let plain = PublicWebViewerError::NotFound.response();
+        assert_eq!(plain.status(), StatusCode::NOT_FOUND);
+        let plain: serde_json::Value = response_json(plain).await;
+        assert_eq!(plain, json!({ "error": "not found" }));
+
+        // An item this Home does not list keeps its 404 and says why, with
+        // what to do, naming nothing else (no Homes, pools or listings).
+        let unlisted = app
+            .clone()
+            .oneshot(prepare(
+                json!({ "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "43" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unlisted.status(), StatusCode::NOT_FOUND);
+        let unlisted: serde_json::Value = response_json(unlisted).await;
+        assert_eq!(unlisted["error"], json!("not found"));
+        assert_eq!(unlisted["code"], json!("item_not_listed_here"));
+        assert!(unlisted["hint"].as_str().unwrap().contains("Add listing"));
+        assert_eq!(unlisted.as_object().unwrap().len(), 3, "{unlisted}");
 
         // Unknown items, a different token URI and malformed names stay closed.
         for (body, status) in [

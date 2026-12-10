@@ -141,6 +141,41 @@ pub(crate) fn active_grant(data_dir: &Path, cid: &str, peer: &str, id: &str) -> 
         })
 }
 
+/// Why [`active_grant`] has no match for this read, for the owner's log: a
+/// fixed label, never grant contents.
+pub(crate) fn refusal_reason(
+    data_dir: &Path,
+    cid: &str,
+    peer: &str,
+    id: &str,
+    presented: &Value,
+) -> &'static str {
+    let now = now_secs();
+    let active = ACTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut scopes = active.iter().filter(|g| g.id == id).peekable();
+    if scopes.peek().is_none() {
+        return "no_open_scope";
+    }
+    let mut reason = "scope_for_another_object";
+    for g in scopes {
+        if g.home != data_dir || g.cid != cid {
+            continue;
+        }
+        if now >= g.expires_at {
+            reason = "scope_expired";
+            continue;
+        }
+        return match g.targets.iter().position(|target| target == peer) {
+            None => "peer_not_a_target",
+            Some(i) if &g.proofs[i] != presented => "grant_mismatch",
+            Some(_) => "admitted",
+        };
+    }
+    reason
+}
+
 fn verify_grant(
     grant: &Value,
     requester: &str,
@@ -396,7 +431,29 @@ mod tests {
         assert!(active_grant(home.path(), cid, &targets[1], &id).as_ref() != Some(&grant));
         assert!(active_grant(home.path(), cid, &sender, &id).is_none());
         assert!(active_grant(Path::new("/another-home"), cid, &member, &id).is_none());
+        // The owner's log names which check refused a read, never its grant.
+        let reason = |dir: &Path, cid: &str, peer: &str, presented: &Value| {
+            refusal_reason(dir, cid, peer, &id, presented)
+        };
+        assert_eq!(reason(home.path(), cid, &member, &grant), "admitted");
+        assert_eq!(
+            reason(home.path(), cid, &sender, &grant),
+            "peer_not_a_target"
+        );
+        assert_eq!(
+            reason(home.path(), cid, &member, &altered),
+            "grant_mismatch"
+        );
+        assert_eq!(
+            reason(home.path(), "another", &member, &grant),
+            "scope_for_another_object"
+        );
+        assert_eq!(
+            reason(Path::new("/another-home"), cid, &member, &grant),
+            "scope_for_another_object"
+        );
         drop(scope);
         assert!(active_grant(home.path(), cid, &member, &id).is_none());
+        assert_eq!(reason(home.path(), cid, &member, &grant), "no_open_scope");
     }
 }

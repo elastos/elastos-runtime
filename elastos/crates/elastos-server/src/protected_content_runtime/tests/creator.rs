@@ -2805,3 +2805,20 @@ async fn object_protect_failure_leaves_no_staging() {
     .is_err());
     fixture.harness.assert_no_staging();
 }
+
+#[test]
+fn creator_finality_ready_at_counts_from_the_watch_and_is_never_past() {
+    use crate::protected_content_runtime::{
+        creator_finality_ready_at, RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS,
+    };
+    let lag = RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS;
+    // From the recorded wallet transaction, not from whenever it is asked.
+    assert_eq!(creator_finality_ready_at(Some(1_000), 1_100), 1_000 + lag);
+    // No readable watch: from now.
+    assert_eq!(creator_finality_ready_at(None, 5_000), 5_000 + lag);
+    // A lag longer than usual reads as "any moment now".
+    assert_eq!(
+        creator_finality_ready_at(Some(1_000), 1_000 + lag + 600),
+        1_000 + lag + 660
+    );
+}

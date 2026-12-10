@@ -10647,6 +10647,29 @@ mod tests {
         assert_eq!(value["effect_pending"]["awaits_person"], false);
         assert!(value["effect_pending"].get("external_signer").is_none());
         assert!(value["effect_pending"].get("connector_id").is_none());
+        assert!(value["effect_pending"].get("wait").is_none());
+        assert!(value["effect_pending"].get("ready_at").is_none());
+
+        // A confirmed transaction waiting for finality says so, with when to
+        // expect it, and its sentence no longer claims it is unconfirmed.
+        let finality =
+            crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_finality(
+                1_796_934_178,
+            );
+        assert!(!finality.awaits_person());
+        assert_eq!(finality.reason_label(), "chain_settlement");
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(finality));
+        assert_eq!(value["effect_pending"]["reason"], "chain_settlement");
+        assert_eq!(value["effect_pending"]["wait"], "finality");
+        assert_eq!(value["effect_pending"]["ready_at"], 1_796_934_178_u64);
+        let sentence =
+            crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_finality(1)
+                .to_string();
+        assert!(sentence.contains("confirmed"), "{sentence}");
+        assert!(
+            !sentence.contains("waiting for the network to confirm"),
+            "{sentence}"
+        );
 
         let plain = super::provider_error_from("library_error", &anyhow!("only"));
         assert!(plain.get("effect_pending").is_none());

@@ -47,6 +47,7 @@ import {
   creatorMintFrom,
   pendingBudgetMs,
   pendingPhase,
+  finalityWaitText,
   failureDetailRows,
   fileTypeRefusal,
   RUNTIME_PROTECTABLE_EXTENSIONS,
@@ -159,6 +160,8 @@ test("effectPendingFrom reads an external approval that is waiting on the person
     reason: "wallet_approval",
     awaitsPerson: true,
     connectorId: "metamask",
+    finality: false,
+    readyAt: null,
   });
 });
 
@@ -177,6 +180,34 @@ test("effectPendingFrom reads a chain wait as needing nobody", () => {
   assert.equal(pending.reason, "chain_settlement");
   assert.equal(pending.awaitsPerson, false);
   assert.equal(pending.connectorId, "");
+});
+
+test("effectPendingFrom reads a finality wait and its expected time", () => {
+  const pending = effectPendingFrom({
+    effect_pending: {
+      reason: "chain_settlement",
+      awaits_person: false,
+      wait: "finality",
+      ready_at: 1_796_934_178,
+    },
+  });
+  assert.equal(pending.reason, "chain_settlement");
+  assert.equal(pending.awaitsPerson, false);
+  assert.equal(pending.finality, true);
+  assert.equal(pending.readyAt, 1_796_934_178);
+  // Anything but a whole positive number of seconds is no estimate at all.
+  for (const ready_at of [0, -1, 1.5, "1796934178", null]) {
+    const odd = effectPendingFrom({
+      effect_pending: { reason: "chain_settlement", wait: "finality", ready_at },
+    });
+    assert.equal(odd.finality, true);
+    assert.equal(odd.readyAt, null);
+  }
+  // A plain chain wait is not a finality wait.
+  assert.equal(
+    effectPendingFrom({ effect_pending: { reason: "chain_settlement" } }).finality,
+    false,
+  );
 });
 
 test("effectPendingFrom treats a managed approval as needing nobody", () => {
@@ -797,6 +828,16 @@ test("failureDetailRows names what a wait is waiting for", () => {
       { label: "Waiting for", value: "the network to confirm the transaction" },
     ],
   );
+  assert.deepEqual(
+    failureDetailRows({
+      message: "pending",
+      pending: { reason: "chain_settlement", awaitsPerson: false, connectorId: "", finality: true },
+    }),
+    [
+      { label: "Reported", value: "pending" },
+      { label: "Waiting for", value: "the network to finalize the confirmed transaction" },
+    ],
+  );
 });
 
 test("failureDetailRows omits a field the server did not send", () => {
@@ -867,6 +908,36 @@ test("crossing from waiting on a person to waiting on the chain starts a fresh c
 test("each wait has its own budget", () => {
   assert.equal(pendingBudgetMs({ reason: "person" }), 5 * 60 * 1000);
   assert.equal(pendingBudgetMs({ reason: "chain" }), 2 * 60 * 1000);
+  // Base finality takes about 15 minutes; the page keeps asking well past it.
+  assert.ok(pendingBudgetMs({ reason: "finality" }) >= 25 * 60 * 1000);
+});
+
+// Acceptance case: the mined transaction waits ~15 min for finality. Checking
+// must not pause at two minutes, as it did for a mint that then listed itself.
+test("a finality wait keeps polling past the chain budget, on its own clock", () => {
+  const chain = { awaitsPerson: false, reason: "chain_settlement", finality: false };
+  const finality = { awaitsPerson: false, reason: "chain_settlement", finality: true };
+  const mined = pendingPhase(pendingPhase(null, chain, 0), chain, 60_000);
+  const crossed = pendingPhase(mined, finality, 60_000);
+  assert.equal(crossed.reason, "finality");
+  assert.equal(crossed.waitedMs, 0);
+  const later = pendingPhase(crossed, finality, 60_000 + 16 * 60 * 1000);
+  assert.ok(later.waitedMs < pendingBudgetMs(later), "still checking after 16 minutes");
+  const stuck = pendingPhase(crossed, finality, 60_000 + 60 * 60 * 1000);
+  assert.ok(stuck.waitedMs >= pendingBudgetMs(stuck), "a wait far past finality still stops");
+});
+
+test("finalityWaitText says the transaction is confirmed and when to expect the listing", () => {
+  const readyAt = 1_000_000;
+  const text = finalityWaitText({ readyAt }, (readyAt - 12 * 60) * 1000);
+  assert.match(text, /confirmed/i);
+  assert.match(text, /finaliz/i);
+  assert.match(text, /about 12 min/);
+  assert.doesNotMatch(text, /waiting for the network to confirm/i);
+  // Past the estimate, or with no estimate, never a time gone by.
+  assert.match(finalityWaitText({ readyAt }, (readyAt + 120) * 1000), /any moment now/);
+  assert.match(finalityWaitText({ readyAt: null }, 0), /usually about 15 min/);
+  assert.match(finalityWaitText({ readyAt }, (readyAt - 30) * 1000), /under a minute/);
 });
 
 test("a wait that really does exceed its own budget still stops", () => {

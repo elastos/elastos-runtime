@@ -970,10 +970,22 @@ pub(crate) fn runtime_custody_creator_progress_with_public_metadata(
     creator_progress(mint, Some(stage), false)
 }
 
+/// When a creator's listing is expected to complete: the expected finality
+/// lag after its finality watch was recorded (the wallet transaction), or
+/// after `now` when no watch is readable. A lag longer than usual reads as
+/// "any moment now", never a time gone by.
+pub(crate) fn creator_finality_ready_at(watch_recorded_at: Option<u64>, now: u64) -> u64 {
+    watch_recorded_at
+        .unwrap_or(now)
+        .saturating_add(RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS)
+        .max(now.saturating_add(60))
+}
+
 pub(crate) fn creator_listing_awaiting_seal_finality(
     mint: &PersistedRuntimeMint,
+    ready_at: u64,
 ) -> RuntimeCustodyEffectPending {
-    RuntimeCustodyEffectPending::awaiting_chain_settlement().with_progress(creator_progress(
+    RuntimeCustodyEffectPending::awaiting_finality(ready_at).with_progress(creator_progress(
         mint,
         Some(RuntimeCustodyPublicMetadataStage::Done),
         true,
@@ -1101,6 +1113,10 @@ pub(crate) struct RuntimeCustodyEffectPending {
     /// thing arriving, and a second transport for progress would be a second
     /// thing to keep in step with it.
     progress: Option<Value>,
+    /// Set when the transaction is confirmed and the wait is for chain
+    /// finality: the expected completion time (unix seconds), an estimate
+    /// only, so an app can say roughly when instead of "something is wrong".
+    finality_ready_at: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1128,6 +1144,7 @@ impl RuntimeCustodyEffectPending {
                 connector_id: connector_id.map(ToString::to_string),
             }),
             progress: None,
+            finality_ready_at: None,
         }
     }
 
@@ -1137,6 +1154,18 @@ impl RuntimeCustodyEffectPending {
             reason: RuntimeCustodyEffectPendingReason::ChainSettlement,
             signer: None,
             progress: None,
+            finality_ready_at: None,
+        }
+    }
+
+    /// Confirmed already; waiting for chain finality, expected near
+    /// `ready_at` (unix seconds). Never needs a person.
+    pub(crate) const fn awaiting_finality(ready_at: u64) -> Self {
+        Self {
+            reason: RuntimeCustodyEffectPendingReason::ChainSettlement,
+            signer: None,
+            progress: None,
+            finality_ready_at: Some(ready_at),
         }
     }
 
@@ -1176,6 +1205,10 @@ impl RuntimeCustodyEffectPending {
         if let Some(progress) = self.progress.as_ref() {
             answer["progress"] = progress.clone();
         }
+        if let Some(ready_at) = self.finality_ready_at {
+            answer["wait"] = Value::from("finality");
+            answer["ready_at"] = Value::from(ready_at);
+        }
         answer
     }
 
@@ -1193,6 +1226,15 @@ impl RuntimeCustodyEffectPending {
 impl std::fmt::Display for RuntimeCustodyEffectPending {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.reason {
+            RuntimeCustodyEffectPendingReason::ChainSettlement
+                if self.finality_ready_at.is_some() =>
+            {
+                write!(
+                    formatter,
+                    "The transaction is confirmed and the network is finalizing it (usually about \
+                     15 minutes); the listing completes on its own"
+                )
+            }
             RuntimeCustodyEffectPendingReason::ChainSettlement => write!(
                 formatter,
                 "The transaction is approved and waiting for the network to confirm it; nothing \
