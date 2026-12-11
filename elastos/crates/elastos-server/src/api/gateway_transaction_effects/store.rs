@@ -612,7 +612,8 @@ impl RuntimeTransactionEffect {
         {
             anyhow::bail!("external Chain observation does not match the approved network");
         }
-        self.validate_external_transaction_intent(observation, expected_hash)?;
+        let value = exact_payload_quantity(observation, "value")?;
+        self.validate_external_payment(observation, expected_hash, &value)?;
         exact_payload_quantity(observation, "nonce")?;
         Ok(())
     }
@@ -621,6 +622,24 @@ impl RuntimeTransactionEffect {
         &self,
         transaction: &Value,
         expected_hash: &str,
+    ) -> anyhow::Result<()> {
+        let chain_id = rpc_transaction_chain_id(transaction)?;
+        anyhow::ensure!(
+            self.chain_namespace
+                .strip_prefix("eip155:")
+                .and_then(|value| value.parse::<u64>().ok())
+                == Some(chain_id),
+            "external transaction chain ID differs from the approved network"
+        );
+        let value = rpc_transaction_value(transaction)?;
+        self.validate_external_payment(transaction, expected_hash, &value)
+    }
+
+    fn validate_external_payment(
+        &self,
+        transaction: &Value,
+        expected_hash: &str,
+        value: &[u8],
     ) -> anyhow::Result<()> {
         let matches_hex = |field: &str, expected: &str| {
             transaction[field]
@@ -633,27 +652,11 @@ impl RuntimeTransactionEffect {
         if !matches_hex("hash", expected_hash)
             || !matches_hex("from", &self.address)
             || !matches_hex("to", destination)
-            || exact_payload_quantity(transaction, "value")?
-                != exact_payload_quantity(&self.intent, "value")?
+            || value != exact_payload_quantity(&self.intent, "value")?.as_slice()
             || exact_payload_bytes(transaction, "input")?
                 != exact_payload_bytes(&self.intent, "data")?
         {
             anyhow::bail!("external Chain observation does not match the approved transaction");
-        }
-        if let Some(chain_id) = transaction.get("chainId") {
-            let observed = chain_id
-                .as_str()
-                .and_then(|value| value.strip_prefix("0x"))
-                .and_then(|value| u64::from_str_radix(value, 16).ok());
-            anyhow::ensure!(
-                observed.is_some()
-                    && observed
-                        == self
-                            .chain_namespace
-                            .strip_prefix("eip155:")
-                            .and_then(|value| value.parse::<u64>().ok()),
-                "external transaction chain ID differs from the approved network"
-            );
         }
         Ok(())
     }

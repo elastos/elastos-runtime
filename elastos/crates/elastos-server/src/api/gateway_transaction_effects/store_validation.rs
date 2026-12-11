@@ -362,6 +362,64 @@ pub(in crate::api::gateway) fn exact_payload_quantity(
     {
         anyhow::bail!("transaction payload {field} is not a canonical quantity");
     }
+    decode_quantity_digits(raw, field)
+}
+
+/// RPCs can pad quantities up to a full EVM word. The approved intent uses canonical quantities.
+pub(super) fn rpc_transaction_value(transaction: &Value) -> anyhow::Result<Vec<u8>> {
+    let digits = transaction["value"]
+        .as_str()
+        .and_then(|value| value.strip_prefix("0x"))
+        .ok_or_else(|| anyhow::anyhow!("external transaction is missing its hex value"))?;
+    anyhow::ensure!(
+        !digits.is_empty() && digits.len() <= 64 && digits.bytes().all(|c| c.is_ascii_hexdigit()),
+        "external transaction value is not a bounded EVM quantity"
+    );
+    decode_quantity_digits(digits.trim_start_matches('0'), "value")
+}
+
+pub(super) fn rpc_transaction_chain_id(transaction: &Value) -> anyhow::Result<u64> {
+    let quantity = |field: &str| -> anyhow::Result<Option<u64>> {
+        transaction
+            .get(field)
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                let digits = value
+                    .as_str()
+                    .and_then(|text| text.strip_prefix("0x"))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("external transaction has an invalid {field}")
+                    })?;
+                anyhow::ensure!(
+                    digits.bytes().all(|digit| digit.is_ascii_hexdigit()),
+                    "external transaction has an invalid {field}"
+                );
+                Ok(u64::from_str_radix(digits, 16)?)
+            })
+            .transpose()
+    };
+    let explicit = quantity("chainId")?;
+    let legacy = if quantity("type")?.unwrap_or(0) == 0 {
+        quantity("v")?
+            .map(|v| {
+                v.checked_sub(35).map(|v| v / 2).ok_or_else(|| {
+                    anyhow::anyhow!("legacy transaction v has no EIP-155 chain binding")
+                })
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    anyhow::ensure!(
+        explicit.is_none() || legacy.is_none() || explicit == legacy,
+        "legacy transaction v differs from its chain ID"
+    );
+    explicit
+        .or(legacy)
+        .ok_or_else(|| anyhow::anyhow!("external transaction is missing its chain binding"))
+}
+
+fn decode_quantity_digits(raw: &str, field: &str) -> anyhow::Result<Vec<u8>> {
     let padded;
     let encoded = if raw.len() % 2 == 0 {
         raw

@@ -2080,6 +2080,66 @@ mod approved_request_resume_tests {
         }
     }
 
+    #[test]
+    fn original_external_rpc_transaction_matches_legacy_and_typed_chain_evidence() {
+        let authority = test_authority(
+            "principal:test",
+            "session:test",
+            CREATOR_CAPSULE_ID,
+            "launch:test",
+        );
+        let (_, mut effect, _, hash) = exact_resume_fixture(&authority);
+        effect.intent["value"] = json!("0xab");
+        let mut legacy = json!({
+            "hash": hash, "from": effect.address, "to": effect.intent["to"], "input": effect.intent["data"],
+            "value": format!("0x{:064x}", 171), "nonce": "0x1", "gas": "0x5208",
+            "gasPrice": "0x3b9aca00", "v": "0x422d", "chainId": null,
+        });
+        // Base chain ID 8453 is encoded by EIP-155 v = 2 * 8453 + 35 or + 36.
+        effect
+            .validate_external_transaction_intent(&legacy, &hash)
+            .unwrap();
+        legacy.as_object_mut().unwrap().remove("chainId");
+        legacy["v"] = json!("0x422e");
+        effect
+            .validate_external_transaction_intent(&legacy, &hash)
+            .unwrap();
+
+        let mut typed = legacy.clone();
+        typed.as_object_mut().unwrap().remove("gasPrice");
+        typed["type"] = json!("0x2");
+        typed["chainId"] = json!("0x2105");
+        typed["v"] = json!("0x1");
+        typed["maxFeePerGas"] = json!("0x77359400");
+        typed["maxPriorityFeePerGas"] = json!("0x3b9aca00");
+        typed["value"] = json!("0xAB");
+        effect
+            .validate_external_transaction_intent(&typed, &hash)
+            .unwrap();
+
+        for (base, field, value) in [
+            (&legacy, "v", Value::Null),
+            (&legacy, "v", json!("0x1b")),
+            (&legacy, "chainId", json!("0x14")),
+            (&legacy, "value", json!("0x00ac")),
+            (&legacy, "value", json!(format!("0x{}ab", "0".repeat(63)))),
+            (&typed, "chainId", Value::Null),
+        ] {
+            let mut changed = base.clone();
+            changed[field] = value;
+            assert!(
+                effect
+                    .validate_external_transaction_intent(&changed, &hash)
+                    .is_err(),
+                "{changed}"
+            );
+        }
+        effect.intent["value"] = json!("0x00ab");
+        assert!(effect
+            .validate_external_transaction_intent(&legacy, &hash)
+            .is_err());
+    }
+
     #[tokio::test]
     async fn original_external_mined_receipt_keeps_sender_across_wallet_projection_and_resume() {
         let root = tempfile::tempdir().unwrap();
@@ -2099,7 +2159,8 @@ mod approved_request_resume_tests {
 
         let transaction = json!({
             "hash": hash, "from": effect.address, "to": effect.intent["to"],
-            "value": effect.intent["value"], "input": effect.intent["data"],
+            "value": "0x0000", "input": effect.intent["data"],
+            "type": "0x0", "chainId": null, "v": "0x422d",
         });
         let receipt = json!({ "transactionHash": hash, "blockNumber": "0x21", "status": "0x1" });
         let chain = Arc::new(MockReconcileChainProvider {
@@ -2234,9 +2295,16 @@ mod approved_request_resume_tests {
         });
         effect.wallet_transaction_hash = Some(hash.clone());
         effect.receipt = Some(json!({ "network": effect.network, "hash": hash,
-            "transaction": { "hash": hash, "from": effect.address, "to": effect.intent["to"], "value": effect.intent["value"], "input": effect.intent["data"] }
+            "transaction": { "hash": hash, "from": effect.address, "to": effect.intent["to"], "value": effect.intent["value"], "input": effect.intent["data"], "type": "0x2", "chainId": "0x2105", "v": "0x1" }
         }));
-        let accepted = validated_chain_outcome(&effect).unwrap();
+        let mut accepted = validated_chain_outcome(&effect).unwrap();
+        // Older Wallet projections can lack the chain fields that Runtime now obtains from Chain.
+        let old_tx = accepted.chain_observation["transaction"]
+            .as_object_mut()
+            .unwrap();
+        for field in ["type", "chainId", "v"] {
+            old_tx.remove(field);
+        }
         approval["validated_chain_outcome"] = json!(accepted);
 
         // Wallet persisted this outcome. Runtime has since recorded a mined receipt and a later update time.

@@ -1294,7 +1294,7 @@ async fn project_wallet_transaction_outcome(
                 transaction.is_object(),
                 "Wallet's original transaction is missing"
             );
-            for field in ["to", "value", "input"] {
+            for field in ["to", "value", "input", "type", "chainId", "v"] {
                 if transaction.get(field).is_none() {
                     transaction[field] = outcome.chain_observation["transaction"][field].clone();
                 }
