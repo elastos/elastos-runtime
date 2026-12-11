@@ -137,14 +137,56 @@ test("behaviour sharding partitions the full suite with zero duplicates or omiss
     for (let index = 1; index <= total; index++) {
       const part = list([`--shard=${index}/${total}`]);
       assert.ok(part.length > 0, `shard ${index}/${total} must be non-empty`);
-      if (total >= 3 && index === 1) {
-        assert.deepEqual(part, ["scripts/release-publish.test.mjs"]);
-      }
+      assert.ok(
+        part.length <= Math.ceil(full.length / total),
+        `shard ${index}/${total} must remain balanced (${part.length} vs ${full.length})`,
+      );
       seen.push(...part);
     }
     assert.equal(new Set(seen).size, seen.length, `shards for N=${total} must be disjoint`);
     assert.deepEqual([...seen].sort(), [...full].sort(), `shards for N=${total} must equal full suite`);
   }
+});
+
+test("behaviour sharded execution runs serial browser and parallel node lanes", t => {
+  const root = mkdtempSync(join(tmpdir(), "behaviour-shard-lanes-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const inputs = join(root, "inputs");
+  for (const [prefix, pkg, version] of [
+    ["browser", "playwright", "1.60.0"],
+    ["core", "playwright-core", "1.59.1"],
+  ]) {
+    const dir = join(inputs, prefix, "node_modules", pkg);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ version }));
+  }
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  writeFileSync(join(root, "scripts", "a.test.mjs"), "// pure node\n");
+  writeFileSync(join(root, "scripts", "b.test.mjs"), "// pure node\n");
+  writeFileSync(join(root, "scripts", "c-smoke.mjs"), "// browser smoke\n");
+  const executed = join(root, "executed.txt");
+  writeFileSync(join(root, "scripts", "run-node-tests.mjs"), `
+    import { appendFileSync } from "node:fs";
+    const files = process.argv.slice(2).filter(arg => !arg.startsWith("-"));
+    appendFileSync(${JSON.stringify(executed)}, files.join(",") + "\\n");
+  `);
+  const customScript = join(root, "scripts", "test-behaviour.sh");
+  const patched = readFileSync(script, "utf8")
+    .replace(
+      /all_files=\([\s\S]*?\n\)/,
+      "all_files=(scripts/a.test.mjs scripts/b.test.mjs scripts/c-smoke.mjs)",
+    );
+  writeFileSync(customScript, patched, { mode: 0o755 });
+  const env = { ...process.env, BEHAVIOUR_INPUTS: inputs };
+  delete env.ELASTOS_BROWSER_LAUNCH_LEDGER;
+  delete env.ELASTOS_BEHAVIOUR_LANES;
+  const result = spawnSync("bash", [customScript, "--shard=1/2"], { cwd: root, env, encoding: "utf8", timeout: 10_000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Browser launch summary: 0 relaunch\(es\); limit 3; PASS/);
+  assert.deepEqual(readFileSync(executed, "utf8").trim().split("\n").sort(), [
+    "scripts/a.test.mjs",
+    "scripts/c-smoke.mjs",
+  ]);
 });
 
 test("behaviour sharding rejects malformed or out-of-range shard arguments", () => {

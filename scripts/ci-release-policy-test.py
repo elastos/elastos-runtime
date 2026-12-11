@@ -31,11 +31,11 @@ LOCAL_NORMALIZE_ACTION = "./.github/actions/normalize-rust-toolchain"
 NORMALIZE_ACTION = WORKFLOW.parents[1] / "actions/normalize-rust-toolchain/action.yml"
 UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules-rust"}
 SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux"}
-SCCACHE_LOCAL_ONLY_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux"}
-SCCACHE_SAVED_JOBS = {"lint", "test-elastos", "test-capsules-rust", "source-home-macos"}
+SCCACHE_LOCAL_ONLY_JOBS = {"source-home-linux-arm64", "update-hop-linux"}
+SCCACHE_SAVED_JOBS = {"lint", "test-elastos", "test-capsules-rust", "source-home-macos", "source-home-linux"}
 RUST_CACHE_JOBS = UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS | {"custody-harness-smoke"}
 AGGREGATOR_JOBS = {"test-behaviour": ("test-behaviour-shard",),
-                   "test-capsules": ("test-capsules-rust", "test-capsules-browser")}
+                   "test-capsules": ("test-capsules-rust", "test-capsules-browser", "check-release-musl")}
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -628,12 +628,15 @@ def validate_rust_cache_keys(source):
               if "Swatinem/rust-cache@" in step]
     if not caches:
         raise AssertionError("missing Rust caches")
+    shared_key_jobs = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux"}
     for job, step in caches:
-        # rust-cache's fallback restore key is prefix-key, job, OS and the rustc
+        # rust-cache's fallback restore key is prefix-key, job/shared-key, OS and the rustc
         # environment hash; its lockfile hash covers only the named workspace.
         if not field(step, "prefix-key").endswith(RUST_CACHE_KEY):
             raise AssertionError(f"{job} Rust cache prefix lacks every lockfile and the toolchain")
-        if re.search(r"(?m)^\s+(?:add-rust-environment-hash-key|add-job-id-key|key|shared-key):", step):
+        if re.search(r"(?m)^\s+(?:add-rust-environment-hash-key|add-job-id-key|key):", step):
+            raise AssertionError(f"{job} Rust cache key must keep its compiler and job parts")
+        if re.search(r"(?m)^\s+shared-key:", step) and job not in shared_key_jobs:
             raise AssertionError(f"{job} Rust cache key must keep its compiler and job parts")
 
 
@@ -780,7 +783,8 @@ def validate_dependency_audit(source):
 
 def validate_journey_builds(source, release_source):
     overrides = {"CARGO_PROFILE_RELEASE_LTO": "false",
-                 "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16"}
+                 "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
+                 "CARGO_PROFILE_RELEASE_OPT_LEVEL": "1"}
     for key in overrides:
         if key in release_source or key in source.split("\njobs:\n", 1)[0]:
             raise AssertionError("journey profiles belong only to CI journey jobs")
@@ -795,7 +799,7 @@ def validate_journey_builds(source, release_source):
             raise AssertionError(f"runner build paths belong in the first step: {job}")
         job_steps = steps(job, jobs(source))
         step_source = "\n".join(job_steps)
-        directory_job = "source-home-linux" if job == "source-home-linux-arm64" else job
+        directory_job = "source-home-linux" if job in ("source-home-linux-arm64", "update-hop-linux") else job
         paths, = [step for step in job_steps if step.startswith("name: set job build directories\n")]
         if paths != job_steps[0] or re.search(r"(?m)^        if:", paths):
             raise AssertionError(f"build paths must be set by the first unconditional step: {job}")
@@ -814,9 +818,10 @@ def validate_journey_builds(source, release_source):
             if evaluate(field(profile, "if"), context) != expected:
                 raise AssertionError(f"journey profile changes shipped build: {job} {event} {ref}")
         cache, = [step for step in job_steps if "Swatinem/rust-cache@" in step]
-        # Only jobs whose sccache working set fits cache eviction save SCCACHE_DIR;
-        # source-home-linux x64/arm64 cache Cargo registry inputs only.
-        expected_dirs = [] if job in SCCACHE_LOCAL_ONLY_JOBS else ["${{ env.SCCACHE_DIR }}"]
+        if job in ("source-home-linux", "source-home-linux-arm64"):
+            expected_dirs = ["${{ runner.arch == 'X64' && env.SCCACHE_DIR || '' }}"]
+        else:
+            expected_dirs = ["${{ env.SCCACHE_DIR }}"]
         if field(cache, "cache-targets") != "false" or "source-home-registry" not in cache or \
                 re.findall(r"(?m)^\s*cache-directories: (.*)$", cache) != expected_dirs:
             raise AssertionError(f"source journey cache contains build artifacts: {job}")
@@ -840,7 +845,7 @@ def validate_release_builds_are_hermetic(source):
         raise AssertionError("release jobs must clear any inherited compiler wrapper")
     if re.search(r"(?i)sccache|rust-compile-cache|RUSTC_WRAPPER\s*[=:]\s*['\"]?\w|CI_SAVE_CACHE", source):
         raise AssertionError("shipped release builds use no compiler cache")
-    if re.search(r"CARGO_PROFILE_RELEASE_(?:LTO|CODEGEN_UNITS)", source):
+    if re.search(r"CARGO_PROFILE_RELEASE_(?:LTO|CODEGEN_UNITS|OPT_LEVEL)", source):
         raise AssertionError("release profile retains its owner")
     if re.search(r"uses: actions/cache(?:/save)?@|uses: Swatinem/rust-cache|cache-targets: true|restore-keys:", source):
         raise AssertionError("release workflow permits only exact engine input restore")
@@ -909,12 +914,12 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_musl_gate_covers_both_native_linux_release_sets(self):
         root = WORKFLOW.parents[2]
-        for job in ("source-home-linux", "source-home-linux-arm64"):
-            gate, = [step for step in steps(job) if "name: check native musl release crates" in step]
-            self.assertIn("X64) target=x86_64-unknown-linux-musl", gate)
-            self.assertIn("ARM64) target=aarch64-unknown-linux-musl", gate)
-            self.assertIn('bash scripts/check-release-musl.sh "$target"', gate)
-            self.assertIn("timeout-minutes: 30", gate)
+        gate, = [step for step in steps("check-release-musl") if "name: check native musl release crates" in step]
+        self.assertEqual(field(JOBS["check-release-musl"], "needs"), "source-gate")
+        self.assertIn("- os: ubuntu-24.04\n            target: x86_64-unknown-linux-musl", JOBS["check-release-musl"])
+        self.assertIn("- os: ubuntu-22.04-arm\n            target: aarch64-unknown-linux-musl", JOBS["check-release-musl"])
+        self.assertIn('bash scripts/check-release-musl.sh "${{ matrix.target }}"', gate)
+        self.assertIn("timeout-minutes: 30", gate)
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)
             log = fixture / "commands.jsonl"
@@ -1318,17 +1323,19 @@ class ReleasePolicyTests(unittest.TestCase):
             registry, = [index for index, step in enumerate(job_steps) if "Swatinem/rust-cache@" in step]
             # The trusted registry cache restores and saves the action's local objects.
             self.assertLess(setup, registry, job)
-            if job in SCCACHE_LOCAL_ONLY_JOBS:
-                self.assertEqual(re.findall(r"(?m)^\s*cache-directories: (.*)$", job_steps[registry]), [], job)
+            if job in ("source-home-linux", "source-home-linux-arm64"):
+                self.assertEqual(field(job_steps[registry], "cache-directories"),
+                                 "${{ runner.arch == 'X64' && env.SCCACHE_DIR || '' }}", job)
             else:
                 self.assertEqual(field(job_steps[registry], "cache-directories"), "${{ env.SCCACHE_DIR }}", job)
 
     def test_repository_cache_inventory_fits_github_10gb_cap(self):
-        """Every cache writer is allowlisted; hard sccache caps plus measured baselines total 7866 MiB <= 8200 MiB.
+        """Every cache writer is allowlisted; hard sccache caps plus measured baselines total 8178 MiB <= 8200 MiB.
 
-        Hard SCCACHE_CACHE_SIZE limits govern SCCACHE_SAVED_JOBS (5646 MiB); non-sccache target-build, Cargo
+        Hard SCCACHE_CACHE_SIZE limits govern SCCACHE_SAVED_JOBS (6098 MiB); non-sccache target-build, Cargo
         registry, apt (run_id-keyed), kubo, llama, and previous-release writers are itemized against live
-        measured baselines rather than hard per-directory eviction limits.
+        measured baselines rather than hard per-directory eviction limits. update-hop-linux consumes the
+        shared Linux x64 sccache read-only (save-if: false) so it adds 0 MiB.
         """
         # Maps (job, prefix-key) -> (expected cache-targets, expected cache-directories, non-sccache baseline MiB)
         expected_rust_cache_writers = {
@@ -1336,10 +1343,13 @@ class ReleasePolicyTests(unittest.TestCase):
             ("test-elastos", "${{ runner.os }}-elastos-test-bd" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
             ("test-capsules-rust", "${{ runner.os }}-capsules-bd" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
             ("custody-harness-smoke", "${{ runner.os }}-custody-smoke-bd" + RUST_CACHE_KEY): (None, "target-build", 140 + 750),
-            ("source-home-linux", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v2" + RUST_CACHE_KEY): ("false", None, 140),
-            ("source-home-linux-arm64", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v2" + RUST_CACHE_KEY): ("false", None, 140),
+            ("source-home-linux", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3" + RUST_CACHE_KEY):
+                ("false", "${{ runner.arch == 'X64' && env.SCCACHE_DIR || '' }}", 140),
+            ("source-home-linux-arm64", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3" + RUST_CACHE_KEY):
+                ("false", "${{ runner.arch == 'X64' && env.SCCACHE_DIR || '' }}", 140),
             ("source-home-macos", "${{ runner.os }}-source-home-registry" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
-            ("update-hop-linux", "ubuntu-24.04-${{ runner.arch }}-update-hop-source-home-registry-v2" + RUST_CACHE_KEY): ("false", None, 140),
+            ("update-hop-linux", "ubuntu-24.04-${{ runner.arch }}-source-home-registry-v3" + RUST_CACHE_KEY):
+                ("false", "${{ env.SCCACHE_DIR }}", 0),
         }
         # Maps (job, step name, key) -> (expected path, measured baseline MiB)
         expected_save_cache_writers = {
@@ -1408,13 +1418,13 @@ class ReleasePolicyTests(unittest.TestCase):
         persisted_sccache = sum(
             size_mib(field([step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step][0], "cache-size"))
             for job in SCCACHE_SAVED_JOBS)
-        self.assertEqual(persisted_sccache, 5646)
+        self.assertEqual(persisted_sccache, 6098)
         rust_baselines = sum(baseline for _, _, baseline in expected_rust_cache_writers.values())
-        self.assertEqual(rust_baselines, 1870)
+        self.assertEqual(rust_baselines, 1730)
         non_rust_baselines = sum(baseline for _, baseline in expected_save_cache_writers.values())
         self.assertEqual(non_rust_baselines, 350)
         total_mib = persisted_sccache + rust_baselines + non_rust_baselines
-        self.assertEqual(total_mib, 7866)
+        self.assertEqual(total_mib, 8178)
         self.assertLessEqual(total_mib, 8200, f"repository cache inventory {total_mib} MiB exceeds budget")
 
     def test_sccache_failures_leave_normal_builds_enabled(self):
@@ -1525,6 +1535,7 @@ class ReleasePolicyTests(unittest.TestCase):
         mutations = (
             SOURCE.replace('CARGO_PROFILE_RELEASE_LTO=false', 'CARGO_PROFILE_RELEASE_LTO=true', 1),
             SOURCE.replace('CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16', 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1', 1),
+            SOURCE.replace('CARGO_PROFILE_RELEASE_OPT_LEVEL=1', 'CARGO_PROFILE_RELEASE_OPT_LEVEL=3', 1),
             SOURCE.replace('source-home-linux-target', 'separate-target', 1),
             SOURCE.replace('name: set job build directories\n',
                            'name: set job build directories\n        if: false\n', 1),
@@ -1562,7 +1573,7 @@ class ReleasePolicyTests(unittest.TestCase):
                     subprocess.run(["bash", "-e", "-c", exports], env=env, check=True)
                     env.update(dict(line.split("=", 1) for line in (root / "env").read_text().splitlines()))
                     target, build = Path(env["CARGO_TARGET_DIR"]), Path(env["CARGO_BUILD_BUILD_DIR"])
-                    directory_job = "source-home-linux" if job == "source-home-linux-arm64" else job
+                    directory_job = "source-home-linux" if job in ("source-home-linux-arm64", "update-hop-linux") else job
                     self.assertEqual(target, root / (directory_job + "-target"))
                     self.assertEqual(build, root / (directory_job + "-build"))
                     self.assertFalse(target.exists())
@@ -1922,7 +1933,8 @@ class ReleasePolicyTests(unittest.TestCase):
         for job in JOBS:
             for step in steps(job):
                 if "Swatinem/rust-cache@" in step:
-                    self.assertEqual(field(step, "save-if"), "${{ env.CI_SAVE_CACHE == 'true' }}",
+                    expected_save_if = "false" if job == "update-hop-linux" else "${{ env.CI_SAVE_CACHE == 'true' }}"
+                    self.assertEqual(field(step, "save-if"), expected_save_if,
                                      f"rust-cache in {job} must use the trusted writer guard")
                 if "actions/cache@" in step:
                     self.fail(f"{job} uses actions/cache, which also saves from PR runs")
@@ -2191,6 +2203,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "test-capsules": ("test-capsules", "ubuntu-24.04"),
             "test-capsules-rust": ("test-capsules-rust", "ubuntu-24.04"),
             "test-capsules-browser": ("test-capsules-browser", "ubuntu-24.04"),
+            "check-release-musl": ("check-release-musl (${{ matrix.target }})", "${{ matrix.os }}"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),
             "release-upstream-paths": ("release-upstream-paths", "ubuntu-24.04"),
             "release-upstream-assets": ("release-upstream-assets (${{ matrix.platform }})", "${{ matrix.os }}"),
@@ -2242,6 +2255,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "needs.test-behaviour-shard.result": "skipped",
             "needs.test-capsules-rust.result": "skipped",
             "needs.test-capsules-browser.result": "skipped",
+            "needs.check-release-musl.result": "skipped",
         }
         for job in AGGREGATOR_JOBS:
             self.assertFalse(job_runs(job, {"github.event_name": "schedule", **all_skipped}), job)
@@ -2253,14 +2267,21 @@ class ReleasePolicyTests(unittest.TestCase):
                         "needs.test-behaviour-shard.result": result,
                         "needs.test-capsules-rust.result": result,
                         "needs.test-capsules-browser.result": result,
+                        "needs.check-release-musl.result": result,
                     }
                     self.assertTrue(job_runs(job, context), (job, event, result))
-        for rust_result, browser_result in (("failure", "skipped"), ("skipped", "failure"), ("success", "failure")):
+        for rust_result, browser_result, musl_result in (
+                ("failure", "skipped", "skipped"),
+                ("skipped", "failure", "skipped"),
+                ("skipped", "skipped", "failure"),
+                ("success", "failure", "success"),
+                ("success", "success", "failure")):
             self.assertTrue(job_runs("test-capsules", {
                 "github.event_name": "pull_request",
                 "needs.test-capsules-rust.result": rust_result,
                 "needs.test-capsules-browser.result": browser_result,
-            }), (rust_result, browser_result))
+                "needs.check-release-musl.result": musl_result,
+            }), (rust_result, browser_result, musl_result))
 
     def run_cancel_watcher(self, polls):
         """Run the watcher shell against successive job lists; return (status, cancels, polls used)."""
