@@ -761,14 +761,14 @@ async fn public_fresh_store_ready_through_bootstrap_without_preferred_peer() {
 
     // Two swarm peers, the preferred peer not needed among them: ready.
     let status = PublicIpfsStore::status(&home.registry).await;
-    assert_eq!(status.liveness, StoreLiveness::Running);
-    assert!(status.ready);
-    assert_eq!(status.peers, 2);
+    assert_eq!(status.liveness(), StoreLiveness::Running);
+    assert!(status.is_ready());
+    assert_eq!(status.peers(), 2);
     store.last().peers.store(0, Ordering::SeqCst);
     let status = PublicIpfsStore::status(&home.registry).await;
-    assert_eq!(status.liveness, StoreLiveness::Running);
-    assert!(!status.ready);
-    assert_eq!(status.peers, 0);
+    assert_eq!(status.liveness(), StoreLiveness::Running);
+    assert!(!status.is_ready());
+    assert_eq!(status.peers(), 0);
 }
 
 #[tokio::test]
@@ -1045,7 +1045,7 @@ async fn public_supervisor_starts_when_enabled() {
         fake.ops().contains(&"ensure_started".to_string())
     })
     .await;
-    assert!(PublicIpfsStore::status(&home.registry).await.ready);
+    assert!(PublicIpfsStore::status(&home.registry).await.is_ready());
     supervisor.shutdown(&home.registry, &home.data_dir).await;
     assert!(!registered(&home.registry).await);
     assert_eq!(fake.shutdown_calls.load(Ordering::SeqCst), 1);
@@ -1136,7 +1136,8 @@ async fn public_status_timeout_is_unknown_and_never_restarts() {
     assert!(started.elapsed() >= STATUS_TIMEOUT);
     // The slot is still owned by the first read: no second read is queued.
     let busy = PublicIpfsStore::status(&home.registry).await;
-    assert_eq!(busy.liveness, StoreLiveness::Unknown);
+    assert_eq!(busy.liveness(), StoreLiveness::Unknown);
+    assert!(!busy.is_ready());
 
     let supervisor = PublicIpfsSupervisor::spawn(home.registry.clone(), home.data_dir.clone());
     // Release one second before the 4th tick, never on it: a tick and the
@@ -1838,7 +1839,7 @@ async fn public_gate_closed_stop_pending_retried() {
             .unwrap();
     }
     let read = PublicIpfsStore::status(&home.registry).await;
-    assert_eq!(read.liveness, StoreLiveness::Running);
+    assert_eq!(read.liveness(), StoreLiveness::Running);
     close_public_metadata_gate(&home.data_dir);
 
     // An unregister already in flight keeps this tick's Stop pending.
@@ -1854,7 +1855,7 @@ async fn public_gate_closed_stop_pending_retried() {
     .await;
     supervise_once(&home.registry, &home.data_dir).await;
     assert_eq!(
-        PublicIpfsStore::last_known(&home.registry).map(|status| status.liveness),
+        PublicIpfsStore::last_known(&home.registry).map(|status| status.liveness()),
         Some(StoreLiveness::Running),
         "the paused card keeps the last-known running state"
     );
@@ -1882,7 +1883,7 @@ async fn public_gate_closed_supervisor_stops_unknown_liveness() {
     let _held = slow.hold("status");
     register_fake(&home.registry, slow.clone()).await;
     assert_eq!(
-        PublicIpfsStore::status(&home.registry).await.liveness,
+        PublicIpfsStore::status(&home.registry).await.liveness(),
         StoreLiveness::Unknown
     );
     close_public_metadata_gate(&home.data_dir);
@@ -1996,4 +1997,118 @@ async fn public_gate_closed_withdrawal_and_shutdown_still_run() {
     supervisor.shutdown(&other.registry, &other.data_dir).await;
     assert!(fake.shutdown_calls.load(Ordering::SeqCst) >= 1);
     assert!(!registered(&other.registry).await);
+}
+
+#[tokio::test]
+async fn status_unknown_never_reports_ready_and_pre_status_start_error_is_preserved() {
+    assert!(!PublicStoreStatus::UNKNOWN.is_ready());
+    assert!(!PublicStoreStatus::Unknown {
+        peers: 7,
+        swarm_port: Some(4001),
+        preferred_swarm_port: Some(4001),
+        preferred_port_busy: false,
+        detail: Some("ready?".into()),
+    }
+    .is_ready());
+    assert!(!PublicStoreStatus::DOWN.is_ready());
+
+    // Calling PublicIpfsStore::start BEFORE the first status() call still creates
+    // the StatusSlot so any start error is immediately preserved on status().
+    let home = home();
+    let _store = FakeStore::install(
+        &home.data_dir,
+        Arc::new(|fake: &FakeBridge| {
+            fake.fail("ensure_started", "bootstrap unreachable");
+        }),
+    );
+    record_consent(&home.data_dir, ConsentState::Enabled).await;
+    let guard = guard(&home.data_dir).await;
+    let err = PublicIpfsStore::start(&home.registry, &home.data_dir, &guard)
+        .await
+        .unwrap_err();
+    assert!(err.detail().contains("bootstrap unreachable"));
+
+    let status = PublicIpfsStore::status(&home.registry).await;
+    assert_eq!(status.liveness(), StoreLiveness::Down);
+    assert!(!status.is_ready());
+    assert!(
+        status
+            .detail()
+            .as_deref()
+            .is_some_and(|d| d.contains("bootstrap unreachable")),
+        "{:?}",
+        status.detail()
+    );
+}
+
+#[tokio::test]
+async fn start_runs_ensure_started_before_ready_registration_and_rolls_back_on_failure() {
+    let home = home();
+    let store = FakeStore::install(
+        &home.data_dir,
+        Arc::new(|fake: &FakeBridge| {
+            fake.fail("ensure_started", "simulated start failure");
+        }),
+    );
+    record_consent(&home.data_dir, ConsentState::Enabled).await;
+    let guard = guard(&home.data_dir).await;
+    let err = PublicIpfsStore::start(&home.registry, &home.data_dir, &guard)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), PublicMetadataErrorCode::NotReady);
+    // Registration is not left Ready and the launched provider was shut down.
+    assert!(!registered(&home.registry).await);
+    assert!(
+        !home
+            .registry
+            .has_runtime_provider_target_registration(PUBLIC_IPFS_TARGET)
+            .await
+    );
+    assert_eq!(store.launches(), 1);
+    assert!(store.last().shutdown_calls.load(Ordering::SeqCst) >= 1);
+    assert!(read_public_coord(&home.data_dir).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn shutdown_and_disabled_cleanup_clear_settling_and_orphaned_kubo() {
+    // 1. Settling registration cleared on shutdown.
+    let home = home();
+    let _store = FakeStore::install(&home.data_dir, no_configure());
+    let settling = Arc::new(FakeBridge::new());
+    settling.script_shutdown(vec![
+        Err(ProviderError::Provider("busy".into())),
+        Err(ProviderError::Provider("busy".into())),
+        Err(ProviderError::Provider("busy".into())),
+        Ok(()),
+    ]);
+    register_fake(&home.registry, settling.clone()).await;
+    assert!(home
+        .registry
+        .unregister_runtime_provider_target(PUBLIC_IPFS_TARGET)
+        .await
+        .is_err());
+    assert!(
+        home.registry
+            .has_runtime_provider_target_registration(PUBLIC_IPFS_TARGET)
+            .await
+    );
+    let supervisor = PublicIpfsSupervisor::spawn(home.registry.clone(), home.data_dir.clone());
+    supervisor.shutdown(&home.registry, &home.data_dir).await;
+    assert!(
+        !home
+            .registry
+            .has_runtime_provider_target_registration(PUBLIC_IPFS_TARGET)
+            .await
+    );
+
+    // 2. Orphaned Kubo with no registration cleared on supervisor shutdown too.
+    let other = self::home();
+    let store2 = FakeStore::install(&other.data_dir, no_configure());
+    let mut orphan = KuboStandIn::spawn(&other.data_dir, None);
+    assert!(orphan.took_lock());
+    let supervisor2 = PublicIpfsSupervisor::spawn(other.registry.clone(), other.data_dir.clone());
+    supervisor2.shutdown(&other.registry, &other.data_dir).await;
+    assert_eq!(store2.signals(), [(orphan.pid as i32, libc::SIGTERM)]);
+    assert!(orphan.exit_status().is_some());
+    assert_eq!(public_repo_lock_holder(&other.data_dir).unwrap(), None);
 }

@@ -1384,7 +1384,7 @@ async fn public_signature_stable_when_nothing_changes() {
     let _held = slow.hold("status");
     read_status(&fixture).await;
     assert_eq!(
-        PublicIpfsStore::status(&fixture.registry).await.liveness,
+        PublicIpfsStore::status(&fixture.registry).await.liveness(),
         crate::public_ipfs_store::StoreLiveness::Unknown
     );
     assert_eq!(signature(&fixture).unwrap(), running, "a busy slot");

@@ -574,12 +574,8 @@ pub(crate) fn prepare_rollover(
             {
                 return Err(CustodyRefusal::new("checks_failed").into());
             }
-            let descriptors = distinct_custody_node_descriptors(
-                members
-                    .into_iter()
-                    .map(|member| member.descriptor)
-                    .collect(),
-            )?;
+            let (records, raw_descriptors) = slot_records_and_descriptors(members);
+            let descriptors = distinct_custody_node_descriptors(raw_descriptors)?;
             let authority = crate::protected_content_config::read_policy_authority_key(
                 &policy_authority_key_path(data_dir),
             )?;
@@ -594,7 +590,19 @@ pub(crate) fn prepare_rollover(
                 now,
             )?;
             let bytes = serde_json::to_vec(&serde_json::to_value(&config)?)?;
-            crate::protected_content_runtime::validate_generated_custody_composition(bytes)
+            let validated =
+                crate::protected_content_runtime::validate_generated_custody_composition(bytes)?;
+            let config_sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&validated)));
+            let staged_members = serde_json::to_vec(&PoolMembersRecordV1 {
+                schema: POOL_MEMBERS_SCHEMA_V1.to_string(),
+                config_sha256,
+                members: records.into_values().collect(),
+            })?;
+            crate::protected_content_runtime::write_owner_only_bytes(
+                &staged_rollover_members_path(data_dir),
+                &staged_members,
+            )?;
+            Ok(validated)
         },
     )
 }
@@ -1540,26 +1548,7 @@ pub(crate) async fn install(
         return Err(CustodyRefusal::with_detail("checks_failed", failed.join(",")).into());
     }
 
-    let mut records = BTreeMap::new();
-    let mut descriptors = Vec::with_capacity(members.len());
-    for member in members {
-        let key_hex = node_public_key_hex(&member.descriptor);
-        records.insert(
-            key_hex.clone(),
-            PoolMemberRecordV1 {
-                share: 0,
-                node_public_key_hex: key_hex,
-                run_by: member.run_by(),
-                location: member.descriptor.failure_domain.clone(),
-                home_id: member.peer_did(),
-                provides: member.provides,
-                ipfs_peer_id: member.ipfs_peer_id,
-                fingerprint: member.fingerprint,
-                card: member.card,
-            },
-        );
-        descriptors.push(member.descriptor);
-    }
+    let (mut records, descriptors) = slot_records_and_descriptors(members);
     // The committee rules stay the authority. The checks above only name who
     // breaks them, so a refusal here means the two disagree.
     let descriptors = distinct_custody_node_descriptors(descriptors).map_err(|error| {
@@ -2838,6 +2827,106 @@ fn write_members_record(data_dir: &Path, config_sha256: &str, members: &[PoolMem
     }
 }
 
+fn slot_records_and_descriptors(
+    members: Vec<SlotMember>,
+) -> (
+    BTreeMap<String, PoolMemberRecordV1>,
+    Vec<ValidatedCustodyNodeDescriptor>,
+) {
+    let mut records = BTreeMap::new();
+    let mut descriptors = Vec::with_capacity(members.len());
+    for member in members {
+        let key_hex = node_public_key_hex(&member.descriptor);
+        records.insert(
+            key_hex.clone(),
+            PoolMemberRecordV1 {
+                share: 0,
+                node_public_key_hex: key_hex,
+                run_by: member.run_by(),
+                location: member.descriptor.failure_domain.clone(),
+                home_id: member.peer_did(),
+                provides: member.provides,
+                ipfs_peer_id: member.ipfs_peer_id,
+                fingerprint: member.fingerprint,
+                card: member.card,
+            },
+        );
+        descriptors.push(member.descriptor);
+    }
+    (records, descriptors)
+}
+
+pub(crate) fn staged_rollover_members_path(data_dir: &Path) -> PathBuf {
+    protected_content_root(data_dir).join("staged-rollover-members.json")
+}
+
+/// Updates and reconciles `PoolMembersRecordV1` (`config_sha256` and full
+/// member cards/labels when staged successor metadata exists, or kept
+/// member shares/routes otherwise) against the newly activated composition.
+pub(crate) fn sync_members_record_config_sha256(
+    data_dir: &Path,
+    new_config_sha256: &str,
+) -> anyhow::Result<()> {
+    let Some(pool) = installed_pool(data_dir)? else {
+        return Ok(());
+    };
+    if pool.config_sha256 != new_config_sha256 {
+        return Ok(());
+    }
+    let staged = load_members_record_at(&staged_rollover_members_path(data_dir))?.filter(|rec| {
+        rec.schema == POOL_MEMBERS_SCHEMA_V1 && rec.config_sha256 == new_config_sha256
+    });
+    let existing = load_members_record(data_dir)?;
+    if staged.is_none() && existing.is_none() {
+        return Ok(());
+    }
+    let existing_members = existing
+        .as_ref()
+        .filter(|rec| rec.schema == POOL_MEMBERS_SCHEMA_V1)
+        .map(|rec| rec.members.as_slice())
+        .unwrap_or(&[]);
+    let staged_members = staged
+        .as_ref()
+        .map(|rec| rec.members.as_slice())
+        .unwrap_or(&[]);
+    let mut reconciled = Vec::with_capacity(pool.nodes.len());
+    for node in &pool.nodes {
+        if let Some(mut next) = staged_members
+            .iter()
+            .chain(existing_members.iter())
+            .find(|member| member.node_public_key_hex == node.node_public_key_hex)
+            .cloned()
+        {
+            next.share = node.share;
+            next.home_id = node.peer_did.clone();
+            reconciled.push(next);
+        }
+    }
+    reconciled.sort_by_key(|member| member.share);
+    if existing.is_none() && reconciled.is_empty() {
+        return Ok(());
+    }
+    let unchanged = existing.as_ref().is_some_and(|rec| {
+        rec.config_sha256 == new_config_sha256
+            && rec.members.len() == reconciled.len()
+            && rec.members.iter().zip(&reconciled).all(|(old, new)| {
+                old.share == new.share
+                    && old.node_public_key_hex == new.node_public_key_hex
+                    && old.home_id == new.home_id
+                    && old.card == new.card
+            })
+    });
+    if unchanged {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(&PoolMembersRecordV1 {
+        schema: POOL_MEMBERS_SCHEMA_V1.to_string(),
+        config_sha256: new_config_sha256.to_string(),
+        members: reconciled,
+    })?;
+    crate::protected_content_runtime::write_owner_only_bytes(&pool_members_path(data_dir), &bytes)
+}
+
 /// The members record for this pool file, if one was kept for it.
 fn read_members_record(data_dir: &Path, config_sha256: &str) -> Option<PoolMembersRecordV1> {
     let record = match load_members_record(data_dir) {
@@ -2895,13 +2984,16 @@ fn remove_stale_members_record(data_dir: &Path) -> anyhow::Result<()> {
     }
 }
 
-fn load_members_record(data_dir: &Path) -> anyhow::Result<Option<PoolMembersRecordV1>> {
-    let path = pool_members_path(data_dir);
-    if !path_present(&path)? {
+fn load_members_record_at(path: &Path) -> anyhow::Result<Option<PoolMembersRecordV1>> {
+    if !path_present(path)? {
         return Ok(None);
     }
-    let bytes = read_owner_only_file(&path, MAX_POOL_MEMBERS_FILE_BYTES, "custody pool members")?;
+    let bytes = read_owner_only_file(path, MAX_POOL_MEMBERS_FILE_BYTES, "custody pool members")?;
     Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn load_members_record(data_dir: &Path) -> anyhow::Result<Option<PoolMembersRecordV1>> {
+    load_members_record_at(&pool_members_path(data_dir))
 }
 
 /// The pool the Runtime loader accepts, with the facts the Active view shows.

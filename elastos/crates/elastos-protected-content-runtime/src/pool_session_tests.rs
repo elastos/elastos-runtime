@@ -895,6 +895,8 @@ async fn decrypt_refusal_answers_decrypt_unavailable() {
     let item = item(PoolSessionContentKindV1::Object, 0x21);
     let prepared = h.prepared(&item, &source(1)).await;
     // L11: the decrypt provider's capacity refusal, and an unreachable one.
+    // DecryptUnavailable transitions to UncertainOpen and is never rolled back
+    // to Prepared, so each open attempt requires a fresh prepared session.
     *h.decrypt.0.open_failure.lock().unwrap() = Some(ProviderFailureCodeV1::BackendUnavailable);
     assert_eq!(
         h.server
@@ -902,11 +904,22 @@ async fn decrypt_refusal_answers_decrypt_unavailable() {
             .await,
         Err(PoolSessionRefusal::DecryptUnavailable)
     );
+    assert_eq!(
+        h.server
+            .open(open_request(&item, &prepared), &source(1), OPEN_AT)
+            .await,
+        Err(PoolSessionRefusal::UnknownSession)
+    );
+    h.server
+        .close(prepared.session_id, &source(1))
+        .await
+        .unwrap();
     *h.decrypt.0.open_failure.lock().unwrap() = None;
+    let prepared2 = h.prepared(&item, &source(1)).await;
     h.decrypt.0.open_unreachable.store(true, Ordering::SeqCst);
     let refused = h
         .server
-        .open(open_request(&item, &prepared), &source(1), OPEN_AT)
+        .open(open_request(&item, &prepared2), &source(1), OPEN_AT)
         .await;
     assert_eq!(refused, Err(PoolSessionRefusal::DecryptUnavailable));
     assert_eq!(refused.unwrap_err().code(), "decrypt_unavailable");
@@ -1605,3 +1618,105 @@ async fn wci_operated_host_serves_sessions() {
 // AUDIT-REPRO J3 (red tests, no fix).
 mod audit_j3_renewed_session;
 mod audit_j4_pool_session;
+
+#[tokio::test]
+async fn decrypt_unavailable_open_transitions_to_uncertain_open_and_sends_both_cleanups() {
+    let h = harness();
+    let item = item(PoolSessionContentKindV1::Object, 0x22);
+    let prepared = h.prepared(&item, &source(1)).await;
+    h.decrypt.0.open_unreachable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        h.server
+            .open(open_request(&item, &prepared), &source(1), OPEN_AT)
+            .await,
+        Err(PoolSessionRefusal::DecryptUnavailable)
+    );
+    // Retrying open on the same prepared session must be refused (UncertainOpen, not Prepared).
+    h.decrypt.0.open_unreachable.store(false, Ordering::SeqCst);
+    assert_eq!(
+        h.server
+            .open(open_request(&item, &prepared), &source(1), OPEN_AT)
+            .await,
+        Err(PoolSessionRefusal::UnknownSession)
+    );
+    assert!(h.content.discarded().is_empty());
+    // Cleanup via close sends BOTH CancelPrepared and CloseViewer and discards.
+    h.server
+        .close(prepared.session_id, &source(1))
+        .await
+        .unwrap();
+    assert_eq!(h.decrypt.calls("cancel_prepared_recipient").len(), 1);
+    assert_eq!(h.decrypt.calls("close_viewer_session").len(), 1);
+    assert_eq!(h.content.discarded(), vec![prepared.session_id]);
+}
+
+#[tokio::test]
+async fn close_during_active_reads_defers_discard_until_last_read_guard_drops() {
+    let h = harness();
+    let item = item(PoolSessionContentKindV1::Object, 0x23);
+    let opened = h.opened(&item, &source(1)).await;
+    let gate = h.content.0.gates.close("part");
+
+    let s1 = h.server.clone();
+    let r1 = tokio::spawn(async move {
+        s1.read(
+            PoolSessionReadV1 {
+                session_id: opened.session_id,
+                part: ViewerPartIndexV1::ObjectChunk(0),
+            },
+            &source(1),
+            READ_AT,
+        )
+        .await
+    });
+    let s2 = h.server.clone();
+    let r2 = tokio::spawn(async move {
+        s2.read(
+            PoolSessionReadV1 {
+                session_id: opened.session_id,
+                part: ViewerPartIndexV1::ObjectChunk(1),
+            },
+            &source(1),
+            READ_AT,
+        )
+        .await
+    });
+    settle().await;
+
+    // Close while both reads are inside content.part: CloseViewer runs, Discard waits.
+    h.server.close(opened.session_id, &source(1)).await.unwrap();
+    assert_eq!(h.decrypt.calls("close_viewer_session").len(), 1);
+    assert!(
+        h.content.discarded().is_empty(),
+        "close() must not discard while active reads hold the stage"
+    );
+
+    // Release first read only: still one active read -> still not discarded.
+    gate.add_permits(1);
+    assert_eq!(r1.await.unwrap(), Err(PoolSessionRefusal::UnknownSession));
+    assert!(h.content.discarded().is_empty());
+
+    // Release second (last) read: ReadGuard::drop runs Discard and frees slot.
+    gate.add_permits(1);
+    assert_eq!(r2.await.unwrap(), Err(PoolSessionRefusal::UnknownSession));
+    assert_eq!(h.content.discarded(), vec![opened.session_id]);
+}
+
+#[tokio::test]
+async fn sweep_stale_cleans_abandoned_prepare_without_incoming_rpc() {
+    let h = harness_with(ServePolicyV1::DEFAULT, None, 1);
+    let item = item(PoolSessionContentKindV1::Object, 0x24);
+    let gate = h.decrypt.0.gates.close("prepare_recipient_v2");
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(40),
+        h.server
+            .prepare(item.prepare(BUYER_RUNTIME_SEED), &source(1), PREPARE_AT),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    gate.add_permits(4);
+    // Background periodic sweep frees the abandoned slot with no new RPC call.
+    assert_eq!(h.server.sweep_stale(PREPARE_AT + 1).await, 0);
+    // Slot is now free for a new prepare at node_budget = 1.
+    h.prepared(&item, &source(2)).await;
+}

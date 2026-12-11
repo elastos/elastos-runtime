@@ -93,6 +93,10 @@ impl SignedPoolRolloverProposalV1 {
         })
     }
 
+    pub fn statement(&self) -> &PoolRolloverProposalV1 {
+        &self.statement
+    }
+
     /// Verify against the actual current head and the exact staged candidate.
     /// The composition digest is independently calculated from staged bytes.
     pub fn verify(

@@ -246,13 +246,15 @@ mod library_publish;
 mod listing;
 mod publish_engine;
 mod viewer;
+mod viewer_lifecycle;
 
 pub use self::creator::*;
 pub(crate) use self::creator_progress::*;
 pub use self::custody::*;
 pub use self::library_publish::*;
 pub(crate) use self::listing::*;
-pub use self::viewer::*;
+pub(crate) use self::viewer::*;
+pub use self::viewer_lifecycle::*;
 
 const PROTECTED_CONTENT_ROOT: &str = "protected-content";
 const CUSTODY_COMPOSITION_CONFIG_FILE: &str = "protected-content/custody-composition.json";
