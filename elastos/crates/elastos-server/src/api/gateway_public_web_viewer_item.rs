@@ -12,7 +12,7 @@ use elastos_protected_content_runtime::RuntimeContentIdentityV1;
 use serde::{Deserialize, Serialize};
 
 use super::gateway::gateway_marketplace_listing::token_uri_folder_cid;
-use super::gateway_public_web_viewer::PublicWebViewerError;
+use super::gateway_public_web_viewer::{backend_failure, backend_step, PublicWebViewerError};
 use crate::protected_content_runtime::{
     load_runtime_custody_listing, runtime_custody_listing_chain_index,
     RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS,
@@ -134,7 +134,7 @@ pub(crate) fn resolve_local_mint(
 ) -> Result<String, PublicWebViewerError> {
     let namespace = format!("eip155:{expected_chain_id}");
     let index = runtime_custody_listing_chain_index(data_dir, GATEWAY_LISTING_READER)
-        .map_err(|_| PublicWebViewerError::Backend)?;
+        .map_err(backend_step("listing index"))?;
     let mut mints = index
         .into_iter()
         .filter(|entry| {
@@ -155,9 +155,9 @@ pub(crate) fn resolve_local_mint(
         let digest = hex::decode(&mint_id)
             .ok()
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            .ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("listing index", &"a listed mint id is malformed"))?;
         let listing = load_runtime_custody_listing(data_dir, Digest32::new(digest))
-            .map_err(|_| PublicWebViewerError::Backend)?
+            .map_err(backend_step("listing load"))?
             .ok_or(PublicWebViewerError::NotFound)?;
         // The chain and the marketplace name the folder's `metadata.json`;
         // a listing may store the folder itself. Both name one folder CID.
@@ -212,7 +212,7 @@ pub(crate) fn describe_content(
                 .map(|(index, entry)| {
                     Ok(ViewerRendition {
                         rendition: u8::try_from(index)
-                            .map_err(|_| PublicWebViewerError::Backend)?,
+                            .map_err(backend_step("content description"))?,
                         mime_type: entry.mime_type().to_string(),
                         codecs: entry.codecs().to_string(),
                         segment_count: entry.segment_count(),

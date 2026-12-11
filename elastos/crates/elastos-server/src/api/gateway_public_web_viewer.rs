@@ -411,6 +411,24 @@ impl fmt::Display for PublicWebViewerError {
 
 impl std::error::Error for PublicWebViewerError {}
 
+/// A Home-side failure, answered as 502. It is logged with the step that
+/// failed so every 502 has a named cause in the Home log. The text is the
+/// error's own; no signature, key or token is part of it.
+pub(crate) fn backend_failure(
+    step: &'static str,
+    error: &dyn std::fmt::Display,
+) -> PublicWebViewerError {
+    tracing::warn!(step, error = %format_args!("{error:#}"), "public viewer: a step failed");
+    PublicWebViewerError::Backend
+}
+
+/// [`backend_failure`] as a `map_err` adapter.
+pub(crate) fn backend_step<E: std::fmt::Display>(
+    step: &'static str,
+) -> impl FnOnce(E) -> PublicWebViewerError {
+    move |error| backend_failure(step, &error)
+}
+
 impl PublicWebViewerError {
     fn response(&self) -> Response {
         let (status, message) = match self {
@@ -576,10 +594,7 @@ impl ViewerState {
 
     fn check_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
         let minute = self.now() / 60;
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
         rates.roll(minute);
         let ip_count = rates.ips.get(&ip).copied().unwrap_or(0);
         if ip_count >= self.config.per_ip_requests_per_min {
@@ -594,10 +609,7 @@ impl ViewerState {
 
     fn check_preauth_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
         let minute = self.now() / 60;
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
         rates.roll(minute);
         let ip_count = rates.preauth_ips.get(&ip).copied().unwrap_or(0);
         if ip_count >= self.config.per_ip_requests_per_min
@@ -611,10 +623,7 @@ impl ViewerState {
     }
 
     fn check_close_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
         rates.roll(self.now() / 60);
         charge_minute(
             &mut rates.close_ips,
@@ -625,10 +634,7 @@ impl ViewerState {
     }
 
     fn check_close_wallet_rate(&self, wallet: &str) -> Result<(), PublicWebViewerError> {
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
         rates.roll(self.now() / 60);
         charge_minute(
             &mut rates.close_wallets,
@@ -640,10 +646,7 @@ impl ViewerState {
 
     fn check_wallet_rate(&self, wallet: &str) -> Result<(), PublicWebViewerError> {
         let minute = self.now() / 60;
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
         rates.roll(minute);
         let wallet_count = rates.wallets.get(wallet).copied().unwrap_or(0);
         if wallet_count >= self.config.per_wallet_requests_per_min {
@@ -666,7 +669,7 @@ impl ViewerState {
         let mut active = self
             .concurrent
             .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("stream limiter"))?;
         let ip_count = active.ips.get(&ip).copied().unwrap_or(0);
         let wallet_count = active.wallets.get(wallet).copied().unwrap_or(0);
         if active.global >= self.config.global_max_concurrent_streams
@@ -720,7 +723,7 @@ impl ViewerState {
         let issued_at = self.now();
         let expires_at = issued_at
             .checked_add(self.config.nonce_ttl_secs)
-            .ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("sign-in nonce expiry", &"overflow"))?;
         let mut random = [0u8; 32];
         OsRng.fill_bytes(&mut random);
         let nonce = hex::encode(random);
@@ -736,7 +739,7 @@ impl ViewerState {
         let mut nonces = self
             .nonces
             .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("sign-in nonce store"))?;
         while let Some(oldest) = nonces.order.front() {
             let expired = nonces
                 .entries
@@ -786,7 +789,7 @@ impl ViewerState {
         let mut nonces = self
             .nonces
             .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("sign-in nonce store"))?;
         let pending = nonces
             .remove(nonce)
             .ok_or(PublicWebViewerError::Unauthorized)?;
@@ -823,7 +826,10 @@ impl ViewerState {
             || validate_custody_mint_id(&opened.mint_id).is_err()
             || !valid_custody_handle(&opened.viewer_handle)
         {
-            return Err(PublicWebViewerError::Backend);
+            return Err(backend_failure(
+                "custody token",
+                &"the opened session is malformed",
+            ));
         }
         let claims = SessionClaims {
             schema: "elastos.public-web-viewer.custody-session.v1".to_string(),
@@ -838,9 +844,9 @@ impl ViewerState {
     }
 
     fn sign_token_claims(&self, claims: &SessionClaims) -> Result<String, PublicWebViewerError> {
-        let payload = serde_json::to_vec(&claims).map_err(|_| PublicWebViewerError::Backend)?;
+        let payload = serde_json::to_vec(&claims).map_err(backend_step("session token"))?;
         let mut mac = <HmacSha256 as Mac>::new_from_slice(self.key.0.as_ref())
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("session token"))?;
         mac.update(&payload);
         let tag = mac.finalize().into_bytes();
         Ok(format!(
@@ -867,7 +873,7 @@ impl ViewerState {
             .decode(tag)
             .map_err(|_| PublicWebViewerError::Unauthorized)?;
         let mut mac = <HmacSha256 as Mac>::new_from_slice(self.key.0.as_ref())
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("session token"))?;
         mac.update(&payload);
         mac.verify_slice(&tag)
             .map_err(|_| PublicWebViewerError::Unauthorized)?;
@@ -962,7 +968,7 @@ impl StagingGuard {
         let released = self
             .bytes
             .checked_sub(actual_bytes)
-            .ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("byte budget", &"underflow"))?;
         self.state
             .staged_bytes
             .fetch_sub(released, Ordering::AcqRel);
@@ -1374,7 +1380,7 @@ async fn custody_prepare(
                     .backend
                     .resolve_custody_mint(&asset, state.config.expected_chain_id)
                     .await?;
-                validate_custody_mint_id(&mint_id).map_err(|_| PublicWebViewerError::Backend)?;
+                validate_custody_mint_id(&mint_id).map_err(backend_step("resolved mint id"))?;
                 mint_id
             }
         };
@@ -1669,7 +1675,7 @@ async fn stream_part_inner(
         }
     };
     if chunk.bytes.is_empty() {
-        return Err(PublicWebViewerError::Backend);
+        return Err(backend_failure("media response", &"empty part"));
     }
     let len = chunk.bytes.len() as u64;
     staging_guard.shrink_to(len)?;
@@ -1693,22 +1699,24 @@ async fn stream_part_inner(
     }
     response.headers_mut().insert(
         CONTENT_LENGTH,
-        HeaderValue::from_str(&len.to_string()).map_err(|_| PublicWebViewerError::Backend)?,
+        HeaderValue::from_str(&len.to_string()).map_err(backend_step("media response"))?,
     );
     if partial {
         let start = chunk
             .range_start
             .take()
-            .ok_or(PublicWebViewerError::Backend)?;
-        let total = chunk.total_len.ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("media response", &"range header"))?;
+        let total = chunk
+            .total_len
+            .ok_or_else(|| backend_failure("media response", &"range header"))?;
         let end = start
             .checked_add(len - 1)
             .filter(|end| *end < total)
-            .ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("media response", &"range header"))?;
         response.headers_mut().insert(
             CONTENT_RANGE,
             HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
-                .map_err(|_| PublicWebViewerError::Backend)?,
+                .map_err(backend_step("media response"))?,
         );
     }
     Ok(response)
@@ -1862,7 +1870,7 @@ fn slice_staged_chunk(
     mut chunk: StagedChunk,
     range: Option<&ByteRange>,
 ) -> Result<StagedChunk, PublicWebViewerError> {
-    let total = u64::try_from(chunk.bytes.len()).map_err(|_| PublicWebViewerError::Backend)?;
+    let total = u64::try_from(chunk.bytes.len()).map_err(backend_step("media response"))?;
     let Some(range) = range else {
         chunk.total_len = Some(total);
         chunk.range_start = None;

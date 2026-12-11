@@ -1881,6 +1881,38 @@ fn public_viewer_prepare_window_builds_a_rights_request_within_its_lifetime() {
         rights.expires_at() - rights.issued_at()
             <= elastos_protected_content_contracts::MAX_RIGHTS_REQUEST_LIFETIME_SECS
     );
+
+    // The Wallet request that asks for this signature keeps the Wallet's own
+    // bound: the person has the Wallet's window to sign, while the viewing
+    // session still runs to the rights request's expiry.
+    use elastos_wallet_contract::{WalletProviderRequestV2, MAX_INVOCATION_TTL_SECS};
+    let wallet = "0x1111111111111111111111111111111111111111";
+    let prepare_id = "ab".repeat(32);
+    let request = crate::api::gateway::wallet_request_for_rights_for_test(
+        wallet,
+        &prepare_id,
+        &[7; 32],
+        &rights,
+        NOW,
+    )
+    .expect("a 30-minute session's rights fit a Wallet request");
+    assert_eq!(request.expires_at, NOW + MAX_INVOCATION_TTL_SECS);
+    let bytes = serde_json::to_vec(&request).unwrap();
+    // Re-read at open: inside the window it holds, at its end it has lapsed.
+    assert!(WalletProviderRequestV2::decode_at(&bytes, NOW + MAX_INVOCATION_TTL_SECS - 1).is_ok());
+    assert!(WalletProviderRequestV2::decode_at(&bytes, NOW + MAX_INVOCATION_TTL_SECS).is_err());
+
+    // Rights that lapse sooner than the Wallet's window keep their own expiry.
+    let short = build(NOW + 120).unwrap();
+    let request = crate::api::gateway::wallet_request_for_rights_for_test(
+        wallet,
+        &prepare_id,
+        &[7; 32],
+        &short,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(request.expires_at, short.expires_at());
 }
 
 /// R5 (a): bytes that are not a current V2 request (a pre-alignment or

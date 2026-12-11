@@ -138,6 +138,12 @@ const _: () = assert!(
     RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS + OPEN_ISSUED_AT_BACKDATE_SECS
         <= elastos_protected_content_contracts::MAX_RIGHTS_REQUEST_LIFETIME_SECS
 );
+// The time to sign is the Wallet's own bound (`MAX_INVOCATION_TTL_SECS`),
+// read where a Wallet request is built; it never outlasts a viewing session.
+const _: () = assert!(
+    elastos_wallet_contract::MAX_INVOCATION_TTL_SECS
+        <= elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS
+);
 const _: () = assert!(
     RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS + OPEN_ISSUED_AT_BACKDATE_SECS
         <= elastos_protected_content_contracts::MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS

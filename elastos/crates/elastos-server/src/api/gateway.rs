@@ -127,6 +127,8 @@ mod gateway_provider_proxy;
 mod gateway_public_ipfs;
 #[path = "gateway_public_web_viewer_backend.rs"]
 mod gateway_public_web_viewer_backend;
+#[cfg(test)]
+pub(crate) use gateway_public_web_viewer_backend::wallet_request_for_rights_for_test;
 #[path = "gateway_room.rs"]
 mod gateway_room;
 #[path = "gateway_server.rs"]
