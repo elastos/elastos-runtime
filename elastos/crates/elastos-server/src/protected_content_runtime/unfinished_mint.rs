@@ -625,6 +625,8 @@ pub(crate) enum RuntimeCustodyAttemptConflictReason {
     DispatchUncertain,
     /// The same local mint can continue when its custody Homes are ready.
     CustodySaved,
+    /// A reachable holder signed an admission using an older copy protocol.
+    HolderUpdateRequired,
     /// The journal is intact but its saved encrypted output is missing.
     CustodyStagingUnavailable,
     /// The original custody term ended before this mint could finish.
@@ -707,6 +709,7 @@ impl RuntimeCustodyAttemptConflict {
         matches!(
             self.reason,
             RuntimeCustodyAttemptConflictReason::CustodySaved
+                | RuntimeCustodyAttemptConflictReason::HolderUpdateRequired
                 | RuntimeCustodyAttemptConflictReason::ApprovalOpen
                 | RuntimeCustodyAttemptConflictReason::ApprovalInConnector
         )
@@ -742,6 +745,7 @@ impl RuntimeCustodyAttemptConflict {
                 RuntimeCustodyAttemptConflictReason::AuthorityChanged => "authority_changed",
                 RuntimeCustodyAttemptConflictReason::DispatchUncertain => "dispatch_uncertain",
                 RuntimeCustodyAttemptConflictReason::CustodySaved => "custody_saved",
+                RuntimeCustodyAttemptConflictReason::HolderUpdateRequired => "custody_holder_update_required",
                 RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable => "custody_staging_unavailable",
                 RuntimeCustodyAttemptConflictReason::CustodyTermEnded => "custody_term_ended",
                 RuntimeCustodyAttemptConflictReason::ApprovalOpen => "approval_open",
@@ -813,6 +817,9 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             }
             RuntimeCustodyAttemptConflictReason::ListingUnreadable => {
                 "This file's listing could not be read, so its earlier attempt is kept as it is"
+            }
+            RuntimeCustodyAttemptConflictReason::HolderUpdateRequired => {
+                "This attempt is saved. Ask the pool operator to update the custody Home software for share handoff. Then choose Resume."
             }
             RuntimeCustodyAttemptConflictReason::CustodySaved => {
                 "This attempt is saved. Choose Resume to continue when your custody Homes are ready."

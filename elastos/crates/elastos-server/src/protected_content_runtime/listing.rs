@@ -1,3 +1,8 @@
+mod handoff;
+pub(crate) use handoff::{
+    listing_pool_mint_share, quorum_listing_holders, verify_mint_handoff_listing,
+};
+
 use super::*;
 use elastos_protected_content_provider_contracts::PROTECTION;
 use elastos_protected_content_runtime::RuntimeContentIdentityV1;
@@ -1048,24 +1053,6 @@ pub(crate) fn protected_listing_package(
         .map(|(package, decoded)| (package, decoded.key_envelope.custody_pool()))
 }
 
-/// MC-F6: the minting Home's signed share statement a pool-minted listing
-/// carries, verified for the listing's own key envelope and KID; `None` for
-/// a listing minted any other way.
-pub(crate) fn listing_pool_mint_share(
-    package: &RuntimePortableListingPackage,
-) -> anyhow::Result<Option<elastos_protected_content_contracts::SignedPoolMintShareAnyV1>> {
-    let decoded = package.decode_and_validate()?;
-    let Some(encoded) = package.pool_mint_share_b64.as_deref() else {
-        return Ok(None);
-    };
-    let mint_share: elastos_protected_content_contracts::SignedPoolMintShareAnyV1 =
-        decode_runtime_portable_contract(encoded, MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize)?;
-    mint_share
-        .verify_for_item(&decoded.key_envelope, decoded.content_access_id)
-        .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-    Ok(Some(mint_share))
-}
-
 /// MEMBER-COPIES: the custody pool a listing package's key envelope names.
 pub(crate) fn listing_custody_pool(
     package: &RuntimePortableListingPackage,
@@ -1274,33 +1261,6 @@ async fn verify_runtime_portable_chain(
     {
         anyhow::bail!("Runtime custody portable listing is invalid");
     }
-    Ok(())
-}
-
-/// Confirms that a portable listing's sealed key policy matches the finalized
-/// item binding at this custody Home's chain provider.
-pub(crate) async fn verify_mint_handoff_listing(
-    registry: &ProviderRegistry,
-    package: &RuntimePortableListingPackage,
-) -> anyhow::Result<()> {
-    let sealed = package
-        .sealed_policy()?
-        .ok_or_else(|| anyhow::anyhow!("custody handoff listing has no sealed policy"))?;
-    let item = sealed
-        .expected_item()
-        .ok_or_else(|| anyhow::anyhow!("custody handoff listing has no finalized item binding"))?;
-    let final_policy = resolve_runtime_rights_policy_for_item(
-        registry,
-        sealed.encrypted_content(),
-        sealed.content_access_id(),
-        RightsActionV1::View,
-        Some(item),
-    )
-    .await?;
-    anyhow::ensure!(
-        final_policy.body() == &sealed,
-        "custody handoff listing policy differs from the finalized item"
-    );
     Ok(())
 }
 

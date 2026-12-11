@@ -610,6 +610,10 @@ const SERVED_POOL_STATUSES = Object.freeze({
   consent_ended: { tone: "danger", word: "Term ended" },
 });
 
+function handoffCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 // Plan B T2.3: the served pools from `custody/pools/served`, one per pool. An
 // item without a pool key or a known status is dropped.
 export function readServedPools(answer) {
@@ -622,8 +626,12 @@ export function readServedPools(answer) {
       status: item.status,
       termEnd: Number.isInteger(item.term_end) && item.term_end > 0 ? item.term_end * 1000 : 0,
       sharesHeld: Number.isInteger(item.shares_held) && item.shares_held >= 0 ? item.shares_held : null,
-      pendingMintHandoffs: Number.isInteger(item.pending_mint_handoffs) && item.pending_mint_handoffs > 0
-        ? item.pending_mint_handoffs : 0,
+      pendingMintHandoffs: handoffCount(item.pending_mint_handoffs),
+      recoveryMintHandoffs: arrayValue(item.recovery_mint_handoffs)
+        .filter((entry) => POOL_FINGERPRINT_HEX.test(readText(entry?.operation)))
+        .map((entry) => ({ operation: entry.operation, listingCid: readText(entry.listing_cid) })),
+      deliveredMintHandoffs: handoffCount(item.delivered_mint_handoffs),
+      handoffStatusUnavailable: Object.hasOwn(item, "pending_mint_handoffs") && handoffCount(item.pending_mint_handoffs) === null,
       publisherConfirmed: item.publisher_confirmed === true,
     }));
 }

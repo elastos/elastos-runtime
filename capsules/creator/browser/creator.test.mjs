@@ -40,6 +40,10 @@ import {
   protectSubmitDisabled,
   dismissRecoveryBundleNudge,
   creatorRecoveryKitNotice,
+  publicIpfsPortNotice,
+  resolveOfferedPayToken,
+  nextCurrencyAfterReset,
+  displayedCurrencyMatchesTerms,
   recoveryBundleNudgeVisible,
   RECOVERY_BUNDLE_NUDGE_STORAGE_KEY,
   safeLocalStorage,
@@ -1241,10 +1245,12 @@ test("each fail-closed refusal of an earlier attempt offers Start over, never a 
 });
 
 test("a saved custody attempt uses the same publish request on Resume", () => {
-  const conflict = attemptConflictFrom({
-    attempt_conflict: { reason: "custody_saved", can_resume: true, can_start_over: false },
-  });
-  assert.deepEqual(recoveryActionsFor({ attemptConflict: conflict }), ["retry"]);
+  for (const reason of ["custody_saved", "custody_holder_update_required"]) {
+    const conflict = attemptConflictFrom({
+      attempt_conflict: { reason, can_resume: true, can_start_over: false },
+    });
+    assert.deepEqual(recoveryActionsFor({ attemptConflict: conflict }), ["retry"]);
+  }
   const dialog = unfinishedDialogModel({ unfinished: [unfinishedEntry({ stage: "escrow_incomplete" })] }, PAY_TOKENS);
   assert.match(dialog.items[0].line, /This attempt is saved\. Choose Resume to continue\./);
 });
@@ -1531,6 +1537,8 @@ test("Creator reads its scoped Recovery Kit status without using the auth route"
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   assert.doesNotMatch(source, /\/api\/auth\/recovery\/status/);
   assert.match(source, /\/api\/apps\/creator\/recovery/);
+  assert.match(html, /Save your Recovery Kit/);
+  assert.match(html, /id="recovery-bundle-nudge-heading"/);
   assert.match(html, /Set up your Recovery Kit before your first mint/);
   assert.match(html, />Dismiss for now</);
   assert.match(html, /id="success-panel"[\s\S]*?Save a new Recovery Kit after each mint\.[\s\S]*?id="recovery-bundle-open-system-after-mint"/);
@@ -1540,9 +1548,9 @@ test("Creator reads its scoped Recovery Kit status without using the auth route"
 test("the next mint keeps the selected currency and does not price against an unseen token", () => {
   const source = readCreatorSource();
   const reset = source.slice(source.indexOf("  function resetForAnotherFile()"), source.indexOf("  function openLibrary()"));
-  assert.doesNotMatch(reset, /els\.currency\.value\s*=/);
+  assert.ok(reset.includes("els.currency.value = nextCurrencyAfterReset(offeredPayTokens, els.currency.value)"));
   const selected = source.slice(source.indexOf("  function selectedPayToken()"), source.indexOf("  function resellerCutDeciPercent()"));
-  assert.match(selected, /return offeredPayTokens\.find\(\(token\) => token\.symbol === selected\) \|\| null/);
+  assert.ok(selected.includes("return resolveOfferedPayToken(offeredPayTokens, selected)"));
 });
 
 test("Creator uses a public title independent of the source filename", () => {
@@ -2161,4 +2169,85 @@ test("safeLocalStorage handles sandboxed iframes whose localStorage getter throw
   assert.equal(storage, null);
   assert.equal(recoveryBundleNudgeVisible(storage), true);
   assert.doesNotThrow(() => dismissRecoveryBundleNudge(storage));
+});
+
+test("Creator keeps the mint observation separate from the third Home’s delivery", () => {
+  const mint = { state: "reduced", observed_at: "mint", acknowledged: 2, total: 3 };
+  assert.match(creator.custodyMintReadinessText(mint), /2 of 3.*at mint/);
+  assert.match(creator.custodyMintReadinessText({ ...mint, catch_up: "delivered" }), /third Home confirmed delivery/);
+  assert.match(creator.custodyMintReadinessText({ ...mint, catch_up: "unknown" }), /unavailable/);
+  assert.match(creator.custodyMintReadinessText({ ...mint, catch_up: "recovery_required" }), /pool operator/);
+  for (const value of [null, {}, { ...mint, observed_at: "now" }, { ...mint, acknowledged: 3 }]) {
+    assert.equal(creator.custodyMintReadinessText(value), "");
+  }
+});
+
+test("Creator can reset the fee replacement form when a listing completes", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /id="fee-replacement"[^>]*hidden>[\s\S]*?<form[^>]*>[\s\S]*?name="replacement_hash"[\s\S]*?<button[^>]*type="submit"[\s\S]*?role="status"[\s\S]*?<\/form>/);
+});
+
+test("publicIpfsPortNotice and gate detail surface fallback ports and not-ready reasons (#702)", async () => {
+  assert.equal(publicIpfsPortNotice({ store: { preferred_port_busy: false, swarm_port: 4001 } }), "");
+  const notice = publicIpfsPortNotice({
+    store: { preferred_port_busy: true, preferred_swarm_port: 4001, swarm_port: 4321 },
+  });
+  assert.match(notice, /4321/);
+  assert.match(notice, /4001/);
+  assert.doesNotMatch(notice, /stays the same across restarts/i);
+
+  const views = [];
+  const flow = creator.createPublicIpfsGateFlow({
+    readStatus: async () => ({
+      gate_open: true,
+      admin: true,
+      consent_enabled: true,
+      withdrawing: false,
+      store: {
+        liveness: "down",
+        ready: false,
+        peers: 0,
+        detail: "The public IPFS swarm port 4001 and all fallback ports 4100-4899 are in use",
+      },
+    }),
+    show: (view) => views.push(view),
+    openCreator: () => {},
+    openInbox: () => {},
+    offerUnfinished: () => Promise.resolve(),
+    wait: { timeoutMs: 20, intervalMs: 5 },
+  });
+  await flow.start();
+  const timeoutView = views.at(-1);
+  assert.equal(timeoutView?.gate, "timeout");
+  assert.match(timeoutView?.detail || "", /fallback ports 4100-4899/);
+});
+
+test("multi-mint session preserves selected currencies across reset and refuses mismatches (#694)", () => {
+  const basePayTokens = [
+    { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 },
+    { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6 },
+  ];
+  let displayed = "USDC";
+  let token = resolveOfferedPayToken(basePayTokens, displayed);
+  assert.equal(token?.symbol, "USDC");
+  displayed = nextCurrencyAfterReset(basePayTokens, displayed);
+  assert.equal(displayed, "USDC");
+  assert.equal(
+    displayedCurrencyMatchesTerms(basePayTokens, displayed, { payToken: basePayTokens[1].address }),
+    true,
+  );
+
+  displayed = "ETH";
+  token = resolveOfferedPayToken(basePayTokens, displayed);
+  assert.equal(token?.symbol, "ETH");
+  assert.equal(
+    displayedCurrencyMatchesTerms(basePayTokens, displayed, { payToken: basePayTokens[0].address }),
+    true,
+  );
+  assert.equal(
+    displayedCurrencyMatchesTerms(basePayTokens, "USDC", { payToken: basePayTokens[0].address }),
+    false,
+  );
+  assert.equal(resolveOfferedPayToken(basePayTokens, "ELA"), null);
+  assert.equal(nextCurrencyAfterReset(basePayTokens, "ELA"), "ETH");
 });

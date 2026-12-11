@@ -983,9 +983,11 @@ export function createView(state) {
     const shares = item && item.sharesHeld !== null
       ? `<p class="cp-help">${escapeHtml(sharesHeldLine(item.sharesHeld))}</p>`
       : "";
-    const handoffs = item?.pendingMintHandoffs
-      ? `<p class="cp-help">${item.pendingMintHandoffs} pending custody ${item.pendingMintHandoffs === 1 ? "delivery" : "deliveries"}. Runtime retries when the missing Home returns.</p>`
-      : "";
+    const handoffs = [
+      item?.pendingMintHandoffs ? `Reduced redundancy at mint. This Home is retrying ${item.pendingMintHandoffs} custody ${item.pendingMintHandoffs === 1 ? "delivery" : "deliveries"}.` : "",
+      item?.deliveredMintHandoffs ? `This Home recorded ${item.deliveredMintHandoffs} completed custody ${item.deliveredMintHandoffs === 1 ? "delivery" : "deliveries"}.` : "",
+      item?.handoffStatusUnavailable ? "Custody delivery status is unavailable." : "",
+    ].filter(Boolean).map((line) => `<p class="cp-help">${escapeHtml(line)}</p>`).join("");
     const busy = state.stoppingPool === serving.poolFingerprint ? " disabled" : "";
     const confirming = state.stopConfirmPool === serving.poolFingerprint;
   const ownerLabel = serving.ownerName || "this pool owner";
@@ -1005,6 +1007,7 @@ export function createView(state) {
         ${servedPoolMarkup(serving.pool)}
         ${shares}
         ${handoffs}
+        ${item?.recoveryMintHandoffs?.length ? `<details><summary>Deliveries that need operator recovery (${item.recoveryMintHandoffs.length})</summary><p class="cp-help">Automatic delivery has expired. Give the pool operator the operation ID.</p><dl class="cp-kv">${item.recoveryMintHandoffs.map((entry) => `<dt>Operation ID</dt><dd>${keyFieldMarkup(entry.operation, "delivery operation")}</dd>${entry.listingCid ? `<dt>Listing CID</dt><dd>${keyFieldMarkup(entry.listingCid, "listing CID")}</dd>` : ""}`).join("")}</dl></details>` : ""}
         <p class="cp-help">${escapeHtml(ownerContactLine(serving.lastContact))}</p>
         <p class="cp-note">${escapeHtml(OWNER_DECIDES_LINE)}</p>
         ${publisher}

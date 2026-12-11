@@ -745,6 +745,26 @@ export function scaleAmountToBaseUnits(amount, decimals, label = "This token") {
   return scaled;
 }
 
+export function resolveOfferedPayToken(payTokens, displayedSymbol) {
+  const list = Array.isArray(payTokens) ? payTokens : [];
+  const selected = String(displayedSymbol || "");
+  if (!selected) return null;
+  return list.find((token) => token && token.symbol === selected) || null;
+}
+
+export function nextCurrencyAfterReset(payTokens, currentSymbol) {
+  const list = Array.isArray(payTokens) ? payTokens : [];
+  const existing = resolveOfferedPayToken(list, currentSymbol);
+  if (existing) return existing.symbol;
+  return list[0]?.symbol || "";
+}
+
+export function displayedCurrencyMatchesTerms(payTokens, displayedSymbol, terms) {
+  const token = resolveOfferedPayToken(payTokens, displayedSymbol);
+  if (!token || !terms) return false;
+  return String(terms.payToken || "").toLowerCase() === String(token.address || "").toLowerCase();
+}
+
 /**
  * Builds the exact request body `publishOnce` sends to
  * `/api/provider/object/publish`. This is the one place the publish payload
@@ -953,13 +973,27 @@ export function recoveryActionsFor(error) {
   }
   const conflict = error?.attemptConflict;
   if (conflict) {
-    if (conflict.reason === "custody_saved" && conflict.canResume) return ["retry"];
+    if (["custody_saved", "custody_holder_update_required"].includes(conflict.reason) && conflict.canResume) return ["retry"];
     const actions = [];
     if (conflict.canResume) actions.push("resume");
     if (conflict.canStartOver) actions.push("start_over");
     return actions;
   }
   return [];
+}
+
+export function custodyMintReadinessText(redundancy) {
+  if (redundancy?.acknowledged !== 2 || redundancy.total !== 3 ||
+      redundancy.state !== "reduced" || redundancy.observed_at !== "mint") return "";
+  const atMint = "2 of 3 custody Homes confirmed their shares and copies at mint.";
+  switch (redundancy.catch_up) {
+    case "delivered": return atMint + " The third Home confirmed delivery of its share and copy.";
+    case "pending": return atMint + " Delivery to the third Home is pending.";
+    case "recovery_reported": return atMint + " One custody Home reports an expired delivery. Contact the pool operator.";
+    case "recovery_required": return atMint + " Contact the pool operator to recover the outstanding delivery.";
+    case "unknown": return atMint + " The latest delivery status is unavailable.";
+    default: return atMint;
+  }
 }
 
 /**
@@ -980,12 +1014,6 @@ export function recoveryActionsFor(error) {
  * server that predates the typed answer — so absence means "not pending"
  * rather than "unknown".
  */
-export function custodyMintReadinessText(redundancy) {
-  return redundancy?.acknowledged === 2 && redundancy?.total === 3 &&
-    redundancy?.state === "reduced" && redundancy?.observed_at === "mint"
-    ? "2 of 3 custody Homes were ready at mint." : "";
-}
-
 export function effectPendingFrom(envelope) {
   const pending = envelope && envelope.effect_pending;
   if (!pending || typeof pending !== "object") {
@@ -1482,6 +1510,7 @@ export const PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT = {
 export function publicIpfsStoreUnavailableDetail(store) {
   const block = store && typeof store === "object" ? store : {};
   const code = textOf(block.unavailable_reason);
+  if (textOf(block.detail)) return textOf(block.detail);
   if (!code || !Object.hasOwn(PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT, code)) return "";
   return PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT[code];
 }
@@ -1502,6 +1531,15 @@ export function publicIpfsGate(status) {
   if (value.consent_enabled !== true) return "consent";
   const store = value.store && typeof value.store === "object" ? value.store : {};
   return store.liveness === "running" && store.ready === true ? "ready" : "starting";
+}
+
+export function publicIpfsPortNotice(status) {
+  const store = status && typeof status === "object" && status.store && typeof status.store === "object"
+    ? status.store
+    : {};
+  if (store.preferred_port_busy !== true || !store.swarm_port) return "";
+  const preferred = store.preferred_swarm_port || 4001;
+  return `Public IPFS is listening on fallback port ${store.swarm_port} because preferred port ${preferred} was in use. External fetch requires port ${store.swarm_port} or NAT traversal/relay.`;
 }
 
 /**
@@ -1657,7 +1695,7 @@ export function createPublicIpfsGateFlow({
         openCreator(next);
         return Promise.resolve();
       case "ready":
-        view("ready", "");
+        view("ready", "", [], publicIpfsPortNotice(next));
         openCreator(next);
         return Promise.resolve();
       case "consent":
@@ -1869,6 +1907,8 @@ function bootCreatorApp() {
     successPanel: document.querySelector("#success-panel"),
     successTitle: document.querySelector("#success-title"),
     successDetail: document.querySelector("#success-detail"),
+    custodyStatus: document.querySelector("#custody-delivery-status"),
+    checkCustody: document.querySelector("#check-custody-delivery"),
     mintIdText: document.querySelector("#mint-id-text"),
     listingUriText: document.querySelector("#listing-uri-text"),
     copyListingLinkButton: document.querySelector("#copy-listing-link-button"),
@@ -1962,12 +2002,12 @@ function bootCreatorApp() {
     });
     void publicIpfs.start();
     applyLibraryHandoff(libraryHandoffFromSearchParams(query));
-    void refreshRecoveryStatus();
-    window.addEventListener("focus", () => void refreshRecoveryStatus());
+    void refreshRecoveryConfigured();
+    window.addEventListener("focus", () => void refreshRecoveryConfigured());
     window.addEventListener("message", handleCreatorShellNavigate);
   }
 
-  async function refreshRecoveryStatus() {
+  async function refreshRecoveryConfigured() {
     const request = ++recoveryStatusRequest;
     try {
       const response = await fetch(CREATOR_RECOVERY_API, {
@@ -2189,7 +2229,13 @@ function bootCreatorApp() {
     els.shell.classList.toggle("gated", !open);
     els.publicIpfsGate.classList.toggle("hidden", open);
     els.publicMetadataStage?.classList.toggle("hidden", view.gate === "off");
-    if (open) return;
+    if (open) {
+      if (view.gate === "ready" && view.detail && !els.statusText?.textContent?.trim()) {
+        setStatus(view.detail, "ok");
+      }
+      return;
+    }
+
     els.publicIpfsGateText.textContent = view.text || "";
     els.publicIpfsGateDetail.textContent = view.detail || "";
     els.publicIpfsGateDetail.classList.toggle("hidden", !view.detail);
@@ -2999,7 +3045,7 @@ function bootCreatorApp() {
   // eighteen-decimal mint.
   function selectedPayToken() {
     const selected = els.currency ? els.currency.value : "";
-    return offeredPayTokens.find((token) => token.symbol === selected) || null;
+    return resolveOfferedPayToken(offeredPayTokens, selected);
   }
 
   function resellerCutDeciPercent() {
@@ -3149,6 +3195,10 @@ function bootCreatorApp() {
     }
     const terms = validCopiesAndPrice();
     if (!terms) return;
+    if (!displayedCurrencyMatchesTerms(offeredPayTokens, els.currency ? els.currency.value : "", terms)) {
+      setStatus("Displayed currency does not match the selected payment token.", "err");
+      return;
+    }
     finalityPending = true;
     submitting = true;
     refreshSubmitEnabled();
@@ -3459,10 +3509,24 @@ function bootCreatorApp() {
       els.successDetail.hidden = true;
     }
     const readiness = custodyMintReadinessText(redundancy);
-    if (readiness) {
-      els.successDetail.textContent = [els.successDetail.textContent, readiness].filter(Boolean).join(" ");
-      els.successDetail.hidden = false;
-    }
+    els.custodyStatus.textContent = readiness;
+    els.custodyStatus.hidden = !readiness;
+    els.checkCustody.hidden = !readiness;
+    els.checkCustody.disabled = false;
+    const sourceUri = lastTargetUri;
+    els.checkCustody.onclick = async () => {
+      els.checkCustody.disabled = true;
+      const buttonAction = els.checkCustody.onclick;
+      let observation;
+      try {
+        const answer = await providerApi("publish_progress", { uri: sourceUri, custody_mint_id: mintId });
+        observation = answer?.custody_redundancy;
+      } catch { /* The mint observation remains available while its holders are offline. */ }
+      if (!listed || els.checkCustody.onclick !== buttonAction) return;
+      els.custodyStatus.textContent = custodyMintReadinessText(observation) ||
+        custodyMintReadinessText({ ...redundancy, catch_up: "unknown" });
+      els.checkCustody.disabled = false;
+    };
     els.mintIdText.textContent = mintId ? `Listing ${mintId}` : "";
     if (els.listingUriText) {
       els.listingUriText.textContent = lastListingShareLink;
@@ -3665,7 +3729,7 @@ function bootCreatorApp() {
     // Nothing was raised for approval, so asking for the same publish again
     // is the way on.
     if (actions.includes("retry")) {
-      renderResumeAction(error?.attemptConflict?.reason === "custody_saved" ? "Resume" : undefined);
+      renderResumeAction(error?.attemptConflict?.canResume ? "Resume" : undefined);
       return;
     }
     // The earlier attempt is the one that holds this file now, so the way on
@@ -3784,6 +3848,7 @@ function bootCreatorApp() {
 
     els.copiesInput.value = "";
     els.priceInput.value = "";
+    els.currency.value = nextCurrencyAfterReset(offeredPayTokens, els.currency.value);
     els.resellerCut.value = "90";
     seedDefaultRoyaltyRows();
 
