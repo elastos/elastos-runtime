@@ -43,6 +43,9 @@ const localMediaLedger = "0x2222222222222222222222222222222222222223";
 // A market whose items Base has not finalized yet. Its page runs on a held
 // clock, so waiting for finality takes no real time.
 const marketFinalityToken = "marketplace-market-finality-token";
+// The lag an installed Runtime sends with every catalog answer
+// (`finalityLagSecs`, its RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS).
+const RUNTIME_FINALITY_LAG_SECS = 20 * 60;
 const finalityNowSecs = 1_790_000_000;
 const finalityLedger = `0x${"f1".repeat(20)}`;
 // Published two minutes ago: the card starts waiting before any read.
@@ -1070,6 +1073,7 @@ function startServer() {
             needsApproval: false,
             items: [],
             note: "market directory request failed: error sending request",
+            finalityLagSecs: RUNTIME_FINALITY_LAG_SECS,
           });
           return;
         }
@@ -1080,11 +1084,18 @@ function startServer() {
             needsApproval: false,
             items: [],
             note: "market directory returned 502: bad gateway",
+            finalityLagSecs: RUNTIME_FINALITY_LAG_SECS,
           });
           return;
         }
         if (scenario.catalogNeedsApproval) {
-          json(response, { asOf: 1_790_000_000, unavailable: true, needsApproval: true, items: [] });
+          json(response, {
+            asOf: 1_790_000_000,
+            unavailable: true,
+            needsApproval: true,
+            items: [],
+            finalityLagSecs: RUNTIME_FINALITY_LAG_SECS,
+          });
           return;
         }
         json(response, {
@@ -1092,6 +1103,7 @@ function startServer() {
           unavailable: false,
           needsApproval: false,
           items: scenario.catalogItems || [],
+          finalityLagSecs: RUNTIME_FINALITY_LAG_SECS,
         });
         return;
       }

@@ -348,13 +348,7 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
                 "completed",
                 "Marketplace completed approved external HTTP catalog fetch",
             );
-            Json(serde_json::json!({
-                "asOf": now,
-                "unavailable": false,
-                "needsApproval": false,
-                "items": items,
-            }))
-            .into_response()
+            Json(market_catalog_items_answer(now, &items)).into_response()
         }
         Err(error) => {
             let note = error.to_string();
@@ -500,6 +494,24 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
     market_catalog_from_payload(&payload, pay_tokens)
 }
 
+/// The catalog's answer when the index was read.
+///
+/// Both catalog answers carry `finalityLagSecs`, Runtime's own estimate of
+/// how long finality trails a mint, which the page uses for its first guess
+/// on a newly published item; the page keeps no copy of it.
+pub(in crate::api::gateway) fn market_catalog_items_answer(
+    now: u64,
+    items: &[MarketCatalogItem],
+) -> serde_json::Value {
+    serde_json::json!({
+        "asOf": now,
+        "unavailable": false,
+        "needsApproval": false,
+        "items": items,
+        "finalityLagSecs": crate::protected_content_runtime::RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS,
+    })
+}
+
 /// The catalog's answer when the index could not be read: no items and the
 /// reason, never an error that stops the app.
 pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
@@ -513,6 +525,7 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
         "needsApproval": needs_approval,
         "items": [],
         "note": note,
+        "finalityLagSecs": crate::protected_content_runtime::RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS,
     })
 }
 
