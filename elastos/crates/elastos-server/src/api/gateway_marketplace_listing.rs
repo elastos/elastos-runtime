@@ -824,6 +824,15 @@ pub(crate) async fn build_market_listing_object(
         if offers.truncated {
             object["offers_truncated"] = serde_json::Value::Bool(true);
         }
+        if let Some(account) = account.as_ref() {
+            let pay_tokens = offers.offers.iter().map(|offer| offer.pay_token.as_str());
+            let balances =
+                market_buyer_pay_token_balances(state, &item.network, &account.address, pay_tokens)
+                    .await;
+            if !balances.is_empty() {
+                object["buyer_balances"] = serde_json::json!(balances);
+            }
+        }
     }
     if access_unknown {
         object["access_unknown"] = serde_json::Value::Bool(true);

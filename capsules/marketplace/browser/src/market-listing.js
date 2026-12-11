@@ -77,7 +77,7 @@ const CONTENT_CID = /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 const ASSET_URI = /^elastos:\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 
 const TOP_KEYS = ["schema", "item", "asset", "offers", "access_state", "source"];
-const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder"];
+const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder", "buyer_balances"];
 // Whether this Home can reach the pool that keeps the item's keys, stated
 // only when Runtime proved it: `pool` -- its own, one it serves or one added
 // in Custody; `unresolved` -- none it knows, so Buy, Open and Download wait.
@@ -89,6 +89,8 @@ const ITEM_KEYS = ["chain_namespace", "network", "ledger", "token_id", "operativ
 const ITEM_OPTIONAL_KEYS = ["kid"];
 const ASSET_KEYS = ["uri", "title", "description", "cover_cid", "category", "mime_type", "readability"];
 const OFFER_KEYS = ["seller", "quantity", "price", "pay_token", "payment_processor"];
+// What the buyer holds of one pay token the offers name; never the account.
+const BUYER_BALANCE_KEYS = ["pay_token", "balance"];
 const SOURCE_KEYS = ["start", "read_at_block"];
 const BUY_OFFER_COMPLETE_KEYS = ["schema", "item", "asset_uri", "adoption"];
 
@@ -104,8 +106,12 @@ const BUY_OFFER_STAGES = [
 // `attempt_in_progress`: the offer an earlier purchase of this item was
 // recorded against, `null` when that purchase went through another path.
 const BUY_OFFER_OFFER_CODES = ["terms_changed", "attempt_in_progress"];
-// The typed refusals carrying nothing past their own name.
-const BUY_OFFER_BARE_CODES = ["own_offer", "already_owned", "asset_mismatch", "custody_elsewhere"];
+// The typed refusals carrying nothing past their own name. The funds ones
+// name what the chain, or Runtime before any Wallet request, found short.
+const BUY_OFFER_BARE_CODES = [
+  "own_offer", "already_owned", "asset_mismatch", "custody_elsewhere",
+  "insufficient_balance", "insufficient_allowance",
+];
 // R48: a `buy_offer` refused because Runtime could not reach the market or
 // the chain. `provider_error_from` carries it under the generic
 // `library_error` code with this stable sentence
@@ -174,6 +180,10 @@ export function parseMarketListing(value) {
   if ("no_reachable_holder" in value && value.no_reachable_holder !== true) {
     return fail("invalid market listing holder flag");
   }
+  const buyerBalances = parseBuyerBalances(value.buyer_balances);
+  if (!buyerBalances.ok) {
+    return buyerBalances;
+  }
 
   const listing = {
     schema: value.schema,
@@ -198,7 +208,30 @@ export function parseMarketListing(value) {
   if (value.no_reachable_holder === true) {
     listing.noReachableHolder = true;
   }
+  if (buyerBalances.balances) {
+    listing.buyerBalances = buyerBalances.balances;
+  }
   return { ok: true, listing };
+}
+
+// `buyer_balances`, when stated: pay token (lowercase) -> uint256 hex.
+function parseBuyerBalances(value) {
+  if (value === undefined) {
+    return { ok: true, balances: null };
+  }
+  if (!Array.isArray(value) || value.length > MAX_MARKET_OFFERS) {
+    return fail("invalid market listing buyer balances");
+  }
+  const balances = {};
+  for (const entry of value) {
+    if (keysError(entry, BUYER_BALANCE_KEYS, [])
+      || !ADDRESS_HEX.test(String(entry.pay_token))
+      || !UINT256_HEX.test(String(entry.balance))) {
+      return fail("invalid market listing buyer balance");
+    }
+    balances[entry.pay_token] = entry.balance;
+  }
+  return { ok: true, balances };
 }
 
 /** A positive card answer carries no offer terms or purchase authority. */
@@ -236,7 +269,7 @@ export function parseMarketCardAccess(value) {
  * the failure `error.answer` `postObjectProvider` throws (see
  * `marketplace.js`'s `postObjectProvider` / `providerFailure`).
  *
- * @returns {{kind: "complete"|"wait"|"terms_changed"|"attempt_in_progress"|"own_offer"|"already_owned"|"asset_mismatch"|"custody_elsewhere"|"wallet_default"|"unavailable"|"failed", ...}}
+ * @returns {{kind: "complete"|"wait"|"terms_changed"|"attempt_in_progress"|"own_offer"|"already_owned"|"asset_mismatch"|"custody_elsewhere"|"insufficient_balance"|"insufficient_allowance"|"wallet_default"|"unavailable"|"failed", ...}}
  */
 export function parseBuyOfferAnswer(value) {
   const answer = value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -449,12 +482,31 @@ export function noWalletAccountCopy(chainNamespace) {
 }
 
 /**
+ * What a buy refused for funds says: the buyer's wallet holds less of the
+ * pay token than the price (`insufficient_balance`), or the pay token's
+ * approval to spend it is below the price (`insufficient_allowance`).
+ * `symbol` names the pay token when this page knows it.
+ */
+export function fundsRefusalCopy(code, symbol) {
+  if (code === "insufficient_balance") {
+    const token = symbol || "funds";
+    return `Your wallet doesn’t hold enough ${token} for this purchase. Add ${token}, then press Buy again.`;
+  }
+  if (code === "insufficient_allowance") {
+    const token = symbol ? `${symbol} ` : "";
+    return `The network refused this purchase: the ${token}spending approval is below the price.`;
+  }
+  return null;
+}
+
+/**
  * The sentence for a buy request Runtime closed, read from the
  * answer -- either buy path -- or `null` when it is not one this page words
  * itself: the pool cannot be reached (`custody_elsewhere`), or this Home has
- * no Wallet account for the chain (`wallet_default`), or a handoff expired.
+ * no Wallet account for the chain (`wallet_default`), or a handoff expired,
+ * or the buyer's funds fall short (`fundsRefusalCopy`, `symbol` optional).
  */
-export function buyRefusalCopy(answer) {
+export function buyRefusalCopy(answer, symbol) {
   if (!answer || typeof answer !== "object") {
     return null;
   }
@@ -467,7 +519,10 @@ export function buyRefusalCopy(answer) {
   if (walletDefault) {
     return noWalletAccountCopy(walletDefault.chainNamespace);
   }
-  return answer.code === "custody_elsewhere" ? CUSTODY_ELSEWHERE_REFUSAL_COPY : null;
+  if (answer.code === "custody_elsewhere") {
+    return CUSTODY_ELSEWHERE_REFUSAL_COPY;
+  }
+  return fundsRefusalCopy(answer.code, symbol);
 }
 
 /**

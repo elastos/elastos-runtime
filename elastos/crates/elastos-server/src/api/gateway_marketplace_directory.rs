@@ -286,6 +286,90 @@ pub(in crate::api::gateway) async fn marketplace_pay_tokens(
     }
 }
 
+/// What `address` holds of `pay_token` on `network`, in base units as a
+/// canonical hex quantity:
+/// the native coin for the zero address, otherwise the ERC-20 `balanceOf`.
+/// A read for the buyer's own decision, never authority: the chain decides
+/// every payment when it happens.
+pub(in crate::api::gateway) async fn read_market_pay_token_balance(
+    state: &GatewayState,
+    network: &str,
+    pay_token: &str,
+    address: &str,
+) -> Result<String, (StatusCode, String)> {
+    let (request, field) = if pay_token.eq_ignore_ascii_case(RUNTIME_CUSTODY_NATIVE_PAY_TOKEN) {
+        let request = serde_json::json!({
+            "op": "balance", "network": network, "address": address, "block": "latest",
+        });
+        (request, "balance_hex")
+    } else {
+        let holder = address.trim_start_matches("0x").to_ascii_lowercase();
+        let request = serde_json::json!({
+            "op": "contract_call", "network": network, "to": pay_token,
+            "data": format!("0x70a08231{holder:0>64}"), "block": "latest",
+        });
+        (request, "result")
+    };
+    let data = wallet_chain_provider_data(state, request).await?;
+    data.get(field)
+        .and_then(serde_json::Value::as_str)
+        .and_then(market_hex_quantity_digits)
+        .map(|digits| format!("0x{}", if digits.is_empty() { "0" } else { &digits }))
+        .ok_or_else(|| {
+            let message = format!("chain provider balance answer has no {field}");
+            (StatusCode::SERVICE_UNAVAILABLE, message)
+        })
+}
+
+/// The buyer's holding of each distinct pay token `pay_tokens` names, for the
+/// Buy sheet; the account itself never leaves Runtime. A token whose balance
+/// cannot be read is left out, and the sheet then shows nothing for it.
+pub(in crate::api::gateway) async fn market_buyer_pay_token_balances<'a>(
+    state: &GatewayState,
+    network: &str,
+    address: &str,
+    pay_tokens: impl Iterator<Item = &'a str>,
+) -> Vec<serde_json::Value> {
+    let mut tokens: Vec<String> = pay_tokens.map(str::to_ascii_lowercase).collect();
+    tokens.sort();
+    tokens.dedup();
+    let reads = tokens.iter().map(|token| async move {
+        (
+            token,
+            read_market_pay_token_balance(state, network, token, address).await,
+        )
+    });
+    futures_util::future::join_all(reads)
+        .await
+        .into_iter()
+        .filter_map(|(token, read)| match read {
+            Ok(balance) => Some(serde_json::json!({ "pay_token": token, "balance": balance })),
+            Err(error) => {
+                tracing::debug!(?error, %token, "market listing: buyer balance unread");
+                None
+            }
+        })
+        .collect()
+}
+
+/// `held < price`, both hex quantities; `None` when either is not one.
+pub(in crate::api::gateway) fn market_balance_below_price(held: &str, price: &str) -> Option<bool> {
+    let (held, price) = (
+        market_hex_quantity_digits(held)?,
+        market_hex_quantity_digits(price)?,
+    );
+    Some((held.len(), held.as_str()) < (price.len(), price.as_str()))
+}
+
+/// The significant hex digits of a `0x` quantity, lowercase ("" for zero).
+fn market_hex_quantity_digits(value: &str) -> Option<String> {
+    let digits = value.strip_prefix("0x")?;
+    if digits.is_empty() || digits.len() > 64 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(digits.trim_start_matches('0').to_ascii_lowercase())
+}
+
 /// `GET /api/apps/marketplace/items` -- what anyone has minted.
 ///
 /// Explore shows the market rather than this Home's own shelf, so the items

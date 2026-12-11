@@ -738,6 +738,27 @@ pub(in crate::api::gateway) enum RuntimeCustodyPurchaseStageOutcome {
     HandoffExpired,
 }
 
+/// The funds reasons an ERC-20 pay token gives when the chain estimates a
+/// purchase stage, before anything is signed. Any other refusal is `None`:
+/// it stays the plain failure, its attempt kept (M1).
+fn runtime_custody_stage_funds_refusal(
+    error: &(StatusCode, String),
+) -> Option<RuntimeMarketBuyRefusal> {
+    let message = error.1.to_ascii_lowercase();
+    if !message.contains("eth_estimategas") || !message.contains("execution reverted") {
+        return None;
+    }
+    if message.contains("transfer amount exceeds balance") {
+        Some(RuntimeMarketBuyRefusal::InsufficientBalance)
+    } else if message.contains("transfer amount exceeds allowance")
+        || message.contains("insufficient allowance")
+    {
+        Some(RuntimeMarketBuyRefusal::InsufficientAllowance)
+    } else {
+        None
+    }
+}
+
 pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -751,7 +772,17 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
         {
             return Ok(RuntimeCustodyPurchaseStageOutcome::HandoffExpired);
         }
-        Err(error) => return Err(purchase_unavailable!()(error)),
+        Err(error) => {
+            if let Some(refusal) = runtime_custody_stage_funds_refusal(&error) {
+                tracing::warn!(
+                    effect_id = %request.effect_id,
+                    code = refusal.code(),
+                    "runtime custody purchase: the chain refused the stage at estimation; nothing signed"
+                );
+                return Err(runtime_market_buy_refused(refusal, line!()));
+            }
+            return Err(purchase_unavailable!()(error));
+        }
     }
     let completion = match complete_runtime_transaction_effect(
         state,
@@ -1753,5 +1784,64 @@ fn runtime_listing_buy_reverted(
     match retire_runtime_listing_attempt(state, purchase) {
         Ok(()) => purchase_unavailable_missing!()(),
         Err(error) => error,
+    }
+}
+
+#[cfg(test)]
+mod funds_refusal_tests {
+    use super::*;
+
+    fn rpc_refusal(reason: &str) -> (StatusCode, String) {
+        (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "upstream_rpc_error: EVM RPC request rejected: eth_estimateGas: code 3: execution reverted: {reason}: data \"0x08c379a0\""
+            ),
+        )
+    }
+
+    fn code(error: &(StatusCode, String)) -> Option<&'static str> {
+        runtime_custody_stage_funds_refusal(error).map(|refusal| refusal.code())
+    }
+
+    #[test]
+    fn an_estimate_refused_for_balance_is_insufficient_balance() {
+        let error = rpc_refusal("ERC20: transfer amount exceeds balance");
+        assert_eq!(code(&error), Some("insufficient_balance"));
+    }
+
+    #[test]
+    fn an_estimate_refused_for_allowance_is_insufficient_allowance() {
+        for reason in [
+            "ERC20: transfer amount exceeds allowance",
+            "ERC20: insufficient allowance",
+        ] {
+            assert_eq!(
+                code(&rpc_refusal(reason)),
+                Some("insufficient_allowance"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_refusal_stays_the_plain_failure() {
+        assert_eq!(code(&rpc_refusal("Marketplace: listing closed")), None);
+        // The words alone, outside an estimate revert, are not the chain's verdict.
+        assert_eq!(
+            code(&(
+                StatusCode::BAD_GATEWAY,
+                "upstream unreachable: transfer amount exceeds balance".to_string()
+            )),
+            None
+        );
+        assert_eq!(
+            code(&(
+                StatusCode::BAD_REQUEST,
+                "eth_sendRawTransaction: execution reverted: ERC20: transfer amount exceeds balance"
+                    .to_string()
+            )),
+            None
+        );
     }
 }
