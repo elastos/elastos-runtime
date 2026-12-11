@@ -1350,12 +1350,10 @@ async fn drive_runtime_market_purchase(
         let approval_completion = match approval_completion {
             RuntimeCustodyPurchaseStageOutcome::Confirmed(completion) => *completion,
             outcome => {
-                // A declined, expired-handoff, or unlandable approval ends this
-                // attempt so the buyer can inspect their wallet and retry.
+                // An external wallet can still settle a dispatched request.
                 if matches!(
                     outcome,
                     RuntimeCustodyPurchaseStageOutcome::Declined
-                        | RuntimeCustodyPurchaseStageOutcome::HandoffExpired
                         | RuntimeCustodyPurchaseStageOutcome::CannotLand
                 ) {
                     retire_runtime_market_attempt(state, &purchase)?;
@@ -1442,7 +1440,6 @@ async fn drive_runtime_market_purchase(
                 if matches!(
                     outcome,
                     RuntimeCustodyPurchaseStageOutcome::Declined
-                        | RuntimeCustodyPurchaseStageOutcome::HandoffExpired
                         | RuntimeCustodyPurchaseStageOutcome::CannotLand
                 ) {
                     retire_runtime_market_attempt(state, &purchase)?;

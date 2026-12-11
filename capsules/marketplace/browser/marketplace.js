@@ -2603,6 +2603,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (buyState.awaitsPerson) {
         return `<button class="btn btn-primary ${size}" type="button" data-action="open-wallet" data-mint="${mint}">Approve in wallet</button>`;
       }
+      if (buyState.stage === "external_wallet_result") {
+        return `<button class="btn btn-primary ${size}" type="button" data-action="resume-buy" data-mint="${mint}">Check status</button>`;
+      }
       if (buyState.feeReplacementEffectId) {
         const checkAgain = buyState.paused
           ? `<button class="btn btn-primary ${size}" type="button" data-action="resume-buy" data-mint="${mint}">Continue</button>`
@@ -2804,6 +2807,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return buyState.connectorId
         ? `Approve this purchase in ${buyState.connectorId}.`
         : "Approve this purchase in your wallet.";
+    }
+    if (buyState.stage === "external_wallet_result") {
+      return "Check your external wallet for the result. Runtime keeps this purchase open.";
     }
     if (buyState.stage === "chain_settlement") {
       return "The network is confirming your purchase.";
@@ -3330,6 +3336,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (downloadState.status) {
       notes.push(downloadState.status);
     }
+    const pending = pendingOfferBuys.get(marketItemKey(listing.item));
+    if (pending?.stage === "external_wallet_result") {
+      notes.push(buyStateNote(pending));
+    }
     if (inProgress && !offers.some((entry) => entry.seller === inProgress.seller)) {
       notes.push(`${OFFER_IN_PROGRESS_COPY}.`);
     }
@@ -3488,7 +3498,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const recordedMoney = inProgress.recorded ? formatMoney(inProgress.recorded) : money;
       meta = `Purchase in progress · ${escapeHtml(recordedMoney.value)}${recordedMoney.unit ? ` ${escapeHtml(recordedMoney.unit)}` : ""}`;
       rowClass = " offer-row-in-progress";
-      action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(`Continue the purchase from ${offer.seller}`)}">Continue</button>`;
+      const label = busy?.stage === "external_wallet_result" ? "Check status" : "Continue";
+      const accessibleLabel = label === "Continue" ? `Continue the purchase from ${offer.seller}` : `Check status of the purchase from ${offer.seller}`;
+      action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(accessibleLabel)}">${label}</button>`;
     } else if (inProgress) {
       meta = OFFER_IN_PROGRESS_COPY;
       action = `<button class="modal-btn secondary" type="button" aria-disabled="true" data-seller="${seller}" aria-label="${escapeAttr(`Buy from ${offer.seller}: ${OFFER_IN_PROGRESS_COPY}`)}">Buy</button>`;
@@ -3684,6 +3696,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           ...outcome,
           ...(outcome.feeReplacementEffectId ? { offer } : {}),
         };
+        if (waiting.stage === "external_wallet_result") {
+          pendingOfferBuys.set(key, { ...waiting, offer, paused: true });
+          renderOfferSheetIfShowing(listing.item);
+          return;
+        }
         if (Date.now() > deadline) {
           if (waiting.feeReplacementEffectId) {
             pendingOfferBuys.set(key, { ...waiting, paused: true });
@@ -4145,6 +4162,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           if (outcome.kind === "declined") {
             // The person answered. Nothing here asks again on their behalf.
             setBuyState(mintId, outcome);
+            return;
+          }
+          if (outcome.stage === "external_wallet_result") {
+            setBuyState(mintId, { ...outcome, paused: true });
             return;
           }
           if (Date.now() > deadline) {

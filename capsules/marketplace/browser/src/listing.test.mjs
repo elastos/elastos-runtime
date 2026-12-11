@@ -14,6 +14,18 @@ import {
 } from "./listing.js";
 import { parseBuyOfferAnswer } from "./market-listing.js";
 
+test("both purchase paths wait for the original external wallet result", () => {
+  const answer = { buy_progress: {
+    schema: "elastos.protected-content.buy-progress/v1",
+    stage: "external_wallet_result",
+    resumable: true,
+    awaits_person: false,
+  } };
+  const common = { stage: "external_wallet_result", awaitsPerson: false, connectorId: "" };
+  assert.deepEqual(buyOutcomeFromAnswer(answer), { kind: "waiting", ...common });
+  assert.deepEqual(parseBuyOfferAnswer(answer), { kind: "wait", ...common });
+});
+
 test("feeReplacementStatusCopy matches Runtime fee-replacement admission buckets", () => {
   const pending =
     "Home is still waiting to confirm this replacement. Check again shortly.";

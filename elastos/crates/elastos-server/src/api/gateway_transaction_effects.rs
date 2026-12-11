@@ -54,6 +54,8 @@ pub(in crate::api::gateway) const TRANSACTION_APPROVAL_EXPIRED: &str =
     "transaction approval expired";
 pub(in crate::api::gateway) const TRANSACTION_APPROVAL_HANDOFF_EXPIRED: &str =
     crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE;
+pub(in crate::api::gateway) const TRANSACTION_PURCHASE_OUTCOME_UNKNOWN: &str =
+    "the dispatched purchase request has no external wallet outcome";
 pub(in crate::api::gateway) const TRANSACTION_EFFECT_CANNOT_LAND: &str =
     "signed transaction nonce was already consumed on chain; Runtime will not rebroadcast this transaction";
 
@@ -1062,7 +1064,10 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
         };
         validate_approval_snapshot(&store.effects[effect_index], authority, &approval)?;
         if approval.get("status").and_then(Value::as_str) != Some("completed") {
-            return Err(map_approval_closed_message(&approval));
+            return Err(map_approval_closed_message(
+                &approval,
+                &store.effects[effect_index],
+            ));
         }
         let signed_result = approval
             .get("signed_result")

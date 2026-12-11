@@ -97,6 +97,7 @@ const BUY_OFFER_COMPLETE_KEYS = ["schema", "item", "asset_uri", "adoption"];
 const BUY_OFFER_STAGES = [
   "allowance_approval",
   "purchase_approval",
+  "external_wallet_result",
   "chain_settlement",
   "access_evidence",
   "declined",

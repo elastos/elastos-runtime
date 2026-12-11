@@ -9,6 +9,7 @@ pub(crate) const RUNTIME_CUSTODY_BUY_PROGRESS_SCHEMA_V1: &str =
 pub(crate) enum RuntimeCustodyBuyStage {
     AllowanceApproval,
     PurchaseApproval,
+    ExternalWalletResult,
     ChainSettlement,
     AccessEvidence,
     Declined,
@@ -19,6 +20,7 @@ impl RuntimeCustodyBuyStage {
         match self {
             Self::AllowanceApproval => "allowance_approval",
             Self::PurchaseApproval => "purchase_approval",
+            Self::ExternalWalletResult => "external_wallet_result",
             Self::ChainSettlement => "chain_settlement",
             Self::AccessEvidence => "access_evidence",
             Self::Declined => "declined",
@@ -30,6 +32,7 @@ impl RuntimeCustodyBuyStage {
         match self {
             Self::AllowanceApproval
             | Self::PurchaseApproval
+            | Self::ExternalWalletResult
             | Self::ChainSettlement
             | Self::AccessEvidence => true,
             Self::Declined => false,
@@ -166,6 +169,9 @@ impl std::fmt::Display for RuntimeCustodyBuyProgress {
                     "The wallet approval is still completing; nothing else is needed"
                 )
             }
+            RuntimeCustodyBuyStage::ExternalWalletResult => formatter.write_str(
+                "Check your external wallet for the result. Runtime keeps this purchase open.",
+            ),
             RuntimeCustodyBuyStage::ChainSettlement => write!(
                 formatter,
                 "The purchase is approved and waiting for the network to confirm it; nothing \

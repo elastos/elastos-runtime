@@ -1,7 +1,4 @@
 use super::*;
-use crate::protected_content_runtime::{
-    RuntimeCustodyApprovalClosed, RuntimeCustodyApprovalClosedReason,
-};
 
 /// Carry how far a purchase has got out to the caller, keeping the stable
 /// sentence outermost for the consumers that still read it.
@@ -734,8 +731,8 @@ pub(in crate::api::gateway) enum RuntimeCustodyPurchaseStageOutcome {
     AwaitingChainSettlement(Option<String>),
     /// The person declined. Nothing was signed, so nothing can arrive later.
     Declined,
-    /// The external handoff expired; the person must check their wallet.
-    HandoffExpired,
+    /// The request reached an external wallet and its result is unknown.
+    AwaitingExternalWalletResult,
     /// The transaction can no longer land because its wallet nonce was spent.
     CannotLand,
 }
@@ -760,7 +757,7 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
             if message
                 == super::gateway_transaction_effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED =>
         {
-            return Ok(RuntimeCustodyPurchaseStageOutcome::HandoffExpired);
+            return Ok(RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult);
         }
         Err(error) => return Err(purchase_unavailable!()(error)),
     }
@@ -805,9 +802,11 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
         }
         Err((_, message))
             if message
-                == super::gateway_transaction_effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED =>
+                == super::gateway_transaction_effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED
+                || message
+                    == super::gateway_transaction_effects::TRANSACTION_PURCHASE_OUTCOME_UNKNOWN =>
         {
-            return Ok(RuntimeCustodyPurchaseStageOutcome::HandoffExpired);
+            return Ok(RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult);
         }
         Err((status, message))
             if status == StatusCode::CONFLICT
@@ -896,9 +895,14 @@ pub(in crate::api::gateway) fn runtime_custody_buy_stage_answer(
                 line,
             )
         }
-        RuntimeCustodyPurchaseStageOutcome::HandoffExpired => anyhow::Error::new(
-            RuntimeCustodyApprovalClosed::new(RuntimeCustodyApprovalClosedReason::HandoffExpired),
-        ),
+        RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult => {
+            runtime_custody_buy_progress(
+                crate::protected_content_runtime::RuntimeCustodyBuyProgress::waiting(
+                    crate::protected_content_runtime::RuntimeCustodyBuyStage::ExternalWalletResult,
+                ),
+                line,
+            )
+        }
         RuntimeCustodyPurchaseStageOutcome::CannotLand => {
             runtime_market_buy_refused(RuntimeMarketBuyRefusal::TransactionCannotLand, line)
         }
@@ -1552,12 +1556,10 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         let approval_completion = match approval_completion {
             RuntimeCustodyPurchaseStageOutcome::Confirmed(completion) => *completion,
             outcome => {
-                // A declined, expired-handoff, or permanently unlandable purchase ends
-                // this attempt so the buyer can inspect their wallet and retry.
+                // Keep the same stage while its external wallet result is unknown.
                 if matches!(
                     outcome,
                     RuntimeCustodyPurchaseStageOutcome::Declined
-                        | RuntimeCustodyPurchaseStageOutcome::HandoffExpired
                         | RuntimeCustodyPurchaseStageOutcome::CannotLand
                 ) {
                     retire_runtime_listing_attempt(state, &purchase)?;
@@ -1612,7 +1614,6 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
                 if matches!(
                     outcome,
                     RuntimeCustodyPurchaseStageOutcome::Declined
-                        | RuntimeCustodyPurchaseStageOutcome::HandoffExpired
                         | RuntimeCustodyPurchaseStageOutcome::CannotLand
                 ) {
                     retire_runtime_listing_attempt(state, &purchase)?;

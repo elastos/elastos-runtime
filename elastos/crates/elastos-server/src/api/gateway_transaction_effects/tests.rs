@@ -1255,7 +1255,7 @@ mod approved_request_resume_tests {
             let outcome = complete_runtime_custody_purchase_stage(&state, &authority, &request)
                 .await
                 .unwrap();
-            assert!(matches!(outcome, super::super::gateway_provider_proxy::RuntimeCustodyPurchaseStageOutcome::HandoffExpired));
+            assert!(matches!(outcome, super::super::gateway_provider_proxy::RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult));
             assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
             assert_eq!(chain.calls.load(Ordering::SeqCst), 0);
             assert_eq!(

@@ -15924,10 +15924,9 @@ async fn declined_library_buy_does_not_block_a_market_purchase() {
     assert_market_buy_starts(&buyer, &package).await;
 }
 
-/// The listing-package buy also retires an expired handoff before the same
-/// item is bought again, with a new attempt and a new Wallet approval.
+/// Both entry points respect the pending external result for the imported listing.
 #[tokio::test]
-async fn expired_handoff_library_buy_restarts_same_item() {
+async fn expired_handoff_library_buy_keeps_original_purchase() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
@@ -15944,7 +15943,7 @@ async fn expired_handoff_library_buy_restarts_same_item() {
             account["signing_status"] = json!("external_connector_available");
         }
     }
-    let dead = start_library_buy(&buyer, mint_id).await;
+    let original = start_library_buy(&buyer, mint_id).await;
     let old_id = buyer
         .wallet
         .provider
@@ -15960,63 +15959,48 @@ async fn expired_handoff_library_buy_restarts_same_item() {
         approval["status"] = json!("expired");
         approval["approved_at"] = json!(crate::auth::now_ts() - 2);
     }
-    let (_, stopped) = post_library(
+    let check = || {
+        post_library(
+            buyer.app.clone(),
+            &buyer.library_token,
+            "buy",
+            json!({"mint_id": asset.package.mint_id}),
+        )
+    };
+    let ((_, first), (_, second)) = tokio::join!(check(), check());
+    for waiting in [first, second] {
+        assert_eq!(
+            waiting["buy_progress"]["stage"], "external_wallet_result",
+            "{waiting}"
+        );
+        assert_eq!(waiting["buy_progress"]["resumable"], true);
+    }
+    let (_, market) = post_library(
         buyer.app.clone(),
-        &buyer.library_token,
-        "buy",
-        json!({"mint_id": asset.package.mint_id}),
+        &buyer.market_token,
+        "buy_offer",
+        adoption_buy_offer_body(&asset.package),
     )
     .await;
+    assert_eq!(market["code"], "attempt_in_progress", "{market}");
+    let kept = crate::protected_content_runtime::load_runtime_custody_purchase(
+        buyer.runtime.path(),
+        &buyer.buyer.principal_id,
+        mint_id,
+    )
+    .unwrap()
+    .expect("the external wallet result is unknown");
     assert_eq!(
-        stopped["approval_closed"]["reason"], "handoff_expired",
-        "{stopped}"
+        kept.acquisition_stage.effect_id,
+        original.acquisition_stage.effect_id
     );
-    assert_eq!(
-        stopped["message"],
-        crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE
-    );
-    let (next, concurrent) = tokio::join!(
-        start_library_buy(&buyer, mint_id),
-        start_library_buy(&buyer, mint_id),
-    );
-    assert_eq!(
-        next.acquisition_stage.effect_id,
-        concurrent.acquisition_stage.effect_id
-    );
-    assert_ne!(
-        next.acquisition_stage.effect_id,
-        dead.acquisition_stage.effect_id
-    );
-    let new_id = buyer
-        .wallet
-        .provider
-        .latest_transaction_approval_request_id()
-        .await
-        .unwrap();
-    assert_ne!(new_id, old_id);
     let approvals = buyer.wallet.provider.approvals.lock().await;
-    let transaction_requests = approvals
+    let requests: Vec<_> = approvals
         .iter()
-        .filter(|approval| approval["intent"] == "transaction_intent")
-        .count();
-    assert_eq!(
-        transaction_requests, 2,
-        "concurrent presses must raise just one fresh approval"
-    );
-    assert_eq!(
-        approvals
-            .iter()
-            .find(|a| a["request_id"] == old_id)
-            .unwrap()["status"],
-        "expired"
-    );
-    assert_eq!(
-        approvals
-            .iter()
-            .find(|a| a["request_id"] == new_id)
-            .unwrap()["status"],
-        "pending"
-    );
+        .filter(|a| a["intent"] == "transaction_intent")
+        .collect();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["request_id"], old_id);
 }
 
 /// R41: a Library `buy` the chain mined and reverted is a spent effect that

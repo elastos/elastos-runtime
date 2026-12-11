@@ -1250,10 +1250,9 @@ async fn buy_offer_retires_a_declined_attempt() {
     assert_eq!(env.wallet_transaction_requests().await, 2);
 }
 
-/// An expired external send retires the attempt; the same item gets a new
-/// attempt and approval without reissuing the old request, at either stage.
+/// Dispatched requests keep the same purchase while the wallet result is unknown.
 #[tokio::test]
-async fn buy_offer_restarts_same_item_after_expired_handoff() {
+async fn buy_offer_keeps_dispatched_handoff_until_wallet_result() {
     for allowance in [false, true] {
         let env = buy_env().await;
         {
@@ -1270,31 +1269,58 @@ async fn buy_offer_restarts_same_item_after_expired_handoff() {
             native_buy_body()
         };
         env.buy_offer(body.clone()).await;
-        let dead = env.market_purchase().unwrap();
+        let original = env.market_purchase().unwrap();
         let old_id = env
             .wallet
             .latest_transaction_approval_request_id()
             .await
             .unwrap();
+        for status in ["expired", "rejected"] {
+            {
+                let mut approvals = env.wallet.approvals.lock().await;
+                let approval = approvals
+                    .iter_mut()
+                    .find(|a| a["request_id"] == old_id)
+                    .unwrap();
+                approval["status"] = json!(status);
+                approval["approved_at"] = json!(crate::auth::now_ts() - 2);
+            }
+            for _ in 0..2 {
+                let (_, waiting) = env.buy_offer(body.clone()).await;
+                assert_eq!(
+                    waiting["buy_progress"]["stage"], "external_wallet_result",
+                    "{waiting}"
+                );
+                assert_eq!(waiting["buy_progress"]["resumable"], true);
+                let kept = env.market_purchase().unwrap();
+                assert_eq!(kept.attempt_id, original.attempt_id);
+                assert_eq!(
+                    kept.acquisition_stage.effect_id,
+                    original.acquisition_stage.effect_id
+                );
+                assert_eq!(env.wallet_transaction_requests().await, 1);
+                assert_eq!(
+                    env.wallet
+                        .latest_transaction_approval_request_id()
+                        .await
+                        .as_ref(),
+                    Some(&old_id)
+                );
+            }
+        }
+
+        // A decline reported by the external wallet is a definitive answer.
         {
             let mut approvals = env.wallet.approvals.lock().await;
             let approval = approvals
                 .iter_mut()
                 .find(|a| a["request_id"] == old_id)
                 .unwrap();
-            approval["status"] = json!("expired");
-            approval["approved_at"] = json!(crate::auth::now_ts() - 2);
+            approval["wallet_outcome"] = json!("declined");
         }
-        let (_, stopped) = env.buy_offer(body.clone()).await;
-        assert_eq!(
-            stopped["approval_closed"]["reason"], "handoff_expired",
-            "{stopped}"
-        );
-        assert_eq!(
-            stopped["message"],
-            crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE
-        );
-        assert_eq!(env.wallet_transaction_requests().await, 1);
+        let (_, declined) = env.buy_offer(body.clone()).await;
+        assert_eq!(declined["buy_progress"]["stage"], "declined", "{declined}");
+        assert!(env.market_purchase().is_none());
         let (_, fresh) = env.buy_offer(body).await;
         assert_eq!(
             fresh["buy_progress"]["stage"],
@@ -1305,26 +1331,11 @@ async fn buy_offer_restarts_same_item_after_expired_handoff() {
             },
             "{fresh}"
         );
-        let next = env.market_purchase().unwrap();
-        assert_ne!(next.attempt_id, dead.attempt_id);
         assert_ne!(
-            next.acquisition_stage.effect_id,
-            dead.acquisition_stage.effect_id
-        );
-        assert_ne!(
-            env.wallet
-                .latest_transaction_approval_request_id()
-                .await
-                .unwrap(),
-            old_id
+            env.market_purchase().unwrap().attempt_id,
+            original.attempt_id
         );
         assert_eq!(env.wallet_transaction_requests().await, 2);
-        let approvals = env.wallet.approvals.lock().await;
-        let old = approvals
-            .iter()
-            .find(|a| a["request_id"] == old_id)
-            .unwrap();
-        assert_eq!(old["status"], "expired");
     }
 }
 

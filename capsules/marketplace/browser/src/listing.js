@@ -431,6 +431,7 @@ export const BUY_PROGRESS_SCHEMA_V1 = "elastos.protected-content.buy-progress/v1
 const BUY_STAGES = [
   "allowance_approval",
   "purchase_approval",
+  "external_wallet_result",
   "chain_settlement",
   "access_evidence",
   "declined",

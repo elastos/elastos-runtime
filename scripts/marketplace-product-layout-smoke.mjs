@@ -18,7 +18,7 @@ const mediaErrorToken = "marketplace-media-error-token";
 const mediaMalformedToken = "marketplace-media-malformed-token";
 const mediaEmptyToken = "marketplace-media-empty-token";
 const mediaPendingBuyToken = "marketplace-media-pending-buy-token";
-const expiredHandoffMessage = "This request expired. Your wallet may still have sent the transaction. Check your wallet before starting a new request.";
+const expiredHandoffMessage = "Check your external wallet for the result. Runtime keeps this purchase open.";
 // A fresh page whose first market read fails once, and one whose market
 // cannot be reached at all. Both hold one listing of this Home's own.
 const marketRetryToken = "marketplace-market-retry-token";
@@ -1260,9 +1260,11 @@ function startServer() {
         if (scenario.expiredHandoffSeller === seller) {
           json(response, buyOfferRefusal("library_error", {
             message: expiredHandoffMessage,
-            approval_closed: {
-              schema: "elastos.protected-content.approval-closed/v1",
-              reason: "handoff_expired",
+            buy_progress: {
+              schema: "elastos.protected-content.buy-progress/v1",
+              stage: "external_wallet_result",
+              resumable: true,
+              awaits_person: false,
             },
           }));
           return;
@@ -3497,15 +3499,17 @@ async function run() {
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     state[normalToken].expiredHandoffSeller = marketSellerDeclined;
     await pressBuy(marketSellerDeclined);
-    await waitForToast(expiredHandoffMessage);
+    await frame.locator(".offer-sheet-status").getByText(expiredHandoffMessage).waitFor();
     const afterExpiredHandoff = buyOfferCount();
     await page.waitForTimeout(200);
     assert(
       buyOfferCount() === afterExpiredHandoff
-        && await offerRow(marketSellerDeclined).locator('[data-action="buy-offer"]').isEnabled(),
-      "An expired handoff must stop polling and clear the busy control",
+        && await offerRow(marketSellerDeclined).locator('[data-action="buy-offer"]').textContent() === "Check status",
+      "An expired handoff keeps the purchase open for a status check",
     );
     delete state[normalToken].expiredHandoffSeller;
+    await pressBuy(marketSellerDeclined);
+    await waitForToast("You declined this in your wallet.");
     await closeSheet();
     await pasteLink(marketUnknownLink);
     await frame.locator("#detail-modal.active .offer-list").waitFor();

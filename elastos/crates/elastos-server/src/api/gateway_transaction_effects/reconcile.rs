@@ -383,14 +383,26 @@ pub(in crate::api::gateway) async fn reconcile_legacy_protected_content_purchase
     }
 }
 
-pub(in crate::api::gateway) fn map_approval_closed_message(
+pub(super) fn map_approval_closed_message(
     approval: &Value,
+    effect: &super::RuntimeTransactionEffect,
 ) -> (StatusCode, String) {
     let status = approval
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let message = match status {
+        "rejected"
+            if approval["connector_id"].is_string()
+                && !approval["approved_at"].is_null()
+                && approval["wallet_outcome"] != "declined"
+                && matches!(
+                    effect.protected_content_operation(),
+                    Some("protected_content_purchase_approval" | "protected_content_purchase_buy")
+                ) =>
+        {
+            super::TRANSACTION_PURCHASE_OUTCOME_UNKNOWN.to_string()
+        }
         "rejected" => TRANSACTION_APPROVAL_REJECTED.to_string(),
         "expired" if super::expired_connector_handoff(approval) => {
             TRANSACTION_APPROVAL_HANDOFF_EXPIRED.to_string()
