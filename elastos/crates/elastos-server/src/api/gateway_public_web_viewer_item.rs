@@ -257,13 +257,18 @@ mod tests {
     #[test]
     fn approval_window_never_outlives_the_rights_request_lifetime() {
         let now = 2_000_000_000;
-        for ttl in [1, 60, 289, 290, 291, 300, 600, u64::MAX / 2] {
+        for ttl in [1, 60, 290, 300, 1789, 1790, 1791, 1800, u64::MAX / 2] {
             let expires_at = prepare_approval_expires_at(now, ttl).unwrap();
             assert!(expires_at - now <= RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS);
-            // The rights request is issued 5 s behind `now`.
-            assert!(expires_at - (now - 5) <= MAX_RIGHTS_REQUEST_LIFETIME_SECS);
+            // The rights request is issued behind `now` by the backdate.
+            assert!(
+                expires_at - (now - crate::protected_content_runtime::OPEN_ISSUED_AT_BACKDATE_SECS)
+                    <= MAX_RIGHTS_REQUEST_LIFETIME_SECS
+            );
         }
         assert_eq!(prepare_approval_expires_at(now, 60), Some(now + 60));
+        // A 30-minute viewing session is no longer held to 290 s.
+        assert_eq!(prepare_approval_expires_at(now, 1800), Some(now + 1790));
         assert_eq!(prepare_approval_expires_at(u64::MAX, 1), None);
     }
 

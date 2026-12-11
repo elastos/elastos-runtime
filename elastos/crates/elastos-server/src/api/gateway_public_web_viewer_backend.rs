@@ -207,7 +207,18 @@ struct PublicCustodySession {
     mint_id: Digest32,
     identity: RuntimeContentIdentityV1,
     expires_at: u64,
+    /// What the rights re-check asks the chain about.
+    network: String,
+    content_access_id: ContentAccessIdV1,
+    /// When the wallet's access was last confirmed: the open, then each
+    /// re-check the chain answered with finalized access.
+    last_rights_check_at: u64,
 }
+
+/// How often an open viewing session re-confirms the wallet still holds
+/// access. A session lasts up to a whole viewing session after one consent;
+/// this keeps a transfer from going unnoticed for that long.
+pub(crate) const RIGHTS_RECHECK_INTERVAL_SECS: u64 = 300;
 
 impl GatewayPublicWebViewerBackend {
     pub(crate) fn new(data_dir: PathBuf, registry: Option<Arc<ProviderRegistry>>) -> Self {
@@ -234,6 +245,58 @@ impl GatewayPublicWebViewerBackend {
                 registry,
             ),
         )
+    }
+
+    /// Re-confirms an open session's access on chain, the same way prepare
+    /// does. Only finalized access lets the read go on and moves the check
+    /// forward; access gone ends the session; anything else fails this read
+    /// and leaves the session for a retry. No lock is held across the chain
+    /// calls, so every read that finds the check due runs it.
+    async fn recheck_rights(
+        &self,
+        handle: &PoolViewerHandle,
+        session: &PublicCustodySession,
+        request_id: &str,
+        now: u64,
+    ) -> Result<(), PublicWebViewerError> {
+        let registry = self.registry()?;
+        let access_at = |block| {
+            chain_access_state(
+                registry.as_ref(),
+                &session.network,
+                &session.wallet,
+                session.content_access_id,
+                request_id,
+                block,
+            )
+        };
+        let finalized = access_at("finalized").await;
+        if finalized == RuntimeCustodyAccessAt::Granted {
+            let mut store = self
+                .sessions
+                .lock()
+                .map_err(|_| PublicWebViewerError::Backend)?;
+            if let Some(live) = store.entries.get_mut(handle) {
+                live.last_rights_check_at = live.last_rights_check_at.max(now);
+            }
+            return Ok(());
+        }
+        let latest = access_at("latest").await;
+        match crate::protected_content_pool_open::rights_denied_class(finalized, latest) {
+            RightsDeniedClass::Denied => {
+                if let Ok(mut store) = self.sessions.lock() {
+                    store.entries.remove(handle);
+                    store.order.retain(|candidate| candidate != handle);
+                }
+                tracing::info!("public viewer session ended: access no longer held");
+                self.close_handle(handle).await;
+                Err(PublicWebViewerError::AccessEnded)
+            }
+            RightsDeniedClass::Finalizing | RightsDeniedClass::Unavailable => {
+                tracing::debug!("public viewer rights re-check unanswered; read refused for retry");
+                Err(PublicWebViewerError::Backend)
+            }
+        }
     }
 
     async fn close_handle(&self, handle: &PoolViewerHandle) {
@@ -482,6 +545,9 @@ impl GatewayPublicWebViewerBackend {
             mint_id: pending.mint_id,
             identity,
             expires_at: opened.expires_at,
+            network: pending.network.clone(),
+            content_access_id: pending.draft.content_access_id(),
+            last_rights_check_at: now,
         };
         let (inserted, evicted) = match self.insert_session(pending.handle, session, now) {
             Ok(result) => result,
@@ -657,6 +723,14 @@ impl GatewayPublicWebViewerBackend {
         if expired {
             self.close_handle(&handle).await;
             return Err(PublicWebViewerError::Unauthorized);
+        }
+        if now
+            >= session
+                .last_rights_check_at
+                .saturating_add(RIGHTS_RECHECK_INTERVAL_SECS)
+        {
+            self.recheck_rights(&handle, &session, mint_id_text, now)
+                .await?;
         }
         let part = viewer_part(&session.identity, requested)?;
         let content_type = viewer_part_content_type(&session.identity, &part)?;
@@ -1646,7 +1720,245 @@ mod tests {
             mint_id,
             identity: object_identity(),
             expires_at,
+            network: "base".to_string(),
+            content_access_id: ContentAccessIdV1::new([9; 16]).unwrap(),
+            last_rights_check_at: 0,
         }
+    }
+
+    /// A chain provider that answers `has_access` per block, or fails.
+    struct RightsChain {
+        finalized: Option<bool>,
+        latest: Option<bool>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl elastos_runtime::provider::Provider for RightsChain {
+        async fn handle(
+            &self,
+            _request: elastos_runtime::provider::ResourceRequest,
+        ) -> Result<
+            elastos_runtime::provider::ResourceResponse,
+            elastos_runtime::provider::ProviderError,
+        > {
+            Err(elastos_runtime::provider::ProviderError::Provider(
+                "invoke-only".to_string(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec![elastos_protected_content_rights::CHAIN_PROVIDER_ID]
+        }
+
+        fn name(&self) -> &'static str {
+            elastos_protected_content_rights::CHAIN_PROVIDER_ID
+        }
+
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
+            let block = request["block"].as_str().unwrap_or_default().to_string();
+            self.calls.lock().unwrap().push(block.clone());
+            let answer = if block == "finalized" {
+                self.finalized
+            } else {
+                self.latest
+            };
+            match answer {
+                Some(has_access) => Ok(json!({
+                    "status": "ok",
+                    "data": {
+                        "request_id": request["request_id"],
+                        "content_access_id": request["content_access_id"],
+                        "has_access": has_access,
+                    }
+                })),
+                None => Err(elastos_runtime::provider::ProviderError::Provider(
+                    "chain unavailable".to_string(),
+                )),
+            }
+        }
+    }
+
+    async fn backend_with_chain(
+        directory: &Path,
+        finalized: Option<bool>,
+        latest: Option<bool>,
+    ) -> (GatewayPublicWebViewerBackend, Arc<RightsChain>) {
+        let chain = Arc::new(RightsChain {
+            finalized,
+            latest,
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider(
+                elastos_protected_content_rights::CHAIN_PROVIDER_ID,
+                chain.clone(),
+            )
+            .await
+            .unwrap();
+        (
+            GatewayPublicWebViewerBackend::new(directory.to_path_buf(), Some(registry)),
+            chain,
+        )
+    }
+
+    async fn read_at(
+        backend: &GatewayPublicWebViewerBackend,
+        handle: PoolViewerHandle,
+        mint_id: Digest32,
+        now: u64,
+    ) -> Result<StagedChunk, PublicWebViewerError> {
+        backend
+            .read(
+                WALLET,
+                &hex::encode(mint_id.as_bytes()),
+                &hex::encode(handle),
+                CustodyPartRequest::ObjectChunk { chunk_index: 0 },
+                4096,
+                now,
+            )
+            .await
+    }
+
+    fn stamp(backend: &GatewayPublicWebViewerBackend, handle: PoolViewerHandle) -> Option<u64> {
+        backend
+            .sessions
+            .lock()
+            .unwrap()
+            .entries
+            .get(&handle)
+            .map(|session| session.last_rights_check_at)
+    }
+
+    /// Before the re-check interval has passed no chain call is made.
+    #[tokio::test]
+    async fn rights_are_not_rechecked_before_the_interval() {
+        let directory = tempfile::tempdir().unwrap();
+        let (backend, chain) = backend_with_chain(directory.path(), Some(false), Some(false)).await;
+        let mint_id = Digest32::new([4; 32]);
+        let handle = [5; 32];
+        let mut opened = session(WALLET, mint_id, 5_000);
+        opened.last_rights_check_at = 1_000;
+        backend.insert_session(handle, opened, 1_000).unwrap();
+
+        let result = read_at(
+            &backend,
+            handle,
+            mint_id,
+            1_000 + RIGHTS_RECHECK_INTERVAL_SECS - 1,
+        )
+        .await;
+
+        assert_ne!(result.err(), Some(PublicWebViewerError::AccessEnded));
+        assert!(chain.calls.lock().unwrap().is_empty());
+        assert_eq!(stamp(&backend, handle), Some(1_000));
+    }
+
+    /// Past the interval, finalized access advances the stamp; it is the only
+    /// answer that does.
+    #[tokio::test]
+    async fn confirmed_access_advances_the_rights_check() {
+        let directory = tempfile::tempdir().unwrap();
+        let (backend, chain) = backend_with_chain(directory.path(), Some(true), None).await;
+        let mint_id = Digest32::new([4; 32]);
+        let handle = [5; 32];
+        let mut opened = session(WALLET, mint_id, 5_000);
+        opened.last_rights_check_at = 1_000;
+        backend.insert_session(handle, opened, 1_000).unwrap();
+        let now = 1_000 + RIGHTS_RECHECK_INTERVAL_SECS;
+
+        let result = read_at(&backend, handle, mint_id, now).await;
+
+        assert_ne!(result.err(), Some(PublicWebViewerError::AccessEnded));
+        assert_eq!(*chain.calls.lock().unwrap(), ["finalized"]);
+        assert_eq!(stamp(&backend, handle), Some(now));
+    }
+
+    /// Access gone on both blocks ends the session with `access_ended`
+    /// before any part is read.
+    #[tokio::test]
+    async fn lost_access_ends_the_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let (backend, _chain) =
+            backend_with_chain(directory.path(), Some(false), Some(false)).await;
+        let mint_id = Digest32::new([4; 32]);
+        let handle = [5; 32];
+        let mut opened = session(WALLET, mint_id, 5_000);
+        opened.last_rights_check_at = 1_000;
+        backend.insert_session(handle, opened, 1_000).unwrap();
+
+        let result = read_at(
+            &backend,
+            handle,
+            mint_id,
+            1_000 + RIGHTS_RECHECK_INTERVAL_SECS,
+        )
+        .await;
+
+        assert_eq!(result.err(), Some(PublicWebViewerError::AccessEnded));
+        assert_eq!(stamp(&backend, handle), None);
+    }
+
+    /// A chain that cannot answer, or answers "not final yet", fails the read
+    /// closed but keeps the session and its stamp for a retry.
+    #[tokio::test]
+    async fn an_unanswered_rights_check_fails_closed_and_keeps_the_session() {
+        for (finalized, latest) in [(None, None), (Some(false), Some(true)), (Some(false), None)] {
+            let directory = tempfile::tempdir().unwrap();
+            let (backend, _chain) = backend_with_chain(directory.path(), finalized, latest).await;
+            let mint_id = Digest32::new([4; 32]);
+            let handle = [5; 32];
+            let mut opened = session(WALLET, mint_id, 5_000);
+            opened.last_rights_check_at = 1_000;
+            backend.insert_session(handle, opened, 1_000).unwrap();
+
+            let result = read_at(
+                &backend,
+                handle,
+                mint_id,
+                1_000 + RIGHTS_RECHECK_INTERVAL_SECS,
+            )
+            .await;
+
+            assert_eq!(
+                result.err(),
+                Some(PublicWebViewerError::Backend),
+                "{finalized:?} {latest:?}"
+            );
+            assert_eq!(stamp(&backend, handle), Some(1_000));
+        }
+    }
+
+    /// Concurrent reads past the boundary cannot skip the check: with access
+    /// gone, none of them is served.
+    #[tokio::test]
+    async fn concurrent_reads_past_the_boundary_are_all_checked() {
+        let directory = tempfile::tempdir().unwrap();
+        let (backend, _chain) =
+            backend_with_chain(directory.path(), Some(false), Some(false)).await;
+        let mint_id = Digest32::new([4; 32]);
+        let handle = [5; 32];
+        let mut opened = session(WALLET, mint_id, 5_000);
+        opened.last_rights_check_at = 1_000;
+        backend.insert_session(handle, opened, 1_000).unwrap();
+        let now = 1_000 + RIGHTS_RECHECK_INTERVAL_SECS;
+
+        let (first, second) = tokio::join!(
+            read_at(&backend, handle, mint_id, now),
+            read_at(&backend, handle, mint_id, now)
+        );
+
+        for result in [first, second] {
+            assert!(matches!(
+                result,
+                Err(PublicWebViewerError::AccessEnded | PublicWebViewerError::Unauthorized)
+            ));
+        }
+        assert_eq!(stamp(&backend, handle), None);
     }
 
     #[test]

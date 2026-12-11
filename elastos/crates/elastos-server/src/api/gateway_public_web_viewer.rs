@@ -45,11 +45,15 @@ pub use super::gateway_public_web_viewer_item::{
 type HmacSha256 = Hmac<Sha256>;
 
 const MAX_NONCE_TTL_SECS: u64 = 600;
-const MAX_SESSION_TTL_SECS: u64 = 300;
-/// Login sessions (`session.v1`) may outlive a custody session: they only let
+/// A custody session lasts at most one viewing session.
+const MAX_SESSION_TTL_SECS: u64 = elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS;
+/// Login sessions (`session.v1`) outlive a custody session: they only let
 /// the wallet prepare, and every open still needs the wallet's own rights
-/// signature. Custody sessions stay capped at `MAX_SESSION_TTL_SECS`.
-const MAX_LOGIN_SESSION_TTL_SECS: u64 = 1800;
+/// signature. Twice a viewing session means the login is still valid when a
+/// session ends, so continuing asks for one signature, not two.
+const MAX_LOGIN_SESSION_TTL_SECS: u64 =
+    2 * elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS;
+const _: () = assert!(MAX_LOGIN_SESSION_TTL_SECS >= MAX_SESSION_TTL_SECS);
 const MAX_PENDING_NONCES: usize = 4096;
 const MAX_MESSAGE_BYTES: usize = 4096;
 const MAX_TOKEN_BYTES: usize = 4096;
@@ -92,8 +96,8 @@ impl Default for PublicWebViewerConfig {
             nonce_ttl_secs: 300,
             max_pending_nonces: 4096,
             per_ip_max_pending_nonces: 8,
-            session_ttl_secs: 300,
-            login_session_ttl_secs: 300,
+            session_ttl_secs: MAX_SESSION_TTL_SECS,
+            login_session_ttl_secs: MAX_LOGIN_SESSION_TTL_SECS,
             global_max_concurrent_streams: 64,
             per_ip_max_concurrent_streams: 8,
             per_wallet_max_concurrent_streams: 4,
@@ -375,6 +379,9 @@ pub enum PublicWebViewerError {
     BadRequest(&'static str),
     Unauthorized,
     Forbidden,
+    /// A viewing session whose rights were lost while it was open. Still a
+    /// 403, with a stable code so the viewer can say the access ended.
+    AccessEnded,
     NotFound,
     /// Prepare named an item this Home holds no listing for. Still a 404,
     /// with a stable code and a short hint; it names nothing beyond that.
@@ -392,7 +399,7 @@ impl fmt::Display for PublicWebViewerError {
                 formatter.write_str(message)
             }
             Self::Unauthorized => formatter.write_str("authentication required"),
-            Self::Forbidden => formatter.write_str("access denied"),
+            Self::Forbidden | Self::AccessEnded => formatter.write_str("access denied"),
             Self::NotFound | Self::NotListedHere => formatter.write_str("not found"),
             Self::TooManyRequests => formatter.write_str("request rate exceeded"),
             Self::Capacity => formatter.write_str("viewer capacity reached"),
@@ -411,7 +418,7 @@ impl PublicWebViewerError {
                 (StatusCode::BAD_REQUEST, self.to_string())
             }
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
-            Self::Forbidden => (StatusCode::FORBIDDEN, self.to_string()),
+            Self::Forbidden | Self::AccessEnded => (StatusCode::FORBIDDEN, self.to_string()),
             Self::NotFound | Self::NotListedHere => (StatusCode::NOT_FOUND, self.to_string()),
             Self::TooManyRequests | Self::Capacity => {
                 (StatusCode::TOO_MANY_REQUESTS, self.to_string())
@@ -422,15 +429,15 @@ impl PublicWebViewerError {
                 "viewer backend unavailable".to_string(),
             ),
         };
-        let body = if matches!(self, Self::NotListedHere) {
-            json!({
+        let body = match self {
+            Self::NotListedHere => json!({
                 "error": message,
                 "code": "item_not_listed_here",
                 "hint": "This Home does not list this item yet. Its owner can add it in \
                          Marketplace with Add listing, using the item's listing link.",
-            })
-        } else {
-            json!({ "error": message })
+            }),
+            Self::AccessEnded => json!({ "error": message, "code": "access_ended" }),
+            _ => json!({ "error": message }),
         };
         let mut response = (status, Json(body)).into_response();
         if matches!(self, Self::Unauthorized) {
@@ -3074,6 +3081,19 @@ pub(in crate::api) mod tests {
         let plain: serde_json::Value = response_json(plain).await;
         assert_eq!(plain, json!({ "error": "not found" }));
 
+        // A session whose rights were lost mid-viewing ends with a stable code;
+        // a plain denial keeps its plain body.
+        let ended = PublicWebViewerError::AccessEnded.response();
+        assert_eq!(ended.status(), StatusCode::FORBIDDEN);
+        let ended: serde_json::Value = response_json(ended).await;
+        assert_eq!(
+            ended,
+            json!({ "error": "access denied", "code": "access_ended" })
+        );
+        let denied: serde_json::Value =
+            response_json(PublicWebViewerError::Forbidden.response()).await;
+        assert_eq!(denied, json!({ "error": "access denied" }));
+
         // An item this Home does not list keeps its 404 and says why, with
         // what to do, naming nothing else (no Homes, pools or listings).
         let unlisted = app
@@ -3330,19 +3350,36 @@ pub(in crate::api) mod tests {
 
     #[test]
     fn login_session_ttl_is_bounded_separately_from_custody_sessions() {
-        for (ttl, valid) in [(0, false), (1, true), (1800, true), (1801, false)] {
+        for (ttl, valid) in [(0, false), (1, true), (3600, true), (3601, false)] {
             let config = PublicWebViewerConfig {
                 login_session_ttl_secs: ttl,
                 ..enabled_config()
             };
             assert_eq!(config.validate().is_ok(), valid, "login TTL {ttl}");
         }
-        let custody_over_cap = PublicWebViewerConfig {
-            session_ttl_secs: 301,
-            login_session_ttl_secs: 1800,
-            ..enabled_config()
-        };
-        assert!(custody_over_cap.validate().is_err());
+        for (ttl, valid) in [(0, false), (1, true), (1800, true), (1801, false)] {
+            let config = PublicWebViewerConfig {
+                session_ttl_secs: ttl,
+                ..enabled_config()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "custody TTL {ttl}");
+        }
+    }
+
+    /// The viewing length is defined once: the custody session default and
+    /// cap are it, and the login is twice it, so one Continue costs one
+    /// signature.
+    #[test]
+    fn session_and_login_lengths_derive_from_the_viewing_session() {
+        use elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS;
+        let defaults = PublicWebViewerConfig::default();
+        assert_eq!(defaults.session_ttl_secs, VIEWING_SESSION_MAX_SECS);
+        assert_eq!(
+            defaults.login_session_ttl_secs,
+            2 * VIEWING_SESSION_MAX_SECS
+        );
+        assert_eq!(MAX_SESSION_TTL_SECS, VIEWING_SESSION_MAX_SECS);
+        assert_eq!(MAX_LOGIN_SESSION_TTL_SECS, 2 * VIEWING_SESSION_MAX_SECS);
     }
 
     #[tokio::test]
@@ -3350,10 +3387,15 @@ pub(in crate::api) mod tests {
         let start = 1_800_000_000;
         let now = Arc::new(AtomicU64::new(start));
         let backend = MockBackend::new(true);
+        // An operator may run custody sessions shorter than the cap; the login
+        // keeps its derived default either way.
+        let custody_ttl = 300;
+        let login_ttl = MAX_LOGIN_SESSION_TTL_SECS;
         let config = PublicWebViewerConfig {
-            login_session_ttl_secs: 1800,
+            session_ttl_secs: custody_ttl,
             ..enabled_config()
         };
+        assert_eq!(config.login_session_ttl_secs, login_ttl);
         let (app, _) = app_and_state(config, backend, Arc::clone(&now));
         let (key, wallet) = wallet_key(51);
 
@@ -3361,7 +3403,7 @@ pub(in crate::api) mod tests {
         let verified = verify_for(&app, &key, &challenge, None, peer(1)).await;
         assert_eq!(verified.status(), StatusCode::OK);
         let verified: VerifyResponse = response_json(verified).await;
-        assert_eq!(verified.expires_at, start + 1800);
+        assert_eq!(verified.expires_at, start + login_ttl);
 
         let prepare_and_open = |session: String| {
             let app = app.clone();
@@ -3401,11 +3443,11 @@ pub(in crate::api) mod tests {
             }
         };
 
-        // Past the 300 s custody TTL the login session still prepares and
-        // opens; the custody session it opens stays within 300 s.
+        // Past the custody TTL the login session still prepares and opens;
+        // the custody session it opens stays within the custody TTL.
         now.store(start + 1200, Ordering::Release);
         let opened = prepare_and_open(verified.token.clone()).await.unwrap();
-        assert!(opened.expires_at <= start + 1200 + 300);
+        assert!(opened.expires_at <= start + 1200 + custody_ttl);
 
         // The custody session expires on its own clock while the login
         // session is still valid and can open a new one.
@@ -3436,9 +3478,9 @@ pub(in crate::api) mod tests {
         assert!(prepare_and_open(verified.token.clone()).await.is_ok());
 
         // The login session works up to its last second and not at expiry.
-        now.store(start + 1799, Ordering::Release);
+        now.store(start + login_ttl - 1, Ordering::Release);
         assert!(prepare_and_open(verified.token.clone()).await.is_ok());
-        now.store(start + 1800, Ordering::Release);
+        now.store(start + login_ttl, Ordering::Release);
         assert_eq!(
             prepare_and_open(verified.token).await.err(),
             Some(StatusCode::UNAUTHORIZED)
@@ -3755,7 +3797,7 @@ pub(in crate::api) mod tests {
             .unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
 
-        now.fetch_add(301, Ordering::AcqRel);
+        now.fetch_add(MAX_LOGIN_SESSION_TTL_SECS + 1, Ordering::AcqRel);
         let expired = app
             .oneshot(stream_request(
                 &format!("/media/{MINT}"),

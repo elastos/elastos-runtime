@@ -110,10 +110,12 @@ pub(crate) const RUNTIME_CUSTODY_OPEN_PENDING_MESSAGE: &str =
 /// a fresh recipient and a new Wallet request were raised, and the approval the
 /// person had just granted had nothing left to complete.
 ///
-/// 290 s is the largest window that stays inside both contracts the open
-/// depends on. `MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS` and
-/// `MAX_RIGHTS_REQUEST_LIFETIME_SECS` are each 300 s measured from `issued_at`,
-/// and the open issues both 5 s behind `now`. The short-lived artifacts of the
+/// The window is the largest that stays inside both contracts the open
+/// depends on. `MAX_RIGHTS_REQUEST_LIFETIME_SECS` and
+/// `MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS` are each one viewing
+/// session measured from `issued_at`, and the open issues both
+/// [`OPEN_ISSUED_AT_BACKDATE_SECS`] behind `now`; the window keeps the same
+/// margin again on top. The short-lived artifacts of the
 /// release itself -- release request, release operation, node contribution,
 /// terminal receipt -- are all minted after the signature comes back, so human
 /// latency never reaches them and none of them is widened here.
@@ -123,7 +125,23 @@ pub(crate) const RUNTIME_CUSTODY_OPEN_PENDING_MESSAGE: &str =
 /// closes here is a window that closed there, and the Wallet's existing
 /// lapsed-request path accepts the fresh ask rather than colliding with a
 /// stale one.
-pub(crate) const RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS: u64 = 290;
+pub(crate) const RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS: u64 =
+    elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS
+        - 2 * OPEN_ISSUED_AT_BACKDATE_SECS;
+
+/// How far behind `now` an open issues its rights request and recipient
+/// attestations, so a peer whose clock runs slightly behind still sees them
+/// as already valid.
+pub(crate) const OPEN_ISSUED_AT_BACKDATE_SECS: u64 = 5;
+
+const _: () = assert!(
+    RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS + OPEN_ISSUED_AT_BACKDATE_SECS
+        <= elastos_protected_content_contracts::MAX_RIGHTS_REQUEST_LIFETIME_SECS
+);
+const _: () = assert!(
+    RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS + OPEN_ISSUED_AT_BACKDATE_SECS
+        <= elastos_protected_content_contracts::MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS
+);
 
 /// The least time a release operation needs left to be worth resuming: one
 /// round of node calls, rights then contribution, with each node's bounded
@@ -1447,7 +1465,7 @@ pub(super) fn runtime_viewer_release_operation_at(
             .map_err(|error| anyhow::anyhow!("rights request hash is invalid: {error:?}"))?,
         RightsActionV1::View,
         input.prepared.recipient_identity().clone(),
-        now.saturating_sub(5),
+        now.saturating_sub(OPEN_ISSUED_AT_BACKDATE_SECS),
         now + 55,
         ReplayNonce16::new(audit_nonce_bytes(input.audit_request_id)),
     )
@@ -1969,7 +1987,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                 runtime_session_binding,
                 audit_request_id,
                 runtime_issuer,
-                now.saturating_sub(5),
+                now.saturating_sub(OPEN_ISSUED_AT_BACKDATE_SECS),
                 now + RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS,
             )
             .await
@@ -4339,7 +4357,7 @@ fn runtime_release_v1_rights_request(
             .map_err(release_unavailable!())?,
         buy.action(),
         recipient.clone(),
-        now.saturating_sub(5),
+        now.saturating_sub(OPEN_ISSUED_AT_BACKDATE_SECS),
         now + RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS,
         ReplayNonce16::new(replay_nonce),
     )
