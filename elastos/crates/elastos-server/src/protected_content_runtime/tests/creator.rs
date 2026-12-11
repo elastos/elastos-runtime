@@ -24,65 +24,113 @@ async fn protected_content_availability_publishes_status_refetches_and_verifies_
     assert!(!debug.contains("segments/"));
 }
 
-/// A tool linked to a package manager's libraries breaks at that package
-/// manager's next upgrade, so it is refused before any private state exists.
+/// A tool that cannot start (here: its loader cannot find a shared library)
+/// is refused at import, naming only the library, before any private state
+/// is kept.
 #[cfg(unix)]
 #[test]
-fn media_prerequisite_refuses_a_tool_linked_to_an_outside_library() {
+fn media_prerequisite_refuses_a_tool_that_cannot_start() {
     let temp = safe_ancestor_tempdir();
     let data_dir = temp.path().join("data");
     let source = temp.path().join("tools");
     owner_only_dir(&source);
-    let outside = if cfg!(target_os = "macos") {
-        "/opt/homebrew/Cellar/ffmpeg/7.1.1_3/lib/libavdevice.61.dylib"
-    } else {
-        "libavdevice.so.61"
-    };
     write_media_prerequisite(
         &source.join("ffmpeg"),
-        &super::super::native_media_tool_for_test(b"ffmpeg", &[outside]),
+        b"#!/bin/sh\necho \"$0: error while loading shared libraries: libavdevice.so.61: cannot open shared object file\" >&2\nexit 127\n",
         0o700,
     );
-    write_media_prerequisite(&source.join("ffprobe"), &native(b"ffprobe"), 0o700);
+    write_media_prerequisite(&source.join("ffprobe"), &runnable_tool(b"ffprobe"), 0o700);
 
     let error =
         prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
             .unwrap_err()
             .to_string();
 
-    assert!(error.contains("ffmpeg loads a shared library"), "{error}");
-    assert!(error.contains("self-contained"), "{error}");
+    assert!(
+        error.contains("ffmpeg cannot start: it needs libavdevice.so.61, which is not installed"),
+        "{error}"
+    );
+    assert!(!error.contains(temp.path().to_str().unwrap()), "{error}");
     assert!(!media_config_path(&data_dir).exists());
+    for name in ["ffmpeg", "ffprobe"] {
+        assert!(!data_dir
+            .join("protected-content/media-provider/tools")
+            .join(name)
+            .exists());
+    }
+}
+
+/// A matching re-import runs the private copy again, so a tool an upgrade
+/// broke since the last import is refused and named.
+#[cfg(unix)]
+#[test]
+fn media_prerequisite_reimport_refuses_a_private_copy_that_stopped_starting() {
+    let temp = safe_ancestor_tempdir();
+    let data_dir = temp.path().join("data");
+    let source = temp.path().join("tools");
+    let library = temp.path().join("libx264.164.dylib");
+    owner_only_dir(&source);
+    fs::write(&library, b"").unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ -e '{}' ] && exit 0\necho 'dyld[1]: Library not loaded: /opt/homebrew/opt/x264/lib/libx264.164.dylib' >&2\nexit 134\n",
+        library.display()
+    );
+    write_media_prerequisite(&source.join("ffmpeg"), script.as_bytes(), 0o700);
+    write_media_prerequisite(&source.join("ffprobe"), &runnable_tool(b"ffprobe"), 0o700);
+    prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
+        .unwrap();
+    let config = fs::read(media_config_path(&data_dir)).unwrap();
+
+    fs::remove_file(&library).unwrap();
+    let error =
+        prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
+            .unwrap_err()
+            .to_string();
+
+    assert!(error.contains("it needs libx264.164.dylib,"), "{error}");
+    assert!(!error.contains("/opt/homebrew"), "{error}");
+    assert_eq!(fs::read(media_config_path(&data_dir)).unwrap(), config);
 }
 
 #[cfg(unix)]
 #[test]
-fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_tools() {
+fn media_prerequisite_import_is_bounded_private_idempotent_and_runs_only_version() {
     let temp = safe_ancestor_tempdir();
     let data_dir = temp.path().join("data");
     let source = temp.path().join("source:tools");
-    let marker = temp.path().join("executed");
+    let runs = temp.path().join("runs");
     owner_only_dir(&source);
-    // A script is not a native tool: it is refused, unrun, before any private
-    // state exists.
+    // Import runs only the private copy, and only as `-version`: the supplied
+    // file itself is never run.
     for name in ["ffmpeg", "ffprobe"] {
         write_media_prerequisite(
             &source.join(name),
-            format!("#!/bin/sh\ntouch '{}'\n", marker.display()).as_bytes(),
+            format!(
+                "#!/bin/sh\necho \"$0 $*\" >> '{}'\nexit 0\n",
+                runs.display()
+            )
+            .as_bytes(),
             0o700,
         );
     }
-    let error =
-        prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
-            .unwrap_err();
-    assert!(
-        error.to_string().contains("is not a native executable"),
-        "{error}"
+    prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
+        .unwrap();
+    let private_tools =
+        fs::canonicalize(data_dir.join("protected-content/media-provider/tools")).unwrap();
+    let logged = fs::read_to_string(&runs).unwrap();
+    let mut lines: Vec<&str> = logged.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            format!("{} -version", private_tools.join("ffmpeg").display()),
+            format!("{} -version", private_tools.join("ffprobe").display()),
+        ]
     );
-    assert!(!marker.exists());
-    assert!(!media_config_path(&data_dir).exists());
+    fs::remove_file(&runs).unwrap();
+    fs::remove_dir_all(data_dir.join("protected-content")).unwrap();
     for name in ["ffmpeg", "ffprobe"] {
-        write_media_prerequisite(&source.join(name), &native(name.as_bytes()), 0o700);
+        write_media_prerequisite(&source.join(name), &runnable_tool(name.as_bytes()), 0o700);
     }
 
     prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
@@ -94,7 +142,6 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
     prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
         .unwrap();
 
-    assert!(!marker.exists());
     assert_eq!(fs::read(&config_path).unwrap(), original_config);
     assert_eq!(
         fs::read(data_dir.join("protected-content/media-provider/tools/ffmpeg")).unwrap(),
@@ -144,8 +191,16 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
     let tools_dir = data_dir.join("protected-content/media-provider/tools");
     let imported_ffmpeg = fs::read(tools_dir.join("ffmpeg")).unwrap();
     let imported_probe = fs::read(tools_dir.join("ffprobe")).unwrap();
-    write_media_prerequisite(&source.join("ffmpeg"), &native(b"upgraded ffmpeg"), 0o700);
-    write_media_prerequisite(&source.join("ffprobe"), &native(b"upgraded ffprobe"), 0o700);
+    write_media_prerequisite(
+        &source.join("ffmpeg"),
+        &runnable_tool(b"upgraded ffmpeg"),
+        0o700,
+    );
+    write_media_prerequisite(
+        &source.join("ffprobe"),
+        &runnable_tool(b"upgraded ffprobe"),
+        0o700,
+    );
     let unchanged = |config: &[u8]| {
         assert_eq!(fs::read(&config_path).unwrap(), config);
         assert_eq!(fs::read(tools_dir.join("ffmpeg")).unwrap(), imported_ffmpeg);
@@ -162,10 +217,14 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
 
     // Bytes altered after the signed archive was verified are refused before any rename.
     let signed = MediaToolsTrust::SignedRelease(SignedMediaToolDigests {
-        ffmpeg: sha2::Sha256::digest(native(b"upgraded ffmpeg")).into(),
-        ffprobe: sha2::Sha256::digest(native(b"upgraded ffprobe")).into(),
+        ffmpeg: sha2::Sha256::digest(runnable_tool(b"upgraded ffmpeg")).into(),
+        ffprobe: sha2::Sha256::digest(runnable_tool(b"upgraded ffprobe")).into(),
     });
-    write_media_prerequisite(&source.join("ffprobe"), &native(b"tampered ffprobe"), 0o700);
+    write_media_prerequisite(
+        &source.join("ffprobe"),
+        &runnable_tool(b"tampered ffprobe"),
+        0o700,
+    );
     let error =
         prepare_runtime_media_provider_prerequisite(&data_dir, &source, signed).unwrap_err();
     assert!(error
@@ -178,7 +237,7 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
     owner_only_dir(&linked);
     write_media_prerequisite(
         &linked.join("real-ffprobe"),
-        &native(b"upgraded ffprobe"),
+        &runnable_tool(b"upgraded ffprobe"),
         0o700,
     );
     std::os::unix::fs::symlink(linked.join("real-ffprobe"), linked.join("ffprobe")).unwrap();
@@ -187,7 +246,11 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
         prepare_runtime_media_provider_prerequisite(&data_dir, &linked, signed).unwrap_err();
     assert!(error.to_string().contains("symbolic link"), "{error}");
     unchanged(&bounded_bytes);
-    write_media_prerequisite(&source.join("ffprobe"), &native(b"upgraded ffprobe"), 0o700);
+    write_media_prerequisite(
+        &source.join("ffprobe"),
+        &runnable_tool(b"upgraded ffprobe"),
+        0o700,
+    );
     let linked_dir = temp.path().join("linked-dir");
     std::os::unix::fs::symlink(&source, &linked_dir).unwrap();
     let error =
@@ -214,17 +277,21 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
     }
 
     // The signed release's pair is re-imported and tuned limits are kept.
-    write_media_prerequisite(&source.join("ffprobe"), &native(b"upgraded ffprobe"), 0o700);
+    write_media_prerequisite(
+        &source.join("ffprobe"),
+        &runnable_tool(b"upgraded ffprobe"),
+        0o700,
+    );
     prepare_runtime_media_provider_prerequisite(&data_dir, &source, signed).unwrap();
     let upgraded = || {
         assert_eq!(fs::read(&config_path).unwrap(), bounded_bytes);
         assert_eq!(
             fs::read(tools_dir.join("ffmpeg")).unwrap(),
-            native(b"upgraded ffmpeg")
+            runnable_tool(b"upgraded ffmpeg")
         );
         assert_eq!(
             fs::read(tools_dir.join("ffprobe")).unwrap(),
-            native(b"upgraded ffprobe")
+            runnable_tool(b"upgraded ffprobe")
         );
         for name in ["ffmpeg", "ffprobe"] {
             let metadata = fs::symlink_metadata(tools_dir.join(name)).unwrap();
@@ -257,12 +324,12 @@ fn media_source_accepts_group_writable_ancestors_and_keeps_file_guards() {
     let tools = shared.join("tools");
     owner_only_dir(&tools);
     let tool = tools.join("ffmpeg");
-    write_media_prerequisite(&tool, &native(b"private executable"), 0o700);
+    write_media_prerequisite(&tool, &runnable_tool(b"private executable"), 0o700);
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
     let mut source = super::super::open_runtime_media_tool(&tools, "ffmpeg").unwrap();
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut source.file, &mut bytes).unwrap();
-    assert_eq!(bytes, native(b"private executable"));
+    assert_eq!(bytes, runnable_tool(b"private executable"));
     assert_eq!(fs::metadata(&shared).unwrap().mode() & 0o1777, 0o775);
     drop(source);
 
@@ -277,7 +344,10 @@ fn media_source_accepts_group_writable_ancestors_and_keeps_file_guards() {
         assert!(super::super::open_runtime_media_tool(&tools, "ffmpeg").is_err());
         assert_eq!(fs::metadata(&shared).unwrap().mode() & 0o1777, mode);
     }
-    assert_eq!(fs::read(&tool).unwrap(), native(b"private executable"));
+    assert_eq!(
+        fs::read(&tool).unwrap(),
+        runnable_tool(b"private executable")
+    );
 }
 
 #[cfg(unix)]
@@ -287,7 +357,7 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
     let missing_data = temp.path().join("missing-data");
     let missing = temp.path().join("missing-tools");
     owner_only_dir(&missing);
-    write_media_prerequisite(&missing.join("ffmpeg"), &native(b"ffmpeg"), 0o700);
+    write_media_prerequisite(&missing.join("ffmpeg"), &runnable_tool(b"ffmpeg"), 0o700);
     let error = prepare_runtime_media_provider_prerequisite(
         &missing_data,
         &missing,
@@ -300,8 +370,16 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
     let unsafe_data = temp.path().join("unsafe-data");
     let unsafe_tools = temp.path().join("unsafe-tools");
     owner_only_dir(&unsafe_tools);
-    write_media_prerequisite(&unsafe_tools.join("ffmpeg"), &native(b"ffmpeg"), 0o720);
-    write_media_prerequisite(&unsafe_tools.join("ffprobe"), &native(b"ffprobe"), 0o700);
+    write_media_prerequisite(
+        &unsafe_tools.join("ffmpeg"),
+        &runnable_tool(b"ffmpeg"),
+        0o720,
+    );
+    write_media_prerequisite(
+        &unsafe_tools.join("ffprobe"),
+        &runnable_tool(b"ffprobe"),
+        0o700,
+    );
     assert!(prepare_runtime_media_provider_prerequisite(
         &unsafe_data,
         &unsafe_tools,
@@ -322,7 +400,11 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
         fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    write_media_prerequisite(&oversized_tools.join("ffprobe"), &native(b"ffprobe"), 0o700);
+    write_media_prerequisite(
+        &oversized_tools.join("ffprobe"),
+        &runnable_tool(b"ffprobe"),
+        0o700,
+    );
     assert!(prepare_runtime_media_provider_prerequisite(
         &oversized_data,
         &oversized_tools,
@@ -337,7 +419,11 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
     let non_file_tools = temp.path().join("non-file-tools");
     owner_only_dir(&non_file_tools);
     owner_only_dir(&non_file_tools.join("ffmpeg"));
-    write_media_prerequisite(&non_file_tools.join("ffprobe"), &native(b"ffprobe"), 0o700);
+    write_media_prerequisite(
+        &non_file_tools.join("ffprobe"),
+        &runnable_tool(b"ffprobe"),
+        0o700,
+    );
     assert!(prepare_runtime_media_provider_prerequisite(
         &non_file_data,
         &non_file_tools,
@@ -352,12 +438,12 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
     owner_only_dir(&unsafe_parent_tools);
     write_media_prerequisite(
         &unsafe_parent_tools.join("ffmpeg"),
-        &native(b"ffmpeg"),
+        &runnable_tool(b"ffmpeg"),
         0o700,
     );
     write_media_prerequisite(
         &unsafe_parent_tools.join("ffprobe"),
-        &native(b"ffprobe"),
+        &runnable_tool(b"ffprobe"),
         0o700,
     );
     fs::set_permissions(&unsafe_parent_tools, fs::Permissions::from_mode(0o777)).unwrap();
@@ -386,13 +472,21 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
     let linked_data = temp.path().join("linked-data");
     let linked_tools = temp.path().join("linked-tools");
     owner_only_dir(&linked_tools);
-    write_media_prerequisite(&linked_tools.join("ffmpeg"), &native(b"ffmpeg"), 0o700);
+    write_media_prerequisite(
+        &linked_tools.join("ffmpeg"),
+        &runnable_tool(b"ffmpeg"),
+        0o700,
+    );
     fs::hard_link(
         linked_tools.join("ffmpeg"),
         linked_tools.join("ffmpeg-copy"),
     )
     .unwrap();
-    write_media_prerequisite(&linked_tools.join("ffprobe"), &native(b"ffprobe"), 0o700);
+    write_media_prerequisite(
+        &linked_tools.join("ffprobe"),
+        &runnable_tool(b"ffprobe"),
+        0o700,
+    );
     assert!(prepare_runtime_media_provider_prerequisite(
         &linked_data,
         &linked_tools,
@@ -469,8 +563,16 @@ fn media_prerequisite_conflict_cleans_only_files_created_by_that_attempt() {
     let data_dir = temp.path().join("data");
     let source = temp.path().join("source");
     owner_only_dir(&source);
-    write_media_prerequisite(&source.join("ffmpeg"), &native(b"ffmpeg-source"), 0o700);
-    write_media_prerequisite(&source.join("ffprobe"), &native(b"ffprobe-source"), 0o700);
+    write_media_prerequisite(
+        &source.join("ffmpeg"),
+        &runnable_tool(b"ffmpeg-source"),
+        0o700,
+    );
+    write_media_prerequisite(
+        &source.join("ffprobe"),
+        &runnable_tool(b"ffprobe-source"),
+        0o700,
+    );
     let tools = data_dir.join("protected-content/media-provider/tools");
     owner_only_dir(&data_dir);
     owner_only_dir(&data_dir.join("protected-content"));
@@ -478,7 +580,7 @@ fn media_prerequisite_conflict_cleans_only_files_created_by_that_attempt() {
     owner_only_dir(&tools);
     write_media_prerequisite(
         &tools.join("ffprobe"),
-        &native(b"preserved-conflict"),
+        &runnable_tool(b"preserved-conflict"),
         0o500,
     );
 
@@ -489,7 +591,7 @@ fn media_prerequisite_conflict_cleans_only_files_created_by_that_attempt() {
     assert!(error.to_string().contains("ffprobe import conflicts"));
     assert_eq!(
         fs::read(tools.join("ffprobe")).unwrap(),
-        native(b"preserved-conflict")
+        runnable_tool(b"preserved-conflict")
     );
     assert!(!tools.join("ffmpeg").exists());
     assert!(!media_config_path(&data_dir).exists());

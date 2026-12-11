@@ -32,10 +32,6 @@ const MAX_STDIO_BYTES: usize = 1024 * 1024;
 /// 2 s segments under the 5 Mb/s VBV ceiling stay well below it.
 const MAX_PREPARED_PART_BYTES: u64 = 2 * 1024 * 1024 - 64 * 1024;
 const PART_TOO_LARGE_MESSAGE: &str = "a prepared media part exceeds the 2 MiB part limit";
-/// `-version` answers at once; a tool that cannot load its libraries fails
-/// at once too. The bound only stops a tool that hangs.
-const TOOL_SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
-const TOOL_SELF_CHECK_MAX_STDIO_BYTES: usize = 64 * 1024;
 /// How often the stall monitor rescans the prepared output. Long media yields
 /// thousands of parts, so the scan must not run on every 10 ms wait tick.
 const OUTPUT_MONITOR_SCAN_INTERVAL: Duration = Duration::from_millis(250);
@@ -141,6 +137,10 @@ struct MediaInitExtraConfig {
     output_profile: String,
     timeout_ms: u64,
     max_stdio_bytes: usize,
+    /// How long a tool gets to answer `-version`, and how much of its output
+    /// the check reads. The Runtime writes both from its own setting.
+    tool_check_timeout_ms: u64,
+    tool_check_max_output_bytes: usize,
     // The limit fields below are no longer enforced: mint has no size caps.
     // Installed config files still carry them, so they load with any value of
     // their type; a config that omits them loads too.
@@ -195,6 +195,9 @@ struct ConfiguredMediaProvider {
     /// on the growth of the prepared output.
     timeout: Duration,
     max_stdio_bytes: usize,
+    /// The bound on a tool's `-version` start check.
+    tool_check_timeout: Duration,
+    tool_check_max_output_bytes: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -537,6 +540,10 @@ fn load_provider_state(config: Value) -> Result<ConfiguredMediaProvider, ()> {
         || extra.timeout_ms > MAX_TIMEOUT_MS
         || extra.max_stdio_bytes > MAX_STDIO_BYTES
         || extra.output_profile != OUTPUT_PROFILE_BROWSER_FMP4_H264_V1
+        || extra.tool_check_timeout_ms == 0
+        || extra.tool_check_timeout_ms > MAX_TIMEOUT_MS
+        || extra.tool_check_max_output_bytes == 0
+        || extra.tool_check_max_output_bytes > MAX_STDIO_BYTES
     {
         return Err(());
     }
@@ -555,6 +562,8 @@ fn load_provider_state(config: Value) -> Result<ConfiguredMediaProvider, ()> {
         ffprobe_path,
         timeout: Duration::from_millis(extra.timeout_ms),
         max_stdio_bytes: extra.max_stdio_bytes,
+        tool_check_timeout: Duration::from_millis(extra.tool_check_timeout_ms),
+        tool_check_max_output_bytes: extra.tool_check_max_output_bytes,
     })
 }
 
@@ -563,6 +572,11 @@ fn run_prepare_observed(
     operation_id: &str,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
 ) -> Result<PreparedMediaOutput, PrepareError> {
+    // A tool that stopped starting since init (an upgrade removed a library
+    // it loads) is named before any work, not read as a fault in the source.
+    if !media_tools_run(state, observe_lifecycle) {
+        return Err(PrepareError::ToolsUnavailable);
+    }
     let operation_root = state.staging_root.join(operation_id);
     validate_operation_root(&state.staging_root, &operation_root)?;
     let input_path = operation_root.join("input.bin");
@@ -648,6 +662,7 @@ fn run_ffprobe_observed(
         Ok(output) => output,
         Err(failure) => {
             return Err(tool_failure(
+                state,
                 &state.ffprobe_path,
                 failure,
                 PrepareError::ProbeFailed,
@@ -663,6 +678,7 @@ fn run_ffprobe_observed(
 /// What a failed tool run means. A tool that fails `-version` too is broken
 /// for every source, which is a different fault from this source's.
 fn tool_failure(
+    state: &ConfiguredMediaProvider,
     tool: &Path,
     failure: CommandFailure,
     source_fault: PrepareError,
@@ -671,7 +687,7 @@ fn tool_failure(
     match failure {
         CommandFailure::CannotStart => PrepareError::ToolsUnavailable,
         CommandFailure::Stalled => PrepareError::Stalled,
-        CommandFailure::Failed if !media_tool_runs(tool, observe_lifecycle) => {
+        CommandFailure::Failed if !media_tool_runs(state, tool, observe_lifecycle) => {
             PrepareError::ToolsUnavailable
         }
         CommandFailure::Failed => source_fault,
@@ -682,18 +698,23 @@ fn media_tools_run(
     state: &ConfiguredMediaProvider,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
 ) -> bool {
-    media_tool_runs(&state.ffprobe_path, observe_lifecycle)
-        && media_tool_runs(&state.ffmpeg_path, observe_lifecycle)
+    media_tool_runs(state, &state.ffprobe_path, observe_lifecycle)
+        && media_tool_runs(state, &state.ffmpeg_path, observe_lifecycle)
 }
 
-/// Whether `tool -version` starts and exits successfully, within a short bound.
-fn media_tool_runs(tool: &Path, observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent)) -> bool {
+/// Whether `tool -version` starts and exits successfully, within the
+/// configured start-check bound.
+fn media_tool_runs(
+    state: &ConfiguredMediaProvider,
+    tool: &Path,
+    observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
+) -> bool {
     let mut cmd = Command::new(tool);
     cmd.arg("-version").stdin(Stdio::null());
     run_bounded_command_observed(
         cmd,
-        TOOL_SELF_CHECK_TIMEOUT,
-        TOOL_SELF_CHECK_MAX_STDIO_BYTES,
+        state.tool_check_timeout,
+        state.tool_check_max_output_bytes,
         None,
         observe_lifecycle,
     )
@@ -814,6 +835,7 @@ fn run_ffmpeg_observed(
         observe_lifecycle,
     ) {
         return Err(tool_failure(
+            state,
             &state.ffmpeg_path,
             failure,
             PrepareError::TranscodeFailed,
@@ -1418,6 +1440,8 @@ mod tests {
             ffprobe_path: root.path().join("unused-ffprobe"),
             timeout: Duration::ZERO,
             max_stdio_bytes: 1024,
+            tool_check_timeout: Duration::from_secs(1),
+            tool_check_max_output_bytes: 1024,
         };
         let probe = ValidatedProbeOutput {
             video_ordinal: Some(0),

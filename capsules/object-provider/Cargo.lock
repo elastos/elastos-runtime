@@ -1808,7 +1808,6 @@ dependencies = [
  "libc",
  "memchr",
  "nix 0.31.3",
- "object",
  "qrcodegen",
  "rand 0.8.8",
  "reqwest 0.12.28",

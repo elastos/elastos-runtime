@@ -3185,10 +3185,10 @@ pub(super) fn safe_ancestor_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(&base).unwrap()
 }
 
-/// A self-contained native tool for this system, tagged so fixtures differ.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn native(tag: &[u8]) -> Vec<u8> {
-    super::super::native_media_tool_for_test(tag, &[])
+/// A media tool stand-in that answers `-version`, tagged so fixtures differ.
+#[cfg(unix)]
+pub(super) fn runnable_tool(tag: &[u8]) -> Vec<u8> {
+    super::super::runnable_media_tool_for_test(tag)
 }
 
 #[cfg(unix)]
@@ -3205,10 +3205,14 @@ pub(super) fn media_config_path(data_dir: &Path) -> PathBuf {
 #[cfg(unix)]
 pub(super) fn prepare_test_media_prerequisite(data_dir: &Path, root: &Path) {
     owner_only_dir(root);
-    write_media_prerequisite(&root.join("ffmpeg"), &native(b"ffmpeg-private-test"), 0o700);
+    write_media_prerequisite(
+        &root.join("ffmpeg"),
+        &runnable_tool(b"ffmpeg-private-test"),
+        0o700,
+    );
     write_media_prerequisite(
         &root.join("ffprobe"),
-        &native(b"ffprobe-private-test"),
+        &runnable_tool(b"ffprobe-private-test"),
         0o700,
     );
     prepare_runtime_media_provider_prerequisite(data_dir, root, MediaToolsTrust::MustMatch)

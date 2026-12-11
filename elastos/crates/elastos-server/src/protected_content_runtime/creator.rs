@@ -1888,6 +1888,8 @@ pub fn load_runtime_media_provider_bridge_config(
             "max_source_fps": raw.max_source_fps,
             "max_segment_count": raw.max_segment_count,
             "max_total_output_bytes": raw.max_total_output_bytes,
+            "tool_check_timeout_ms": super::MEDIA_TOOL_CHECK_TIMEOUT_MS,
+            "tool_check_max_output_bytes": super::MEDIA_TOOL_CHECK_MAX_OUTPUT_BYTES,
         }),
         ..Default::default()
     }))
@@ -1911,23 +1913,13 @@ pub(crate) enum MediaToolsTrust {
     SignedRelease(SignedMediaToolDigests),
 }
 
-/// Refuse a supplied tool that is not a self-contained native executable, before
-/// any private state changes. A tool linked to a package manager's libraries
-/// stops starting when that package manager upgrades. The tool is only read.
-fn require_self_contained_media_tool(
-    source: &mut RuntimeMediaToolSource,
-    name: &str,
-) -> anyhow::Result<()> {
-    source.file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(
-        &mut std::io::Read::by_ref(&mut source.file)
-            .take(MAX_MEDIA_PROVIDER_IMPORTED_TOOL_BYTES + 1),
-        &mut bytes,
-    )?;
-    source.file.seek(SeekFrom::Start(0))?;
-    match super::media_tool_linkage::media_tool_linkage_refusal(&bytes) {
-        Some(reason) => Err(invalid_media_provider_config(format!("{name} {reason}"))),
+/// Refuse a private tool copy that does not start, naming the library its
+/// loader could not find when it said which one. A tool linked to a package
+/// manager's libraries is accepted while they are installed; one that stops
+/// starting after an upgrade is refused at the next import.
+fn require_media_tool_starts(path: &Path, name: &str) -> anyhow::Result<()> {
+    match super::media_tool_start::media_tool_start_refusal(path, name) {
+        Some(reason) => Err(invalid_media_provider_config(reason)),
         None => Ok(()),
     }
 }
@@ -1957,8 +1949,6 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
     // Open the complete supplied pair before creating or changing private state.
     let mut ffmpeg = open_runtime_media_tool(tools_dir, "ffmpeg")?;
     let mut ffprobe = open_runtime_media_tool(tools_dir, "ffprobe")?;
-    require_self_contained_media_tool(&mut ffmpeg, "ffmpeg")?;
-    require_self_contained_media_tool(&mut ffprobe, "ffprobe")?;
     match fs::symlink_metadata(runtime_media_provider_config_path(data_dir)) {
         Ok(_) => {
             load_runtime_media_provider_bridge_config(data_dir)?.ok_or_else(|| {
@@ -1968,6 +1958,11 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
             if runtime_media_tool_matches(&mut ffmpeg, &tools.join("ffmpeg"), "ffmpeg")?
                 && runtime_media_tool_matches(&mut ffprobe, &tools.join("ffprobe"), "ffprobe")?
             {
+                // The same bytes may stop starting when a library they load
+                // is upgraded away, so the private pair is run again.
+                for name in ["ffmpeg", "ffprobe"] {
+                    require_media_tool_starts(&tools.join(name), name)?;
+                }
                 return Ok(());
             }
             let MediaToolsTrust::SignedRelease(digests) = trust else {
@@ -2042,6 +2037,8 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
             if ffprobe_import.created {
                 created_tools.push(ffprobe_import.path.clone());
             }
+            require_media_tool_starts(&ffmpeg_import.path, "ffmpeg")?;
+            require_media_tool_starts(&ffprobe_import.path, "ffprobe")?;
             let config = RuntimeMediaProviderConfigFile {
                 schema: MEDIA_PROVIDER_CONFIG_SCHEMA_V1.to_string(),
                 ffmpeg_path: media_path_string(&ffmpeg_import.path, "ffmpeg")?,
@@ -2415,6 +2412,7 @@ fn replace_runtime_media_pair(
             let destination = tools_root.join(name);
             validate_runtime_media_import(&destination, tools_root, name)?;
             if runtime_media_file_sha256(&destination, name)? == *expected {
+                require_media_tool_starts(&destination, name)?;
                 continue;
             }
             let temp_path = stage_runtime_media_tool(tools_root, name, source)?;
@@ -2424,6 +2422,9 @@ fn replace_runtime_media_pair(
                     "{name} does not match the signed release media tools"
                 )));
             }
+            // Run from the tools root it will be published in, before the
+            // rename, so a copy that cannot start publishes nothing.
+            require_media_tool_starts(&temp_path, name)?;
         }
         Ok(())
     })();

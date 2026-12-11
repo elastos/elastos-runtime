@@ -266,9 +266,12 @@ mod creator;
 mod custody;
 mod library_publish;
 mod listing;
-mod media_tool_linkage;
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-pub(crate) use self::media_tool_linkage::native_media_tool_for_test;
+mod media_tool_start;
+#[cfg(all(test, unix))]
+pub(crate) use self::media_tool_start::runnable_media_tool_for_test;
+pub(crate) use self::media_tool_start::{
+    MEDIA_TOOL_CHECK_MAX_OUTPUT_BYTES, MEDIA_TOOL_CHECK_TIMEOUT_MS,
+};
 mod publish_engine;
 mod viewer;
 

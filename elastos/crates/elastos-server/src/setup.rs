@@ -5795,7 +5795,7 @@ pub(crate) mod tests {
         for name in ["ffmpeg", "ffprobe"] {
             fs::write(
                 package.join(name),
-                crate::protected_content_runtime::native_media_tool_for_test(name.as_bytes(), &[]),
+                crate::protected_content_runtime::runnable_media_tool_for_test(name.as_bytes()),
             )
             .unwrap();
             fs::set_permissions(package.join(name), fs::Permissions::from_mode(0o755)).unwrap();
@@ -5909,7 +5909,7 @@ pub(crate) mod tests {
                 .join(name);
             assert_eq!(
                 fs::read(&private).unwrap(),
-                crate::protected_content_runtime::native_media_tool_for_test(name.as_bytes(), &[])
+                crate::protected_content_runtime::runnable_media_tool_for_test(name.as_bytes())
             );
             assert_eq!(
                 fs::metadata(private).unwrap().permissions().mode() & 0o777,
@@ -5926,13 +5926,13 @@ pub(crate) mod tests {
         assert_eq!(
             digests.ffmpeg,
             <[u8; 32]>::from(sha2::Sha256::digest(
-                crate::protected_content_runtime::native_media_tool_for_test(b"ffmpeg", &[])
+                crate::protected_content_runtime::runnable_media_tool_for_test(b"ffmpeg")
             ))
         );
         assert_eq!(
             digests.ffprobe,
             <[u8; 32]>::from(sha2::Sha256::digest(
-                crate::protected_content_runtime::native_media_tool_for_test(b"ffprobe", &[])
+                crate::protected_content_runtime::runnable_media_tool_for_test(b"ffprobe")
             ))
         );
 
@@ -5940,7 +5940,7 @@ pub(crate) mod tests {
         fs::set_permissions(dest.join("bin/ffprobe"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(
             dest.join("bin/ffprobe"),
-            crate::protected_content_runtime::native_media_tool_for_test(b"altered ffprobe", &[]),
+            crate::protected_content_runtime::runnable_media_tool_for_test(b"altered ffprobe"),
         )
         .unwrap();
         let error = prepare_selected_component_prerequisites(
@@ -5962,7 +5962,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             fs::read(data.join("protected-content/media-provider/tools/ffprobe")).unwrap(),
-            crate::protected_content_runtime::native_media_tool_for_test(b"ffprobe", &[])
+            crate::protected_content_runtime::runnable_media_tool_for_test(b"ffprobe")
         );
     }
 
@@ -9394,13 +9394,7 @@ pub(crate) mod tests {
 
         let data = data.canonicalize().unwrap();
         let media = fault == "home-media";
-        // A media tool must be a self-contained native executable; the llama
-        // engine is a real program the test may run.
-        let engine = if media {
-            crate::protected_content_runtime::native_media_tool_for_test(b"engine", &[])
-        } else {
-            fs::read("/usr/bin/true").unwrap()
-        };
+        let engine = fs::read("/usr/bin/true").unwrap();
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut archive = tar::Builder::new(encoder);
         let (archive_root, names, release_path) = if media {
@@ -10628,7 +10622,7 @@ pub(crate) mod tests {
         for name in ["ffmpeg", "ffprobe"] {
             fs::write(
                 package.join(name),
-                crate::protected_content_runtime::native_media_tool_for_test(name.as_bytes(), &[]),
+                crate::protected_content_runtime::runnable_media_tool_for_test(name.as_bytes()),
             )
             .unwrap();
             fs::set_permissions(package.join(name), fs::Permissions::from_mode(0o755)).unwrap();
@@ -10751,7 +10745,7 @@ pub(crate) mod tests {
                 .join(name);
             assert_eq!(
                 fs::read(path).unwrap(),
-                crate::protected_content_runtime::native_media_tool_for_test(name.as_bytes(), &[]),
+                crate::protected_content_runtime::runnable_media_tool_for_test(name.as_bytes()),
                 "{name}"
             );
         }
