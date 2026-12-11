@@ -1611,39 +1611,12 @@ pub(crate) fn runtime_custody_pool_route_for_shared_dataset(
     dataset: &crate::protected_content_market::SharedReadDataset,
     now: u64,
 ) -> anyhow::Result<bool> {
-    let key_envelope = shared_dataset_key_envelope(dataset)?;
+    let key_envelope: elastos_protected_content_contracts::KeyEnvelopeIdentityV1 =
+        decode_runtime_portable_contract(
+            &dataset.key_envelope_identity_base64,
+            MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize,
+        )?;
     runtime_custody_pool_route_for_key_envelope(data_dir, registry, &key_envelope, now)
-}
-
-/// Before asking the Wallet to pay, try to renew the same pinned pool.
-pub(crate) async fn runtime_custody_buy_pool_route(
-    data_dir: &Path,
-    registry: &Arc<ProviderRegistry>,
-    dataset: &crate::protected_content_market::SharedReadDataset,
-    now: u64,
-) -> anyhow::Result<bool> {
-    let key_envelope = shared_dataset_key_envelope(dataset)?;
-    if runtime_custody_pool_route_for_key_envelope(data_dir, registry, &key_envelope, now)? {
-        return Ok(true);
-    }
-    crate::custody_pool_resolver::renew_expired_known_pools_filtered(
-        data_dir,
-        registry.clone(),
-        None,
-        Some(&key_envelope),
-        now,
-    )
-    .await?;
-    runtime_custody_pool_route_for_key_envelope(data_dir, registry, &key_envelope, now)
-}
-
-fn shared_dataset_key_envelope(
-    dataset: &crate::protected_content_market::SharedReadDataset,
-) -> anyhow::Result<elastos_protected_content_contracts::KeyEnvelopeIdentityV1> {
-    decode_runtime_portable_contract(
-        &dataset.key_envelope_identity_base64,
-        MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize,
-    )
 }
 
 /// [`runtime_custody_pool_route_for_shared_dataset`] for a decoded key

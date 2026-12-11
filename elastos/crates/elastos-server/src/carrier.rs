@@ -2964,7 +2964,7 @@ async fn keep_listing_copies(
 
 /// Keep both handoff objects for the pool under the minter's accepted share,
 /// using the authenticated holder only as the source of staged bytes.
-pub(crate) async fn keep_handoff_member_copies(
+async fn keep_handoff_member_copies(
     registry: &Arc<ProviderRegistry>,
     data_dir: &Path,
     minter: &str,

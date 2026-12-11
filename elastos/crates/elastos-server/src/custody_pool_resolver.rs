@@ -33,8 +33,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use base64::Engine as _;
 use elastos_protected_content_contracts::{
-    CanonicalContract, KeyEnvelopeIdentityV1, PoolDidV1, PoolMemberRouteV2,
-    SignedPoolDescriptorAnyV1, MAX_POOL_MEMBERS_V1, MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1,
+    CanonicalContract, KeyEnvelopeIdentityV1, PoolMemberRouteV2, SignedPoolDescriptorAnyV1,
+    MAX_POOL_MEMBERS_V1, MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1,
 };
 use elastos_protected_content_runtime::{
     pool_wire_answer, PoolCallClass, PoolResolver, PoolResolverSource, PoolSessionClient,
@@ -662,54 +662,6 @@ pub(crate) async fn renew_expired_known_pools_with_cooldown(
     renew_expired_known_pools_with_budget(data_dir, registry, now, budget).await
 }
 
-/// Renew an expired pin in one bounded node round. A purchase uses only
-/// a pin that already names the exact key envelope. A mint can specify its
-/// selected pool; an unselected mint considers the Home's existing pins.
-pub(crate) async fn renew_expired_known_pools_filtered(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-    pool: Option<&PoolDidV1>,
-    key_envelope: Option<&KeyEnvelopeIdentityV1>,
-    now: u64,
-) -> anyhow::Result<usize> {
-    let client = PoolSessionClient::new(RegistryPoolSessionTransport::new(data_dir, registry));
-    renew_expired_known_pools_with(data_dir, &client, pool, key_envelope, now).await
-}
-
-async fn renew_expired_known_pools_with<T: PoolSessionTransport>(
-    data_dir: &Path,
-    client: &PoolSessionClient<T>,
-    pool: Option<&PoolDidV1>,
-    key_envelope: Option<&KeyEnvelopeIdentityV1>,
-    now: u64,
-) -> anyhow::Result<usize> {
-    let due = load_known_pools(data_dir)?
-        .pools
-        .into_iter()
-        .filter(|entry| {
-            entry.descriptor().is_some_and(|descriptor| {
-                descriptor.expires_at() <= now
-                    && pool.is_none_or(|pool| descriptor.pool() == pool)
-                    && descriptor
-                        .verify_for_release_continuity(now)
-                        .is_ok_and(|verified| {
-                            verified.admits_new_release().is_ok()
-                                && key_envelope
-                                    .is_none_or(|envelope| verified.epoch_for(envelope).is_some())
-                        })
-            })
-        })
-        .collect();
-    let budget =
-        std::time::Duration::from_millis(POOL_CONNECT_TIMEOUT_MS + POOL_RELEASE_REPLY_WAIT_MS);
-    tokio::time::timeout(
-        budget,
-        refresh_known_pool_entries(data_dir, client, due, key_envelope, now),
-    )
-    .await
-    .unwrap_or(Ok(0))
-}
-
 /// Resolve an authorization descriptor for one saved mint. The original
 /// descriptor still owns the attempt and its selected committee.
 pub(crate) async fn resolve_saved_mint_descriptor(
@@ -1015,9 +967,15 @@ impl PoolResolverSource for KnownPoolSource {
         // aggregate budget. Describe carries only each known pool's DID.
         let mut targets = Vec::new();
         for entry in &file.pools {
-            let Some(verified) = entry
-                .descriptor()
-                .and_then(|signed| signed.verify(now).ok())
+            let Some(signed) = entry.descriptor() else {
+                continue;
+            };
+            // Expired v3 descriptors keep continuity metadata/hints so the first open
+            // after a lapse can renew directly from the pool before failing (#692).
+            let Some(verified) = signed
+                .verify(now)
+                .ok()
+                .or_else(|| signed.verify_for_release_continuity(now).ok())
             else {
                 continue;
             };

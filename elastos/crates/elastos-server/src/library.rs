@@ -2418,12 +2418,13 @@ async fn run_runtime_custody_publish(
 ) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
     // Plan B S7-lite T7.6: a Home with no pool to mint into is told so
     // before any media is processed.
-    crate::protected_content_runtime::load_runtime_custody_mint_pool(
+    crate::protected_content_runtime::load_runtime_custody_mint_pool_with_renewal(
         data_dir,
         Arc::clone(&registry),
         loaded.pool_did.as_deref(),
         Some((principal_id, &target.uri, source_storage)),
-    )?;
+    )
+    .await?;
     let creator_binding = crate::api::gateway::resolve_runtime_custody_creator_publish_binding(
         state,
         authority,
