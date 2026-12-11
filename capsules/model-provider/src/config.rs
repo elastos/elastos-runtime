@@ -855,16 +855,30 @@ pub(crate) fn validate_local_artifact(
     validate_local_artifact_metadata(artifact, executable)
 }
 
+#[cfg(test)]
 pub(crate) fn revalidate_local_artifact(
     artifact: &LocalArtifactConfig,
     executable: bool,
     deadline: std::time::Instant,
+) -> Result<()> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    revalidate_local_artifact_cancellable(artifact, executable, deadline, &never)
+}
+
+pub(crate) fn revalidate_local_artifact_cancellable(
+    artifact: &LocalArtifactConfig,
+    executable: bool,
+    deadline: std::time::Instant,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     let label = if executable {
         "local llama engine"
     } else {
         "local llama model"
     };
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        anyhow::bail!("{label} verification cancelled");
+    }
     if std::time::Instant::now() >= deadline {
         anyhow::bail!("{label} verification deadline expired");
     }
@@ -880,6 +894,9 @@ pub(crate) fn revalidate_local_artifact(
     let mut hasher = sha2::Sha256::new();
     let mut buffer = [0u8; 128 * 1024];
     loop {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            anyhow::bail!("{label} verification cancelled");
+        }
         if std::time::Instant::now() >= deadline {
             anyhow::bail!("{label} verification deadline expired");
         }

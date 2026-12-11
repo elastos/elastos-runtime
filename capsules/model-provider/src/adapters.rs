@@ -997,17 +997,10 @@ impl LiveAdapterExecutor {
         let run_id = deterministic_run_id(binding);
         let state = parse_http_job_backend_state(backend_state)?;
         let mut workers = self.workers.lock().unwrap();
-        let mut retired_handles = Vec::new();
-        if let Some(mut previous) = workers.remove(&run_id) {
+        if let Some(previous) = workers.get(&run_id) {
             match previous.control {
                 WorkerControl::HttpArtifactStatus { .. }
-                | WorkerControl::HttpArtifactCancel { .. } => {
-                    if let Some(join_handle) = previous.join_handle.take() {
-                        join_handle.abort();
-                        retired_handles.push(join_handle);
-                    }
-                    retired_handles.extend(previous.retired_handles);
-                }
+                | WorkerControl::HttpArtifactCancel { .. } => {}
                 WorkerControl::HttpArtifactCreate => {
                     return Err(AdapterFault::context(
                         "model run could not continue",
@@ -1021,6 +1014,14 @@ impl LiveAdapterExecutor {
                     ));
                 }
             }
+        }
+        let mut retired_handles = Vec::new();
+        if let Some(mut previous) = workers.remove(&run_id) {
+            if let Some(join_handle) = previous.join_handle.take() {
+                join_handle.abort();
+                retired_handles.push(join_handle);
+            }
+            retired_handles.extend(previous.retired_handles);
         }
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         workers.insert(
@@ -6496,5 +6497,73 @@ mod tests {
         let encoded = serialize_http_job_backend_state(&state).unwrap();
         parse_http_job_backend_state(&encoded).unwrap();
         assert!(serde_json::to_vec(&encoded).unwrap().len() <= limit);
+    }
+
+    #[test]
+    fn spawn_http_artifact_cancel_worker_error_preserves_live_worker() {
+        let runtime = RunningRuntime::start();
+        let (update_tx, _update_rx) = mpsc::channel(4);
+        let executor = LiveAdapterExecutor::new(runtime.handle.clone(), update_tx);
+        let offer = openai_offer("https://127.0.0.1:9/chat");
+        let binding = openai_binding();
+        let run_id = deterministic_run_id(&binding);
+        let backend_state = serialize_http_job_backend_state(&HttpJobBackendState {
+            schema: HTTP_JOB_BACKEND_STATE_SCHEMA.into(),
+            phase: HTTP_JOB_BACKEND_STATE_ACTIVE.into(),
+            job_id: "job-preserve".into(),
+            next_poll_at_ms: now_ms() + 1_000,
+            cancel_requested: true,
+            cancel_sent: false,
+            cancel_deadline_ms: None,
+        })
+        .unwrap();
+
+        for (label, control) in [
+            ("create", WorkerControl::HttpArtifactCreate),
+            (
+                "local_text",
+                WorkerControl::LocalText {
+                    cancel_tx: watch::channel(false).0,
+                },
+            ),
+        ] {
+            let dummy_handle = runtime.handle.spawn(std::future::pending::<()>());
+            let mut workers = executor.workers.lock().unwrap();
+            workers.insert(
+                run_id.clone(),
+                WorkerRecord {
+                    generation: 42,
+                    control,
+                    join_handle: Some(dummy_handle),
+                    retired_handles: Vec::new(),
+                },
+            );
+            drop(workers);
+
+            let err = executor
+                .spawn_http_artifact_cancel_worker(
+                    "https://127.0.0.1:9/cancel",
+                    None,
+                    &offer,
+                    &binding,
+                    &backend_state,
+                )
+                .unwrap_err();
+            assert_eq!(err.error.code, "context_rejected", "{label}");
+
+            let mut workers = executor.workers.lock().unwrap();
+            let preserved = workers
+                .remove(&run_id)
+                .expect("live worker must remain registered after cancel error");
+            assert_eq!(preserved.generation, 42, "{label}");
+            if let Some(handle) = preserved.join_handle {
+                assert!(
+                    !handle.is_finished(),
+                    "{label} worker handle must stay live"
+                );
+                handle.abort();
+            }
+        }
+        runtime.handle.block_on(executor.shutdown_workers());
     }
 }

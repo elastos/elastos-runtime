@@ -35,11 +35,19 @@ pub(crate) enum Request {
     /// Asks for the largest message content that a broadcast takes.
     #[rpc(tx=oneshot::Sender<usize>)]
     MaxContentSize(MaxContentSizeRequest),
+    /// Waits until the actor has quit and removed a topic after handles drop.
+    #[rpc(tx=oneshot::Sender<()>)]
+    WaitTopicLeft(WaitTopicLeftRequest),
 }
 
 /// The request for the size limit of the server, see [`GossipSender::max_content_size`].
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct MaxContentSizeRequest;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct WaitTopicLeftRequest {
+    pub topic_id: TopicId,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct JoinRequest {
@@ -191,6 +199,15 @@ impl GossipApi {
             .bidi_streaming(req, TOPIC_COMMANDS_CAP, opts.subscription_capacity)
             .await?;
         Ok(GossipTopic::new(tx, rx, max_content))
+    }
+
+    /// Waits in FIFO order behind prior `subscribe` RPCs until the actor quits and removes `topic_id`.
+    pub async fn wait_topic_left(&self, topic_id: TopicId) -> Result<(), ApiError> {
+        if self.client.as_local().is_none() {
+            return Err(e!(ApiError::Closed));
+        }
+        self.client.rpc(WaitTopicLeftRequest { topic_id }).await?;
+        Ok(())
     }
 
     /// Join a gossip topic with the default options and wait for at least one active connection.
