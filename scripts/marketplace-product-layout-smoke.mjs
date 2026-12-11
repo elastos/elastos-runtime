@@ -2499,8 +2499,10 @@ async function run() {
     const downNotice = await frame.locator('#store-sections [role="status"]').first().textContent();
     assert(
       /Couldn’t reach the market\./.test(downNotice || "")
-        && (await frame.locator(".store-row-media").count()) === 0,
-      "An unreachable market must say so on Explore and offer Try again, not pass this Home's own items off as the market",
+        && (await frame.locator(`.explore-local-section .store-row-media[data-mint="${mediaAvailableMint}"]`).count()) === 1
+        && (await frame.locator(`.store-row-media[data-mint="${mediaCreatorMint}"]`).count()) === 0
+        && (await frame.locator("#store-sections .section:not(.explore-local-section) .store-row-media").count()) === 0,
+      "An unreachable market offers Try again and keeps the buyer’s saved listings in their local section",
       { downNotice },
     );
     state[normalToken].catalogUnavailable = false;
