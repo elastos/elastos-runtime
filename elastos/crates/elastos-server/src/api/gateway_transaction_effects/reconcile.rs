@@ -108,40 +108,26 @@ pub(super) async fn refresh_external_chain_observation(
     let hash = effect
         .required_wallet_hash()
         .map_err(super::store::internal_error)?;
-    let (field, value) = if stored["transaction"].is_object() && stored["receipt"].is_null() {
-        let Ok(answer) = transaction_chain_data(
-            state,
-            &effect.authority,
-            json!({ "op": "receipt", "network": effect.network, "hash": hash }),
-        )
-        .await
-        else {
-            return Ok(());
-        };
-        if !managed_receipt_looks_mined(&answer, hash)
-            || super::store::validate_chain_result(
-                &answer,
-                &effect.network,
-                hash,
-                false,
-                effect.external_originating_address(),
-            )
-            .is_err()
-        {
-            return Ok(());
-        }
-        ("receipt", answer["receipt"].clone())
-    } else if stored["transaction"].is_null()
-        && !effect.projection_completed
-        && managed_receipt_looks_mined(stored, hash)
+    // A previous release could save just the receipt, or an incomplete transaction.
+    // Repair Runtime evidence even when Wallet has already accepted its projection.
+    let mut repaired = None;
+    if effect
+        .validate_external_transaction_intent(&stored["transaction"], hash)
+        .is_err()
     {
-        // Older Homes could save just the mined receipt before Wallet received the transaction.
+        let pending = || {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Chain could not independently determine the prior broadcast outcome".to_string(),
+            )
+        };
         let answer = transaction_chain_data(
             state,
             &effect.authority,
             json!({ "op": "transaction", "network": effect.network, "hash": hash }),
         )
-        .await?;
+        .await
+        .map_err(|_| pending())?;
         super::store::validate_chain_result(
             &answer,
             &effect.network,
@@ -149,32 +135,49 @@ pub(super) async fn refresh_external_chain_observation(
             false,
             effect.external_originating_address(),
         )
-        .map_err(bad_gateway_error)?;
-        if !answer
-            .pointer("/transaction/hash")
-            .and_then(Value::as_str)
-            .is_some_and(|observed| observed.eq_ignore_ascii_case(hash))
+        .map_err(|_| pending())?;
+        effect
+            .validate_external_transaction_intent(&answer["transaction"], hash)
+            .map_err(|_| pending())?;
+        let mut combined = stored.clone();
+        combined["transaction"] = answer["transaction"].clone();
+        repaired = Some(combined);
+    }
+    let observation = repaired.as_ref().unwrap_or(stored);
+    if observation["receipt"].is_null() {
+        if let Ok(answer) = transaction_chain_data(
+            state,
+            &effect.authority,
+            json!({ "op": "receipt", "network": effect.network, "hash": hash }),
+        )
+        .await
         {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Chain has not confirmed the original external wallet transaction".to_string(),
-            ));
+            if managed_receipt_looks_mined(&answer, hash)
+                && super::store::validate_chain_result(
+                    &answer,
+                    &effect.network,
+                    hash,
+                    false,
+                    effect.external_originating_address(),
+                )
+                .is_ok()
+            {
+                repaired.get_or_insert_with(|| stored.clone())["receipt"] =
+                    answer["receipt"].clone();
+            }
         }
-        ("transaction", answer["transaction"].clone())
-    } else {
-        return Ok(());
-    };
-    let mut combined = stored.clone();
-    combined[field] = value;
-    super::store::validate_chain_result(
-        &combined,
-        &effect.network,
-        hash,
-        false,
-        effect.external_originating_address(),
-    )
-    .map_err(bad_gateway_error)?;
-    effect.receipt = Some(combined);
+    }
+    if let Some(combined) = repaired {
+        super::store::validate_chain_result(
+            &combined,
+            &effect.network,
+            hash,
+            false,
+            effect.external_originating_address(),
+        )
+        .map_err(bad_gateway_error)?;
+        effect.receipt = Some(combined);
+    }
     Ok(())
 }
 
@@ -260,6 +263,11 @@ pub(super) async fn reconcile_transaction_effect(
                     false,
                     external_originating_address.as_deref(),
                 ) {
+                    if *op == "transaction"
+                        && store.effects[effect_index].allows_external_fee_recovery()
+                    {
+                        continue;
+                    }
                     tracing::warn!(
                         effect_id = %store.effects[effect_index].effect_id,
                         op = *op,
@@ -285,6 +293,18 @@ pub(super) async fn reconcile_transaction_effect(
                         .is_some_and(|value| !value.is_null()),
                 };
                 if found {
+                    let effect = &store.effects[effect_index];
+                    if *op == "transaction"
+                        && effect.allows_external_fee_recovery()
+                        && effect
+                            .validate_external_transaction_intent(
+                                &result["transaction"],
+                                &expected_hash,
+                            )
+                            .is_err()
+                    {
+                        continue;
+                    }
                     if *op == "transaction" && (retry.is_some() || legacy_ack) {
                         seen_unmined = true;
                         continue;

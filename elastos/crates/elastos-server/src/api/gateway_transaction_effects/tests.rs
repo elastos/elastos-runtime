@@ -522,8 +522,26 @@ mod approved_request_resume_tests {
                         }
                     }
                 }
-                WalletProviderOperationV2::AttachValidatedChainOutcome { .. } => {
+                WalletProviderOperationV2::AttachValidatedChainOutcome { ref outcome } => {
                     self.attach_calls.fetch_add(1, Ordering::SeqCst);
+                    let approvals = self.approvals.lock().await;
+                    if let Some(existing) = approvals
+                        .iter()
+                        .find(|approval| approval["request_id"] == outcome.approval_request_id)
+                    {
+                        if let Some(recorded) = existing
+                            .get("validated_chain_outcome")
+                            .filter(|value| !value.is_null())
+                        {
+                            let stored: ValidatedChainOutcomeV1 =
+                                serde_json::from_value(recorded.clone()).unwrap();
+                            if &stored != outcome {
+                                return Err(ProviderError::Provider(
+                                    "validated Chain outcome substitution was rejected".into(),
+                                ));
+                            }
+                        }
+                    }
                     json!({ "attached": true })
                 }
                 _ => {
@@ -2104,7 +2122,7 @@ mod approved_request_resume_tests {
             .unwrap();
         let state = test_gateway_state(root.path(), Some(registry));
 
-        // Both the fresh transaction and an older receipt-only record reach the same Wallet outcome.
+        // Complete legacy records need the same backfill without another Wallet projection.
         for (initial_state, observation) in [
             (
                 TransactionEffectState::ReceiptConfirmed,
@@ -2114,21 +2132,37 @@ mod approved_request_resume_tests {
                 TransactionEffectState::CompletionPending,
                 json!({ "network": effect.network, "hash": hash, "receipt": receipt }),
             ),
+            (
+                TransactionEffectState::Complete,
+                json!({ "network": effect.network, "hash": hash, "receipt": receipt }),
+            ),
         ] {
             let mut store = RuntimeTransactionEffectStore::empty(principal);
             let mut attempt = effect.clone();
             attempt.state = initial_state;
+            attempt.projection_completed = initial_state == TransactionEffectState::Complete;
             attempt.receipt = Some(observation);
             store.effects.push(attempt);
             let mut resumed: RuntimeTransactionEffectStore =
                 serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
             resumed.validate(principal).unwrap();
 
+            let calls_before = wallet.attach_calls.load(Ordering::SeqCst);
             refresh_external_chain_observation(&state, &mut resumed.effects[0])
                 .await
                 .unwrap();
             finish_transaction_completion(&state, &authority, &mut resumed, 0).await;
             assert_eq!(resumed.effects[0].state, TransactionEffectState::Complete);
+            assert_eq!(
+                product_chain_outcome(&resumed.effects[0])
+                    .unwrap()
+                    .chain_observation["transaction"],
+                transaction
+            );
+            if initial_state == TransactionEffectState::Complete {
+                assert_eq!(wallet.attach_calls.load(Ordering::SeqCst), calls_before);
+                continue;
+            }
             let calls = wallet.requests.lock().await;
             let request: WalletProviderRequestV2 =
                 serde_json::from_value(calls.last().unwrap()["request"].clone()).unwrap();
@@ -2156,20 +2190,81 @@ mod approved_request_resume_tests {
         effect.receipt =
             Some(json!({ "network": effect.network, "hash": hash, "receipt": receipt }));
         let stored = effect.receipt.clone();
+        assert!(product_chain_outcome(&effect).is_err());
         for (field, other) in [
             ("from", json!("0x3333333333333333333333333333333333333333")),
             ("hash", json!(format!("0x{}", "3".repeat(64)))),
+            ("to", json!("0x3333333333333333333333333333333333333333")),
+            ("value", json!("0x10")),
+            ("input", json!("0x123456")),
+            ("chainId", json!("0x14")),
+            ("input", Value::Null),
         ] {
             let mut mismatch = transaction.clone();
             mismatch[field] = other;
+            assert!(effect
+                .validate_external_transaction_intent(&mismatch, &hash)
+                .is_err());
             *chain.tx_answer.lock().await = mismatch;
             let err = refresh_external_chain_observation(&state, &mut effect)
                 .await
                 .unwrap_err();
-            assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+            assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(err.1.starts_with(
+                "Chain could not independently determine the prior broadcast outcome"
+            ));
             assert_eq!(effect.receipt, stored);
         }
         assert_eq!(chain.broadcast_calls.load(Ordering::SeqCst), 0);
+        assert!(!state.data_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn original_external_wallet_replays_the_exact_accepted_outcome_after_a_lost_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let principal = "principal:test";
+        let authority =
+            test_authority(principal, "session:test", CREATOR_CAPSULE_ID, "launch:test");
+        let (_, mut effect, mut approval, hash) = exact_resume_fixture(&authority);
+        effect.request_binding["metadata"]["product_operation"] =
+            json!("protected_content_creator_mint");
+        effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ExternalConnector {
+            connector_id: "external-wallet".into(),
+            originating_address: effect.address.clone(),
+        });
+        effect.wallet_transaction_hash = Some(hash.clone());
+        effect.receipt = Some(json!({ "network": effect.network, "hash": hash,
+            "transaction": { "hash": hash, "from": effect.address, "to": effect.intent["to"], "value": effect.intent["value"], "input": effect.intent["data"] }
+        }));
+        let accepted = validated_chain_outcome(&effect).unwrap();
+        approval["validated_chain_outcome"] = json!(accepted);
+
+        // Wallet persisted this outcome. Runtime has since recorded a mined receipt and a later update time.
+        effect.updated_at += 10;
+        effect.receipt.as_mut().unwrap()["receipt"] =
+            json!({ "transactionHash": hash, "blockNumber": "0x21", "status": "0x1" });
+        effect.requested_audit_completed = true;
+        effect.completion_audit_completed = true;
+        effect.state = TransactionEffectState::CompletionPending;
+        assert_ne!(product_chain_outcome(&effect).unwrap(), accepted);
+
+        let wallet = Arc::new(MockApprovedWalletProvider::new(vec![approval]));
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider("wallet", wallet.clone())
+            .await
+            .unwrap();
+        let state = test_gateway_state(root.path(), Some(registry));
+        let mut store = RuntimeTransactionEffectStore::empty(principal);
+        store.effects.push(effect);
+        finish_transaction_completion(&state, &authority, &mut store, 0).await;
+        assert_eq!(store.effects[0].state, TransactionEffectState::Complete);
+        let product = product_chain_outcome(&store.effects[0]).unwrap();
+        assert_eq!(
+            product.chain_observation["receipt"]["transactionHash"],
+            hash
+        );
+        assert_eq!(wallet.attach_calls.load(Ordering::SeqCst), 1);
         assert!(!state.data_dir.exists());
     }
 

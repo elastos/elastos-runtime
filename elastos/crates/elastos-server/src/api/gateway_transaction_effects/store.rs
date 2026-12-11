@@ -609,31 +609,52 @@ impl RuntimeTransactionEffect {
             != Some(EXTERNAL_TRANSACTION_OBSERVATION_SCHEMA)
             || observation.get("network").and_then(Value::as_str) != Some(self.network.as_str())
             || observation.get("chain_id").and_then(Value::as_u64) != Some(expected_chain_id)
-            || !observation
-                .get("hash")
-                .and_then(Value::as_str)
-                .is_some_and(|hash| hash.eq_ignore_ascii_case(expected_hash))
-            || !observation
-                .get("from")
-                .and_then(Value::as_str)
-                .is_some_and(|from| from.eq_ignore_ascii_case(&self.address))
-            || !observation
-                .get("to")
-                .and_then(Value::as_str)
-                .is_some_and(|to| {
-                    self.intent
-                        .get("to")
-                        .and_then(Value::as_str)
-                        .is_some_and(|expected| to.eq_ignore_ascii_case(expected))
-                })
-            || exact_payload_quantity(observation, "value")?
+        {
+            anyhow::bail!("external Chain observation does not match the approved network");
+        }
+        self.validate_external_transaction_intent(observation, expected_hash)?;
+        exact_payload_quantity(observation, "nonce")?;
+        Ok(())
+    }
+
+    pub(super) fn validate_external_transaction_intent(
+        &self,
+        transaction: &Value,
+        expected_hash: &str,
+    ) -> anyhow::Result<()> {
+        let matches_hex = |field: &str, expected: &str| {
+            transaction[field]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case(expected))
+        };
+        let destination = self.intent["to"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("approved transaction is missing its destination"))?;
+        if !matches_hex("hash", expected_hash)
+            || !matches_hex("from", &self.address)
+            || !matches_hex("to", destination)
+            || exact_payload_quantity(transaction, "value")?
                 != exact_payload_quantity(&self.intent, "value")?
-            || exact_payload_bytes(observation, "input")?
+            || exact_payload_bytes(transaction, "input")?
                 != exact_payload_bytes(&self.intent, "data")?
         {
             anyhow::bail!("external Chain observation does not match the approved transaction");
         }
-        exact_payload_quantity(observation, "nonce")?;
+        if let Some(chain_id) = transaction.get("chainId") {
+            let observed = chain_id
+                .as_str()
+                .and_then(|value| value.strip_prefix("0x"))
+                .and_then(|value| u64::from_str_radix(value, 16).ok());
+            anyhow::ensure!(
+                observed.is_some()
+                    && observed
+                        == self
+                            .chain_namespace
+                            .strip_prefix("eip155:")
+                            .and_then(|value| value.parse::<u64>().ok()),
+                "external transaction chain ID differs from the approved network"
+            );
+        }
         Ok(())
     }
 
@@ -651,12 +672,15 @@ impl RuntimeTransactionEffect {
                 })?;
             return Ok((hash, replacement));
         }
-        Ok((
-            self.required_wallet_hash()?,
-            self.receipt
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("transaction effect missing Chain observation"))?,
-        ))
+        let hash = self.required_wallet_hash()?;
+        let observation = self
+            .receipt
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("transaction effect missing Chain observation"))?;
+        if self.allows_external_fee_recovery() {
+            self.validate_external_transaction_intent(&observation["transaction"], hash)?;
+        }
+        Ok((hash, observation))
     }
 
     pub(super) fn has_fee_replacement(&self) -> bool {

@@ -354,7 +354,14 @@ pub(in crate::api::gateway) async fn runtime_transaction_effect_progress(
     if effect.stale_nonce_retired {
         return Ok(RuntimeTransactionEffectProgress::StaleNonceRetired);
     }
-    if effect.receipt.is_some() {
+    if effect.has_fee_replacement()
+        || effect.receipt.as_ref().is_some_and(|receipt| {
+            !effect.allows_external_fee_recovery()
+                || effect
+                    .product_transaction()
+                    .is_ok_and(|(hash, _)| reconcile::managed_receipt_looks_mined(receipt, hash))
+        })
+    {
         return Ok(RuntimeTransactionEffectProgress::Mined);
     }
     if !effect.produced_nothing() {
@@ -1254,6 +1261,62 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
     Ok(completion)
 }
 
+async fn project_wallet_transaction_outcome(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    effect: &RuntimeTransactionEffect,
+    mut outcome: ValidatedChainOutcomeV1,
+) -> anyhow::Result<Value> {
+    if effect.allows_external_fee_recovery() && !effect.has_fee_replacement() {
+        let approval = exact_wallet_approval_by_id(state, authority, &effect.approval_request_id)
+            .await
+            .map_err(|(_, message)| anyhow::anyhow!(message))?;
+        if let Some(recorded) = approval
+            .as_ref()
+            .and_then(|approval| approval.get("validated_chain_outcome"))
+            .filter(|value| !value.is_null())
+        {
+            // Wallet may have persisted the first projection before Runtime saw its reply.
+            // Replay the accepted observation and timestamp. Runtime keeps its later mined receipt.
+            let stored: ValidatedChainOutcomeV1 = serde_json::from_value(recorded.clone())?;
+            stored.validate()?;
+            validate_chain_result(
+                &stored.chain_observation,
+                &effect.network,
+                &outcome.transaction_hash,
+                false,
+                effect.external_originating_address(),
+            )?;
+            // Old projections may omit payment fields that Runtime has since read from Chain.
+            // Require every field Wallet did record to agree with that same approved transaction.
+            let mut transaction = stored.chain_observation["transaction"].clone();
+            anyhow::ensure!(
+                transaction.is_object(),
+                "Wallet's original transaction is missing"
+            );
+            for field in ["to", "value", "input"] {
+                if transaction.get(field).is_none() {
+                    transaction[field] = outcome.chain_observation["transaction"][field].clone();
+                }
+            }
+            effect.validate_external_transaction_intent(&transaction, &outcome.transaction_hash)?;
+            outcome.chain_observation = stored.chain_observation.clone();
+            outcome.confirmed_at = stored.confirmed_at;
+            anyhow::ensure!(
+                outcome == stored,
+                "Wallet's recorded chain outcome differs from the approved transaction"
+            );
+        }
+    }
+    runtime_wallet_data_with_request_id(
+        state,
+        authority,
+        wallet_request_id(&effect.effect_id, "chain-outcome"),
+        WalletProviderOperationV2::AttachValidatedChainOutcome { outcome },
+    )
+    .await
+}
+
 async fn finish_transaction_completion(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -1299,13 +1362,8 @@ async fn finish_transaction_completion(
                     "transaction effect: projecting the Chain outcome under the effect's original authority (caller holds a newer launch)"
                 );
             }
-            match runtime_wallet_data_with_request_id(
-                state,
-                &projection_authority,
-                wallet_request_id(&effect.effect_id, "chain-outcome"),
-                WalletProviderOperationV2::AttachValidatedChainOutcome { outcome },
-            )
-            .await
+            match project_wallet_transaction_outcome(state, &projection_authority, &effect, outcome)
+                .await
             {
                 Ok(data) => {
                     store.effects[effect_index].projection_completed = true;
