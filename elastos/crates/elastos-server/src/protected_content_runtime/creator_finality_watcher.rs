@@ -443,6 +443,67 @@ fn load_creator_finality_watches(
     Ok(watches)
 }
 
+/// How the chain names a settled mint: what the listing index will name it
+/// once it is published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingFinalityChainName {
+    pub(crate) chain_namespace: String,
+    pub(crate) ledger: String,
+    pub(crate) token_id: String,
+}
+
+/// When this Home's own mint at (`chain_namespace`, `ledger`, `token_id`) is
+/// expected to be final, if it is one still waiting for finality: a watch is
+/// on record and its mint's transaction settled with that chain name.
+pub(crate) fn creator_pending_finality_ready_at(
+    data_dir: &Path,
+    chain_namespace: &str,
+    ledger: &str,
+    token_id: &str,
+    now: u64,
+) -> anyhow::Result<Option<u64>> {
+    let watches = load_creator_finality_watches(data_dir)?;
+    if watches.is_empty() {
+        return Ok(None);
+    }
+    let journal = super::runtime_mint_journal(data_dir);
+    let terminal_of = |mint_id: Digest32| {
+        let mint = journal.load(mint_id).ok()?;
+        let terminal = mint.creator_state()?.terminal()?;
+        Some(PendingFinalityChainName {
+            chain_namespace: terminal.chain_namespace().to_string(),
+            ledger: terminal.ledger().to_string(),
+            token_id: terminal.token_id().to_string(),
+        })
+    };
+    Ok(pending_finality_ready_at(
+        &watches,
+        terminal_of,
+        chain_namespace,
+        ledger,
+        token_id,
+        now,
+    ))
+}
+
+/// The matching itself, compared the way the listing index compares.
+fn pending_finality_ready_at(
+    watches: &BTreeMap<Digest32, CreatorFinalityWatchV1>,
+    terminal_of: impl Fn(Digest32) -> Option<PendingFinalityChainName>,
+    chain_namespace: &str,
+    ledger: &str,
+    token_id: &str,
+    now: u64,
+) -> Option<u64> {
+    watches.iter().find_map(|(mint_id, watch)| {
+        let name = terminal_of(*mint_id)?;
+        (name.chain_namespace == chain_namespace
+            && name.ledger.eq_ignore_ascii_case(ledger)
+            && name.token_id.eq_ignore_ascii_case(token_id))
+        .then(|| super::creator_finality_ready_at(Some(watch.recorded_at), now))
+    })
+}
+
 /// Scan journal records independently of the watch directory. A normal
 /// EffectRaised record always has a watch because the watch is fsynced first;
 /// a missing watch is retained and reported rather than reconstructed from
@@ -792,6 +853,100 @@ mod tests {
                 capsule_uri: None,
             },
         }
+    }
+
+    /// A pending mint is found by the chain name its terminal evidence gives
+    /// it; any other ledger, token or chain, or a mint with no terminal yet,
+    /// is not this Home's pending item.
+    #[test]
+    fn a_pending_mint_is_matched_only_by_its_own_chain_name() {
+        let now = 10_000;
+        let mut watches = BTreeMap::new();
+        let mut recorded = watch();
+        recorded.recorded_at = now - 300;
+        watches.insert(digest(0x31), recorded);
+        let ledger = "0x00000000000000000000000000000000000000aa";
+        let terminal_of = |mint_id: Digest32| {
+            (mint_id == digest(0x31)).then(|| PendingFinalityChainName {
+                chain_namespace: "eip155:8453".to_string(),
+                ledger: ledger.to_string(),
+                token_id: "0x2c".to_string(),
+            })
+        };
+        let expected =
+            crate::protected_content_runtime::creator_finality_ready_at(Some(now - 300), now);
+        assert_eq!(
+            pending_finality_ready_at(&watches, terminal_of, "eip155:8453", ledger, "0x2c", now),
+            Some(expected)
+        );
+        // The ledger is compared the way the listing index compares it.
+        assert_eq!(
+            pending_finality_ready_at(
+                &watches,
+                terminal_of,
+                "eip155:8453",
+                &ledger.to_ascii_uppercase().replace("0X", "0x"),
+                "0x2c",
+                now
+            ),
+            Some(expected)
+        );
+        for (namespace, other_ledger, token_id) in [
+            (
+                "eip155:8453",
+                "0x00000000000000000000000000000000000000bb",
+                "0x2c",
+            ),
+            ("eip155:8453", ledger, "0x2d"),
+            ("eip155:1", ledger, "0x2c"),
+        ] {
+            assert_eq!(
+                pending_finality_ready_at(
+                    &watches,
+                    terminal_of,
+                    namespace,
+                    other_ledger,
+                    token_id,
+                    now
+                ),
+                None,
+                "{namespace} {other_ledger} {token_id}"
+            );
+        }
+        // A watch whose transaction has not settled names no token yet.
+        assert_eq!(
+            pending_finality_ready_at(&watches, |_| None, "eip155:8453", ledger, "0x2c", now),
+            None
+        );
+    }
+
+    /// On disk: a watch whose mint the journal does not hold matches nothing.
+    #[test]
+    fn a_watch_without_a_settled_mint_is_not_pending_finality() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            creator_pending_finality_ready_at(
+                home.path(),
+                "eip155:84532",
+                "0x1111111111111111111111111111111111111111",
+                "0x1",
+                100
+            )
+            .unwrap(),
+            None
+        );
+        persist_creator_finality_watch(home.path(), &watch(), false, false).unwrap();
+        assert_eq!(
+            creator_pending_finality_ready_at(
+                home.path(),
+                "eip155:84532",
+                "0x1111111111111111111111111111111111111111",
+                "0x1",
+                100
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

@@ -846,8 +846,9 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
         &self,
         asset: &ViewerChainAsset,
         expected_chain_id: u64,
+        now: u64,
     ) -> Result<String, PublicWebViewerError> {
-        resolve_local_mint(&self.data_dir, expected_chain_id, asset)
+        resolve_local_mint(&self.data_dir, expected_chain_id, asset, now)
     }
 
     async fn prepare_custody_viewer(

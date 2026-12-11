@@ -321,6 +321,7 @@ pub trait PublicWebViewerBackend: Send + Sync {
         &self,
         _asset: &ViewerChainAsset,
         _expected_chain_id: u64,
+        _now: u64,
     ) -> Result<String, PublicWebViewerError> {
         Err(PublicWebViewerError::NotFound)
     }
@@ -386,6 +387,12 @@ pub enum PublicWebViewerError {
     /// Prepare named an item this Home holds no listing for. Still a 404,
     /// with a stable code and a short hint; it names nothing beyond that.
     NotListedHere,
+    /// Prepare named this Home's own item while the network is still
+    /// finalizing its mint. A 409 with when it should be ready.
+    PendingFinality {
+        ready_at: u64,
+        minutes: u64,
+    },
     TooManyRequests,
     Capacity,
     RangeNotSatisfiable(u64),
@@ -401,6 +408,11 @@ impl fmt::Display for PublicWebViewerError {
             Self::Unauthorized => formatter.write_str("authentication required"),
             Self::Forbidden | Self::AccessEnded => formatter.write_str("access denied"),
             Self::NotFound | Self::NotListedHere => formatter.write_str("not found"),
+            Self::PendingFinality { minutes, .. } => write!(
+                formatter,
+                "still finalizing on the network, ready in about {minutes} minute{}",
+                if *minutes == 1 { "" } else { "s" }
+            ),
             Self::TooManyRequests => formatter.write_str("request rate exceeded"),
             Self::Capacity => formatter.write_str("viewer capacity reached"),
             Self::RangeNotSatisfiable(_) => formatter.write_str("requested range is unavailable"),
@@ -430,6 +442,15 @@ pub(crate) fn backend_step<E: std::fmt::Display>(
 }
 
 impl PublicWebViewerError {
+    /// This Home's own item, final at about `ready_at`. The minutes are
+    /// rounded up and never below one.
+    pub(crate) fn pending_finality(ready_at: u64, now: u64) -> Self {
+        Self::PendingFinality {
+            ready_at,
+            minutes: ready_at.saturating_sub(now).div_ceil(60).max(1),
+        }
+    }
+
     fn response(&self) -> Response {
         let (status, message) = match self {
             Self::InvalidConfig(_) | Self::BadRequest(_) => {
@@ -438,6 +459,7 @@ impl PublicWebViewerError {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
             Self::Forbidden | Self::AccessEnded => (StatusCode::FORBIDDEN, self.to_string()),
             Self::NotFound | Self::NotListedHere => (StatusCode::NOT_FOUND, self.to_string()),
+            Self::PendingFinality { .. } => (StatusCode::CONFLICT, self.to_string()),
             Self::TooManyRequests | Self::Capacity => {
                 (StatusCode::TOO_MANY_REQUESTS, self.to_string())
             }
@@ -455,6 +477,11 @@ impl PublicWebViewerError {
                          Marketplace with Add listing, using the item's listing link.",
             }),
             Self::AccessEnded => json!({ "error": message, "code": "access_ended" }),
+            Self::PendingFinality { ready_at, .. } => json!({
+                "error": message,
+                "code": "pending_finality",
+                "ready_at": ready_at,
+            }),
             _ => json!({ "error": message }),
         };
         let mut response = (status, Json(body)).into_response();
@@ -1378,7 +1405,7 @@ async fn custody_prepare(
             ViewerItemRef::Chain(asset) => {
                 let mint_id = state
                     .backend
-                    .resolve_custody_mint(&asset, state.config.expected_chain_id)
+                    .resolve_custody_mint(&asset, state.config.expected_chain_id, state.now())
                     .await?;
                 validate_custody_mint_id(&mint_id).map_err(backend_step("resolved mint id"))?;
                 mint_id
@@ -2256,7 +2283,15 @@ pub(in crate::api) mod tests {
             &self,
             asset: &ViewerChainAsset,
             expected_chain_id: u64,
+            now: u64,
         ) -> Result<String, PublicWebViewerError> {
+            // This Home's own mint of token 44, still finalizing.
+            if expected_chain_id == 8453
+                && asset.ledger == CUSTODY_LEDGER
+                && asset.token_id == "0x2c"
+            {
+                return Err(PublicWebViewerError::pending_finality(now + 601, now));
+            }
             if expected_chain_id != 8453
                 || asset.ledger != CUSTODY_LEDGER
                 || asset.token_id != CUSTODY_TOKEN_ID_HEX
@@ -3089,6 +3124,21 @@ pub(in crate::api) mod tests {
         let plain: serde_json::Value = response_json(plain).await;
         assert_eq!(plain, json!({ "error": "not found" }));
 
+        // Minutes are rounded up and never below one.
+        for (ready_in, minutes) in [(1, 1), (60, 1), (61, 2), (601, 11)] {
+            assert_eq!(
+                PublicWebViewerError::pending_finality(1_000 + ready_in, 1_000),
+                PublicWebViewerError::PendingFinality {
+                    ready_at: 1_000 + ready_in,
+                    minutes
+                }
+            );
+        }
+        assert_eq!(
+            PublicWebViewerError::pending_finality(900, 1_000).to_string(),
+            "still finalizing on the network, ready in about 1 minute"
+        );
+
         // A session whose rights were lost mid-viewing ends with a stable code;
         // a plain denial keeps its plain body.
         let ended = PublicWebViewerError::AccessEnded.response();
@@ -3115,6 +3165,32 @@ pub(in crate::api) mod tests {
         let unlisted: serde_json::Value = response_json(unlisted).await;
         assert_eq!(unlisted["error"], json!("not found"));
         assert_eq!(unlisted["code"], json!("item_not_listed_here"));
+
+        // This Home's own item still finalizing: 409 with when to ask again,
+        // and only to a signed-in caller.
+        let pending_body = json!({ "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "44" });
+        let anonymous = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/prepare",
+                pending_body.clone(),
+                origin,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let pending = app.clone().oneshot(prepare(pending_body)).await.unwrap();
+        assert_eq!(pending.status(), StatusCode::CONFLICT);
+        let pending: serde_json::Value = response_json(pending).await;
+        assert_eq!(
+            pending,
+            json!({
+                "error": "still finalizing on the network, ready in about 11 minutes",
+                "code": "pending_finality",
+                "ready_at": clock + 601,
+            })
+        );
         assert!(unlisted["hint"].as_str().unwrap().contains("Add listing"));
         assert_eq!(unlisted.as_object().unwrap().len(), 3, "{unlisted}");
 

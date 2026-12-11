@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use super::gateway::gateway_marketplace_listing::token_uri_folder_cid;
 use super::gateway_public_web_viewer::{backend_failure, backend_step, PublicWebViewerError};
 use crate::protected_content_runtime::{
-    load_runtime_custody_listing, runtime_custody_listing_chain_index,
-    RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS,
+    creator_pending_finality_ready_at, load_runtime_custody_listing,
+    runtime_custody_listing_chain_index, RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS,
 };
 
 /// The listing join reports a per-person access state; the gateway only
@@ -124,13 +124,15 @@ pub(crate) fn decimal_uint256_to_hex(value: &str) -> Option<String> {
 }
 
 /// The mint this gateway holds a listing for at (`ledger`, `token_id`) on
-/// `expected_chain_id`. An item with no local listing, or with more than one
-/// mint, is not found; a `metadata_uri` that names another IPFS folder than
+/// `expected_chain_id`. An item with no local listing is not listed here,
+/// unless it is this Home's own mint still waiting for finality; one with more
+/// than one mint is not found; a `metadata_uri` that names another IPFS folder than
 /// the listing's token URI, or no folder at all, is refused.
 pub(crate) fn resolve_local_mint(
     data_dir: &Path,
     expected_chain_id: u64,
     asset: &ViewerChainAsset,
+    now: u64,
 ) -> Result<String, PublicWebViewerError> {
     let namespace = format!("eip155:{expected_chain_id}");
     let index = runtime_custody_listing_chain_index(data_dir, GATEWAY_LISTING_READER)
@@ -144,6 +146,18 @@ pub(crate) fn resolve_local_mint(
         })
         .map(|entry| entry.mint_id.to_ascii_lowercase());
     let Some(mint_id) = mints.next() else {
+        let pending = creator_pending_finality_ready_at(
+            data_dir,
+            &namespace,
+            &asset.ledger,
+            &asset.token_id,
+            now,
+        )
+        .map_err(backend_step("finality watch"))?;
+        if let Some(ready_at) = pending {
+            tracing::debug!("public viewer: the requested chain asset is still finalizing");
+            return Err(PublicWebViewerError::pending_finality(ready_at, now));
+        }
         tracing::debug!("public viewer: no local listing for the requested chain asset");
         return Err(PublicWebViewerError::NotListedHere);
     };
@@ -352,7 +366,7 @@ mod tests {
         // Nothing held yet.
         let ledger = "0x0000000000000000000000000000000000000022";
         assert_eq!(
-            resolve_local_mint(&data_dir, 8453, &asset(ledger, "1", None)),
+            resolve_local_mint(&data_dir, 8453, &asset(ledger, "1", None), 0),
             Err(PublicWebViewerError::NotListedHere)
         );
         let mint = Digest32::new([0x04; 32]);
@@ -373,7 +387,8 @@ mod tests {
             resolve_local_mint(
                 &data_dir,
                 8453,
-                &asset(&ledger.to_ascii_uppercase().replace("0X", "0x"), "1", None)
+                &asset(&ledger.to_ascii_uppercase().replace("0X", "0x"), "1", None),
+                0,
             ),
             Ok(mint_hex.clone())
         );
@@ -394,14 +409,14 @@ mod tests {
                 format!("ipfs://{cid}/metadata.json"),
             ] {
                 assert_eq!(
-                    resolve_local_mint(&data_dir, 8453, &asset(ledger, token_id, Some(&named))),
+                    resolve_local_mint(&data_dir, 8453, &asset(ledger, token_id, Some(&named)), 0),
                     Ok(mint_hex.to_string()),
                     "{named}"
                 );
             }
             for named in &refused {
                 assert_eq!(
-                    resolve_local_mint(&data_dir, 8453, &asset(ledger, token_id, Some(named))),
+                    resolve_local_mint(&data_dir, 8453, &asset(ledger, token_id, Some(named)), 0),
                     Err(PublicWebViewerError::Forbidden),
                     "{named}"
                 );
@@ -438,7 +453,7 @@ mod tests {
             (1, ledger, "1"),
         ] {
             assert_eq!(
-                resolve_local_mint(&data_dir, chain_id, &asset(ledger, token_id, None)),
+                resolve_local_mint(&data_dir, chain_id, &asset(ledger, token_id, None), 0),
                 Err(PublicWebViewerError::NotListedHere)
             );
         }
