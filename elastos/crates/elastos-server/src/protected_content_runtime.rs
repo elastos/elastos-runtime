@@ -669,31 +669,6 @@ fn runtime_mint_attempt_state(
     Ok(Some((attempt.request_id(), intent)))
 }
 
-pub(crate) async fn renew_expired_mint_pool_pins(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-    requested: Option<&str>,
-) {
-    let pool = match requested {
-        Some(did) => match elastos_protected_content_contracts::PoolDidV1::parse_did_key(did) {
-            Ok(pool) => Some(pool),
-            Err(_) => return,
-        },
-        None => None,
-    };
-    if let Err(error) = crate::custody_pool_resolver::renew_expired_known_pools_filtered(
-        data_dir,
-        registry,
-        pool.as_ref(),
-        None,
-        crate::auth::now_ts(),
-    )
-    .await
-    {
-        tracing::debug!(%error, "expired mint pool pin could not be renewed");
-    }
-}
-
 /// Plan B POOL-MINT: the pool this mint goes into.
 /// - A source whose intent is written keeps the pool it recorded (S7I-F1):
 ///   the recorded pool file, else this Home's own composition. No
