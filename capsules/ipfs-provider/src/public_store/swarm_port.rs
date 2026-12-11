@@ -161,16 +161,12 @@ mod tests {
     fn select_public_swarm_port_skips_excluded_ports_deterministically() {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("ipfs-public");
-        let preferred = (0..16)
-            .find_map(|_| {
-                let port = std::net::TcpListener::bind(("0.0.0.0", 0))
-                    .ok()?
-                    .local_addr()
-                    .ok()?
-                    .port();
-                swarm_port_free(port).is_ok().then_some(port)
-            })
-            .expect("free ephemeral preferred port");
+        // Pick a non-ephemeral port outside OS dynamic ranges (Linux 32768..=60999,
+        // macOS 49152..=65535) and outside 4100..4900 so parallel tests binding `:0`
+        // cannot reclaim it between the probe and `select_public_swarm_port`.
+        let preferred = (24100u16..24900)
+            .find(|&port| swarm_port_free(port).is_ok())
+            .expect("free non-ephemeral preferred port");
 
         let (first, first_busy) = select_public_swarm_port(preferred, &repo).unwrap();
         assert!(!first_busy);
