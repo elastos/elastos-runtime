@@ -905,6 +905,14 @@ pub(super) struct RuntimeCustodyPendingRelease {
     pool: Option<crate::protected_content_pool_open::PoolPendingSessions>,
 }
 
+/// A pending open is resumable only while the Wallet request it replays is
+/// valid. The Wallet bounds a request's life itself (`MAX_INVOCATION_TTL_SECS`),
+/// which is shorter than the approval window the pending record is kept for;
+/// past it the replay would be refused, so the open starts fresh instead.
+pub(super) fn pending_wallet_request_live(wallet_request: &[u8], now: u64) -> bool {
+    WalletProviderRequestV2::decode_at(wallet_request, now).is_ok()
+}
+
 impl RuntimeCustodyPendingRelease {
     fn new(
         wallet_request: &[u8],
@@ -938,6 +946,12 @@ impl RuntimeCustodyPendingRelease {
 
     fn wallet_request(&self) -> anyhow::Result<Vec<u8>> {
         decode_hex_bytes(&self.wallet_request_hex).map_err(release_unavailable!())
+    }
+
+    /// Whether the Wallet request this pending open replays is still valid.
+    fn wallet_request_live(&self, now: u64) -> bool {
+        decode_hex_bytes(&self.wallet_request_hex)
+            .is_ok_and(|bytes| pending_wallet_request_live(&bytes, now))
     }
 
     fn recipient_public_key(&self) -> anyhow::Result<RecipientPublicKeyBytesV1> {
@@ -1692,6 +1706,16 @@ pub(crate) async fn open_runtime_custody_viewer(
             return Err(runtime_custody_open_denied());
         }
         let viewer_now = crate::auth::now_ts();
+        let pending_wallet_request_live = record
+            .pending_release
+            .as_ref()
+            .is_some_and(|pending| pending.wallet_request_live(viewer_now));
+        if record.pending_release.is_some() && !pending_wallet_request_live {
+            tracing::debug!(
+                mint_id = %hex::encode(mint_id.as_bytes()),
+                "runtime custody open: the pending Wallet request lapsed; opening fresh"
+            );
+        }
         match record.lifecycle_status {
             // A pool viewer is reused only while its delivery secret lives in
             // this process (Plan B T4.4); otherwise it settles below and the
@@ -1711,7 +1735,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                 );
             }
             RuntimeCustodyViewerLifecycleStatus::OpenPending
-                if record.pending_release.is_some()
+                if pending_wallet_request_live
                     && record.matches_runtime_session_binding(&runtime_session_binding)
                     && !record.is_expired(viewer_now)
                     && runtime_custody_pool_record_has_secret(&record, viewer_now) =>
