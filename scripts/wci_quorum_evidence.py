@@ -162,15 +162,26 @@ def find_share(data_dir, expected, deliveries=None, slot=None):
     return None
 
 
-def held_copy(data_dir, cid, owner=None, pool=None):
+def charged_copy_bytes(data_dir, cid, owner=None, pool=None, *, require_promoted=True):
     path = data_dir / 'protected-content/custody-member-copies.json'
     if not path.is_file():
-        return False
+        return 0
     rows = json.loads(path.read_bytes())
     assert rows['schema'] == 'elastos.protected-content.custody-member-copies/v1'
-    return any(row['cid'] == cid and row['bytes'] > 0 and (owner is None or
-               (row['owner_did'] == owner and row['pool_fingerprint'] == pool and
-                not row.get('prelisting', False))) for row in rows['copies'])
+    for row in rows['copies']:
+        if row['cid'] != cid or type(row['bytes']) is not int or row['bytes'] <= 0:
+            continue
+        if owner is not None:
+            if row['owner_did'] != owner or row['pool_fingerprint'] != pool:
+                continue
+            if require_promoted and row.get('prelisting', False):
+                continue
+        return row['bytes']
+    return 0
+
+
+def held_copy(data_dir, cid, owner=None, pool=None):
+    return charged_copy_bytes(data_dir, cid, owner, pool) > 0
 
 
 def local_pins(data_dir, cids):
@@ -319,20 +330,35 @@ def full_pool_proof(raw, mint):
                 journal_sha256=hashlib.sha256(raw).hexdigest())
 
 
-def verified_member_copies(proof, data, cid, creator, dids, verify_signature):
+def verified_member_copies(proof, data, cid, creator, dids, verify_signature, *,
+                           pool_fingerprint=None, creator_receipt_offset=None):
     """Bind both remote signatures to the exact Creator receipt and original member records."""
     roles = ['custody-a', 'custody-b'] if 'missing' in proof else ['custody-a', 'custody-b', 'custody-c']
     receipts = {}
     creator_receipt = None
+    owner_receipt = None
+    full_owner = creator in roles and 'missing' not in proof
+    if full_owner:
+        assert pool_fingerprint and creator_receipt_offset is not None and creator_receipt_offset >= 0
     for role in dict.fromkeys([creator, *roles]):
         log = data(role) / 'ElastOS/SystemServices/Content/availability-receipts.jsonl'
         rows = {}
-        for raw in log.read_bytes().splitlines():
+        raw_log = log.read_bytes()
+        if role == creator and full_owner:
+            raw_log = raw_log[creator_receipt_offset:]
+        for raw in raw_log.splitlines():
             receipt = json.loads(raw)
             if receipt['payload']['cid'] != cid:
                 continue
             verify_signature(receipt, dids[role], 'elastos.content.availability.receipt.v1')
-            rows[fingerprint(receipt)] = receipt['payload']
+            payload = receipt['payload']
+            receipt_hash = fingerprint(receipt)
+            rows[receipt_hash] = payload
+            if (role == creator and full_owner and creator_receipt is None and
+                    payload['policy'] in ('local_ensure_pin', 'local_object_import') and
+                    payload['status'] == 'local_pinned' and payload['replicas'] == 1 and
+                    payload['publisher_did'] == dids[creator]):
+                owner_receipt = receipt_hash
             if role == creator and hashlib.sha256(raw).hexdigest() == proof['content_receipt']:
                 creator_receipt = receipt['payload']
         receipts[role] = rows
@@ -361,9 +387,16 @@ def verified_member_copies(proof, data, cid, creator, dids, verify_signature):
                 local = [p for p in creator_receipt['peer_selection']['replicas']
                          if p.get('role') == 'local' and p.get('node_did') == dids[role]]
                 assert len(local) == 1 and local[0]['status'] == 'local_pinned'
-            result[role] = dict(copy_kind='custody_handoff' if 'missing' in proof else 'publisher_pin',
+                assert owner_receipt, 'No fresh signed owner copy receipt before the aggregate'
+                charge = charged_copy_bytes(data(role), cid, dids[creator], pool_fingerprint, require_promoted=False)
+                assert charge > 0, 'No charged owner copy for the minter, pool and content CID'
+                assert local_pins(data(role), [cid]), 'Owner private store lacks the recursive content pin'
+            result[role] = dict(copy_kind='custody_handoff' if 'missing' in proof else 'custody_member',
                                 node_sha256=hashlib.sha256(bytes.fromhex(key)).hexdigest(), share_sha256=share, ack_sha256=record.get('ack'),
                                 receipt_sha256=proof['content_receipt'])
+            if full_owner:
+                result[role].update(member_receipt_sha256=owner_receipt, verified_recursive_pin=cid,
+                                    pool_fingerprint=pool_fingerprint, charged_bytes=charge)
             continue
         assert held_copy(data(role), cid)
         peers = [p for p in creator_receipt['peer_selection']['replicas']

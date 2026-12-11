@@ -31,6 +31,7 @@ class EvidenceTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.mint = b'M' * 32
         self.cid = 'test-object'
+        self.pool = 'sha256:' + 'ab' * 32
         self.dids = {r:r+'-identity' for r in ('creator', 'custody-a', 'custody-b', 'custody-c')}
         self.entries = {}
         self.peers = {}
@@ -38,7 +39,8 @@ class EvidenceTest(unittest.TestCase):
         for role, key in [('custody-a', b'A'), ('custody-b', b'B'), ('custody-c', b'C')]:
             record = b'sealed' + key
             self.shards[role] = record
-            row = self.sign(role, dict(cid=self.cid, status='local_pinned', replicas=1, policy='local_ensure_pin'))
+            row = self.sign(role, dict(cid=self.cid, status='local_pinned', replicas=1, policy='local_ensure_pin',
+                                       publisher_did=self.dids[role]))
             self.log(role, row)
             binding = dict(grant_sha256=digest(role.encode()).hex(), receipt_sha256=fingerprint(row),
                            retained_handoff='elastos.protected-content.mint-handoff/v1')
@@ -57,7 +59,8 @@ class EvidenceTest(unittest.TestCase):
             path = self.root / role / 'protected-content/custody-member-copies.json'
             path.parent.mkdir()
             path.write_text(json.dumps({'schema':'elastos.protected-content.custody-member-copies/v1',
-                                        'copies':[{'cid':self.cid, 'bytes':32}]}))
+                                        'copies':[{'cid':self.cid, 'bytes':32, 'owner_did':self.dids['custody-a'],
+                                                   'pool_fingerprint':self.pool, 'prelisting':True}]}))
 
     def sign(self, role, payload):
         return dict(payload=payload, signer_did=self.dids[role], signature=fingerprint(payload))
@@ -104,7 +107,7 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.holders('custody-a')
 
-    def test_full_owner_requires_both_remote_original_receipts(self):
+    def full_holders(self, offset=0):
         content = self.creator_receipt('custody-a', full=True)
         nested = (1).to_bytes(4,'big') + b'x'
         data = self.mint + nested + bytes(16) + nested*2 + bytes(32) + bytes([2, 3, 3])
@@ -115,8 +118,36 @@ class EvidenceTest(unittest.TestCase):
         data += bytes([1, 1]) + (b'\0\1a' * 5) + (3).to_bytes(4,'big')*2 + bytes(8) + content
         raw = b'epc-mj06' + digest(b'elastos/protected-content/runtime-mint-journal/v6' + data) + data
         proof = full_pool_proof(raw, self.mint.hex())
-        self.assertEqual(set(verified_member_copies(proof, self.root.joinpath, self.cid,
-                         'custody-a', self.dids, self.signature)), set(self.shards))
+        return verified_member_copies(proof, self.root.joinpath, self.cid, 'custody-a', self.dids,
+                                      self.signature, pool_fingerprint=self.pool, creator_receipt_offset=offset)
+
+    def test_full_owner_member_with_signed_receipt_charge_and_pin(self):
+        with patch('wci_quorum_evidence.local_pins', return_value=True) as pin:
+            copies = self.full_holders()
+        pin.assert_called_once_with(self.root/'custody-a', [self.cid])
+        self.assertEqual(set(copies), set(self.shards))
+        self.assertEqual(copies['custody-a']['copy_kind'], 'custody_member')
+        self.assertEqual(copies['custody-a']['charged_bytes'], 32)
+        self.assertNotEqual(copies['custody-a']['member_receipt_sha256'], copies['custody-a']['receipt_sha256'])
+
+    def test_full_owner_publisher_pin_alone(self):
+        path = self.root/'custody-a/protected-content/custody-member-copies.json'
+        ledger = json.loads(path.read_bytes())
+        row = ledger['copies'][0]
+        with patch('wci_quorum_evidence.local_pins', return_value=True):
+            for fields in [None, {'pool_fingerprint':'other'}, {'owner_did':'other'}, {'cid':'other'}, {'bytes':0}]:
+                with self.subTest(fields=fields), self.assertRaisesRegex(AssertionError, 'charged owner copy'):
+                    ledger['copies'] = [] if fields is None else [{**row, **fields}]
+                    path.write_text(json.dumps(ledger))
+                    self.full_holders()
+
+    def test_full_owner_requires_current_single_copy_receipt_and_live_pin(self):
+        log = self.root/'custody-a/ElastOS/SystemServices/Content/availability-receipts.jsonl'
+        before = log.stat().st_size
+        with patch('wci_quorum_evidence.local_pins', return_value=True), self.assertRaisesRegex(AssertionError, 'fresh signed'):
+            self.full_holders(before)
+        with patch('wci_quorum_evidence.local_pins', return_value=False), self.assertRaisesRegex(AssertionError, 'recursive content pin'):
+            self.full_holders()
 
     def test_duplicate_key(self):
         self.entries['custody-b'] = self.entries['custody-a']

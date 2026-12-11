@@ -245,6 +245,8 @@ def run(args):
                 title = file.stem
                 journal = data(creator) / 'protected-content/runtime-mint'
                 prior = {p.name for p in journal.glob('*') if HEX_ID.fullmatch(p.name)}
+                receipt_log = data(creator) / 'ElastOS/SystemServices/Content/availability-receipts.jsonl'
+                receipt_offset = receipt_log.stat().st_size if receipt_log.is_file() else 0
                 wallet = approval_ids()
                 start = int(rpc(tx, 'eth_blockNumber'), 16) + 1
                 form = dict(file=str(file), category=kind, title=title, channel=channel)
@@ -275,7 +277,8 @@ def run(args):
                 minted = tx_for(tx, wallets[creator], start, channel)[0]
                 signed['listing_binding'] = confirm_mint_event(listing, minted, wallets[creator])
                 copies = verified_member_copies(proof, data, listing['content_cid'], creator,
-                                                homes.dids, signature)
+                                                homes.dids, signature, pool_fingerprint=pool_fingerprint,
+                                                creator_receipt_offset=receipt_offset)
                 deliveries = {}
                 if not full_pool:
                     for role in pair:
