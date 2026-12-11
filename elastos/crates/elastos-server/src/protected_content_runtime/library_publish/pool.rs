@@ -193,7 +193,7 @@ impl<'a> PreparedPoolMint<'a> {
         envelope: &CustodyEnvelopeV1,
         now: u64,
     ) -> anyhow::Result<bool> {
-        let Some(deadline) = self.deferred_deadline(draft, now) else {
+        let Some(deadline) = self.deferred_deadline(now) else {
             return Ok(false);
         };
         let result = coordinator
