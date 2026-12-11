@@ -18,14 +18,15 @@
 //!
 //! See `docs/CARRIER_TRUST_DECISION.md` for the rationale.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
-use futures_lite::StreamExt;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, SecretKey, Watcher};
@@ -63,7 +64,12 @@ const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 mod endpoint_drain;
 #[path = "carrier_file.rs"]
 mod file_transfer;
+mod gossip_state;
 use endpoint_drain::CarrierEndpointDrain;
+pub(crate) use gossip_state::GossipState;
+use gossip_state::*;
+#[cfg(test)]
+pub(crate) use gossip_state::{CursorState, GossipLifecycle, TopicAttachment, TopicEntry};
 mod mint_replica;
 #[cfg(test)]
 pub(crate) use mint_replica::active_grant as active_mint_replica_grant;
@@ -444,203 +450,6 @@ fn requested_gossip_nonce(request: &serde_json::Value) -> u64 {
         .unwrap_or_else(random_gossip_nonce)
 }
 
-#[derive(Default)]
-struct TopicBuffer {
-    messages: VecDeque<GossipMessage>,
-    base_index: u64,
-    retained_bytes: usize,
-    /// Gossip frames received from peers on this topic, kept across a rejoin
-    /// or a gossip rebuild. Local sends never count.
-    remote_frames: u64,
-}
-
-/// How a topic was joined, so a gossip rebuild can join it again the same way.
-#[derive(Clone)]
-enum TopicJoin {
-    Direct(Vec<iroh::EndpointId>),
-}
-
-/// The Router's gossip entry. A gossip rebuild swaps the actor behind it, so
-/// new peer connections reach the new actor and the old one can be dropped.
-#[derive(Debug, Clone)]
-struct CarrierGossipHandler(Arc<std::sync::RwLock<Gossip>>);
-
-impl CarrierGossipHandler {
-    fn new(gossip: Gossip) -> Self {
-        Self(Arc::new(std::sync::RwLock::new(gossip)))
-    }
-
-    fn current(&self) -> Gossip {
-        self.0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn replace(&self, gossip: Gossip) -> Gossip {
-        std::mem::replace(
-            &mut *self
-                .0
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            gossip,
-        )
-    }
-}
-
-impl ProtocolHandler for CarrierGossipHandler {
-    async fn accept(&self, connection: iroh::endpoint::Connection) -> Result<(), AcceptError> {
-        // Bounded, so a waiting accept never keeps a replaced actor alive.
-        let gossip = self.current();
-        match tokio::time::timeout(GOSSIP_ACTOR_TIMEOUT, gossip.handle_connection(connection)).await
-        {
-            Ok(handled) => handled.map_err(AcceptError::from_err),
-            Err(_) => Err(AcceptError::from_err(std::io::Error::other(
-                "gossip actor did not take the connection",
-            ))),
-        }
-    }
-
-    async fn shutdown(&self) {
-        ProtocolHandler::shutdown(&self.current()).await;
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct GossipCursorRange {
-    cursor: u64,
-    next_cursor: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct OutstandingGossipPeek {
-    range: GossipCursorRange,
-    limit: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct GossipConsumerCursor {
-    position: u64,
-    outstanding_peek: Option<OutstandingGossipPeek>,
-    last_acknowledged: Option<GossipCursorRange>,
-}
-
-impl GossipConsumerCursor {
-    fn at(position: u64) -> Self {
-        Self {
-            position,
-            outstanding_peek: None,
-            last_acknowledged: None,
-        }
-    }
-
-    fn normalize_to(&mut self, base_index: u64) {
-        if self.position < base_index {
-            self.position = base_index;
-            self.outstanding_peek = None;
-        }
-    }
-}
-
-const MAX_BUFFER: usize = 10_000;
-const MAX_TOPICS: usize = 100;
-const MAX_CURSORS: usize = 1_000;
-
-fn same_gossip_delivery(left: &GossipMessage, right: &GossipMessage) -> bool {
-    left.sender_id == right.sender_id
-        && left.content == right.content
-        && left.ts == right.ts
-        && left.signature == right.signature
-}
-
-fn serialize_gossip_wire_message(message: &GossipMessage) -> std::result::Result<Vec<u8>, usize> {
-    let encoded =
-        serde_json::to_vec(message).expect("GossipMessage JSON serialization cannot fail");
-    if encoded.len() > GOSSIP_WIRE_MESSAGE_MAX_BYTES {
-        return Err(encoded.len());
-    }
-    Ok(encoded)
-}
-
-fn gossip_message_encoded_len(message: &GossipMessage) -> usize {
-    serde_json::to_vec(message)
-        .expect("GossipMessage JSON serialization cannot fail")
-        .len()
-}
-
-fn pop_gossip_buffer_front(buffer: &mut TopicBuffer) -> Option<GossipMessage> {
-    let message = buffer.messages.pop_front()?;
-    buffer.retained_bytes = buffer
-        .retained_bytes
-        .checked_sub(gossip_message_encoded_len(&message))
-        .expect("gossip buffer byte accounting must remain exact");
-    buffer.base_index += 1;
-    Some(message)
-}
-
-fn push_gossip_buffer_message(buffer: &mut TopicBuffer, message: GossipMessage) -> bool {
-    if buffer
-        .messages
-        .iter()
-        .rev()
-        .any(|existing| same_gossip_delivery(existing, &message))
-    {
-        return false;
-    }
-    let encoded_len = serialize_gossip_wire_message(&message)
-        .expect("only wire-bounded gossip messages may enter a topic buffer")
-        .len();
-    while buffer.messages.len() >= MAX_BUFFER
-        || buffer
-            .retained_bytes
-            .checked_add(encoded_len)
-            .is_none_or(|bytes| bytes > GOSSIP_TOPIC_BUFFER_MAX_BYTES)
-    {
-        pop_gossip_buffer_front(buffer)
-            .expect("one wire-bounded message must fit in the gossip buffer");
-    }
-    buffer.retained_bytes += encoded_len;
-    buffer.messages.push_back(message);
-    true
-}
-
-/// Active neighbours a Community bootstrap node keeps. Homes behind NAT reach
-/// each other only through it, so with iroh-gossip's default of 5 a sixth
-/// Home's join evicts a random Home, which then has no neighbour at all.
-/// Each active neighbour costs the hub one QUIC connection (already held for
-/// the topic) plus a bounded per-peer send queue, so 512 Homes stay cheap.
-const COMMUNITY_HUB_ACTIVE_VIEW_CAPACITY: usize = 512;
-/// Passive view of the hub: contact info only (no connection).
-const COMMUNITY_HUB_PASSIVE_VIEW_CAPACITY: usize = 1024;
-
-/// A Home keeps iroh-gossip's default membership; only a Community bootstrap
-/// node (its endpoint is one of the profile's bootstrap peers) is the hub.
-fn carrier_gossip_membership(community_hub: bool) -> iroh_gossip::proto::HyparviewConfig {
-    let mut membership = iroh_gossip::proto::HyparviewConfig::default();
-    if community_hub {
-        membership.active_view_capacity = COMMUNITY_HUB_ACTIVE_VIEW_CAPACITY;
-        membership.passive_view_capacity = COMMUNITY_HUB_PASSIVE_VIEW_CAPACITY;
-    }
-    membership
-}
-
-fn spawn_carrier_gossip_for(
-    endpoint: &Endpoint,
-    community_hub: bool,
-    approved_relay: Option<iroh::RelayUrl>,
-) -> Gossip {
-    Gossip::builder()
-        .received_addr_filter(relay::lookup_filter(approved_relay))
-        .max_message_size(GOSSIP_WIRE_MESSAGE_MAX_BYTES)
-        .membership_config(carrier_gossip_membership(community_hub))
-        .spawn(endpoint.clone())
-}
-
-#[cfg(test)]
-fn spawn_carrier_gossip(endpoint: &Endpoint) -> Gossip {
-    spawn_carrier_gossip_for(endpoint, false, None)
-}
-
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -728,117 +537,6 @@ impl CarrierRuntimeService {
         Self {
             node: None,
             stopped: Some(stopped),
-        }
-    }
-}
-
-#[derive(Clone)]
-struct CarrierGossipSender(iroh_gossip::api::GossipSender);
-
-async fn carrier_gossip_send(
-    operation: &str,
-    send: impl std::future::Future<Output = std::result::Result<(), iroh_gossip::api::ApiError>>,
-) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), send)
-        .await
-        .map_err(|_| anyhow::anyhow!("{operation} timed out"))?
-        .map_err(Into::into)
-}
-
-impl CarrierGossipSender {
-    async fn broadcast(&self, data: Vec<u8>) -> Result<()> {
-        carrier_gossip_send("broadcast", self.0.broadcast(data.into())).await
-    }
-
-    async fn join_peers(&self, peers: Vec<iroh::EndpointId>) -> Result<()> {
-        carrier_gossip_send("join_peers", self.0.join_peers(peers)).await
-    }
-}
-
-pub struct GossipState {
-    endpoint: Endpoint,
-    gossip: Gossip,
-    gossip_handler: CarrierGossipHandler,
-    topic_joins: HashMap<String, TopicJoin>,
-    closed: bool,
-    memory_lookup: MemoryLookup,
-    relay_lookups: Option<relay::LookupPolicy>,
-    mdns_lookup: Option<MdnsAddressLookup>,
-    signing_key: Option<ed25519_dalek::SigningKey>,
-    joined_topics: std::collections::HashSet<String>,
-    bootstrap_peers: Vec<iroh::EndpointId>,
-    #[cfg(test)]
-    last_direct_join_peers: Option<Vec<iroh::EndpointId>>,
-    senders: HashMap<String, CarrierGossipSender>,
-    receiver_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
-    buffers: Arc<Mutex<HashMap<String, TopicBuffer>>>,
-    cursors: Arc<Mutex<HashMap<(String, String), GossipConsumerCursor>>>,
-    peers: Arc<Mutex<Vec<String>>>,
-    topic_peers: Arc<Mutex<HashMap<String, HashSet<String>>>>,
-    did: Option<String>,
-    direct_only: bool,
-    /// Set on a Community bootstrap node; every gossip actor it spawns is a hub.
-    community_hub: bool,
-    browser_exit_network: Option<crate::collaboration_network::VerifiedCollaborationNetworkProfile>,
-    browser_exit_reservations: browser_exit::BrowserExitReservations,
-    browser_engine_probe_slots: Arc<tokio::sync::Semaphore>,
-    provider_registry: Option<Weak<ProviderRegistry>>,
-}
-
-impl GossipState {
-    fn new(
-        endpoint: Endpoint,
-        gossip: Gossip,
-        memory_lookup: MemoryLookup,
-        signing_key: Option<ed25519_dalek::SigningKey>,
-        did: Option<String>,
-    ) -> Self {
-        Self {
-            browser_exit_network: None,
-            browser_exit_reservations: browser_exit::BrowserExitReservations::default(),
-            browser_engine_probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-            provider_registry: None,
-            endpoint,
-            gossip_handler: CarrierGossipHandler::new(gossip.clone()),
-            gossip,
-            topic_joins: HashMap::new(),
-            closed: false,
-            memory_lookup,
-            relay_lookups: None,
-            mdns_lookup: None,
-            signing_key,
-            joined_topics: std::collections::HashSet::new(),
-            bootstrap_peers: Vec::new(),
-            #[cfg(test)]
-            last_direct_join_peers: None,
-            senders: HashMap::new(),
-            receiver_tasks: HashMap::new(),
-            buffers: Arc::new(Mutex::new(HashMap::new())),
-            cursors: Arc::new(Mutex::new(HashMap::new())),
-            peers: Arc::new(Mutex::new(Vec::new())),
-            topic_peers: Arc::new(Mutex::new(HashMap::new())),
-            did,
-            direct_only: false,
-            community_hub: false,
-        }
-    }
-
-    /// Stops every topic for shutdown. Recovery that was waiting for this
-    /// state finds it closed and starts no new gossip actor.
-    fn close(&mut self) -> (Vec<tokio::task::JoinHandle<()>>, Gossip) {
-        self.closed = true;
-        self.senders.clear();
-        self.joined_topics.clear();
-        self.topic_joins.clear();
-        let tasks = self.receiver_tasks.drain().map(|(_, task)| task).collect();
-        (tasks, self.gossip.clone())
-    }
-}
-
-impl Drop for GossipState {
-    fn drop(&mut self) {
-        for task in self.receiver_tasks.values() {
-            task.abort();
         }
     }
 }
@@ -1258,190 +956,6 @@ pub(crate) fn is_trusted_source_runtime(data_dir: &std::path::Path) -> bool {
     publisher_install_script_path(data_dir).exists()
         || publisher_publish_state_path(data_dir).exists()
         || publisher_artifacts_path(data_dir).exists()
-}
-
-async fn register_topic_state(
-    state: &mut GossipState,
-    topic_name: &str,
-    join: TopicJoin,
-    sender: CarrierGossipSender,
-    receiver_task: tokio::task::JoinHandle<()>,
-) {
-    state.joined_topics.insert(topic_name.to_string());
-    state.topic_joins.insert(topic_name.to_string(), join);
-    state.senders.insert(topic_name.to_string(), sender);
-    if let Some(existing) = state
-        .receiver_tasks
-        .insert(topic_name.to_string(), receiver_task)
-    {
-        existing.abort();
-        let _ = existing.await;
-    }
-}
-
-/// Joins one recorded topic again on the current gossip actor. Its buffer and
-/// consumer cursors stay; its neighbours are relearned from the new join.
-async fn rejoin_topic(state: &mut GossipState, topic_name: &str, join: TopicJoin) -> Result<()> {
-    state.topic_peers.lock().await.remove(topic_name);
-    let TopicJoin::Direct(peers) = join;
-    join_gossip_topic_direct(state, topic_name, peers).await
-}
-
-/// Leaves one topic and joins it again with the peers it was joined with.
-/// Dropping the topic's only sender and receiver makes the actor quit it and
-/// send a fresh Join; a stalled actor needs `rebuild_carrier_gossip` instead.
-async fn leave_and_rejoin_topic(state: &mut GossipState, topic_name: &str) -> Result<()> {
-    anyhow::ensure!(!state.closed, "Carrier gossip is shut down");
-    let join = state
-        .topic_joins
-        .get(topic_name)
-        .cloned()
-        .context("gossip topic is not joined")?;
-    state.senders.remove(topic_name);
-    if let Some(task) = state.receiver_tasks.remove(topic_name) {
-        task.abort();
-        let _ = task.await;
-    }
-    rejoin_topic(state, topic_name, join).await
-}
-
-/// Replaces the gossip actor and joins every recorded topic on the new one.
-/// A new actor drops stalled connections and pending dials, then restores
-/// the recorded bootstrap peers for each topic.
-/// Returns how many topics joined again.
-async fn rebuild_carrier_gossip(state: &mut GossipState) -> Result<usize> {
-    anyhow::ensure!(!state.closed, "Carrier gossip is shut down");
-    let lookups = state.endpoint.address_lookup()?;
-    let owned_lookup_count = 2
-        + usize::from(state.mdns_lookup.is_some())
-        + usize::from(
-            state
-                .relay_lookups
-                .as_ref()
-                .is_some_and(|policy| policy.relay.is_some()),
-        );
-    anyhow::ensure!(
-        lookups.len() == owned_lookup_count,
-        "Carrier rebuild requires Runtime-owned address lookups"
-    );
-    // Runtime owns this endpoint's Memory and mDNS lookups. Release every
-    // receiver and sender before the old actor, then remove its retained lookup
-    // and eviction task. The next actor adds exactly one new gossip lookup.
-    state.senders.clear();
-    for (_, task) in state.receiver_tasks.drain() {
-        task.abort();
-        let _ = task.await;
-    }
-    state.topic_peers.lock().await.clear();
-    state.peers.lock().await.clear();
-    let previous = state.gossip.clone();
-    let _ = tokio::time::timeout(GOSSIP_ACTOR_TIMEOUT, previous.shutdown()).await;
-    lookups.clear();
-    let approved_relay = if let Some(policy) = &state.relay_lookups {
-        policy.install(&state.endpoint)?;
-        policy.relay.clone()
-    } else {
-        lookups.add(state.memory_lookup.clone());
-        if let Some(mdns) = &state.mdns_lookup {
-            lookups.add(mdns.clone());
-        }
-        None
-    };
-    state.endpoint.network_change().await;
-    if let Some(registry) = state.provider_registry.as_ref().and_then(Weak::upgrade) {
-        registry.reset_carrier_peer_cache().await;
-    }
-    let replacement =
-        spawn_carrier_gossip_for(&state.endpoint, state.community_hub, approved_relay);
-    state.gossip = replacement.clone();
-    drop(state.gossip_handler.replace(replacement));
-    drop(previous);
-    let topics = state
-        .topic_joins
-        .iter()
-        .map(|(topic, join)| (topic.clone(), join.clone()))
-        .collect::<Vec<_>>();
-    let mut rejoined = 0;
-    for (topic, join) in topics {
-        match rejoin_topic(state, &topic, join).await {
-            Ok(()) => rejoined += 1,
-            Err(err) => warn!("carrier: gossip rebuild could not rejoin '{topic}': {err:#}"),
-        }
-    }
-    Ok(rejoined)
-}
-
-async fn join_gossip_topic_direct(
-    state: &mut GossipState,
-    topic_name: &str,
-    bootstrap_peers: Vec<iroh::EndpointId>,
-) -> Result<()> {
-    #[cfg(test)]
-    {
-        state.last_direct_join_peers = Some(bootstrap_peers.clone());
-    }
-    let topic = topic_hash(topic_name);
-    if bootstrap_peers.is_empty() {
-        info!(
-            "carrier: gossip_join '{}' direct mode with 0 bootstrap peer(s)",
-            topic_name
-        );
-    } else {
-        info!(
-            "carrier: gossip_join '{}' with {} bootstrap peer(s)",
-            topic_name,
-            bootstrap_peers.len()
-        );
-    }
-    let joined = tokio::time::timeout(
-        GOSSIP_SUBSCRIBE_TIMEOUT,
-        state.gossip.subscribe_with_opts(
-            topic,
-            iroh_gossip::api::JoinOptions::with_bootstrap(bootstrap_peers.clone()),
-        ),
-    )
-    .await
-    .context("gossip subscription timed out")??;
-    let (iroh_sender, iroh_receiver) = joined.split();
-    let sender = CarrierGossipSender(iroh_sender);
-    state
-        .buffers
-        .lock()
-        .await
-        .entry(topic_name.to_string())
-        .or_default();
-    let buffers = state.buffers.clone();
-    let peers = state.peers.clone();
-    let topic_peers = state.topic_peers.clone();
-    let topic_key = topic_name.to_string();
-    let sender_for_recv = sender.clone();
-    let local_did = state.did.clone();
-    let receiver_task = tokio::spawn(async move {
-        recv_loop(
-            iroh_receiver,
-            buffers,
-            peers,
-            topic_peers,
-            topic_key,
-            sender_for_recv,
-            local_did,
-        )
-        .await;
-    });
-    register_topic_state(
-        state,
-        topic_name,
-        TopicJoin::Direct(bootstrap_peers),
-        sender,
-        receiver_task,
-    )
-    .await;
-    Ok(())
-}
-
-async fn join_gossip_topic(state: &mut GossipState, topic_name: &str) -> Result<()> {
-    let bootstrap_peers = state.bootstrap_peers.clone();
-    join_gossip_topic_direct(state, topic_name, bootstrap_peers).await
 }
 
 pub fn source_carrier_addrs(source: &TrustedSource) -> Vec<String> {
@@ -5276,7 +4790,7 @@ impl Provider for CarrierAvailabilityProvider {
                         "provider": "carrier-availability",
                         "node_did": node_did,
                         "transport": "carrier-gossip",
-                        "joined_topic_count": state.joined_topics.len(),
+                        "joined_topic_count": state.joined_topic_count(),
                     }
                 }))
             }
@@ -5342,8 +4856,14 @@ impl CarrierAvailabilityProvider {
         let mut state = self.state.lock().await;
         let lock_wait_ms = lock_started.elapsed().as_millis();
 
-        if !state.joined_topics.contains(&topic_name) {
-            if state.joined_topics.len() >= MAX_TOPICS {
+        if !state.is_topic_active(&topic_name) {
+            if !state.is_active() {
+                return Ok(carrier_availability_error(
+                    "gossip_closed",
+                    "Carrier gossip is shut down",
+                ));
+            }
+            if !state.is_topic_joined(&topic_name) && state.joined_topic_count() >= MAX_TOPICS {
                 return Ok(carrier_availability_error(
                     "too_many_topics",
                     "Carrier availability topic limit reached",
@@ -5568,7 +5088,7 @@ impl CarrierAvailabilityProvider {
             }
         }
 
-        let delivery = match state.senders.get(&topic_name) {
+        let delivery = match state.topics.get(&topic_name).and_then(TopicEntry::sender) {
             Some(sender) => {
                 match tokio::time::timeout(GOSSIP_SEND_TIMEOUT, sender.broadcast(bytes)).await {
                     Err(_) => {
@@ -5803,8 +5323,8 @@ impl CarrierAvailabilityProvider {
         let topic_name = content_availability_topic_name(cid);
         {
             let mut state = self.state.lock().await;
-            if !state.joined_topics.contains(&topic_name) {
-                if state.joined_topics.len() >= MAX_TOPICS {
+            if !state.is_topic_active(&topic_name) && state.is_active() {
+                if !state.is_topic_joined(&topic_name) && state.joined_topic_count() >= MAX_TOPICS {
                     return Ok(carrier_availability_error(
                         "too_many_topics",
                         "Carrier availability topic limit reached",
@@ -8185,22 +7705,6 @@ fn parse_gossip_ack_range(
     })
 }
 
-fn evict_gossip_cursors_for_new_consumer(
-    cursors: &mut HashMap<(String, String), GossipConsumerCursor>,
-    cursor_key: &(String, String),
-) {
-    if !cursors.contains_key(cursor_key) && cursors.len() >= MAX_CURSORS {
-        let to_remove = cursors
-            .keys()
-            .take(MAX_CURSORS / 10)
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in to_remove {
-            cursors.remove(&key);
-        }
-    }
-}
-
 struct BoundedJsonByteCounter {
     bytes: usize,
     max_bytes: usize,
@@ -8411,12 +7915,17 @@ impl Provider for CarrierGossipProvider {
                         serde_json::json!({"status":"error","code":"missing_topic","message":"topic required"}),
                     );
                 }
-                if state.joined_topics.contains(topic_name) {
+                if !state.is_active() {
+                    return Ok(
+                        serde_json::json!({"status":"error","code":"gossip_closed","message":"Carrier gossip is shut down"}),
+                    );
+                }
+                if state.is_topic_active(topic_name) {
                     return Ok(
                         serde_json::json!({"status":"error","code":"already_joined","message":"already joined"}),
                     );
                 }
-                if state.joined_topics.len() >= MAX_TOPICS {
+                if !state.is_topic_joined(topic_name) && state.joined_topic_count() >= MAX_TOPICS {
                     return Ok(
                         serde_json::json!({"status":"error","code":"too_many_topics","message":"topic limit reached"}),
                     );
@@ -8435,12 +7944,17 @@ impl Provider for CarrierGossipProvider {
                     Ok(parsed) => parsed,
                     Err(error) => return Ok(error),
                 };
-                if state.joined_topics.contains(&topic_name) {
+                if !state.is_active() {
+                    return Ok(
+                        serde_json::json!({"status":"error","code":"gossip_closed","message":"Carrier gossip is shut down"}),
+                    );
+                }
+                if state.is_topic_active(&topic_name) {
                     return Ok(
                         serde_json::json!({"status":"error","code":"already_joined","message":"already joined"}),
                     );
                 }
-                if state.joined_topics.len() >= MAX_TOPICS {
+                if !state.is_topic_joined(&topic_name) && state.joined_topic_count() >= MAX_TOPICS {
                     return Ok(
                         serde_json::json!({"status":"error","code":"too_many_topics","message":"topic limit reached"}),
                     );
@@ -8462,27 +7976,31 @@ impl Provider for CarrierGossipProvider {
                     );
                 }
 
-                let removed_sender = state.senders.remove(topic_name);
-                let removed_task = state.receiver_tasks.remove(topic_name);
-                let was_joined = state.joined_topics.remove(topic_name);
-                state.topic_joins.remove(topic_name);
-                if removed_sender.is_none() && removed_task.is_none() && !was_joined {
+                if !state.is_topic_joined(topic_name) {
                     return Ok(
                         serde_json::json!({"status":"error","code":"not_joined","message":"not joined"}),
                     );
                 }
-                if let Some(task) = removed_task {
-                    task.abort();
-                    let _ = task.await;
+                if let Err(err) =
+                    gossip_state::detach_and_wait_topic_left(&mut state, topic_name).await
+                {
+                    return Ok(serde_json::json!({
+                        "status": "error",
+                        "code": "leave_failed",
+                        "message": format!("{err:#}"),
+                    }));
                 }
 
+                // Clear caches BEFORE dropping `state.topics` entry so any earlier
+                // cancellation stays retryable.
                 state
                     .cursors
                     .lock()
                     .await
                     .retain(|(topic, _), _| topic != topic_name);
                 state.buffers.lock().await.remove(topic_name);
-                state.topic_peers.lock().await.remove(topic_name);
+                gossip_state::clear_topic_peers_atomically(&state, topic_name).await;
+                state.topics.remove(topic_name);
 
                 Ok(serde_json::json!({"status":"ok","data":{"topic": topic_name}}))
             }
@@ -8492,7 +8010,7 @@ impl Provider for CarrierGossipProvider {
                 let message = request["message"].as_str().unwrap_or_default();
                 let sender_nick = request["sender"].as_str().unwrap_or("unknown");
 
-                let sender = match state.senders.get(topic_name) {
+                let sender = match state.topics.get(topic_name).and_then(TopicEntry::sender) {
                     Some(s) => s,
                     None => {
                         return Ok(
@@ -8592,7 +8110,7 @@ impl Provider for CarrierGossipProvider {
                     Ok(limit) => limit,
                     Err(error) => return Ok(error),
                 };
-                if !state.joined_topics.contains(&topic_name) {
+                if !state.is_topic_joined(&topic_name) {
                     return Ok(gossip_cursor_error(
                         "not_joined",
                         "gossip topic is not joined",
@@ -8616,7 +8134,9 @@ impl Provider for CarrierGossipProvider {
 
                 let mut cursors = state.cursors.lock().await;
                 let cursor_key = (topic_name, consumer_id);
-                evict_gossip_cursors_for_new_consumer(&mut cursors, &cursor_key);
+                if let Err(err) = evict_gossip_cursors_for_new_consumer(&mut cursors, &cursor_key) {
+                    return Ok(err);
+                }
                 let cursor = cursors
                     .entry(cursor_key)
                     .or_insert_with(|| GossipConsumerCursor::at(buffer.base_index));
@@ -8629,7 +8149,7 @@ impl Provider for CarrierGossipProvider {
                 }
 
                 let start = (cursor.position - buffer.base_index) as usize;
-                let outstanding = cursor.outstanding_peek;
+                let outstanding = cursor.outstanding_peek();
                 let batch_limit = match outstanding {
                     Some(peek) if peek.limit != limit => {
                         return Ok(gossip_cursor_error(
@@ -8672,13 +8192,16 @@ impl Provider for CarrierGossipProvider {
                     ));
                 }
                 let next_cursor = cursor.position + scanned as u64;
-                cursor.outstanding_peek = Some(OutstandingGossipPeek {
-                    range: GossipCursorRange {
-                        cursor: cursor.position,
-                        next_cursor,
+                cursor.state = CursorState::PendingAck {
+                    peek: OutstandingGossipPeek {
+                        range: GossipCursorRange {
+                            cursor: cursor.position,
+                            next_cursor,
+                        },
+                        limit,
                     },
-                    limit,
-                });
+                    last_acknowledged: cursor.last_acknowledged(),
+                };
 
                 Ok(gossip_peek_response(
                     cursor.position,
@@ -8697,7 +8220,7 @@ impl Provider for CarrierGossipProvider {
                     Ok(range) => range,
                     Err(error) => return Ok(error),
                 };
-                if !state.joined_topics.contains(&topic_name) {
+                if !state.is_topic_joined(&topic_name) {
                     return Ok(gossip_cursor_error(
                         "not_joined",
                         "gossip topic is not joined",
@@ -8740,8 +8263,8 @@ impl Provider for CarrierGossipProvider {
                     ));
                 };
                 let acknowledges_current_peek =
-                    cursor.outstanding_peek.map(|peek| peek.range) == Some(acknowledged);
-                if !acknowledges_current_peek && cursor.last_acknowledged == Some(acknowledged) {
+                    cursor.outstanding_peek().map(|peek| peek.range) == Some(acknowledged);
+                if !acknowledges_current_peek && cursor.last_acknowledged() == Some(acknowledged) {
                     return Ok(serde_json::json!({
                         "status":"ok",
                         "data":{
@@ -8764,7 +8287,7 @@ impl Provider for CarrierGossipProvider {
                         "acknowledgement cursor does not match the current consumer cursor",
                     ));
                 }
-                if cursor.outstanding_peek.map(|peek| peek.range) != Some(acknowledged) {
+                if cursor.outstanding_peek().map(|peek| peek.range) != Some(acknowledged) {
                     return Ok(gossip_cursor_error(
                         "unobserved_ack_range",
                         "acknowledgement must match the exact outstanding gossip peek range",
@@ -8773,8 +8296,7 @@ impl Provider for CarrierGossipProvider {
 
                 let advanced = acknowledged.next_cursor > acknowledged.cursor;
                 cursor.position = acknowledged.next_cursor;
-                cursor.outstanding_peek = None;
-                cursor.last_acknowledged = Some(acknowledged);
+                cursor.state = CursorState::Acknowledged(acknowledged);
 
                 Ok(serde_json::json!({
                     "status":"ok",
@@ -8813,18 +8335,10 @@ impl Provider for CarrierGossipProvider {
                 };
 
                 let mut cursors = state.cursors.lock().await;
-                // Evict cursors under memory pressure. HashMap iteration order
-                // is arbitrary, so this is not LRU — it just prevents unbounded
-                // growth. Active consumers will recreate their cursor on the
-                // next gossip_recv call.
-                if cursors.len() >= MAX_CURSORS {
-                    let to_remove: Vec<_> =
-                        cursors.keys().take(MAX_CURSORS / 10).cloned().collect();
-                    for k in to_remove {
-                        cursors.remove(&k);
-                    }
-                }
                 let cursor_key = (topic_name.to_string(), consumer_id);
+                if let Err(err) = evict_gossip_cursors_for_new_consumer(&mut cursors, &cursor_key) {
+                    return Ok(err);
+                }
                 let cursor = cursors
                     .entry(cursor_key)
                     .or_insert_with(|| GossipConsumerCursor::at(buf.base_index));
@@ -8848,8 +8362,7 @@ impl Provider for CarrierGossipProvider {
 
                 let next_cursor = buf.base_index + start as u64 + count as u64;
                 cursor.position = next_cursor;
-                cursor.outstanding_peek = None;
-                cursor.last_acknowledged = None;
+                cursor.state = CursorState::Idle;
 
                 Ok(serde_json::json!({
                     "status":"ok",
@@ -8971,9 +8484,12 @@ impl Provider for CarrierGossipProvider {
 
             "list_topics" => {
                 let topics: Vec<&String> = state
-                    .joined_topics
+                    .topics
                     .iter()
-                    .filter(|topic| !topic.starts_with("__elastos_internal/"))
+                    .filter(|(topic, entry)| {
+                        !topic.starts_with("__elastos_internal/") && entry.is_active()
+                    })
+                    .map(|(topic, _)| topic)
                     .collect();
                 Ok(serde_json::json!({"status":"ok","data":{"topics": topics}}))
             }
@@ -9001,12 +8517,12 @@ impl Provider for CarrierGossipProvider {
             // Runtime-only, like `gossip_peek`: capsule resources never name it.
             "gossip_topic_health" => {
                 let topic_name = request["topic"].as_str().unwrap_or_default();
-                if !state.joined_topics.contains(topic_name) {
+                let Some(entry) = state.topics.get(topic_name) else {
                     return Ok(gossip_cursor_error(
                         "not_joined",
                         "gossip topic is not joined",
                     ));
-                }
+                };
                 let peer_count = state
                     .topic_peers
                     .lock()
@@ -9023,7 +8539,7 @@ impl Provider for CarrierGossipProvider {
                     "topic": topic_name,
                     "peer_count": peer_count,
                     "received_frames": received_frames,
-                    "receiver_alive": state.receiver_tasks.get(topic_name).is_some_and(|task| !task.is_finished()),
+                    "receiver_alive": entry.receiver_alive(),
                 }}))
             }
 
@@ -9034,7 +8550,12 @@ impl Provider for CarrierGossipProvider {
                         serde_json::json!({"status":"error","code":"missing_topic","message":"topic required"}),
                     );
                 }
-                let sender = match state.senders.get(topic_name) {
+                if !state.is_active() {
+                    return Ok(
+                        serde_json::json!({"status":"error","code":"gossip_closed","message":"Carrier gossip is shut down"}),
+                    );
+                }
+                let sender = match state.topics.get(topic_name).and_then(TopicEntry::sender) {
                     Some(s) => s,
                     None => {
                         return Ok(
@@ -9073,164 +8594,6 @@ impl Provider for CarrierGossipProvider {
             _ => Ok(
                 serde_json::json!({"status":"error","code":"unknown_op","message": format!("unknown: {}", op)}),
             ),
-        }
-    }
-}
-
-fn is_content_availability_topic(topic: &str) -> bool {
-    topic.starts_with("__elastos_content/v1/")
-}
-
-fn gossip_message_is_local_fetch_announcement(message: &GossipMessage, local_did: &str) -> bool {
-    let Ok(envelope) = serde_json::from_str::<serde_json::Value>(&message.content) else {
-        return false;
-    };
-    let Some(cid) = envelope
-        .get("payload")
-        .and_then(|payload| payload.get("cid"))
-        .and_then(|cid| cid.as_str())
-    else {
-        return false;
-    };
-    content_availability_replicas_with_reputation(
-        std::slice::from_ref(message),
-        cid,
-        &HashMap::new(),
-    )
-    .iter()
-    .any(|replica| replica.node_did == local_did)
-}
-
-fn local_content_availability_catchup_message(
-    messages: &VecDeque<GossipMessage>,
-    local_did: &str,
-) -> Option<GossipMessage> {
-    messages
-        .iter()
-        .rev()
-        .find(|message| gossip_message_is_local_fetch_announcement(message, local_did))
-        .cloned()
-}
-
-async fn rebroadcast_local_content_availability_catchup(
-    buffers: &Arc<Mutex<HashMap<String, TopicBuffer>>>,
-    topic: &str,
-    sender: &CarrierGossipSender,
-    local_did: Option<&str>,
-) {
-    if !is_content_availability_topic(topic) {
-        return;
-    }
-    let Some(local_did) = local_did.filter(|did| !did.is_empty()) else {
-        return;
-    };
-    let message = {
-        let buffers = buffers.lock().await;
-        let Some(buffer) = buffers.get(topic) else {
-            return;
-        };
-        local_content_availability_catchup_message(&buffer.messages, local_did)
-    };
-    let Some(message) = message else {
-        return;
-    };
-    let Ok(bytes) = serialize_gossip_wire_message(&message) else {
-        return;
-    };
-    match tokio::time::timeout(GOSSIP_SEND_TIMEOUT, sender.broadcast(bytes)).await {
-        Ok(Ok(())) => {
-            tracing::debug!("Carrier availability catch-up broadcast on neighbor up");
-        }
-        Ok(Err(err)) => {
-            tracing::debug!("Carrier availability catch-up broadcast failed: {err}");
-        }
-        Err(_) => {
-            tracing::debug!("Carrier availability catch-up broadcast timed out");
-        }
-    }
-}
-
-/// Background task: receive gossip messages and buffer them.
-async fn handle_gossip_event(
-    event: iroh_gossip::api::Event,
-    buffers: &Arc<Mutex<HashMap<String, TopicBuffer>>>,
-    peers: &Arc<Mutex<Vec<String>>>,
-    topic_peers: &Arc<Mutex<HashMap<String, HashSet<String>>>>,
-    topic: &str,
-) {
-    match event {
-        iroh_gossip::api::Event::Received(msg) => {
-            // Any frame from a peer proves the link; only well-formed ones are kept.
-            let gossip_msg = (msg.content.len() <= GOSSIP_WIRE_MESSAGE_MAX_BYTES)
-                .then(|| serde_json::from_slice::<GossipMessage>(&msg.content).ok())
-                .flatten()
-                .filter(|message| serialize_gossip_wire_message(message).is_ok());
-            let mut bufs = buffers.lock().await;
-            if let Some(buf) = bufs.get_mut(topic) {
-                buf.remote_frames = buf.remote_frames.wrapping_add(1);
-                if let Some(gossip_msg) = gossip_msg {
-                    push_gossip_buffer_message(buf, gossip_msg);
-                }
-            }
-        }
-        iroh_gossip::api::Event::NeighborUp(peer) => {
-            let mut p = peers.lock().await;
-            let peer_str = peer.to_string();
-            if !p.contains(&peer_str) {
-                p.push(peer_str.clone());
-            }
-            drop(p);
-            topic_peers
-                .lock()
-                .await
-                .entry(topic.to_string())
-                .or_default()
-                .insert(peer_str);
-        }
-        iroh_gossip::api::Event::NeighborDown(peer) => {
-            let mut p = peers.lock().await;
-            p.retain(|x| x != &peer.to_string());
-            drop(p);
-            if let Some(topic_set) = topic_peers.lock().await.get_mut(topic) {
-                topic_set.remove(&peer.to_string());
-            }
-        }
-        _ => {}
-    }
-}
-
-async fn recv_loop(
-    mut receiver: iroh_gossip::api::GossipReceiver,
-    buffers: Arc<Mutex<HashMap<String, TopicBuffer>>>,
-    peers: Arc<Mutex<Vec<String>>>,
-    topic_peers: Arc<Mutex<HashMap<String, HashSet<String>>>>,
-    topic: String,
-    sender: CarrierGossipSender,
-    local_did: Option<String>,
-) {
-    loop {
-        match receiver.next().await {
-            Some(Ok(event)) => {
-                let neighbor_up = matches!(&event, iroh_gossip::api::Event::NeighborUp(_));
-                handle_gossip_event(event, &buffers, &peers, &topic_peers, &topic).await;
-                if neighbor_up {
-                    rebroadcast_local_content_availability_catchup(
-                        &buffers,
-                        &topic,
-                        &sender,
-                        local_did.as_deref(),
-                    )
-                    .await;
-                }
-            }
-            Some(Err(e)) => {
-                tracing::warn!("carrier recv_loop error on '{}': {}", topic, e);
-                // Continue — transient errors should not kill the receiver
-            }
-            None => {
-                tracing::info!("carrier recv_loop ended for '{}' (stream closed)", topic);
-                break;
-            }
         }
     }
 }
@@ -11078,10 +10441,8 @@ pub(crate) mod tests {
             .gossip_state
             .lock()
             .await
-            .receiver_tasks
-            .get(topic)
-            .expect("joined topic has a receiver task")
-            .abort_handle();
+            .receiver_abort_handle_for_test(topic)
+            .expect("joined topic has a receiver task");
 
         let leave = provider
             .send_raw(&serde_json::json!({"op": "gossip_leave", "topic": topic}))
@@ -11091,9 +10452,8 @@ pub(crate) mod tests {
         assert!(first_task.is_finished());
         {
             let state = node.gossip_state.lock().await;
-            assert!(!state.joined_topics.contains(topic));
-            assert!(!state.senders.contains_key(topic));
-            assert!(!state.receiver_tasks.contains_key(topic));
+            assert!(!state.is_topic_joined(topic));
+            assert!(!state.is_topic_active(topic));
         }
 
         let second_join = provider
@@ -11109,10 +10469,8 @@ pub(crate) mod tests {
             .gossip_state
             .lock()
             .await
-            .receiver_tasks
-            .get(topic)
-            .expect("rejoined topic has a receiver task")
-            .abort_handle();
+            .receiver_abort_handle_for_test(topic)
+            .expect("rejoined topic has a receiver task");
 
         shutdown_test_carrier_node(node).await;
         assert!(second_task.is_finished());
@@ -11147,10 +10505,8 @@ pub(crate) mod tests {
             .gossip_state
             .lock()
             .await
-            .receiver_tasks
-            .get(topic)
-            .expect("bootstrap topic has a receiver task")
-            .abort_handle();
+            .receiver_abort_handle_for_test(topic)
+            .expect("bootstrap topic has a receiver task");
 
         let leave = provider
             .send_raw(&serde_json::json!({"op": "gossip_leave", "topic": topic}))
@@ -11168,10 +10524,8 @@ pub(crate) mod tests {
             .gossip_state
             .lock()
             .await
-            .receiver_tasks
-            .get(topic)
-            .expect("rejoined bootstrap topic has a receiver task")
-            .abort_handle();
+            .receiver_abort_handle_for_test(topic)
+            .expect("rejoined bootstrap topic has a receiver task");
 
         shutdown_test_carrier_node(node).await;
         assert!(second_task.is_finished());
@@ -11206,7 +10560,21 @@ pub(crate) mod tests {
         });
         started_rx.await.expect("receiver task did not start");
         let task_abort = task.abort_handle();
-        state.receiver_tasks.insert("drop-test".into(), task);
+        let joined = gossip
+            .subscribe(topic_hash("drop-test"), Vec::new())
+            .await
+            .unwrap();
+        let (sender, _) = joined.split();
+        state.topics.insert(
+            "drop-test".into(),
+            TopicEntry {
+                join: gossip_state::TopicJoin::Direct(Vec::new()),
+                attachment: TopicAttachment::Active {
+                    sender: gossip_state::CarrierGossipSender(sender),
+                    receiver_task: task,
+                },
+            },
+        );
 
         drop(state);
 
@@ -14567,7 +13935,7 @@ pub(crate) mod tests {
             .collect();
         let topic = content_availability_topic_name(cid);
         let mut guard = node.gossip_state.lock().await;
-        guard.joined_topics.insert(topic.clone());
+        guard.insert_detached_topic_for_test(&topic);
         guard
             .buffers
             .lock()
@@ -16538,7 +15906,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.to_string());
+            guard.insert_detached_topic_for_test(topic_name);
             guard
                 .buffers
                 .lock()
@@ -18624,7 +17992,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -18749,7 +18117,7 @@ pub(crate) mod tests {
                 )));
                 {
                     let mut guard = state.lock().await;
-                    guard.joined_topics.insert(topic_name.clone());
+                    guard.insert_detached_topic_for_test(&topic_name);
                     guard
                         .buffers
                         .lock()
@@ -18852,7 +18220,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -18952,7 +18320,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -19052,7 +18420,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -19159,7 +18527,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -19238,7 +18606,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -19326,7 +18694,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -19418,7 +18786,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -19531,7 +18899,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -19614,7 +18982,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = first_state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -19662,7 +19030,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = restarted_state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -19718,7 +19086,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -19795,7 +19163,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -19906,7 +19274,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -20125,7 +19493,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -20651,7 +20019,7 @@ pub(crate) mod tests {
         )));
         {
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -20864,7 +20232,7 @@ pub(crate) mod tests {
         {
             let topic_name = content_availability_topic_name(cid);
             let mut guard = state.lock().await;
-            guard.joined_topics.insert(topic_name.clone());
+            guard.insert_detached_topic_for_test(&topic_name);
             guard
                 .buffers
                 .lock()
@@ -21577,7 +20945,8 @@ pub(crate) mod tests {
 
         let state = node.gossip_state.lock().await;
         assert_eq!(state.bootstrap_peers, vec![configured_peer]);
-        assert!(state.joined_topics.is_empty());
+        assert!(!state.is_topic_joined(""));
+        assert_eq!(state.joined_topic_count(), 0);
         assert!(state.last_direct_join_peers.is_none());
         drop(state);
         shutdown_test_carrier_node(node).await;
@@ -21834,8 +21203,7 @@ pub(crate) mod tests {
             hub.gossip_state
                 .lock()
                 .await
-                .joined_topics
-                .contains(CHAT_DISCOVERY_TOPIC_GENERAL),
+                .is_topic_joined(CHAT_DISCOVERY_TOPIC_GENERAL),
             "Community bootstrap nodes carry native chat presence without publisher state"
         );
         let home_dir1 = tempfile::tempdir().unwrap();
@@ -21890,7 +21258,7 @@ pub(crate) mod tests {
             .unwrap();
         let state = node.gossip_state.lock().await;
 
-        assert!(state.joined_topics.contains(CHAT_DISCOVERY_TOPIC_GENERAL));
+        assert!(state.is_topic_joined(CHAT_DISCOVERY_TOPIC_GENERAL));
         drop(state);
         node.endpoint.close().await;
     }
@@ -22656,7 +22024,7 @@ pub(crate) mod tests {
         assert_eq!(buffer.retained_bytes, GOSSIP_TOPIC_BUFFER_MAX_BYTES);
         {
             let mut state = node.gossip_state.lock().await;
-            state.joined_topics.insert(topic.to_string());
+            state.insert_detached_topic_for_test(topic);
             state.buffers.lock().await.insert(topic.to_string(), buffer);
         }
 
@@ -22768,9 +22136,9 @@ pub(crate) mod tests {
         // Joined topics, the only buffers left, stop at MAX_TOPICS.
         {
             let mut state = node.gossip_state.lock().await;
-            while state.joined_topics.len() < MAX_TOPICS {
-                let name = format!("__test/joined-{}", state.joined_topics.len());
-                state.joined_topics.insert(name);
+            while state.joined_topic_count() < MAX_TOPICS {
+                let name = format!("__test/joined-{}", state.joined_topic_count());
+                state.insert_detached_topic_for_test(&name);
             }
         }
         let refused = CarrierGossipProvider::new(node.gossip_state.clone())
@@ -22802,7 +22170,7 @@ pub(crate) mod tests {
         message_indexes: impl IntoIterator<Item = u64>,
     ) {
         let mut state = node.gossip_state.lock().await;
-        state.joined_topics.insert(topic.to_string());
+        state.insert_detached_topic_for_test(topic);
         state.buffers.lock().await.insert(
             topic.to_string(),
             test_topic_buffer(
@@ -22979,8 +22347,8 @@ pub(crate) mod tests {
         );
         {
             let mut state = node.gossip_state.lock().await;
-            state.joined_topics.insert(bounded_topic.to_string());
-            state.joined_topics.insert(oversized_topic.to_string());
+            state.insert_detached_topic_for_test(bounded_topic);
+            state.insert_detached_topic_for_test(oversized_topic);
             let mut buffers = state.buffers.lock().await;
             buffers.insert(
                 bounded_topic.to_string(),
@@ -23059,7 +22427,7 @@ pub(crate) mod tests {
             .get(&(oversized_topic.to_string(), "oversized-first".to_string()))
             .unwrap();
         assert_eq!(cursor.position, 0);
-        assert_eq!(cursor.outstanding_peek, None);
+        assert_eq!(cursor.outstanding_peek(), None);
         drop(cursors);
         drop(state);
         shutdown_test_carrier_node(node).await;
@@ -23300,8 +22668,7 @@ pub(crate) mod tests {
         node.gossip_state
             .lock()
             .await
-            .joined_topics
-            .insert("__test/joined-without-buffer".to_string());
+            .insert_detached_topic_for_test("__test/joined-without-buffer");
 
         let oversized_topic = "x".repeat(GOSSIP_CARRIER_PUSH_MAX_TOPIC_LEN + 1);
         let oversized_consumer = "x".repeat(GOSSIP_CURSOR_MAX_CONSUMER_ID_BYTES + 1);
@@ -23382,7 +22749,7 @@ pub(crate) mod tests {
         let evicted_consumer = {
             let state = node.gossip_state.lock().await;
             assert!(state.bootstrap_peers.is_empty());
-            assert_eq!(state.joined_topics.len(), 2);
+            assert_eq!(state.joined_topic_count(), 2);
             let cursors = state.cursors.lock().await;
             assert!(cursors.len() <= MAX_CURSORS);
             assert!(cursors.contains_key(&(topic.to_string(), "new-consumer".to_string())));
@@ -24008,6 +23375,543 @@ pub(crate) mod tests {
             let network = community(true, &[(1, 2), (3, 4), (6, 7)]);
             assert_every_home_keeps_the_hub(&network);
         }
+    }
+
+    #[tokio::test]
+    async fn post_close_gossip_join_and_join_with_peers_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sk, did) = elastos_identity::derive_did(&[141u8; 32]);
+        let node = start_carrier_node(&sk, &did, dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let provider = CarrierGossipProvider::new(node.gossip_state.clone());
+        let peer_id = iroh::SecretKey::from_bytes(&[142u8; 32])
+            .public()
+            .to_string();
+
+        let (tasks, gossip) = node.gossip_state.lock().await.close();
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
+        let _ = gossip.shutdown().await;
+
+        assert_eq!(
+            node.gossip_state.lock().await.lifecycle,
+            GossipLifecycle::Closed
+        );
+        let join = provider
+            .send_raw(&serde_json::json!({"op": "gossip_join", "topic": "__test/after-close"}))
+            .await
+            .unwrap();
+        assert_eq!(join["status"], "error");
+        assert_eq!(join["code"], "gossip_closed");
+
+        let join_exact = provider
+            .send_raw(&serde_json::json!({
+                "op": "gossip_join_exact",
+                "topic": "__test/after-close-exact",
+                "peers": [peer_id],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(join_exact["status"], "error");
+        assert_eq!(join_exact["code"], "gossip_closed");
+
+        let join_peers = provider
+            .send_raw(&serde_json::json!({
+                "op": "gossip_join_peers",
+                "topic": "__test/after-close",
+                "peers": [peer_id],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(join_peers["status"], "error");
+        assert_eq!(join_peers["code"], "gossip_closed");
+
+        {
+            let mut state = node.gossip_state.lock().await;
+            assert!(join_gossip_topic(&mut state, "__test/direct-after-close")
+                .await
+                .is_err());
+            assert_eq!(state.joined_topic_count(), 0);
+        }
+        node.endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_leave_and_rejoin_recovers_cleanly_without_half_dead_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sk, did) = elastos_identity::derive_did(&[143u8; 32]);
+        let node = start_carrier_node(&sk, &did, dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let provider = CarrierGossipProvider::new(node.gossip_state.clone());
+        let topic = "__test/detached-rejoin";
+
+        let joined = provider
+            .send_raw(&serde_json::json!({"op": "gossip_join", "topic": topic, "mode": "direct"}))
+            .await
+            .unwrap();
+        assert_eq!(joined["status"], "ok");
+
+        // Simulate a failed leave_and_rejoin_topic after detaching sender/receiver.
+        {
+            let mut state = node.gossip_state.lock().await;
+            state.detach_topic_for_test(topic).await;
+            assert!(matches!(
+                state.topics.get(topic).map(|e| &e.attachment),
+                Some(TopicAttachment::Detached)
+            ));
+        }
+
+        // Detached topic rejects send with not_joined, yet allows clean recovery via gossip_join OR gossip_rejoin.
+        let send_while_detached = provider
+            .send_raw(&serde_json::json!({"op": "gossip_send", "topic": topic, "message": "x"}))
+            .await
+            .unwrap();
+        assert_eq!(send_while_detached["code"], "not_joined");
+
+        let rejoined = provider
+            .send_raw(&serde_json::json!({"op": "gossip_join", "topic": topic, "mode": "direct"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            rejoined["status"], "ok",
+            "detached topic must not fail with already_joined"
+        );
+        assert!(node.gossip_state.lock().await.is_topic_active(topic));
+
+        // Now detach again and recover via gossip_rejoin.
+        node.gossip_state
+            .lock()
+            .await
+            .detach_topic_for_test(topic)
+            .await;
+        let recovered = provider
+            .send_raw(&serde_json::json!({"op": "gossip_rejoin", "topic": topic}))
+            .await
+            .unwrap();
+        assert_eq!(recovered["status"], "ok");
+        assert!(node.gossip_state.lock().await.is_topic_active(topic));
+
+        shutdown_test_carrier_node(node).await;
+    }
+
+    #[tokio::test]
+    async fn timed_out_rebuild_preserves_consistent_live_gossip_state() {
+        struct SlowPeerResetInvoker {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            passed_reset: Arc<tokio::sync::Notify>,
+            block_first: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl ProviderCarrierInvoker for SlowPeerResetInvoker {
+            async fn invoke_carrier_provider(
+                &self,
+                _route: &ProviderCarrierRoute,
+                _invocation: &ProviderInvocation,
+                _request: serde_json::Value,
+            ) -> std::result::Result<serde_json::Value, ProviderError> {
+                Err(ProviderError::Provider("unused".into()))
+            }
+
+            async fn reset_cached_peers(&self) {
+                if self
+                    .block_first
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    self.entered.notify_waiters();
+                    self.release.notified().await;
+                } else {
+                    self.passed_reset.notify_waiters();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (sk, did) = elastos_identity::derive_did(&[144u8; 32]);
+        let registry = Arc::new(ProviderRegistry::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let passed_reset = Arc::new(tokio::sync::Notify::new());
+        registry
+            .set_carrier_invoker(Arc::new(SlowPeerResetInvoker {
+                entered: entered.clone(),
+                release: release.clone(),
+                passed_reset: passed_reset.clone(),
+                block_first: std::sync::atomic::AtomicBool::new(true),
+            }))
+            .await;
+
+        let node = start_carrier_node_with_registry(
+            &sk,
+            &did,
+            dir.path().to_path_buf(),
+            Some(Arc::downgrade(&registry)),
+        )
+        .await
+        .unwrap();
+        let provider = CarrierGossipProvider::new(node.gossip_state.clone());
+        let topic = "__test/timed-out-rebuild";
+        let joined = provider
+            .send_raw(&serde_json::json!({"op": "gossip_join", "topic": topic, "mode": "direct"}))
+            .await
+            .unwrap();
+        assert_eq!(joined["status"], "ok");
+
+        let before_lookup_len = node.endpoint.address_lookup().unwrap().len();
+        let before_handle = node
+            .gossip_state
+            .lock()
+            .await
+            .receiver_abort_handle_for_test(topic)
+            .unwrap();
+        node.gossip_state
+            .lock()
+            .await
+            .peers
+            .lock()
+            .await
+            .push("peer-live".to_string());
+
+        // Phase 1: Cancel during SlowPeerResetInvoker::reset_cached_peers ONLY after entered fires.
+        {
+            let mut state = node.gossip_state.lock().await;
+            let rebuild_fut = rebuild_carrier_gossip(&mut state);
+            tokio::pin!(rebuild_fut);
+            tokio::select! {
+                _ = entered.notified() => {}
+                res = &mut rebuild_fut => panic!("rebuild should wait in reset_cached_peers: {res:?}"),
+            }
+        }
+        release.notify_waiters();
+
+        // Phase 2: Wait deterministically via `passed_reset` until `rebuild_carrier_gossip`
+        // passes `reset_cached_peers`, spawns the detached actor, and blocks on `topic_peers.lock()`.
+        let topic_peers_arc = node.gossip_state.lock().await.topic_peers.clone();
+        let tp_guard = topic_peers_arc.lock().await;
+        {
+            let mut state = node.gossip_state.lock().await;
+            let mut rebuild_fut = std::pin::pin!(rebuild_carrier_gossip(&mut state));
+            let passed = passed_reset.notified();
+            tokio::pin!(passed);
+            passed.as_mut().enable();
+            tokio::select! {
+                _ = &mut passed => {}
+                res = &mut rebuild_fut => panic!("rebuild completed unexpectedly while topic_peers held: {res:?}"),
+            }
+            // Now drive `rebuild_fut` through spawning the detached actor onto `topic_peers.lock()`.
+            let staged_timeout =
+                tokio::time::timeout(Duration::from_millis(25), &mut rebuild_fut).await;
+            assert!(
+                staged_timeout.is_err(),
+                "rebuild should pause at the post-staging commit lock while topic_peers is held"
+            );
+        }
+        drop(tp_guard);
+
+        // Live actor, sender, receiver task, and peers must remain intact.
+        {
+            let state = node.gossip_state.lock().await;
+            assert!(state.is_topic_active(topic));
+            assert!(!before_handle.is_finished());
+            assert_eq!(
+                state.peers.lock().await.as_slice(),
+                &["peer-live".to_string()]
+            );
+        }
+        let send_after_timeout = provider
+            .send_raw(
+                &serde_json::json!({"op": "gossip_send", "topic": topic, "message": "still-alive"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(send_after_timeout["status"], "ok");
+        assert_eq!(
+            node.endpoint.address_lookup().unwrap().len(),
+            before_lookup_len,
+            "timed-out rebuild must leave endpoint address lookups untouched"
+        );
+
+        // A subsequent rebuild succeeds cleanly and leaves the committed receiver task alive.
+        {
+            let mut state = node.gossip_state.lock().await;
+            let rejoined = rebuild_carrier_gossip(&mut state).await.unwrap();
+            assert_eq!(rejoined, 1);
+            assert_eq!(
+                node.endpoint.address_lookup().unwrap().len(),
+                before_lookup_len
+            );
+            let after_handle = state.receiver_abort_handle_for_test(topic).unwrap();
+            tokio::task::yield_now().await;
+            assert!(
+                !after_handle.is_finished(),
+                "committed rebuild receiver task must stay running"
+            );
+        }
+
+        shutdown_test_carrier_node(node).await;
+    }
+
+    #[tokio::test]
+    async fn multi_topic_neighbor_down_is_scoped_per_topic() {
+        let buffers = Arc::new(Mutex::new(HashMap::new()));
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let topic_peers = Arc::new(Mutex::new(HashMap::new()));
+        let peer_id = iroh::SecretKey::from_bytes(&[145u8; 32]).public();
+        let peer_str = peer_id.to_string();
+
+        handle_gossip_event(
+            iroh_gossip::api::Event::NeighborUp(peer_id),
+            &buffers,
+            &peers,
+            &topic_peers,
+            "topic-a",
+        )
+        .await;
+        handle_gossip_event(
+            iroh_gossip::api::Event::NeighborUp(peer_id),
+            &buffers,
+            &peers,
+            &topic_peers,
+            "topic-b",
+        )
+        .await;
+        assert_eq!(
+            peers.lock().await.as_slice(),
+            std::slice::from_ref(&peer_str)
+        );
+
+        // NeighborDown on topic-a removes it from topic-a only; peer stays globally while topic-b still has it.
+        handle_gossip_event(
+            iroh_gossip::api::Event::NeighborDown(peer_id),
+            &buffers,
+            &peers,
+            &topic_peers,
+            "topic-a",
+        )
+        .await;
+        assert!(!topic_peers.lock().await["topic-a"].contains(&peer_str));
+        assert!(topic_peers.lock().await["topic-b"].contains(&peer_str));
+        assert_eq!(
+            peers.lock().await.as_slice(),
+            std::slice::from_ref(&peer_str)
+        );
+
+        // NeighborDown on topic-b drops it from peers globally once no topic retains it.
+        handle_gossip_event(
+            iroh_gossip::api::Event::NeighborDown(peer_id),
+            &buffers,
+            &peers,
+            &topic_peers,
+            "topic-b",
+        )
+        .await;
+        assert!(!topic_peers.lock().await["topic-b"].contains(&peer_str));
+        assert!(peers.lock().await.is_empty());
+
+        // Stale peer_epoch (e.g. a retired actor's receiver_task) cannot repopulate peers.
+        let epoch = std::sync::atomic::AtomicU64::new(2);
+        let accepted = handle_gossip_event_with_epoch(
+            iroh_gossip::api::Event::NeighborUp(peer_id),
+            &buffers,
+            &peers,
+            &topic_peers,
+            "topic-a",
+            Some((&epoch, 1)),
+        )
+        .await;
+        assert!(!accepted);
+        assert!(peers.lock().await.is_empty());
+        assert!(topic_peers
+            .lock()
+            .await
+            .get("topic-a")
+            .is_none_or(|s| s.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn gossip_leave_prunes_topic_only_peers_and_allows_immediate_rejoin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sk, did) = elastos_identity::derive_did(&[147u8; 32]);
+        let node = start_carrier_node(&sk, &did, dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let provider = CarrierGossipProvider::new(node.gossip_state.clone());
+        let topic_a = "__test/leave-a";
+        let topic_b = "__test/leave-b";
+        let peer_only_a = iroh::SecretKey::from_bytes(&[148u8; 32]).public();
+        let peer_shared = iroh::SecretKey::from_bytes(&[149u8; 32]).public();
+
+        for topic in [topic_a, topic_b] {
+            let joined = provider
+                .send_raw(
+                    &serde_json::json!({"op": "gossip_join", "topic": topic, "mode": "direct"}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(joined["status"], "ok");
+        }
+
+        {
+            let state = node.gossip_state.lock().await;
+            handle_gossip_event(
+                iroh_gossip::api::Event::NeighborUp(peer_only_a),
+                &state.buffers,
+                &state.peers,
+                &state.topic_peers,
+                topic_a,
+            )
+            .await;
+            handle_gossip_event(
+                iroh_gossip::api::Event::NeighborUp(peer_shared),
+                &state.buffers,
+                &state.peers,
+                &state.topic_peers,
+                topic_a,
+            )
+            .await;
+            handle_gossip_event(
+                iroh_gossip::api::Event::NeighborUp(peer_shared),
+                &state.buffers,
+                &state.peers,
+                &state.topic_peers,
+                topic_b,
+            )
+            .await;
+        }
+
+        let left = provider
+            .send_raw(&serde_json::json!({"op": "gossip_leave", "topic": topic_a}))
+            .await
+            .unwrap();
+        assert_eq!(left["status"], "ok");
+
+        {
+            let state = node.gossip_state.lock().await;
+            assert!(!state.is_topic_joined(topic_a));
+            let peers = state.peers.lock().await.clone();
+            assert!(!peers.contains(&peer_only_a.to_string()));
+            assert!(peers.contains(&peer_shared.to_string()));
+        }
+
+        // Immediate rejoin after gossip_leave must succeed cleanly after the actor barrier.
+        let rejoined = provider
+            .send_raw(&serde_json::json!({"op": "gossip_join", "topic": topic_a, "mode": "direct"}))
+            .await
+            .unwrap();
+        assert_eq!(rejoined["status"], "ok");
+        assert_eq!(
+            provider
+                .send_raw(&serde_json::json!({"op": "gossip_send", "topic": topic_a, "message": "after-rejoin"}))
+                .await
+                .unwrap()["status"],
+            "ok"
+        );
+
+        shutdown_test_carrier_node(node).await;
+    }
+
+    #[tokio::test]
+    async fn pending_ack_cursors_are_protected_from_eviction_and_enforce_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sk, did) = elastos_identity::derive_did(&[146u8; 32]);
+        let node = start_carrier_node(&sk, &did, dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let provider = CarrierGossipProvider::new(node.gossip_state.clone());
+        let topic = "__test/pending-ack-eviction";
+        install_cursor_test_topic(&node, topic, 0, 0..1).await;
+
+        // First install 1 PendingAck cursor and MAX_CURSORS - 1 Idle cursors.
+        let pending_peek = provider
+            .send_raw(&serde_json::json!({
+                "op": "gossip_peek",
+                "topic": topic,
+                "consumer_id": "protected-pending",
+                "limit": 1,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(pending_peek["status"], "ok");
+
+        {
+            let state = node.gossip_state.lock().await;
+            let mut cursors = state.cursors.lock().await;
+            for i in 1..MAX_CURSORS {
+                cursors.insert(
+                    (topic.to_string(), format!("idle-{i}")),
+                    GossipConsumerCursor::at(0),
+                );
+            }
+            assert_eq!(cursors.len(), MAX_CURSORS);
+        }
+
+        // New consumer triggers eviction of Idle cursors, never touching PendingAck.
+        let next_peek = provider
+            .send_raw(&serde_json::json!({
+                "op": "gossip_peek",
+                "topic": topic,
+                "consumer_id": "new-consumer",
+                "limit": 1,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(next_peek["status"], "ok");
+        {
+            let state = node.gossip_state.lock().await;
+            let cursors = state.cursors.lock().await;
+            let protected = cursors
+                .get(&(topic.to_string(), "protected-pending".to_string()))
+                .expect("PendingAck cursor must never be evicted");
+            assert!(protected.is_pending_ack());
+        }
+
+        // When all MAX_CURSORS slots are PendingAck, a new consumer fails closed without evicting any.
+        {
+            let state = node.gossip_state.lock().await;
+            let mut cursors = state.cursors.lock().await;
+            cursors.clear();
+            let pending_state = CursorState::PendingAck {
+                peek: OutstandingGossipPeek {
+                    range: GossipCursorRange {
+                        cursor: 0,
+                        next_cursor: 1,
+                    },
+                    limit: 1,
+                },
+                last_acknowledged: None,
+            };
+            for i in 0..MAX_CURSORS {
+                cursors.insert(
+                    (topic.to_string(), format!("pending-{i}")),
+                    GossipConsumerCursor {
+                        position: 0,
+                        state: pending_state,
+                    },
+                );
+            }
+        }
+        let refused = provider
+            .send_raw(&serde_json::json!({
+                "op": "gossip_peek",
+                "topic": topic,
+                "consumer_id": "overflow-consumer",
+                "limit": 1,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(refused["status"], "error");
+        assert_eq!(refused["code"], "cursor_capacity_exhausted");
+        assert_eq!(
+            node.gossip_state.lock().await.cursors.lock().await.len(),
+            MAX_CURSORS
+        );
+
+        shutdown_test_carrier_node(node).await;
     }
 }
 

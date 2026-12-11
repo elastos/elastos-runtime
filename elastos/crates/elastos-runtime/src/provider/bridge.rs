@@ -6,14 +6,17 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::BTreeMap;
 use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::Mutex as StdMutex;
 
-#[cfg(target_os = "macos")]
-use elastos_model_contract::{model_input_hash, model_run_id, RuntimeCreateBinding};
+mod hosted_run;
+use hosted_run::*;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -42,12 +45,6 @@ const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_LOCAL_MODEL_SLOTS: usize = 64;
-#[cfg(target_os = "macos")]
-const HOSTED_RUN_BINDING_TTL: std::time::Duration = std::time::Duration::from_secs(7200);
-#[cfg(target_os = "macos")]
-// Bounds unobserved hosted runs as well as active runs. Terminal replies retire
-// entries immediately; an unpolled completion remains until the two-hour TTL.
-const MAX_HOSTED_RUN_BINDINGS: usize = 4096;
 
 #[cfg(target_os = "macos")]
 fn seatbelt_path(path: &Path) -> Result<String, BridgeError> {
@@ -575,25 +572,35 @@ struct ProviderIo {
 /// flag, and the two could disagree (e.g. a reaped child leaving `None`
 /// while the flag was still unset). Collapsing both into one state removes
 /// that possibility.
-enum ChildState {
+enum ChildTarget {
     /// No child process was ever spawned (bridge built via `from_io`); the
     /// protocol shutdown still must be delivered to stop the provider.
     Attached,
     /// A child process is running and owned by this bridge.
     Spawned(Child),
+}
+
+enum ChildState {
+    Running(ChildTarget),
+    /// Shutdown is actively in progress (protocol shutdown, child wait/reap,
+    /// and local broker teardown). Holds the target in place so cancellation
+    /// or reap failure leaves it retryable without losing the child handle.
+    ShuttingDown(ChildTarget),
     /// Shutdown has completed: the protocol shutdown was delivered exactly
-    /// once, and any child has been reaped. Later `shutdown()` calls are
-    /// idempotent no-ops.
+    /// once, any child has been reaped, and local brokers are stopped.
     ShutDown,
 }
 
 impl ChildState {
-    /// The running child's process id, when there is a running child.
+    /// The running child's process id, when there is a child.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn pid(&self) -> Option<u32> {
         match self {
-            Self::Spawned(child) => child.id(),
-            Self::Attached | Self::ShutDown => None,
+            Self::Running(ChildTarget::Spawned(child))
+            | Self::ShuttingDown(ChildTarget::Spawned(child)) => child.id(),
+            Self::Running(ChildTarget::Attached)
+            | Self::ShuttingDown(ChildTarget::Attached)
+            | Self::ShutDown => None,
         }
     }
 }
@@ -623,19 +630,55 @@ pub struct ProviderBridge {
     hosted_run_bindings: Arc<StdMutex<BTreeMap<String, HostedRunBinding>>>,
 }
 
-#[cfg(target_os = "macos")]
-struct HostedRunBinding {
-    offer_id: String,
-    request_id: String,
-    operation: String,
-    input_hash: String,
-    effect_input_hash: Option<String>,
-    input_schema: Option<String>,
-    pending: usize,
-    accepted: bool,
-    dispatched: bool,
-    terminal: bool,
-    expires_at: std::time::Instant,
+async fn wait_caller_cancelled(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = cancel_rx.wait_for(|cancelled| *cancelled).await;
+}
+
+async fn await_io_settling_cancel<F, R>(
+    fut: F,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    cancel_settled: &mut bool,
+    #[cfg(target_os = "macos")] run_guard: &mut Option<HostedRunGuard>,
+) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    let mut pinned = std::pin::pin!(fut);
+    loop {
+        if *cancel_settled {
+            return pinned.await;
+        }
+        tokio::select! {
+            biased;
+            _ = wait_caller_cancelled(cancel_rx) => {
+                *cancel_settled = true;
+                #[cfg(target_os = "macos")]
+                if let Some(mut guard) = run_guard.take() {
+                    guard.settle(false);
+                }
+            }
+            res = &mut pinned => return res,
+        }
+    }
+}
+
+struct CallerCancelGuard {
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    #[cfg(target_os = "macos")]
+    cancel_settle: Option<HostedRunDispatchToken>,
+    completed: bool,
+}
+
+impl Drop for CallerCancelGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            #[cfg(target_os = "macos")]
+            if let Some(token) = self.cancel_settle.take() {
+                token.settle(false);
+            }
+            let _ = self.cancel_tx.send(true);
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -669,10 +712,10 @@ impl ProviderBridge {
         shutdown_timeout: std::time::Duration,
     ) {
         let mut state_guard = child_mutex.lock().await;
-        let ChildState::Spawned(mut child) =
-            std::mem::replace(&mut *state_guard, ChildState::ShutDown)
-        else {
-            return;
+        let mut child = match std::mem::replace(&mut *state_guard, ChildState::ShutDown) {
+            ChildState::Running(ChildTarget::Spawned(child))
+            | ChildState::ShuttingDown(ChildTarget::Spawned(child)) => child,
+            _ => return,
         };
 
         match child.try_wait() {
@@ -976,291 +1019,6 @@ impl ProviderBridge {
             .then_some((pid, birth))
     }
 
-    #[cfg(target_os = "macos")]
-    fn record_confined_model_run(
-        &self,
-        request: &serde_json::Value,
-    ) -> Result<Option<String>, BridgeError> {
-        if self.confined_model_identity().is_none() || request["op"] != "runs_create" {
-            return Ok(None);
-        }
-        let Some(offer_id) = request["offer_id"].as_str() else {
-            return Ok(None);
-        };
-        let hosted_instance = offer_id
-            .strip_prefix("model:hosted-")
-            .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        if !hosted_instance && offer_id != "model:openrouter" && offer_id != "model:venice" {
-            return Ok(None);
-        }
-        let rejected = || BridgeError::Provider {
-            code: "context_rejected".into(),
-            message: "Runtime model run binding unavailable".into(),
-        };
-        let binding: RuntimeCreateBinding = serde_json::from_value(
-            request
-                .get("runtime_binding")
-                .cloned()
-                .ok_or_else(rejected)?,
-        )
-        .map_err(|_| rejected())?;
-        let operation = request["operation"].as_str().ok_or_else(rejected)?;
-        let input = request.get("input").ok_or_else(rejected)?;
-        binding
-            .validate(offer_id, operation, input)
-            .map_err(|_| rejected())?;
-        let run_id = model_run_id(&binding);
-        let effect_input_hash = match operation {
-            "text.generate" if input["schema"] == elastos_model_contract::TEXT_INPUT_V1_SCHEMA => {
-                input
-                    .get("prompt")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|prompt| model_input_hash(&serde_json::json!(prompt)).ok())
-            }
-            "text.generate" if input["schema"] == elastos_model_contract::TEXT_INPUT_V2_SCHEMA => {
-                elastos_model_contract::validate_text_input_v2(input).map_err(|_| rejected())?;
-                Some(model_input_hash(&input["messages"]).map_err(|_| rejected())?)
-            }
-            elastos_model_contract::decisions::OPERATION
-                if input["schema"] == elastos_model_contract::decisions::INPUT_SCHEMA =>
-            {
-                input.get("state").and_then(|state| {
-                    input.get("questions").and_then(|questions| {
-                        model_input_hash(&serde_json::json!({
-                            "state": state, "questions": questions
-                        }))
-                        .ok()
-                    })
-                })
-            }
-            _ => None,
-        };
-        let now = std::time::Instant::now();
-        let mut runs = self.hosted_run_bindings.lock().map_err(|_| rejected())?;
-        runs.retain(|_, run| run.expires_at > now);
-        if let Some(existing) = runs.get_mut(&run_id) {
-            if existing.offer_id != offer_id
-                || existing.request_id != binding.request_id
-                || existing.operation != operation
-                || existing.input_hash != binding.input_hash
-            {
-                return Err(rejected());
-            }
-            existing.pending = existing.pending.saturating_add(1);
-        } else {
-            if runs.len() >= MAX_HOSTED_RUN_BINDINGS {
-                return Err(rejected());
-            }
-            runs.insert(
-                run_id.clone(),
-                HostedRunBinding {
-                    offer_id: offer_id.to_owned(),
-                    request_id: binding.request_id,
-                    operation: operation.to_owned(),
-                    input_hash: binding.input_hash,
-                    effect_input_hash,
-                    input_schema: input["schema"].as_str().map(str::to_owned),
-                    pending: 1,
-                    accepted: false,
-                    dispatched: false,
-                    terminal: false,
-                    expires_at: now + HOSTED_RUN_BINDING_TTL,
-                },
-            );
-        }
-        Ok(Some(run_id))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn settle_confined_model_run(&self, run_id: &str, accepted: bool) {
-        if let Ok(mut runs) = self.hosted_run_bindings.lock() {
-            if let Some(run) = runs.get_mut(run_id) {
-                run.pending = run.pending.saturating_sub(1);
-                run.accepted |= accepted;
-                if run.pending == 0 && (!run.accepted || run.terminal) {
-                    runs.remove(run_id);
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn retire_terminal_model_run(&self, response: &serde_json::Value) {
-        if response["status"] != "ok" {
-            return;
-        }
-        let data = &response["data"];
-        let terminal_status = matches!(
-            data["status"].as_str(),
-            Some("completed" | "failed" | "cancelled" | "settlement_unknown")
-        );
-        let terminal_event = data["events"]
-            .as_array()
-            .is_some_and(|events| events.iter().any(|event| event["terminal"] == true));
-        if !(terminal_status || terminal_event) {
-            return;
-        }
-        let Some(run_id) = data["run_id"].as_str() else {
-            return;
-        };
-        if let Ok(mut runs) = self.hosted_run_bindings.lock() {
-            if let Some(run) = runs.get_mut(run_id) {
-                run.terminal = true;
-                if run.pending == 0 {
-                    runs.remove(run_id);
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn confined_model_run_matches(
-        &self,
-        offer_id: &str,
-        run_id: &str,
-        request_id: &str,
-    ) -> bool {
-        self.confined_model_identity().is_some()
-            && self.hosted_run_bindings.lock().is_ok_and(|runs| {
-                runs.get(run_id).is_some_and(|run| {
-                    run.offer_id == offer_id
-                        && run.request_id == request_id
-                        && run.dispatched
-                        && !run.terminal
-                        && run.expires_at > std::time::Instant::now()
-                })
-            })
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn confined_model_effect_matches(
-        &self,
-        offer_id: &str,
-        run_id: &str,
-        request_id: &str,
-        effect: &str,
-        body: &[u8],
-    ) -> bool {
-        if !self.confined_model_run_matches(offer_id, run_id, request_id) {
-            return false;
-        }
-        if effect == "job_status" {
-            return body.is_empty();
-        }
-        let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else {
-            return false;
-        };
-        let Some(object) = body.as_object() else {
-            return false;
-        };
-        self.hosted_run_bindings.lock().is_ok_and(|runs| {
-            runs.get(run_id).is_some_and(|run| {
-                let expected = run.effect_input_hash.as_deref();
-                let bound_hash = match effect {
-                    "text" if run.operation == "text.generate" => {
-                        let messages = body.get("messages").and_then(serde_json::Value::as_array);
-                        let message =
-                            messages.and_then(|items| (items.len() == 1).then(|| &items[0]));
-                        let prompt =
-                            message
-                                .and_then(serde_json::Value::as_object)
-                                .and_then(|item| {
-                                    (item.len() == 2 && item.get("role")?.as_str()? == "user")
-                                        .then(|| item.get("content")?.as_str())
-                                        .flatten()
-                                });
-                        if body["stream"] != true
-                            || object.keys().any(|key| {
-                                !matches!(
-                                    key.as_str(),
-                                    "model"
-                                        | "stream"
-                                        | "max_tokens"
-                                        | "messages"
-                                        | "venice_parameters"
-                                )
-                            })
-                            || body.get("venice_parameters").is_some_and(|value| {
-                                *value != serde_json::json!({"include_venice_system_prompt": false})
-                            })
-                        {
-                            None
-                        } else {
-                            match run.input_schema.as_deref() {
-                                Some(elastos_model_contract::TEXT_INPUT_V1_SCHEMA) => prompt
-                                    .and_then(|value| {
-                                        model_input_hash(&serde_json::json!(value)).ok()
-                                    }),
-                                Some(elastos_model_contract::TEXT_INPUT_V2_SCHEMA) => body
-                                    .get("messages")
-                                    .and_then(|messages| model_input_hash(messages).ok()),
-                                _ => None,
-                            }
-                        }
-                    }
-                    "responses"
-                        if run.operation == "text.generate"
-                            && run.input_schema.as_deref()
-                                == Some(elastos_model_contract::TEXT_INPUT_V1_SCHEMA) =>
-                    {
-                        if body["stream"] != true
-                            || body["store"] != false
-                            || object.keys().any(|key| {
-                                !matches!(
-                                    key.as_str(),
-                                    "model" | "input" | "stream" | "store" | "max_output_tokens"
-                                )
-                            })
-                        {
-                            None
-                        } else {
-                            body.get("input")
-                                .and_then(serde_json::Value::as_str)
-                                .and_then(|value| model_input_hash(&serde_json::json!(value)).ok())
-                        }
-                    }
-                    "decisions"
-                        if run.operation == elastos_model_contract::decisions::OPERATION =>
-                    {
-                        if body["provider"] != serde_json::json!({"allow_fallbacks": false})
-                            || object.keys().any(|key| {
-                                !matches!(
-                                    key.as_str(),
-                                    "model" | "state" | "questions" | "provider"
-                                )
-                            })
-                        {
-                            None
-                        } else {
-                            body.get("state").and_then(|state| {
-                                body.get("questions").and_then(|questions| {
-                                    model_input_hash(&serde_json::json!({
-                                        "state": state, "questions": questions
-                                    }))
-                                    .ok()
-                                })
-                            })
-                        }
-                    }
-                    "job_create" => {
-                        return object.len() == 4
-                            && body["offer_id"] == offer_id
-                            && body["request_id"] == request_id
-                            && body["operation"] == run.operation
-                            && body.get("input").is_some_and(|input| {
-                                model_input_hash(input).is_ok_and(|hash| hash == run.input_hash)
-                            });
-                    }
-                    "job_cancel" => return object.len() == 1 && body.get("job_id").is_some(),
-                    _ => None,
-                };
-                bound_hash
-                    .as_deref()
-                    .is_some_and(|hash| Some(hash) == expected)
-            })
-        })
-    }
-
     async fn spawn_with_timeouts(
         binary_path: &Path,
         config: ProviderConfig,
@@ -1326,7 +1084,7 @@ impl ProviderBridge {
         let stdin = match child.stdin.take() {
             Some(stdin) => stdin,
             None => {
-                let child = Mutex::new(ChildState::Spawned(child));
+                let child = Mutex::new(ChildState::Running(ChildTarget::Spawned(child)));
                 Self::terminate_child_for_init_failure(&child, shutdown_timeout).await;
                 return Err(BridgeError::InitFailed(
                     "spawned provider missing piped stdin".to_string(),
@@ -1336,7 +1094,7 @@ impl ProviderBridge {
         let stdout = match child.stdout.take() {
             Some(stdout) => stdout,
             None => {
-                let child = Mutex::new(ChildState::Spawned(child));
+                let child = Mutex::new(ChildState::Running(ChildTarget::Spawned(child)));
                 Self::terminate_child_for_init_failure(&child, shutdown_timeout).await;
                 return Err(BridgeError::InitFailed(
                     "spawned provider missing piped stdout".to_string(),
@@ -1349,7 +1107,7 @@ impl ProviderBridge {
                 writer: Box::new(stdin),
                 reader: Box::new(tokio::io::BufReader::new(stdout)),
             })),
-            child: Mutex::new(ChildState::Spawned(child)),
+            child: Mutex::new(ChildState::Running(ChildTarget::Spawned(child))),
             #[cfg(unix)]
             helper_owner: Mutex::new(helper_owner),
             shutdown_timeout,
@@ -1419,7 +1177,7 @@ impl ProviderBridge {
                 writer: Box::new(writer),
                 reader: Box::new(reader),
             })),
-            child: Mutex::new(ChildState::Attached),
+            child: Mutex::new(ChildState::Running(ChildTarget::Attached)),
             #[cfg(unix)]
             helper_owner: Mutex::new(None),
             shutdown_timeout: SHUTDOWN_TIMEOUT,
@@ -1446,7 +1204,7 @@ impl ProviderBridge {
     /// Send a request and receive a response (no timeout).
     async fn request_raw(&self, req: ProviderRequest) -> Result<ProviderResponse, BridgeError> {
         let line = self
-            .send_json_line(req, None, super::dispatch::current())
+            .send_json_line(req, None, None, super::dispatch::current())
             .await?;
         serde_json::from_str(line.trim()).map_err(BridgeError::Serde)
     }
@@ -1458,40 +1216,30 @@ impl ProviderBridge {
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, BridgeError> {
         #[cfg(target_os = "macos")]
-        let recorded_run = self.record_confined_model_run(request)?;
+        let run_guard = self
+            .record_confined_model_run(request)?
+            .map(|(run_id, epoch)| {
+                HostedRunGuard::new(Arc::clone(&self.hosted_run_bindings), run_id, epoch)
+            });
         #[cfg(target_os = "macos")]
-        let dispatch_run = recorded_run.clone();
+        let observed_epoch = run_guard
+            .as_ref()
+            .map(|guard| guard.epoch)
+            .or_else(|| self.observed_confined_run_epoch(request));
         #[cfg(not(target_os = "macos"))]
-        let dispatch_run = None;
-        let line = match self
-            .send_json_line(request.clone(), dispatch_run, super::dispatch::current())
-            .await
-        {
-            Ok(line) => line,
-            Err(error) => {
-                #[cfg(target_os = "macos")]
-                if let Some(run_id) = &recorded_run {
-                    self.settle_confined_model_run(run_id, false);
-                }
-                return Err(error);
-            }
-        };
-        let response: serde_json::Value = match serde_json::from_str(line.trim()) {
-            Ok(response) => response,
-            Err(error) => {
-                #[cfg(target_os = "macos")]
-                if let Some(run_id) = &recorded_run {
-                    self.settle_confined_model_run(run_id, false);
-                }
-                return Err(BridgeError::Serde(error));
-            }
-        };
+        let (run_guard, observed_epoch) = (None, None);
+        let line = self
+            .send_json_line(
+                request.clone(),
+                run_guard,
+                observed_epoch,
+                super::dispatch::current(),
+            )
+            .await?;
+        let response: serde_json::Value =
+            serde_json::from_str(line.trim()).map_err(BridgeError::Serde)?;
         #[cfg(target_os = "macos")]
-        if let Some(run_id) = recorded_run {
-            self.settle_confined_model_run(&run_id, response["status"] != "error");
-        }
-        #[cfg(target_os = "macos")]
-        self.retire_terminal_model_run(&response);
+        self.retire_terminal_model_run(&response, observed_epoch);
         Ok(response)
     }
 
@@ -1504,7 +1252,8 @@ impl ProviderBridge {
     async fn send_json_line<T>(
         &self,
         request: T,
-        dispatch_run: Option<String>,
+        run_guard: Option<HostedRunGuard>,
+        observed_epoch: Option<u64>,
         fence: Option<super::dispatch::DispatchFence>,
     ) -> Result<String, BridgeError>
     where
@@ -1519,7 +1268,18 @@ impl ProviderBridge {
             .is_some_and(|metadata| metadata.name() == "action_trace");
         #[cfg(target_os = "macos")]
         let bindings = Arc::clone(&self.hosted_run_bindings);
-        tokio::spawn(async move {
+        #[cfg(target_os = "macos")]
+        let cancel_settle = run_guard.as_ref().map(HostedRunGuard::dispatch_token);
+        let (caller_cancel_tx, mut caller_cancel_rx) = tokio::sync::watch::channel(false);
+        let mut cancel_guard = CallerCancelGuard {
+            cancel_tx: caller_cancel_tx,
+            #[cfg(target_os = "macos")]
+            cancel_settle,
+            completed: false,
+        };
+        let join = tokio::spawn(async move {
+            #[cfg(not(target_os = "macos"))]
+            let _ = (&run_guard, observed_epoch);
             // Serialize first so the op can be named in the trace even when
             // the request is an untyped JSON value.
             let json = serde_json::to_string(&request).map_err(BridgeError::Serde)?;
@@ -1572,7 +1332,14 @@ impl ProviderBridge {
                     }
                 }
             }.instrument(tracing::Span::current()).with_current_subscriber());
-            let mut io = io.lock().await;
+            let mut io = tokio::select! {
+                biased;
+                _ = wait_caller_cancelled(&mut caller_cancel_rx) => {
+                    let _ = stop_tx.send(());
+                    return Err(BridgeError::DispatchRefused("request cancelled before dispatch".into()));
+                }
+                io = io.lock() => io,
+            };
             let queue_wait_ms = started.elapsed().as_millis() as u64;
             queue_wait.store(queue_wait_ms, std::sync::atomic::Ordering::Release);
             // Give frequent polling operations their own filter without hiding
@@ -1596,44 +1363,85 @@ impl ProviderBridge {
                     "provider request sent"
                 );
             }
+            #[cfg(target_os = "macos")]
+            let mut run_guard = run_guard;
             let result: Result<String, BridgeError> = async {
                 let dispatch_guard = match fence {
-                    Some(fence) => Some(fence.enter().await.map_err(BridgeError::DispatchRefused)?),
+                    Some(fence) => Some(tokio::select! {
+                        biased;
+                        _ = wait_caller_cancelled(&mut caller_cancel_rx) => {
+                            return Err(BridgeError::DispatchRefused("request cancelled before dispatch".into()));
+                        }
+                        entered = fence.enter() => entered.map_err(BridgeError::DispatchRefused)?,
+                    }),
                     None => None,
                 };
+                if *caller_cancel_rx.borrow() {
+                    return Err(BridgeError::DispatchRefused("request cancelled before dispatch".into()));
+                }
                 if action_traced {
                     tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, "provider request dispatched");
                 }
-                io.writer
-                    .write_all(json.as_bytes())
-                    .await
-                    .map_err(BridgeError::Io)?;
-                io.writer.write_all(b"\n").await.map_err(BridgeError::Io)?;
-                io.writer.flush().await.map_err(BridgeError::Io)?;
-                drop(dispatch_guard);
                 #[cfg(target_os = "macos")]
-                if let Some(run_id) = &dispatch_run {
-                    if let Ok(mut runs) = bindings.lock() {
-                        if let Some(run) = runs.get_mut(run_id) {
-                            run.dispatched = true;
+                let dispatch_token = run_guard.as_ref().map(HostedRunGuard::dispatch_token);
+                let mut cancel_settled = false;
+                await_io_settling_cancel(
+                    async {
+                        io.writer
+                            .write_all(json.as_bytes())
+                            .await
+                            .map_err(BridgeError::Io)?;
+                        io.writer.write_all(b"\n").await.map_err(BridgeError::Io)?;
+                        #[cfg(target_os = "macos")]
+                        if let Some(token) = &dispatch_token {
+                            token.mark_dispatched();
                         }
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                let _ = dispatch_run;
-                // Read response line
+                        io.writer.flush().await.map_err(BridgeError::Io)
+                    },
+                    &mut caller_cancel_rx,
+                    &mut cancel_settled,
+                    #[cfg(target_os = "macos")]
+                    &mut run_guard,
+                )
+                .await?;
+                drop(dispatch_guard);
+                // Read response line while settling any confined run immediately
+                // if the caller drops send_raw before the provider answers.
                 let mut line = String::new();
-                let n = io
-                    .reader
-                    .read_line(&mut line)
-                    .await
-                    .map_err(BridgeError::Io)?;
+                let n = await_io_settling_cancel(
+                    io.reader.read_line(&mut line),
+                    &mut caller_cancel_rx,
+                    &mut cancel_settled,
+                    #[cfg(target_os = "macos")]
+                    &mut run_guard,
+                )
+                .await
+                .map_err(BridgeError::Io)?;
                 if n == 0 {
                     return Err(BridgeError::ProcessExited);
                 }
                 Ok(line)
             }
             .await;
+            #[cfg(target_os = "macos")]
+            if run_guard.is_some()
+                || bindings.lock().is_ok_and(|runs| !runs.is_empty())
+            {
+                let cancelled = *caller_cancel_rx.borrow();
+                if let Ok(ref line) = result {
+                    if let Ok(response) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                        if let Some(mut guard) = run_guard.take() {
+                            let accepted = !cancelled
+                                && hosted_run::confined_run_response_accepted(
+                                    &response,
+                                    &guard.run_id,
+                                );
+                            guard.settle(accepted);
+                        }
+                        retire_terminal_model_run_in(&bindings, &response, observed_epoch);
+                    }
+                }
+            }
             let _ = stop_tx.send(());
             let elapsed_ms = started.elapsed().as_millis() as u64;
             // Includes dispatch-fence wait, write/flush and response read,
@@ -1667,9 +1475,10 @@ impl ProviderBridge {
                 }
             }
             result
-        }.instrument(request_span).with_current_subscriber())
-        .await
-        .map_err(|err| BridgeError::TaskJoin(err.to_string()))?
+        }.instrument(request_span).with_current_subscriber());
+        let result = join.await;
+        cancel_guard.completed = true;
+        result.map_err(|err| BridgeError::TaskJoin(err.to_string()))?
     }
 
     /// Deliver the protocol `Shutdown` request and interpret the response.
@@ -1691,43 +1500,38 @@ impl ProviderBridge {
 
     /// Gracefully shut down the provider.
     ///
-    /// Idempotent: the protocol shutdown is delivered exactly once, on the
-    /// call that observes `Attached` or `Spawned`. Every later call finds
-    /// `ShutDown` and returns immediately. A `Spawned` reap failure leaves
-    /// the state as `Spawned` (not `ShutDown`) so a later call retries it.
+    /// Transitions `Running -> ShuttingDown -> ShutDown` so stopping/reaping
+    /// children and local brokers completes before publishing `ShutDown`.
+    /// Cancelled or failed reap leaves `ShuttingDown(target)` for retry.
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
         #[cfg(unix)]
         self.helper_owner.lock().await.take();
         let mut state_guard = self.child.lock().await;
-        let prior_state = std::mem::replace(&mut *state_guard, ChildState::ShutDown);
-        match prior_state {
-            ChildState::ShutDown => {
-                // Already shut down: state_guard already holds ShutDown
-                // (mem::replace above put it there); this is a no-op.
-                Ok(())
+        match std::mem::replace(&mut *state_guard, ChildState::ShutDown) {
+            ChildState::ShutDown => return Ok(()),
+            ChildState::Running(target) | ChildState::ShuttingDown(target) => {
+                *state_guard = ChildState::ShuttingDown(target);
             }
-            ChildState::Attached => {
-                // Never had a child process: the transport is the only
-                // handle on the provider, so the protocol shutdown must
-                // still be delivered for an attached provider to stop
-                // cleanly.
+        }
+        let result = match &mut *state_guard {
+            ChildState::ShuttingDown(ChildTarget::Attached) => {
                 let result = self.deliver_protocol_shutdown().await;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                self.stop_local_brokers().await;
+                *state_guard = ChildState::ShutDown;
                 tracing::debug!(
-                    from = "Attached",
+                    from = "ShuttingDown",
                     to = "ShutDown",
                     "provider child state transition"
                 );
                 result
             }
-            ChildState::Spawned(mut child) => {
+            ChildState::ShuttingDown(ChildTarget::Spawned(child)) => {
                 let protocol_error = self.deliver_protocol_shutdown().await.err();
+                let mut reaped = false;
                 let result = match tokio::time::timeout(self.shutdown_timeout, child.wait()).await {
                     Ok(Ok(status)) => {
-                        tracing::debug!(
-                            from = "Spawned",
-                            to = "ShutDown",
-                            "provider child state transition"
-                        );
+                        reaped = true;
                         if let Some(error) = protocol_error {
                             Err(error)
                         } else if status.success() {
@@ -1737,59 +1541,78 @@ impl ProviderBridge {
                         }
                     }
                     Ok(Err(error)) => {
-                        match Self::force_child_reap(&mut child, self.shutdown_timeout).await {
+                        match Self::force_child_reap(child, self.shutdown_timeout).await {
                             Ok(()) => {
-                                tracing::debug!(
-                                    from = "Spawned",
-                                    to = "ShutDown",
-                                    "provider child state transition"
-                                );
+                                reaped = true;
                                 Err(protocol_error.unwrap_or(BridgeError::Io(error)))
                             }
-                            Err(reap_error) => {
-                                // Reap failed: leave the child in place so a
-                                // later shutdown() call can retry.
-                                *state_guard = ChildState::Spawned(child);
-                                Err(reap_error)
-                            }
+                            Err(reap_error) => Err(reap_error),
                         }
                     }
-                    Err(_) => match Self::force_child_reap(&mut child, self.shutdown_timeout).await
-                    {
+                    Err(_) => match Self::force_child_reap(child, self.shutdown_timeout).await {
                         Ok(()) => {
-                            tracing::debug!(
-                                from = "Spawned",
-                                to = "ShutDown",
-                                "provider child state transition"
-                            );
+                            reaped = true;
                             Err(protocol_error.unwrap_or(BridgeError::Timeout))
                         }
-                        Err(reap_error) => {
-                            *state_guard = ChildState::Spawned(child);
-                            Err(reap_error)
-                        }
+                        Err(reap_error) => Err(reap_error),
                     },
                 };
-                // A reaped child has no further use for the brokers that served
-                // it. One whose reap failed is still `Spawned` and keeps them for
-                // the retry, exactly as the child itself is kept.
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if matches!(*state_guard, ChildState::ShutDown) {
+                if reaped {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     self.stop_local_brokers().await;
+                    *state_guard = ChildState::ShutDown;
+                    tracing::debug!(
+                        from = "ShuttingDown",
+                        to = "ShutDown",
+                        "provider child state transition"
+                    );
                 }
                 result
             }
-        }
+            _ => Ok(()),
+        };
+        result
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn stop_local_brokers(&self) {
+        struct RemainingBrokerGuard<'a> {
+            brokers: &'a Mutex<BrokerTasks>,
+            current: Option<tokio::task::JoinHandle<()>>,
+        }
+        impl Drop for RemainingBrokerGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(task) = self.current.take() {
+                    if let Ok(mut brokers) = self.brokers.try_lock() {
+                        brokers.0.push(task);
+                    }
+                }
+            }
+        }
+
         self._local_provider_pid.store(0, Ordering::Release);
         self._local_provider_birth.store(0, Ordering::Release);
-        let mut brokers = self._local_brokers.lock().await;
-        for task in brokers.0.drain(..) {
-            task.abort();
-            let _ = task.await;
+        {
+            let brokers = self._local_brokers.lock().await;
+            for task in &brokers.0 {
+                task.abort();
+            }
+        }
+        loop {
+            let task = {
+                let mut brokers = self._local_brokers.lock().await;
+                let Some(task) = brokers.0.pop() else {
+                    break;
+                };
+                task.abort();
+                task
+            };
+            let mut guard = RemainingBrokerGuard {
+                brokers: &self._local_brokers,
+                current: Some(task),
+            };
+            let _ = guard.current.as_mut().expect("broker task present").await;
+            guard.current = None;
         }
         self._local_ipc_dir.lock().await.take();
     }
@@ -2023,7 +1846,9 @@ impl Provider for CapsuleProvider {
 mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
-    use elastos_model_contract::{model_input_hash, RUNTIME_CREATE_BINDING_SCHEMA};
+    use elastos_model_contract::{
+        model_input_hash, model_run_id, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
+    };
     #[cfg(unix)]
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -2095,14 +1920,14 @@ mod tests {
         };
         let request = serde_json::json!({"op":"runs_create","offer_id":binding.offer_id,
             "operation":binding.operation,"input":input,"runtime_binding":binding});
-        let run_id = bridge.record_confined_model_run(&request).unwrap().unwrap();
-        bridge
-            .hosted_run_bindings
-            .lock()
-            .unwrap()
-            .get_mut(&run_id)
-            .unwrap()
-            .dispatched = true;
+        let (run_id, _) = bridge.record_confined_model_run(&request).unwrap().unwrap();
+        {
+            let mut runs = bridge.hosted_run_bindings.lock().unwrap();
+            let run = runs.get_mut(&run_id).unwrap();
+            run.pending_dispatch = run.pending_dispatch.saturating_sub(1);
+            run.dispatched_pending_accept = run.dispatched_pending_accept.saturating_add(1);
+            run.phase = HostedRunPhase::DispatchedPendingAccept;
+        }
         let body = serde_json::json!({"model":"fixture","stream":true,"max_tokens":32,"messages":messages});
         let matches = |effect, body: &serde_json::Value| {
             bridge.confined_model_effect_matches(
@@ -2163,14 +1988,14 @@ mod tests {
         v1["runtime_binding"]["request_id"] = serde_json::json!("request:v1");
         v1["runtime_binding"]["input_hash"] =
             serde_json::json!(model_input_hash(&v1["input"]).unwrap());
-        let v1_id = bridge.record_confined_model_run(&v1).unwrap().unwrap();
+        let (v1_id, _) = bridge.record_confined_model_run(&v1).unwrap().unwrap();
         bridge
             .hosted_run_bindings
             .lock()
             .unwrap()
             .get_mut(&v1_id)
             .unwrap()
-            .dispatched = true;
+            .phase = HostedRunPhase::DispatchedPendingAccept;
         assert!(!bridge.confined_model_effect_matches(
             &binding.offer_id,
             &v1_id,
@@ -2216,17 +2041,20 @@ mod tests {
         assert!(bridge.record_confined_model_run(&wrong).is_err());
         assert!(!bridge.confined_model_run_matches(hosted, &run_id, "request:fixture"));
         assert_eq!(
-            bridge.record_confined_model_run(&request).unwrap(),
+            bridge
+                .record_confined_model_run(&request)
+                .unwrap()
+                .map(|(id, _)| id),
             Some(run_id.clone())
         );
         assert!(!bridge.confined_model_run_matches(hosted, &run_id, "request:fixture"));
-        bridge
-            .hosted_run_bindings
-            .lock()
-            .unwrap()
-            .get_mut(&run_id)
-            .unwrap()
-            .dispatched = true;
+        {
+            let mut runs = bridge.hosted_run_bindings.lock().unwrap();
+            let run = runs.get_mut(&run_id).unwrap();
+            run.pending_dispatch = run.pending_dispatch.saturating_sub(1);
+            run.dispatched_pending_accept = run.dispatched_pending_accept.saturating_add(1);
+            run.phase = HostedRunPhase::DispatchedPendingAccept;
+        }
         let chat = serde_json::json!({
             "model":"fixture/model", "stream":true, "max_tokens":32,
             "messages":[{"role":"user","content":"fixture"}],
@@ -2293,7 +2121,10 @@ mod tests {
             serde_json::json!(model_input_hash(&collision["input"]).unwrap());
         assert!(bridge.record_confined_model_run(&collision).is_err());
         assert_eq!(
-            bridge.record_confined_model_run(&request).unwrap(),
+            bridge
+                .record_confined_model_run(&request)
+                .unwrap()
+                .map(|(id, _)| id),
             Some(run_id.clone())
         );
         bridge.settle_confined_model_run(&run_id, false);
@@ -2327,7 +2158,7 @@ mod tests {
             .unwrap()
             .get_mut(&decision_run_id)
             .unwrap()
-            .dispatched = true;
+            .phase = HostedRunPhase::DispatchedPendingAccept;
         let decision_body = serde_json::json!({
             "model":"fixture/model", "state":{"context":"authorized"},
             "questions":{"q":{"type":"choice","instructions":"choose","criteria":{"yes":"yes"}}},
@@ -2349,9 +2180,13 @@ mod tests {
             "decisions",
             &serde_json::to_vec(&changed_decision).unwrap()
         ));
-        bridge.retire_terminal_model_run(&serde_json::json!({
-            "status":"ok", "data":{"run_id":run_id,"status":"completed"}
-        }));
+        let run_epoch = bridge.hosted_run_bindings.lock().unwrap()[&run_id].epoch;
+        bridge.retire_terminal_model_run(
+            &serde_json::json!({
+                "status":"ok", "data":{"run_id":run_id,"status":"completed"}
+            }),
+            Some(run_epoch),
+        );
         assert!(!bridge.confined_model_run_matches(hosted, &run_id, "request:fixture"));
         bridge._local_provider_pid.store(0, Ordering::Release);
         assert!(!bridge.confined_model_run_matches(hosted, &run_id, "request:fixture"));
@@ -3788,5 +3623,429 @@ mod tests {
         // As CapsuleProvider carries it.
         let carried = ProviderError::Provider(error.to_string());
         assert!(!is_bridge_transport_failure(&carried), "{carried}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cancelled_send_raw_settles_confined_run_immediately() {
+        let (client_read, mut server_write) = tokio::io::duplex(4096);
+        let (server_read, client_write) = tokio::io::duplex(4096);
+        let bridge = Arc::new(ProviderBridge::from_io(
+            tokio::io::BufReader::new(client_read),
+            client_write,
+        ));
+        let pid = std::process::id();
+        let birth = super::super::local_model_broker::process_birth(pid).unwrap();
+        bridge._local_provider_birth.store(birth, Ordering::Release);
+        bridge._local_provider_pid.store(pid, Ordering::Release);
+
+        let hosted = "model:hosted-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let input = serde_json::json!({"schema":"elastos.model.input.text/v1","prompt":"fixture"});
+        let binding = RuntimeCreateBinding {
+            schema: RUNTIME_CREATE_BINDING_SCHEMA.into(),
+            principal_id: "principal:fixture".into(),
+            session_id: "session:fixture".into(),
+            capsule_id: "assistant".into(),
+            grant_id: "grant:fixture".into(),
+            request_id: "request:cancelled-queued".into(),
+            offer_id: hosted.into(),
+            operation: "text.generate".into(),
+            input_hash: model_input_hash(&input).unwrap(),
+        };
+        let queued_run_id = model_run_id(&binding);
+        let queued_request = serde_json::json!({
+            "op":"runs_create", "offer_id":hosted,
+            "operation":"text.generate", "input":input, "runtime_binding":binding,
+        });
+
+        // Case 1: Cancelled while queued behind io.lock() (PendingDispatch).
+        let io_guard = bridge.io.lock().await;
+        {
+            let call = bridge.send_raw(&queued_request);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(15), call)
+                    .await
+                    .is_err()
+            );
+            // Must revoke synchronously inside CallerCancelGuard::drop before yielding!
+            assert!(
+                bridge.hosted_run_bindings.lock().unwrap().is_empty(),
+                "cancelled queued send_raw must settle synchronously on drop"
+            );
+            assert!(!bridge.confined_model_run_matches(
+                hosted,
+                &queued_run_id,
+                "request:cancelled-queued"
+            ));
+        }
+        drop(io_guard);
+
+        // Case 2: Cancelled after write_all while waiting on response (DispatchedPendingAccept).
+        // Settlement MUST happen synchronously on drop while provider has NOT yet replied.
+        let mut inflight_binding = binding.clone();
+        inflight_binding.request_id = "request:cancelled-inflight".into();
+        let inflight_run_id = model_run_id(&inflight_binding);
+        let inflight_request = serde_json::json!({
+            "op":"runs_create", "offer_id":hosted,
+            "operation":"text.generate", "input":input, "runtime_binding":inflight_binding,
+        });
+        let request_seen = Arc::new(tokio::sync::Notify::new());
+        let request_seen_srv = Arc::clone(&request_seen);
+        let release_reply = Arc::new(tokio::sync::Notify::new());
+        let release_reply_srv = Arc::clone(&release_reply);
+        let mut bogus_binding = binding.clone();
+        bogus_binding.request_id = "request:protocol-invalid".into();
+        let bogus_run_id = model_run_id(&bogus_binding);
+        let bogus_request = serde_json::json!({
+            "op":"runs_create", "offer_id":hosted,
+            "operation":"text.generate", "input":input, "runtime_binding":bogus_binding,
+        });
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let mut reader = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            request_seen_srv.notify_waiters();
+            release_reply_srv.notified().await;
+            server_write
+                .write_all(b"{\"status\":\"ok\",\"data\":{\"run_id\":\"ignored\",\"status\":\"running\"}}\n")
+                .await
+                .unwrap();
+            server_write.flush().await.unwrap();
+            // Reply to bogus_request with protocol-invalid payload (missing data/run_id/status).
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            server_write.write_all(b"{}\n").await.unwrap();
+            server_write.flush().await.unwrap();
+        });
+        {
+            let call = bridge.send_raw(&inflight_request);
+            tokio::pin!(call);
+            tokio::select! {
+                _ = request_seen.notified() => {}
+                res = &mut call => panic!("provider should block until released: {res:?}"),
+            }
+            // Drop `call` while provider reply is STILL withheld!
+        }
+        // Assert immediately with zero sleep/yield!
+        assert!(
+            bridge.hosted_run_bindings.lock().unwrap().is_empty(),
+            "cancelled in-flight send_raw must settle synchronously before yielding"
+        );
+        assert!(!bridge.confined_model_run_matches(
+            hosted,
+            &inflight_run_id,
+            "request:cancelled-inflight"
+        ));
+        release_reply.notify_one();
+
+        // Case 3: Protocol-invalid reply (`{}`) must NOT promote binding to Accepted.
+        let reply = bridge.send_raw(&bogus_request).await.unwrap();
+        assert_eq!(reply, serde_json::json!({}));
+        assert!(
+            bridge.hosted_run_bindings.lock().unwrap().is_empty(),
+            "protocol-invalid reply must not accept hosted run binding"
+        );
+        assert!(!bridge.confined_model_run_matches(
+            hosted,
+            &bogus_run_id,
+            "request:protocol-invalid"
+        ));
+        assert!(hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"ok"}),
+            &bogus_run_id
+        ));
+        assert!(!hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"unknown"}),
+            &bogus_run_id
+        ));
+        assert!(!hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"ok","data":{}}),
+            &bogus_run_id
+        ));
+        assert!(!hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"ok","data":{"run_id":"wrong","status":"running"}}),
+            &bogus_run_id
+        ));
+        assert!(!hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"ok","data":{"run_id":bogus_run_id,"status":"completed"}}),
+            &bogus_run_id
+        ));
+        assert!(hosted_run::confined_run_response_accepted(
+            &serde_json::json!({"status":"ok","data":{"run_id":bogus_run_id,"status":"running"}}),
+            &bogus_run_id
+        ));
+        server.await.unwrap();
+
+        // Case 4: Duplicate attempts for the same run_id: cancelling a dispatched attempt
+        // while a second attempt is still queued (PendingDispatch) must revoke authority.
+        let mut dup_binding = binding.clone();
+        dup_binding.request_id = "request:duplicate-attempt".into();
+        let dup_run_id = model_run_id(&dup_binding);
+        let dup_request = serde_json::json!({
+            "op":"runs_create", "offer_id":hosted,
+            "operation":"text.generate", "input":input, "runtime_binding":dup_binding,
+        });
+        assert_eq!(
+            bridge.record_confined_model_run(&dup_request).unwrap(),
+            Some((
+                dup_run_id.clone(),
+                bridge.hosted_run_bindings.lock().unwrap()[&dup_run_id].epoch
+            ))
+        );
+        let dup_epoch = bridge.hosted_run_bindings.lock().unwrap()[&dup_run_id].epoch;
+        let mut guard1 = HostedRunGuard::new(
+            Arc::clone(&bridge.hosted_run_bindings),
+            dup_run_id.clone(),
+            dup_epoch,
+        );
+        assert_eq!(
+            bridge.record_confined_model_run(&dup_request).unwrap(),
+            Some((dup_run_id.clone(), dup_epoch))
+        );
+        let guard2 = HostedRunGuard::new(
+            Arc::clone(&bridge.hosted_run_bindings),
+            dup_run_id.clone(),
+            dup_epoch,
+        );
+        guard1.mark_dispatched();
+        assert!(bridge.confined_model_run_matches(
+            hosted,
+            &dup_run_id,
+            "request:duplicate-attempt"
+        ));
+        guard1.settle(false);
+        assert!(
+            !bridge.confined_model_run_matches(hosted, &dup_run_id, "request:duplicate-attempt"),
+            "cancelling dispatched attempt must revoke authority while queued attempt remains PendingDispatch"
+        );
+        drop(guard2);
+        assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
+
+        // Case 5: Settling a guard before `mark_dispatched()` cannot revive or leak counters.
+        let mut race_binding = binding.clone();
+        race_binding.request_id = "request:settle-before-mark".into();
+        let race_run_id = model_run_id(&race_binding);
+        let race_request = serde_json::json!({
+            "op":"runs_create", "offer_id":hosted,
+            "operation":"text.generate", "input":input, "runtime_binding":race_binding,
+        });
+        let (recorded_id, race_epoch) = bridge
+            .record_confined_model_run(&race_request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded_id, race_run_id);
+        let race_guard = HostedRunGuard::new(
+            Arc::clone(&bridge.hosted_run_bindings),
+            race_run_id.clone(),
+            race_epoch,
+        );
+        let race_token = race_guard.dispatch_token();
+        race_token.settle(false);
+        race_token.mark_dispatched();
+        assert!(
+            bridge.hosted_run_bindings.lock().unwrap().is_empty(),
+            "late mark_dispatched after settle(false) must be a no-op"
+        );
+        drop(race_guard);
+
+        // Case 6: Expiry ABA protection — an old token/guard for an expired entry cannot
+        // settle or mark_dispatched a replacement entry with the same run_id.
+        let mut aba_binding = binding;
+        aba_binding.request_id = "request:aba-epoch".into();
+        let aba_run_id = model_run_id(&aba_binding);
+        let aba_request = serde_json::json!({
+            "op":"runs_create", "offer_id":hosted,
+            "operation":"text.generate", "input":input, "runtime_binding":aba_binding,
+        });
+        let (_, old_epoch) = bridge
+            .record_confined_model_run(&aba_request)
+            .unwrap()
+            .unwrap();
+        let old_guard = HostedRunGuard::new(
+            Arc::clone(&bridge.hosted_run_bindings),
+            aba_run_id.clone(),
+            old_epoch,
+        );
+        let old_token = old_guard.dispatch_token();
+        // Force expiry so re-inserting the exact same run_id allocates a fresh epoch.
+        bridge
+            .hosted_run_bindings
+            .lock()
+            .unwrap()
+            .get_mut(&aba_run_id)
+            .unwrap()
+            .expires_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let (_, new_epoch) = bridge
+            .record_confined_model_run(&aba_request)
+            .unwrap()
+            .unwrap();
+        assert_ne!(old_epoch, new_epoch);
+        let mut new_guard = HostedRunGuard::new(
+            Arc::clone(&bridge.hosted_run_bindings),
+            aba_run_id.clone(),
+            new_epoch,
+        );
+        // Stale token and stale terminal retirements from expired epoch must NOT affect new entry!
+        old_token.mark_dispatched();
+        old_token.settle(true);
+        drop(old_guard);
+        let stale_terminal = serde_json::json!({
+            "status":"ok", "data":{"run_id":aba_run_id,"status":"completed"}
+        });
+        bridge.retire_terminal_model_run(&stale_terminal, Some(old_epoch));
+        bridge.retire_terminal_model_run(&stale_terminal, None);
+        {
+            let runs = bridge.hosted_run_bindings.lock().unwrap();
+            let current = &runs[&aba_run_id];
+            assert_eq!(current.epoch, new_epoch);
+            assert_eq!(current.phase, HostedRunPhase::PendingDispatch);
+            assert_eq!(current.pending_dispatch, 1);
+            assert_eq!(current.dispatched_pending_accept, 0);
+        }
+        new_guard.settle(true);
+        assert!(bridge.confined_model_run_matches(hosted, &aba_run_id, "request:aba-epoch"));
+        bridge.retire_terminal_model_run(&stale_terminal, Some(new_epoch));
+        assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_bridge_shutdown_stays_shutting_down_and_stops_brokers_before_shut_down() {
+        let (client_read, mut server_write) = tokio::io::duplex(4096);
+        let (server_read, client_write) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(client_read), client_write);
+        let (broker_tx, broker_rx) = tokio::sync::oneshot::channel::<()>();
+        let broker_finished = Arc::new(AtomicBool::new(false));
+        let broker_finished_flag = Arc::clone(&broker_finished);
+        bridge
+            ._local_brokers
+            .lock()
+            .await
+            .0
+            .push(tokio::spawn(async move {
+                struct DropMark(Arc<AtomicBool>);
+                impl Drop for DropMark {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _mark = DropMark(broker_finished_flag);
+                let _ = broker_rx.await;
+            }));
+        let _keep_tx = broker_tx;
+
+        // First shutdown attempt is cancelled while waiting on protocol shutdown reply.
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(15), bridge.shutdown()).await;
+        assert!(cancelled.is_err());
+        assert!(matches!(
+            *bridge.child.lock().await,
+            ChildState::ShuttingDown(ChildTarget::Attached)
+        ));
+        assert!(!broker_finished.load(Ordering::Acquire));
+
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let mut reader = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            // Drain both protocol shutdown lines (from cancelled attempt + retry).
+            reader.read_line(&mut line).await.unwrap();
+            server_write
+                .write_all(b"{\"status\":\"ok\"}\n")
+                .await
+                .unwrap();
+            server_write.flush().await.unwrap();
+            line.clear();
+            if reader.read_line(&mut line).await.unwrap() > 0 {
+                server_write
+                    .write_all(b"{\"status\":\"ok\"}\n")
+                    .await
+                    .unwrap();
+                server_write.flush().await.unwrap();
+            }
+        });
+
+        // Retry completes, stops brokers BEFORE publishing ShutDown.
+        bridge.shutdown().await.unwrap();
+        assert!(broker_finished.load(Ordering::Acquire));
+        assert!(matches!(*bridge.child.lock().await, ChildState::ShutDown));
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_broker_stop_retains_remaining_brokers_and_recovers_on_retry() {
+        struct DropCount(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for DropCount {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        let (client_read, mut server_write) = tokio::io::duplex(4096);
+        let (server_read, client_write) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(client_read), client_write);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_task = Arc::clone(&started);
+        let dropped_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d1 = Arc::clone(&dropped_count);
+        let d2 = Arc::clone(&dropped_count);
+        let (_tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+        let (_tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+        let first_broker = tokio::spawn(async move {
+            let _drop = DropCount(d1);
+            let _ = rx1.await;
+        });
+        let second_broker = tokio::spawn(async move {
+            let _drop = DropCount(d2);
+            started_task.notify_waiters();
+            let _ = rx2.await;
+        });
+        {
+            let mut brokers = bridge._local_brokers.lock().await;
+            brokers.0.push(first_broker);
+            brokers.0.push(second_broker);
+        }
+        started.notified().await;
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let mut reader = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 0 {
+                server_write
+                    .write_all(b"{\"status\":\"ok\"}\n")
+                    .await
+                    .unwrap();
+                server_write.flush().await.unwrap();
+                line.clear();
+            }
+        });
+        assert_eq!(bridge._local_brokers.lock().await.0.len(), 2);
+        {
+            let stop_fut = bridge.stop_local_brokers();
+            tokio::pin!(stop_fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                std::future::Future::poll(stop_fut.as_mut(), &mut cx).is_pending(),
+                "stop_local_brokers must yield while awaiting the popped broker task"
+            );
+            assert_eq!(
+                bridge._local_brokers.lock().await.0.len(),
+                1,
+                "one broker handle must be popped into RemainingBrokerGuard before await"
+            );
+        }
+        assert_eq!(
+            bridge._local_brokers.lock().await.0.len(),
+            2,
+            "RemainingBrokerGuard::drop must restore the unfinished broker handle for retry"
+        );
+        bridge.shutdown().await.unwrap();
+        assert_eq!(dropped_count.load(Ordering::Acquire), 2);
+        assert!(bridge._local_brokers.lock().await.0.is_empty());
+        assert!(matches!(*bridge.child.lock().await, ChildState::ShutDown));
+        drop(bridge);
+        server.await.unwrap();
     }
 }
