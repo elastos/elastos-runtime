@@ -396,6 +396,74 @@ pub(super) fn drop_member_copies_for_cid(data_dir: &Path, cid: &str) -> anyhow::
     })
 }
 
+/// A confirmed listing can promote an existing local charge. After prelisting
+/// GC, a fresh admission needs current WCI membership and the exact local pin.
+pub(crate) async fn local_mint_copy_awaits_listing(
+    registry: &ProviderRegistry,
+    data_dir: &Path,
+    share: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
+    content_cid: &str,
+    listing_cid: &str,
+) -> anyhow::Result<bool> {
+    let Some(owner) = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
+    else {
+        return Ok(false);
+    };
+    let Some(pool) =
+        super::minter_copy_pool(data_dir, &owner, share.key_envelope().custody_pool(), share)
+    else {
+        return Ok(false);
+    };
+    let rows = read_member_copies_snapshot(data_dir)?;
+    let bound = |row: &&MemberCopyV1| {
+        row.owner_did == owner && row.pool_fingerprint == pool && row.bytes > 0
+    };
+    if let Some(content) = rows.iter().filter(bound).find(|row| row.cid == content_cid) {
+        return Ok(content.prelisting
+            || !rows
+                .iter()
+                .filter(bound)
+                .any(|row| row.cid == listing_cid && !row.prelisting));
+    }
+    let default = crate::protected_content_config::configured_or_default_custody_pool_address()
+        .and_then(|address| crate::custody_pool_descriptor::parse_pool_address(&address).ok());
+    if share.origin().is_none()
+        || default.as_ref().map(|address| address.pool()) != Some(share.pool())
+    {
+        return Ok(false);
+    }
+    let now = crate::auth::now_ts();
+    let trusted = crate::custody_pool_descriptor::trusted_pool_root(data_dir, share.pool())?
+        .ok_or_else(|| anyhow::anyhow!("local listing has no trusted custody root"))?;
+    let signed = trusted
+        .kept
+        .ok_or_else(|| anyhow::anyhow!("local listing has no current custody descriptor"))?;
+    let descriptor = signed.verify(now)?;
+    descriptor.admits_new_release()?;
+    let epoch = descriptor.epoch_for_provisioning(share.key_envelope(), now)?;
+    let root = crate::protected_content_runtime::custody_root_dir(data_dir, &trusted.root_path);
+    let node = custody_provider::load_node_public_key(&root)
+        .map_err(|_| anyhow::anyhow!("local custody node is unavailable"))?;
+    anyhow::ensure!(
+        crate::host_trust::host_trusted(data_dir)
+            && epoch
+                .signed_epoch()
+                .statement()
+                .nodes()
+                .iter()
+                .any(|member| member.node_public_key() == node)
+            && descriptor
+                .member(node)
+                .is_some_and(|member| member.roles().hold && member.route().peer_did() == owner),
+        "current pool does not authorize the local listing copy"
+    );
+    anyhow::ensure!(
+        crate::carrier::local_cid_pinned(registry, content_cid).await == Some(true),
+        "local custody content pin is unavailable"
+    );
+    Ok(true)
+}
+
 /// Returns `true` when `copy` is an unpromoted prelisting copy whose sidecar TTL elapsed by `now`.
 pub(crate) fn is_expired_prelisting_copy(
     copy: &MemberCopyV1,
