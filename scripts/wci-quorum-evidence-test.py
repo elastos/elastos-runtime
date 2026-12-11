@@ -1,4 +1,5 @@
 """Regression tests for the installed proof's evidence reader."""
+import base64
 import concurrent.futures
 import hashlib
 import json
@@ -6,10 +7,12 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from wci_quorum_evidence import (
     COPY, DRIVERS, JOURNAL_DOMAIN, MISSING, SHARE_DOMAIN, bound_fixture_inputs, file_hash,
-    find_share, fingerprint, full_pool_proof, journal_proof, verified_member_copies, wait_before_wallet,
+    failover_read, find_share, fingerprint, fresh_playback, full_pool_proof, held_copy, journal_proof, local_pins,
+    manifest_settings_hash, recipient_slot, retained_delivery, verified_member_copies, wait_before_wallet,
 )
 
 
@@ -47,10 +50,10 @@ class EvidenceTest(unittest.TestCase):
                                            bytes.fromhex(fingerprint(ack)), bytes.fromhex(fingerprint(binding)))
             slot = digest(record + b'slot')
             header = (b'epc-ns02' + key*32 + slot + bytes(8) + len(record).to_bytes(4, 'big')
-                      + bytes(4+32+4))
+                      + (1).to_bytes(4, 'big') + bytes(32) + (1).to_bytes(4, 'big'))
             store = self.root / role / 'node-shares'
             store.mkdir(parents=True)
-            (store / slot.hex()).write_bytes(header + record + digest(SHARE_DOMAIN + header + record))
+            (store / slot.hex()).write_bytes(header + record + b'sp' + digest(SHARE_DOMAIN + header + record + b'sp'))
             path = self.root / role / 'protected-content/custody-member-copies.json'
             path.parent.mkdir()
             path.write_text(json.dumps({'schema':'elastos.protected-content.custody-member-copies/v1',
@@ -134,7 +137,7 @@ class EvidenceTest(unittest.TestCase):
 
     def test_records_for_unrelated_item_do_not_prove_repair(self):
         proof = journal_proof(self.raw_journal(), self.mint.hex())
-        self.assertIsNone(find_share(self.root/'custody-b', proof['missing'], handoff=True))
+        self.assertIsNone(find_share(self.root/'custody-b', proof['missing'], deliveries={}))
 
     def test_wallet_already_requested(self):
         (self.root / self.mint.hex()).write_bytes(self.raw_journal())
@@ -146,6 +149,155 @@ class EvidenceTest(unittest.TestCase):
         (self.root / self.mint.hex()).write_bytes(self.raw_journal())
         mint, _ = wait_before_wallet(self.root, set(), set, set(), concurrent.futures.Future(), 1)
         self.assertEqual(mint, self.mint.hex())
+
+
+class RecipientTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.holder = b'B' * 32
+        self.key = b'C' * 32
+        self.issuer = b'I' * 32
+        self.op = b'O' * 32
+        self.kid = '0x' + 'ef' * 16
+        self.pool = 'sha256:' + '23' * 32
+        self.cid = 'b' + 'a' * 58
+        self.listing = 'b' + 'b' * 58
+        self.mint = b'signed mint share'
+        self.state = self.root / 'protected-content'
+        self.state.mkdir()
+        self.write_json('custody-served-pools.json', {'entries':{self.pool:{
+            'consent': {'term_days':5}, 'served_pool':{'fingerprint_full':self.pool},
+            'root_path':'pools/' + '12' * 32}}})
+        self.slot = recipient_slot(self.root, self.pool, self.issuer, self.kid, self.key.hex())
+        self.slot.parent.mkdir(parents=True)
+        self.record = self.contract('custody-node-provisioning-record',
+                                    self.frame(b'envelope') + self.frame(b'manifest') +
+                                    self.key + self.frame(b'sealed for C'))
+        self.missing = dict(key=self.key.hex(), operation=self.op.hex(), size=len(self.record),
+                            record=digest(self.record).hex())
+        self.identity = self.contract('custody-node-provisioning-record-identity',
+                                      digest(self.record) + len(self.record).to_bytes(4, 'big'))
+        self.set_ticket(self.op)
+
+    def write_json(self, name, row):
+        (self.state / name).write_text(json.dumps(row))
+
+    @staticmethod
+    def frame(value):
+        return len(value).to_bytes(2, 'big') + value
+
+    @staticmethod
+    def contract(name, data):
+        return b'elastos.protected-content.' + name.encode() + b'/v1\0' + data
+
+    def signed(self, name, data):
+        statement = self.contract(name + '-statement', data)
+        signature = digest(self.issuer + statement) * 2
+        return statement, self.contract(name, self.frame(statement) + self.frame(signature))
+
+    def set_ticket(self, operation):
+        op = self.contract('runtime-custody-provisioning-id', operation)
+        self.statement, self.original = self.signed('runtime-custody-provisioning',
+            self.issuer + self.frame(self.identity) + self.frame(op) + bytes(16))
+        _, self.ticket = self.signed('pool-mint-handoff',
+            self.frame(self.mint) + self.frame(self.record) + self.frame(self.original) + self.holder + bytes(16))
+        self.write_json('custody-mint-handoffs.json', {self.op.hex():{
+            'delivered': False, 'cid':self.cid, 'handoff':base64.b64encode(self.ticket).decode()}})
+
+    def deliveries(self):
+        def verify(key, message, signature):
+            self.assertEqual(digest(key + message) * 2, signature)
+        return dict([retained_delivery(self.root, self.cid, self.missing, digest(self.holder).hex(),
+                                       digest(self.mint).hex(), self.issuer, verify)])
+
+    def share(self, original, ticket):
+        size = len(self.record).to_bytes(4, 'big')
+        slot = bytes.fromhex(self.slot.name)
+        when = (50).to_bytes(8, 'big')
+        receipt = digest(b'elastos/protected-content/node-share-store/receipt/v1' + slot +
+                         digest(self.record) + size + self.op + digest(self.statement) + self.key + when)
+        header = (b'epc-ns04' + self.key + slot + when + size + len(original).to_bytes(4, 'big') +
+                  receipt + len(ticket).to_bytes(4, 'big'))
+        payload = header + self.record + original + ticket
+        self.slot.write_bytes(payload + digest(SHARE_DOMAIN + payload))
+
+    def test_exact_delivery_in_served_slot(self):
+        self.share(self.original, self.ticket)
+        self.assertEqual(find_share(self.root, self.missing, self.deliveries(), self.slot), file_hash(self.slot))
+        self.slot.rename(self.root / self.slot.name)
+        self.assertIsNone(find_share(self.root, self.missing, self.deliveries(), self.slot))
+
+    def test_missing_or_substituted_authority(self):
+        for original, ticket in [(b'', b''), (self.original, b'another ticket'), (b'other', self.ticket)]:
+            with self.subTest(lengths=(len(original), len(ticket))), self.assertRaises(AssertionError):
+                self.share(original, ticket)
+                find_share(self.root, self.missing, self.deliveries(), self.slot)
+
+    def test_operation_inside_signed_ticket(self):
+        self.set_ticket(b'X' * 32)
+        with self.assertRaises(AssertionError):
+            self.deliveries()
+
+    def test_bound_local_pins(self):
+        cids = [self.listing, self.cid]
+        for cid in cids:
+            self.write_json('custody-member-copies.json', {
+                'schema':'elastos.protected-content.custody-member-copies/v1',
+                'copies':[{'cid':cid, 'owner_did':'creator', 'pool_fingerprint':self.pool, 'bytes':13}]})
+            self.assertTrue(held_copy(self.root, cid, 'creator', self.pool))
+            self.assertFalse(held_copy(self.root, cid, 'another-creator', self.pool))
+        repo = self.root / 'ipfs-repo'
+        repo.mkdir()
+        (repo/'config').write_text(json.dumps({'Identity':{'PeerID':'member-c'}}))
+        (self.root/'ipfs-coords.json').write_text(json.dumps({'offline':True, 'api_port':12345}))
+        pins = {cid:{'Type':'recursive'} for cid in cids}
+        for peer, listing, content, expected in [
+            ('member-c', self.listing, self.cid, True), ('member-b', self.listing, self.cid, False),
+            ('member-c', self.cid, self.cid, False), ('member-c', self.listing, None, False)]:
+            with self.subTest(peer=peer, listing=listing, content=content), patch('http.client.HTTPConnection') as http:
+                connection = http.return_value
+                response = connection.getresponse.return_value
+                response.status = 200
+                response.read.side_effect = [wire({'ID':peer}), wire({'Keys':{listing:pins[listing]}}),
+                                             wire({'Keys':{content:pins[content]} if content else {}})]
+                self.assertEqual(local_pins(self.root, cids), expected)
+                if expected:
+                    self.assertEqual([call.args for call in connection.request.call_args_list], [
+                        ('POST','/api/v0/id'), *[('POST','/api/v0/pin/ls?arg='+cid+'&type=recursive&offline=true')
+                                                for cid in cids]])
+
+    def test_playback_requires_new_open_and_read(self):
+        play = dict(same_mint='mint', viewer_handle_sha256='ab'*32, presented_frames=4, successful_reads=1,
+                    open_requested_at=101, first_read_requested_at=102)
+        fresh_playback(play, 'mint', 100)
+        for fields in [dict(open_requested_at=99), dict(first_read_requested_at=98), dict(same_mint='other')]:
+            with self.subTest(fields=fields), self.assertRaises(AssertionError):
+                fresh_playback({**play, **fields}, 'mint', 100)
+
+    def test_failover_requires_post_shutdown_read_beyond_old_buffer(self):
+        scope = dict(same_mint='mint', viewer_handle_sha256='handle')
+        before = dict(**scope, old_buffer_end=7.0, prior_max_segment=2, presented_frames=22)
+        part = dict(app='elacity-player', mint_id='mint', viewer_handle_sha256='handle',
+                    session_matches_request=True, read_bytes=50, requested_at=103, status=200, segment_index=3)
+        result = dict(**scope, after=dict(time=7.5, presented_frames=101, error=0), fresh_successful_reads=[part])
+        self.assertEqual(failover_read(before, result, 'mint', 'handle', 102), part)
+        for fields in [dict(requested_at=100), dict(segment_index=2), dict(viewer_handle_sha256='other')]:
+            with self.subTest(fields=fields), self.assertRaises(AssertionError):
+                failover_read(before, {**result, 'fresh_successful_reads':[{**part, **fields}]}, 'mint', 'handle', 102)
+        with self.assertRaises(AssertionError):
+            failover_read(before, {**result, 'after':dict(time=7.0, presented_frames=101, error=0)}, 'mint', 'handle', 102)
+
+    def test_manifest_defaults_and_integrity(self):
+        def manifest(runtime, platform):
+            return wire({'external':{'provider':{'provider_runtime':runtime, 'platforms':{'host':platform}}}})
+        staged = manifest_settings_hash(manifest({}, {'checksum':'abc', 'size':None}))
+        observed = manifest_settings_hash(manifest({'runtime_only':False}, {'checksum':'abc'}))
+        self.assertEqual(observed, staged)
+        for runtime, platform in [({'runtime_only':True}, {'checksum':'abc'}), ({}, {'checksum':'xyz'}),
+                                  ({}, {'checksum':'abc', 'unknown':None})]:
+            self.assertNotEqual(manifest_settings_hash(manifest(runtime, platform)), staged)
 
 
 class ProvenanceTest(unittest.TestCase):

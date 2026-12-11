@@ -7,6 +7,9 @@ The fixture owns the ephemeral fork, browser and Home processes. Stage each scen
 in its own directory. The portable result is wci-quorum-proof.json. The staging
 receipt or --fixture-inputs supplies fixture_files_sha256 (relative driver names),
 media_sha256 (video and pdf), and fixture_tools (tool name to path and sha256).
+The viewer driver must report the open and first read request times for each
+playback, and support sampleFailover phases "before" and "after" so that the
+owner shutdown occurs between its buffer sample and its subsequent reads.
 """
 import argparse
 import concurrent.futures
@@ -22,7 +25,8 @@ import sys
 import time
 
 from wci_quorum_evidence import (
-    HEX_ID, bound_fixture_inputs, file_hash, find_share, held_copy,
+    HEX_ID, bound_fixture_inputs, failover_read, file_hash, find_share, fresh_playback, held_copy, local_pins,
+    manifest_settings_hash, recipient_slot, retained_delivery,
     verified_member_copies, wait_before_wallet,
 )
 
@@ -94,7 +98,7 @@ def run(args):
     pair = ROLES[:3] if full_pool else ROLES[:2]
     media = {'video':args.video, 'pdf':args.pdf}
 
-    def provenance():
+    def provenance(final_manifests=None):
         assert git('rev-parse', 'HEAD') == args.sha and not git('status', '--porcelain')
         repo = Path(__file__).resolve().parents[1]
         checked_inputs = {}
@@ -118,6 +122,7 @@ def run(args):
         assert {'elastos', 'custody-provider', 'ipfs-provider', 'kubo'} <= binaries.keys()
         assert all(re.fullmatch('[a-zA-Z0-9_-]+', name) for name in binaries)
         installed_tools = {}
+        settings = set()
         for role in ROLES:
             root = data(role).resolve()
             assert root.is_relative_to(args.scratch.resolve())
@@ -125,10 +130,17 @@ def run(args):
             if (root / 'tools').is_dir():
                 installed_tools[role] = tree_digest(root / 'tools')
             assert tree_digest(root / 'capsules') == receipt['capsules_tree_sha256']
-            assert digest(root / 'components.json') == receipt['components_sha256']
+            manifest = (root / 'components.json').read_bytes()
+            raw_hash = hashlib.sha256(manifest).hexdigest()
+            if final_manifests is None:
+                assert raw_hash == receipt['components_sha256']
+            else:
+                final_manifests[role] = raw_hash
+            settings.add(manifest_settings_hash(manifest))
             assert all(digest(root / 'bin' / name) == sha for name, sha in binaries.items())
         assert len(set(installed_tools.values())) <= 1 and len(installed_tools) in (0, 6)
-        return dict(**fixtures, source_inputs_sha256=checked_inputs, binaries_sha256=binaries,
+        assert len(settings) == 1
+        return dict(**fixtures, components_settings_sha256=settings.pop(), source_inputs_sha256=checked_inputs, binaries_sha256=binaries,
                     installed_tools_sha256=installed_tools,
                     components_sha256=receipt['components_sha256'], capsules_sha256=receipt['capsules_tree_sha256'])
 
@@ -204,6 +216,8 @@ def run(args):
 
             enrolled = wait_for(enrollment, 'Pool enrollment incomplete')
             checkpoint('enrolled', dict(descriptor_sha256=enrolled['owner_descriptor_sha256'], members=ROLES[:3]))
+            notices = data('custody-a') / 'protected-content/custody-pool-notices.json'
+            pool_fingerprint = json.loads(notices.read_bytes())['fingerprint_full']
             if not full_pool:
                 homes.stop('custody-c')
             active(homes.gateways, pair)
@@ -262,6 +276,14 @@ def run(args):
                 signed['listing_binding'] = confirm_mint_event(listing, minted, wallets[creator])
                 copies = verified_member_copies(proof, data, listing['content_cid'], creator,
                                                 homes.dids, signature)
+                deliveries = {}
+                if not full_pool:
+                    for role in pair:
+                        ticket, provision = retained_delivery(
+                            data(role), listing['content_cid'], proof['missing'], copies[role]['node_sha256'],
+                            signed['signed_v2_record_sha256'], key, namespace['verify_ed25519'])
+                        deliveries[ticket] = provision
+                    assert len(deliveries) == len(pair)
                 private['checks'][kind + '_mint'] = signed
                 handoff.write_text(json.dumps(private))
                 checkpoint(kind + '_mint', dict(mint_id=mint, creator_role=creator,
@@ -278,28 +300,47 @@ def run(args):
                 purchase = tx_for(tx, wallets['buyer'], start, channel, listing)
                 checkpoint(kind + '_purchase', dict(mint_id=mint, transaction=purchase[0]['hash']))
                 assets[kind] = dict(mint=mint, title=title, link=link, kid=signed['content_access_id'],
-                                    listing=listing, proof=proof)
+                                    listing=listing, proof=proof, deliveries=deliveries)
 
             def open_item(kind, refusal=False):
                 item = assets[kind]
                 before = call('counts', 'buyer')
+                started_ms = time.time_ns() // 1_000_000
                 call('libraryOpen', 'buyer', filename=item['title'], category=kind)
                 fields = dict(mint=item['mint'], kid=item['kid'], buyer=wallets['buyer'],
-                              afterOpen=before['openResponseCount'], afterReads=before['reads'])
+                              afterOpen=before['openResponseCount'], afterReads=before['reads'], openStartedAt=started_ms)
                 if kind == 'document':
                     return call('reader', 'buyer', **fields)
-                return call('inspectPlayer', 'buyer', expect='refusal' if refusal else 'playing', **fields)
+                play = call('inspectPlayer', 'buyer', expect='refusal' if refusal else 'playing', **fields)
+                if not refusal:
+                    fresh_playback(play, item['mint'], started_ms)
+                return play
 
             # Exclude all transactions, including unsuccessful or unrelated ones,
             # throughout Creator shutdown, reconnect, subsequent reads and denials.
             height = int(rpc(tx, 'eth_blockNumber'), 16)
-            if creator == 'creator' or full_pool:
+            if creator == 'creator':
                 homes.stop(creator)
             play = open_item('video')
             assert play['presented_frames'] > 2 and play['successful_reads'] > 0
             checkpoint('initial_playback', dict(creator_online=creator in homes.gateways,
                        presented_frames=play['presented_frames'], reads=play['successful_reads'],
                        viewer_sha256=play['viewer_handle_sha256']))
+            if full_pool:
+                video = assets['video']
+                scope = dict(mint=video['mint'], handle=play['viewer_handle_sha256'])
+                before = call('sampleFailover', 'buyer', phase='before', **scope)
+                homes.stop(creator)
+                stopped_ms = time.time_ns() // 1_000_000
+                assert homes.receipt['shutdown'][creator]['gateway_stopped']
+                active(homes.gateways, ['custody-b', 'custody-c'])
+                after = call('sampleFailover', 'buyer', phase='after', before=before, stoppedAt=stopped_ms, **scope)
+                read = failover_read(before, after, video['mint'], scope['handle'], stopped_ms)
+                checkpoint('active_buyer_failover', dict(
+                    viewer_sha256=scope['handle'], mint=scope['mint'], old_buffer_end=before['old_buffer_end'],
+                    playback_time=after['after']['time'], presented_frames=after['after']['presented_frames'],
+                    prior_max_segment=before['prior_max_segment'], new_segment=read['segment_index'],
+                    stopped_at=stopped_ms, read_requested_at=read['requested_at'], read_bytes=read['read_bytes']))
             call('closeViewer', 'buyer')
             if creator in homes.gateways:
                 homes.stop(creator)
@@ -313,14 +354,20 @@ def run(args):
                 repaired = {}
                 for kind, item in assets.items():
                     cid = item['listing']['content_cid']
+                    cids = [item['listing']['listing_cid'], cid]
+                    recipient = data('custody-c')
                     missing = item['proof']['missing']
+                    slot = recipient_slot(recipient, pool_fingerprint, key, item['kid'], missing['key'])
 
                     def catchup():
-                        share = find_share(data('custody-c'), missing, handoff=True)
-                        return share if share and held_copy(data('custody-c'), cid) else None
+                        share = find_share(recipient, missing, item['deliveries'], slot)
+                        if share and all(held_copy(recipient, c, homes.dids[creator], pool_fingerprint) for c in cids):
+                            return share if local_pins(recipient, cids) else None
+                        return None
 
-                    repaired[kind] = dict(share_sha256=wait_for(catchup, 'Missing recipient share or copy', 180),
-                                          content_cid=cid, mint=item['mint'])
+                    repaired[kind] = dict(share_sha256=wait_for(catchup, 'Missing recipient delivery or local pins', 180),
+                                          member='custody-c', listing_cid=cids[0], content_cid=cid,
+                                          verified_recursive_pins=cids, mint=item['mint'])
                 checkpoint('recipient_catchup', repaired)
             if 'custody-a' in homes.gateways:
                 homes.stop('custody-a')
@@ -328,7 +375,8 @@ def run(args):
             fresh = open_item('video')
             assert fresh['viewer_handle_sha256'] != play['viewer_handle_sha256'] and fresh['successful_reads'] > 0
             checkpoint('fresh_buyer_playback', dict(viewer_sha256=fresh['viewer_handle_sha256'],
-                       reads=fresh['successful_reads'], presented_frames=fresh['presented_frames']))
+                       reads=fresh['successful_reads'], presented_frames=fresh['presented_frames'],
+                       open_requested_at=fresh['open_requested_at'], first_read_requested_at=fresh['first_read_requested_at']))
             call('closeViewer', 'buyer')
             pdf = open_item('document')
             assert pdf['verified_document_bytes'] > 0 and pdf['page1']['raster_sha256'] != pdf['page2']['raster_sha256']
@@ -349,7 +397,9 @@ def run(args):
             outstanding = rpc(tx, 'txpool_status')
             assert all(int(outstanding[k], 16) == 0 for k in ('pending', 'queued'))
             checkpoint('transaction_free_catchup', dict(first_height=height, final_height=last))
-    assert provenance() == baseline, 'Trial inputs changed during execution'
+    final_manifests = {}
+    assert provenance(final_manifests) == baseline, 'Trial inputs or installed settings changed during execution'
+    report['final_components_sha256'] = final_manifests
     report['passed'] = True
     path.write_text(json.dumps(report, indent=2) + '\n')
 

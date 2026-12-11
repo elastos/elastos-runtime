@@ -1,5 +1,8 @@
 """Read the installed Runtime's v8 quorum journal and check the three Home stores."""
+import base64
+import contextlib
 import hashlib
+import http.client
 import io
 import json
 import re
@@ -61,35 +64,175 @@ def wait_before_wallet(journal, prior, approval_ids, original_wallet, publish, t
     raise TimeoutError('No pre-Wallet two-holder quorum journal observed')
 
 
-def find_share(data_dir, expected, handoff=False):
-    for path in data_dir.rglob('node-shares/*'):
+def contract(raw, name):
+    domain = b'elastos.protected-content.' + name.encode() + b'/v1\0'
+    assert raw.startswith(domain), 'Unexpected custody contract'
+    return raw[len(domain):]
+
+
+def nested(raw):
+    size = int.from_bytes(raw[:2], 'big')
+    assert size and len(raw) >= size + 2, 'Incomplete nested custody contract'
+    return raw[2:2 + size], raw[2 + size:]
+
+
+def signed_contract(raw, name, issuer, verify):
+    statement, rest = nested(contract(raw, name))
+    signature, rest = nested(rest)
+    assert len(signature) == 64 and not rest
+    verify(issuer, statement, signature)
+    return contract(statement, name + '-statement')
+
+
+def retained_delivery(data_dir, cid, missing, holder_hash, signed_mint_hash, issuer, verify):
+    """Read the exact signed ticket from its original holder while the recipient is offline."""
+    path = data_dir / 'protected-content/custody-mint-handoffs.json'
+    pending = json.loads(path.read_bytes())[missing['operation']]
+    assert pending['cid'] == cid and pending['delivered'] is False
+    ticket = base64.b64decode(pending['handoff'], validate=True)
+    fields = signed_contract(ticket, 'pool-mint-handoff', issuer, verify)
+    mint, fields = nested(fields)
+    record, fields = nested(fields)
+    provision, fields = nested(fields)
+    assert len(fields) == 48 and hashlib.sha256(fields[:32]).hexdigest() == holder_hash
+    assert hashlib.sha256(mint).hexdigest() == signed_mint_hash
+    assert len(record) == missing['size'] and hashlib.sha256(record).hexdigest() == missing['record']
+    fields = signed_contract(provision, 'runtime-custody-provisioning', issuer, verify)
+    assert fields[:32] == issuer
+    identity, fields = nested(fields[32:])
+    operation, times = nested(fields)
+    assert len(times) == 16
+    assert contract(identity, 'custody-node-provisioning-record-identity') == (
+        bytes.fromhex(missing['record']) + missing['size'].to_bytes(4, 'big'))
+    assert contract(operation, 'runtime-custody-provisioning-id').hex() == missing['operation']
+    _, fields = nested(contract(record, 'custody-node-provisioning-record'))
+    _, fields = nested(fields)
+    assert fields[:32].hex() == missing['key']
+    return hashlib.sha256(ticket).hexdigest(), hashlib.sha256(provision).hexdigest()
+
+
+def recipient_slot(data_dir, pool, issuer, kid, key):
+    pools = data_dir / 'protected-content/custody-served-pools.json'
+    entry = json.loads(pools.read_bytes())['entries'][pool]
+    assert entry['consent'] and entry['served_pool']['fingerprint_full'] == pool
+    root = entry['root_path']
+    assert re.fullmatch(r'inactive|pools/[0-9a-f]{64}', root)
+    assert re.fullmatch(r'0x[0-9a-f]{32}', kid) and HEX_ID.fullmatch(key)
+    slot = hashlib.sha256(b'elastos/protected-content/node-share-store/pool-slot/v1' +
+                          issuer + bytes.fromhex(kid[2:]) + bytes.fromhex(key)).hexdigest()
+    return data_dir / 'protected-content/custody-provider' / root / 'data/node-shares' / slot
+
+
+def find_share(data_dir, expected, deliveries=None, slot=None):
+    paths = (slot,) if slot is not None else data_dir.rglob('node-shares/*')
+    for path in paths:
         if not HEX_ID.fullmatch(path.name) or not path.is_file():
             continue
         raw = path.read_bytes()
-        if raw[:8] not in (b'epc-ns01', b'epc-ns02', b'epc-ns04'):
+        magic = raw[:8]
+        if magic not in (b'epc-ns01', b'epc-ns02', b'epc-ns03', b'epc-ns04'):
             continue
-        if raw[8:40].hex() != expected['key']:
+        if raw[8:40].hex() != expected['key'] or (deliveries is not None and magic != b'epc-ns04'):
             continue
-        if handoff and raw[:8] != b'epc-ns04':
-            continue
-        offset = 120 if raw[:8] == b'epc-ns01' else 124
+        offset = 120 if magic == b'epc-ns01' else 124
         size = int.from_bytes(raw[80:84], 'big')
         record = raw[offset:offset + size]
         if size != expected['size'] or hashlib.sha256(record).hexdigest() != expected['record']:
             continue
+        signed_len = int.from_bytes(raw[84:88], 'big')
+        proof_len = int.from_bytes(raw[120:offset], 'big')
+        assert size <= 1 << 20 and 0 < signed_len <= 8192
+        if offset == 124:
+            assert 0 < proof_len <= (8192 if magic == b'epc-ns02' else 65536)
+        assert len(raw) == offset + size + signed_len + proof_len + 32
         assert raw[40:72].hex() == path.name
         assert hashlib.sha256(SHARE_DOMAIN + raw[:-32]).digest() == raw[-32:]
+        if deliveries is not None:
+            start = offset + size
+            original = raw[start:start + signed_len]
+            ticket = raw[start + signed_len:-32]
+            assert deliveries.get(hashlib.sha256(ticket).hexdigest()) == hashlib.sha256(original).hexdigest(), (
+                'Recipient store differs from the original signed delivery')
+            statement, _ = nested(contract(original, 'runtime-custody-provisioning'))
+            summary = (raw[40:72] + bytes.fromhex(expected['record']) + raw[80:84] +
+                       bytes.fromhex(expected['operation']) + hashlib.sha256(statement).digest() +
+                       raw[8:40] + raw[72:80])
+            assert hashlib.sha256(b'elastos/protected-content/node-share-store/receipt/v1' + summary).digest() == raw[88:120]
         return hashlib.sha256(raw).hexdigest()
     return None
 
 
-def held_copy(data_dir, cid):
+def held_copy(data_dir, cid, owner=None, pool=None):
     path = data_dir / 'protected-content/custody-member-copies.json'
     if not path.is_file():
         return False
     rows = json.loads(path.read_bytes())
     assert rows['schema'] == 'elastos.protected-content.custody-member-copies/v1'
-    return any(row['cid'] == cid and row['bytes'] > 0 for row in rows['copies'])
+    return any(row['cid'] == cid and row['bytes'] > 0 and (owner is None or
+               (row['owner_did'] == owner and row['pool_fingerprint'] == pool and
+                not row.get('prelisting', False))) for row in rows['copies'])
+
+
+def local_pins(data_dir, cids):
+    """Match this Home's private Kubo identity and each exact recursive pin, offline."""
+    coords = data_dir / 'ipfs-coords.json'
+    if not coords.is_file():
+        return False
+    state = json.loads(coords.read_bytes())
+    assert state['offline'] is True and 0 < state['api_port'] < 65536
+    peer = json.loads((data_dir / 'ipfs-repo/config').read_bytes())['Identity']['PeerID']
+    assert peer
+
+    def post(method):
+        with contextlib.closing(http.client.HTTPConnection('127.0.0.1', state['api_port'], timeout=3)) as client:
+            client.request('POST', '/api/v0/' + method)
+            response = client.getresponse()
+            return json.loads(response.read()) if response.status == 200 else {}
+
+    try:
+        if post('id').get('ID') != peer:
+            return False
+        for cid in cids:
+            assert re.fullmatch(r'b[a-z2-7]{30,109}|Qm[1-9A-HJ-NP-Za-km-z]{44}', cid)
+            pins = post('pin/ls?arg=' + cid + '&type=recursive&offline=true').get('Keys', {})
+            if set(pins) != {cid} or pins[cid].get('Type') != 'recursive':
+                return False
+    except (OSError, http.client.HTTPException):
+        return False
+    return True
+
+
+def fresh_playback(play, mint, started_ms):
+    assert play['same_mint'] == mint and HEX_ID.fullmatch(play['viewer_handle_sha256'])
+    assert started_ms <= play['open_requested_at'] <= play['first_read_requested_at']
+    assert play['presented_frames'] > 2 and play['successful_reads'] > 0
+
+
+def failover_read(before, result, mint, handle, stopped_ms):
+    assert before['same_mint'] == result['same_mint'] == mint
+    assert before['viewer_handle_sha256'] == result['viewer_handle_sha256'] == handle
+    assert result['after']['time'] > before['old_buffer_end'] and not result['after']['error']
+    assert result['after']['presented_frames'] > before['presented_frames'] > 2
+    matches = [row for row in result['fresh_successful_reads']
+               if row['requested_at'] >= stopped_ms and row['app'] == 'elacity-player'
+               and row['mint_id'] == mint and row['viewer_handle_sha256'] == handle
+               and row['session_matches_request'] and row['read_bytes'] > 0 and 200 <= row['status'] < 300
+               and row['segment_index'] > before['prior_max_segment']]
+    assert matches, 'No same-session segment read beyond the pre-shutdown buffer'
+    return min(matches, key=lambda row: row['requested_at'])
+
+
+def manifest_settings_hash(raw):
+    manifest = json.loads(raw)
+    for component in manifest['external'].values():
+        provider = component.get('provider_runtime')
+        if isinstance(provider, dict):
+            provider.setdefault('runtime_only', False)
+        for platform in component['platforms'].values():
+            for name in ('cid', 'checksum', 'url', 'release_path', 'size'):
+                if platform.get(name) is None:
+                    platform.pop(name, None)
+    return fingerprint(manifest)
 
 
 def fingerprint(value):
