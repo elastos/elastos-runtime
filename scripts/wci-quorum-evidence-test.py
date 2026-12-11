@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from wci_quorum_evidence import (
-    COPY, DRIVERS, JOURNAL_DOMAIN, MISSING, SHARE_DOMAIN, bound_fixture_inputs, file_hash,
+    COPY, DRIVERS, JOURNAL_DOMAIN, MISSING, SHARE_DOMAIN, bound_fixture_inputs, check_mint_pool, enrolled_pool, file_hash,
     failover_read, find_share, fingerprint, fresh_playback, full_pool_proof, held_copy, journal_proof, local_pins,
     manifest_settings_hash, recipient_slot, retained_delivery, verified_member_copies, wait_before_wallet,
 )
@@ -60,7 +60,7 @@ class EvidenceTest(unittest.TestCase):
             path.parent.mkdir()
             path.write_text(json.dumps({'schema':'elastos.protected-content.custody-member-copies/v1',
                                         'copies':[{'cid':self.cid, 'bytes':32, 'owner_did':self.dids['custody-a'],
-                                                   'pool_fingerprint':self.pool, 'prelisting':True}]}))
+                                                   'pool_fingerprint':self.pool, 'prelisting':False}]}))
 
     def sign(self, role, payload):
         return dict(payload=payload, signer_did=self.dids[role], signature=fingerprint(payload))
@@ -128,6 +128,7 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(set(copies), set(self.shards))
         self.assertEqual(copies['custody-a']['copy_kind'], 'custody_member')
         self.assertEqual(copies['custody-a']['charged_bytes'], 32)
+        self.assertTrue(copies['custody-a']['promoted'])
         self.assertNotEqual(copies['custody-a']['member_receipt_sha256'], copies['custody-a']['receipt_sha256'])
 
     def test_full_owner_publisher_pin_alone(self):
@@ -135,11 +136,18 @@ class EvidenceTest(unittest.TestCase):
         ledger = json.loads(path.read_bytes())
         row = ledger['copies'][0]
         with patch('wci_quorum_evidence.local_pins', return_value=True):
-            for fields in [None, {'pool_fingerprint':'other'}, {'owner_did':'other'}, {'cid':'other'}, {'bytes':0}]:
+            for fields in [None, {'pool_fingerprint':'other'}, {'owner_did':'other'}, {'cid':'other'}, {'bytes':0}, {'prelisting':True}]:
                 with self.subTest(fields=fields), self.assertRaisesRegex(AssertionError, 'charged owner copy'):
                     ledger['copies'] = [] if fields is None else [{**row, **fields}]
                     path.write_text(json.dumps(ledger))
                     self.full_holders()
+
+    def test_full_owner_rejects_remaining_expiry(self):
+        expiry = self.root/'custody-a/protected-content/custody-prelisting-expiries.json'
+        expiry.write_text(json.dumps({'schema':'elastos.protected-content.custody-prelisting-expiries/v1',
+                                      'entries':{self.pool:{self.cid:456}}}))
+        with patch('wci_quorum_evidence.local_pins', return_value=True), self.assertRaisesRegex(AssertionError, 'promoted'):
+            self.full_holders()
 
     def test_full_owner_requires_current_single_copy_receipt_and_live_pin(self):
         log = self.root/'custody-a/ElastOS/SystemServices/Content/availability-receipts.jsonl'
@@ -193,15 +201,17 @@ class RecipientTest(unittest.TestCase):
         self.op = b'O' * 32
         self.kid = '0x' + 'ef' * 16
         self.pool = 'sha256:' + '23' * 32
+        self.config_hash = 'sha256:' + '45' * 32
         self.cid = 'b' + 'a' * 58
         self.listing = 'b' + 'b' * 58
         self.mint = b'signed mint share'
         self.state = self.root / 'protected-content'
         self.state.mkdir()
         self.write_json('custody-served-pools.json', {'entries':{self.pool:{
-            'consent': {'term_days':5}, 'served_pool':{'fingerprint_full':self.pool},
+            'consent': {'term_days':5, 'signing_key_fingerprint_full':self.pool},
+            'served_pool':{'fingerprint_full':self.config_hash},
             'root_path':'pools/' + '12' * 32}}})
-        self.slot = recipient_slot(self.root, self.pool, self.issuer, self.kid, self.key.hex())
+        self.slot = recipient_slot(self.root, self.pool, self.config_hash, self.issuer, self.kid, self.key.hex())
         self.slot.parent.mkdir(parents=True)
         self.record = self.contract('custody-node-provisioning-record',
                                     self.frame(b'envelope') + self.frame(b'manifest') +
@@ -253,6 +263,43 @@ class RecipientTest(unittest.TestCase):
                   receipt + len(ticket).to_bytes(4, 'big'))
         payload = header + self.record + original + ticket
         self.slot.write_bytes(payload + digest(SHARE_DOMAIN + payload))
+
+    def test_pool_issuer_and_enrolled_configuration_have_separate_bindings(self):
+        composition = wire({'expected_policy_authority_base64':base64.b64encode(self.issuer).decode()})
+        (self.state/'custody-composition.json').write_bytes(composition)
+        config_hash = 'sha256:' + digest(composition).hex()
+        self.write_json('custody-pool-members.json', {'config_sha256':config_hash})
+        self.write_json('custody-pool-notices.json', {'fingerprint_full':config_hash})
+
+        def signed(name, version, signer, fields):
+            header = b'elastos.protected-content.' + name.encode()
+            statement = header + b'-statement/' + version + b'\0' + fields
+            return header + b'/' + version + b'\0' + self.frame(statement) + self.frame(digest(signer + statement)*2)
+
+        def verify(key, body, signature):
+            self.assertEqual(signature, digest(key + body)*2)
+
+        def store_descriptor(signer, authority):
+            descriptor = signed('pool-descriptor', b'v3', signer, authority + b'enrolled descriptor')
+            self.write_json('custody-pool-descriptor.json', {'descriptor_base64':base64.b64encode(descriptor).decode()})
+            return digest(descriptor).hex()
+
+        bound = store_descriptor(self.issuer, self.issuer)
+        pool, active = enrolled_pool(self.root, bound, verify)
+        self.assertEqual(pool, 'sha256:' + digest(self.issuer).hex())
+        self.assertEqual(active, config_hash)
+        self.assertNotEqual(pool, active)
+        mint = signed('pool-mint-share', b'v2', self.key, self.issuer + b'mint scope')
+        path = self.root / 'mint.json'
+        path.write_bytes(wire({'mint_share_base64':base64.b64encode(mint).decode()}))
+        check_mint_pool(path, digest(mint).hex(), pool, self.key, verify)
+        with self.assertRaises(AssertionError):
+            check_mint_pool(path, digest(mint).hex(), active, self.key, verify)
+        for signer, authority in [(self.key, self.issuer), (self.issuer, self.key)]:
+            with self.subTest(signer=signer), self.assertRaises(AssertionError):
+                enrolled_pool(self.root, store_descriptor(signer, authority), verify)
+        with self.assertRaises(AssertionError):
+            recipient_slot(self.root, self.pool, self.pool, self.issuer, self.kid, self.key.hex())
 
     def test_exact_delivery_in_served_slot(self):
         self.share(self.original, self.ticket)

@@ -25,8 +25,8 @@ import sys
 import time
 
 from wci_quorum_evidence import (
-    HEX_ID, bound_fixture_inputs, failover_read, file_hash, find_share, fresh_playback, held_copy, local_pins,
-    manifest_settings_hash, recipient_slot, retained_delivery,
+    HEX_ID, bound_fixture_inputs, check_mint_pool, enrolled_pool, failover_read, file_hash, find_share, fresh_playback, held_copy, local_pins,
+    manifest_settings_hash, promoted_owner_charge, recipient_slot, retained_delivery,
     verified_member_copies, wait_before_wallet,
 )
 
@@ -215,9 +215,10 @@ def run(args):
                     return None
 
             enrolled = wait_for(enrollment, 'Pool enrollment incomplete')
-            checkpoint('enrolled', dict(descriptor_sha256=enrolled['owner_descriptor_sha256'], members=ROLES[:3]))
-            notices = data('custody-a') / 'protected-content/custody-pool-notices.json'
-            pool_fingerprint = json.loads(notices.read_bytes())['fingerprint_full']
+            pool_fingerprint, config_hash = enrolled_pool(
+                data('custody-a'), enrolled['owner_descriptor_sha256'], namespace['verify_ed25519'])
+            checkpoint('enrolled', dict(descriptor_sha256=enrolled['owner_descriptor_sha256'], members=ROLES[:3],
+                                        pool_fingerprint=pool_fingerprint, configuration_fingerprint=config_hash))
             if not full_pool:
                 homes.stop('custody-c')
             active(homes.gateways, pair)
@@ -278,9 +279,13 @@ def run(args):
                     assert listed['source_sha256'] == saved['source_sha256'] and not listed['new_attempt']
                 record = data(creator) / 'protected-content/runtime-pool-mints' / (mint + '.json')
                 signed = mint_record(record, key, verifier)
+                check_mint_pool(record, signed['signed_v2_record_sha256'], pool_fingerprint, key, namespace['verify_ed25519'])
                 listing = bound_listing(data(creator), signed)
                 minted = tx_for(tx, wallets[creator], start, channel)[0]
                 signed['listing_binding'] = confirm_mint_event(listing, minted, wallets[creator])
+                if full_pool:
+                    wait_for(lambda: promoted_owner_charge(data(creator), listing['content_cid'], homes.dids[creator],
+                                                           pool_fingerprint), 'Owner custody copy awaits listing promotion', 180)
                 copies = verified_member_copies(proof, data, listing['content_cid'], creator,
                                                 homes.dids, signature, pool_fingerprint=pool_fingerprint,
                                                 creator_receipt_offset=receipt_offset)
@@ -295,7 +300,8 @@ def run(args):
                 private['checks'][kind + '_mint'] = signed
                 handoff.write_text(json.dumps(private))
                 checkpoint(kind + '_mint', dict(mint_id=mint, creator_role=creator,
-                           custody_homes_online=pair, holders_before_wallet=copies,
+                           custody_homes_online=pair, holders_before_wallet={role:row['node_sha256'] for role, row in copies.items()},
+                           copies_verified_after_listing=copies,
                            signed_mint_sha256=signed['signed_v2_record_sha256'],
                            journal_sha256=proof['journal_sha256'], mint_transaction=minted['hash']))
                 link = call('share', creator, title=title, mint=mint)['link']
@@ -365,7 +371,7 @@ def run(args):
                     cids = [item['listing']['listing_cid'], cid]
                     recipient = data('custody-c')
                     missing = item['proof']['missing']
-                    slot = recipient_slot(recipient, pool_fingerprint, key, item['kid'], missing['key'])
+                    slot = recipient_slot(recipient, pool_fingerprint, config_hash, key, item['kid'], missing['key'])
 
                     def catchup():
                         share = find_share(recipient, missing, item['deliveries'], slot)

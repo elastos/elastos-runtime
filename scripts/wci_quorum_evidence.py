@@ -64,8 +64,8 @@ def wait_before_wallet(journal, prior, approval_ids, original_wallet, publish, t
     raise TimeoutError('No pre-Wallet two-holder quorum journal observed')
 
 
-def contract(raw, name):
-    domain = b'elastos.protected-content.' + name.encode() + b'/v1\0'
+def contract(raw, name, version='v1'):
+    domain = f'elastos.protected-content.{name}/{version}\0'.encode()
     assert raw.startswith(domain), 'Unexpected custody contract'
     return raw[len(domain):]
 
@@ -76,12 +76,12 @@ def nested(raw):
     return raw[2:2 + size], raw[2 + size:]
 
 
-def signed_contract(raw, name, issuer, verify):
-    statement, rest = nested(contract(raw, name))
+def signed_contract(raw, name, issuer, verify, version='v1'):
+    statement, rest = nested(contract(raw, name, version))
     signature, rest = nested(rest)
     assert len(signature) == 64 and not rest
     verify(issuer, statement, signature)
-    return contract(statement, name + '-statement')
+    return contract(statement, name + '-statement', version)
 
 
 def retained_delivery(data_dir, cid, missing, holder_hash, signed_mint_hash, issuer, verify):
@@ -111,10 +111,41 @@ def retained_delivery(data_dir, cid, missing, holder_hash, signed_mint_hash, iss
     return hashlib.sha256(ticket).hexdigest(), hashlib.sha256(provision).hexdigest()
 
 
-def recipient_slot(data_dir, pool, issuer, kid, key):
+def enrolled_pool(data_dir, descriptor_hash, verify):
+    """Bind the pool's issuer and active configuration to the observed enrolled descriptor."""
+    state = data_dir / 'protected-content'
+    composition = (state / 'custody-composition.json').read_bytes()
+    authority = base64.b64decode(json.loads(composition)['expected_policy_authority_base64'], validate=True)
+    assert len(authority) == 32
+    config_hash = 'sha256:' + hashlib.sha256(composition).hexdigest()
+    notice = json.loads((state / 'custody-pool-notices.json').read_bytes())
+    members = json.loads((state / 'custody-pool-members.json').read_bytes())
+    assert notice['fingerprint_full'] == members['config_sha256'] == config_hash
+    saved = json.loads((state / 'custody-pool-descriptor.json').read_bytes())
+    descriptor = base64.b64decode(saved['descriptor_base64'], validate=True)
+    assert hashlib.sha256(descriptor).hexdigest() == descriptor_hash
+    domain = descriptor.partition(b'\0')[0]
+    assert re.fullmatch(rb'elastos\.protected-content\.pool-descriptor/v[123]', domain)
+    version = domain.rsplit(b'/', 1)[1].decode()
+    fields = signed_contract(descriptor, 'pool-descriptor', authority, verify, version)
+    assert fields[:32] == authority, 'Signed descriptor names another pool issuer'
+    return 'sha256:' + hashlib.sha256(authority).hexdigest(), config_hash
+
+
+def check_mint_pool(record_path, signed_mint_hash, pool_fingerprint, issuer, verify):
+    saved = json.loads(record_path.read_bytes())
+    mint = base64.b64decode(saved['mint_share_base64'], validate=True)
+    assert hashlib.sha256(mint).hexdigest() == signed_mint_hash
+    fields = signed_contract(mint, 'pool-mint-share', issuer, verify, 'v2')
+    assert len(fields) >= 32 and 'sha256:' + hashlib.sha256(fields[:32]).hexdigest() == pool_fingerprint, (
+        'Signed mint names a different custody pool')
+
+
+def recipient_slot(data_dir, pool, config_hash, issuer, kid, key):
     pools = data_dir / 'protected-content/custody-served-pools.json'
     entry = json.loads(pools.read_bytes())['entries'][pool]
-    assert entry['consent'] and entry['served_pool']['fingerprint_full'] == pool
+    assert entry['consent']['signing_key_fingerprint_full'] == pool
+    assert entry['served_pool']['fingerprint_full'] == config_hash
     root = entry['root_path']
     assert re.fullmatch(r'inactive|pools/[0-9a-f]{64}', root)
     assert re.fullmatch(r'0x[0-9a-f]{32}', kid) and HEX_ID.fullmatch(key)
@@ -162,7 +193,7 @@ def find_share(data_dir, expected, deliveries=None, slot=None):
     return None
 
 
-def charged_copy_bytes(data_dir, cid, owner=None, pool=None, *, require_promoted=True):
+def charged_copy_bytes(data_dir, cid, owner=None, pool=None):
     path = data_dir / 'protected-content/custody-member-copies.json'
     if not path.is_file():
         return 0
@@ -174,10 +205,21 @@ def charged_copy_bytes(data_dir, cid, owner=None, pool=None, *, require_promoted
         if owner is not None:
             if row['owner_did'] != owner or row['pool_fingerprint'] != pool:
                 continue
-            if require_promoted and row.get('prelisting', False):
+            if row.get('prelisting', False) is not False:
                 continue
         return row['bytes']
     return 0
+
+
+def promoted_owner_charge(data_dir, cid, owner, pool):
+    amount = charged_copy_bytes(data_dir, cid, owner, pool)
+    expiries = data_dir / 'protected-content/custody-prelisting-expiries.json'
+    if amount and expiries.is_file():
+        ledger = json.loads(expiries.read_bytes())
+        assert ledger['schema'] == 'elastos.protected-content.custody-prelisting-expiries/v1'
+        if cid in ledger['entries'].get(pool, {}):
+            return 0
+    return amount
 
 
 def held_copy(data_dir, cid, owner=None, pool=None):
@@ -388,15 +430,15 @@ def verified_member_copies(proof, data, cid, creator, dids, verify_signature, *,
                          if p.get('role') == 'local' and p.get('node_did') == dids[role]]
                 assert len(local) == 1 and local[0]['status'] == 'local_pinned'
                 assert owner_receipt, 'No fresh signed owner copy receipt before the aggregate'
-                charge = charged_copy_bytes(data(role), cid, dids[creator], pool_fingerprint, require_promoted=False)
-                assert charge > 0, 'No charged owner copy for the minter, pool and content CID'
+                charge = promoted_owner_charge(data(role), cid, dids[creator], pool_fingerprint)
+                assert charge > 0, 'No promoted charged owner copy for the minter, pool and content CID'
                 assert local_pins(data(role), [cid]), 'Owner private store lacks the recursive content pin'
             result[role] = dict(copy_kind='custody_handoff' if 'missing' in proof else 'custody_member',
                                 node_sha256=hashlib.sha256(bytes.fromhex(key)).hexdigest(), share_sha256=share, ack_sha256=record.get('ack'),
                                 receipt_sha256=proof['content_receipt'])
             if full_owner:
                 result[role].update(member_receipt_sha256=owner_receipt, verified_recursive_pin=cid,
-                                    pool_fingerprint=pool_fingerprint, charged_bytes=charge)
+                                    pool_fingerprint=pool_fingerprint, charged_bytes=charge, promoted=True)
             continue
         assert held_copy(data(role), cid)
         peers = [p for p in creator_receipt['peer_selection']['replicas']
