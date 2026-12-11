@@ -15,11 +15,12 @@ use tokio::sync::Mutex;
 
 mod client;
 #[cfg(test)]
-use client::OperatorCarrierDrain;
-pub(crate) use client::{probe_remote_custody_node_card, request_remote_custody_node_card};
+pub(crate) use client::probe_remote_custody_node_card_with_relay;
 #[cfg(test)]
+use client::OperatorCarrierDrain;
 pub(crate) use client::{
-    probe_remote_custody_node_card_with_relay, request_remote_custody_node_card_within,
+    probe_remote_custody_node_card, request_remote_custody_node_card,
+    request_remote_custody_node_card_within,
 };
 use client::{OperatorCarrierSession, OperatorClient};
 

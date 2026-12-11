@@ -983,6 +983,9 @@ export function createView(state) {
     const shares = item && item.sharesHeld !== null
       ? `<p class="cp-help">${escapeHtml(sharesHeldLine(item.sharesHeld))}</p>`
       : "";
+    const handoffs = item?.pendingMintHandoffs
+      ? `<p class="cp-help">${item.pendingMintHandoffs} pending custody ${item.pendingMintHandoffs === 1 ? "delivery" : "deliveries"}. Runtime retries when the missing Home returns.</p>`
+      : "";
     const busy = state.stoppingPool === serving.poolFingerprint ? " disabled" : "";
     const confirming = state.stopConfirmPool === serving.poolFingerprint;
   const ownerLabel = serving.ownerName || "this pool owner";
@@ -1001,6 +1004,7 @@ export function createView(state) {
         ${sendLine}
         ${servedPoolMarkup(serving.pool)}
         ${shares}
+        ${handoffs}
         <p class="cp-help">${escapeHtml(ownerContactLine(serving.lastContact))}</p>
         <p class="cp-note">${escapeHtml(OWNER_DECIDES_LINE)}</p>
         ${publisher}

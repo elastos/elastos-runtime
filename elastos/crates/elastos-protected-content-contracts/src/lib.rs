@@ -17,6 +17,7 @@ mod node_set;
 mod policy;
 mod pool;
 mod pool_mint;
+mod pool_mint_handoff;
 mod pool_rollover;
 mod recipient_authorization;
 mod release_request;
@@ -164,4 +165,8 @@ pub use runtime_release_operation::{
 pub use terminal_receipt::{
     KeyReleaseOutcomeV1, NodeContributionRefV1, SignedTerminalReceiptV1, TerminalReceiptIssuerKey,
     TerminalReceiptStatementV1, MAX_TERMINAL_RECEIPT_LIFETIME_SECS,
+};
+
+pub use pool_mint_handoff::{
+    PoolMintHandoffStatementV1, SignedPoolMintHandoffV1, MAX_POOL_MINT_HANDOFF_LIFETIME_SECS,
 };

@@ -19,6 +19,8 @@ import {
   decimalIntegerToHexQuantity,
   humanSize,
   effectPendingFrom,
+  feeReplacementStatusCopy,
+  FEE_REPLACEMENT_GENERIC_COPY,
   libraryHandoffFromSearchParams,
   libraryHandoffRevisionRefusal,
   statRevisionForLibraryHandoff,
@@ -37,6 +39,7 @@ import {
   listingShareLink,
   protectSubmitDisabled,
   dismissRecoveryBundleNudge,
+  creatorRecoveryKitNotice,
   recoveryBundleNudgeVisible,
   RECOVERY_BUNDLE_NUDGE_STORAGE_KEY,
   safeLocalStorage,
@@ -55,10 +58,6 @@ import {
   summarizeRoyaltyRows,
   targetUriFor,
   uploadPlan,
-  publicIpfsPortNotice,
-  resolveOfferedPayToken,
-  nextCurrencyAfterReset,
-  displayedCurrencyMatchesTerms,
 } from "./creator.js";
 import * as creator from "./creator.js";
 
@@ -191,6 +190,58 @@ test("effectPendingFrom treats a managed approval as needing nobody", () => {
   });
   assert.equal(pending.awaitsPerson, false);
   assert.equal(pending.connectorId, "");
+});
+
+test("feeReplacementStatusCopy renders typed fee-replacement results without upstream text", () => {
+  const pendingMessage =
+    "Home is still waiting to confirm this replacement. Check again shortly.";
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "awaiting_confirmation",
+      message: pendingMessage,
+    }),
+    pendingMessage,
+  );
+  const rejectedMessage =
+    "This transaction does not match a valid fees-only replacement for the original payment.";
+  assert.equal(
+    feeReplacementStatusCopy({ status: "rejected_candidate", message: rejectedMessage }),
+    rejectedMessage,
+  );
+  const unavailableMessage =
+    "Runtime could not verify this replacement right now. Try again in a moment.";
+  assert.equal(
+    feeReplacementStatusCopy({ status: "unavailable", message: unavailableMessage }),
+    unavailableMessage,
+  );
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "awaiting_confirmation",
+      message: pendingMessage,
+      detail: "fewer than two sources could establish the exact transaction evidence",
+    }),
+    pendingMessage,
+  );
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "mystery",
+      message: "Enter a valid replacement transaction hash.",
+    }),
+    FEE_REPLACEMENT_GENERIC_COPY,
+  );
+  assert.equal(feeReplacementStatusCopy({ message: "Enter a valid replacement transaction hash." }),
+    FEE_REPLACEMENT_GENERIC_COPY);
+  assert.equal(feeReplacementStatusCopy(null), FEE_REPLACEMENT_GENERIC_COPY);
+});
+
+test("only a Runtime transaction effect ID enables replacement for the pending mint", () => {
+  const effectId = `transaction-effect:sha256:${"ab".repeat(32)}`;
+  const progress = { reason: "chain_settlement", awaits_person: false };
+  const pending = (fee_replacement) => effectPendingFrom({ effect_pending: { ...progress, fee_replacement } });
+  assert.equal(pending({ effect_id: effectId }).feeReplacementEffectId, effectId);
+  for (const invalid of [null, effectId, {}, { effect_id: "other-effect" }, { effect_id: 3 }]) {
+    assert.equal(pending(invalid).feeReplacementEffectId, undefined);
+  }
 });
 
 test("effectPendingFrom treats an unrelated failure, and any older server, as not pending", () => {
@@ -1081,6 +1132,22 @@ test("renderUnfinishedDialog writes names as text and Resume posts the recorded 
   assert.equal(resumed[0].resume, "recorded_terms");
 });
 
+test("a finalized failed mint offers Start over without Resume", () => {
+  const model = unfinishedDialogModel(
+    { unfinished: [unfinishedEntry({ stage: "transaction_reverted" })] },
+    PAY_TOKENS,
+  );
+  const root = renderUnfinishedDialog(fakeDocument(), model, {
+    onResume() {},
+    onStartOver() {},
+  });
+  const actions = root.all().filter((node) => node.tag === "button").map((button) => button.textContent);
+  assert.deepEqual(actions, ["Start over"]);
+  assert.deepEqual(recoveryActionsFor({ attemptConflict: attemptConflictFrom({
+    attempt_conflict: { reason: "transaction_reverted", can_start_over: true },
+  }) }), ["start_over"]);
+});
+
 test("renderUnfinishedDialog offers Start over beside Resume, and only when the server allows it", () => {
   const startedOver = [];
   const offered = renderUnfinishedDialog(
@@ -1171,6 +1238,15 @@ test("each fail-closed refusal of an earlier attempt offers Start over, never a 
     assert.ok(rows.some((row) => row.label === "Earlier attempt"), reason);
   }
   assert.equal(attemptConflictFrom({ status: "error" }), null);
+});
+
+test("a saved custody attempt uses the same publish request on Resume", () => {
+  const conflict = attemptConflictFrom({
+    attempt_conflict: { reason: "custody_saved", can_resume: true, can_start_over: false },
+  });
+  assert.deepEqual(recoveryActionsFor({ attemptConflict: conflict }), ["retry"]);
+  const dialog = unfinishedDialogModel({ unfinished: [unfinishedEntry({ stage: "escrow_incomplete" })] }, PAY_TOKENS);
+  assert.match(dialog.items[0].line, /This attempt is saved\. Choose Resume to continue\./);
 });
 
 test("Start over is offered only where the server says the attempt can be set aside", () => {
@@ -1355,6 +1431,27 @@ test("publicIpfsGate shows stopping while withdrawing, even with consent false",
   assert.equal(publicIpfsGate(ipfsStatus({ withdrawing: true, admin: false })), "stopping");
 });
 
+test("publicIpfsStoreUnavailableDetail maps typed store reasons", () => {
+  const { publicIpfsStoreUnavailableDetail, PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT } = creator;
+  assert.equal(publicIpfsStoreUnavailableDetail({}), "");
+  assert.equal(
+    publicIpfsStoreUnavailableDetail({ unavailable_reason: "waiting_for_peers" }),
+    PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT.waiting_for_peers,
+  );
+});
+
+test("the starting gate shows store unavailable detail", async (t) => {
+  const blocked = ipfsStatus({
+    consent_enabled: true,
+    store: { liveness: "running", ready: false, unavailable_reason: "swarm_port_in_use" },
+  });
+  const h = gateHarness(t, [blocked, blocked], { wait: { intervalMs: 1, timeoutMs: 2000 } });
+  await h.flow.start();
+  const starting = h.views.find((view) => view.gate === "starting");
+  assert.ok(starting, "expected a starting gate view");
+  assert.match(starting.detail, /configured public IPFS swarm port/);
+});
+
 test("unknown liveness stays starting", () => {
   const { publicIpfsGate } = creator;
   const unknown = ipfsStatus({ consent_enabled: true, store: { liveness: "unknown", ready: true } });
@@ -1434,8 +1531,30 @@ test("Creator reads its scoped Recovery Kit status without using the auth route"
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   assert.doesNotMatch(source, /\/api\/auth\/recovery\/status/);
   assert.match(source, /\/api\/apps\/creator\/recovery/);
-  assert.match(html, /Save your Recovery Kit/);
+  assert.match(html, /Set up your Recovery Kit before your first mint/);
   assert.match(html, />Dismiss for now</);
+  assert.match(html, /id="success-panel"[\s\S]*?Save a new Recovery Kit after each mint\.[\s\S]*?id="recovery-bundle-open-system-after-mint"/);
+  assert.match(source, /recoveryBundleOpenSystemAfterMint\?\.addEventListener\("click", \(\) => \{\s+openRecoverySettingsFromHome\(\)/);
+});
+
+test("the next mint keeps the selected currency and does not price against an unseen token", () => {
+  const source = readCreatorSource();
+  const reset = source.slice(source.indexOf("  function resetForAnotherFile()"), source.indexOf("  function openLibrary()"));
+  assert.doesNotMatch(reset, /els\.currency\.value\s*=/);
+  const selected = source.slice(source.indexOf("  function selectedPayToken()"), source.indexOf("  function resellerCutDeciPercent()"));
+  assert.match(selected, /return offeredPayTokens\.find\(\(token\) => token\.symbol === selected\) \|\| null/);
+});
+
+test("Creator uses a public title independent of the source filename", () => {
+  const source = readCreatorSource();
+  assert.doesNotMatch(source, /els\.title\.value\s*=\s*(file|entry)\.name/);
+  assert.match(source, /title: els\.title\.value\.trim\(\) \|\| "Protected content"/);
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(
+    html,
+    /Shown as the listing name\. Leave blank to use Protected content\./,
+  );
+  assert.doesNotMatch(html, /file name/i);
 });
 
 test("Set aside recovery warns about a possible Wallet confirmation before Start over", () => {
@@ -2014,6 +2133,23 @@ test("recoveryBundleNudgeVisible respects dismiss state and hides after a mint",
   assert.equal(recoveryBundleNudgeVisible(api, { listed: true }), false);
 });
 
+test("creatorRecoveryKitNotice asks for a new kit when minted items are missing", () => {
+  assert.match(creatorRecoveryKitNotice({
+    status: "outdated",
+    finalized_count: 3,
+    missing_count: 1,
+  }), /1 item you minted\. Save a new kit in System/);
+  assert.match(creatorRecoveryKitNotice({
+    status: "outdated",
+    finalized_count: 3,
+    missing_count: 2,
+  }), /2 items you minted/);
+  assert.match(creatorRecoveryKitNotice({ status: "unknown", finalized_count: 3 }), /cannot check/);
+  assert.match(creatorRecoveryKitNotice({ status: "unavailable", finalized_count: 3 }), /check which recovery keys are available/);
+  assert.equal(creatorRecoveryKitNotice({ status: "current", finalized_count: 3 }), "");
+  assert.equal(creatorRecoveryKitNotice({ status: "unknown", finalized_count: 0 }), "");
+});
+
 test("safeLocalStorage handles sandboxed iframes whose localStorage getter throws SecurityError", () => {
   const sandboxedWin = {};
   Object.defineProperty(sandboxedWin, "localStorage", {
@@ -2025,69 +2161,4 @@ test("safeLocalStorage handles sandboxed iframes whose localStorage getter throw
   assert.equal(storage, null);
   assert.equal(recoveryBundleNudgeVisible(storage), true);
   assert.doesNotThrow(() => dismissRecoveryBundleNudge(storage));
-});
-
-test("publicIpfsPortNotice and gate detail surface fallback ports and not-ready reasons (#702)", async () => {
-  assert.equal(publicIpfsPortNotice({ store: { preferred_port_busy: false, swarm_port: 4001 } }), "");
-  const notice = publicIpfsPortNotice({
-    store: { preferred_port_busy: true, preferred_swarm_port: 4001, swarm_port: 4321 },
-  });
-  assert.match(notice, /4321/);
-  assert.match(notice, /4001/);
-  assert.doesNotMatch(notice, /stays the same across restarts/i);
-
-  const views = [];
-  const flow = creator.createPublicIpfsGateFlow({
-    readStatus: async () => ({
-      gate_open: true,
-      admin: true,
-      consent_enabled: true,
-      withdrawing: false,
-      store: {
-        liveness: "down",
-        ready: false,
-        peers: 0,
-        detail: "The public IPFS swarm port 4001 and all fallback ports 4100-4899 are in use",
-      },
-    }),
-    show: (view) => views.push(view),
-    openCreator: () => {},
-    openInbox: () => {},
-    offerUnfinished: () => Promise.resolve(),
-    wait: { timeoutMs: 20, intervalMs: 5 },
-  });
-  await flow.start();
-  const timeoutView = views.at(-1);
-  assert.equal(timeoutView?.gate, "timeout");
-  assert.match(timeoutView?.detail || "", /fallback ports 4100-4899/);
-});
-
-test("multi-mint session preserves selected currencies across reset and refuses mismatches (#694)", () => {
-  const basePayTokens = [
-    { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 },
-    { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6 },
-  ];
-  let displayed = "USDC";
-  let token = resolveOfferedPayToken(basePayTokens, displayed);
-  assert.equal(token?.symbol, "USDC");
-  displayed = nextCurrencyAfterReset(basePayTokens, displayed);
-  assert.equal(displayed, "USDC");
-  assert.equal(
-    displayedCurrencyMatchesTerms(basePayTokens, displayed, { payToken: basePayTokens[1].address }),
-    true,
-  );
-
-  displayed = "ETH";
-  token = resolveOfferedPayToken(basePayTokens, displayed);
-  assert.equal(token?.symbol, "ETH");
-  assert.equal(
-    displayedCurrencyMatchesTerms(basePayTokens, displayed, { payToken: basePayTokens[0].address }),
-    true,
-  );
-  assert.equal(
-    displayedCurrencyMatchesTerms(basePayTokens, "USDC", { payToken: basePayTokens[0].address }),
-    false,
-  );
-  assert.equal(resolveOfferedPayToken(basePayTokens, "ELA"), null);
-  assert.equal(nextCurrencyAfterReset(basePayTokens, "ELA"), "ETH");
 });

@@ -1128,6 +1128,52 @@ impl Provider for InactiveCustodyProvider {
             return Ok(refusal);
         }
         if op == OP_CUSTODY_PROVISION_POOL_NODE_SHARE {
+            if let Some(status) = request.get("mint_handoff_listing_status") {
+                let RuntimeInvocationSource::Carrier {
+                    source_endpoint_did,
+                } = source
+                else {
+                    return Ok(json!({"status": "error", "code": "provisioning_refused"}));
+                };
+                let registry = self.registry.upgrade().ok_or_else(|| {
+                    ProviderError::Provider("custody handoff registry is unavailable".into())
+                })?;
+                return Ok(crate::carrier::mint_handoff_listing_status(
+                    &registry,
+                    &self.data_dir,
+                    &source_endpoint_did,
+                    status.clone(),
+                )
+                .await
+                .unwrap_or_else(|_| json!({"status": "error", "code": "listing_not_confirmed"})));
+            }
+            if request.get("mint_handoff").is_some() {
+                let RuntimeInvocationSource::Carrier {
+                    source_endpoint_did,
+                } = source
+                else {
+                    return Ok(json!({"status": "error", "code": "provisioning_refused"}));
+                };
+                let registry = self.registry.upgrade().ok_or_else(|| {
+                    ProviderError::Provider("custody handoff registry is unavailable".into())
+                })?;
+                return Ok(
+                    match crate::carrier::receive_mint_handoff(
+                        &registry,
+                        &self.data_dir,
+                        &source_endpoint_did,
+                        request,
+                    )
+                    .await
+                    {
+                        Ok(response) => response,
+                        Err(error) => {
+                            tracing::debug!(%error, "custody handoff refused");
+                            json!({"status": "error", "code": "provisioning_refused"})
+                        }
+                    },
+                );
+            }
             if request.get("remote_seal_request").is_some() {
                 return self.write_remote_pool_share(request, source).await;
             }
@@ -1359,6 +1405,33 @@ pub(crate) fn custody_bridge_known(data_dir: &Path) -> bool {
     running_custody_bridge(data_dir).is_some()
 }
 
+pub(crate) async fn provision_handoff_share_child(
+    data_dir: &Path,
+    pool_authority: [u8; 32],
+    mint_handoff: String,
+    now: u64,
+) -> anyhow::Result<elastos_protected_content_provider_contracts::HandoffShareProvisionReplyV1> {
+    use elastos_protected_content_provider_contracts::{
+        HandoffShareProvisionReplyV1, ProvisionHandoffShareCommandV1,
+    };
+    let bridge = running_custody_bridge(data_dir)
+        .ok_or_else(|| anyhow::anyhow!("custody provider is unavailable"))?;
+    let request = serde_json::to_value(ProvisionHandoffShareCommandV1::ProvisionHandoffShare {
+        pool_authority,
+        mint_handoff,
+        now_unix_seconds: now,
+    })?;
+    let response = bridge
+        .send_raw(&request)
+        .await
+        .map_err(|error| anyhow::anyhow!("custody handoff share failed: {error}"))?;
+    if response.get("status").and_then(Value::as_str) != Some("ok") {
+        anyhow::bail!("custody handoff share was refused");
+    }
+    let reply: HandoffShareProvisionReplyV1 = serde_json::from_value(response["data"].clone())?;
+    Ok(reply)
+}
+
 /// One root as the running custody provider lists it (local plane only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CustodyRootStatus {
@@ -1500,6 +1573,8 @@ pub(crate) fn host_custody_storage_bytes(data_dir: &Path) -> anyhow::Result<u64>
     }
     let mut total = crate::custody_consent::member_copies_bytes(data_dir)?
         .saturating_add(crate::custody_consent::member_copy_staging_bytes(data_dir)?)
+        .saturating_add(crate::carrier::mint_handoff_storage_bytes(data_dir)?)
+        .saturating_add(crate::carrier::mint_handoff_storage_bytes(data_dir)?)
         .saturating_add(
             crate::custody_pool_seal::storage::host_remote_seal_storage_bytes(data_dir)?,
         )

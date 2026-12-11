@@ -324,9 +324,39 @@ impl ProtectedArtifactOutput {
             Self::Object(protected) => protected.persist_creator_recovery_wrap(data_dir, draft),
         }
     }
+
+    fn staging_is_retained(&self) -> bool {
+        match self {
+            Self::MediaDash(protected) => protected.staging.is_retained(),
+            Self::Object(protected) => protected.staging.is_retained(),
+        }
+    }
+
+    fn retain_staging(
+        &mut self,
+        data_dir: &Path,
+        request_id: elastos_protected_content_contracts::Digest32,
+        _draft: &RuntimeMintDraft,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::MediaDash(protected) => protected.staging.retain(
+                data_dir,
+                request_id,
+                &protected.media_identity,
+                &protected.envelope,
+            ),
+            Self::Object(protected) => protected.staging.retain(
+                data_dir,
+                request_id,
+                &protected.object_identity,
+                &protected.envelope,
+            ),
+        }
+        .map_err(Into::into)
+    }
 }
 
-fn remote_sealing_enabled(
+pub(crate) fn remote_sealing_enabled(
     data_dir: &Path,
     existing: Option<&elastos_protected_content_runtime::RuntimeMintIntent>,
     setting: &str,
@@ -339,7 +369,7 @@ fn remote_sealing_enabled(
             == Some(true)
 }
 
-fn bind_remote_sealing_pool(
+pub(crate) fn bind_remote_sealing_pool(
     data_dir: &Path,
     registry: &Arc<ProviderRegistry>,
     source: (&str, &str, &str),
@@ -496,7 +526,9 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
     }
 
     if mint_intent.protect_settled_closed_before_draft() {
-        if let Some(mint_id) = adopt_settled_runtime_mint_record(&mint_journal, &mint_intent)? {
+        if let Some(mint_id) =
+            adopt_settled_runtime_mint_record(&mint_journal, &mint_intent, false)?
+        {
             restore_completed_pool_mint(
                 data_dir,
                 &registry,
@@ -512,7 +544,7 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
 
     let request_id = hex::encode(mint_intent.request_id().as_bytes());
     let step = RuntimeMintStep::begin("protect", &request_id);
-    let protected = match artifact {
+    let mut protected = match artifact {
         ProtectedArtifactPublish::MediaDash(input) => {
             let media = protect_runtime_custody_media(
                 data_dir,
@@ -587,6 +619,20 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
     .map_err(|_| anyhow::anyhow!("Runtime custody mint draft is invalid"))?;
     protected.persist_creator_recovery_wrap(data_dir, &mint_draft)?;
 
+    let mint_pool_bundle = super::load_runtime_custody_mint_pool(
+        data_dir,
+        registry.clone(),
+        artifact.pool_did(),
+        Some(source),
+    )?;
+    let mut replicas = PreparedPoolMint::prepare_for_publish(
+        data_dir,
+        &mint_draft,
+        &mint_pool_bundle,
+        policy.body(),
+        &device_key,
+        mint_intent.request_id(),
+    )?;
     let sign_key = device_key.clone();
     let mut coordinator = RuntimeMintCoordinator::new(
         runtime_mint_journal(data_dir),
@@ -596,35 +642,41 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
     )
     .map_err(|_| anyhow::anyhow!("Runtime custody mint coordinator is invalid"))?
     .with_dispatch_clock(crate::auth::now_ts);
-    let replicas = PreparedPoolMint::prepare(
-        data_dir,
-        &mint_draft,
-        used_pool.as_ref(),
-        policy.body(),
-        &device_key,
-        mint_intent.request_id(),
-    )?;
-    if let Some(mint) = &replicas {
+    if let Some(mint) = replicas.as_mut().filter(|mint| !mint.owner_copy_only()) {
+        if protected.staging_is_retained() {
+            mint.authorize_saved_dispatch(registry.clone(), &mint_draft, crate::auth::now_ts())
+                .await?;
+        }
         coordinator = coordinator.with_pool_provisioning(mint.provisioning());
-    }
-
-    let step = RuntimeMintStep::begin("custody_provision", &request_id);
-    match coordinator
-        .provision(&mint_draft, protected.envelope(), crate::auth::now_ts())
-        .await
-        .map_err(|_| anyhow::anyhow!("Runtime custody mint failed"))?
-    {
-        RuntimeMintCoordinatorOutcome::CustodyProvisioned { mint_id }
-            if mint_id == mint_draft.mint_id() => {}
-        RuntimeMintCoordinatorOutcome::ContentAvailable { mint_id }
-            if mint_id == mint_draft.mint_id() => {}
-        _ => {
-            return Err(runtime_custody_mint_failed(
-                &composition.diagnostics,
-                runtime_custody_composition_pool_did(composition),
-            ))
+        if mint
+            .deferred_deadline(&mint_draft, crate::auth::now_ts())
+            .is_some()
+        {
+            protected.retain_staging(data_dir, mint_intent.request_id(), &mint_draft)?;
         }
     }
+    let step = RuntimeMintStep::begin("custody_provision", &request_id);
+    if protected.staging_is_retained() {
+        mint_journal.mark_intent_protect_package_retained(mint_intent.request_id())?;
+    }
+    super::library_publish::provision_prepared_pool_mint(
+        &coordinator,
+        &mint_draft,
+        protected.envelope(),
+        replicas.as_mut(),
+        protected.staging_is_retained(),
+        crate::auth::now_ts(),
+    )
+    .await
+    .map_err(|error| {
+        if error.is::<super::RuntimeCustodyAttemptConflict>() {
+            return error;
+        }
+        runtime_custody_mint_failed(
+            &composition.diagnostics,
+            runtime_custody_composition_pool_did(composition),
+        )
+    })?;
     step.ok();
     tracing::debug!(
         mint_id = %hex::encode(mint_draft.mint_id().as_bytes()),

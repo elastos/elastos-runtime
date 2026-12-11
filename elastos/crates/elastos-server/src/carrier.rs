@@ -73,6 +73,12 @@ pub(crate) use gossip_state::{CursorState, GossipLifecycle, TopicAttachment, Top
 mod mint_replica;
 #[cfg(test)]
 pub(crate) use mint_replica::active_grant as active_mint_replica_grant;
+pub(crate) use mint_replica::handoff::{
+    confirm_listing as confirm_mint_handoff_listing, deliver_pending as deliver_mint_handoffs,
+    listing_status as mint_handoff_listing_status,
+    pending_by_pool as pending_mint_handoffs_by_pool, storage_bytes as mint_handoff_storage_bytes,
+};
+pub(crate) use mint_replica::handoff_receive::receive_wire as receive_mint_handoff;
 pub(crate) use mint_replica::MintReplicaScope;
 mod peer_cache;
 use peer_cache::PeerClientCache;
@@ -2901,6 +2907,12 @@ pub(crate) async fn keep_member_copies(
         Err(reason) => return Ok(MemberCopyOutcome::Failed(reason)),
     }
     keep_member_copy(registry, data_dir, &ask, &pool, cid, Some(listing)).await?;
+    if let Err(error) = mint_replica::handoff::note_listing(data_dir, &package, cid).await {
+        tracing::warn!(%error, "custody handoff listing could not be kept");
+        return Ok(MemberCopyOutcome::Failed(
+            "the handoff listing could not be kept",
+        ));
+    }
     info!("carrier: this Home keeps a copy of its pool's listing");
     // STAB-09 (J4-F3(b), D3): the copies are announced as this Home's own
     // holdings, over Carrier holder records alone (never the public DHT):
@@ -2909,6 +2921,52 @@ pub(crate) async fn keep_member_copies(
         announce_member_copy(registry, data_dir, &cid).await;
     }
     Ok(MemberCopyOutcome::Kept)
+}
+
+/// Keep both handoff objects for the pool under the minter's accepted share,
+/// using the authenticated holder only as the source of staged bytes.
+pub(crate) async fn keep_handoff_member_copies(
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &Path,
+    minter: &str,
+    share: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
+    copies: [(&str, StagedMemberCopy); 2],
+) -> std::result::Result<(), serde_json::Value> {
+    let ask = MemberCopyAsk {
+        requester: minter.to_owned(),
+        listing_pool: share.key_envelope().custody_pool(),
+        statement: Some(share.clone()),
+        mint_expires_at: None,
+    };
+    let pool = ask
+        .pool(data_dir)
+        .ok_or_else(|| serde_json::json!({"ok": false, "code": "pool_withdrawn"}))?;
+    let cids = copies.each_ref().map(|(cid, _)| *cid);
+    for (cid, staged) in copies {
+        let bytes = staged.bytes;
+        if !commit_member_copy(registry, data_dir, &ask, &pool, cid, bytes, Some(staged)).await? {
+            return Err(serde_json::json!({
+                "ok": false,
+                "code": "copy_not_kept",
+                "error": "this Home could not keep the copy",
+            }));
+        }
+    }
+    for cid in cids {
+        if local_cid_pinned(registry, cid).await != Some(true)
+            || !crate::custody_consent::member_copy_kept_for(data_dir, cid, &pool)
+        {
+            return Err(serde_json::json!({
+                "ok": false,
+                "code": "copy_not_kept",
+                "error": "this Home could not confirm the copy",
+            }));
+        }
+    }
+    for cid in cids {
+        announce_member_copy(registry, data_dir, cid).await;
+    }
+    Ok(())
 }
 
 /// STAB-21 (D4): the cover `metadata_cid`'s document names, read from the

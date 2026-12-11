@@ -259,6 +259,35 @@ impl LoadedCustodyProviderState {
             .map_err(|_| RemoteShareWriteError::OutcomeUnknown)?;
         Ok(receipt)
     }
+
+    pub fn provision_handoff_share(
+        &mut self,
+        expected_pool: PoolDidV1,
+        handoff: &elastos_protected_content_contracts::SignedPoolMintHandoffV1,
+        now: u64,
+    ) -> Result<PoolProvisionedNodeShareV1, RemoteShareWriteError> {
+        let statement = handoff
+            .verify_at(now)
+            .map_err(|_| RemoteShareWriteError::Refused)?;
+        if statement.mint_share().statement().pool() != &expected_pool
+            || statement.record().selected_node_public_key() != self.node_public_key
+        {
+            return Err(RemoteShareWriteError::Refused);
+        }
+        let store = NodeLocalShareStoreV1::new(
+            self.node_public_key,
+            self.data_root.join(NODE_SHARE_STORE_DIR),
+        );
+        store
+            .provision_handoff_share_classified(&handoff, &self.node_custody_secret, now)
+            .map_err(|error| {
+                if error.proves_not_stored() {
+                    RemoteShareWriteError::Refused
+                } else {
+                    RemoteShareWriteError::OutcomeUnknown
+                }
+            })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -529,6 +529,21 @@ pub(crate) fn creator_finality_publication_recorded(
             "creator finality listing belongs to a different principal"
         );
     }
+    let mint = super::runtime_mint_journal(data_dir).load(mint_id)?;
+    if mint.custody_terminal()
+        == Some(elastos_protected_content_runtime::RuntimeCustodyTerminalKind::QuorumProvisioned)
+    {
+        let proof = mint
+            .quorum_evidence()
+            .ok_or_else(|| anyhow::anyhow!("quorum publication has no retained evidence"))?;
+        return Ok(crate::library::quorum_listing_publication_recorded(
+            data_dir,
+            principal_id,
+            mint_id,
+            listing_uri,
+            proof.provisioning_id().digest(),
+        ));
+    }
     Ok(crate::library::listing_publication_recorded(
         data_dir,
         principal_id,
@@ -540,6 +555,7 @@ pub(crate) fn creator_finality_publication_recorded(
 pub(crate) enum CreatorFinalityObservedState {
     Awaiting,
     ClosedWithoutSignature,
+    FinalizedRevert,
     Signed,
     Mined,
     Settled,
@@ -559,7 +575,8 @@ pub(crate) const fn creator_finality_action(
 ) -> CreatorFinalityAction {
     match observed {
         CreatorFinalityObservedState::Awaiting => CreatorFinalityAction::Wait,
-        CreatorFinalityObservedState::ClosedWithoutSignature => CreatorFinalityAction::Deactivate,
+        CreatorFinalityObservedState::ClosedWithoutSignature
+        | CreatorFinalityObservedState::FinalizedRevert => CreatorFinalityAction::Deactivate,
         CreatorFinalityObservedState::Signed
         | CreatorFinalityObservedState::Mined
         | CreatorFinalityObservedState::Settled => CreatorFinalityAction::Advance,

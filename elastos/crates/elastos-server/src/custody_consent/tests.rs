@@ -4025,7 +4025,7 @@ impl ListedItem {
         )
         .unwrap();
         let (minter_key, _) = elastos_identity::derive_did(&[minter_seed; 32]);
-        let statement = elastos_protected_content_contracts::PoolMintShareStatementV1::new(
+        let statement = elastos_protected_content_contracts::PoolMintShareStatementV2::new(
             pool,
             elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1::new(
                 minter_key.verifying_key().to_bytes(),
@@ -4033,6 +4033,15 @@ impl ListedItem {
             .unwrap(),
             envelope,
             kid.unwrap_or(own_kid),
+            package
+                .chain_namespace
+                .trim_start_matches("eip155:")
+                .parse()
+                .unwrap(),
+            hex::decode(package.operative.trim_start_matches("0x"))
+                .unwrap()
+                .try_into()
+                .unwrap(),
         )
         .unwrap();
         use ed25519_dalek::Signer as _;
@@ -4042,7 +4051,7 @@ impl ListedItem {
             .to_vec();
         package.pool_mint_share_b64 = Some(
             base64::engine::general_purpose::STANDARD.encode(
-                elastos_protected_content_contracts::SignedPoolMintShareV1::new(
+                elastos_protected_content_contracts::SignedPoolMintShareV2::new(
                     statement, signature,
                 )
                 .unwrap()

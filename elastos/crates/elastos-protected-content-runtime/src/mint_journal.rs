@@ -48,6 +48,8 @@ const STORE_DIGEST_DOMAIN: &[u8] = b"elastos/protected-content/runtime-mint-jour
 // Only remote mints use v7. Their record refers to the exact stored remote
 // request and signed completion rather than claiming local node receipts.
 const STORE_MAGIC_REMOTE: &[u8; 8] = b"epc-mj07";
+const STORE_MAGIC_QUORUM: &[u8; 8] = b"epc-mj08";
+const STORE_DIGEST_DOMAIN_QUORUM: &[u8] = b"elastos/protected-content/runtime-mint-journal/v8";
 const STORE_DIGEST_DOMAIN_REMOTE: &[u8] = b"elastos/protected-content/runtime-mint-journal/v7";
 // v2 is the pre-Task-12b intent format: a positional (no discriminant) media
 // declaration (mime_type/codecs/clear_init_sha256/clear_segment_sha256) is
@@ -127,6 +129,7 @@ pub enum RuntimeMintJournalError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeCustodyTerminalKind {
     CustodyProvisioned,
+    QuorumProvisioned,
     AbortedPartialProvision,
 }
 
@@ -1149,6 +1152,7 @@ enum RuntimeMintIntentProtectSettlement {
     Cancelled,
     Closed,
     AlreadyAbsent,
+    ClosedWithRetainedPackage,
 }
 
 impl fmt::Debug for RuntimeMintIntent {
@@ -1584,6 +1588,16 @@ impl RuntimeMintIntent {
             self.protect_state,
             RuntimeMintIntentProtectState::SettledBeforeDraft(
                 RuntimeMintIntentProtectSettlement::Closed
+                    | RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage
+            )
+        )
+    }
+
+    pub const fn protect_requires_retained_package(&self) -> bool {
+        matches!(
+            self.protect_state,
+            RuntimeMintIntentProtectState::SettledBeforeDraft(
+                RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage
             )
         )
     }
@@ -1622,7 +1636,8 @@ impl RuntimeMintIntent {
                 RuntimeMintIntentProtectSettlement::Cancelled,
             ) => Some("cancelled"),
             RuntimeMintIntentProtectState::SettledBeforeDraft(
-                RuntimeMintIntentProtectSettlement::Closed,
+                RuntimeMintIntentProtectSettlement::Closed
+                | RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage,
             ) => Some("closed"),
             RuntimeMintIntentProtectState::SettledBeforeDraft(
                 RuntimeMintIntentProtectSettlement::AlreadyAbsent,
@@ -1748,6 +1763,110 @@ impl RuntimeMintNodeReceipt {
 
     pub const fn owner_state_root(&self) -> Digest32 {
         self.owner_state_root
+    }
+}
+
+/// Identity-only evidence that the server verified a holder's durable copy ACK.
+/// The server owns signature, authenticated holder, current consent, descriptor,
+/// epoch, exact ticket and scoped storage-receipt verification. This constructor
+/// checks shape only; callers must finish those checks before calling it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeMintVerifiedHandoffCopy {
+    holder_receipt: RuntimeMintNodeReceipt,
+    ack_digest: Digest32,
+    scope_receipt_binding: Digest32,
+}
+
+impl RuntimeMintVerifiedHandoffCopy {
+    pub fn from_verified_ack(
+        holder_receipt: RuntimeMintNodeReceipt,
+        ack_digest: Digest32,
+        scope_receipt_binding: Digest32,
+    ) -> Result<Self, RuntimeMintJournalError> {
+        if ack_digest == Digest32::new([0; 32]) || scope_receipt_binding == Digest32::new([0; 32]) {
+            return Err(RuntimeMintJournalError::InvalidSelection);
+        }
+        Ok(Self {
+            holder_receipt,
+            ack_digest,
+            scope_receipt_binding,
+        })
+    }
+
+    pub fn holder_receipt(&self) -> &RuntimeMintNodeReceipt {
+        &self.holder_receipt
+    }
+    pub const fn ack_digest(&self) -> Digest32 {
+        self.ack_digest
+    }
+    pub const fn scope_receipt_binding(&self) -> Digest32 {
+        self.scope_receipt_binding
+    }
+}
+
+/// Two vetted holder copies of the same missing recipient's sealed delivery.
+/// The server verifies each signed ACK binds the mint, missing recipient,
+/// stable provisioning ID, exact record, mint share/ticket, content receipt,
+/// and its scope receipt before constructing this identity-only evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeMintVerifiedQuorumEvidence {
+    missing_recipient: NodePublicKey,
+    provisioning_id: RuntimeCustodyProvisioningIdV1,
+    record_identity: CustodyNodeProvisioningRecordIdentityV1,
+    content_receipt_digest: Digest32,
+    copies: [RuntimeMintVerifiedHandoffCopy; 2],
+}
+
+impl RuntimeMintVerifiedQuorumEvidence {
+    pub fn new(
+        missing_recipient: NodePublicKey,
+        provisioning_id: RuntimeCustodyProvisioningIdV1,
+        record_identity: CustodyNodeProvisioningRecordIdentityV1,
+        content_receipt_digest: Digest32,
+        mut copies: [RuntimeMintVerifiedHandoffCopy; 2],
+    ) -> Result<Self, RuntimeMintJournalError> {
+        copies.sort_by_key(|copy| *copy.holder_receipt.node_public_key.as_bytes());
+        let value = Self {
+            missing_recipient,
+            provisioning_id,
+            record_identity,
+            content_receipt_digest,
+            copies,
+        };
+        value.validate_shape()?;
+        Ok(value)
+    }
+
+    fn validate_shape(&self) -> Result<(), RuntimeMintJournalError> {
+        if self.content_receipt_digest == Digest32::new([0; 32])
+            || self.copies[0].holder_receipt.node_public_key
+                == self.copies[1].holder_receipt.node_public_key
+            || self.copies[0].ack_digest == self.copies[1].ack_digest
+            || self.copies.iter().any(|copy| {
+                copy.holder_receipt.node_public_key == self.missing_recipient
+                    || copy.ack_digest == Digest32::new([0; 32])
+                    || copy.scope_receipt_binding == Digest32::new([0; 32])
+            })
+        {
+            return Err(RuntimeMintJournalError::InvalidSelection);
+        }
+        Ok(())
+    }
+
+    pub const fn missing_recipient(&self) -> NodePublicKey {
+        self.missing_recipient
+    }
+    pub const fn provisioning_id(&self) -> RuntimeCustodyProvisioningIdV1 {
+        self.provisioning_id
+    }
+    pub const fn record_identity(&self) -> CustodyNodeProvisioningRecordIdentityV1 {
+        self.record_identity
+    }
+    pub const fn content_receipt_digest(&self) -> Digest32 {
+        self.content_receipt_digest
+    }
+    pub fn copies(&self) -> &[RuntimeMintVerifiedHandoffCopy; 2] {
+        &self.copies
     }
 }
 
@@ -2793,6 +2912,7 @@ pub struct PersistedRuntimeMint {
     custody_terminal: Option<RuntimeCustodyTerminalKind>,
     content_availability: Option<RuntimeVerifiedContentAvailability>,
     creator_state: Option<RuntimeMintCreatorState>,
+    quorum_evidence: Option<RuntimeMintVerifiedQuorumEvidence>,
 }
 
 impl fmt::Debug for PersistedRuntimeMint {
@@ -2830,6 +2950,74 @@ impl PersistedRuntimeMint {
 
     pub fn creator_state(&self) -> Option<&RuntimeMintCreatorState> {
         self.creator_state.as_ref()
+    }
+
+    pub fn quorum_evidence(&self) -> Option<&RuntimeMintVerifiedQuorumEvidence> {
+        self.quorum_evidence.as_ref()
+    }
+
+    /// A quorum keeps its actual receipt count distinct from full provisioning.
+    pub fn custody_ready_for_publish(&self) -> bool {
+        match self.custody_terminal {
+            Some(RuntimeCustodyTerminalKind::CustodyProvisioned) => true,
+            Some(RuntimeCustodyTerminalKind::QuorumProvisioned) => self.validate_quorum().is_ok(),
+            _ => false,
+        }
+    }
+
+    fn validate_quorum(&self) -> Result<(), RuntimeMintJournalError> {
+        let proof = self
+            .quorum_evidence
+            .as_ref()
+            .ok_or(RuntimeMintJournalError::Corrupt)?;
+        proof.validate_shape()?;
+        let availability = self
+            .content_availability
+            .as_ref()
+            .ok_or(RuntimeMintJournalError::Corrupt)?;
+        if self.remote_request_id.is_some()
+            || self.custody_terminal != Some(RuntimeCustodyTerminalKind::QuorumProvisioned)
+            || self.draft.threshold.required() != 2
+            || self.draft.threshold.total() != 3
+            || self.node_states.len() != 3
+            || self.accepted_orphans().len() != 2
+            || self.uncertain_node_count() != 1
+            || availability.receipt_digest() != proof.content_receipt_digest
+            || !availability.matches_draft(&self.draft)
+            || crate::mint::mint_node_provisioning_id(self.draft.mint_id, proof.missing_recipient)
+                .map_err(|_| RuntimeMintJournalError::Corrupt)?
+                != proof.provisioning_id
+        {
+            return Err(RuntimeMintJournalError::Corrupt);
+        }
+        let missing = self
+            .node_states
+            .iter()
+            .find(|node| node.binding.node_public_key == proof.missing_recipient)
+            .ok_or(RuntimeMintJournalError::Corrupt)?;
+        if missing.receipt.is_some() || missing.effect != RuntimeMintNodeEffectV1::Uncertain {
+            return Err(RuntimeMintJournalError::Corrupt);
+        }
+        for copy in &proof.copies {
+            let node = self
+                .node_states
+                .iter()
+                .find(|node| node.binding.node_public_key == copy.holder_receipt.node_public_key)
+                .ok_or(RuntimeMintJournalError::Corrupt)?;
+            if node.receipt.as_ref() != Some(&copy.holder_receipt)
+                || node.effect != RuntimeMintNodeEffectV1::Uncertain
+                || node.binding.owner_state_root != copy.holder_receipt.owner_state_root
+                || crate::mint::mint_node_provisioning_id(
+                    self.draft.mint_id,
+                    node.binding.node_public_key,
+                )
+                .map_err(|_| RuntimeMintJournalError::Corrupt)?
+                    != copy.holder_receipt.provisioning_id
+            {
+                return Err(RuntimeMintJournalError::Corrupt);
+            }
+        }
+        Ok(())
     }
 
     pub fn accepted_orphans(&self) -> Vec<&RuntimeMintNodeReceipt> {
@@ -2904,6 +3092,7 @@ impl RuntimeMintJournal {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         self.write_or_replay(&record)
     }
@@ -2959,6 +3148,7 @@ impl RuntimeMintJournal {
             custody_terminal: Some(RuntimeCustodyTerminalKind::CustodyProvisioned),
             content_availability: Some(evidence),
             creator_state: None,
+            quorum_evidence: None,
         };
         if verified.identity() != draft.content_identity()
             || !record_matches_intent(&record, &intent)
@@ -3565,6 +3755,27 @@ impl RuntimeMintJournal {
         )
     }
 
+    /// Record that this attempt must reuse its saved package on Resume. The
+    /// caller installs and syncs the encrypted package before this transition.
+    pub fn mark_intent_protect_package_retained(
+        &self,
+        request_id: Digest32,
+    ) -> Result<(), RuntimeMintJournalError> {
+        let _lock = ExclusiveFileLock::acquire(&self.lock_path)?;
+        self.ensure_root_dir()?;
+        let mut intent = self.read_intent(request_id)?;
+        if intent.protect_requires_retained_package() {
+            return Ok(());
+        }
+        if !intent.protect_settled_closed_before_draft() {
+            return Err(RuntimeMintJournalError::Conflict);
+        }
+        intent.protect_state = RuntimeMintIntentProtectState::SettledBeforeDraft(
+            RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage,
+        );
+        self.write_replace_intent(&intent)
+    }
+
     pub fn mark_intent_protect_already_absent_before_draft(
         &self,
         request_id: Digest32,
@@ -3741,6 +3952,49 @@ impl RuntimeMintJournal {
         Ok(record)
     }
 
+    /// Commit vetted holder copies, quorum authority and content availability
+    /// in one durable replacement. An error authorizes no subsequent effect;
+    /// a caller may resume only from a fresh, successfully validated load.
+    pub fn commit_quorum_provisioned(
+        &self,
+        mint_id: Digest32,
+        requirement: &RuntimeContentAvailabilityRequirement,
+        availability: RuntimeVerifiedContentAvailability,
+        evidence: RuntimeMintVerifiedQuorumEvidence,
+    ) -> Result<PersistedRuntimeMint, RuntimeMintJournalError> {
+        let _lock = ExclusiveFileLock::acquire(&self.lock_path)?;
+        self.ensure_root_dir()?;
+        let mut record = self.read_record(mint_id)?;
+        if !availability.matches_requirement(requirement)
+            || !availability.matches_draft(&record.draft)
+        {
+            return Err(RuntimeMintJournalError::Conflict);
+        }
+        if record.custody_terminal == Some(RuntimeCustodyTerminalKind::QuorumProvisioned)
+            && record.quorum_evidence.as_ref() == Some(&evidence)
+            && record.content_availability.as_ref() == Some(&availability)
+        {
+            record.validate_quorum()?;
+            sync_directory(&self.root_dir)?;
+            return Ok(record);
+        }
+        if record.custody_terminal.is_some()
+            || record.quorum_evidence.is_some()
+            || record.content_availability.is_some()
+            || record.creator_state.is_some()
+        {
+            return Err(RuntimeMintJournalError::Conflict);
+        }
+        record.custody_terminal = Some(RuntimeCustodyTerminalKind::QuorumProvisioned);
+        record.content_availability = Some(availability);
+        record.quorum_evidence = Some(evidence);
+        record
+            .validate_quorum()
+            .map_err(|_| RuntimeMintJournalError::Conflict)?;
+        self.write_replace(&record)?;
+        Ok(record)
+    }
+
     pub fn mark_aborted_partial_provision(
         &self,
         mint_id: Digest32,
@@ -3767,7 +4021,7 @@ impl RuntimeMintJournal {
         let _lock = ExclusiveFileLock::acquire(&self.lock_path)?;
         self.ensure_root_dir()?;
         let mut record = self.read_record(mint_id)?;
-        if record.custody_terminal != Some(RuntimeCustodyTerminalKind::CustodyProvisioned)
+        if !record.custody_ready_for_publish()
             || !evidence.matches_requirement(requirement)
             || !evidence.matches_draft(&record.draft)
         {
@@ -3791,9 +4045,7 @@ impl RuntimeMintJournal {
         let _lock = ExclusiveFileLock::acquire(&self.lock_path)?;
         self.ensure_root_dir()?;
         let mut record = self.read_record(mint_id)?;
-        if record.content_availability.is_none()
-            || record.custody_terminal != Some(RuntimeCustodyTerminalKind::CustodyProvisioned)
-        {
+        if record.content_availability.is_none() || !record.custody_ready_for_publish() {
             return Err(RuntimeMintJournalError::Conflict);
         }
         match &record.creator_state {
@@ -4627,6 +4879,11 @@ impl RuntimeMintJournal {
 }
 
 fn encode_record(record: &PersistedRuntimeMint) -> Result<Vec<u8>, RuntimeMintJournalError> {
+    if record.quorum_evidence.is_some()
+        || record.custody_terminal == Some(RuntimeCustodyTerminalKind::QuorumProvisioned)
+    {
+        record.validate_quorum()?;
+    }
     let mut payload = Vec::new();
     push_digest(&mut payload, record.draft.mint_id);
     // v6 record framing: kind byte ‖ nested canonical bytes, unlike the
@@ -4679,6 +4936,7 @@ fn encode_record(record: &PersistedRuntimeMint) -> Result<Vec<u8>, RuntimeMintJo
         None => 0,
         Some(RuntimeCustodyTerminalKind::CustodyProvisioned) => 1,
         Some(RuntimeCustodyTerminalKind::AbortedPartialProvision) => 2,
+        Some(RuntimeCustodyTerminalKind::QuorumProvisioned) => 3,
     });
     match &record.content_availability {
         None => payload.push(0),
@@ -4728,7 +4986,24 @@ fn encode_record(record: &PersistedRuntimeMint) -> Result<Vec<u8>, RuntimeMintJo
             push_nested(&mut payload, &bytes)?;
         }
     }
-    let (magic, domain) = if let Some(request_id) = record.remote_request_id {
+    let (magic, domain) = if let Some(proof) = &record.quorum_evidence {
+        payload.extend_from_slice(proof.missing_recipient.as_bytes());
+        push_digest(&mut payload, proof.provisioning_id.digest());
+        push_digest(&mut payload, proof.record_identity.record_sha256());
+        payload.extend_from_slice(&proof.record_identity.record_bytes().to_be_bytes());
+        push_digest(&mut payload, proof.content_receipt_digest);
+        for copy in &proof.copies {
+            let receipt = &copy.holder_receipt;
+            payload.extend_from_slice(receipt.node_public_key.as_bytes());
+            push_digest(&mut payload, receipt.provisioning_id.digest());
+            push_digest(&mut payload, receipt.record_identity.record_sha256());
+            payload.extend_from_slice(&receipt.record_identity.record_bytes().to_be_bytes());
+            push_digest(&mut payload, receipt.owner_state_root);
+            push_digest(&mut payload, copy.ack_digest);
+            push_digest(&mut payload, copy.scope_receipt_binding);
+        }
+        (STORE_MAGIC_QUORUM, STORE_DIGEST_DOMAIN_QUORUM)
+    } else if let Some(request_id) = record.remote_request_id {
         push_digest(&mut payload, request_id);
         (STORE_MAGIC_REMOTE, STORE_DIGEST_DOMAIN_REMOTE)
     } else {
@@ -4740,6 +5015,9 @@ fn encode_record(record: &PersistedRuntimeMint) -> Result<Vec<u8>, RuntimeMintJo
         hasher.update(&payload);
         hasher.finalize()
     };
+    if 8 + 32 + payload.len() > MAX_STORE_FILE_BYTES {
+        return Err(RuntimeMintJournalError::Corrupt);
+    }
     let mut out = Vec::with_capacity(8 + 32 + payload.len());
     out.extend_from_slice(magic);
     out.extend_from_slice(&digest);
@@ -4937,8 +5215,11 @@ fn decode_record(bytes: &[u8]) -> Result<PersistedRuntimeMint, RuntimeMintJourna
     // identical between the two versions.
     let is_v5 = &bytes[..8] == STORE_MAGIC_V5;
     let is_remote = &bytes[..8] == STORE_MAGIC_REMOTE;
+    let is_quorum = &bytes[..8] == STORE_MAGIC_QUORUM;
     let digest_domain = if is_v5 {
         STORE_DIGEST_DOMAIN_V5
+    } else if is_quorum {
+        STORE_DIGEST_DOMAIN_QUORUM
     } else if is_remote {
         STORE_DIGEST_DOMAIN_REMOTE
     } else if &bytes[..8] == STORE_MAGIC {
@@ -4991,8 +5272,13 @@ fn decode_record(bytes: &[u8]) -> Result<PersistedRuntimeMint, RuntimeMintJourna
             failure_domain_id,
             owner_state_root,
         )?;
-        let effect = RuntimeMintNodeEffectV1::from_wire_byte(read_u8(payload, &mut off)?);
-        let has_receipt = read_u8(payload, &mut off)? != 0;
+        let effect_byte = read_u8(payload, &mut off)?;
+        let receipt_byte = read_u8(payload, &mut off)?;
+        if is_quorum && (effect_byte > 2 || receipt_byte > 1) {
+            return Err(RuntimeMintJournalError::Corrupt);
+        }
+        let effect = RuntimeMintNodeEffectV1::from_wire_byte(effect_byte);
+        let has_receipt = receipt_byte != 0;
         let receipt = if has_receipt {
             let provisioning_id =
                 RuntimeCustodyProvisioningIdV1::new(Digest32::new(read_fixed(payload, &mut off)?))
@@ -5020,6 +5306,7 @@ fn decode_record(bytes: &[u8]) -> Result<PersistedRuntimeMint, RuntimeMintJourna
         0 => None,
         1 => Some(RuntimeCustodyTerminalKind::CustodyProvisioned),
         2 => Some(RuntimeCustodyTerminalKind::AbortedPartialProvision),
+        3 if is_quorum => Some(RuntimeCustodyTerminalKind::QuorumProvisioned),
         _ => return Err(RuntimeMintJournalError::Corrupt),
     };
     let content_availability = match read_u8(payload, &mut off)? {
@@ -5092,6 +5379,50 @@ fn decode_record(bytes: &[u8]) -> Result<PersistedRuntimeMint, RuntimeMintJourna
     } else {
         None
     };
+    let quorum_evidence = if is_quorum {
+        let missing_recipient = NodePublicKey::new(read_fixed(payload, &mut off)?)
+            .map_err(|_| RuntimeMintJournalError::Corrupt)?;
+        let provisioning_id = RuntimeCustodyProvisioningIdV1::new(read_digest(payload, &mut off)?)
+            .map_err(|_| RuntimeMintJournalError::Corrupt)?;
+        let record_identity = CustodyNodeProvisioningRecordIdentityV1::new(
+            read_digest(payload, &mut off)?,
+            read_u32(payload, &mut off)?,
+        )
+        .map_err(|_| RuntimeMintJournalError::Corrupt)?;
+        let content_receipt_digest = read_digest(payload, &mut off)?;
+        let mut read_copy =
+            || -> Result<RuntimeMintVerifiedHandoffCopy, RuntimeMintJournalError> {
+                let node = NodePublicKey::new(read_fixed(payload, &mut off)?)
+                    .map_err(|_| RuntimeMintJournalError::Corrupt)?;
+                let provisioning_id =
+                    RuntimeCustodyProvisioningIdV1::new(read_digest(payload, &mut off)?)
+                        .map_err(|_| RuntimeMintJournalError::Corrupt)?;
+                let record_identity = CustodyNodeProvisioningRecordIdentityV1::new(
+                    read_digest(payload, &mut off)?,
+                    read_u32(payload, &mut off)?,
+                )
+                .map_err(|_| RuntimeMintJournalError::Corrupt)?;
+                let owner = read_digest(payload, &mut off)?;
+                RuntimeMintVerifiedHandoffCopy::from_verified_ack(
+                    RuntimeMintNodeReceipt::new(node, provisioning_id, record_identity, owner)?,
+                    read_digest(payload, &mut off)?,
+                    read_digest(payload, &mut off)?,
+                )
+                .map_err(|_| RuntimeMintJournalError::Corrupt)
+            };
+        Some(
+            RuntimeMintVerifiedQuorumEvidence::new(
+                missing_recipient,
+                provisioning_id,
+                record_identity,
+                content_receipt_digest,
+                [read_copy()?, read_copy()?],
+            )
+            .map_err(|_| RuntimeMintJournalError::Corrupt)?,
+        )
+    } else {
+        None
+    };
     if off != payload.len() {
         return Err(RuntimeMintJournalError::Corrupt);
     }
@@ -5107,14 +5438,21 @@ fn decode_record(bytes: &[u8]) -> Result<PersistedRuntimeMint, RuntimeMintJourna
     if draft.mint_id != mint_id {
         return Err(RuntimeMintJournalError::Corrupt);
     }
-    Ok(PersistedRuntimeMint {
+    let record = PersistedRuntimeMint {
         draft,
         node_states,
         remote_request_id,
         custody_terminal,
         content_availability,
         creator_state,
-    })
+        quorum_evidence,
+    };
+    if is_quorum {
+        record
+            .validate_quorum()
+            .map_err(|_| RuntimeMintJournalError::Corrupt)?;
+    }
+    Ok(record)
 }
 
 fn encode_intent(intent: &RuntimeMintIntent) -> Result<Vec<u8>, RuntimeMintJournalError> {
@@ -5193,6 +5531,9 @@ fn encode_intent(intent: &RuntimeMintIntent) -> Result<Vec<u8>, RuntimeMintJourn
         RuntimeMintIntentProtectState::SettledBeforeDraft(
             RuntimeMintIntentProtectSettlement::AlreadyAbsent,
         ) => payload.push(6),
+        RuntimeMintIntentProtectState::SettledBeforeDraft(
+            RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage,
+        ) => payload.push(9),
         RuntimeMintIntentProtectState::Completed(mint_id) => {
             payload.push(7);
             push_digest(&mut payload, mint_id);
@@ -5425,6 +5766,9 @@ fn decode_intent(bytes: &[u8]) -> Result<RuntimeMintIntent, RuntimeMintJournalEr
             RuntimeMintIntentProtectSettlement::AlreadyAbsent,
         ),
         7 => RuntimeMintIntentProtectState::Completed(read_digest(payload, &mut off)?),
+        9 if !is_v2 => RuntimeMintIntentProtectState::SettledBeforeDraft(
+            RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage,
+        ),
         8 if !is_v2 => {
             RuntimeMintIntentProtectState::RemoteSeal(Box::new(RuntimeRemoteSealRequestV1 {
                 request: SignedMintRequestV1::from_canonical_bytes(&read_nested(
@@ -6026,6 +6370,10 @@ pub(crate) fn sync_directory(path: &Path) -> Result<(), RuntimeMintJournalError>
 
 #[cfg(test)]
 mod tests {
+    mod quorum {
+        use super::*;
+        include!("mint_journal_quorum_tests.rs");
+    }
     use std::fs;
     use std::path::PathBuf;
 
@@ -7344,6 +7692,26 @@ mod tests {
     }
 
     #[test]
+    fn closed_intent_reopens_with_its_saved_package_requirement() {
+        let temp = tempdir().unwrap();
+        let root = owner_only_journal_root(&temp);
+        let journal = RuntimeMintJournal::new(&root);
+        let settled = settled_closed_intent(&journal);
+        let request_id = settled.request_id();
+        assert!(!settled.protect_requires_retained_package());
+        journal
+            .mark_intent_protect_package_retained(request_id)
+            .unwrap();
+        let journal = RuntimeMintJournal::new(&root);
+        let saved = journal.load_intent(request_id).unwrap();
+        assert!(saved.protect_settled_closed_before_draft());
+        assert!(saved.protect_requires_retained_package());
+        journal
+            .mark_intent_protect_package_retained(request_id)
+            .unwrap();
+    }
+
+    #[test]
     fn find_mint_record_for_intent_links_settled_intent_to_its_record() {
         let temp = tempdir().unwrap();
         let journal = RuntimeMintJournal::new(owner_only_journal_root(&temp));
@@ -8481,6 +8849,7 @@ mod tests {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         let encoded = encode_record(&record).unwrap();
         let payload = &encoded[40..];
@@ -8736,6 +9105,7 @@ mod tests {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         let mut encoded = encode_record(&record).unwrap();
         // Layout: MAGIC(8) ++ record digest(32) ++ payload, where payload is
@@ -9102,6 +9472,7 @@ mod tests {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         let encoded = encode_record(&record).unwrap();
         assert_eq!(encoded[8 + 32 + 32 + 4], CONTENT_IDENTITY_KIND_MEDIA_DASH);
@@ -9130,6 +9501,7 @@ mod tests {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         assert!(encode_record(&big_record).unwrap().len() <= MAX_STORE_FILE_BYTES);
     }
@@ -9399,6 +9771,7 @@ mod tests {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         let intent_for = |kid: u8, renditions: Vec<RuntimeMintIntentRenditionV2>| {
             RuntimeMintIntent::new_media_dash(

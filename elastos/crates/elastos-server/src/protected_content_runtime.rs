@@ -242,6 +242,7 @@ mod creator;
 mod custody;
 mod library_publish;
 mod listing;
+mod mint_staging;
 mod publish_engine;
 mod viewer;
 
@@ -250,6 +251,7 @@ pub use self::custody::*;
 pub use self::library_publish::*;
 pub(crate) use self::listing::*;
 pub use self::viewer::*;
+pub(crate) use custody::provision_handoff_share_child;
 
 const PROTECTED_CONTENT_ROOT: &str = "protected-content";
 const CUSTODY_COMPOSITION_CONFIG_FILE: &str = "protected-content/custody-composition.json";
@@ -663,6 +665,31 @@ fn runtime_mint_attempt_state(
         Err(_) => anyhow::bail!("Runtime custody mint intent is unavailable"),
     };
     Ok(Some((attempt.request_id(), intent)))
+}
+
+pub(crate) async fn renew_expired_mint_pool_pins(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    requested: Option<&str>,
+) {
+    let pool = match requested {
+        Some(did) => match elastos_protected_content_contracts::PoolDidV1::parse_did_key(did) {
+            Ok(pool) => Some(pool),
+            Err(_) => return,
+        },
+        None => None,
+    };
+    if let Err(error) = crate::custody_pool_resolver::renew_expired_known_pools_filtered(
+        data_dir,
+        registry,
+        pool.as_ref(),
+        None,
+        crate::auth::now_ts(),
+    )
+    .await
+    {
+        tracing::debug!(%error, "expired mint pool pin could not be renewed");
+    }
 }
 
 /// Plan B POOL-MINT: the pool this mint goes into.

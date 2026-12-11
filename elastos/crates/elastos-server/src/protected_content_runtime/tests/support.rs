@@ -121,6 +121,11 @@ pub(super) struct ContentAvailabilityTestConfig {
     pub(super) malformed_receipt: bool,
     pub(super) mutate_fetch_path: Option<String>,
     pub(super) mutate_manifest_extra_file: bool,
+    /// Unscoped replication answers report one local replica. Scoped ensure
+    /// with at least two `placement_targets` reports network proof.
+    pub(super) owner_member_mint_placement: bool,
+    /// While a scoped ensure runs, assert Carrier mint replica grants exist.
+    pub(super) mint_grant_home: Option<PathBuf>,
 }
 
 impl ContentAvailabilityTestConfig {
@@ -138,6 +143,21 @@ impl ContentAvailabilityTestConfig {
             malformed_receipt: false,
             mutate_fetch_path: None,
             mutate_manifest_extra_file: false,
+            owner_member_mint_placement: false,
+            mint_grant_home: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn owner_member_mint_placement() -> Self {
+        Self {
+            stamp_at_issue: true,
+            owner_member_mint_placement: true,
+            status: "local_pinned".to_string(),
+            replicas: 1,
+            live_multi_peer_proof: Some(false),
+            mint_grant_home: None,
+            ..Self::accepted()
         }
     }
 
@@ -270,6 +290,35 @@ impl ContentAvailabilityTestProvider {
     }
 
     pub(super) async fn status(&self) -> Result<Value, ProviderError> {
+        self.status_for_request(None).await
+    }
+
+    fn availability_outcome_for_request(
+        &self,
+        request: Option<&Value>,
+    ) -> (String, u32, Option<bool>) {
+        if !self.config.owner_member_mint_placement {
+            return (
+                self.config.status.clone(),
+                self.config.replicas,
+                self.config.live_multi_peer_proof,
+            );
+        }
+        let requirements = request.and_then(|request| request.get("availability_requirements"));
+        let scoped = requirements
+            .and_then(|requirements| requirements.get(crate::content::MINT_REPLICA_SCOPE))
+            .is_some();
+        let targets = requirements
+            .map(|requirements| crate::content::placement_targets(Some(requirements)))
+            .unwrap_or_default();
+        if scoped && targets.len() >= 2 {
+            ("network_available".to_string(), 3, Some(true))
+        } else {
+            ("local_pinned".to_string(), 1, Some(false))
+        }
+    }
+
+    async fn status_for_request(&self, request: Option<&Value>) -> Result<Value, ProviderError> {
         if self.config.malformed_receipt {
             return Ok(ok_provider_response(json!({
                 "receipt": {
@@ -296,6 +345,8 @@ impl ContentAvailabilityTestProvider {
             .or(manifest.publisher_did.as_deref())
             .ok_or_else(|| ProviderError::Provider("missing publisher identity".to_string()))?;
         let cid = self.config.receipt_cid.as_deref().unwrap_or(Self::CID);
+        let (status, replicas, live_multi_peer_proof) =
+            self.availability_outcome_for_request(request);
         let payload = crate::content::AvailabilityReceipt {
             schema: "elastos.content.availability.receipt/v1".to_string(),
             cid: cid.to_string(),
@@ -304,11 +355,9 @@ impl ContentAvailabilityTestProvider {
             publisher_did: publisher_did.to_string(),
             provider: "content".to_string(),
             policy: self.config.policy.clone(),
-            status: self.config.status.clone(),
-            replicas: self.config.replicas,
-            peer_selection: self
-                .config
-                .live_multi_peer_proof
+            status,
+            replicas,
+            peer_selection: live_multi_peer_proof
                 .map(|live_multi_peer_proof| {
                     json!({
                         "live_multi_peer_proof": live_multi_peer_proof,
@@ -530,7 +579,42 @@ impl Provider for ContentAvailabilityTestProvider {
                     == super::super::PROTECTED_CONTENT_REPLICATION_POLICY
                     && request.get("object_did").is_some() =>
             {
-                self.status().await
+                if let Some(home) = self.config.mint_grant_home.as_deref() {
+                    let requirements = request
+                        .get("availability_requirements")
+                        .expect("scoped ensure carries requirements");
+                    let scope_id = requirements
+                        .get(crate::content::MINT_REPLICA_SCOPE)
+                        .and_then(Value::as_str)
+                        .expect("scoped ensure carries mint_replica_scope");
+                    let targets = crate::content::placement_targets(Some(requirements));
+                    assert_eq!(
+                        targets.len(),
+                        2,
+                        "owner scoped ensure names two Carrier members"
+                    );
+                    let cid = Self::CID;
+                    for peer in &targets {
+                        assert!(
+                            crate::carrier::active_mint_replica_grant_for_tests(
+                                home, cid, peer, scope_id,
+                            )
+                            .is_some(),
+                            "missing mint replica grant for {peer}"
+                        );
+                    }
+                    assert!(
+                        crate::carrier::active_mint_replica_grant_for_tests(
+                            home,
+                            cid,
+                            &peer_did_for_seed(0xff),
+                            scope_id,
+                        )
+                        .is_none(),
+                        "wrong peer must not receive a mint replica grant"
+                    );
+                }
+                self.status_for_request(Some(request)).await
             }
             Some("ensure") => Ok(ok_provider_response(json!({
                 "availability": { "status": self.config.status.clone() },
@@ -6238,22 +6322,8 @@ pub(super) fn shared_metadata_from_producer(identities: &SharedIdentities) -> Va
         access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce,
         reseller_cut: None,
     };
-    let listing = crate::library::RuntimeCustodyListingTerms {
-        title: "Shared proof".to_string(),
-        description: String::new(),
-        category: String::new(),
-        tags: Vec::new(),
-        thumbnail: None,
-        royalties: Vec::new(),
-        access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce,
-        reseller_cut: None,
-        adult: false,
-        licensing: None,
-        legal_attestation: None,
-    };
     let files =
-        crate::protected_content_elacity_metadata::elacity_metadata_files(Some(&listing), &inputs)
-            .unwrap();
+        crate::protected_content_elacity_metadata::elacity_metadata_files(None, &inputs).unwrap();
     assert_eq!(files[0].0, "metadata.json");
     serde_json::from_slice(&files[0].1).unwrap()
 }
@@ -7366,6 +7436,37 @@ pub(super) async fn library_mint_harness(
         input,
         content,
     }
+}
+
+/// A library mint harness for an owner Home that is also one pool member among
+/// a local node and two authenticated Carrier peer routes.
+#[cfg(unix)]
+pub(super) async fn owner_member_library_mint_harness(principal: &str) -> LibraryMintHarness {
+    let harness = library_mint_harness(principal, &[(DASH_VIDEO, 2), (DASH_AUDIO, 2)]).await;
+    super::super::write_owner_only_bytes(
+        &crate::custody_pool_setup::policy_authority_key_path(&harness.data_dir),
+        &[0x71; 32],
+    )
+    .unwrap();
+    let now = crate::auth::now_ts();
+    let _owned = crate::custody_pool_descriptor::owner_descriptor(&harness.data_dir, now)
+        .unwrap()
+        .expect("installed owner composition must produce a signed pool descriptor");
+    harness
+        .registry
+        .unregister_sub_provider("content")
+        .await
+        .unwrap();
+    let (device_key, _) = derived_device_key_for_seed(0x21);
+    let mut placement = ContentAvailabilityTestConfig::owner_member_mint_placement();
+    placement.mint_grant_home = Some(harness.data_dir.clone());
+    let content = ContentAvailabilityTestProvider::with_signing_key(device_key, placement);
+    harness
+        .registry
+        .register_sub_provider("content", content.clone())
+        .await
+        .unwrap();
+    LibraryMintHarness { content, ..harness }
 }
 
 #[cfg(unix)]

@@ -31,7 +31,8 @@ use elastos_protected_content_custody::{
 use elastos_protected_content_provider_contracts::{
     AuthorizeRemoteSealShareReplyV1, AuthorizeRemoteSealShareRequestV1, CustodyProviderRequestOpV1,
     CustodyProviderRequestV1, CustodyProviderRequestValidationErrorV1, CustodyProviderResponseV1,
-    PoolCustodyRequestOpV1, PoolCustodyRequestV1, PoolCustodyResponseV1, ProviderFailureCodeV1,
+    HandoffShareProvisionReplyV1, PoolCustodyRequestOpV1, PoolCustodyRequestV1,
+    PoolCustodyResponseV1, ProviderFailureCodeV1, ProvisionHandoffShareCommandV1,
     ProvisionRemoteShareCommandV1, RemoteSealAttestationReplyV1, RemoteSealAttestationRequestV1,
     RemoteShareProvisionReplyV1, RemoteShareProvisionRequestV1, RightsProviderResponseV1,
     SignRemoteSealCompletionReplyV1, SignRemoteSealCompletionRequestV1,
@@ -39,7 +40,8 @@ use elastos_protected_content_provider_contracts::{
     ValidatedRightsProviderRequestV1, ATTEST_REMOTE_SEAL_UPLOAD_OP, AUTHORIZE_REMOTE_SEAL_SHARE_OP,
     CUSTODY_PROVIDER_REQUEST_SCHEMA_V1, CUSTODY_PROVIDER_RESPONSE_SCHEMA_V1,
     MAX_PROVIDER_FRAME_BYTES_V1, MAX_REMOTE_SEAL_COMPLETION_BYTES_V1,
-    PROVISION_REMOTE_SHARE_CHILD_OP, SIGN_REMOTE_SEAL_COMPLETION_OP,
+    PROVISION_HANDOFF_SHARE_CHILD_OP, PROVISION_REMOTE_SHARE_CHILD_OP,
+    SIGN_REMOTE_SEAL_COMPLETION_OP,
 };
 use elastos_protected_content_rights::{
     chain_rights_evidence_request_any, evaluate_validated_rights_with_evidence_at,
@@ -206,6 +208,9 @@ impl CustodyProvider {
             Some(PROVISION_REMOTE_SHARE_CHILD_OP) => {
                 (self.handle_remote_share_provision(value), false)
             }
+            Some(PROVISION_HANDOFF_SHARE_CHILD_OP) => {
+                (self.handle_handoff_share_provision(value), false)
+            }
             _ => (invalid_request(), false),
         }
     }
@@ -370,6 +375,61 @@ impl CustodyProvider {
             return invalid_request();
         };
         ProviderResponse::ok(json!(RemoteSealAttestationReplyV1 { attestation }))
+    }
+
+    fn handle_handoff_share_provision(&mut self, value: Value) -> ProviderResponse {
+        let Some(set) = self.roots.as_mut() else {
+            return not_configured();
+        };
+        let Ok(ProvisionHandoffShareCommandV1::ProvisionHandoffShare {
+            pool_authority,
+            mint_handoff,
+            now_unix_seconds,
+        }) = serde_json::from_value(value)
+        else {
+            return invalid_request();
+        };
+        let Ok(issuer) = CustodyEpochIssuerKeyV1::new(pool_authority) else {
+            return invalid_request();
+        };
+        let pool = PoolDidV1::from_issuer(issuer);
+        let handoff = match base64::engine::general_purpose::STANDARD.decode(&mint_handoff) {
+            Ok(bytes) => {
+                elastos_protected_content_contracts::SignedPoolMintHandoffV1::from_canonical_bytes(
+                    &bytes,
+                )
+                .ok()
+            }
+            Err(_) => None,
+        };
+        let Some(handoff) = handoff else {
+            return provisioning_refused();
+        };
+        let Some(statement) = handoff.verify_at(now_unix_seconds).ok() else {
+            return provisioning_refused();
+        };
+        let node = statement.record().selected_node_public_key();
+        let Some(root) = set.roots.get_mut(&node) else {
+            return set.unconfigured_or_unknown(node);
+        };
+        let outcome = root
+            .loaded
+            .provision_handoff_share(pool, &handoff, now_unix_seconds);
+        let stored = match outcome {
+            Ok(stored) => stored,
+            Err(RemoteShareWriteError::Refused) => return provisioning_refused(),
+            Err(RemoteShareWriteError::OutcomeUnknown) => return backend_unavailable(),
+        };
+        let receipt = stored.provisioned().receipt();
+        let record = receipt.record_identity();
+        ProviderResponse::ok(json!(HandoffShareProvisionReplyV1 {
+            selected_node_public_key: *receipt.selected_node_public_key().as_bytes(),
+            record_sha256: *record.record_sha256().as_bytes(),
+            record_bytes: record.record_bytes(),
+            provisioning_id: *receipt.provisioning_id().digest().as_bytes(),
+            provisioning_operation_hash: *receipt.provisioning_operation_hash().as_bytes(),
+            already_stored: stored.already_stored(),
+        }))
     }
 
     fn handle_remote_share_provision(&mut self, value: Value) -> ProviderResponse {

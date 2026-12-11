@@ -2850,6 +2850,7 @@ mod custody;
 mod format_fixtures;
 mod library_publish;
 mod listing;
+#[cfg(unix)]
 mod owner_member_mint;
 mod support;
 mod viewer;

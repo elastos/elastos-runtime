@@ -622,6 +622,8 @@ export function readServedPools(answer) {
       status: item.status,
       termEnd: Number.isInteger(item.term_end) && item.term_end > 0 ? item.term_end * 1000 : 0,
       sharesHeld: Number.isInteger(item.shares_held) && item.shares_held >= 0 ? item.shares_held : null,
+      pendingMintHandoffs: Number.isInteger(item.pending_mint_handoffs) && item.pending_mint_handoffs > 0
+        ? item.pending_mint_handoffs : 0,
       publisherConfirmed: item.publisher_confirmed === true,
     }));
 }

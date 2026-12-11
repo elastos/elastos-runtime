@@ -359,6 +359,23 @@ export function recoveryBundleNudgeVisible(storage, { listed = false, recoveryCo
   }
 }
 
+export function creatorRecoveryKitNotice(coverage) {
+  const finalized = coverage?.finalized_count;
+  if (!Number.isSafeInteger(finalized) || finalized < 1) return "";
+  const missing = coverage.missing_count;
+  if (coverage.status === "outdated" && Number.isSafeInteger(missing) && missing > 0 && missing <= finalized) {
+    const items = missing === 1 ? "1 item" : `${missing} items`;
+    return `Your last Recovery Kit is missing the recovery keys for ${items} you minted. Save a new kit in System.`;
+  }
+  if (coverage.status === "unknown") {
+    return "Creator cannot check which items your last Recovery Kit covers. Save a new kit in System.";
+  }
+  if (coverage.status === "unavailable") {
+    return "Open Recovery settings in System to check which recovery keys are available.";
+  }
+  return "";
+}
+
 export function dismissRecoveryBundleNudge(storage) {
   try {
     storage?.setItem(RECOVERY_BUNDLE_NUDGE_STORAGE_KEY, "1");
@@ -728,26 +745,6 @@ export function scaleAmountToBaseUnits(amount, decimals, label = "This token") {
   return scaled;
 }
 
-export function resolveOfferedPayToken(payTokens, displayedSymbol) {
-  const list = Array.isArray(payTokens) ? payTokens : [];
-  const selected = String(displayedSymbol || "");
-  if (!selected) return null;
-  return list.find((token) => token && token.symbol === selected) || null;
-}
-
-export function nextCurrencyAfterReset(payTokens, currentSymbol) {
-  const list = Array.isArray(payTokens) ? payTokens : [];
-  const existing = resolveOfferedPayToken(list, currentSymbol);
-  if (existing) return existing.symbol;
-  return list[0]?.symbol || "";
-}
-
-export function displayedCurrencyMatchesTerms(payTokens, displayedSymbol, terms) {
-  const token = resolveOfferedPayToken(payTokens, displayedSymbol);
-  if (!token || !terms) return false;
-  return String(terms.payToken || "").toLowerCase() === String(token.address || "").toLowerCase();
-}
-
 /**
  * Builds the exact request body `publishOnce` sends to
  * `/api/provider/object/publish`. This is the one place the publish payload
@@ -956,6 +953,7 @@ export function recoveryActionsFor(error) {
   }
   const conflict = error?.attemptConflict;
   if (conflict) {
+    if (conflict.reason === "custody_saved" && conflict.canResume) return ["retry"];
     const actions = [];
     if (conflict.canResume) actions.push("resume");
     if (conflict.canStartOver) actions.push("start_over");
@@ -982,16 +980,43 @@ export function recoveryActionsFor(error) {
  * server that predates the typed answer — so absence means "not pending"
  * rather than "unknown".
  */
+export function custodyMintReadinessText(redundancy) {
+  return redundancy?.acknowledged === 2 && redundancy?.total === 3 &&
+    redundancy?.state === "reduced" && redundancy?.observed_at === "mint"
+    ? "2 of 3 custody Homes were ready at mint." : "";
+}
+
 export function effectPendingFrom(envelope) {
   const pending = envelope && envelope.effect_pending;
   if (!pending || typeof pending !== "object") {
     return null;
   }
+  const effectId = pending.fee_replacement?.effect_id;
   return {
     reason: String(pending.reason || ""),
     awaitsPerson: pending.awaits_person === true,
     connectorId: pending.connector_id ? String(pending.connector_id) : "",
+    ...(typeof effectId === "string" && /^transaction-effect:sha256:[0-9a-f]{64}$/.test(effectId)
+      ? { feeReplacementEffectId: effectId }
+      : {}),
   };
+}
+
+export const FEE_REPLACEMENT_GENERIC_COPY =
+  "Runtime could not verify this replacement. Check the hash and try again.";
+
+/** Safe copy for `/api/apps/protected-content/fee-replacement` without upstream text. */
+export function feeReplacementStatusCopy(body) {
+  if (body?.status === "verified") return "";
+  const typed = body?.status;
+  if (
+    (typed === "awaiting_confirmation" || typed === "rejected_candidate" || typed === "unavailable")
+    && typeof body?.message === "string"
+    && body.message
+  ) {
+    return body.message;
+  }
+  return FEE_REPLACEMENT_GENERIC_COPY;
 }
 
 /**
@@ -1010,7 +1035,7 @@ export function effectPendingFrom(envelope) {
  * inheriting the time spent waiting for something else.
  */
 export function pendingPhase(previous, pending, nowMs) {
-  const reason = pending && pending.awaitsPerson ? "person" : "chain";
+  const reason = pending && pending.awaitsPerson ? "person" : pending?.reason === "handoff_listing" ? "handoff_listing" : "chain";
   const startedAt = previous && previous.reason === reason ? previous.startedAt : nowMs;
   return { reason, startedAt, waitedMs: Math.max(0, nowMs - startedAt) };
 }
@@ -1181,7 +1206,9 @@ export function failureDetailRows(error) {
   if (pending) {
     push(
       "Waiting for",
-      pending.reason === "chain_settlement"
+      pending.reason === "handoff_listing"
+        ? "custody Homes to retain the listing for recovery"
+        : pending.reason === "chain_settlement"
         ? "the network to confirm the transaction"
         : `a wallet approval${pending.connectorId ? ` in ${pending.connectorId}` : ""}`,
     );
@@ -1199,6 +1226,7 @@ export function failureDetailRows(error) {
       source_changed: "this file is not the one it started from",
       authority_changed: "it started under another account or setup",
       dispatch_uncertain: "a request it sent has an unknown outcome",
+      transaction_reverted: "the chain finalized the failed transaction",
       approval_open: "its approval is still open. Decline it in Wallet, then try again, or resume it",
       listing_unreadable: "its listing could not be read, so it is kept as it is",
     };
@@ -1250,6 +1278,7 @@ const UNFINISHED_STAGE_LABELS = {
   transaction_sent: "Chain confirmation",
   transaction_unconfirmed: "Chain confirmation",
   transaction_mined: "Assemble listing",
+  transaction_reverted: "Transaction failed",
   listing_not_assembled: "Assemble listing",
 };
 
@@ -1363,7 +1392,7 @@ export function unfinishedDialogModel(answer, payTokens) {
         Object.hasOwn(UNFINISHED_STAGE_LABELS, entry.stage)
           ? UNFINISHED_STAGE_LABELS[entry.stage]
           : "an unfinished step"
-      }.`,
+      }.${entry.stage === "escrow_incomplete" ? " This attempt is saved. Choose Resume to continue." : ""}`,
       termsText: entry.resume === "recorded_terms"
         ? formatRecordedTerms(entry.terms, payTokens)
         : "Its terms were not recorded yet, so you will enter them again.",
@@ -1398,12 +1427,14 @@ export function renderUnfinishedDialog(doc, model, { onResume, onStartOver }) {
     }
     const actions = doc.createElement("div");
     actions.className = "success-actions";
-    const resume = doc.createElement("button");
-    resume.className = "btn";
-    resume.type = "button";
-    resume.textContent = "Resume";
-    resume.addEventListener("click", () => onResume(item.entry));
-    actions.append(resume);
+    if (item.entry.stage !== "transaction_reverted") {
+      const resume = doc.createElement("button");
+      resume.className = "btn";
+      resume.type = "button";
+      resume.textContent = "Resume";
+      resume.addEventListener("click", () => onResume(item.entry));
+      actions.append(resume);
+    }
     if (item.canStartOver) {
       const startOver = doc.createElement("button");
       startOver.className = "btn btn-secondary";
@@ -1436,6 +1467,25 @@ function textOf(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+// Typed `store.unavailable_reason` codes from GET /api/apps/creator/public-ipfs.
+export const PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT = {
+  waiting_for_peers: "Waiting for a network peer before minting can use public IPFS.",
+  swarm_port_in_use: "The configured public IPFS swarm port is in use on this machine.",
+  repo_locked: "The public IPFS repo is locked by another process on this machine.",
+  store_stopping: "The public IPFS node is still stopping from an earlier run.",
+  store_down: "The public IPFS node is not running.",
+  status_pending: "The public IPFS node status is still being read.",
+  store_start_failed: "The public IPFS node did not start.",
+};
+
+/** User detail for a `store` block from the Creator status API. */
+export function publicIpfsStoreUnavailableDetail(store) {
+  const block = store && typeof store === "object" ? store : {};
+  const code = textOf(block.unavailable_reason);
+  if (!code || !Object.hasOwn(PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT, code)) return "";
+  return PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT[code];
+}
+
 /**
  * The screen a public-IPFS status calls for. A withdrawal comes first, so a
  * Home that is stopping is never offered Agree; then the admin; then consent.
@@ -1459,15 +1509,6 @@ export function publicIpfsGate(status) {
  * Every such refusal raised no approval, so the same publish can simply be
  * asked for again. Returns null when the envelope carries no such refusal.
  */
-export function publicIpfsPortNotice(status) {
-  const store = status && typeof status === "object" && status.store && typeof status.store === "object"
-    ? status.store
-    : {};
-  if (store.preferred_port_busy !== true || !store.swarm_port) return "";
-  const preferred = store.preferred_swarm_port || 4001;
-  return `Public IPFS is listening on fallback port ${store.swarm_port} because preferred port ${preferred} was in use. External fetch requires port ${store.swarm_port} or NAT traversal/relay.`;
-}
-
 export function publicMetadataFailure(envelope) {
   const failure = envelope && envelope.public_metadata;
   if (!failure || typeof failure !== "object" || Array.isArray(failure)) return null;
@@ -1594,13 +1635,17 @@ export function createPublicIpfsGateFlow({
     view("stopping", `Still stopping: ${reason}. Your Home keeps trying.`);
   }
 
-  function showNotReady(current) {
+  function showNotReady() {
     retryWith = () => {
-      view("starting", PUBLIC_IPFS_TEXT.starting);
+      view("starting", PUBLIC_IPFS_TEXT.starting, [], publicIpfsStoreUnavailableDetail(status?.store));
       return waitFor("ready", "starting");
     };
-    const detail = textOf(current?.store?.detail);
-    view("timeout", PUBLIC_IPFS_TEXT.notReady, ["retry"], detail);
+    view(
+      "timeout",
+      PUBLIC_IPFS_TEXT.notReady,
+      ["retry"],
+      publicIpfsStoreUnavailableDetail(status?.store),
+    );
   }
 
   function route(next) {
@@ -1612,7 +1657,7 @@ export function createPublicIpfsGateFlow({
         openCreator(next);
         return Promise.resolve();
       case "ready":
-        view("ready", "", [], publicIpfsPortNotice(next));
+        view("ready", "");
         openCreator(next);
         return Promise.resolve();
       case "consent":
@@ -1622,11 +1667,14 @@ export function createPublicIpfsGateFlow({
       case "admin_required":
         view("admin_required", PUBLIC_IPFS_TEXT.adminRequired);
         return Promise.resolve();
-      case "starting": {
-        const detail = textOf(next?.store?.detail);
-        view("starting", PUBLIC_IPFS_TEXT.starting, [], detail);
+      case "starting":
+        view(
+          "starting",
+          PUBLIC_IPFS_TEXT.starting,
+          [],
+          publicIpfsStoreUnavailableDetail(next.store),
+        );
         return waitFor("ready", "starting");
-      }
       default:
         if (textOf(next.stop_pending)) showStillStopping(next);
         else view("stopping", PUBLIC_IPFS_TEXT.stopping);
@@ -1656,6 +1704,9 @@ export function createPublicIpfsGateFlow({
             abort.abort();
           } else if (current === "stopping" && textOf(next.stop_pending)) {
             showStillStopping(next);
+          } else if (current === "starting") {
+            const detail = publicIpfsStoreUnavailableDetail(next.store);
+            if (detail) view("starting", PUBLIC_IPFS_TEXT.starting, [], detail);
           }
         },
       });
@@ -1672,7 +1723,7 @@ export function createPublicIpfsGateFlow({
     } else if (current === "consent") {
       showConsent();
     } else {
-      showNotReady(status);
+      showNotReady();
     }
     return undefined;
   }
@@ -1749,7 +1800,10 @@ function bootCreatorApp() {
     shell: document.querySelector("#creator-shell"),
 
     recoveryBundleNudge: document.querySelector("#recovery-bundle-nudge"),
+    recoveryBundleNudgeHeading: document.querySelector("#recovery-bundle-nudge-heading"),
+    recoveryBundleNudgeText: document.querySelector("#recovery-bundle-nudge-text"),
     recoveryBundleOpenSystem: document.querySelector("#recovery-bundle-open-system"),
+    recoveryBundleOpenSystemAfterMint: document.querySelector("#recovery-bundle-open-system-after-mint"),
     recoveryBundleDismiss: document.querySelector("#recovery-bundle-dismiss"),
 
     drop: document.querySelector("#drop"),
@@ -1851,6 +1905,9 @@ function bootCreatorApp() {
   // Covers wallet approval, chain settlement, and in-flight publish work.
   let finalityPending = false;
   let recoveryConfigured = false;
+  let recoveryKitNotice = "";
+  let recoveryStatusRequest = 0;
+  const firstMintRecoveryText = els.recoveryBundleNudgeText?.textContent || "";
   // Interval id while a publish is in flight, so the side-channel progress
   // poll is stopped whether the publish succeeds, fails or throws.
   let progressPoll = null;
@@ -1870,6 +1927,7 @@ function bootCreatorApp() {
   let resumeTarget = null;
   // Asks for the last run again ("Check again"), whichever kind it was.
   let retryLast = null;
+  let feeReplacement = null;
   // Settles once the host has said which tokens a price may be in, which is
   // what a recorded price is read back in.
   let channelsReady = Promise.resolve();
@@ -1904,20 +1962,27 @@ function bootCreatorApp() {
     });
     void publicIpfs.start();
     applyLibraryHandoff(libraryHandoffFromSearchParams(query));
-    void refreshRecoveryConfigured().finally(() => refreshRecoveryBundleNudge());
+    void refreshRecoveryStatus();
+    window.addEventListener("focus", () => void refreshRecoveryStatus());
     window.addEventListener("message", handleCreatorShellNavigate);
   }
 
-  async function refreshRecoveryConfigured() {
+  async function refreshRecoveryStatus() {
+    const request = ++recoveryStatusRequest;
     try {
       const response = await fetch(CREATOR_RECOVERY_API, {
         headers: { accept: "application/json", "x-elastos-home-token": homeToken },
       });
       const body = await response.json().catch(() => ({}));
+      if (request !== recoveryStatusRequest) return;
       recoveryConfigured = response.ok && body.recovery_configured === true;
+      recoveryKitNotice = response.ok ? creatorRecoveryKitNotice(body.creator_kit_coverage) : "";
     } catch {
+      if (request !== recoveryStatusRequest) return;
       recoveryConfigured = false;
+      recoveryKitNotice = "";
     }
+    refreshRecoveryBundleNudge();
   }
 
   function requestHomePasskeyStepUp(operation, request) {
@@ -2042,10 +2107,14 @@ function bootCreatorApp() {
     if (!els.recoveryBundleNudge) {
       return;
     }
-    const show =
+    const showCoverage = Boolean(recoveryKitNotice) && !listed;
+    const showFirstMint =
       !recoveryBundleNudgeDismissed &&
       recoveryBundleNudgeVisible(safeLocalStorage(window), { listed, recoveryConfigured });
-    els.recoveryBundleNudge.classList.toggle("hidden", !show);
+    els.recoveryBundleNudgeHeading.textContent = showCoverage ? "Recovery Kit" : "Before your first mint";
+    els.recoveryBundleNudgeText.textContent = showCoverage ? recoveryKitNotice : firstMintRecoveryText;
+    els.recoveryBundleDismiss.hidden = showCoverage;
+    els.recoveryBundleNudge.classList.toggle("hidden", !(showCoverage || showFirstMint));
   }
 
   async function openRecoverySettingsFromHome() {
@@ -2120,12 +2189,7 @@ function bootCreatorApp() {
     els.shell.classList.toggle("gated", !open);
     els.publicIpfsGate.classList.toggle("hidden", open);
     els.publicMetadataStage?.classList.toggle("hidden", view.gate === "off");
-    if (open) {
-      if (view.gate === "ready" && view.detail && !els.statusText?.textContent?.trim()) {
-        setStatus(view.detail, "ok");
-      }
-      return;
-    }
+    if (open) return;
     els.publicIpfsGateText.textContent = view.text || "";
     els.publicIpfsGateDetail.textContent = view.detail || "";
     els.publicIpfsGateDetail.classList.toggle("hidden", !view.detail);
@@ -2247,6 +2311,7 @@ function bootCreatorApp() {
   // Show which file a continued mint is about, in the same place a picked
   // file shows.
   function showResumeTarget(entry, meta) {
+    if (feeReplacement?.uri !== entry.uri) showFeeReplacement();
     selectedFile = null;
     libraryHandoffActive = false;
     resumeTarget = {
@@ -2429,6 +2494,9 @@ function bootCreatorApp() {
     els.recoveryBundleOpenSystem?.addEventListener("click", () => {
       openRecoverySettingsFromHome();
     });
+    els.recoveryBundleOpenSystemAfterMint?.addEventListener("click", () => {
+      openRecoverySettingsFromHome();
+    });
     els.recoveryBundleDismiss?.addEventListener("click", () => {
       recoveryBundleNudgeDismissed = true;
       dismissRecoveryBundleNudge(safeLocalStorage(window));
@@ -2469,6 +2537,7 @@ function bootCreatorApp() {
 
   function onFile(file) {
     if (!file || submitting) return;
+    showFeeReplacement();
     selectedFile = file;
     resumeTarget = null;
     libraryHandoffRevision = "";
@@ -2510,7 +2579,7 @@ function bootCreatorApp() {
   // sending them as entered would describe a payout the chain will not make.
   async function collectListing() {
     const listing = {
-      title: els.title.value.trim(),
+      title: els.title.value.trim() || "Protected content",
       description: els.desc.value.trim(),
       category: els.category.value.trim(),
       tags: [],
@@ -2768,8 +2837,9 @@ function bootCreatorApp() {
     if (!response.ok) throw new Error("Channel list unavailable.");
     const answer = await response.json();
     offeredChannels = Array.isArray(answer.channels) ? answer.channels : [];
+    const previousToken = selectedPayToken();
     offeredPayTokens = Array.isArray(answer.payTokens) ? answer.payTokens : [];
-    renderPayTokens();
+    renderPayTokens(previousToken);
     renderPools(mintPoolChoices(answer.pools));
     if (typeof answer.reason === "string" && answer.reason) {
       offerChannelRecheck();
@@ -2848,7 +2918,11 @@ function bootCreatorApp() {
 
   // The currencies the host offers, in its order: the first is the default,
   // which is a product decision the host makes rather than this page.
-  function renderPayTokens() {
+  function renderPayTokens(previousToken) {
+    const retainedToken = previousToken && offeredPayTokens.find((token) =>
+      token.address === previousToken.address && token.decimals === previousToken.decimals
+    );
+    if (previousToken && !retainedToken) els.priceInput.value = "";
     if (!offeredPayTokens.length) {
       // Nothing to price in, and nothing this page may invent: say so where
       // the creator is looking rather than refusing at the end.
@@ -2860,7 +2934,6 @@ function bootCreatorApp() {
       refreshSubmitEnabled();
       return;
     }
-    const previous = els.currency.value;
     els.currency.replaceChildren();
     for (const token of offeredPayTokens) {
       const option = document.createElement("option");
@@ -2868,7 +2941,7 @@ function bootCreatorApp() {
       option.textContent = token.symbol;
       els.currency.append(option);
     }
-    els.currency.value = nextCurrencyAfterReset(offeredPayTokens, previous);
+    els.currency.value = (retainedToken || offeredPayTokens[0]).symbol;
     refreshSubmitEnabled();
   }
 
@@ -2926,7 +2999,7 @@ function bootCreatorApp() {
   // eighteen-decimal mint.
   function selectedPayToken() {
     const selected = els.currency ? els.currency.value : "";
-    return resolveOfferedPayToken(offeredPayTokens, selected);
+    return offeredPayTokens.find((token) => token.symbol === selected) || null;
   }
 
   function resellerCutDeciPercent() {
@@ -3025,6 +3098,14 @@ function bootCreatorApp() {
   // which the server does not describe at all.
   function applyServerProgress(progress) {
     const mapped = stagesFromProgress(progress);
+    const readiness = custodyMintReadinessText(progress?.custody_redundancy);
+    let note = els.progressSteps.parentElement.querySelector("[data-custody-readiness]");
+    if (readiness && !note) {
+      note = document.createElement("p");
+      note.dataset.custodyReadiness = "";
+      els.progressSteps.parentElement.append(note);
+    }
+    if (note) { note.textContent = readiness; note.hidden = !readiness; }
     if (!mapped.length) return;
     // "Transcode & fragment" has no stage of its own on the server, and it does
     // not need one: a mint record exists only once protection produced an
@@ -3041,6 +3122,7 @@ function bootCreatorApp() {
 
   function resetStages() {
     activeStageName = "";
+    els.progressSteps.parentElement.querySelector("[data-custody-readiness]")?.remove();
     ["analyze", "transcode", "encrypt", "publish", "public_metadata", "assemble"].forEach((stage) =>
       setStage(stage, ""),
     );
@@ -3067,10 +3149,6 @@ function bootCreatorApp() {
     }
     const terms = validCopiesAndPrice();
     if (!terms) return;
-    if (!displayedCurrencyMatchesTerms(offeredPayTokens, els.currency ? els.currency.value : "", terms)) {
-      setStatus("Displayed currency does not match the selected payment token.", "err");
-      return;
-    }
     finalityPending = true;
     submitting = true;
     refreshSubmitEnabled();
@@ -3169,7 +3247,7 @@ function bootCreatorApp() {
 
       const mintId = published?.content_security?.mint_id || "";
       resumeTarget = null;
-      showSuccess(mintId, settledFrom(published?.content_security), listingShareLink(published?.content_security, published));
+      showSuccess(mintId, settledFrom(published?.content_security), listingShareLink(published?.content_security, published), published?.content_security?.custody_redundancy);
     } finally {
       if (progressPoll !== null) {
         window.clearInterval(progressPoll);
@@ -3213,6 +3291,7 @@ function bootCreatorApp() {
         // escrow as still running, because the budget happened to be spent, is
         // how a finished stage came to look unfinished.
         applyServerProgress(error.progress);
+        showFeeReplacement(pending.feeReplacementEffectId, targetUri);
         phase = pendingPhase(phase, pending, Date.now());
         if (phase.waitedMs >= pendingBudgetMs(phase)) {
           // Say what actually happened: this page stopped asking. The wait may
@@ -3233,6 +3312,9 @@ function bootCreatorApp() {
     if (pending.awaitsPerson) {
       const where = pending.connectorId || "your wallet";
       return `Waiting for you to approve this transaction in ${where}${elapsed}...`;
+    }
+    if (pending.reason === "handoff_listing") {
+      return `Custody Homes are retaining the listing for recovery${elapsed}...`;
     }
     if (pending.reason === "chain_settlement") {
       return `Approved. Waiting for the network to confirm the transaction${elapsed}...`;
@@ -3351,7 +3433,8 @@ function bootCreatorApp() {
   // creator has to be able to tell the two apart, especially since a mint
   // keeps the account it started with and that account may no longer be the
   // one they would choose today.
-  function showSuccess(mintId, settled, shareLink = "") {
+  function showSuccess(mintId, settled, shareLink = "", redundancy = null) {
+    showFeeReplacement();
     listed = true;
     finalityPending = false;
     refreshRecoveryBundleNudge();
@@ -3374,6 +3457,11 @@ function bootCreatorApp() {
       els.successTitle.textContent = "Listed for sale.";
       els.successDetail.textContent = "";
       els.successDetail.hidden = true;
+    }
+    const readiness = custodyMintReadinessText(redundancy);
+    if (readiness) {
+      els.successDetail.textContent = [els.successDetail.textContent, readiness].filter(Boolean).join(" ");
+      els.successDetail.hidden = false;
     }
     els.mintIdText.textContent = mintId ? `Listing ${mintId}` : "";
     if (els.listingUriText) {
@@ -3423,32 +3511,94 @@ function bootCreatorApp() {
     const was =
       pending && pending.awaitsPerson
         ? `an approval in ${where}`
-        : "the network to confirm the transaction";
+        : pending?.reason === "handoff_listing"
+          ? "custody Homes to retain the listing for recovery"
+          : "the network to confirm the transaction";
     if (paused) {
       setStatus(
         `Checking paused. The last thing this was waiting for was ${was}; it may have finished since. Check again to pick up the same listing.`,
       );
     } else if (pending && pending.awaitsPerson) {
       setStatus(`Waiting for ${was}. The listing continues on its own once you approve it.`);
+    } else if (pending?.reason === "handoff_listing") {
+      setStatus("Custody Homes are retaining the listing for recovery. Runtime will check again.");
     } else {
       setStatus("The transaction is approved and the network has not confirmed it yet.");
     }
     clearFailureDetails();
     renderFailureDetails(error);
     renderResumeAction();
+    showFeeReplacement(pending?.feeReplacementEffectId, lastTargetUri);
+  }
+
+  function showFeeReplacement(effectId, uri) {
+    if (effectId && uri && feeReplacement?.effectId === effectId && feeReplacement.uri === uri) return;
+    const panel = document.querySelector("#fee-replacement");
+    panel.hidden = !effectId || !uri;
+    const form = panel.querySelector("form");
+    form.reset();
+    form.querySelector("button").disabled = false;
+    form.querySelector("[role=status]").textContent = "";
+    panel.open = false;
+    const pending = panel.hidden ? null : { effectId, uri };
+    feeReplacement = pending;
+    form.onsubmit = pending ? async (event) => {
+      event.preventDefault();
+      const button = form.querySelector("button");
+      if (button.disabled || feeReplacement !== pending || lastTargetUri !== uri) return;
+      const status = form.querySelector("[role=status]");
+      const replacementHash = form.elements.replacement_hash.value.trim();
+      if (!/^0x[0-9a-fA-F]{64}$/.test(replacementHash)) {
+        status.textContent = "Enter a transaction hash with 0x followed by 64 hexadecimal characters.";
+        return;
+      }
+      button.disabled = true;
+      status.textContent = "Checking the replacement transaction…";
+      try {
+        const response = await fetch("/api/apps/protected-content/fee-replacement", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-elastos-home-token": homeToken },
+          body: JSON.stringify({ effect_id: effectId, replacement_hash: replacementHash }),
+        });
+        const body = await response.json();
+        if (!response.ok || body.status !== "verified") {
+          if (feeReplacement !== pending) return;
+          status.textContent = feeReplacementStatusCopy(body);
+          button.disabled = false;
+          return;
+        }
+      } catch {
+        if (feeReplacement !== pending) return;
+        status.textContent = feeReplacementStatusCopy(null);
+        button.disabled = false;
+        return;
+      }
+      if (feeReplacement !== pending || lastTargetUri !== uri) return;
+      status.textContent = "Replacement verified. Checking the listing…";
+      // The active publish already checks this effect. A paused one uses the
+      // same retry that Check again uses.
+      if (!submitting && retryLast) {
+        try {
+          await retryLast();
+        } catch (error) {
+          if (error?.pending) showPending(error.pending, error);
+          else showFailure(error);
+        }
+      }
+    } : null;
   }
 
   // Resuming is protecting the same file again, which picks the same mint back
   // up: the mint keeps its identity across retries, so this raises no second
   // effect and signs nothing new. That is what makes offering it safe, and it
   // is what the old message asked the creator to do by hand.
-  function renderResumeAction() {
+  function renderResumeAction(label = "Check again") {
     const retry = retryLast;
     if (!retry) return;
     const resume = document.createElement("button");
     resume.className = "btn";
     resume.type = "button";
-    resume.textContent = "Check again";
+    resume.textContent = label;
     resume.addEventListener("click", () => {
       resume.disabled = true;
       void Promise.resolve(retry())
@@ -3515,7 +3665,7 @@ function bootCreatorApp() {
     // Nothing was raised for approval, so asking for the same publish again
     // is the way on.
     if (actions.includes("retry")) {
-      renderResumeAction();
+      renderResumeAction(error?.attemptConflict?.reason === "custody_saved" ? "Resume" : undefined);
       return;
     }
     // The earlier attempt is the one that holds this file now, so the way on
@@ -3545,11 +3695,14 @@ function bootCreatorApp() {
     discard.addEventListener("click", () => {
       void discardAndRetry(discard, targetUri, sourceFile);
     });
-    const warning = document.createElement("p");
-    warning.className = "hint";
-    warning.textContent =
-      "Check Wallet first. If you already confirmed the transaction, starting over can mint the file twice.";
-    els.recoveryActions.append(warning, discard);
+    if (error?.attemptConflict?.reason !== "transaction_reverted") {
+      const warning = document.createElement("p");
+      warning.className = "hint";
+      warning.textContent =
+        "Check Wallet first. If you already confirmed the transaction, starting over can mint the file twice.";
+      els.recoveryActions.append(warning);
+    }
+    els.recoveryActions.append(discard);
     els.recoveryActions.classList.remove("hidden");
   }
 
@@ -3586,6 +3739,7 @@ function bootCreatorApp() {
   // tells the creator nothing they can act on. Everything else the server said
   // goes behind the disclosure rather than into the sentence.
   function showFailure(error) {
+    showFeeReplacement();
     if (!error?.pending) {
       finalityPending = false;
     }
@@ -3604,6 +3758,7 @@ function bootCreatorApp() {
 
   function resetForAnotherFile() {
     if (submitting || finalityPending) return;
+    showFeeReplacement();
     selectedFile = null;
     resumeTarget = null;
     retryLast = null;
@@ -3629,7 +3784,6 @@ function bootCreatorApp() {
 
     els.copiesInput.value = "";
     els.priceInput.value = "";
-    els.currency.value = nextCurrencyAfterReset(offeredPayTokens, els.currency.value);
     els.resellerCut.value = "90";
     seedDefaultRoyaltyRows();
 

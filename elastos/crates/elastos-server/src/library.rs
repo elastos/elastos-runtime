@@ -113,6 +113,13 @@ struct LibraryRoot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuorumListingConfirmationV1 {
+    mint_id: String,
+    listing_uri: String,
+    provisioning_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct LibraryPublishRecord {
     schema: String,
     object_uri: String,
@@ -132,6 +139,8 @@ struct LibraryPublishRecord {
     availability: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     listing_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quorum_listing_confirmation: Option<QuorumListingConfirmationV1>,
     /// The file revision this publication shares (plain publications).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
@@ -2370,13 +2379,12 @@ async fn run_runtime_custody_publish(
 ) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
     // Plan B S7-lite T7.6: a Home with no pool to mint into is told so
     // before any media is processed.
-    crate::protected_content_runtime::load_runtime_custody_mint_pool_with_renewal(
+    crate::protected_content_runtime::load_runtime_custody_mint_pool(
         data_dir,
         Arc::clone(&registry),
         loaded.pool_did.as_deref(),
         Some((principal_id, &target.uri, source_storage)),
-    )
-    .await?;
+    )?;
     let creator_binding = crate::api::gateway::resolve_runtime_custody_creator_publish_binding(
         state,
         authority,
@@ -2415,6 +2423,12 @@ async fn run_runtime_custody_publish(
         )
         .await
     } else {
+        let clear_plaintext = crate::protected_content_runtime::read_runtime_object_source(
+            data_dir,
+            principal_id,
+            &target.uri,
+            &target.path,
+        )?;
         let runtime_input =
             crate::protected_content_runtime::RuntimeCustodyLibraryPublishObjectInput {
                 object_uri: target.uri.clone(),
@@ -2428,12 +2442,7 @@ async fn run_runtime_custody_publish(
                 channel: loaded.channel.clone(),
                 pay_token: loaded.pay_token.clone(),
                 listing: loaded.listing.clone(),
-                clear_plaintext: crate::protected_content_runtime::read_runtime_object_source(
-                    data_dir,
-                    principal_id,
-                    &target.uri,
-                    &target.path,
-                )?,
+                clear_plaintext,
                 source_storage: source_storage.to_string(),
                 pool_did: loaded.pool_did.clone(),
             };
@@ -2602,13 +2611,44 @@ async fn library_publish(
                 return Err(error);
             }
         };
-        let record = runtime_custody_publish_record(&target.uri, &facts);
+        let mut record = runtime_custody_publish_record(&target.uri, &facts);
+        // Preserve a previously completed exact listing when this same source
+        // resumes. A new mint or changed CID starts without confirmation.
+        record.quorum_listing_confirmation =
+            read_publish_record(data_dir, principal_id, &target.uri)
+                .ok()
+                .and_then(|previous| previous.quorum_listing_confirmation)
+                .filter(|confirmation| {
+                    confirmation.mint_id == hex::encode(facts.mint_id.as_bytes())
+                        && record.listing_uri.as_ref() == Some(&confirmation.listing_uri)
+                });
         write_publish_record(data_dir, principal_id, &record)?;
-        // MC-F1: the listing is persisted and its publication recorded, so
-        // the members of its pool can now read it back to keep a copy.
-        // STAB-18: the publish answers without waiting for them; each member
-        // still pulls its copy before it answers the placement.
-        if record.listing_uri.is_some() {
+        // The saved publication admits listing readback. A quorum remains
+        // resumable here until both exact holder outboxes confirm that listing;
+        // the completed mint and its Wallet effect stay under the saved attempt.
+        let quorum_listing_complete = crate::api::gateway::complete_runtime_custody_quorum_listing(
+            Arc::clone(&registry),
+            data_dir,
+            facts.mint_id,
+            (principal_id, &target.uri, &source_storage),
+        )
+        .await?;
+        if let Some(operation) = quorum_listing_complete {
+            record.quorum_listing_confirmation = Some(QuorumListingConfirmationV1 {
+                mint_id: hex::encode(facts.mint_id.as_bytes()),
+                listing_uri: record
+                    .listing_uri
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("quorum listing is unavailable"))?,
+                provisioning_id: hex::encode(operation.as_bytes()),
+            });
+            record.content_security["custody_redundancy"] = json!({
+                "acknowledged": 2, "total": 3, "state": "reduced", "observed_at": "mint",
+            });
+            write_publish_record(data_dir, principal_id, &record)?;
+        }
+        // Full provisioning retains its asynchronous listing-copy placement.
+        if record.listing_uri.is_some() && quorum_listing_complete.is_none() {
             let registry = Arc::clone(&registry);
             let data_dir = data_dir.to_path_buf();
             let mint_id = facts.mint_id;
@@ -2851,6 +2891,7 @@ async fn publish_plain_locked(
         receipt,
         availability,
         listing_uri: None,
+        quorum_listing_confirmation: None,
         revision: Some(revision),
         publication_id: Some(publication_id.clone()),
         size_bytes: Some(size_bytes),
@@ -3072,6 +3113,7 @@ fn runtime_custody_publish_record(
         receipt: facts.receipt.clone(),
         availability: facts.availability.clone(),
         listing_uri: facts.listing_uri.clone(),
+        quorum_listing_confirmation: None,
         revision: None,
         publication_id: None,
         size_bytes: None,
@@ -3104,6 +3146,32 @@ pub(crate) fn listing_publication_recorded(
     publish_records(data_dir, principal_id)
         .iter()
         .any(|record| record.listing_uri.as_deref() == Some(listing_uri))
+}
+
+/// Exact completion proof written only after both holder outboxes confirmed.
+pub(crate) fn quorum_listing_publication_recorded(
+    data_dir: &Path,
+    principal_id: &str,
+    mint_id: elastos_protected_content_contracts::Digest32,
+    listing_uri: &str,
+    operation: elastos_protected_content_contracts::Digest32,
+) -> bool {
+    let mint_id = hex::encode(mint_id.as_bytes());
+    let operation = hex::encode(operation.as_bytes());
+    publish_records(data_dir, principal_id)
+        .iter()
+        .any(|record| {
+            record.listing_uri.as_deref() == Some(listing_uri)
+                && record.content_security["mint_id"].as_str() == Some(mint_id.as_str())
+                && record
+                    .quorum_listing_confirmation
+                    .as_ref()
+                    .is_some_and(|confirmation| {
+                        confirmation.mint_id == mint_id
+                            && confirmation.listing_uri == listing_uri
+                            && confirmation.provisioning_id == operation
+                    })
+        })
 }
 
 /// Every plain (not protected) publish record of this person, active or not.
@@ -10732,6 +10800,22 @@ mod tests {
         assert_eq!(value["open_progress"]["resumable"], false);
         assert_eq!(value["open_progress"]["awaits_person"], false);
 
+        let pool_upgrade =
+            crate::protected_content_runtime::RuntimeCustodyOpenProgress::pool_home_update_required(
+            );
+        let value = super::provider_error_from(
+            "library_error",
+            &anyhow::Error::new(pool_upgrade).context(
+                crate::protected_content_runtime::RUNTIME_CUSTODY_POOL_NEEDS_UPDATE_MESSAGE,
+            ),
+        );
+        assert_eq!(value["open_progress"]["stage"], "pool_home_update_required");
+        assert_eq!(value["open_progress"]["resumable"], false);
+        assert_eq!(
+            value["detail"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_POOL_NEEDS_UPDATE_MESSAGE
+        );
+
         let plain = super::provider_error_from("library_error", &anyhow!("only"));
         assert!(plain.get("open_progress").is_none());
     }
@@ -12479,6 +12563,7 @@ mod publish_tests {
                 receipt: json!({}),
                 availability: json!({ "status": "local_pinned" }),
                 listing_uri: Some("elastos://bafylisting".to_string()),
+                quorum_listing_confirmation: None,
                 revision: None,
                 publication_id: None,
                 size_bytes: None,
@@ -12549,6 +12634,7 @@ mod publish_tests {
                 receipt: json!({}),
                 availability: json!({ "status": "local_pinned" }),
                 listing_uri: Some(format!("elastos://{LISTING_CID}")),
+                quorum_listing_confirmation: None,
                 revision: None,
                 publication_id: None,
                 size_bytes: None,
@@ -12556,6 +12642,74 @@ mod publish_tests {
         )
         .unwrap();
         uri
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quorum_listing_confirmation_reopens_and_binds_exact_mint_listing_and_operation() {
+        use elastos_protected_content_contracts::Digest32;
+        let home = home("did:key:z6MkQuorumListingConfirmed").await;
+        let uri = minted_film(&home).await;
+        let mint = Digest32::new([0x4d; 32]);
+        let operation = Digest32::new([0x81; 32]);
+        let listing = format!("elastos://{LISTING_CID}");
+        assert!(listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            &listing
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
+        let mut record = read_publish_record(home.dir.path(), home.principal, &uri).unwrap();
+        record.quorum_listing_confirmation = Some(QuorumListingConfirmationV1 {
+            mint_id: hex::encode(mint.as_bytes()),
+            listing_uri: listing.clone(),
+            provisioning_id: hex::encode(operation.as_bytes()),
+        });
+        write_publish_record(home.dir.path(), home.principal, &record).unwrap();
+        // Each query reopens the saved Library record, rather than a live cache.
+        assert!(quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            Digest32::new([0x4e; 32]),
+            &listing,
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            "elastos://another-listing",
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            Digest32::new([0x82; 32])
+        ));
+        record.content_security["mint_id"] = json!(hex::encode([0x4e; 32]));
+        write_publish_record(home.dir.path(), home.principal, &record).unwrap();
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
     }
 
     /// Whether a peer that is no contact of anyone here may read `cid`.

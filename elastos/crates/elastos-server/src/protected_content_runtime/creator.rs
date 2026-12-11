@@ -585,6 +585,7 @@ impl RuntimeCustodyBuyStage {
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeCustodyBuyProgress {
     stage: RuntimeCustodyBuyStage,
+    fee_replacement_effect_id: Option<String>,
     /// Who is being waited on, and only while that is a fact worth stating. A
     /// chain wait names nobody: the signer has already done everything asked
     /// of them.
@@ -611,6 +612,7 @@ impl RuntimeCustodyBuyProgress {
     ) -> Self {
         Self {
             stage,
+            fee_replacement_effect_id: None,
             approval: Some(RuntimeCustodyBuyApproval {
                 external_signer,
                 connector_id: connector_id.map(ToString::to_string),
@@ -623,6 +625,7 @@ impl RuntimeCustodyBuyProgress {
     pub(crate) const fn waiting(stage: RuntimeCustodyBuyStage) -> Self {
         Self {
             stage,
+            fee_replacement_effect_id: None,
             approval: None,
         }
     }
@@ -631,8 +634,14 @@ impl RuntimeCustodyBuyProgress {
     pub(crate) const fn declined() -> Self {
         Self {
             stage: RuntimeCustodyBuyStage::Declined,
+            fee_replacement_effect_id: None,
             approval: None,
         }
+    }
+
+    pub(crate) fn with_fee_replacement(mut self, effect_id: Option<String>) -> Self {
+        self.fee_replacement_effect_id = effect_id;
+        self
     }
 
     /// Stage name for the operator log. Carries no account and no address.
@@ -663,6 +672,9 @@ impl RuntimeCustodyBuyProgress {
                 .connector_id
                 .as_ref()
                 .map_or(Value::Null, |id| Value::String(id.clone()));
+        }
+        if let Some(effect_id) = &self.fee_replacement_effect_id {
+            answer["fee_replacement"] = json!({ "effect_id": effect_id });
         }
         answer
     }
@@ -980,6 +992,21 @@ pub(crate) fn creator_listing_awaiting_seal_finality(
     ))
 }
 
+pub(crate) fn creator_listing_awaiting_handoff(
+    mint: &PersistedRuntimeMint,
+) -> RuntimeCustodyEffectPending {
+    let mut progress = creator_progress(mint, Some(RuntimeCustodyPublicMetadataStage::Done), true);
+    if let Some(stages) = progress.get_mut("stages").and_then(Value::as_array_mut) {
+        for stage in stages {
+            if stage["id"] == "listing" {
+                stage["state"] = json!("active");
+            }
+        }
+    }
+    progress["waiting_for"] = json!("custody_listing");
+    RuntimeCustodyEffectPending::awaiting_handoff_listing().with_progress(progress)
+}
+
 fn creator_progress(
     mint: &elastos_protected_content_runtime::PersistedRuntimeMint,
     public_metadata: Option<RuntimeCustodyPublicMetadataStage>,
@@ -991,7 +1018,10 @@ fn creator_progress(
     // partial provision too, and reporting that as "done" told a creator their
     // escrow had settled at the exact moment the mint became unrecoverable.
     let escrow = match mint.custody_terminal() {
-        Some(RuntimeCustodyTerminalKind::CustodyProvisioned) => "done",
+        Some(
+            RuntimeCustodyTerminalKind::CustodyProvisioned
+            | RuntimeCustodyTerminalKind::QuorumProvisioned,
+        ) => "done",
         Some(RuntimeCustodyTerminalKind::AbortedPartialProvision) => "failed",
         None => "active",
     };
@@ -1010,7 +1040,9 @@ fn creator_progress(
     {
         None => "pending",
         Some(elastos_protected_content_runtime::RuntimeMintCreatorStage::Settled)
-            if !listing_awaiting_seal =>
+            if !listing_awaiting_seal
+                && mint.custody_terminal()
+                    != Some(RuntimeCustodyTerminalKind::QuorumProvisioned) =>
         {
             "done"
         }
@@ -1035,7 +1067,7 @@ fn creator_progress(
             ) => "done",
         },
     };
-    json!({
+    let mut progress = json!({
         "schema": RUNTIME_CUSTODY_CREATOR_PROGRESS_SCHEMA_V1,
         "stages": [
             { "id": "escrow", "state": escrow },
@@ -1043,7 +1075,15 @@ fn creator_progress(
             { "id": "public_metadata", "state": public_metadata },
             { "id": "listing", "state": listing },
         ],
-    })
+    });
+    if mint.custody_terminal() == Some(RuntimeCustodyTerminalKind::QuorumProvisioned)
+        && mint.custody_ready_for_publish()
+        && mint.quorum_evidence().is_some()
+    {
+        progress["custody_redundancy"] = json!({"acknowledged": 2, "total": 3,
+            "state": "reduced", "observed_at": "mint"});
+    }
+    progress
 }
 
 /// Wire identity of the typed answer an app gets while a protected-content
@@ -1066,6 +1106,8 @@ pub(crate) enum RuntimeCustodyEffectPendingReason {
     /// The approval is done and the chain has not yet produced the evidence the
     /// operation needs. Nobody can hurry it and nobody need act.
     ChainSettlement,
+    /// Holder Homes are retaining the listing pointer for custody catch-up.
+    HandoffListing,
 }
 
 impl RuntimeCustodyEffectPendingReason {
@@ -1073,6 +1115,7 @@ impl RuntimeCustodyEffectPendingReason {
         match self {
             Self::WalletApproval => "wallet_approval",
             Self::ChainSettlement => "chain_settlement",
+            Self::HandoffListing => "handoff_listing",
         }
     }
 }
@@ -1088,6 +1131,7 @@ impl RuntimeCustodyEffectPendingReason {
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeCustodyEffectPending {
     reason: RuntimeCustodyEffectPendingReason,
+    fee_replacement_effect_id: Option<String>,
     /// Who is being waited on, and only where that is a fact worth stating.
     ///
     /// `None` for a chain wait: the signer has already done everything asked of
@@ -1123,6 +1167,7 @@ impl RuntimeCustodyEffectPending {
     ) -> Self {
         Self {
             reason: RuntimeCustodyEffectPendingReason::WalletApproval,
+            fee_replacement_effect_id: None,
             signer: Some(RuntimeCustodyEffectPendingSigner {
                 external: external_signer,
                 connector_id: connector_id.map(ToString::to_string),
@@ -1135,6 +1180,16 @@ impl RuntimeCustodyEffectPending {
     pub(crate) const fn awaiting_chain_settlement() -> Self {
         Self {
             reason: RuntimeCustodyEffectPendingReason::ChainSettlement,
+            fee_replacement_effect_id: None,
+            signer: None,
+            progress: None,
+        }
+    }
+
+    pub(crate) const fn awaiting_handoff_listing() -> Self {
+        Self {
+            reason: RuntimeCustodyEffectPendingReason::HandoffListing,
+            fee_replacement_effect_id: None,
             signer: None,
             progress: None,
         }
@@ -1176,7 +1231,15 @@ impl RuntimeCustodyEffectPending {
         if let Some(progress) = self.progress.as_ref() {
             answer["progress"] = progress.clone();
         }
+        if let Some(effect_id) = &self.fee_replacement_effect_id {
+            answer["fee_replacement"] = json!({ "effect_id": effect_id });
+        }
         answer
+    }
+
+    pub(crate) fn with_fee_replacement(mut self, effect_id: Option<String>) -> Self {
+        self.fee_replacement_effect_id = effect_id;
+        self
     }
 
     /// Attach how far the publish has got. Only the sites that have the mint
@@ -1193,6 +1256,10 @@ impl RuntimeCustodyEffectPending {
 impl std::fmt::Display for RuntimeCustodyEffectPending {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.reason {
+            RuntimeCustodyEffectPendingReason::HandoffListing => {
+                write!(formatter,
+                "Custody Homes are retaining the listing for recovery; Runtime will check again")
+            }
             RuntimeCustodyEffectPendingReason::ChainSettlement => write!(
                 formatter,
                 "The transaction is approved and waiting for the network to confirm it; nothing \
@@ -1621,6 +1688,7 @@ pub(super) fn load_completed_runtime_mint_object_facts(
 pub(super) fn adopt_settled_runtime_mint_record(
     journal: &RuntimeMintJournal,
     mint_intent: &RuntimeMintIntent,
+    retained_staging: bool,
 ) -> anyhow::Result<Option<Digest32>> {
     let scan = journal
         .find_mint_record_for_intent(mint_intent.request_id())
@@ -1638,20 +1706,32 @@ pub(super) fn adopt_settled_runtime_mint_record(
         );
     }
     let Some(record) = scan.open() else {
+        if mint_intent.protect_requires_retained_package() && !retained_staging {
+            return Err(RuntimeCustodyAttemptConflict::error(
+                RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable,
+            ));
+        }
         // Every attempt for this intent is closed, so a fresh one is the only
         // way forward and is safe: new shares seal against a new envelope and
         // cannot combine with what any earlier attempt left behind.
         return Ok(None);
     };
-    let fully_terminal = record.custody_terminal()
-        == Some(RuntimeCustodyTerminalKind::CustodyProvisioned)
-        && record.content_availability().is_some();
+    let fully_terminal =
+        record.custody_ready_for_publish() && record.content_availability().is_some();
     if fully_terminal {
         let mint_id = record.draft().mint_id();
         journal
             .mark_intent_completed(mint_intent.request_id(), mint_id)
             .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
         return Ok(Some(mint_id));
+    }
+    if retained_staging {
+        return Ok(None);
+    }
+    if mint_intent.protect_requires_retained_package() {
+        return Err(RuntimeCustodyAttemptConflict::error(
+            RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable,
+        ));
     }
     // This attempt can never finish -- its content key material did not outlive
     // the request that made it -- so keeping the record only wedges the object
@@ -4402,6 +4482,7 @@ impl std::fmt::Debug for RuntimeCustodyLibraryPublishObjectInput {
 /// caller (`runtime_custody_publish_object_via_gateway`) runs the same shared
 /// `runtime_custody_publish_creator_tail_from_facts` the media path runs, now
 /// that the portable listing package carries either content kind.
+/// Object twin of [`publish_engine::publish_runtime_custody_protected_artifact`].
 pub(crate) async fn publish_runtime_custody_library_object_content(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
@@ -4415,18 +4496,27 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
     .await
 }
 
-/// The result of a v2 protect: the protected package already laid out in a
-/// private staging directory (the segments were written as they were produced,
-/// never held together), the head that commits to it, and the key envelope.
-/// Dropping it removes the staging directory.
 pub(super) struct ProtectedRuntimeCustodyMediaDash {
-    pub(super) staging: tempfile::TempDir,
+    pub(super) staging: super::mint_staging::MintStaging,
     pub(super) media_identity: CencDashMediaIdentityV2,
     pub(super) envelope: CustodyEnvelopeV1,
     creator_recovery_wrap: Option<ValidatedCreatorRecoveryWrap>,
 }
 
 impl ProtectedRuntimeCustodyMediaDash {
+    pub(super) fn reopen(data_dir: &Path, request_id: Digest32) -> anyhow::Result<Option<Self>> {
+        Ok(
+            super::mint_staging::MintStaging::open::<CencDashMediaIdentityV2>(
+                data_dir, request_id,
+            )?
+            .map(|(staging, media_identity, envelope)| Self {
+                staging,
+                media_identity,
+                envelope,
+                creator_recovery_wrap: None,
+            }),
+        )
+    }
     pub(super) fn persist_creator_recovery_wrap(
         &self,
         data_dir: &Path,
@@ -4602,13 +4692,26 @@ pub(super) async fn protect_runtime_custody_media(
 /// never held together), the identity that commits to it, and the key
 /// envelope. Dropping it removes the staging directory.
 pub(super) struct ProtectedRuntimeCustodyObject {
-    pub(super) staging: tempfile::TempDir,
+    pub(super) staging: super::mint_staging::MintStaging,
     pub(super) object_identity: ChunkedPayloadObjectIdentityV1,
     pub(super) envelope: CustodyEnvelopeV1,
     creator_recovery_wrap: Option<ValidatedCreatorRecoveryWrap>,
 }
 
 impl ProtectedRuntimeCustodyObject {
+    fn reopen(data_dir: &Path, request_id: Digest32) -> anyhow::Result<Option<Self>> {
+        Ok(
+            super::mint_staging::MintStaging::open::<ChunkedPayloadObjectIdentityV1>(
+                data_dir, request_id,
+            )?
+            .map(|(staging, object_identity, envelope)| Self {
+                staging,
+                object_identity,
+                envelope,
+                creator_recovery_wrap: None,
+            }),
+        )
+    }
     pub(super) fn persist_creator_recovery_wrap(
         &self,
         data_dir: &Path,
@@ -4972,7 +5075,7 @@ async fn protect_opened_runtime_custody_object_session(
         .mark_intent_protect_finalized(request_id, handle)
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
     Ok(ProtectedRuntimeCustodyObject {
-        staging,
+        staging: super::mint_staging::MintStaging::Temporary(staging),
         object_identity,
         envelope,
         creator_recovery_wrap,
@@ -5371,7 +5474,7 @@ async fn protect_opened_runtime_custody_session(
         .mark_intent_protect_finalized(request_id, handle)
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
     Ok(ProtectedRuntimeCustodyMediaDash {
-        staging,
+        staging: super::mint_staging::MintStaging::Temporary(staging),
         media_identity,
         envelope,
         creator_recovery_wrap,
@@ -5541,4 +5644,18 @@ pub(crate) fn retire_runtime_custody_purchase_attempt(
         ) && current.acquisition_stage.effect_id == attempt.acquisition_stage.effect_id
             && current.created_at == attempt.created_at
     })
+}
+
+#[cfg(test)]
+mod handoff_pending_tests {
+    use super::*;
+    #[test]
+    fn handoff_listing_wait_is_typed_and_requires_no_person() {
+        let pending = RuntimeCustodyEffectPending::awaiting_handoff_listing();
+        assert_eq!(pending.reason_label(), "handoff_listing");
+        assert!(!pending.awaits_person());
+        assert_eq!(pending.as_json()["awaits_person"], false);
+        assert!(pending.as_json().get("connector_id").is_none());
+        assert!(pending.to_string().contains("listing for recovery"));
+    }
 }

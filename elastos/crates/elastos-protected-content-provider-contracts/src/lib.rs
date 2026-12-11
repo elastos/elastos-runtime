@@ -8,6 +8,7 @@
 
 mod custody;
 mod decrypt;
+mod handoff_share;
 mod media;
 mod media_dash;
 mod mpd;
@@ -43,6 +44,9 @@ pub use decrypt::{
     DECRYPT_PROVIDER_RESPONSE_SCHEMA_V1, MAX_PREPARED_RECIPIENTS_V1,
     MAX_SEALED_VIEWER_PART_BYTES_V1, MAX_VIEWER_MEDIA_PART_BYTES_V1, MAX_VIEWER_SESSIONS_V1,
     SEALED_VIEWER_PART_OVERHEAD_BYTES_V1, VIEWER_SESSION_ID_BYTES_V1,
+};
+pub use handoff_share::{
+    HandoffShareProvisionReplyV1, ProvisionHandoffShareCommandV1, PROVISION_HANDOFF_SHARE_CHILD_OP,
 };
 pub use media::{
     CencDashRenditionKindV2, CencFmp4MediaIdentityV1, CencFmp4SegmentIdentityV1, CencLayoutProfile,

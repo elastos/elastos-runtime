@@ -56,8 +56,8 @@ pub use mint::{
     prepare_remote_share_provision_request, resolve_recorded_runtime_mint_selected_nodes,
     resolve_runtime_mint_selected_nodes, sign_pool_mint_share,
     RuntimeMintConfiguredCustodyProvider, RuntimeMintCoordinator, RuntimeMintCoordinatorError,
-    RuntimeMintCoordinatorOutcome, RuntimeMintNonterminalReason, RuntimeMintPoolProvisioning,
-    RuntimeMintSelectedNode,
+    RuntimeMintCoordinatorOutcome, RuntimeMintDeferredPoolOutcome, RuntimeMintHandoffPair,
+    RuntimeMintNonterminalReason, RuntimeMintPoolProvisioning, RuntimeMintSelectedNode,
 };
 pub use mint_journal::{
     // Plan B T4.6.
@@ -91,6 +91,8 @@ pub use mint_journal::{
     RuntimeMintNodeEffectV1,
     RuntimeMintNodeReceipt,
     RuntimeMintRoyaltyShare,
+    RuntimeMintVerifiedHandoffCopy,
+    RuntimeMintVerifiedQuorumEvidence,
     RuntimeRemoteSealRequestV1,
     RuntimeRemoteSealSessionV1,
     RuntimeVerifiedContentAvailability,

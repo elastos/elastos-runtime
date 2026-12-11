@@ -1138,7 +1138,7 @@ async fn verify_runtime_portable_metadata(
     registry: &ProviderRegistry,
     package: &RuntimePortableListingPackage,
     decoded: &DecodedRuntimePortableAsset,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<()> {
     // `manifest.json` is where the runtime's document lives in a listing
     // published since the Elacity folder took the `metadata.json` name. Older
     // listings have it at `metadata.json` with no siblings, so that name is
@@ -1162,18 +1162,11 @@ async fn verify_runtime_portable_metadata(
     // refuses an asset whose metadata disagrees. Checking it here turns a
     // listing that would fail silently on chain into one that fails where the
     // cause is legible. Only a listing folder has the document to check.
-    let mut public_metadata_name = None;
     if is_listing_folder {
         let (_, listing_bytes) =
             fetch_runtime_portable_file(registry, &package.metadata_cid, "metadata.json").await?;
         let listing: serde_json::Value = serde_json::from_slice(&listing_bytes)
             .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-        public_metadata_name = listing
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
         let expected_kid = format!("0x{}", package.content_access_id.trim_start_matches("0x"));
         if listing.get("kid").and_then(serde_json::Value::as_str) != Some(expected_kid.as_str()) {
             anyhow::bail!("Runtime custody portable listing is invalid");
@@ -1193,24 +1186,26 @@ async fn verify_runtime_portable_metadata(
             "the minted listing requires a sealed policy",
         );
     }
+    // New public manifests omit both fields. Legacy manifest and metadata
+    // documents still bind the original fields to their portable listing.
+    let matches_listing_identity = match (&metadata.name, &metadata.publisher_profile_did) {
+        (Some(name), Some(publisher)) => {
+            name == &package.display_name && publisher == &package.publisher_profile_did
+        }
+        (None, None) => is_listing_folder && metadata.rights_policy_seal_required == Some(true),
+        _ => false,
+    };
     if serde_json::to_vec(&metadata)? != bytes
         || manifest.schema != "elastos.content.object.manifest/v1"
         || manifest.kind != "directory"
         || metadata.schema != "elastos.protected-content.metadata/v1"
-        || metadata
-            .name
-            .as_deref()
-            .is_some_and(|name| name != package.display_name)
+        || !matches_listing_identity
         || metadata.mime_type != decoded.content_identity.content_type()
         || metadata.codecs != runtime_portable_content_codecs(&decoded.content_identity)
         || metadata.encrypted_content_cid != package.content_cid
         || metadata.content_access_id != package.content_access_id
         || metadata.protected_content_identity != package.content_id
         || metadata.mint_id != package.mint_id
-        || metadata
-            .publisher_profile_did
-            .as_deref()
-            .is_some_and(|did| did != package.publisher_profile_did)
         || metadata.media_identity_base64 != package.media_identity_base64
         || metadata.content_identity_base64 != package.content_identity_base64
         || metadata.key_envelope_identity_base64 != package.key_envelope_identity_base64
@@ -1219,7 +1214,7 @@ async fn verify_runtime_portable_metadata(
     {
         anyhow::bail!("Runtime custody portable listing is invalid");
     }
-    Ok(public_metadata_name)
+    Ok(())
 }
 
 async fn verify_runtime_portable_chain(
@@ -1279,6 +1274,33 @@ async fn verify_runtime_portable_chain(
     {
         anyhow::bail!("Runtime custody portable listing is invalid");
     }
+    Ok(())
+}
+
+/// Confirms that a portable listing's sealed key policy matches the finalized
+/// item binding at this custody Home's chain provider.
+pub(crate) async fn verify_mint_handoff_listing(
+    registry: &ProviderRegistry,
+    package: &RuntimePortableListingPackage,
+) -> anyhow::Result<()> {
+    let sealed = package
+        .sealed_policy()?
+        .ok_or_else(|| anyhow::anyhow!("custody handoff listing has no sealed policy"))?;
+    let item = sealed
+        .expected_item()
+        .ok_or_else(|| anyhow::anyhow!("custody handoff listing has no finalized item binding"))?;
+    let final_policy = resolve_runtime_rights_policy_for_item(
+        registry,
+        sealed.encrypted_content(),
+        sealed.content_access_id(),
+        RightsActionV1::View,
+        Some(item),
+    )
+    .await?;
+    anyhow::ensure!(
+        final_policy.body() == &sealed,
+        "custody handoff listing policy differs from the finalized item"
+    );
     Ok(())
 }
 
@@ -1629,12 +1651,39 @@ pub(crate) fn runtime_custody_pool_route_for_shared_dataset(
     dataset: &crate::protected_content_market::SharedReadDataset,
     now: u64,
 ) -> anyhow::Result<bool> {
-    let key_envelope: elastos_protected_content_contracts::KeyEnvelopeIdentityV1 =
-        decode_runtime_portable_contract(
-            &dataset.key_envelope_identity_base64,
-            MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize,
-        )?;
+    let key_envelope = shared_dataset_key_envelope(dataset)?;
     runtime_custody_pool_route_for_key_envelope(data_dir, registry, &key_envelope, now)
+}
+
+/// Before asking the Wallet to pay, try to renew the same pinned pool.
+pub(crate) async fn runtime_custody_buy_pool_route(
+    data_dir: &Path,
+    registry: &Arc<ProviderRegistry>,
+    dataset: &crate::protected_content_market::SharedReadDataset,
+    now: u64,
+) -> anyhow::Result<bool> {
+    let key_envelope = shared_dataset_key_envelope(dataset)?;
+    if runtime_custody_pool_route_for_key_envelope(data_dir, registry, &key_envelope, now)? {
+        return Ok(true);
+    }
+    crate::custody_pool_resolver::renew_expired_known_pools_filtered(
+        data_dir,
+        registry.clone(),
+        None,
+        Some(&key_envelope),
+        now,
+    )
+    .await?;
+    runtime_custody_pool_route_for_key_envelope(data_dir, registry, &key_envelope, now)
+}
+
+fn shared_dataset_key_envelope(
+    dataset: &crate::protected_content_market::SharedReadDataset,
+) -> anyhow::Result<elastos_protected_content_contracts::KeyEnvelopeIdentityV1> {
+    decode_runtime_portable_contract(
+        &dataset.key_envelope_identity_base64,
+        MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize,
+    )
 }
 
 /// [`runtime_custody_pool_route_for_shared_dataset`] for a decoded key
@@ -1991,7 +2040,7 @@ pub(crate) async fn import_runtime_custody_listing(
     )
     .await;
     stage.result(&result);
-    let public_metadata_name = result?;
+    result?;
     let mut stage = crate::action_trace::Stage::new("chain_verification", "chain");
     let result = tracing::Instrument::instrument(
         verify_runtime_portable_chain(&registry, &package),
@@ -2020,9 +2069,6 @@ pub(crate) async fn import_runtime_custody_listing(
         elastos_protected_content_runtime::RuntimeAvailabilityEvidenceV1::VerifiedFetch(_)
     ) {
         let mut local = package;
-        if let Some(public_name) = public_metadata_name {
-            local.display_name = public_name;
-        }
         local.mint_id = hex::encode(draft.mint_id().as_bytes());
         // The original creator and token URI were chain-verified above.
         // Use adoption's account attribution without trusting an outer
