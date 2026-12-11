@@ -2505,6 +2505,11 @@ async function run() {
       "An unreachable market offers Try again and keeps the buyer’s saved listings in their local section",
       { downNotice },
     );
+    const offlineCard = frame.locator(`.explore-local-section article[data-mint="${mediaAvailableMint}"]`);
+    await offlineCard.scrollIntoViewIfNeeded();
+    await offlineCard.locator('[data-action="buy-media"]').click({ timeout: 10000 });
+    await frame.locator(`#detail-modal.active [data-action="confirm-buy"][data-mint="${mediaAvailableMint}"]`).waitFor();
+    await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
     state[normalToken].catalogUnavailable = false;
 
     // Asking again is a control, and it says what it found rather than just
