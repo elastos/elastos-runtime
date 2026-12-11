@@ -1253,8 +1253,8 @@ async fn owner_member_mint_fixture(scenario: OwnerPoolScenario) {
         &metadata_cid,
         format!("ipfs://{metadata_cid}"),
         format!("0x{}", "42".repeat(20)),
-        "eip155:8453",
-        "base",
+        "eip155:11155111",
+        "sepolia",
         format!("0x{}", "22".repeat(20)),
         "0x7",
         format!("0x{}", "22".repeat(20)),
@@ -1266,7 +1266,7 @@ async fn owner_member_mint_fixture(scenario: OwnerPoolScenario) {
         now,
     )
     .unwrap();
-    let package = super::super::runtime_custody_creator_listing_package(
+    let mut package = super::super::runtime_custody_creator_listing_package(
         &owner_dir,
         &persisted,
         &facts,
@@ -1275,6 +1275,18 @@ async fn owner_member_mint_fixture(scenario: OwnerPoolScenario) {
         None,
     )
     .unwrap();
+    let item =
+        elastos_protected_content_runtime::RuntimeMintedItemV1::from_creator_terminal(&terminal)
+            .unwrap();
+    let policy = policy_body_for(
+        persisted.draft().encrypted_content().clone(),
+        persisted.draft().content_access_id(),
+        RightsActionV1::View,
+    )
+    .with_expected_item(item.expected_item());
+    package.schema = "elastos.protected-content.portable-listing/v2".to_owned();
+    package.sealed_rights_policy_base64 =
+        Some(base64::engine::general_purpose::STANDARD.encode(policy.canonical_bytes().unwrap()));
     let listing_cid = publish(json!({
         "op": "publish", "object_kind": "protected-content-listing",
         "publisher_did": package.publisher_profile_did, "object_did": package.content_id,
