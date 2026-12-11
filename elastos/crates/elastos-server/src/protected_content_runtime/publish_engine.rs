@@ -399,7 +399,6 @@ impl ProtectedArtifactOutput {
                 &protected.envelope,
             ),
         }
-        .map_err(Into::into)
     }
 }
 
