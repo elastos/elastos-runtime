@@ -825,7 +825,10 @@ pub(crate) async fn build_market_listing_object(
             object["offers_truncated"] = serde_json::Value::Bool(true);
         }
         if let Some(account) = account.as_ref() {
-            let pay_tokens = offers.offers.iter().map(|offer| offer.pay_token.as_str());
+            let pay_tokens = offers
+                .offers
+                .iter()
+                .filter_map(|offer| offer.get("pay_token")?.as_str());
             let balances =
                 market_buyer_pay_token_balances(state, &item.network, &account.address, pay_tokens)
                     .await;
