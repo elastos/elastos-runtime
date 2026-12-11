@@ -316,7 +316,7 @@ impl Drop for MintReplicaScope {
     }
 }
 
-pub(super) fn active_grant(data_dir: &Path, cid: &str, peer: &str, id: &str) -> Option<Value> {
+pub(crate) fn active_grant(data_dir: &Path, cid: &str, peer: &str, id: &str) -> Option<Value> {
     scoped_grant(data_dir, cid, peer, id).map(|(grant, _)| grant)
 }
 
