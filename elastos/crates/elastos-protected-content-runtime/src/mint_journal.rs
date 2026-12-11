@@ -1769,9 +1769,7 @@ impl RuntimeMintNodeReceipt {
     }
 }
 
-pub use crate::mint_quorum::{
-    RuntimeMintVerifiedHandoffCopy, RuntimeMintVerifiedQuorumEvidence,
-};
+pub use crate::mint_quorum::{RuntimeMintVerifiedHandoffCopy, RuntimeMintVerifiedQuorumEvidence};
 
 /// The content a mint draft binds to: either fMP4/CENC media or a
 /// chunked-payload object (any non-media file, sealed as EPC1 framed
@@ -2873,7 +2871,9 @@ impl PersistedRuntimeMint {
             .quorum_evidence
             .as_ref()
             .ok_or(RuntimeMintJournalError::Corrupt)?;
-        proof.validate_shape().map_err(|_| RuntimeMintJournalError::Corrupt)?;
+        proof
+            .validate_shape()
+            .map_err(|_| RuntimeMintJournalError::Corrupt)?;
         let availability = self
             .content_availability
             .as_ref()
@@ -2887,11 +2887,8 @@ impl PersistedRuntimeMint {
             || self.uncertain_node_count() != 1
             || availability.receipt_digest() != proof.content_receipt_digest()
             || !availability.matches_draft(&self.draft)
-            || crate::mint::mint_node_provisioning_id(
-                self.draft.mint_id,
-                proof.missing_recipient(),
-            )
-            .map_err(|_| RuntimeMintJournalError::Corrupt)?
+            || crate::mint::mint_node_provisioning_id(self.draft.mint_id, proof.missing_recipient())
+                .map_err(|_| RuntimeMintJournalError::Corrupt)?
                 != proof.provisioning_id()
         {
             return Err(RuntimeMintJournalError::Corrupt);
