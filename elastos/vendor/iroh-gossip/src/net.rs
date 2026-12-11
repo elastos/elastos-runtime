@@ -5813,7 +5813,7 @@ pub(crate) mod tests {
                 Default::default(),
             );
             publish_forever(&mut actor);
-            let (reply, mut reply_rx) = oneshot::channel();
+            let (reply, reply_rx) = oneshot::channel();
             local_tx
                 .send(LocalActorMessage::Shutdown { reply })
                 .await

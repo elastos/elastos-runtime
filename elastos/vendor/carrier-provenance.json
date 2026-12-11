@@ -95,7 +95,7 @@
       "src/net/address_lookup.rs": "33d44eec1034b0a3024cd16ce2b8137cbcf3028b6f904b659559c6be26fc4446",
       "src/net/queue.rs": "1a96b0c10fa52d6934bca2c2b3e0da58990313e4363150a30c2425e3e96b78b4",
       "src/net/util.rs": "b35c58e9957c021c67539ebc1f879d60aa2abc79e448358bb86d2503b130a39e",
-      "src/net.rs": "08a3d60fe32f4047eaace21619788813bc68adca7ab8361625c2ff0f32566742",
+      "src/net.rs": "39a204d510ad0a6b88a89404db15c406cfeccac450c2f503f1ae985d85235b76",
       "src/proto/hyparview.rs": "46f11298debfd651c375c5c7d31c818b99eed3f33d34c7de13c94172eb569d4b",
       "src/proto/plumtree.rs": "3356caf0d21770b7739a72422d93e2d8845a67a2f866bcb916e78cd32b9926bd",
       "src/proto/sim.rs": "b14cc3657d9b681e7eadddf6620c6a29d9c8f1ad59298b77be9a3271c53e9373",
