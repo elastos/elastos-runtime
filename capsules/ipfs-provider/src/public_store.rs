@@ -17,7 +17,6 @@ pub(crate) use swarm_port::{
 pub(crate) use swarm_port::{select_public_swarm_port_excluding, swarm_port_free};
 
 use super::kubo_runtime::{self, KuboRuntime, StartingChild, CHILD_POLL_INTERVAL, MIN_REAP_WAIT};
-#[cfg(test)]
 use super::try_flock_exclusive;
 use super::{
     kubo_rpc_url, repo_lock_is_free, rewrite_kubo_config, IpfsProvider, KuboState, Request,

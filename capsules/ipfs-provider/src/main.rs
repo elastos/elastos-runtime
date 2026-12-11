@@ -544,7 +544,6 @@ impl Response {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum KuboState {
     Cold,
-    Starting,
     Ready,
     Error,
 }
@@ -5404,10 +5403,6 @@ mod tests {
     #[test]
     fn test_kubo_state_serialization() {
         assert_eq!(serde_json::to_string(&KuboState::Cold).unwrap(), "\"cold\"");
-        assert_eq!(
-            serde_json::to_string(&KuboState::Starting).unwrap(),
-            "\"starting\""
-        );
         assert_eq!(
             serde_json::to_string(&KuboState::Ready).unwrap(),
             "\"ready\""
