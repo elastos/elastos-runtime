@@ -761,14 +761,9 @@ async fn public_fresh_store_ready_through_bootstrap_without_preferred_peer() {
 
     // Two swarm peers, the preferred peer not needed among them: ready.
     let status = PublicIpfsStore::status(&home.registry).await;
-    assert_eq!(
-        status,
-        PublicStoreStatus {
-            liveness: StoreLiveness::Running,
-            ready: true,
-            peers: 2,
-        }
-    );
+    assert_eq!(status.liveness, StoreLiveness::Running);
+    assert!(status.ready);
+    assert_eq!(status.peers, 2);
     store.last().peers.store(0, Ordering::SeqCst);
     let status = PublicIpfsStore::status(&home.registry).await;
     assert_eq!(status.liveness, StoreLiveness::Running);

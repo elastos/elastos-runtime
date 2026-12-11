@@ -29,13 +29,6 @@ const STEP_UP_MAX_AGE_SECS: u64 = 180;
 const MARKER_UNREADABLE: &str = "the withdrawal state is unreadable";
 
 #[derive(Serialize)]
-struct PublicIpfsStoreView {
-    liveness: &'static str,
-    ready: bool,
-    peers: u32,
-}
-
-#[derive(Serialize)]
 struct PublicIpfsView {
     admin: bool,
     /// Whether this Home offers sharing (A5). `false` opens the Creator as on
@@ -87,6 +80,35 @@ fn liveness_name(liveness: StoreLiveness) -> &'static str {
     }
 }
 
+pub(super) async fn public_ipfs_store_view(
+    registry: Option<&Arc<ProviderRegistry>>,
+) -> PublicIpfsStoreView {
+    let status = match registry {
+        Some(registry) => PublicIpfsStore::status(registry).await,
+        None => public_ipfs_store::PublicStoreStatus::DOWN,
+    };
+    PublicIpfsStoreView {
+        liveness: liveness_name(status.liveness),
+        ready: status.ready,
+        peers: status.peers,
+        swarm_port: status.swarm_port,
+        preferred_swarm_port: status.preferred_swarm_port,
+        preferred_port_busy: status.preferred_port_busy,
+        detail: status.detail,
+    }
+}
+
+pub(super) async fn system_public_ipfs_summary(state: &GatewayState) -> SystemPublicIpfsSummary {
+    let offered = crate::public_metadata_consent::public_metadata_offered(&state.data_dir);
+    let consent_enabled = consent::consent_enabled(&state.data_dir).unwrap_or(false);
+    let store = public_ipfs_store_view(state.provider_registry.as_ref()).await;
+    SystemPublicIpfsSummary {
+        offered,
+        consent_enabled,
+        store,
+    }
+}
+
 pub(super) async fn creator_public_ipfs_read(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -120,21 +142,7 @@ pub(super) async fn creator_public_ipfs_read(
         }
     };
     // This read also refreshes the slot's last-known reading (A45-F3).
-    let store = match state.provider_registry.as_ref() {
-        Some(registry) => {
-            let status = PublicIpfsStore::status(registry).await;
-            PublicIpfsStoreView {
-                liveness: liveness_name(status.liveness),
-                ready: status.ready,
-                peers: status.peers,
-            }
-        }
-        None => PublicIpfsStoreView {
-            liveness: liveness_name(StoreLiveness::Down),
-            ready: false,
-            peers: 0,
-        },
-    };
+    let store = public_ipfs_store_view(state.provider_registry.as_ref()).await;
     Json(PublicIpfsView {
         admin,
         gate_open: consent::public_metadata_offered(&state.data_dir),

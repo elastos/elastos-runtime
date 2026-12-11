@@ -205,10 +205,16 @@ for (const engine of ['chromium','webkit']) {
       f.fixture.state.connected=f.fixture.state.connected.filter(account=>account.connector_id!=='wallet-walletconnect');
       await f.system.locator('[data-wallet-method]').filter({hasText:'WalletConnect'}).getByRole('link',{name:'Open Wallet',exact:true}).click();
       await f.wallet.locator('#wallet-account-state').filter({hasText:'3 addresses'}).waitFor();
-      const row=f.wallet.locator('#wallet-methods [data-wallet-inventory-id].is-highlighted');
-      await row.waitFor();
+      const expectedId=`eip155:8453:${walletconnectAddress}`;
+      await f.wallet.locator(`#wallet-methods [data-wallet-inventory-id="${expectedId}"].is-highlighted`).waitFor();
+      const row=f.wallet.locator(`#wallet-methods [data-wallet-inventory-id="${expectedId}"]`);
       assert.equal(await row.getByText(signinOnlyLine,{exact:true}).count(),1);
-      const bounds=await row.evaluate(node=>({top:node.getBoundingClientRect().top,bottom:node.getBoundingClientRect().bottom,height:innerHeight,id:node.dataset.walletInventoryId}));
+      const readBounds=()=>row.evaluate(node=>({top:node.getBoundingClientRect().top,bottom:node.getBoundingClientRect().bottom,height:innerHeight,id:node.dataset.walletInventoryId}));
+      let bounds=await readBounds();
+      for (let i=0; i<40 && !(bounds.top<bounds.height && bounds.bottom>0); i++) {
+        await new Promise(resolve=>setTimeout(resolve,50));
+        bounds=await readBounds();
+      }
       assert(bounds.top<bounds.height && bounds.bottom>0,'the sign-in-only row is in view');
       assert.equal(bounds.id,`eip155:8453:${walletconnectAddress}`);
       assert.equal(await f.wallet.getByRole('switch').count(),0);

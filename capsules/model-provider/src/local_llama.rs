@@ -1,26 +1,29 @@
-use crate::config::{revalidate_local_artifact, LocalArtifactConfig, LocalLlamaSettings};
-use serde::{Deserialize, Serialize};
+mod guard;
+pub(crate) use guard::run_internal_guard_if_requested;
+use guard::*;
+
+use crate::config::{
+    revalidate_local_artifact_cancellable, LocalArtifactConfig, LocalLlamaSettings,
+};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::io::Read as _;
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(test)]
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-#[cfg(not(test))]
-use tokio::io::AsyncWriteExt as _;
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+#[cfg(test)]
+use tokio::process::Command;
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::time::sleep;
 
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
-const MAX_GUARD_CONFIG_BYTES: usize = 12 * 1024;
-#[cfg(not(test))]
-const GUARD_START_TIMEOUT: Duration = Duration::from_secs(2);
 const GUARD_EXIT_GRACE: Duration = Duration::from_secs(1);
 /// An engine with no request for this long is stopped to give its memory back.
 const IDLE_RELEASE_DELAY: Duration = Duration::from_secs(60);
@@ -122,11 +125,22 @@ impl LocalTiming {
     }
 }
 
+enum LocalEngineSlot {
+    Starting {
+        cancel: watch::Sender<bool>,
+        notify: Arc<Notify>,
+    },
+    Running(Box<RunningEngine>),
+    Stopping {
+        notify: Arc<Notify>,
+    },
+}
+
 /// Local engines, at most one running at a time. Runs are serialized; an
 /// engine is stopped after `idle_delay` without a run and restarted on demand.
 #[derive(Clone)]
 pub(crate) struct LocalLlamaEngines {
-    engines: Arc<Mutex<BTreeMap<String, RunningEngine>>>,
+    engines: Arc<Mutex<BTreeMap<String, LocalEngineSlot>>>,
     runtime_sockets: Arc<RwLock<BTreeMap<String, String>>>,
     execution: Arc<Semaphore>,
     idle_release: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -142,11 +156,12 @@ impl Default for LocalLlamaEngines {
     }
 }
 
-/// Held for the whole of one local run. Dropping it arms the idle release.
+/// Held for the whole of one local run. Dropping it releases the execution
+/// permit first and then arms the idle release.
 pub(crate) struct LocalRun {
     engines: LocalLlamaEngines,
     pressure: PressureWatch,
-    _permit: OwnedSemaphorePermit,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl LocalRun {
@@ -158,6 +173,7 @@ impl LocalRun {
 
 impl Drop for LocalRun {
     fn drop(&mut self) {
+        drop(self._permit.take());
         self.engines.schedule_idle_release();
     }
 }
@@ -235,23 +251,6 @@ struct RunningEngine {
     closing: bool,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct GuardConfig {
-    engine_path: String,
-    model_path: String,
-    target: EngineTarget,
-    alias: String,
-    settings: LocalLlamaSettings,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-enum EngineTarget {
-    Tcp(u16),
-    Unix(String),
-}
-
 impl LocalLlamaEngines {
     pub(crate) fn with_runtime_sockets(sockets: BTreeMap<String, String>) -> Self {
         Self {
@@ -302,7 +301,7 @@ impl LocalLlamaEngines {
         Ok(LocalRun {
             engines: self.clone(),
             pressure: PressureWatch::new(self.read_memory_pressure, self.pressure_interval),
-            _permit: permit,
+            _permit: Some(permit),
         })
     }
 
@@ -328,20 +327,20 @@ impl LocalLlamaEngines {
         if let Some(task) = idle_release.take() {
             task.abort();
         }
-        let engines = self.engines.clone();
-        let execution = self.execution.clone();
+        let engines = self.clone();
         let delay = self.idle_delay;
         *idle_release = Some(runtime.spawn(async move {
             sleep(delay).await;
             // A run that started meanwhile keeps its engine.
-            let Ok(_permit) = execution.try_acquire() else {
+            let Ok(_permit) = engines.execution.try_acquire() else {
                 return;
             };
-            let mut engines = engines.lock().await;
-            let ids: Vec<_> = engines.keys().cloned().collect();
+            let ids: Vec<_> = engines.engines.lock().await.keys().cloned().collect();
             for id in ids {
                 // An unconfirmed close keeps the child for the next exact retry.
-                let _ = close_engine(&mut engines, &id).await;
+                if let Err(fault) = engines.close_offer(&id).await {
+                    eprintln!("[model-provider] local engine idle close failed fault={fault:?}");
+                }
             }
         }));
     }
@@ -413,39 +412,204 @@ impl LocalLlamaEngines {
         mut pressure: Option<&mut PressureWatch>,
     ) -> Result<LocalLlamaEndpoint, LocalLlamaFault> {
         let deadline = Instant::now() + timeout;
-        let mut engines = tokio::time::timeout(timeout, self.engines.lock())
-            .await
-            .map_err(|_| LocalLlamaFault::Timeout)?;
-        // One model engine at a time: opening another model stops the previous.
-        let others: Vec<_> = engines
-            .keys()
-            .filter(|id| id.as_str() != offer_id)
-            .cloned()
-            .collect();
-        for id in others {
-            close_engine(&mut engines, &id).await?;
-        }
-        let stale = match engines.get_mut(offer_id) {
-            Some(running) if running.closing => true,
-            Some(running) => match tokio::select! {
-                biased;
-                _ = local_stop_requested(cancel.as_deref_mut()) => Err(LocalLlamaFault::Failed),
-                _ = critical_pressure(pressure.as_deref_mut()) => Err(LocalLlamaFault::StoppedForMemoryPressure),
-                ready = running_engine_is_ready(running, deadline) => ready,
-            }? {
-                true => return Ok(running.endpoint.clone()),
-                false => true,
-            },
-            None => false,
-        };
-        if stale {
-            close_engine(&mut engines, offer_id).await?;
+        let (start_cancel_tx, mut start_cancel_rx) = watch::channel(false);
+        let start_notify = Arc::new(Notify::new());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(LocalLlamaFault::Timeout);
+            }
+            let mut engines = tokio::time::timeout(remaining, self.engines.lock())
+                .await
+                .map_err(|_| LocalLlamaFault::Timeout)?;
+
+            // One model engine at a time: opening another model stops the previous.
+            if let Some(other_id) = engines.keys().find(|id| id.as_str() != offer_id).cloned() {
+                match engines.get(&other_id) {
+                    Some(LocalEngineSlot::Starting {
+                        cancel: other_cancel,
+                        notify,
+                    }) => {
+                        let _ = other_cancel.send(true);
+                        let notify = notify.clone();
+                        let notified = notify.notified();
+                        drop(engines);
+                        wait_slot_change(
+                            notified,
+                            deadline,
+                            cancel.as_deref_mut(),
+                            pressure.as_deref_mut(),
+                        )
+                        .await?;
+                        continue;
+                    }
+                    Some(LocalEngineSlot::Stopping { notify }) => {
+                        let notify = notify.clone();
+                        let notified = notify.notified();
+                        drop(engines);
+                        wait_slot_change(
+                            notified,
+                            deadline,
+                            cancel.as_deref_mut(),
+                            pressure.as_deref_mut(),
+                        )
+                        .await?;
+                        continue;
+                    }
+                    Some(LocalEngineSlot::Running(_)) => {
+                        let notify = Arc::new(Notify::new());
+                        let Some(LocalEngineSlot::Running(running)) = engines.insert(
+                            other_id.clone(),
+                            LocalEngineSlot::Stopping {
+                                notify: notify.clone(),
+                            },
+                        ) else {
+                            unreachable!();
+                        };
+                        drop(engines);
+                        close_taken_engine(&self.engines, &other_id, running, notify).await?;
+                        continue;
+                    }
+                    None => continue,
+                }
+            }
+
+            match engines.get_mut(offer_id) {
+                Some(LocalEngineSlot::Starting { notify, .. })
+                | Some(LocalEngineSlot::Stopping { notify }) => {
+                    let notify = notify.clone();
+                    let notified = notify.notified();
+                    drop(engines);
+                    wait_slot_change(
+                        notified,
+                        deadline,
+                        cancel.as_deref_mut(),
+                        pressure.as_deref_mut(),
+                    )
+                    .await?;
+                    continue;
+                }
+                Some(LocalEngineSlot::Running(running)) => {
+                    if running.closing
+                        || !managed_child_is_running(&mut running.child, running.guard_group)
+                    {
+                        let notify = Arc::new(Notify::new());
+                        let Some(LocalEngineSlot::Running(running)) = engines.insert(
+                            offer_id.to_string(),
+                            LocalEngineSlot::Stopping {
+                                notify: notify.clone(),
+                            },
+                        ) else {
+                            unreachable!();
+                        };
+                        drop(engines);
+                        close_taken_engine(&self.engines, offer_id, running, notify).await?;
+                        continue;
+                    }
+                    let endpoint = running.endpoint.clone();
+                    let models_url = running.models_url.clone();
+                    drop(engines);
+                    let ready = tokio::select! {
+                        biased;
+                        _ = local_stop_requested(cancel.as_deref_mut()) => Err(LocalLlamaFault::Failed),
+                        _ = critical_pressure(pressure.as_deref_mut()) => Err(LocalLlamaFault::StoppedForMemoryPressure),
+                        ready = endpoint_is_ready(&endpoint, &models_url, deadline) => ready,
+                    }?;
+                    if ready {
+                        let mut engines = tokio::time::timeout(
+                            deadline.saturating_duration_since(Instant::now()),
+                            self.engines.lock(),
+                        )
+                        .await
+                        .map_err(|_| LocalLlamaFault::Timeout)?;
+                        if let Some(LocalEngineSlot::Running(running)) = engines.get_mut(offer_id) {
+                            if !running.closing
+                                && running.endpoint == endpoint
+                                && managed_child_is_running(&mut running.child, running.guard_group)
+                            {
+                                return Ok(running.endpoint.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    let mut engines = tokio::time::timeout(
+                        deadline.saturating_duration_since(Instant::now()),
+                        self.engines.lock(),
+                    )
+                    .await
+                    .map_err(|_| LocalLlamaFault::Timeout)?;
+                    if matches!(engines.get(offer_id), Some(LocalEngineSlot::Running(_))) {
+                        let notify = Arc::new(Notify::new());
+                        if let Some(LocalEngineSlot::Running(running)) = engines.insert(
+                            offer_id.to_string(),
+                            LocalEngineSlot::Stopping {
+                                notify: notify.clone(),
+                            },
+                        ) {
+                            drop(engines);
+                            close_taken_engine(&self.engines, offer_id, running, notify).await?;
+                        }
+                    }
+                    continue;
+                }
+                None => {
+                    engines.insert(
+                        offer_id.to_string(),
+                        LocalEngineSlot::Starting {
+                            cancel: start_cancel_tx,
+                            notify: start_notify.clone(),
+                        },
+                    );
+                    drop(engines);
+                    break;
+                }
+            }
         }
 
+        let mut start_guard = StartingSlotGuard {
+            engines: self.engines.clone(),
+            offer_id: offer_id.to_string(),
+            cancel_flag: cancel_flag.clone(),
+            notify: start_notify.clone(),
+            running: None,
+            disarmed: false,
+        };
+
         timing.record(LocalTimingStage::ArtifactValidationStarted);
-        revalidate_local_artifact(engine, true, deadline).map_err(|_| deadline_fault(deadline))?;
-        revalidate_local_artifact(model, false, deadline).map_err(|_| deadline_fault(deadline))?;
+        let engine_cfg = engine.clone();
+        let model_cfg = model.clone();
+        let verify_flag = cancel_flag.clone();
+        let mut verify_task = tokio::task::spawn_blocking(move || {
+            revalidate_local_artifact_cancellable(&engine_cfg, true, deadline, &verify_flag)
+                .map_err(|_| deadline_fault(deadline))?;
+            revalidate_local_artifact_cancellable(&model_cfg, false, deadline, &verify_flag)
+                .map_err(|_| deadline_fault(deadline))?;
+            Ok::<(), LocalLlamaFault>(())
+        });
+        let verify_result = tokio::select! {
+            biased;
+            _ = wait_start_cancel(&mut start_cancel_rx) => {
+                cancel_flag.store(true, Ordering::Release);
+                let _ = verify_task.await;
+                Err(LocalLlamaFault::Failed)
+            }
+            _ = local_stop_requested(cancel.as_deref_mut()) => {
+                cancel_flag.store(true, Ordering::Release);
+                let _ = verify_task.await;
+                Err(LocalLlamaFault::Failed)
+            }
+            _ = critical_pressure(pressure.as_deref_mut()) => {
+                cancel_flag.store(true, Ordering::Release);
+                let _ = verify_task.await;
+                Err(LocalLlamaFault::StoppedForMemoryPressure)
+            }
+            res = &mut verify_task => res.map_err(|_| LocalLlamaFault::Failed)?,
+        };
+        verify_result?;
         timing.record(LocalTimingStage::ArtifactValidationCompleted);
+
         if Instant::now() >= deadline {
             return Err(LocalLlamaFault::Timeout);
         }
@@ -469,7 +633,7 @@ impl LocalLlamaEngines {
             )
         };
         drop(sockets);
-        if cancel.as_ref().is_some_and(|cancel| *cancel.borrow()) {
+        if *start_cancel_rx.borrow() || cancel.as_ref().is_some_and(|cancel| *cancel.borrow()) {
             return Err(LocalLlamaFault::Failed);
         }
         if let EngineTarget::Unix(path) = &target {
@@ -493,76 +657,296 @@ impl LocalLlamaEngines {
         let health_timeout = Duration::from_millis(settings.health_timeout_ms)
             .min(deadline.saturating_duration_since(Instant::now()));
         let shutdown_timeout = Duration::from_millis(settings.shutdown_timeout_ms);
-        engines.insert(
-            offer_id.to_string(),
-            RunningEngine {
-                child,
-                liveness,
-                guard_group,
-                endpoint: endpoint.clone(),
-                models_url,
-                shutdown_timeout,
-                closing: false,
-            },
-        );
-        let health_result = match engines.get_mut(offer_id) {
-            Some(running) => {
-                #[cfg(not(test))]
-                let initialized =
-                    initialize_guard(running, engine, model, settings, &target, &alias, deadline)
-                        .await;
-                #[cfg(test)]
-                let initialized = Ok(());
-                match initialized {
-                    Err(fault) => Err(fault),
-                    Ok(()) => {
-                        timing.record(LocalTimingStage::GuardInitialized);
-                        // The child is in the owned map before this cancellable
-                        // wait. Its close result below still owns settlement.
-                        tokio::select! {
-                            biased;
-                            _ = local_stop_requested(cancel) => Err(LocalLlamaFault::Failed),
-                            _ = critical_pressure(pressure) => Err(LocalLlamaFault::StoppedForMemoryPressure),
-                            healthy = wait_until_healthy(
-                                &mut running.child,
-                                running.guard_group,
-                                &running.endpoint,
-                                &alias,
-                                health_timeout.min(deadline.saturating_duration_since(Instant::now())),
-                            ) => healthy,
-                        }
+        start_guard.running = Some(Box::new(RunningEngine {
+            child,
+            liveness,
+            guard_group,
+            endpoint: endpoint.clone(),
+            models_url,
+            shutdown_timeout,
+            closing: false,
+        }));
+        let health_result = {
+            let running = start_guard.running.as_mut().expect("running present");
+            #[cfg(not(test))]
+            let initialized =
+                initialize_guard(running, engine, model, settings, &target, &alias, deadline).await;
+            #[cfg(test)]
+            let initialized = Ok(());
+            match initialized {
+                Err(fault) => Err(fault),
+                Ok(()) => {
+                    timing.record(LocalTimingStage::GuardInitialized);
+                    tokio::select! {
+                        biased;
+                        _ = wait_start_cancel(&mut start_cancel_rx) => Err(LocalLlamaFault::Failed),
+                        _ = local_stop_requested(cancel) => Err(LocalLlamaFault::Failed),
+                        _ = critical_pressure(pressure) => Err(LocalLlamaFault::StoppedForMemoryPressure),
+                        healthy = wait_until_healthy(
+                            &mut running.child,
+                            running.guard_group,
+                            &running.endpoint,
+                            &alias,
+                            health_timeout.min(deadline.saturating_duration_since(Instant::now())),
+                        ) => healthy,
                     }
                 }
             }
-            None => Err(LocalLlamaFault::Failed),
         };
         if let Err(fault) = health_result {
-            close_engine(&mut engines, offer_id).await?;
-            return Err(fault);
+            return Err(cleanup_failed_start(
+                &self.engines,
+                offer_id,
+                &mut start_guard,
+                &start_notify,
+                fault,
+            )
+            .await);
         }
+
+        let mut map = self.engines.lock().await;
+        if *start_cancel_rx.borrow() {
+            drop(map);
+            return Err(cleanup_failed_start(
+                &self.engines,
+                offer_id,
+                &mut start_guard,
+                &start_notify,
+                LocalLlamaFault::Failed,
+            )
+            .await);
+        }
+        let running = start_guard.running.take().expect("running present");
+        start_guard.disarmed = true;
+        map.insert(offer_id.to_string(), LocalEngineSlot::Running(running));
+        drop(map);
+        start_notify.notify_waiters();
         Ok(endpoint)
     }
 
     pub(crate) async fn close_offer(&self, offer_id: &str) -> Result<(), LocalLlamaFault> {
-        let mut engines = tokio::time::timeout(GUARD_EXIT_GRACE, self.engines.lock())
-            .await
-            .map_err(|_| LocalLlamaFault::Timeout)?;
-        close_engine(&mut engines, offer_id).await
+        loop {
+            let mut engines = tokio::time::timeout(GUARD_EXIT_GRACE, self.engines.lock())
+                .await
+                .map_err(|_| LocalLlamaFault::Timeout)?;
+            match engines.get(offer_id) {
+                None => return Ok(()),
+                Some(LocalEngineSlot::Starting { cancel, notify }) => {
+                    let _ = cancel.send(true);
+                    let notify = notify.clone();
+                    let notified = notify.notified();
+                    drop(engines);
+                    tokio::time::timeout(GUARD_EXIT_GRACE, notified)
+                        .await
+                        .map_err(|_| LocalLlamaFault::Timeout)?;
+                }
+                Some(LocalEngineSlot::Stopping { notify }) => {
+                    let notify = notify.clone();
+                    let notified = notify.notified();
+                    drop(engines);
+                    tokio::time::timeout(GUARD_EXIT_GRACE, notified)
+                        .await
+                        .map_err(|_| LocalLlamaFault::Timeout)?;
+                }
+                Some(LocalEngineSlot::Running(_)) => {
+                    let notify = Arc::new(Notify::new());
+                    let Some(LocalEngineSlot::Running(running)) = engines.insert(
+                        offer_id.to_string(),
+                        LocalEngineSlot::Stopping {
+                            notify: notify.clone(),
+                        },
+                    ) else {
+                        unreachable!();
+                    };
+                    drop(engines);
+                    return close_taken_engine(&self.engines, offer_id, running, notify).await;
+                }
+            }
+        }
     }
 
     pub(crate) async fn shutdown(&self) -> Result<(), LocalLlamaFault> {
         self.cancel_idle_release();
-        let mut engines = tokio::time::timeout(GUARD_EXIT_GRACE, self.engines.lock())
-            .await
-            .map_err(|_| LocalLlamaFault::Timeout)?;
-        let ids: Vec<_> = engines.keys().cloned().collect();
-        let mut result = Ok(());
-        for id in ids {
-            if let Err(fault) = close_engine(&mut engines, &id).await {
-                result = Err(fault);
+        loop {
+            let mut engines = tokio::time::timeout(GUARD_EXIT_GRACE, self.engines.lock())
+                .await
+                .map_err(|_| LocalLlamaFault::Timeout)?;
+            if engines.is_empty() {
+                return Ok(());
+            }
+            let ids: Vec<_> = engines.keys().cloned().collect();
+            let mut running_to_close = Vec::new();
+            let mut wait_notify = None;
+            for id in ids {
+                match engines.get(&id) {
+                    Some(LocalEngineSlot::Starting { cancel, notify }) => {
+                        let _ = cancel.send(true);
+                        if wait_notify.is_none() {
+                            wait_notify = Some(notify.clone());
+                        }
+                    }
+                    Some(LocalEngineSlot::Stopping { notify }) => {
+                        if wait_notify.is_none() {
+                            wait_notify = Some(notify.clone());
+                        }
+                    }
+                    Some(LocalEngineSlot::Running(_)) => {
+                        let notify = Arc::new(Notify::new());
+                        if let Some(LocalEngineSlot::Running(running)) = engines.insert(
+                            id.clone(),
+                            LocalEngineSlot::Stopping {
+                                notify: notify.clone(),
+                            },
+                        ) {
+                            running_to_close.push((id, running, notify));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if !running_to_close.is_empty() {
+                drop(engines);
+                let mut first_err = Ok(());
+                for (id, running, notify) in running_to_close {
+                    if let Err(fault) =
+                        close_taken_engine(&self.engines, &id, running, notify).await
+                    {
+                        if first_err.is_ok() {
+                            first_err = Err(fault);
+                        }
+                    }
+                }
+                first_err?;
+                continue;
+            }
+            if let Some(notify) = wait_notify {
+                let notified = notify.notified();
+                drop(engines);
+                tokio::time::timeout(GUARD_EXIT_GRACE, notified)
+                    .await
+                    .map_err(|_| LocalLlamaFault::Timeout)?;
             }
         }
-        result
+    }
+}
+
+struct StartingSlotGuard {
+    engines: Arc<Mutex<BTreeMap<String, LocalEngineSlot>>>,
+    offer_id: String,
+    cancel_flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    running: Option<Box<RunningEngine>>,
+    disarmed: bool,
+}
+
+impl Drop for StartingSlotGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.cancel_flag.store(true, Ordering::Release);
+        let running = self.running.take().map(|mut running| {
+            running.closing = true;
+            running
+        });
+        if let Ok(mut map) = self.engines.try_lock() {
+            if matches!(
+                map.get(&self.offer_id),
+                Some(LocalEngineSlot::Starting { .. })
+            ) {
+                match running {
+                    Some(running) => {
+                        map.insert(self.offer_id.clone(), LocalEngineSlot::Running(running));
+                    }
+                    None => {
+                        map.remove(&self.offer_id);
+                    }
+                }
+            }
+            drop(map);
+            self.notify.notify_waiters();
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let engines = self.engines.clone();
+            let offer_id = self.offer_id.clone();
+            let notify = self.notify.clone();
+            runtime.spawn(async move {
+                let mut map = engines.lock().await;
+                if matches!(map.get(&offer_id), Some(LocalEngineSlot::Starting { .. })) {
+                    match running {
+                        Some(running) => {
+                            map.insert(offer_id, LocalEngineSlot::Running(running));
+                        }
+                        None => {
+                            map.remove(&offer_id);
+                        }
+                    }
+                }
+                drop(map);
+                notify.notify_waiters();
+            });
+        }
+    }
+}
+
+struct StoppingSlotGuard {
+    engines: Arc<Mutex<BTreeMap<String, LocalEngineSlot>>>,
+    offer_id: String,
+    running: Option<Box<RunningEngine>>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for StoppingSlotGuard {
+    fn drop(&mut self) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        if let Ok(mut map) = self.engines.try_lock() {
+            if matches!(
+                map.get(&self.offer_id),
+                Some(LocalEngineSlot::Stopping { .. })
+            ) {
+                map.insert(self.offer_id.clone(), LocalEngineSlot::Running(running));
+            }
+            drop(map);
+            self.notify.notify_waiters();
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let engines = self.engines.clone();
+            let offer_id = self.offer_id.clone();
+            let notify = self.notify.clone();
+            runtime.spawn(async move {
+                let mut map = engines.lock().await;
+                if matches!(map.get(&offer_id), Some(LocalEngineSlot::Stopping { .. })) {
+                    map.insert(offer_id, LocalEngineSlot::Running(running));
+                }
+                drop(map);
+                notify.notify_waiters();
+            });
+        }
+    }
+}
+
+async fn wait_start_cancel(cancel: &mut watch::Receiver<bool>) {
+    let _ = cancel.wait_for(|cancelled| *cancelled).await;
+}
+
+async fn wait_slot_change(
+    notified: tokio::sync::futures::Notified<'_>,
+    deadline: Instant,
+    cancel: Option<&mut watch::Receiver<bool>>,
+    pressure: Option<&mut PressureWatch>,
+) -> Result<(), LocalLlamaFault> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(LocalLlamaFault::Timeout);
+    }
+    tokio::select! {
+        biased;
+        _ = local_stop_requested(cancel) => Err(LocalLlamaFault::Failed),
+        _ = critical_pressure(pressure) => Err(LocalLlamaFault::StoppedForMemoryPressure),
+        res = tokio::time::timeout(remaining, notified) => {
+            res.map_err(|_| LocalLlamaFault::Timeout)?;
+            Ok(())
+        }
     }
 }
 
@@ -575,199 +959,52 @@ async fn local_stop_requested(cancel: Option<&mut watch::Receiver<bool>>) {
     }
 }
 
-async fn close_engine(
-    engines: &mut BTreeMap<String, RunningEngine>,
+async fn close_taken_engine(
+    engines: &Arc<Mutex<BTreeMap<String, LocalEngineSlot>>>,
     offer_id: &str,
+    mut running: Box<RunningEngine>,
+    notify: Arc<Notify>,
 ) -> Result<(), LocalLlamaFault> {
-    if let Some(running) = engines.get_mut(offer_id) {
-        running.closing = true;
-        terminate_child(
-            &mut running.child,
-            &mut running.liveness,
-            running.guard_group,
-            running.shutdown_timeout,
-        )
-        .await?;
-        engines.remove(offer_id);
-    }
-    Ok(())
-}
-
-async fn spawn_managed_engine(
-    engine: &LocalArtifactConfig,
-    model: &LocalArtifactConfig,
-    settings: &LocalLlamaSettings,
-    target: &EngineTarget,
-    alias: &str,
-) -> Result<(Child, Option<ChildStdin>, Option<libc::pid_t>), LocalLlamaFault> {
-    #[cfg(test)]
-    {
-        let mut command = Command::new(&engine.path);
-        configure_tokio_engine_command(&mut command, &model.path, settings, target, alias);
-        let child = command.spawn().map_err(|_| LocalLlamaFault::StartFailed)?;
-        Ok((child, None, None))
-    }
-
-    #[cfg(not(test))]
-    {
-        let _ = (engine, model, settings, target, alias);
-        spawn_guarded_engine()
-    }
-}
-
-#[cfg(not(test))]
-async fn initialize_guard(
-    running: &mut RunningEngine,
-    engine: &LocalArtifactConfig,
-    model: &LocalArtifactConfig,
-    settings: &LocalLlamaSettings,
-    target: &EngineTarget,
-    alias: &str,
-    deadline: Instant,
-) -> Result<(), LocalLlamaFault> {
-    let config = GuardConfig {
-        engine_path: engine.path.clone(),
-        model_path: model.path.clone(),
-        target: target.clone(),
-        alias: alias.to_string(),
-        settings: settings.clone(),
+    running.closing = true;
+    let mut guard = StoppingSlotGuard {
+        engines: engines.clone(),
+        offer_id: offer_id.to_string(),
+        running: Some(running),
+        notify: notify.clone(),
     };
-    let mut frame = serde_json::to_vec(&config).map_err(|_| LocalLlamaFault::Failed)?;
-    frame.push(b'\n');
-    if frame.len() > MAX_GUARD_CONFIG_BYTES {
-        return Err(LocalLlamaFault::Failed);
-    }
-    let liveness = running.liveness.as_mut().ok_or(LocalLlamaFault::Failed)?;
-    tokio::time::timeout(
-        GUARD_START_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
-        async {
-            liveness
-                .write_all(&frame)
-                .await
-                .map_err(|_| LocalLlamaFault::Failed)?;
-            liveness.flush().await.map_err(|_| LocalLlamaFault::Failed)
-        },
+    let taken = guard.running.as_mut().expect("running present");
+    let terminate_result = terminate_child(
+        &mut taken.child,
+        &mut taken.liveness,
+        taken.guard_group,
+        taken.shutdown_timeout,
     )
-    .await
-    .map_err(|_| LocalLlamaFault::Timeout)?
-}
-
-#[cfg(not(test))]
-fn spawn_guarded_engine(
-) -> Result<(Child, Option<ChildStdin>, Option<libc::pid_t>), LocalLlamaFault> {
-    let executable = std::env::current_exe().map_err(|_| LocalLlamaFault::Failed)?;
-    let mut command = Command::new(executable);
-    command
-        .env_clear()
-        .arg(INTERNAL_GUARD_ARG)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.as_std_mut().process_group(0);
+    .await;
+    let mut map = engines.lock().await;
+    let running = guard.running.take().expect("running present");
+    match terminate_result {
+        Ok(()) => {
+            if matches!(map.get(offer_id), Some(LocalEngineSlot::Stopping { .. })) {
+                map.remove(offer_id);
+            }
+        }
+        Err(_) => {
+            if matches!(map.get(offer_id), Some(LocalEngineSlot::Stopping { .. })) {
+                map.insert(offer_id.to_string(), LocalEngineSlot::Running(running));
+            }
+        }
     }
-    let mut child = command.spawn().map_err(|_| LocalLlamaFault::StartFailed)?;
-    let guard_group = child.id().map(|pid| pid as libc::pid_t);
-    let liveness = child.stdin.take();
-    Ok((child, liveness, guard_group))
+    drop(map);
+    notify.notify_waiters();
+    terminate_result
 }
 
-#[cfg(test)]
-fn configure_tokio_engine_command(
-    command: &mut Command,
-    model_path: &str,
-    settings: &LocalLlamaSettings,
-    target: &EngineTarget,
-    alias: &str,
-) {
-    command
-        .env_clear()
-        .args(engine_arguments(model_path, settings, target, alias))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-}
-
-fn engine_arguments(
-    model_path: &str,
-    settings: &LocalLlamaSettings,
-    target: &EngineTarget,
-    alias: &str,
-) -> Vec<OsString> {
-    engine_arguments_with_cpu_budget(
-        model_path,
-        settings,
-        target,
-        alias,
-        std::thread::available_parallelism().ok(),
-    )
-}
-
-fn engine_arguments_with_cpu_budget(
-    model_path: &str,
-    settings: &LocalLlamaSettings,
-    target: &EngineTarget,
-    alias: &str,
-    available_parallelism: Option<std::num::NonZeroUsize>,
-) -> Vec<OsString> {
-    // Runtime owns the saved thread ceilings. Reduce the actual worker count
-    // to this host's CPU budget without changing the activation binding.
-    let available_threads = available_parallelism
-        .map(|count| u32::try_from(count.get()).unwrap_or(u32::MAX))
-        .unwrap_or(1);
-    let mut args: Vec<OsString> = [
-        "-m".into(),
-        model_path.into(),
-        "--host".into(),
-        match target {
-            EngineTarget::Tcp(_) => "127.0.0.1".into(),
-            EngineTarget::Unix(path) => path.into(),
-        },
-    ]
-    .into();
-    if let EngineTarget::Tcp(port) = target {
-        args.extend([OsString::from("--port"), port.to_string().into()]);
-    }
-    args.extend([
-        "--ctx-size".into(),
-        settings.context_size.to_string().into(),
-        "--no-context-shift".into(),
-        "--parallel".into(),
-        settings.parallel.to_string().into(),
-        "--batch-size".into(),
-        crate::local_memory::BATCH_SIZE.to_string().into(),
-        "--ubatch-size".into(),
-        crate::local_memory::UBATCH_SIZE.to_string().into(),
-        // Admission covers the live context only, without cached prompts.
-        "--cache-ram".into(),
-        "0".into(),
-        "--threads".into(),
-        settings.threads.min(available_threads).to_string().into(),
-        "--threads-batch".into(),
-        settings
-            .batch_threads
-            .min(available_threads)
-            .to_string()
-            .into(),
-        "--gpu-layers".into(),
-        settings.gpu_layers.to_string().into(),
-        "--alias".into(),
-        alias.into(),
-    ]);
-    args
-}
-
-async fn running_engine_is_ready(
-    running: &mut RunningEngine,
+async fn endpoint_is_ready(
+    endpoint: &LocalLlamaEndpoint,
+    models_url: &str,
     deadline: Instant,
 ) -> Result<bool, LocalLlamaFault> {
-    if !managed_child_is_running(&mut running.child, running.guard_group) {
-        return Ok(false);
-    }
-    let Ok(client) = health_client(running.endpoint.unix_socket.as_deref()) else {
+    let Ok(client) = health_client(endpoint.unix_socket.as_deref()) else {
         return Ok(false);
     };
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -777,11 +1014,11 @@ async fn running_engine_is_ready(
     let ready = matches!(
         tokio::time::timeout(
             remaining.min(HEALTH_REQUEST_TIMEOUT),
-            endpoint_reports_alias(&client, &running.models_url, &running.endpoint.model),
+            endpoint_reports_alias(&client, models_url, &endpoint.model),
         )
         .await,
         Ok(Ok(true))
-    ) && managed_child_is_running(&mut running.child, running.guard_group);
+    );
     if !ready && Instant::now() >= deadline {
         return Err(LocalLlamaFault::Timeout);
     }
@@ -937,309 +1174,6 @@ async fn endpoint_reports_alias(
         .unwrap_or(false))
 }
 
-async fn terminate_child(
-    child: &mut Child,
-    liveness: &mut Option<ChildStdin>,
-    guard_group: Option<libc::pid_t>,
-    timeout: Duration,
-) -> Result<(), LocalLlamaFault> {
-    if timeout.is_zero() {
-        return Err(LocalLlamaFault::Timeout);
-    }
-    if let Some(group) = guard_group {
-        if group <= 1 || child.id().is_some_and(|pid| pid != group as u32) {
-            return Err(guard_close_failed("guard_identity", None));
-        }
-        liveness.take();
-        return finish_guard_shutdown(child, group, timeout).await;
-    }
-    if child
-        .try_wait()
-        .map_err(|_| LocalLlamaFault::Failed)?
-        .is_some()
-    {
-        return Ok(());
-    }
-    if let Err(error) = send_graceful_termination(child) {
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(LocalLlamaFault::Failed);
-        }
-    }
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(result) => result.map(|_| ()).map_err(|_| LocalLlamaFault::Failed),
-        Err(_) => {
-            child.start_kill().map_err(|_| LocalLlamaFault::Failed)?;
-            tokio::time::timeout(GUARD_EXIT_GRACE, child.wait())
-                .await
-                .map_err(|_| LocalLlamaFault::Timeout)?
-                .map(|_| ())
-                .map_err(|_| LocalLlamaFault::Failed)
-        }
-    }
-}
-
-#[cfg(unix)]
-async fn finish_guard_shutdown(
-    child: &mut Child,
-    guard_group: libc::pid_t,
-    timeout: Duration,
-) -> Result<(), LocalLlamaFault> {
-    if guard_group == unsafe { libc::getpgrp() } {
-        return Err(guard_close_failed("guard_own_group", None));
-    }
-    if child.id().is_some() {
-        let deadline = Instant::now()
-            .checked_add(timeout.saturating_add(GUARD_EXIT_GRACE))
-            .ok_or(LocalLlamaFault::Timeout)?;
-        let guard_exited = loop {
-            if child_exited_without_reaping(guard_group)
-                .map_err(|error| guard_close_failed("guard_waitid", error.raw_os_error()))?
-            {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            sleep(
-                Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
-            )
-            .await;
-        };
-        // Keep the guard PID unreaped while signalling its group. A retry after
-        // reaping only observes absence; it must not signal a recycled group ID.
-        if let Err(error) = signal_process_group(guard_group, libc::SIGKILL) {
-            if !exited_guard_signal_can_settle(guard_exited, error.raw_os_error()) {
-                return Err(guard_close_failed("guard_signal", error.raw_os_error()));
-            }
-            // Darwin excludes zombies from killpg recipients and can return
-            // EPERM for a zombie-only group (XNU bsd/kern/kern_sig.c, killpg1).
-            // This permits only the owned reap below, not successful closure:
-            // the post-reap group probe must still establish ESRCH.
-        }
-    }
-    let deadline = tokio::time::Instant::now() + GUARD_EXIT_GRACE;
-    tokio::time::timeout_at(deadline, child.wait())
-        .await
-        .map_err(|_| LocalLlamaFault::Timeout)?
-        .map_err(|error| guard_close_failed("guard_wait", error.raw_os_error()))?;
-    loop {
-        if unsafe { libc::kill(-guard_group, 0) } != 0 {
-            let errno = std::io::Error::last_os_error().raw_os_error();
-            return if errno == Some(libc::ESRCH) {
-                Ok(())
-            } else {
-                Err(guard_close_failed("guard_absence", errno))
-            };
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(LocalLlamaFault::Timeout);
-        }
-        sleep(
-            Duration::from_millis(10)
-                .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
-        )
-        .await;
-    }
-}
-
-#[cfg(not(unix))]
-async fn finish_guard_shutdown(
-    _child: &mut Child,
-    _guard_group: libc::pid_t,
-    _timeout: Duration,
-) -> Result<(), LocalLlamaFault> {
-    Err(LocalLlamaFault::Failed)
-}
-
-#[cfg(unix)]
-fn exited_guard_signal_can_settle(guard_exited: bool, errno: Option<i32>) -> bool {
-    cfg!(target_os = "macos") && guard_exited && errno == Some(libc::EPERM)
-}
-
-fn guard_close_failed(stage: &'static str, errno: Option<i32>) -> LocalLlamaFault {
-    // Private diagnostics carry only a fixed stage and OS error number, never
-    // artifact paths, model text, or caller identity. Failure semantics stay exact.
-    eprintln!("[model-provider] local engine closure stage={stage} errno={errno:?}");
-    LocalLlamaFault::Failed
-}
-
-#[cfg(unix)]
-fn send_graceful_termination(child: &mut Child) -> std::io::Result<()> {
-    let pid = child
-        .id()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "child already exited"))?;
-    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(unix))]
-fn send_graceful_termination(child: &mut Child) -> std::io::Result<()> {
-    child.start_kill()
-}
-
-pub(crate) fn run_internal_guard_if_requested() -> Option<bool> {
-    let mut arguments = std::env::args_os();
-    let _ = arguments.next();
-    if arguments.next().as_deref() != Some(std::ffi::OsStr::new(INTERNAL_GUARD_ARG)) {
-        return None;
-    }
-    if arguments.next().is_some() {
-        return Some(false);
-    }
-    Some(run_internal_guard().is_ok())
-}
-
-#[cfg(unix)]
-enum GuardEvent {
-    ParentEof,
-    ChildExited,
-    MonitorFailed,
-}
-
-#[cfg(unix)]
-fn run_internal_guard() -> Result<(), ()> {
-    let config = read_guard_config()?;
-    let guard_group = unsafe { libc::getpid() };
-    if unsafe { libc::getpgrp() } != guard_group {
-        return Err(());
-    }
-    let mut command = std::process::Command::new(&config.engine_path);
-    command
-        .env_clear()
-        .args(engine_arguments(
-            &config.model_path,
-            &config.settings,
-            &config.target,
-            &config.alias,
-        ))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut engine = command.spawn().map_err(|_| ())?;
-    let engine_pid = engine.id() as libc::pid_t;
-    let (event_tx, event_rx) = std::sync::mpsc::channel();
-    let child_event_tx = event_tx.clone();
-    if std::thread::Builder::new()
-        .spawn(move || {
-            let event = loop {
-                match child_exited_without_reaping(engine_pid) {
-                    Ok(true) => break GuardEvent::ChildExited,
-                    Ok(false) => std::thread::sleep(Duration::from_millis(10)),
-                    Err(_) => break GuardEvent::MonitorFailed,
-                }
-            };
-            let _ = child_event_tx.send(event);
-        })
-        .is_err()
-    {
-        reap_engine_and_kill_guard_group(&mut engine, guard_group);
-    }
-    if std::thread::Builder::new()
-        .spawn(move || {
-            let mut input = std::io::stdin();
-            let mut byte = [0u8; 1];
-            loop {
-                match input.read(&mut byte) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-            let _ = event_tx.send(GuardEvent::ParentEof);
-        })
-        .is_err()
-    {
-        reap_engine_and_kill_guard_group(&mut engine, guard_group);
-    }
-
-    if matches!(event_rx.recv(), Ok(GuardEvent::ParentEof)) {
-        let _ = unsafe { libc::kill(engine_pid, libc::SIGTERM) };
-        match event_rx.recv_timeout(Duration::from_millis(config.settings.shutdown_timeout_ms)) {
-            Ok(GuardEvent::ChildExited | GuardEvent::MonitorFailed) | Err(_) => {}
-            Ok(GuardEvent::ParentEof) => {}
-        }
-    }
-    reap_engine_and_kill_guard_group(&mut engine, guard_group);
-}
-
-#[cfg(unix)]
-fn reap_engine_and_kill_guard_group(
-    engine: &mut std::process::Child,
-    process_group: libc::pid_t,
-) -> ! {
-    // The monitor leaves the child unreaped, so its PID remains owned through
-    // kill and wait. Reap it before the guard kills itself with the group.
-    let _ = engine.kill();
-    let _ = engine.wait();
-    kill_guard_process_group(process_group);
-}
-
-#[cfg(unix)]
-fn kill_guard_process_group(process_group: libc::pid_t) -> ! {
-    let _ = signal_process_group(process_group, libc::SIGKILL);
-    unsafe { libc::_exit(1) }
-}
-
-#[cfg(not(unix))]
-fn run_internal_guard() -> Result<(), ()> {
-    Err(())
-}
-
-#[cfg(unix)]
-fn read_guard_config() -> Result<GuardConfig, ()> {
-    let mut input = std::io::stdin().lock();
-    let mut frame = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
-    loop {
-        if frame.len() >= MAX_GUARD_CONFIG_BYTES {
-            return Err(());
-        }
-        match input.read(&mut byte) {
-            Ok(0) | Err(_) => return Err(()),
-            Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) => frame.push(byte[0]),
-        }
-    }
-    serde_json::from_slice(&frame).map_err(|_| ())
-}
-
-#[cfg(unix)]
-fn signal_process_group(process_group: libc::pid_t, signal: libc::c_int) -> std::io::Result<()> {
-    if unsafe { libc::kill(-process_group, signal) } == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        return Ok(());
-    }
-    Err(error)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn child_exited_without_reaping(pid: libc::pid_t) -> std::io::Result<bool> {
-    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-    let result = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            info.as_mut_ptr(),
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let info = unsafe { info.assume_init() };
-    Ok(unsafe { info.si_pid() } == pid)
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn child_exited_without_reaping(_pid: libc::pid_t) -> std::io::Result<bool> {
-    Ok(false)
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1247,6 +1181,7 @@ mod tests {
     use crate::test_support::{
         sha256_file, temp_root_path, write_fake_llama_server, FIXTURE_EVENT_TIMEOUT,
     };
+    use std::ffi::OsString;
     use std::future::Future;
     use std::io::Write as _;
     use std::net::{TcpListener, TcpStream};
@@ -1771,12 +1706,12 @@ mod tests {
         assert!(!process_exists(first_pid));
         assert!(process_exists(second_pid));
         {
-            let mut owned = engines.engines.lock().await;
+            let owned = engines.engines.lock().await;
             assert!(!owned.contains_key("first"));
-            close_engine(&mut owned, "first").await.unwrap();
-            close_engine(&mut owned, "first").await.unwrap();
             assert!(owned.contains_key("second"));
         }
+        engines.close_offer("first").await.unwrap();
+        engines.close_offer("first").await.unwrap();
         assert!(engines.retains_artifacts().await);
         assert_eq!(
             engines
@@ -1797,18 +1732,39 @@ mod tests {
             .endpoint("offer", &engine, &model, &settings)
             .await
             .unwrap();
-        let pid = recorded_pid(&events);
+        let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
+        let pid = loop {
+            if let Some(pid) = event_lines(&events).into_iter().find_map(|line| {
+                line.strip_prefix("start:")
+                    .and_then(|pid| pid.parse::<i32>().ok())
+            }) {
+                break pid;
+            }
+            assert!(
+                StdInstant::now() < deadline,
+                "missing fake engine event start:"
+            );
+            sleep(Duration::from_millis(10)).await;
+        };
         // Measured on the paused Tokio clock, which moves only for timer waits.
         tokio::time::pause();
         let started = tokio::time::Instant::now();
         {
             let mut owned = engines.engines.lock().await;
-            owned.get_mut("offer").unwrap().shutdown_timeout = Duration::ZERO;
-            assert_eq!(
-                close_engine(&mut owned, "offer").await,
-                Err(LocalLlamaFault::Timeout)
-            );
-            let retained = owned.get("offer").unwrap();
+            match owned.get_mut("offer").unwrap() {
+                LocalEngineSlot::Running(running) => running.shutdown_timeout = Duration::ZERO,
+                _ => panic!("expected running slot"),
+            }
+        }
+        assert_eq!(
+            engines.close_offer("offer").await,
+            Err(LocalLlamaFault::Timeout)
+        );
+        {
+            let owned = engines.engines.lock().await;
+            let LocalEngineSlot::Running(retained) = owned.get("offer").unwrap() else {
+                panic!("expected retained running slot");
+            };
             assert_eq!(retained.child.id(), Some(pid as u32));
             assert!(retained.closing);
         }
@@ -1835,13 +1791,12 @@ mod tests {
                 .count(),
             1
         );
-        engines
-            .engines
-            .lock()
-            .await
-            .get_mut("offer")
-            .unwrap()
-            .shutdown_timeout = Duration::from_millis(250);
+        match engines.engines.lock().await.get_mut("offer").unwrap() {
+            LocalEngineSlot::Running(running) => {
+                running.shutdown_timeout = Duration::from_millis(250);
+            }
+            _ => panic!("expected running slot"),
+        }
         engines.shutdown().await.unwrap();
         assert!(!process_exists(pid));
     }
@@ -1853,7 +1808,20 @@ mod tests {
             .endpoint("offer", &engine, &model, &settings)
             .await
             .unwrap();
-        let pid = recorded_pid(&events);
+        let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
+        let pid = loop {
+            if let Some(pid) = event_lines(&events).into_iter().find_map(|line| {
+                line.strip_prefix("start:")
+                    .and_then(|pid| pid.parse::<i32>().ok())
+            }) {
+                break pid;
+            }
+            assert!(
+                StdInstant::now() < deadline,
+                "missing fake engine event start:"
+            );
+            sleep(Duration::from_millis(10)).await;
+        };
         assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
         let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
         // Inject a real ECHILD wait failure by reaping outside Tokio's owner.
@@ -1882,7 +1850,10 @@ mod tests {
             1
         );
         let mut owned = engines.engines.lock().await;
-        assert!(owned.get("offer").unwrap().closing);
+        assert!(matches!(
+            owned.get("offer"),
+            Some(LocalEngineSlot::Running(running)) if running.closing
+        ));
         // The fixture already reaped this exact PID; only test cleanup removes it.
         owned.remove("offer");
     }
@@ -1894,16 +1865,40 @@ mod tests {
             .endpoint("offer", &engine, &model, &settings)
             .await
             .unwrap();
-        let pid = recorded_pid(&events);
+        let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
+        let pid = loop {
+            if let Some(pid) = event_lines(&events).into_iter().find_map(|line| {
+                line.strip_prefix("start:")
+                    .and_then(|pid| pid.parse::<i32>().ok())
+            }) {
+                break pid;
+            }
+            assert!(
+                StdInstant::now() < deadline,
+                "missing fake engine event start:"
+            );
+            sleep(Duration::from_millis(10)).await;
+        };
         {
             let mut owned = engines.engines.lock().await;
-            owned.get_mut("offer").unwrap().guard_group = Some(0);
-            assert_eq!(
-                close_engine(&mut owned, "offer").await,
-                Err(LocalLlamaFault::Failed)
-            );
-            assert_eq!(owned.get("offer").unwrap().child.id(), Some(pid as u32));
-            owned.get_mut("offer").unwrap().guard_group = None;
+            match owned.get_mut("offer").unwrap() {
+                LocalEngineSlot::Running(running) => running.guard_group = Some(0),
+                _ => panic!("expected running slot"),
+            }
+        }
+        assert_eq!(
+            engines.close_offer("offer").await,
+            Err(LocalLlamaFault::Failed)
+        );
+        {
+            let mut owned = engines.engines.lock().await;
+            match owned.get_mut("offer").unwrap() {
+                LocalEngineSlot::Running(running) => {
+                    assert_eq!(running.child.id(), Some(pid as u32));
+                    running.guard_group = None;
+                }
+                _ => panic!("expected running slot"),
+            }
         }
         assert!(process_exists(pid));
         engines.shutdown().await.unwrap();
@@ -1984,7 +1979,20 @@ mod tests {
             .endpoint("offer", &engine, &model, &settings)
             .await
             .unwrap();
-        let pid = recorded_pid(&events);
+        let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
+        let pid = loop {
+            if let Some(pid) = event_lines(&events).into_iter().find_map(|line| {
+                line.strip_prefix("start:")
+                    .and_then(|pid| pid.parse::<i32>().ok())
+            }) {
+                break pid;
+            }
+            assert!(
+                StdInstant::now() < deadline,
+                "missing fake engine event start:"
+            );
+            sleep(Duration::from_millis(10)).await;
+        };
         let owned = engines.engines.lock().await;
         // Measured on the paused Tokio clock, which moves only for timer waits.
         tokio::time::pause();
@@ -1992,7 +2000,10 @@ mod tests {
         assert_eq!(engines.shutdown().await, Err(LocalLlamaFault::Timeout));
         assert!(started.elapsed() < Duration::from_secs(2));
         tokio::time::resume();
-        assert_eq!(owned.get("offer").unwrap().child.id(), Some(pid as u32));
+        let LocalEngineSlot::Running(retained) = owned.get("offer").unwrap() else {
+            panic!("expected running slot");
+        };
+        assert_eq!(retained.child.id(), Some(pid as u32));
         drop(owned);
         engines.shutdown().await.unwrap();
     }
@@ -2008,7 +2019,20 @@ mod tests {
         let second = second.unwrap();
         assert_eq!(first.api_url, second.api_url);
         assert_eq!(first.model, second.model);
-        let pid = recorded_pid(&events);
+        let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
+        let pid = loop {
+            if let Some(pid) = event_lines(&events).into_iter().find_map(|line| {
+                line.strip_prefix("start:")
+                    .and_then(|pid| pid.parse::<i32>().ok())
+            }) {
+                break pid;
+            }
+            assert!(
+                StdInstant::now() < deadline,
+                "missing fake engine event start:"
+            );
+            sleep(Duration::from_millis(10)).await;
+        };
         assert_eq!(
             event_lines(&events)
                 .iter()
@@ -2038,7 +2062,20 @@ mod tests {
             .endpoint("offer", &engine, &model, &settings)
             .await
             .unwrap();
-        let pid = recorded_pid(&events);
+        let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
+        let pid = loop {
+            if let Some(pid) = event_lines(&events).into_iter().find_map(|line| {
+                line.strip_prefix("start:")
+                    .and_then(|pid| pid.parse::<i32>().ok())
+            }) {
+                break pid;
+            }
+            assert!(
+                StdInstant::now() < deadline,
+                "missing fake engine event start:"
+            );
+            sleep(Duration::from_millis(10)).await;
+        };
 
         drop(engines);
 
@@ -2160,7 +2197,20 @@ mod tests {
             .await,
             Err(LocalLlamaFault::Timeout)
         );
-        let pid = recorded_pid(&events);
+        let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
+        let pid = loop {
+            if let Some(pid) = event_lines(&events).into_iter().find_map(|line| {
+                line.strip_prefix("start:")
+                    .and_then(|pid| pid.parse::<i32>().ok())
+            }) {
+                break pid;
+            }
+            assert!(
+                StdInstant::now() < deadline,
+                "missing fake engine event start:"
+            );
+            sleep(Duration::from_millis(10)).await;
+        };
         assert!(!process_exists(pid));
         engines.shutdown().await.unwrap();
     }
@@ -2243,5 +2293,150 @@ mod tests {
             body.len()
         )
         .and_then(|()| stream.write_all(body));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_offer_cancels_slow_engine_startup_without_mutex_deadlock() {
+        let (engines, engine, model, mut settings, events) = fixture("slow_health");
+        settings.health_timeout_ms = 5_000;
+        settings.shutdown_timeout_ms = 250;
+
+        let engines_for_start = engines.clone();
+        let engine_cfg = engine.clone();
+        let model_cfg = model.clone();
+        let settings_cfg = settings.clone();
+        let start_task = tokio::spawn(async move {
+            engines_for_start
+                .endpoint_with_timeout(
+                    "offer",
+                    &engine_cfg,
+                    &model_cfg,
+                    &settings_cfg,
+                    Duration::from_secs(10),
+                    None,
+                    None,
+                )
+                .await
+        });
+
+        let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
+        let pid = loop {
+            if let Some(pid) = event_lines(&events).into_iter().find_map(|line| {
+                line.strip_prefix("start:")
+                    .and_then(|pid| pid.parse::<i32>().ok())
+            }) {
+                break pid;
+            }
+            assert!(
+                StdInstant::now() < deadline,
+                "missing fake engine event start:"
+            );
+            sleep(Duration::from_millis(10)).await;
+        };
+        let close_started = StdInstant::now();
+        tokio::time::timeout(Duration::from_millis(900), engines.close_offer("offer"))
+            .await
+            .expect("close_offer must cancel startup in <1s without mutex deadlock")
+            .unwrap();
+        assert!(close_started.elapsed() < Duration::from_secs(1));
+
+        let start_result = start_task.await.unwrap();
+        assert_eq!(start_result, Err(LocalLlamaFault::Failed));
+        assert!(!engines.retains_artifacts().await);
+        assert!(!process_exists(pid));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_run_drop_releases_permit_before_scheduling_idle_release() {
+        let (mut engines, engine, model, settings, events) = fixture("healthy");
+        engines.idle_delay = Duration::ZERO;
+
+        let run = engines.begin_run().await.unwrap();
+        let _endpoint = engines
+            .endpoint("offer", &engine, &model, &settings)
+            .await
+            .unwrap();
+        let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
+        let pid = loop {
+            if let Some(pid) = event_lines(&events).into_iter().find_map(|line| {
+                line.strip_prefix("start:")
+                    .and_then(|pid| pid.parse::<i32>().ok())
+            }) {
+                break pid;
+            }
+            assert!(
+                StdInstant::now() < deadline,
+                "missing fake engine event start:"
+            );
+            sleep(Duration::from_millis(10)).await;
+        };
+        assert!(engines.retains_artifacts().await);
+
+        drop(run);
+        let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
+        while engines.retains_artifacts().await {
+            assert!(
+                StdInstant::now() < deadline,
+                "idle release did not observe released permit"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!process_exists(pid));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborted_close_during_engines_lock_wait_restores_running_slot() {
+        let (engines, engine, model, mut settings, events) = fixture("healthy");
+        settings.shutdown_timeout_ms = 50;
+        engines
+            .endpoint("offer", &engine, &model, &settings)
+            .await
+            .unwrap();
+        let deadline = StdInstant::now() + FIXTURE_EVENT_TIMEOUT;
+        let pid = loop {
+            if let Some(pid) = event_lines(&events).into_iter().find_map(|line| {
+                line.strip_prefix("start:")
+                    .and_then(|pid| pid.parse::<i32>().ok())
+            }) {
+                break pid;
+            }
+            assert!(StdInstant::now() < deadline);
+            sleep(Duration::from_millis(10)).await;
+        };
+
+        let mut map = engines.engines.lock().await;
+        let notify = Arc::new(Notify::new());
+        let Some(LocalEngineSlot::Running(running)) = map.insert(
+            "offer".to_string(),
+            LocalEngineSlot::Stopping {
+                notify: notify.clone(),
+            },
+        ) else {
+            panic!("expected running slot");
+        };
+        drop(map);
+
+        // Hold engines.lock() before close_taken_engine reaches its final lock().await, then abort close_taken_engine.
+        let close_engines = engines.engines.clone();
+        let close_notify = notify.clone();
+        let close_task = tokio::spawn(async move {
+            close_taken_engine(&close_engines, "offer", running, close_notify).await
+        });
+        let held = engines.engines.lock().await;
+        sleep(Duration::from_millis(80)).await;
+        close_task.abort();
+        let _ = close_task.await;
+        drop(held);
+        // StoppingSlotGuard::drop must have restored Running (not left Stopping).
+        sleep(Duration::from_millis(20)).await;
+        {
+            let map = engines.engines.lock().await;
+            assert!(
+                matches!(map.get("offer"), Some(LocalEngineSlot::Running(_))),
+                "aborted close must restore Running slot instead of stranding Stopping"
+            );
+        }
+        engines.shutdown().await.unwrap();
+        assert!(!process_exists(pid));
     }
 }

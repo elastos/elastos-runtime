@@ -1459,6 +1459,15 @@ export function publicIpfsGate(status) {
  * Every such refusal raised no approval, so the same publish can simply be
  * asked for again. Returns null when the envelope carries no such refusal.
  */
+export function publicIpfsPortNotice(status) {
+  const store = status && typeof status === "object" && status.store && typeof status.store === "object"
+    ? status.store
+    : {};
+  if (store.preferred_port_busy !== true || !store.swarm_port) return "";
+  const preferred = store.preferred_swarm_port || 4001;
+  return `Public IPFS is listening on fallback port ${store.swarm_port} because preferred port ${preferred} was in use. External fetch requires port ${store.swarm_port} or NAT traversal/relay.`;
+}
+
 export function publicMetadataFailure(envelope) {
   const failure = envelope && envelope.public_metadata;
   if (!failure || typeof failure !== "object" || Array.isArray(failure)) return null;
@@ -1585,12 +1594,13 @@ export function createPublicIpfsGateFlow({
     view("stopping", `Still stopping: ${reason}. Your Home keeps trying.`);
   }
 
-  function showNotReady() {
+  function showNotReady(current) {
     retryWith = () => {
       view("starting", PUBLIC_IPFS_TEXT.starting);
       return waitFor("ready", "starting");
     };
-    view("timeout", PUBLIC_IPFS_TEXT.notReady, ["retry"]);
+    const detail = textOf(current?.store?.detail);
+    view("timeout", PUBLIC_IPFS_TEXT.notReady, ["retry"], detail);
   }
 
   function route(next) {
@@ -1602,7 +1612,7 @@ export function createPublicIpfsGateFlow({
         openCreator(next);
         return Promise.resolve();
       case "ready":
-        view("ready", "");
+        view("ready", "", [], publicIpfsPortNotice(next));
         openCreator(next);
         return Promise.resolve();
       case "consent":
@@ -1612,9 +1622,11 @@ export function createPublicIpfsGateFlow({
       case "admin_required":
         view("admin_required", PUBLIC_IPFS_TEXT.adminRequired);
         return Promise.resolve();
-      case "starting":
-        view("starting", PUBLIC_IPFS_TEXT.starting);
+      case "starting": {
+        const detail = textOf(next?.store?.detail);
+        view("starting", PUBLIC_IPFS_TEXT.starting, [], detail);
         return waitFor("ready", "starting");
+      }
       default:
         if (textOf(next.stop_pending)) showStillStopping(next);
         else view("stopping", PUBLIC_IPFS_TEXT.stopping);
@@ -1660,7 +1672,7 @@ export function createPublicIpfsGateFlow({
     } else if (current === "consent") {
       showConsent();
     } else {
-      showNotReady();
+      showNotReady(status);
     }
     return undefined;
   }
@@ -2108,7 +2120,12 @@ function bootCreatorApp() {
     els.shell.classList.toggle("gated", !open);
     els.publicIpfsGate.classList.toggle("hidden", open);
     els.publicMetadataStage?.classList.toggle("hidden", view.gate === "off");
-    if (open) return;
+    if (open) {
+      if (view.gate === "ready" && view.detail && !els.statusText?.textContent?.trim()) {
+        setStatus(view.detail, "ok");
+      }
+      return;
+    }
     els.publicIpfsGateText.textContent = view.text || "";
     els.publicIpfsGateDetail.textContent = view.detail || "";
     els.publicIpfsGateDetail.classList.toggle("hidden", !view.detail);

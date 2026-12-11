@@ -384,12 +384,7 @@ impl Provider for FaultProvider {
             // before subscribe succeeds. Its recorded join remains intact.
             let mut state = self.real.state.lock().await;
             let topic = request["topic"].as_str().unwrap();
-            state.senders.remove(topic);
-            if let Some(task) = state.receiver_tasks.remove(topic) {
-                task.abort();
-                let _ = task.await;
-            }
-            state.topic_peers.lock().await.remove(topic);
+            state.detach_topic_for_test(topic).await;
             return Ok(
                 serde_json::json!({"status":"error", "code":"recovery_failed", "message":"fixture subscribe failed after sender removal"}),
             );
@@ -578,7 +573,11 @@ async fn community_core_real_join_failures_override_a_remembered_peer_then_node_
 async fn community_core_real_ended_receiver_repairs_and_delivers_exact_text() {
     let f = Fixture::start().await;
     f.exchange("initial receiver").await.unwrap();
-    f.home.gossip_state.lock().await.receiver_tasks[&f.topic].abort();
+    f.home
+        .gossip_state
+        .lock()
+        .await
+        .abort_receiver_for_test(&f.topic);
     let repaired = wait_for(|| f.faults.repairs.load(Ordering::SeqCst) > 0, 100).await;
     let healthy = wait_for(|| f.connected.load(Ordering::SeqCst), 40).await;
     let posts = f.exchange("ended receiver recovery").await;
@@ -614,7 +613,11 @@ async fn community_core_real_failed_rejoin_after_sender_removal_rebuilds_and_del
     f.faults
         .fail_rejoin_after_sender_removal
         .store(true, Ordering::SeqCst);
-    f.home.gossip_state.lock().await.receiver_tasks[&f.topic].abort();
+    f.home
+        .gossip_state
+        .lock()
+        .await
+        .abort_receiver_for_test(&f.topic);
     let honest = wait_for(|| !f.connected.load(Ordering::SeqCst), 20).await;
     let rebuilt = wait_for(|| f.faults.repairs.load(Ordering::SeqCst) >= 2, 170).await;
     let healthy = wait_for(|| f.connected.load(Ordering::SeqCst), 40).await;
@@ -648,11 +651,7 @@ async fn community_core_real_more_than_120_rebuilds_release_owned_resources() {
                 let state = f.home.gossip_state.lock().await;
                 (
                     state.gossip.clone(),
-                    state
-                        .receiver_tasks
-                        .values()
-                        .map(|task| task.abort_handle())
-                        .collect::<Vec<_>>(),
+                    state.receiver_abort_handles_for_test(),
                 )
             };
             match step {
@@ -710,10 +709,11 @@ async fn community_core_real_more_than_120_rebuilds_release_owned_resources() {
     }
     let (lookups, receivers, senders) = {
         let s = f.home.gossip_state.lock().await;
+        let (receivers, senders) = s.active_topic_counts_for_test();
         (
             s.endpoint.address_lookup().unwrap().len(),
-            s.receiver_tasks.len(),
-            s.senders.len(),
+            receivers,
+            senders,
         )
     };
     // Subscribing creates the local channel before asynchronous peer admission.
