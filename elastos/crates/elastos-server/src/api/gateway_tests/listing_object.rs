@@ -625,7 +625,7 @@ impl Provider for ListingContentStub {
 }
 
 pub(super) struct ListingEnv {
-    state: GatewayState,
+    pub(super) state: GatewayState,
     pub(super) _dir: tempfile::TempDir,
     pub(super) app: axum::Router,
     pub(super) token: String,

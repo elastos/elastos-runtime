@@ -1279,6 +1279,7 @@ mod assistant_workspace_v2;
 mod browser_profile;
 mod browser_reconciliation;
 mod buy_offer;
+mod buy_offer_fork;
 mod collaboration_presence;
 mod content_sandbox;
 mod creator_channels;
