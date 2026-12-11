@@ -1827,7 +1827,7 @@ fn runtime_custody_listing_requirements(
 /// slow cadence until every member has confirmed. This never fails the
 /// publish.
 pub(crate) async fn place_runtime_custody_listing_copies(
-    registry: &ProviderRegistry,
+    registry: &Arc<ProviderRegistry>,
     data_dir: &std::path::Path,
     mint_id: elastos_protected_content_contracts::Digest32,
 ) {
@@ -1839,6 +1839,7 @@ pub(crate) async fn place_runtime_custody_listing_copies(
         };
         let crate::protected_content_runtime::RuntimeCustodyListingOrigin::LocalCreator {
             listing_uri,
+            principal_id,
             ..
         } = &listing.origin
         else {
@@ -1847,6 +1848,11 @@ pub(crate) async fn place_runtime_custody_listing_copies(
         let Some(cid) = listing_uri.strip_prefix("elastos://") else {
             return Ok(());
         };
+        if let Err(error) = quorum_listing::promote_enrolled_minter_listing(
+            registry, data_dir, &listing.package, principal_id, listing_uri, cid,
+        ).await {
+            tracing::warn!(%error, "local custody listing copy awaits placement");
+        }
         let confirmed = listing_copy_placement(data_dir, mint_id)?;
         let targets: Vec<String> = listing_copy_holders(
             data_dir,

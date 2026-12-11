@@ -135,3 +135,34 @@ async fn confirm_holder_listings(
     }
     Ok(())
 }
+
+/// The owner's prelisting charge becomes an ordinary listing duty. The
+/// placement pass retries it independently of the remote peers' receipts.
+pub(super) async fn promote_enrolled_minter_listing(
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &std::path::Path,
+    package: &crate::protected_content_runtime::RuntimePortableListingPackage,
+    principal_id: &str,
+    listing_uri: &str,
+    listing_cid: &str,
+) -> anyhow::Result<()> {
+    if package.remote_seal.is_some() {
+        return Ok(());
+    }
+    let Some(share) = crate::protected_content_runtime::listing_pool_mint_share(package)? else {
+        return Ok(());
+    };
+    if crate::library::listing_publication_recorded(data_dir, principal_id, listing_uri)
+        && crate::custody_consent::prelisting_gc::local_mint_copy_awaits_listing(
+            registry,
+            data_dir,
+            &share,
+            &package.content_cid,
+            listing_cid,
+        )
+        .await?
+    {
+        crate::carrier::keep_local_mint_listing(registry, data_dir, listing_cid).await?;
+    }
+    Ok(())
+}

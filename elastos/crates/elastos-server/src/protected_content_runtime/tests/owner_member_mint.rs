@@ -183,7 +183,13 @@ impl PeerContentProvider {
                 .to_string(),
             content_digest: super::super::content_object_digest(&manifest_files),
             files: manifest_files,
-            links: Vec::new(),
+            links: request
+                .get("links")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| ProviderError::Provider(format!("invalid links: {e}")))?
+                .unwrap_or_default(),
             object_did: request
                 .get("object_did")
                 .and_then(Value::as_str)
@@ -1065,7 +1071,8 @@ async fn owner_member_mint_fixture(scenario: OwnerPoolScenario) {
     } else {
         None
     };
-    let facts =
+    let source_uri = input.object_uri.clone();
+    let mut facts =
         publish_runtime_custody_library_object_content(&owner_dir, owner_reg.clone(), input)
             .await
             .expect("owner-member pool mint must succeed across local + 2 remote members");
@@ -1187,6 +1194,126 @@ async fn owner_member_mint_fixture(scenario: OwnerPoolScenario) {
         );
     }
 
+    let record = runtime_pool_mint_record(&owner_dir, facts.mint_id)
+        .unwrap()
+        .unwrap();
+    let share_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&record.mint_share_base64)
+        .unwrap();
+    let share = SignedPoolMintShareAnyV1::from_canonical_bytes(&share_bytes).unwrap();
+    assert!(
+        share.origin().is_some(),
+        "mint share must be V2 with origin"
+    );
+
+    let awaits_listing = async |dir: &Path, content_cid: &str| {
+        crate::custody_consent::prelisting_gc::local_mint_copy_awaits_listing(
+            &owner_reg,
+            dir,
+            &share,
+            content_cid,
+            "listing-cid",
+        )
+        .await
+    };
+    assert!(awaits_listing(&owner_dir, &facts.content_cid)
+        .await
+        .unwrap());
+    assert!(!awaits_listing(&member_b_dir, &facts.content_cid)
+        .await
+        .unwrap());
+    crate::custody_consent::forget_member_copy(&owner_dir, &facts.content_cid, &pool_fp).unwrap();
+    assert!(awaits_listing(&owner_dir, &facts.content_cid)
+        .await
+        .unwrap());
+    assert!(awaits_listing(&owner_dir, "different-content-cid")
+        .await
+        .is_err());
+    let default_var = crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV;
+    let default_address = std::env::var(default_var).unwrap();
+    std::env::remove_var(default_var);
+    assert!(!awaits_listing(&owner_dir, &facts.content_cid)
+        .await
+        .unwrap());
+    std::env::set_var(default_var, default_address);
+    // Restore the genuine prelisting charge, then place the ordinary listing
+    // through the same entry point as the finalized Library publication.
+    crate::custody_consent::record_member_copy(&owner_dir, local_copy).unwrap();
+    let publish = async |request: Value| {
+        owner_content.send_raw(&request).await.unwrap()["data"]["cid"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let metadata_cid = publish(json!({
+        "op": "publish", "object_kind": "metadata",
+        "files": [{"path": "metadata.json", "data": base64::engine::general_purpose::STANDARD.encode(b"{}")}],
+    })).await;
+    let terminal = elastos_protected_content_runtime::RuntimeMintCreatorTerminalEvidence::new(
+        &metadata_cid,
+        format!("ipfs://{metadata_cid}"),
+        format!("0x{}", "42".repeat(20)),
+        "eip155:8453",
+        "base",
+        format!("0x{}", "22".repeat(20)),
+        "0x7",
+        format!("0x{}", "22".repeat(20)),
+        "0x5",
+        "0xa",
+        format!("0x{}", "00".repeat(20)),
+        None,
+        format!("0x{}", "33".repeat(32)),
+        now,
+    )
+    .unwrap();
+    let package = super::super::runtime_custody_creator_listing_package(
+        &owner_dir,
+        &persisted,
+        &facts,
+        owner_principal,
+        &terminal,
+        None,
+    )
+    .unwrap();
+    let listing_cid = publish(json!({
+        "op": "publish", "object_kind": "protected-content-listing",
+        "publisher_did": package.publisher_profile_did, "object_did": package.content_id,
+        "links": [{"rel": "encrypted-content", "cid": facts.content_cid}, {"rel": "metadata", "cid": metadata_cid}],
+        "files": [{"path": "listing.json", "data": base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&package).unwrap())}],
+    })).await;
+    let listing_uri = format!("elastos://{listing_cid}");
+    facts.listing_uri = Some(listing_uri.clone());
+    super::super::persist_runtime_custody_creator_listing(
+        &owner_dir,
+        &persisted,
+        package,
+        owner_principal,
+        listing_uri,
+    )
+    .unwrap();
+    crate::library::record_runtime_custody_publication_for_test(
+        &owner_dir,
+        owner_principal,
+        &source_uri,
+        &facts,
+    )
+    .unwrap();
+    crate::api::gateway::place_runtime_custody_listing_copies(
+        &owner_reg,
+        &owner_dir,
+        facts.mint_id,
+    )
+    .await;
+    for cid in [&facts.content_cid, &listing_cid, &metadata_cid] {
+        let duty = crate::custody_consent::member_copy_for_pool(&owner_dir, cid, &pool_fp).unwrap();
+        assert!(!duty.prelisting && duty.bytes > 0);
+        assert_eq!(duty.owner_did, owner_did);
+        assert_eq!(
+            crate::carrier::local_cid_pinned(&owner_reg, cid).await,
+            Some(true)
+        );
+    }
+
     // 4. Take Creator (Owner) OFFLINE and verify 2-of-3 buyer release & decryption from Member B + Member C!
     owner_reg
         .unregister_runtime_provider_target(PROTECT_PROVIDER_ID)
@@ -1203,18 +1330,6 @@ async fn owner_member_mint_fixture(scenario: OwnerPoolScenario) {
     else {
         panic!("expected object identity");
     };
-    let record = runtime_pool_mint_record(&owner_dir, facts.mint_id)
-        .unwrap()
-        .unwrap();
-    let share_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&record.mint_share_base64)
-        .unwrap();
-    let share = SignedPoolMintShareAnyV1::from_canonical_bytes(&share_bytes).unwrap();
-    assert!(
-        share.origin().is_some(),
-        "mint share must be V2 with origin"
-    );
-
     // Buyer Home uses `owner_descriptor` with Owner unreachable, reaching Member B + Member C over Carrier.
     let buyer_tmp = crate::protected_content_config::tests::safe_ancestor_tempdir();
     let buyer_dir = buyer_tmp.path().join("buyer");
