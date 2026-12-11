@@ -1509,10 +1509,21 @@ async fn stream_part_inner(
 ) -> Result<Response, PublicWebViewerError> {
     validate_mint_id(mint_id)?;
     let ip = client_ip(&state.config, peer, headers)?;
-    state.check_ip_rate(ip)?;
-    let token = bearer_token(headers)?;
-    let claims = state.verify_token(token)?;
-    state.check_wallet_rate(&claims.wallet)?;
+    let claims = match bearer_token(headers).and_then(|token| state.verify_token(token)) {
+        Ok(claims) => claims,
+        Err(error) => {
+            // A request without a valid session still spends the IP budget.
+            state.check_ip_rate(ip)?;
+            return Err(error);
+        }
+    };
+    // A custody read is bounded by its session (one signature per open, its
+    // lifetime, the stream caps below and the pool's byte budget), not by
+    // the minute counters: playback alone reads about once a second.
+    if claims.viewer_handle.is_none() {
+        state.check_ip_rate(ip)?;
+        state.check_wallet_rate(&claims.wallet)?;
+    }
     if claims
         .mint_id
         .as_deref()
@@ -2540,6 +2551,123 @@ pub(in crate::api) mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// #729: the 13:27 trace at the default limits. Sign-in, prepare and open,
+    /// a 34-read fill in 2 s, then a read a second for 2 minutes: custody
+    /// reads spend neither minute counter, and the control counter still
+    /// refuses at its limit.
+    #[tokio::test]
+    async fn custody_reads_spend_no_minute_budget_and_control_still_does() {
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let (app, state) =
+            app_and_state(enabled_config(), MockBackend::new(true), Arc::clone(&now));
+        let config = enabled_config();
+        assert_eq!(config.per_wallet_requests_per_min, 60);
+        let (key, wallet) = wallet_key(24);
+        let address = peer(9);
+
+        let challenge = challenge_for(&app, &wallet, None, address).await;
+        assert_eq!(
+            verify_for(&app, &key, &challenge, None, address)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let session = state.issue_token(&wallet, None).unwrap();
+        now.store(1_800_000_001, Ordering::Release);
+        let prepared = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/prepare",
+                &session,
+                json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                ORIGIN_VALUE,
+                address,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(prepared.status(), StatusCode::OK);
+        let prepared: CustodyPrepareResponse = response_json(prepared).await;
+        now.store(1_800_000_006, Ordering::Release);
+        let opened = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/open",
+                &session,
+                json!({
+                    "prepare_id": prepared.prepare_id,
+                    "signature": sign(&key, &prepared.signing_message),
+                }),
+                ORIGIN_VALUE,
+                address,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(opened.status(), StatusCode::OK);
+        let opened: CustodyOpenResponse = response_json(opened).await;
+
+        let read = |part: String, rendition: u8| {
+            let app = app.clone();
+            let token = opened.token.clone();
+            async move {
+                app.oneshot(stream_request(
+                    &format!("/media/{CUSTODY_MINT}?part={part}&rendition={rendition}"),
+                    &token,
+                    address,
+                    None,
+                ))
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        // The fill: both inits, then 16 segments per rendition, in 2 s.
+        let mut fill = vec![read("init".into(), 0).await, read("init".into(), 1).await];
+        for index in 0..16u32 {
+            now.store(1_800_000_006 + u64::from(index / 8), Ordering::Release);
+            for rendition in 0..2 {
+                fill.push(read(index.to_string(), rendition).await);
+            }
+        }
+        assert_eq!(fill.len(), 34);
+        assert!(
+            fill.iter().all(|status| *status == StatusCode::OK),
+            "{fill:?}"
+        );
+        // Then a read a second, alternating renditions, for 2 minutes.
+        for second in 0..120u32 {
+            now.store(1_800_000_008 + u64::from(second), Ordering::Release);
+            let status = read((16 + second / 2).to_string(), (second % 2) as u8).await;
+            assert_eq!(status, StatusCode::OK, "read at second {second}");
+        }
+
+        // In this same minute, after its reads, the control counter still
+        // allows exactly its limit and then refuses.
+        let control = |prepare_id: String| {
+            let app = app.clone();
+            let session = session.clone();
+            async move {
+                app.oneshot(authed_json_request(
+                    "/custody/open",
+                    &session,
+                    json!({ "prepare_id": prepare_id, "signature": "00" }),
+                    ORIGIN_VALUE,
+                    address,
+                ))
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        for attempt in 0..config.per_wallet_requests_per_min {
+            let status = control(format!("{attempt:064x}")).await;
+            assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "control {attempt}");
+        }
+        assert_eq!(
+            control(format!("{:064x}", u32::MAX)).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[tokio::test]
