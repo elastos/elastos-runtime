@@ -556,18 +556,25 @@ impl<'a> RuntimeMintCoordinator<'a> {
         if persisted.draft() != draft {
             return Err(RuntimeMintCoordinatorError::Conflict);
         }
-        if let Some(outcome) = self.outcome_from_persisted(&persisted, resume_pool)? {
-            return Ok(RuntimeMintDeferredPoolOutcome::Strict(outcome));
+        // A member may go offline after it accepted its share and before it
+        // copied the ciphertext. A saved WCI attempt can recheck the same
+        // provisioning operations while content placement is still open.
+        let recheck_placement = resume_pool && persisted.awaiting_full_pool_placement();
+        if !recheck_placement {
+            if let Some(outcome) = self.outcome_from_persisted(&persisted, resume_pool)? {
+                return Ok(RuntimeMintDeferredPoolOutcome::Strict(outcome));
+            }
         }
         validate_pq_hybrid_envelope(draft, envelope)?;
         let receipts = persisted.accepted_orphans();
         let mut absent = Vec::new();
         let mut refused = false;
         for node in draft.nodes() {
-            if receipts
+            let retained = receipts
                 .iter()
-                .any(|receipt| receipt.node_public_key() == node.node_public_key())
-            {
+                .copied()
+                .find(|receipt| receipt.node_public_key() == node.node_public_key());
+            if retained.is_some() && !recheck_placement {
                 continue;
             }
             let selected = self.selected_for(node.node_public_key())?;
@@ -581,16 +588,29 @@ impl<'a> RuntimeMintCoordinator<'a> {
                         .await?
                 }
                 Some(pool) => {
-                    self.provision_pool_node(draft, envelope, node, selected, pool, dispatched_at)
-                        .await?
+                    self.provision_pool_node(
+                        draft,
+                        envelope,
+                        selected,
+                        pool,
+                        dispatched_at,
+                        retained,
+                    )
+                    .await?
                 }
             };
             match result {
                 Ok(receipt) => {
-                    self.journal.mark_node_receipt(draft.mint_id(), receipt)?;
+                    if let Some(original) = retained {
+                        if original != &receipt {
+                            return Err(RuntimeMintCoordinatorError::Conflict);
+                        }
+                    } else {
+                        self.journal.mark_node_receipt(draft.mint_id(), receipt)?;
+                    }
                 }
                 Err(error) => {
-                    if error.proves_no_effect() {
+                    if retained.is_none() && error.proves_no_effect() {
                         self.journal.mark_node_refused_without_effect(
                             draft.mint_id(),
                             node.node_public_key(),
@@ -650,8 +670,8 @@ impl<'a> RuntimeMintCoordinator<'a> {
         ))
     }
 
-    /// Prepare exact holder-specific tickets from two receipts already retained
-    /// in the journal. This performs no provider calls and changes no journal
+    /// Prepare tickets for two confirmed holders. The remaining member can
+    /// need either its original share and copy or just the copy. This performs no provider calls and changes no journal
     /// state. The caller retains the original absent-node authorization so its
     /// operation hash survives delivery. A partial mint cannot become published
     /// through this preparation API.
@@ -703,13 +723,17 @@ impl<'a> RuntimeMintCoordinator<'a> {
             }
         }
         let persisted = self.journal.load(draft.mint_id())?;
-        if persisted.draft() != draft || persisted.custody_terminal().is_some() {
+        if persisted.draft() != draft {
             return Err(RuntimeMintCoordinatorError::Conflict);
         }
         let receipts = persisted.accepted_orphans();
-        if receipts.len() != 2 || persisted.uncertain_node_count() != 1 {
+        let partial = persisted.custody_terminal().is_none()
+            && receipts.len() == 2
+            && persisted.uncertain_node_count() == 1;
+        if !partial && !persisted.awaiting_full_pool_placement() {
             return Err(RuntimeMintCoordinatorError::Conflict);
         }
+        let recipient_operation = original_provisioning.statement().provisioning_id();
         let mut holders = BTreeSet::new();
         for receipt in &receipts {
             let node = draft
@@ -718,14 +742,19 @@ impl<'a> RuntimeMintCoordinator<'a> {
                 .find(|node| node.node_public_key() == receipt.node_public_key())
                 .ok_or(RuntimeMintCoordinatorError::ProviderResult)?;
             let record = provisioning_record_for_node(draft, envelope, node)?;
-            if !holders.insert(node.node_public_key())
-                || receipt.owner_state_root() != node.owner_state_root()
+            if receipt.owner_state_root() != node.owner_state_root()
                 || receipt.record_identity() != record.record_identity()?
                 || receipt.provisioning_id()
                     != mint_node_provisioning_id(draft.mint_id(), node.node_public_key())?
             {
                 return Err(RuntimeMintCoordinatorError::ProviderResult);
             }
+            if receipt.provisioning_id() != recipient_operation {
+                holders.insert(receipt.node_public_key());
+            }
+        }
+        if holders.len() != 2 {
+            return Err(RuntimeMintCoordinatorError::ProviderSelection);
         }
         let absent = draft
             .nodes()
@@ -840,14 +869,15 @@ impl RuntimeMintCoordinator<'_> {
         &self,
         draft: &RuntimeMintDraft,
         envelope: &CustodyEnvelopeV1,
-        node: &RuntimeMintNodeBinding,
         selected: &RuntimeMintSelectedNode<'_>,
         pool: &RuntimeMintPoolProvisioning,
         dispatched_at: u64,
+        retained: Option<&RuntimeMintNodeReceipt>,
     ) -> Result<
         Result<RuntimeMintNodeReceipt, crate::RuntimeProviderCallError>,
         RuntimeMintCoordinatorError,
     > {
+        let node = &selected.binding;
         let (record, mut statement) = signed_provision_parts(
             draft,
             envelope,
@@ -863,8 +893,17 @@ impl RuntimeMintCoordinator<'_> {
             &pool.descriptor,
         )
         .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
-        self.journal
-            .mark_node_effect_started(draft.mint_id(), node.node_public_key())?;
+        if let Some(receipt) = retained {
+            if receipt.provisioning_id() != statement.statement().provisioning_id()
+                || receipt.record_identity() != record.record_identity()?
+                || receipt.owner_state_root() != node.owner_state_root()
+            {
+                return Err(RuntimeMintCoordinatorError::Conflict);
+            }
+        } else {
+            self.journal
+                .mark_node_effect_started(draft.mint_id(), node.node_public_key())?;
+        }
         let mut answer = selected.custody.provision_pool_node_share(&request).await;
         // A lost reply leaves the node's effect unknown. Retry the same share
         // and effect once. Keep the request byte-identical while it is live.

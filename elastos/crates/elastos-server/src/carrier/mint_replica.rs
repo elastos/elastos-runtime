@@ -232,7 +232,7 @@ impl MintReplicaScope {
             .confirmations
             .lock()
             .map_err(|_| anyhow::anyhow!("mint acknowledgments unavailable"))?;
-        ensure!(confirmations.len() == 2 && receipts.len() == 2);
+        ensure!(confirmations.len() == 2);
         let make_copy = |ticket: &SignedPoolMintHandoffV1| -> Result<_> {
             let holder = ticket.verify_at(now_secs())?.holder();
             let confirmed = confirmations

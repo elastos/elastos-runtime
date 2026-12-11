@@ -243,3 +243,40 @@ fn quorum_prewrite_failure_leaves_no_published_state_on_reopen() {
         fs::read(journal.record_path(draft.mint_id())).unwrap()
     );
 }
+
+#[test]
+fn quorum_keeps_the_existing_third_share_when_only_its_copy_is_missing() {
+    let temp = tempdir().unwrap();
+    let journal = RuntimeMintJournal::new(owner_only_journal_root(&temp));
+    let draft = draft();
+    quorum_fixture(&journal, &draft, 3);
+    let initial = journal.mark_custody_provisioned(draft.mint_id()).unwrap();
+    let requirement = availability_requirement();
+    let availability = availability_evidence(&draft, 0x71);
+    let wrong = quorum_proof(&draft);
+    assert!(journal
+        .commit_quorum_provisioned(
+            draft.mint_id(),
+            &requirement,
+            availability.clone(),
+            wrong.clone()
+        )
+        .is_err());
+    let third = quorum_receipt(&draft, 3);
+    let matched = RuntimeMintVerifiedQuorumEvidence::new(
+        third.node_public_key(),
+        third.provisioning_id(),
+        third.record_identity(),
+        wrong.content_receipt_digest(),
+        wrong.copies().clone(),
+    )
+    .unwrap();
+    journal
+        .commit_quorum_provisioned(draft.mint_id(), &requirement, availability, matched.clone())
+        .unwrap();
+    let saved = journal.load(draft.mint_id()).unwrap();
+    assert_eq!(saved.accepted_orphans(), initial.accepted_orphans());
+    assert_eq!(saved.quorum_evidence(), Some(&matched));
+    assert!(saved.custody_ready_for_publish());
+    assert!(!saved.awaiting_full_pool_placement());
+}

@@ -2866,6 +2866,14 @@ impl PersistedRuntimeMint {
         }
     }
 
+    pub(crate) fn awaiting_full_pool_placement(&self) -> bool {
+        self.custody_terminal == Some(RuntimeCustodyTerminalKind::CustodyProvisioned)
+            && self.all_receipts_present()
+            && self.content_availability.is_none()
+            && self.creator_state.is_none()
+            && self.remote_request_id.is_none()
+    }
+
     fn validate_quorum(&self) -> Result<(), RuntimeMintJournalError> {
         let proof = self
             .quorum_evidence
@@ -2883,8 +2891,6 @@ impl PersistedRuntimeMint {
             || self.draft.threshold.required() != 2
             || self.draft.threshold.total() != 3
             || self.node_states.len() != 3
-            || self.accepted_orphans().len() != 2
-            || self.uncertain_node_count() != 1
             || availability.receipt_digest() != proof.content_receipt_digest()
             || !availability.matches_draft(&self.draft)
             || crate::mint::mint_node_provisioning_id(self.draft.mint_id, proof.missing_recipient())
@@ -2898,7 +2904,14 @@ impl PersistedRuntimeMint {
             .iter()
             .find(|node| node.binding.node_public_key == proof.missing_recipient())
             .ok_or(RuntimeMintJournalError::Corrupt)?;
-        if missing.receipt.is_some() || missing.effect != RuntimeMintNodeEffectV1::Uncertain {
+        if missing.effect != RuntimeMintNodeEffectV1::Uncertain
+            || missing.receipt.as_ref().is_some_and(|receipt| {
+                receipt.record_identity() != proof.record_identity()
+                    || receipt.provisioning_id() != proof.provisioning_id()
+                    || receipt.owner_state_root() != missing.binding.owner_state_root
+                    || receipt.node_public_key() != proof.missing_recipient()
+            })
+        {
             return Err(RuntimeMintJournalError::Corrupt);
         }
         for copy in proof.copies() {
@@ -3883,7 +3896,8 @@ impl RuntimeMintJournal {
             sync_directory(&self.root_dir)?;
             return Ok(record);
         }
-        if record.custody_terminal.is_some()
+        let partial = record.custody_terminal.is_none() && record.accepted_orphans().len() == 2;
+        if (!partial && !record.awaiting_full_pool_placement())
             || record.quorum_evidence.is_some()
             || record.content_availability.is_some()
             || record.creator_state.is_some()

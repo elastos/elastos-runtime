@@ -429,18 +429,6 @@ async fn deferred_fanout_keeps_a_pending_attempt_and_retries_only_missing_shares
 
 #[tokio::test]
 async fn saved_mint_reaches_two_receipts_when_one_missing_custody_home_returns() {
-    fn inputs<'a>(
-        draft: &RuntimeMintDraft,
-        providers: &'a [FakePoolNode; 3],
-    ) -> Vec<RuntimeMintSelectedNode<'a>> {
-        draft
-            .nodes()
-            .iter()
-            .cloned()
-            .zip(providers)
-            .map(|(node, provider)| RuntimeMintSelectedNode::new(node, provider))
-            .collect()
-    }
     let (envelope, draft, pool) = fixture();
     let temp = tempdir().unwrap();
     let root = owner_only_journal_root(&temp);
@@ -477,4 +465,67 @@ async fn saved_mint_reaches_two_receipts_when_one_missing_custody_home_returns()
     assert_eq!(pair.mint_id(), draft.mint_id());
     assert_eq!(resumed[2].requests().len(), 2);
     assert!(resumed[1].requests().is_empty());
+}
+
+fn inputs<'a>(
+    draft: &RuntimeMintDraft,
+    providers: &'a [FakePoolNode; 3],
+) -> Vec<RuntimeMintSelectedNode<'a>> {
+    draft
+        .nodes()
+        .iter()
+        .cloned()
+        .zip(providers)
+        .map(|(node, provider)| RuntimeMintSelectedNode::new(node, provider))
+        .collect()
+}
+
+#[tokio::test]
+async fn member_drops_after_all_shares_before_copy_and_resumes_same_mint() {
+    let (envelope, draft, pool) = fixture();
+    let temp = tempdir().unwrap();
+    let root = owner_only_journal_root(&temp);
+    let original = [1, 2, 3].map(|i| FakePoolNode::new(i, false));
+    let result = coordinator_with(RuntimeMintJournal::new(&root), inputs(&draft, &original))
+        .with_pool_provisioning(pool.clone())
+        .provision_deferred_pool(&draft, &envelope, NOW, NOW + 600)
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        RuntimeMintDeferredPoolOutcome::Strict(
+            RuntimeMintCoordinatorOutcome::CustodyProvisioned { .. }
+        )
+    ));
+    let journal = RuntimeMintJournal::new(&root);
+    let before = journal.load(draft.mint_id()).unwrap();
+    assert!(before.all_receipts_present());
+    assert!(before.content_availability().is_none());
+    let resumed = [1, 2, 3].map(|i| FakePoolNode::new(i, i == 3));
+    let result = coordinator_with(RuntimeMintJournal::new(&root), inputs(&draft, &resumed))
+        .with_pool_provisioning(pool)
+        .provision_deferred_pool(&draft, &envelope, NOW + 120, NOW + 600)
+        .await
+        .unwrap();
+    let RuntimeMintDeferredPoolOutcome::HandoffPending { pair } = result else {
+        panic!("the two remaining holders should receive a recovery ticket for the member awaiting a copy");
+    };
+    assert_eq!(pair.mint_id(), draft.mint_id());
+    let after = journal.load(draft.mint_id()).unwrap();
+    assert_eq!(before.accepted_orphans(), after.accepted_orphans());
+    assert!(after.content_availability().is_none());
+    for ticket in pair.tickets() {
+        let statement = ticket.verify_at(NOW + 120).unwrap();
+        let recipient = statement.record().selected_node_public_key();
+        let retained = before
+            .accepted_orphans()
+            .into_iter()
+            .find(|r| r.node_public_key() == recipient)
+            .unwrap();
+        assert_eq!(statement.provisioning_id(), retained.provisioning_id());
+        assert_eq!(
+            statement.record().record_identity().unwrap(),
+            retained.record_identity()
+        );
+    }
 }
