@@ -71,8 +71,6 @@ use gossip_state::*;
 #[cfg(test)]
 pub(crate) use gossip_state::{CursorState, GossipLifecycle, TopicAttachment, TopicEntry};
 mod mint_replica;
-#[cfg(test)]
-pub(crate) use mint_replica::active_grant as active_mint_replica_grant_for_tests;
 pub(crate) use mint_replica::handoff::{
     check_listing_recovery as check_mint_handoff_recovery,
     confirm_listing as confirm_mint_handoff_listing, counts_by_pool as mint_handoff_counts_by_pool,
