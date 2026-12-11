@@ -10,7 +10,7 @@ pub enum ProvisionHandoffShareCommandV1 {
     ProvisionHandoffShare {
         pool_authority: [u8; 32],
         mint_handoff: String,
-        now_unix_seconds: u64,
+        descriptor: Vec<u8>,
     },
 }
 
@@ -22,5 +22,7 @@ pub struct HandoffShareProvisionReplyV1 {
     pub record_bytes: u32,
     pub provisioning_id: [u8; 32],
     pub provisioning_operation_hash: [u8; 32],
+    pub receipt_hash: [u8; 32],
+    pub acknowledged_operation_hash: [u8; 32],
     pub already_stored: bool,
 }

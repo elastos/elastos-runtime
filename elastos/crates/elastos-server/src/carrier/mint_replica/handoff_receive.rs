@@ -60,7 +60,10 @@ fn authorize(
     holder_did: &str,
     handoff: &SignedPoolMintHandoffV1,
     now: u64,
-) -> Result<PathBuf> {
+) -> Result<(
+    PathBuf,
+    elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+)> {
     ensure!(
         crate::host_trust::host_trusted(data_dir),
         "custody handoff requires current host trust"
@@ -78,8 +81,8 @@ fn authorize(
     ensure!(verified
         .member(recipient)
         .is_some_and(|member| member.roles().hold && member.route().peer_did() == receiver_did));
-    crate::custody_pool_descriptor::admit_pool_provision(data_dir, &descriptor, recipient)
-        .map_err(anyhow::Error::msg)
+    let root = super::handoff::admit_root(data_dir, &descriptor, recipient)?;
+    Ok((root, descriptor))
 }
 
 /// The caller supplies the authenticated Carrier peer identity. This entry is
@@ -150,6 +153,16 @@ async fn receive(
         &ciphertext.manifest,
         &share,
     )?;
+    // The manifest verifies each file. Derive both directory CIDs before the
+    // custody write, including on retries that already have local pins.
+    for (cid, object) in [(listing_cid, &staged), (ciphertext_cid, &ciphertext)] {
+        let computed =
+            crate::content::import_complete_local_object(registry, object.staging.path()).await?;
+        ensure!(
+            computed.as_deref() == Some(cid),
+            "handoff object differs from the requested CID"
+        );
+    }
     let copy_data_dir = data_dir.to_owned();
     let data_dir = data_dir.to_owned();
     let holder = authenticated_holder_did.to_owned();
@@ -163,13 +176,12 @@ async fn receive(
             .as_bytes(),
     )?)?;
     let statement = handoff.statement().mint_share().clone();
-    let key_envelope = handoff.statement().record().key_envelope_identity().clone();
     let listing_cid = listing_cid.to_owned();
     let ciphertext_cid = ciphertext_cid.to_owned();
     let incoming = NodeLocalShareStoreV1::handoff_storage_bytes(&handoff)?;
     let write = async move {
         let custody_guard = crate::custody_consent::lock_custody_writes().await;
-        let root = authorize(&data_dir, &holder, &handoff, super::now_secs())
+        let (root, _) = authorize(&data_dir, &holder, &handoff, super::now_secs())
             .map_err(|_| ProviderError::Provider("custody handoff authority changed".into()))?;
         let statement = handoff.statement();
         let node = statement.record().selected_node_public_key();
@@ -183,7 +195,7 @@ async fn receive(
             move || async move {
                 let _custody_guard = custody_guard;
                 let now = super::now_secs();
-                let current_root = authorize(&admission_dir, &holder, &handoff, now)
+                let (current_root, descriptor) = authorize(&admission_dir, &holder, &handoff, now)
                     .map_err(|_| ProviderError::Provider("custody handoff authority changed".into()))?;
                 if current_root != root {
                     return Err(ProviderError::Provider("custody handoff root changed".into()));
@@ -204,7 +216,7 @@ async fn receive(
                     &admission_dir,
                     pool_authority,
                     mint_handoff,
-                    now,
+                    descriptor.canonical_bytes().map_err(|_| ProviderError::Provider("custody descriptor is invalid".into()))?,
                 )
                 .await
                 .map_err(|_| ProviderError::Provider("custody handoff share failed".into()))?;
@@ -221,6 +233,8 @@ async fn receive(
                     "provisioning_id":hex::encode(reply.provisioning_id),
                     "provisioning_operation_hash":hex::encode(reply.provisioning_operation_hash),
                     "record_sha256":hex::encode(reply.record_sha256),
+                    "receipt_hash":hex::encode(reply.receipt_hash),
+                    "acknowledged_operation_hash":hex::encode(reply.acknowledged_operation_hash),
                     "record_bytes":reply.record_bytes,
                     "selected_node_public_key":hex::encode(reply.selected_node_public_key),
                     "already_stored":reply.already_stored

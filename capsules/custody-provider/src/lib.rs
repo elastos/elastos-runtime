@@ -263,13 +263,35 @@ impl LoadedCustodyProviderState {
     pub fn provision_handoff_share(
         &mut self,
         expected_pool: PoolDidV1,
+        descriptor: &SignedPoolDescriptorAnyV1,
         handoff: &elastos_protected_content_contracts::SignedPoolMintHandoffV1,
         now: u64,
     ) -> Result<PoolProvisionedNodeShareV1, RemoteShareWriteError> {
         let statement = handoff
             .verify_at(now)
             .map_err(|_| RemoteShareWriteError::Refused)?;
-        if statement.mint_share().statement().pool() != &expected_pool
+        let verified = descriptor
+            .verify(now)
+            .map_err(|_| RemoteShareWriteError::Refused)?;
+        verified
+            .admits_new_release()
+            .map_err(|_| RemoteShareWriteError::Refused)?;
+        let epoch = verified
+            .epoch_for_provisioning(statement.record().key_envelope_identity(), now)
+            .map_err(|_| RemoteShareWriteError::Refused)?;
+        if descriptor.pool() != &expected_pool
+            || ![self.node_public_key, statement.holder()]
+                .iter()
+                .all(|&key| {
+                    verified.member(key).is_some_and(|m| m.roles().hold)
+                        && epoch
+                            .signed_epoch()
+                            .statement()
+                            .nodes()
+                            .iter()
+                            .any(|n| n.node_public_key() == key)
+                })
+            || statement.mint_share().statement().pool() != &expected_pool
             || statement.record().selected_node_public_key() != self.node_public_key
         {
             return Err(RemoteShareWriteError::Refused);
@@ -278,15 +300,27 @@ impl LoadedCustodyProviderState {
             self.node_public_key,
             self.data_root.join(NODE_SHARE_STORE_DIR),
         );
-        store
-            .provision_handoff_share_classified(&handoff, &self.node_custody_secret, now)
+        let pool = *expected_pool.issuer().as_bytes();
+        let marks = PoolDescriptorHighWaterV1::new(&self.data_root);
+        if !marks
+            .admits(&pool, descriptor.sequence())
+            .map_err(|_| RemoteShareWriteError::OutcomeUnknown)?
+        {
+            return Err(RemoteShareWriteError::Refused);
+        }
+        let stored = store
+            .provision_handoff_share_classified(handoff, &self.node_custody_secret, now)
             .map_err(|error| {
                 if error.proves_not_stored() {
                     RemoteShareWriteError::Refused
                 } else {
                     RemoteShareWriteError::OutcomeUnknown
                 }
-            })
+            })?;
+        marks
+            .record(&pool, descriptor.sequence())
+            .map_err(|_| RemoteShareWriteError::OutcomeUnknown)?;
+        Ok(stored)
     }
 }
 

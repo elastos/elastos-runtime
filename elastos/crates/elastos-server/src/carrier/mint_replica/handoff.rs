@@ -45,19 +45,97 @@ pub(crate) fn storage_bytes(data_dir: &Path) -> Result<u64> {
     }
 }
 
-pub(crate) fn pending_by_pool(data_dir: &Path, now: u64) -> Result<BTreeMap<String, usize>> {
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MintHandoffState {
+    Pending,
+    Delivered,
+    RecoveryRequired,
+}
+
+fn state_at(item: &PendingHandoff, now: u64) -> MintHandoffState {
+    if item.delivered {
+        MintHandoffState::Delivered
+    } else if item.expires_at <= now {
+        MintHandoffState::RecoveryRequired
+    } else {
+        MintHandoffState::Pending
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct MintHandoffRecovery {
+    pub(crate) operation: String,
+    pub(crate) listing_cid: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct MintHandoffCounts {
+    pub(crate) pending: usize,
+    pub(crate) delivered: usize,
+    pub(crate) recovery: Vec<MintHandoffRecovery>,
+}
+
+/// All three counts come from the same owner-only snapshot.
+pub(crate) fn counts_by_pool(
+    data_dir: &Path,
+    now: u64,
+) -> Result<BTreeMap<String, MintHandoffCounts>> {
     let mut counts = BTreeMap::new();
-    for pending in load(data_dir)?
-        .into_values()
-        .filter(|item| !item.delivered && item.expires_at > now && item.listing_candidate.is_some())
-    {
-        let ticket =
-            SignedPoolMintHandoffV1::from_canonical_bytes(&STANDARD.decode(pending.handoff)?)?;
+    for (operation, item) in load(data_dir)? {
+        if (item.delivered && item.expires_at <= now)
+            || (item.listing_candidate.is_none() && item.expires_at > now)
+        {
+            continue;
+        }
+        let ticket = SignedPoolMintHandoffV1::from_canonical_bytes(
+            &STANDARD.decode(item.handoff.as_bytes())?,
+        )?;
         let pool = ticket.statement().mint_share().statement().pool();
         let fingerprint = crate::custody_node_card::Fingerprint::of(pool.issuer().as_bytes());
-        *counts.entry(fingerprint.full).or_default() += 1;
+        let counts: &mut MintHandoffCounts = counts.entry(fingerprint.full).or_default();
+        match current_state(data_dir, &item, &ticket, now)? {
+            MintHandoffState::Pending => counts.pending += 1,
+            MintHandoffState::RecoveryRequired => counts.recovery.push(MintHandoffRecovery {
+                operation,
+                listing_cid: item.listing_candidate,
+            }),
+            MintHandoffState::Delivered => counts.delivered += 1,
+        }
     }
     Ok(counts)
+}
+
+fn current_state(
+    data_dir: &Path,
+    item: &PendingHandoff,
+    ticket: &SignedPoolMintHandoffV1,
+    now: u64,
+) -> Result<MintHandoffState> {
+    let state = state_at(item, now);
+    if state == MintHandoffState::Pending {
+        let note = ticket.statement();
+        let mint = note.mint_share().statement();
+        if let Some(descriptor) =
+            crate::custody_pool_descriptor::describe(data_dir, mint.pool(), now)?
+        {
+            let verified = descriptor.verify(now)?;
+            if verified
+                .epoch_for_provisioning(mint.key_envelope(), now)
+                .is_err()
+                || ![note.holder(), note.record().selected_node_public_key()]
+                    .iter()
+                    .all(|&node| {
+                        verified
+                            .member(node)
+                            .is_some_and(|member| member.roles().hold)
+                    })
+            {
+                return Ok(MintHandoffState::RecoveryRequired);
+            }
+        }
+    }
+    Ok(state)
 }
 
 fn load(data_dir: &Path) -> Result<PendingHandoffs> {
@@ -107,13 +185,37 @@ fn verify_local_holder(
 ) -> Result<elastos_protected_content_contracts::SignedPoolDescriptorAnyV1> {
     ensure!(crate::host_trust::host_trusted(data_dir));
     let descriptor = verify_holder(data_dir, holder_did, handoff, now)?;
-    crate::custody_pool_descriptor::admit_pool_provision(
-        data_dir,
-        &descriptor,
-        handoff.statement().holder(),
-    )
-    .map_err(anyhow::Error::msg)?;
+    admit_root(data_dir, &descriptor, handoff.statement().holder())?;
     Ok(descriptor)
+}
+
+pub(super) fn admit_root(
+    data_dir: &Path,
+    descriptor: &elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+    node: elastos_protected_content_contracts::NodePublicKey,
+) -> Result<std::path::PathBuf> {
+    let root = crate::custody_pool_descriptor::admit_pool_provision(data_dir, descriptor, node)
+        .map_err(anyhow::Error::msg)?;
+    let fingerprint =
+        crate::custody_node_card::Fingerprint::of(descriptor.pool().issuer().as_bytes()).full;
+    let own = crate::custody_consent::own_copy_pool(data_dir);
+    if own.as_ref().is_some_and(|(pool, path)| {
+        pool == &fingerprint
+            && crate::protected_content_runtime::custody_root_dir(data_dir, path) == root
+    }) {
+        return Ok(root);
+    }
+    let served = crate::custody_consent::served_pools(data_dir)?;
+    let entry = served
+        .entries
+        .get(&fingerprint)
+        .context("the holder has withdrawn consent for this pool")?;
+    ensure!(
+        crate::protected_content_runtime::custody_root_dir(data_dir, &entry.root_path) == root
+            && matches!(crate::custody_consent::custody_root_trust_at(data_dir, &entry.root_path)?, crate::custody_consent::RootTrust::Trusts(owner) if owner == entry.owner_home),
+        "the custody root no longer trusts the pool owner"
+    );
+    Ok(root)
 }
 
 pub(super) fn verify_holder(
@@ -148,7 +250,7 @@ pub(super) fn verify_holder(
 fn persist(data_dir: &Path, cid: &str, handoff: &SignedPoolMintHandoffV1, now: u64) -> Result<()> {
     let statement = handoff.statement();
     let mut pending = load(data_dir)?;
-    pending.retain(|_, item| item.expires_at > now);
+    pending.retain(|_, item| !item.delivered || item.expires_at > now);
     let operation = hex::encode(statement.provisioning_id().digest().as_bytes());
     let encoded = STANDARD.encode(handoff.canonical_bytes()?);
     ensure!(encoded.len() <= MAX_ENCODED_HANDOFF_BYTES);
@@ -252,6 +354,7 @@ pub(in crate::carrier) async fn note_listing(
     if changed {
         save(data_dir, &pending)?;
     }
+    super::handoff_worker::wake_catchup_worker(data_dir);
     Ok(())
 }
 
@@ -277,7 +380,9 @@ pub(crate) async fn listing_status(
     ensure!(item.listing_candidate.as_deref() == Some(status.listing_cid.as_str()));
     let delivery = SignedPoolMintHandoffV1::from_canonical_bytes(&STANDARD.decode(&item.handoff)?)?;
     let now = super::now_secs();
-    let note = delivery.verify_at(now)?;
+    // The signed record identifies the minting Home even after its authority to
+    // write has ended. Historical verification is only used for this read.
+    let note = delivery.verify_at(delivery.statement().issued_at())?;
     let requester_key = elastos_identity::decode_did_key(requester)?;
     ensure!(
         requester_key.as_bytes()
@@ -289,7 +394,24 @@ pub(crate) async fn listing_status(
     );
     let local_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
         .context("custody handoff holder identity is absent")?;
-    verify_local_holder(data_dir, &local_did, &delivery, now)?;
+    let state = current_state(data_dir, item, &delivery, now)?;
+    if state != MintHandoffState::RecoveryRequired && now < item.expires_at {
+        verify_local_holder(data_dir, &local_did, &delivery, now)?;
+    } else {
+        // A withdrawn root or a different Home cannot answer for this holder.
+        let descriptor = crate::custody_pool_descriptor::describe(
+            data_dir,
+            note.mint_share().statement().pool(),
+            now,
+        )?
+        .context("current holder descriptor is absent")?;
+        let pool = descriptor.verify(now)?;
+        ensure!(crate::host_trust::host_trusted(data_dir));
+        ensure!(pool
+            .member(note.holder())
+            .is_some_and(|m| m.roles().hold && m.route().peer_did() == local_did));
+        admit_root(data_dir, &descriptor, note.holder())?;
+    }
     ensure!(hex::encode(note.provisioning_id().digest().as_bytes()) == status.provisioning_id);
     let pool = crate::custody_node_card::Fingerprint::of(
         note.mint_share().statement().pool().issuer().as_bytes(),
@@ -307,6 +429,7 @@ pub(crate) async fn listing_status(
             "listing_cid": status.listing_cid,
             "provisioning_id": status.provisioning_id,
             "recipient_delivered": item.delivered,
+            "repair_state": state,
         },
     }))
 }
@@ -320,36 +443,60 @@ pub(crate) async fn confirm_listing(
     listing_cid: &str,
     operation: Digest32,
 ) -> Result<()> {
+    ensure!(
+        query_listing(registry, data_dir, holder_did, listing_cid, operation).await?
+            != MintHandoffState::RecoveryRequired,
+        "the holder requires operator recovery"
+    );
+    Ok(())
+}
+
+pub(crate) async fn query_listing(
+    registry: &ProviderRegistry,
+    data_dir: &Path,
+    holder_did: &str,
+    listing_cid: &str,
+    operation: Digest32,
+) -> Result<MintHandoffState> {
     super::validate_content_cid(listing_cid).map_err(anyhow::Error::msg)?;
-    let tickets = crate::custody_pool_setup::kept_card_tickets(data_dir);
-    let route = handoff_route(&tickets, holder_did, Some(5_000));
-    let op = crate::custody_surface::OP_CUSTODY_PROVISION_POOL_NODE_SHARE;
     let operation = hex::encode(operation.as_bytes());
-    let response = registry
-        .invoke_provider(ProviderInvocation {
-            source: crate::protected_content_runtime::RUNTIME_PROVIDER_ID.into(),
-            target: crate::custody_surface::TARGET_CUSTODY.into(),
-            op: op.into(),
-            request: json!({
-                "op": op,
-                "mint_handoff_listing_status": {
-                    "listing_cid": listing_cid,
-                    "provisioning_id": operation,
-                },
-            }),
-            transfer: ProviderTransfer::Json,
-            range: None,
-            progress: None,
-            transport: ProviderInvocationTransport::Carrier(route),
-        })
-        .await?;
+    let status = json!({"listing_cid": listing_cid, "provisioning_id": operation});
+    let local_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
+        .context("minting Home identity is absent")?;
+    let response = if local_did == holder_did {
+        listing_status(registry, data_dir, &local_did, status).await?
+    } else {
+        let tickets = crate::custody_pool_setup::kept_card_tickets(data_dir);
+        let op = crate::custody_surface::OP_CUSTODY_PROVISION_POOL_NODE_SHARE;
+        registry
+            .invoke_provider(ProviderInvocation {
+                source: crate::protected_content_runtime::RUNTIME_PROVIDER_ID.into(),
+                target: crate::custody_surface::TARGET_CUSTODY.into(),
+                op: op.into(),
+                request: json!({"op": op, "mint_handoff_listing_status": status}),
+                transfer: ProviderTransfer::Json,
+                range: None,
+                progress: None,
+                transport: ProviderInvocationTransport::Carrier(handoff_route(
+                    &tickets,
+                    holder_did,
+                    Some(5_000),
+                )),
+            })
+            .await?
+    };
     ensure!(
         response["status"] == "ok"
             && response["data"]["listing_cid"] == listing_cid
             && response["data"]["provisioning_id"] == operation,
         "holder has not confirmed the exact listing in its handoff store"
     );
-    Ok(())
+    let state: MintHandoffState = serde_json::from_value(response["data"]["repair_state"].clone())?;
+    ensure!(
+        response["data"]["recipient_delivered"].as_bool()
+            == Some(state == MintHandoffState::Delivered)
+    );
+    Ok(state)
 }
 
 fn handoff_route(
@@ -380,7 +527,9 @@ pub(crate) async fn deliver_pending(registry: &ProviderRegistry, data_dir: &Path
     prune_expired(data_dir, now).await?;
     let pending: Vec<_> = load(data_dir)?
         .into_iter()
-        .filter(|(_, item)| !item.delivered && item.listing_candidate.is_some())
+        .filter(|(_, item)| {
+            state_at(item, now) == MintHandoffState::Pending && item.listing_candidate.is_some()
+        })
         .collect();
     if pending.is_empty() {
         return Ok(());
@@ -478,6 +627,13 @@ fn confirm_delivery(
     let identity = record.record_identity()?;
     let share = &answer["data"]["share_receipt"];
     let copy = &answer["data"]["content_copy"];
+    let operation_hash = hex::encode(
+        statement
+            .original_provisioning()
+            .statement()
+            .canonical_hash()?
+            .as_bytes(),
+    );
     let valid_digest = |value: &Value| {
         value.as_str().is_some_and(|encoded| {
             let mut bytes = [0u8; 32];
@@ -493,7 +649,10 @@ fn confirm_delivery(
             && share["record_sha256"] == hex::encode(identity.record_sha256().as_bytes())
             && share["record_bytes"].as_u64() == Some(u64::from(identity.record_bytes()))
             && valid_digest(&share["receipt_hash"])
-            && valid_digest(&share["provisioning_operation_hash"])
+            && share["acknowledged_operation_hash"] == operation_hash
+            && (share["provisioning_operation_hash"] == operation_hash
+                || (share["already_stored"] == true
+                    && valid_digest(&share["provisioning_operation_hash"])))
             && copy["listing_cid"] == listing_cid
             && copy["ciphertext_cid"] == ciphertext_cid,
         "recipient did not confirm the exact handoff share and copy"
@@ -501,11 +660,36 @@ fn confirm_delivery(
     Ok(())
 }
 
+/// Stop releases only the repair jobs owned by the pool whose custody root
+/// the operator has set aside. A partial Stop can repeat this step.
+pub(crate) async fn withdraw_pool(
+    _custody: &crate::custody_consent::CustodyWriteGuard,
+    data_dir: &Path,
+    pool_key: &str,
+) -> Result<()> {
+    let _guard = crate::protected_content_runtime::lock_host_share_writes().await;
+    let pending = load(data_dir)?;
+    let before = pending.len();
+    let mut retained = PendingHandoffs::new();
+    for (operation, item) in pending {
+        let ticket =
+            SignedPoolMintHandoffV1::from_canonical_bytes(&STANDARD.decode(&item.handoff)?)?;
+        let pool = ticket.statement().mint_share().statement().pool();
+        if crate::custody_node_card::Fingerprint::of(pool.issuer().as_bytes()).full != pool_key {
+            retained.insert(operation, item);
+        }
+    }
+    if retained.len() != before {
+        crate::auth::atomic_write(&storage_path(data_dir), &serde_json::to_vec(&retained)?)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn prune_expired(data_dir: &Path, now: u64) -> Result<()> {
     let _guard = crate::protected_content_runtime::lock_host_share_writes().await;
     let mut pending = load(data_dir)?;
     let before = pending.len();
-    pending.retain(|_, item| item.expires_at > now);
+    pending.retain(|_, item| !item.delivered || item.expires_at > now);
     if pending.len() != before {
         crate::auth::atomic_write(&storage_path(data_dir), &serde_json::to_vec(&pending)?)?;
     }
@@ -565,7 +749,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn held_delivery_survives_reload_and_releases_its_charge_on_expiry() {
+    async fn held_delivery_survives_reload_and_flags_expiry_until_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path();
         let mode = crate::host_trust::HostTrustModeV1::WciOperated;
@@ -585,7 +769,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         let pending = loaded.values().next().unwrap();
         assert_eq!(pending.cid, cid);
-        assert!(pending_by_pool(data_dir, now).unwrap().is_empty());
+        assert!(counts_by_pool(data_dir, now).unwrap().is_empty());
         let decoded = SignedPoolMintHandoffV1::from_canonical_bytes(
             &STANDARD.decode(&pending.handoff).unwrap(),
         )
@@ -644,16 +828,50 @@ mod tests {
         save(data_dir, &activated).unwrap();
         assert!(persist(data_dir, cid, &delivery, now + 61).is_err());
         assert_eq!(
-            pending_by_pool(data_dir, now + 61)
+            counts_by_pool(data_dir, now + 61)
                 .unwrap()
                 .values()
-                .copied()
+                .map(|c| (c.pending, c.recovery.len(), c.delivered))
                 .collect::<Vec<_>>(),
-            [1]
+            [(1, 0, 0)]
         );
+        prune_expired(data_dir, now + 3600).await.unwrap();
+        assert_eq!(
+            counts_by_pool(data_dir, now + 3600)
+                .unwrap()
+                .values()
+                .map(|c| (c.pending, c.recovery.len(), c.delivered))
+                .collect::<Vec<_>>(),
+            [(0, 1, 0)]
+        );
+        assert_eq!(load(data_dir).unwrap().len(), 1);
+        let pool = crate::custody_node_card::Fingerprint::of(pool_did().issuer().as_bytes());
+        let counts = counts_by_pool(data_dir, now + 3600).unwrap();
+        let recover = &counts[&pool.full].recovery[0];
+        assert_eq!(
+            recover.operation,
+            hex::encode(delivery.statement().provisioning_id().digest().as_bytes())
+        );
+        assert_eq!(recover.listing_cid.as_deref(), Some(cid));
+        let guard = crate::custody_consent::lock_custody_writes().await;
+        withdraw_pool(&guard, data_dir, "another pool")
+            .await
+            .unwrap();
+        assert_eq!(load(data_dir).unwrap().len(), 1);
+        withdraw_pool(&guard, data_dir, &pool.full).await.unwrap();
+        assert!(load(data_dir).unwrap().is_empty());
+        drop(guard);
+        // A completed job releases its charge at the end of its retention.
         activated.values_mut().next().unwrap().delivered = true;
         save(data_dir, &activated).unwrap();
-        assert!(pending_by_pool(data_dir, now + 61).unwrap().is_empty());
+        assert_eq!(
+            counts_by_pool(data_dir, now + 61)
+                .unwrap()
+                .values()
+                .map(|c| (c.pending, c.recovery.len(), c.delivered))
+                .collect::<Vec<_>>(),
+            [(0, 0, 1)]
+        );
 
         prune_expired(data_dir, now + 3600).await.unwrap();
         assert!(load(data_dir).unwrap().is_empty());
@@ -673,13 +891,20 @@ mod tests {
                     "record_sha256": hex::encode(identity.record_sha256().as_bytes()),
                     "record_bytes": identity.record_bytes(),
                     "receipt_hash": "12".repeat(32),
-                    "provisioning_operation_hash": "34".repeat(32)
+                    "acknowledged_operation_hash": hex::encode(handoff.statement().original_provisioning().statement().canonical_hash().unwrap().as_bytes()),
+                    "provisioning_operation_hash": hex::encode(handoff.statement().original_provisioning().statement().canonical_hash().unwrap().as_bytes()),
+                    "already_stored": false
                 },
                 "content_copy": { "listing_cid": "listing", "ciphertext_cid": "ciphertext" }
             }
         });
         assert!(confirm_delivery(&response, &handoff, "listing", "ciphertext").is_ok());
         assert!(confirm_delivery(&response, &handoff, "listing", "other").is_err());
+        let receipt = &mut response["data"]["share_receipt"];
+        receipt["provisioning_operation_hash"] = json!("34".repeat(32));
+        assert!(confirm_delivery(&response, &handoff, "listing", "ciphertext").is_err());
+        response["data"]["share_receipt"]["already_stored"] = json!(true);
+        assert!(confirm_delivery(&response, &handoff, "listing", "ciphertext").is_ok());
         response["data"]["content_copy"] = Value::Null;
         assert!(confirm_delivery(&response, &handoff, "listing", "ciphertext").is_err());
     }

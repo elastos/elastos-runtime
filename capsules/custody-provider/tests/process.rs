@@ -2357,11 +2357,10 @@ mod pool_release {
             )
             .unwrap();
             let signature = key.sign(&share.canonical_bytes().unwrap()).to_bytes();
-            let share = SignedPoolMintShareV2::new(share, signature.to_vec())
-                .unwrap()
-                .into();
+            let mint_share = SignedPoolMintShareV2::new(share, signature.to_vec()).unwrap();
+            let share = mint_share.clone().into();
             let descriptor =
-                pool_descriptor_signed_by(&node.bundle, 1, node.now, POOL_AUTHORITY_SEED).into();
+                pool_descriptor_signed_by(&node.bundle, 2, node.now, POOL_AUTHORITY_SEED).into();
             let request = |statement| {
                 PoolCustodyRequestV1::new_provision_pool_node_share(
                     &record,
@@ -2396,6 +2395,50 @@ mod pool_release {
                 response["data"]["provisioning_operation_hash"],
                 first_reply["data"]["provisioning_operation_hash"],
             );
+            // A holder may recover the same effect after that first reply was
+            // lost. Acknowledge its exact request while retaining the original
+            // provider receipt, including after a process restart.
+            use base64::Engine as _;
+            use elastos_protected_content_contracts::{
+                PoolMintHandoffStatementV1, SignedPoolMintHandoffV1,
+            };
+            let delivery = PoolMintHandoffStatementV1::new(
+                mint_share,
+                record.clone(),
+                renewed_statement.clone(),
+                node_public_key(1),
+                start,
+                start + 3600,
+            )
+            .unwrap();
+            let signature = key
+                .sign(&delivery.canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec();
+            let signed = SignedPoolMintHandoffV1::new(delivery, signature).unwrap();
+            let mut command = serde_json::json!({
+                "op":"provision_handoff_share",
+                "pool_authority":pool_did().issuer().as_bytes(),
+                "descriptor":descriptor.canonical_bytes().unwrap(),
+                "mint_handoff":base64::engine::general_purpose::STANDARD.encode(signed.canonical_bytes().unwrap()),
+            });
+            let handoff = restarted.request(command.clone());
+            assert_eq!(handoff["status"], "ok", "{handoff}");
+            assert_eq!(handoff["data"]["already_stored"], true);
+            assert_eq!(
+                handoff["data"]["acknowledged_operation_hash"],
+                response["data"]["provisioning_operation_hash"]
+            );
+            assert_eq!(
+                handoff["data"]["provisioning_operation_hash"],
+                first_reply["data"]["provisioning_operation_hash"]
+            );
+            let stale = pool_descriptor_signed_by(&node.bundle, 1, node.now, POOL_AUTHORITY_SEED);
+            command["descriptor"] = serde_json::json!(stale.canonical_bytes().unwrap());
+            assert_eq!(
+                error_code(&restarted.request(command)),
+                "provisioning_refused"
+            );
             restarted.stop();
 
             let loaded = load_state_from_root(root).unwrap();
@@ -2413,6 +2456,10 @@ mod pool_release {
             assert_eq!(
                 stored.receipt().provisioning_operation_hash(),
                 first_statement.statement().canonical_hash().unwrap()
+            );
+            assert_eq!(
+                handoff["data"]["receipt_hash"],
+                serde_json::json!(stored.receipt().receipt_hash().as_bytes())
             );
             assert_eq!(store.count().unwrap(), 1);
         }

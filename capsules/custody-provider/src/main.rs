@@ -384,7 +384,7 @@ impl CustodyProvider {
         let Ok(ProvisionHandoffShareCommandV1::ProvisionHandoffShare {
             pool_authority,
             mint_handoff,
-            now_unix_seconds,
+            descriptor,
         }) = serde_json::from_value(value)
         else {
             return invalid_request();
@@ -392,6 +392,14 @@ impl CustodyProvider {
         let Ok(issuer) = CustodyEpochIssuerKeyV1::new(pool_authority) else {
             return invalid_request();
         };
+        if descriptor.len() > MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1 || mint_handoff.len() > 16 * 1024
+        {
+            return invalid_request();
+        }
+        let Ok(descriptor) = SignedPoolDescriptorAnyV1::from_canonical_bytes(&descriptor) else {
+            return invalid_request();
+        };
+        let now = now_unix_seconds();
         let pool = PoolDidV1::from_issuer(issuer);
         let handoff = match base64::engine::general_purpose::STANDARD.decode(&mint_handoff) {
             Ok(bytes) => {
@@ -405,7 +413,14 @@ impl CustodyProvider {
         let Some(handoff) = handoff else {
             return provisioning_refused();
         };
-        let Some(statement) = handoff.verify_at(now_unix_seconds).ok() else {
+        let Some(statement) = handoff.verify_at(now).ok() else {
+            return provisioning_refused();
+        };
+        let Ok(operation_hash) = statement
+            .original_provisioning()
+            .statement()
+            .canonical_hash()
+        else {
             return provisioning_refused();
         };
         let node = statement.record().selected_node_public_key();
@@ -414,7 +429,7 @@ impl CustodyProvider {
         };
         let outcome = root
             .loaded
-            .provision_handoff_share(pool, &handoff, now_unix_seconds);
+            .provision_handoff_share(pool, &descriptor, &handoff, now);
         let stored = match outcome {
             Ok(stored) => stored,
             Err(RemoteShareWriteError::Refused) => return provisioning_refused(),
@@ -428,6 +443,8 @@ impl CustodyProvider {
             record_bytes: record.record_bytes(),
             provisioning_id: *receipt.provisioning_id().digest().as_bytes(),
             provisioning_operation_hash: *receipt.provisioning_operation_hash().as_bytes(),
+            receipt_hash: *receipt.receipt_hash().as_bytes(),
+            acknowledged_operation_hash: *operation_hash.as_bytes(),
             already_stored: stored.already_stored(),
         }))
     }
