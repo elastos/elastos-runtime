@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::BTreeMap;
 
+use base64::Engine as _;
 use custody_provider::{
     load_state_from_root, parse_runtime_issuer_hex, parse_state_root_from_provider_init,
     parse_state_roots_from_provider_init, provision_state_root, provisioning_receipt,
