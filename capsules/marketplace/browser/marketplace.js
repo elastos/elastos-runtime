@@ -19,6 +19,7 @@ import {
 import {
   CUSTODY_ELSEWHERE_COPY,
   buyRefusalCopy,
+  fundsRefusalCopy,
   offerCompletionMessage,
   DOWNLOAD_SAVED_COPY,
   MAX_MARKET_OFFERS,
@@ -2297,6 +2298,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       : { value: shown, unit: token.symbol, title: `${exact} ${token.symbol}` };
   }
 
+  // The pay token's symbol, when this Home's table names it.
+  function payTokenSymbol(payToken) {
+    return payTokens.get(String(payToken || "").toLowerCase())?.symbol || "";
+  }
+
   // `digits` divided by 10^decimals, exactly, as a decimal string. No
   // division and no Number: the point is moved through the digit string.
   function shiftDecimal(digits, decimals) {
@@ -3343,6 +3349,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
                 highlighted: offer.seller === changedFor && !offer._gone,
                 owned: Boolean(ownership) || elsewhere,
                 inProgress,
+                held: listing.buyerBalances?.[String(offer.payToken).toLowerCase()],
               })).join("")
               : `<li class="offer-row offer-row-empty">No live offers.</li>`}
           </ul>
@@ -3446,11 +3453,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A control that cannot act right now is `aria-disabled`, not `disabled`:
   // it keeps focus through a repaint, and it carries no `data-action`, so
   // pressing it does nothing.
-  function renderOfferRow(offer, { busy, highlighted, owned, inProgress } = {}) {
+  function renderOfferRow(offer, { busy, highlighted, owned, inProgress, held } = {}) {
     const money = formatMoney(offer);
     const sellerLabel = abbreviateAddress(offer.seller);
     const seller = escapeAttr(offer.seller);
-    let meta = `${escapeHtml(uint256Decimal(offer.quantity))} available${highlighted ? " · new terms" : ""}`;
+    // What the buyer holds of this offer's pay token, when Runtime read it.
+    const heldMoney = held ? formatMoney({ price: held, payToken: offer.payToken }) : null;
+    const heldText = heldMoney
+      ? ` · You have ${heldMoney.value}${heldMoney.unit ? ` ${heldMoney.unit}` : ""}`
+      : "";
+    let meta = `${escapeHtml(uint256Decimal(offer.quantity))} available${escapeHtml(heldText)}${highlighted ? " · new terms" : ""}`;
     let action = "";
     let rowClass = highlighted ? " offer-row-changed" : "";
     if (offer._gone) {
@@ -3626,6 +3638,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         // its own read learns the same.
         pendingOfferBuys.delete(key);
         showToast(buyRefusalCopy(answer), true);
+        renderOfferSheetIfShowing(listing.item);
+        return;
+      }
+      if (outcome.kind === "insufficient_balance" || outcome.kind === "insufficient_allowance") {
+        // The buyer's funds fall short, as the chain or Runtime (before any
+        // Wallet request) found them: said as such, never as a market that
+        // could not be reached. An attempt already recorded is kept, so the
+        // Buy after funding resumes it.
+        pendingOfferBuys.delete(key);
+        showToast(fundsRefusalCopy(outcome.kind, payTokenSymbol(offer.payToken)), true);
         renderOfferSheetIfShowing(listing.item);
         return;
       }

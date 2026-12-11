@@ -65,6 +65,16 @@
     "message": "Runtime custody purchase is unavailable",
     "status": "error"
   },
+  "insufficient_allowance": {
+    "code": "insufficient_allowance",
+    "message": "Runtime custody purchase is denied before buy",
+    "status": "error"
+  },
+  "insufficient_balance": {
+    "code": "insufficient_balance",
+    "message": "Runtime custody purchase is denied before buy",
+    "status": "error"
+  },
   "own_offer": {
     "code": "own_offer",
     "message": "Runtime custody purchase is denied before buy",
