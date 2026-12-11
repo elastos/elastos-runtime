@@ -585,7 +585,6 @@ impl RuntimeCustodyBuyStage {
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeCustodyBuyProgress {
     stage: RuntimeCustodyBuyStage,
-    fee_replacement_effect_id: Option<String>,
     /// Who is being waited on, and only while that is a fact worth stating. A
     /// chain wait names nobody: the signer has already done everything asked
     /// of them.
@@ -612,7 +611,6 @@ impl RuntimeCustodyBuyProgress {
     ) -> Self {
         Self {
             stage,
-            fee_replacement_effect_id: None,
             approval: Some(RuntimeCustodyBuyApproval {
                 external_signer,
                 connector_id: connector_id.map(ToString::to_string),
@@ -625,7 +623,6 @@ impl RuntimeCustodyBuyProgress {
     pub(crate) const fn waiting(stage: RuntimeCustodyBuyStage) -> Self {
         Self {
             stage,
-            fee_replacement_effect_id: None,
             approval: None,
         }
     }
@@ -634,14 +631,8 @@ impl RuntimeCustodyBuyProgress {
     pub(crate) const fn declined() -> Self {
         Self {
             stage: RuntimeCustodyBuyStage::Declined,
-            fee_replacement_effect_id: None,
             approval: None,
         }
-    }
-
-    pub(crate) fn with_fee_replacement(mut self, effect_id: Option<String>) -> Self {
-        self.fee_replacement_effect_id = effect_id;
-        self
     }
 
     /// Stage name for the operator log. Carries no account and no address.
@@ -672,9 +663,6 @@ impl RuntimeCustodyBuyProgress {
                 .connector_id
                 .as_ref()
                 .map_or(Value::Null, |id| Value::String(id.clone()));
-        }
-        if let Some(effect_id) = &self.fee_replacement_effect_id {
-            answer["fee_replacement"] = json!({ "effect_id": effect_id });
         }
         answer
     }
@@ -1131,7 +1119,6 @@ impl RuntimeCustodyEffectPendingReason {
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeCustodyEffectPending {
     reason: RuntimeCustodyEffectPendingReason,
-    fee_replacement_effect_id: Option<String>,
     /// Who is being waited on, and only where that is a fact worth stating.
     ///
     /// `None` for a chain wait: the signer has already done everything asked of
@@ -1167,7 +1154,6 @@ impl RuntimeCustodyEffectPending {
     ) -> Self {
         Self {
             reason: RuntimeCustodyEffectPendingReason::WalletApproval,
-            fee_replacement_effect_id: None,
             signer: Some(RuntimeCustodyEffectPendingSigner {
                 external: external_signer,
                 connector_id: connector_id.map(ToString::to_string),
@@ -1180,7 +1166,6 @@ impl RuntimeCustodyEffectPending {
     pub(crate) const fn awaiting_chain_settlement() -> Self {
         Self {
             reason: RuntimeCustodyEffectPendingReason::ChainSettlement,
-            fee_replacement_effect_id: None,
             signer: None,
             progress: None,
         }
@@ -1189,7 +1174,6 @@ impl RuntimeCustodyEffectPending {
     pub(crate) const fn awaiting_handoff_listing() -> Self {
         Self {
             reason: RuntimeCustodyEffectPendingReason::HandoffListing,
-            fee_replacement_effect_id: None,
             signer: None,
             progress: None,
         }
@@ -1231,15 +1215,7 @@ impl RuntimeCustodyEffectPending {
         if let Some(progress) = self.progress.as_ref() {
             answer["progress"] = progress.clone();
         }
-        if let Some(effect_id) = &self.fee_replacement_effect_id {
-            answer["fee_replacement"] = json!({ "effect_id": effect_id });
-        }
         answer
-    }
-
-    pub(crate) fn with_fee_replacement(mut self, effect_id: Option<String>) -> Self {
-        self.fee_replacement_effect_id = effect_id;
-        self
     }
 
     /// Attach how far the publish has got. Only the sites that have the mint
@@ -1676,6 +1652,12 @@ pub(super) fn load_completed_runtime_mint_object_facts(
     ))
 }
 
+pub(super) enum SettledMint {
+    Complete(Digest32),
+    Resume(Digest32),
+    NoRecord,
+}
+
 /// A crash between the protect session's close settlement and
 /// `mark_intent_completed` leaves the intent at `SettledBeforeDraft(Closed)`
 /// while every durable mint step may already have finished; the deterministic
@@ -1689,7 +1671,7 @@ pub(super) fn adopt_settled_runtime_mint_record(
     journal: &RuntimeMintJournal,
     mint_intent: &RuntimeMintIntent,
     retained_staging: bool,
-) -> anyhow::Result<Option<Digest32>> {
+) -> anyhow::Result<SettledMint> {
     let scan = journal
         .find_mint_record_for_intent(mint_intent.request_id())
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
@@ -1714,7 +1696,7 @@ pub(super) fn adopt_settled_runtime_mint_record(
         // Every attempt for this intent is closed, so a fresh one is the only
         // way forward and is safe: new shares seal against a new envelope and
         // cannot combine with what any earlier attempt left behind.
-        return Ok(None);
+        return Ok(SettledMint::NoRecord);
     };
     let fully_terminal =
         record.custody_ready_for_publish() && record.content_availability().is_some();
@@ -1723,10 +1705,10 @@ pub(super) fn adopt_settled_runtime_mint_record(
         journal
             .mark_intent_completed(mint_intent.request_id(), mint_id)
             .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
-        return Ok(Some(mint_id));
+        return Ok(SettledMint::Complete(mint_id));
     }
     if retained_staging {
-        return Ok(None);
+        return Ok(SettledMint::Resume(record.draft().mint_id()));
     }
     if mint_intent.protect_requires_retained_package() {
         return Err(RuntimeCustodyAttemptConflict::error(
@@ -1759,7 +1741,7 @@ pub(super) fn adopt_settled_runtime_mint_record(
     journal
         .discard_unfinishable_mint(mint_id)
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
-    Ok(None)
+    Ok(SettledMint::NoRecord)
 }
 
 fn validate_owner_only_directory_with_error(
@@ -4699,7 +4681,7 @@ pub(super) struct ProtectedRuntimeCustodyObject {
 }
 
 impl ProtectedRuntimeCustodyObject {
-    fn reopen(data_dir: &Path, request_id: Digest32) -> anyhow::Result<Option<Self>> {
+    pub(super) fn reopen(data_dir: &Path, request_id: Digest32) -> anyhow::Result<Option<Self>> {
         Ok(
             super::mint_staging::MintStaging::open::<ChunkedPayloadObjectIdentityV1>(
                 data_dir, request_id,

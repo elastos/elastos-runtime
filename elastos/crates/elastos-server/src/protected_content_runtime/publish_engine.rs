@@ -25,7 +25,7 @@ use super::creator::{
     protect_runtime_custody_object, publish_and_verify_mint_object_availability,
     write_protected_content_object_manifest, ProtectedRuntimeCustodyMediaDash,
     ProtectedRuntimeCustodyObject, RuntimeCustodyLibraryPublishObjectInput, RuntimeMintStep,
-    PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET,
+    SettledMint, PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET,
 };
 use super::library_publish::{
     publish_and_verify_protected_content_dash_availability, read_home_config,
@@ -525,27 +525,44 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
             .await;
     }
 
+    let mut retained = None;
+    let mut partial_mint = None;
     if mint_intent.protect_settled_closed_before_draft() {
-        if let Some(mint_id) =
-            adopt_settled_runtime_mint_record(&mint_journal, &mint_intent, false)?
-        {
-            restore_completed_pool_mint(
-                data_dir,
-                &registry,
-                mint_id,
-                mint_intent.request_id(),
-                used_pool.as_ref(),
-                &device_key,
-            )
-            .await?;
-            return artifact.load_completed_facts(&mint_journal, mint_id);
+        let id = mint_intent.request_id();
+        retained = match artifact {
+            ProtectedArtifactPublish::MediaDash(_) => {
+                ProtectedRuntimeCustodyMediaDash::reopen(data_dir, id)?
+                    .map(ProtectedArtifactOutput::MediaDash)
+            }
+            ProtectedArtifactPublish::Object(_) => {
+                ProtectedRuntimeCustodyObject::reopen(data_dir, id)?
+                    .map(ProtectedArtifactOutput::Object)
+            }
+        };
+        match adopt_settled_runtime_mint_record(&mint_journal, &mint_intent, retained.is_some())? {
+            SettledMint::Complete(mint_id) => {
+                restore_completed_pool_mint(
+                    data_dir,
+                    &registry,
+                    mint_id,
+                    id,
+                    used_pool.as_ref(),
+                    &device_key,
+                )
+                .await?;
+                super::mint_staging::remove_retained_mint_staging(data_dir, id);
+                return artifact.load_completed_facts(&mint_journal, mint_id);
+            }
+            SettledMint::Resume(mint_id) => partial_mint = Some(mint_id),
+            SettledMint::NoRecord => {}
         }
     }
 
     let request_id = hex::encode(mint_intent.request_id().as_bytes());
     let step = RuntimeMintStep::begin("protect", &request_id);
-    let mut protected = match artifact {
-        ProtectedArtifactPublish::MediaDash(input) => {
+    let mut protected = match (retained, &artifact) {
+        (Some(saved), _) => saved,
+        (None, ProtectedArtifactPublish::MediaDash(input)) => {
             let media = protect_runtime_custody_media(
                 data_dir,
                 &registry,
@@ -567,7 +584,7 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
             );
             ProtectedArtifactOutput::MediaDash(media)
         }
-        ProtectedArtifactPublish::Object(input) => {
+        (None, ProtectedArtifactPublish::Object(input)) => {
             let object = protect_runtime_custody_object(
                 data_dir,
                 &registry,
@@ -617,6 +634,11 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
         mint_nodes,
     )
     .map_err(|_| anyhow::anyhow!("Runtime custody mint draft is invalid"))?;
+    if partial_mint.is_some_and(|id| id != mint_draft.mint_id()) {
+        return Err(super::RuntimeCustodyAttemptConflict::error(
+            super::RuntimeCustodyAttemptConflictReason::AuthorityChanged,
+        ));
+    }
     protected.persist_creator_recovery_wrap(data_dir, &mint_draft)?;
 
     let mut replicas = PreparedPoolMint::prepare(

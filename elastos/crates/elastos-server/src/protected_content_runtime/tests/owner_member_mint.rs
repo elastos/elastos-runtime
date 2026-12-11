@@ -745,7 +745,11 @@ async fn owner_member_mint_fixture(member_c_offline: bool) {
     owner_reg
         .set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
             caller_pubkey: owner_pubkey,
-            routes: owner_routes,
+            routes: if member_c_offline {
+                HashMap::new()
+            } else {
+                owner_routes.clone()
+            },
         }))
         .await;
     register_protect_provider(&owner_reg, &protect_binary)
@@ -885,10 +889,70 @@ async fn owner_member_mint_fixture(member_c_offline: bool) {
         listing: None,
         pool_did: None,
     };
+    let saved = if member_c_offline {
+        publish_runtime_custody_library_object_content(
+            &owner_dir,
+            owner_reg.clone(),
+            input.clone(),
+        )
+        .await
+        .expect_err("one custody Home cannot complete this mint");
+        let journal = runtime_mint_journal(&owner_dir);
+        let attempt = journal
+            .current_attempt(
+                &input.principal_id,
+                &input.object_uri,
+                &input.source_storage,
+            )
+            .unwrap();
+        let intent = journal.load_intent(attempt.request_id()).unwrap();
+        assert!(intent.protect_requires_retained_package());
+        let scan = journal
+            .find_mint_record_for_intent(intent.request_id())
+            .unwrap();
+        let partial = scan.open().unwrap();
+        assert_eq!(partial.accepted_orphans().len(), 1);
+        assert_eq!(partial.accepted_orphans()[0].node_public_key(), npk_a);
+        assert!(partial.content_availability().is_none());
+        let (_, identity, envelope) =
+            crate::protected_content_runtime::mint_staging::MintStaging::open::<
+                ChunkedPayloadObjectIdentityV1,
+            >(&owner_dir, intent.request_id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            envelope.key_envelope_identity().unwrap(),
+            *partial.draft().key_envelope()
+        );
+        assert_eq!(
+            identity.encrypted_content(),
+            partial.draft().encrypted_content()
+        );
+        // With Protect removed, only the saved ciphertext can finish this attempt.
+        owner_reg
+            .unregister_runtime_provider_target(PROTECT_PROVIDER_ID)
+            .await
+            .unwrap();
+        owner_reg
+            .set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
+                caller_pubkey: owner_pubkey,
+                routes: owner_routes,
+            }))
+            .await;
+        Some(partial.draft().mint_id())
+    } else {
+        None
+    };
     let facts =
         publish_runtime_custody_library_object_content(&owner_dir, owner_reg.clone(), input)
             .await
             .expect("owner-member pool mint must succeed across local + 2 remote members");
+    if let Some(id) = saved {
+        assert_eq!(
+            facts.mint_id, id,
+            "Resume must finish the original partial mint"
+        );
+    }
     let expected_replicas = if member_c_offline { 2 } else { 3 };
     assert_eq!(facts.availability["replicas"], expected_replicas);
 
