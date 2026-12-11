@@ -221,13 +221,18 @@ def run(args):
             if not full_pool:
                 homes.stop('custody-c')
             active(homes.gateways, pair)
-            wallets = {}
-            for role in ROLES[3:]:
+            clients = (creator, 'buyer', 'nonbuyer')
+            for role in clients:
                 homes.stop(role)
-                homes.defaults[role] = {'ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS': address}
+                homes.defaults.setdefault(role, {})['ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS'] = address
                 homes.start(role)
-                register(role)
-            for role in (creator, 'buyer', 'nonbuyer'):
+                if role not in ROLES[:3]:
+                    register(role)
+            if creator == 'custody-a':
+                restarted = wait_for(enrollment, 'Owner enrollment unavailable after restart')
+                assert restarted['owner_descriptor_sha256'] == enrolled['owner_descriptor_sha256']
+            wallets = {}
+            for role in clients:
                 wallets[role] = call('wallet', role)['address']
                 rpc(tx, 'anvil_setBalance', [wallets[role], hex(8 * 10**18)])
             assert len(set(wallets.values())) == 3
