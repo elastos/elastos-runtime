@@ -1094,13 +1094,16 @@ async fn pending_resume_without_delivery_secret_starts_fresh() {
         "a resume never replays without its delivery key"
     );
     assert_eq!(ports.replays.lock().unwrap().len(), replays_before);
-    // The open resumes only with the secret; otherwise the record settles
-    // and the open starts fresh (pcr's resume guard).
+    // The open resumes only with the secret and a Wallet request that is
+    // still valid; otherwise the record settles and the open starts fresh
+    // (pcr's resume guard).
     let open = fn_body(RUNTIME_SOURCE, "open_runtime_custody_viewer");
+    // The live-request flag needs a pending release whose request is valid.
+    assert!(open.contains(
+        "let pending_wallet_request_live = record\n            .pending_release\n            .as_ref()\n            .is_some_and(|pending| pending.wallet_request_live(viewer_now));"
+    ));
     let resume_arm = open
-        .find(
-            "RuntimeCustodyViewerLifecycleStatus::OpenPending\n                if record.pending_release.is_some()",
-        )
+        .find("RuntimeCustodyViewerLifecycleStatus::OpenPending\n                if pending_wallet_request_live")
         .expect("the resume arm");
     let resume_end = open[resume_arm..].find("=>").unwrap();
     assert!(open[resume_arm..resume_arm + resume_end]
