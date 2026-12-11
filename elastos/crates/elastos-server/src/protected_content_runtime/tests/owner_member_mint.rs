@@ -28,8 +28,9 @@ use elastos_protected_content_custody::{
 use elastos_protected_content_provider_contracts::RightsProviderRequestV1;
 use elastos_protected_content_rights::CHAIN_PROVIDER_ID;
 use elastos_protected_content_runtime::{
-    RuntimeReleaseCoordinator, RuntimeReleaseCoordinatorOutcome, RuntimeReleaseJournal,
-    RuntimeReleaseTerminalResult, RuntimeSelectedProvider,
+    RuntimeCustodyTerminalKind, RuntimeMintNodeReceipt, RuntimeReleaseCoordinator,
+    RuntimeReleaseCoordinatorOutcome, RuntimeReleaseJournal, RuntimeReleaseTerminalResult,
+    RuntimeSelectedProvider,
 };
 use elastos_runtime::provider::{
     Provider, ProviderCarrierInvoker, ProviderCarrierRoute, ProviderError, ProviderInvocation,
@@ -492,7 +493,43 @@ impl Provider for PeerIpfsProvider {
     }
 }
 
+struct DisconnectAtPlacement {
+    peer_did: String,
+    source_home: PathBuf,
+    request_id: Digest32,
+    before_disconnect: std::sync::Mutex<Option<(Digest32, Vec<RuntimeMintNodeReceipt>)>>,
+}
+
+impl DisconnectAtPlacement {
+    fn disconnected(&self, peer_did: &str, invocation: &ProviderInvocation) -> bool {
+        if peer_did != self.peer_did {
+            return false;
+        }
+        let mut observed = self.before_disconnect.lock().unwrap();
+        if observed.is_none() && invocation.target == "content" && invocation.op == "admission" {
+            let journal = runtime_mint_journal(&self.source_home);
+            let scan = journal
+                .find_mint_record_for_intent(self.request_id)
+                .unwrap();
+            let mint = scan.open().unwrap();
+            assert_eq!(
+                mint.custody_terminal(),
+                Some(RuntimeCustodyTerminalKind::CustodyProvisioned)
+            );
+            assert!(mint.content_availability().is_none());
+            let receipts = mint.accepted_orphans();
+            assert_eq!(receipts.len(), 3);
+            *observed = Some((
+                mint.draft().mint_id(),
+                receipts.into_iter().cloned().collect(),
+            ));
+        }
+        observed.is_some()
+    }
+}
+
 struct MultiHomeCarrierInvoker {
+    disconnect: Option<Arc<DisconnectAtPlacement>>,
     caller_pubkey: iroh::PublicKey,
     routes: HashMap<String, Arc<PeerReplicaTarget>>,
 }
@@ -508,6 +545,15 @@ impl ProviderCarrierInvoker for MultiHomeCarrierInvoker {
         let ProviderCarrierRoute::PeerDid { peer_did, .. } = route else {
             return Err(ProviderError::Provider("expected PeerDid route".into()));
         };
+        if self
+            .disconnect
+            .as_ref()
+            .is_some_and(|cutoff| cutoff.disconnected(peer_did, invocation))
+        {
+            return Err(ProviderError::Unavailable(format!(
+                "peer {peer_did} went offline"
+            )));
+        }
         let target = self
             .routes
             .get(peer_did)
@@ -626,12 +672,30 @@ fn local_only_three_node_composition_stays_on_local_path() {
 #[cfg(unix)]
 #[tokio::test]
 async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_creator_is_offline() {
-    owner_member_mint_fixture(false).await;
+    owner_member_mint_fixture(OwnerPoolScenario::AllOnline).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn enrolled_owner_and_one_remote_home_hold_the_missing_members_delivery() {
+    isolated_owner_member_mint_fixture(OwnerPoolScenario::OneThenTwoHomes).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn enrolled_owner_completes_when_third_member_leaves_after_accepting_its_share() {
+    isolated_owner_member_mint_fixture(OwnerPoolScenario::ThirdLeavesAtPlacement).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerPoolScenario {
+    AllOnline,
+    OneThenTwoHomes,
+    ThirdLeavesAtPlacement,
+}
+
+#[cfg(unix)]
+async fn isolated_owner_member_mint_fixture(scenario: OwnerPoolScenario) {
     // This test configures its own pool as the default WCI pool. Keep that
     // process-wide environment isolated from concurrent tests.
     const CHILD: &str = "ELASTOS_TEST_OWNER_QUORUM_CHILD";
@@ -650,11 +714,13 @@ async fn enrolled_owner_and_one_remote_home_hold_the_missing_members_delivery() 
         );
         return;
     }
-    owner_member_mint_fixture(true).await;
+    owner_member_mint_fixture(scenario).await;
 }
 
 #[cfg(unix)]
-async fn owner_member_mint_fixture(member_c_offline: bool) {
+async fn owner_member_mint_fixture(scenario: OwnerPoolScenario) {
+    let initially_offline = scenario == OwnerPoolScenario::OneThenTwoHomes;
+    let needs_handoff = scenario != OwnerPoolScenario::AllOnline;
     let protect_binary = required_test_binary_path(TEST_PROTECT_PROVIDER_BIN_ENV);
     let custody_binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
     let now = crate::auth::now_ts();
@@ -762,8 +828,10 @@ async fn owner_member_mint_fixture(member_c_offline: bool) {
             registry: reg_c.clone(),
         }),
     );
-    if member_c_offline {
+    if initially_offline {
         owner_routes.remove(&member_c_did);
+    }
+    if needs_handoff {
         std::env::set_var(
             crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV,
             crate::custody_pool_descriptor::owner_pool_address(&owner_dir).unwrap(),
@@ -771,8 +839,9 @@ async fn owner_member_mint_fixture(member_c_offline: bool) {
     }
     owner_reg
         .set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
+            disconnect: None,
             caller_pubkey: owner_pubkey,
-            routes: if member_c_offline {
+            routes: if initially_offline {
                 HashMap::new()
             } else {
                 owner_routes.clone()
@@ -865,6 +934,7 @@ async fn owner_member_mint_fixture(member_c_offline: bool) {
             }),
         );
         reg.set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
+            disconnect: None,
             caller_pubkey: pubkey,
             routes: back_route,
         }))
@@ -916,7 +986,33 @@ async fn owner_member_mint_fixture(member_c_offline: bool) {
         listing: None,
         pool_did: None,
     };
-    let saved = if member_c_offline {
+    let cutoff = if scenario == OwnerPoolScenario::ThirdLeavesAtPlacement {
+        let request_id = runtime_mint_journal(&owner_dir)
+            .current_attempt(
+                &input.principal_id,
+                &input.object_uri,
+                &input.source_storage,
+            )
+            .unwrap()
+            .request_id();
+        let cutoff = Arc::new(DisconnectAtPlacement {
+            peer_did: member_c_did.clone(),
+            source_home: owner_dir.clone(),
+            request_id,
+            before_disconnect: std::sync::Mutex::new(None),
+        });
+        owner_reg
+            .set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
+                disconnect: Some(cutoff.clone()),
+                caller_pubkey: owner_pubkey,
+                routes: owner_routes.clone(),
+            }))
+            .await;
+        Some(cutoff)
+    } else {
+        None
+    };
+    let saved = if initially_offline {
         publish_runtime_custody_library_object_content(
             &owner_dir,
             owner_reg.clone(),
@@ -962,6 +1058,7 @@ async fn owner_member_mint_fixture(member_c_offline: bool) {
             .unwrap();
         owner_reg
             .set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
+                disconnect: None,
                 caller_pubkey: owner_pubkey,
                 routes: owner_routes,
             }))
@@ -980,7 +1077,7 @@ async fn owner_member_mint_fixture(member_c_offline: bool) {
             "Resume must finish the original partial mint"
         );
     }
-    let expected_replicas = if member_c_offline { 2 } else { 3 };
+    let expected_replicas = if needs_handoff { 2 } else { 3 };
     assert_eq!(facts.availability["replicas"], expected_replicas);
 
     // Owner recorded a canonical pool mint share.
@@ -994,7 +1091,20 @@ async fn owner_member_mint_fixture(member_c_offline: bool) {
     let persisted = runtime_mint_journal(&owner_dir)
         .load(facts.mint_id)
         .unwrap();
-    if member_c_offline {
+    if let Some(cutoff) = cutoff {
+        let (initial_id, original_receipts) = cutoff
+            .before_disconnect
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the third member disconnected at its first content admission");
+        assert_eq!(facts.mint_id, initial_id);
+        assert_eq!(
+            persisted.accepted_orphans(),
+            original_receipts.iter().collect::<Vec<_>>()
+        );
+    }
+    if needs_handoff {
         let local_copy = crate::custody_consent::member_copy(&owner_dir, &facts.content_cid)
             .unwrap()
             .expect("enrolled owner must have its own charged custody duty");
@@ -1025,11 +1135,12 @@ async fn owner_member_mint_fixture(member_c_offline: bool) {
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            crate::custody_consent::member_copy(&member_b_dir, &facts.content_cid)
-                .unwrap()
-                .is_some()
-        );
+        let remote_copy = crate::custody_consent::member_copy(&member_b_dir, &facts.content_cid)
+            .unwrap()
+            .expect("second holder must have a charged custody copy");
+        assert!(remote_copy.prelisting);
+        assert_eq!(remote_copy.pool_fingerprint, pool_fp);
+        assert_eq!(remote_copy.bytes, local_copy.bytes);
         return;
     }
     for (dir, did, npk, secret, _, content) in &member_fixtures {
@@ -1120,6 +1231,7 @@ async fn owner_member_mint_fixture(member_c_offline: bool) {
     );
     buyer_reg
         .set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
+            disconnect: None,
             caller_pubkey: buyer_pubkey,
             routes: buyer_routes,
         }))

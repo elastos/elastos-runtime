@@ -168,6 +168,24 @@ impl<'a> PreparedPoolMint<'a> {
         })
     }
 
+    /// Give Creator the recovery action for an encrypted package this Home
+    /// still holds. A more specific holder or custody refusal takes precedence.
+    pub(crate) fn saved_placement_error(error: anyhow::Error) -> anyhow::Error {
+        use elastos_protected_content_runtime::RuntimeMintCoordinatorError;
+        if error.is::<RuntimeCustodyAttemptConflict>() {
+            return error;
+        }
+        let reason = match error.downcast_ref::<RuntimeMintCoordinatorError>() {
+            Some(
+                RuntimeMintCoordinatorError::Conflict
+                | RuntimeMintCoordinatorError::OperationAuthority,
+            ) => RuntimeCustodyAttemptConflictReason::AuthorityChanged,
+            _ => RuntimeCustodyAttemptConflictReason::CustodySaved,
+        };
+        tracing::warn!(%error, "saved mint could not complete ciphertext placement");
+        RuntimeCustodyAttemptConflict::error(reason)
+    }
+
     pub(crate) fn retain_pending(&mut self, pair: RuntimeMintHandoffPair) -> anyhow::Result<()> {
         anyhow::ensure!(
             pair.tickets().iter().all(|ticket| {
