@@ -712,10 +712,7 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
                 .await?;
         }
         coordinator = coordinator.with_pool_provisioning(mint.provisioning());
-        if mint
-            .deferred_deadline(&mint_draft, crate::auth::now_ts())
-            .is_some()
-        {
+        if mint.deferred_deadline(crate::auth::now_ts()).is_some() {
             protected.retain_staging(data_dir, mint_intent.request_id(), &mint_draft)?;
         }
     }

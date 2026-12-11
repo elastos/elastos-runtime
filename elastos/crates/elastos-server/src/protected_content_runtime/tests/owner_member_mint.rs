@@ -672,7 +672,7 @@ fn local_only_three_node_composition_stays_on_local_path() {
 #[cfg(unix)]
 #[tokio::test]
 async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_creator_is_offline() {
-    owner_member_mint_fixture(OwnerPoolScenario::AllOnline).await;
+    isolated_owner_member_mint_fixture(OwnerPoolScenario::AllOnline).await;
 }
 
 #[cfg(unix)]
@@ -831,12 +831,10 @@ async fn owner_member_mint_fixture(scenario: OwnerPoolScenario) {
     if initially_offline {
         owner_routes.remove(&member_c_did);
     }
-    if needs_handoff {
-        std::env::set_var(
-            crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV,
-            crate::custody_pool_descriptor::owner_pool_address(&owner_dir).unwrap(),
-        );
-    }
+    std::env::set_var(
+        crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV,
+        crate::custody_pool_descriptor::owner_pool_address(&owner_dir).unwrap(),
+    );
     owner_reg
         .set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
             disconnect: None,
@@ -1104,13 +1102,18 @@ async fn owner_member_mint_fixture(scenario: OwnerPoolScenario) {
             original_receipts.iter().collect::<Vec<_>>()
         );
     }
+    let local_copy = crate::custody_consent::member_copy(&owner_dir, &facts.content_cid)
+        .unwrap()
+        .expect("enrolled owner must have its own charged custody duty");
+    assert!(local_copy.borrowed && local_copy.prelisting);
+    assert_eq!(local_copy.pool_fingerprint, pool_fp);
+    assert_eq!(local_copy.owner_did, owner_did);
+    assert!(local_copy.bytes >= plaintext.len() as u64);
+    assert_eq!(
+        crate::carrier::local_cid_pinned(&owner_reg, &facts.content_cid).await,
+        Some(true)
+    );
     if needs_handoff {
-        let local_copy = crate::custody_consent::member_copy(&owner_dir, &facts.content_cid)
-            .unwrap()
-            .expect("enrolled owner must have its own charged custody duty");
-        assert!(local_copy.borrowed && local_copy.prelisting);
-        assert_eq!(local_copy.pool_fingerprint, pool_fp);
-        assert!(local_copy.bytes >= plaintext.len() as u64);
         let evidence = persisted
             .quorum_evidence()
             .expect("journal has two holder receipts");
@@ -1143,6 +1146,11 @@ async fn owner_member_mint_fixture(scenario: OwnerPoolScenario) {
         assert_eq!(remote_copy.bytes, local_copy.bytes);
         return;
     }
+    assert!(persisted.quorum_evidence().is_none());
+    assert_eq!(
+        crate::carrier::mint_handoff_storage_bytes(&owner_dir).unwrap(),
+        0
+    );
     for (dir, did, npk, secret, _, content) in &member_fixtures {
         let copy = crate::custody_consent::member_copy(dir, &facts.content_cid)
             .unwrap()

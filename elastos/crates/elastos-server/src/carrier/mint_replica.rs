@@ -71,6 +71,7 @@ impl MintReplicaScope {
         cid: &str,
         descriptor: &SignedPoolDescriptorAnyV1,
         share: &SignedPoolMintShareAnyV1,
+        require_enrolled_owner_copy: bool,
         handoffs: &[SignedPoolMintHandoffV1],
     ) -> Result<Self> {
         validate_content_cid(cid).map_err(anyhow::Error::msg)?;
@@ -112,7 +113,10 @@ impl MintReplicaScope {
                 routes.insert(member),
                 "custody members must have distinct Home routes"
             );
-            if handoff.is_none() && (!signed_for_holders.is_empty() || member == did) {
+            if handoff.is_none()
+                && (!signed_for_holders.is_empty()
+                    || (member == did && !require_enrolled_owner_copy))
+            {
                 continue;
             }
             let payload = serde_json::to_value(Payload {
@@ -762,6 +766,7 @@ mod tests {
             cid,
             &descriptor,
             &current_share,
+            true,
             &[first, second],
         )
         .unwrap();
@@ -871,7 +876,8 @@ mod tests {
             .to_vec();
         let share = SignedPoolMintShareV2::new(body, signature).unwrap().into();
         let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
-        let scope = MintReplicaScope::open(home.path(), cid, &descriptor, &share, &[]).unwrap();
+        let scope =
+            MintReplicaScope::open(home.path(), cid, &descriptor, &share, false, &[]).unwrap();
         let targets = scope.placement_targets();
         assert_eq!(targets.len(), 3);
         let member = targets[0].clone();
@@ -887,8 +893,27 @@ mod tests {
         assert!(verify_grant(&grant, &targets[1], &member, cid, now).is_err());
         assert!(verify_grant(&grant, &sender, &member, "another", now).is_err());
         assert!(verify_grant(&grant, &sender, &member, cid, now + WINDOW_SECS + 1).is_err());
+        let enrolled = pool_descriptor_routed(&epoch, 1, now, POOL_AUTHORITY_SEED, &|seed| {
+            if seed == 1 {
+                sender.clone()
+            } else {
+                elastos_identity::encode_signing_key_did(&signing_key(seed))
+            }
+        })
+        .into();
+        let custom =
+            MintReplicaScope::open(home.path(), cid, &enrolled, &share, false, &[]).unwrap();
+        assert!(custom.0.local_grant.is_none());
+        let wci = MintReplicaScope::open(home.path(), cid, &enrolled, &share, true, &[]).unwrap();
+        assert_eq!(custom.placement_targets(), wci.placement_targets());
+        let (owner, grant_to_owner) = wci.0.local_grant.as_ref().unwrap();
+        assert_eq!(owner, &sender);
+        assert!(verify_grant(grant_to_owner, &sender, &sender, cid, now)
+            .unwrap()
+            .handoff
+            .is_none());
         let other_scope =
-            MintReplicaScope::open(home.path(), cid, &descriptor, &share, &[]).unwrap();
+            MintReplicaScope::open(home.path(), cid, &descriptor, &share, false, &[]).unwrap();
         let other_grant = &other_scope.0.proofs[0];
         assert_ne!(&grant, other_grant);
         let mut reply =

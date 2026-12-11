@@ -113,7 +113,7 @@ impl<'a> PreparedPoolMint<'a> {
         Ok(())
     }
 
-    pub(crate) fn deferred_deadline(&self, draft: &RuntimeMintDraft, now: u64) -> Option<u64> {
+    pub(crate) fn deferred_deadline(&self, now: u64) -> Option<u64> {
         let signed = self.dispatch_descriptor();
         if !matches!(signed, SignedPoolDescriptorAnyV1::V3(_)) || self.statement.origin().is_none()
         {
@@ -129,7 +129,7 @@ impl<'a> PreparedPoolMint<'a> {
         let descriptor = signed.verify(now).ok()?;
         descriptor.admits_new_release().ok()?;
         let epoch = descriptor
-            .epoch_for_provisioning(draft.key_envelope(), now)
+            .epoch_for_provisioning(self.statement.key_envelope(), now)
             .ok()?;
         let term_end = epoch
             .signed_pool()
@@ -245,7 +245,7 @@ pub(crate) async fn provision_prepared_pool_mint(
 ) -> anyhow::Result<()> {
     let deadline = replicas
         .as_ref()
-        .and_then(|source| source.deferred_deadline(draft, now));
+        .and_then(|source| source.deferred_deadline(now));
     let outcome = if let Some(deadline) = deadline {
         match coordinator
             .provision_deferred_pool(draft, envelope, now, deadline)

@@ -267,6 +267,7 @@ pub(super) async fn publish_protected_mint_directory(
         &cid,
         source.dispatch_descriptor(),
         &source.statement,
+        source.deferred_deadline(crate::auth::now_ts()).is_some(),
         source
             .pending
             .as_ref()
