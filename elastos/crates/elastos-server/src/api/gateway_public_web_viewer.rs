@@ -280,6 +280,9 @@ pub struct CustodyOpenResult {
     pub expires_at: u64,
     pub content_kind: String,
     pub part_count: u32,
+    /// The pool session's read-ahead window, from the descriptor the open
+    /// verified; the pool enforces it, the viewer paces by it.
+    pub read_ahead_segments: u16,
     pub content: ViewerContentDescription,
 }
 
@@ -983,6 +986,7 @@ struct CustodyOpenResponse {
     codecs: Option<String>,
     total_bytes: Option<u64>,
     renditions: Vec<ViewerRendition>,
+    read_ahead_segments: u16,
 }
 
 #[derive(Default, Deserialize)]
@@ -1371,6 +1375,7 @@ async fn custody_open(
             codecs: content.codecs,
             total_bytes: content.total_bytes,
             renditions: content.renditions,
+            read_ahead_segments: opened.read_ahead_segments,
         })
     }
     .await;
@@ -2083,6 +2088,7 @@ pub(in crate::api) mod tests {
                 expires_at: pending.expires_at,
                 content_kind: "media".to_string(),
                 part_count: 4,
+                read_ahead_segments: 4,
                 content: ViewerContentDescription {
                     mime_type: "video/mp4".to_string(),
                     codecs: None,
@@ -3070,6 +3076,8 @@ pub(in crate::api) mod tests {
         assert_eq!(opened["content_kind"], json!("media"));
         assert_eq!(opened["part_count"], json!(4));
         assert_eq!(opened["mime_type"], json!("video/mp4"));
+        // The pool session's own read-ahead window, as the open verified it.
+        assert_eq!(opened["read_ahead_segments"], json!(4));
         // Null and empty values are still sent: the browser requires every key.
         let keys = opened.as_object().unwrap();
         for key in ["codecs", "total_bytes", "renditions"] {

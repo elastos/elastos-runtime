@@ -590,6 +590,7 @@ impl GatewayPublicWebViewerBackend {
             expires_at: opened.expires_at,
             content_kind: content_kind.to_string(),
             part_count,
+            read_ahead_segments: opened.read_ahead_segments,
             content,
         })
     }
