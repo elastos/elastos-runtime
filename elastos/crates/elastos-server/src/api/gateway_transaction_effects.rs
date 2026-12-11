@@ -18,8 +18,7 @@ mod store;
 mod store_validation;
 
 use reconcile::{
-    map_approval_closed_message, read_mined_external_transaction_receipt,
-    reconcile_transaction_effect,
+    map_approval_closed_message, reconcile_transaction_effect, refresh_external_chain_observation,
 };
 #[cfg(test)]
 use store::TRANSACTION_EFFECT_STORE_SCHEMA;
@@ -1207,18 +1206,7 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
     if store.effects[effect_index].legacy_protected_content_acknowledgement() {
         reconcile_transaction_effect(state, &mut store, effect_index, true).await?;
     }
-    let effect = &mut store.effects[effect_index];
-    if effect.allows_external_fee_recovery()
-        && !effect.has_fee_replacement()
-        && effect
-            .receipt
-            .as_ref()
-            .is_some_and(|answer| answer.get("receipt").is_none_or(Value::is_null))
-    {
-        if let Some(receipt) = read_mined_external_transaction_receipt(state, effect).await {
-            effect.receipt = Some(receipt);
-        }
-    }
+    refresh_external_chain_observation(state, &mut store.effects[effect_index]).await?;
 
     if !store.effects[effect_index].projection_completed
         || !store.effects[effect_index].completion_audit_completed

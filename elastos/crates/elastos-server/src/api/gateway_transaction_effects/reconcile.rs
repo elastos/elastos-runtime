@@ -94,40 +94,88 @@ async fn check_managed_nonce_spent(
         && answer.get("spent").and_then(Value::as_bool) == Some(true)
 }
 
-pub(super) async fn read_mined_external_transaction_receipt(
+/// Keep the transaction's sender evidence when a mined receipt becomes available.
+pub(super) async fn refresh_external_chain_observation(
     state: &GatewayState,
-    effect: &super::store::RuntimeTransactionEffect,
-) -> Option<Value> {
-    let hash = effect.required_wallet_hash().ok()?;
-    let receipt = transaction_chain_data(
-        state,
-        &effect.authority,
-        json!({ "op": "receipt", "network": effect.network, "hash": hash }),
-    )
-    .await
-    .ok()?;
+    effect: &mut super::store::RuntimeTransactionEffect,
+) -> Result<(), (StatusCode, String)> {
+    if !effect.allows_external_fee_recovery() || effect.has_fee_replacement() {
+        return Ok(());
+    }
+    let Some(stored) = effect.receipt.as_ref() else {
+        return Ok(());
+    };
+    let hash = effect
+        .required_wallet_hash()
+        .map_err(super::store::internal_error)?;
+    let (field, value) = if stored["transaction"].is_object() && stored["receipt"].is_null() {
+        let Ok(answer) = transaction_chain_data(
+            state,
+            &effect.authority,
+            json!({ "op": "receipt", "network": effect.network, "hash": hash }),
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        if !managed_receipt_looks_mined(&answer, hash)
+            || super::store::validate_chain_result(
+                &answer,
+                &effect.network,
+                hash,
+                false,
+                effect.external_originating_address(),
+            )
+            .is_err()
+        {
+            return Ok(());
+        }
+        ("receipt", answer["receipt"].clone())
+    } else if stored["transaction"].is_null()
+        && !effect.projection_completed
+        && managed_receipt_looks_mined(stored, hash)
+    {
+        // Older Homes could save just the mined receipt before Wallet received the transaction.
+        let answer = transaction_chain_data(
+            state,
+            &effect.authority,
+            json!({ "op": "transaction", "network": effect.network, "hash": hash }),
+        )
+        .await?;
+        super::store::validate_chain_result(
+            &answer,
+            &effect.network,
+            hash,
+            false,
+            effect.external_originating_address(),
+        )
+        .map_err(bad_gateway_error)?;
+        if !answer
+            .pointer("/transaction/hash")
+            .and_then(Value::as_str)
+            .is_some_and(|observed| observed.eq_ignore_ascii_case(hash))
+        {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Chain has not confirmed the original external wallet transaction".to_string(),
+            ));
+        }
+        ("transaction", answer["transaction"].clone())
+    } else {
+        return Ok(());
+    };
+    let mut combined = stored.clone();
+    combined[field] = value;
     super::store::validate_chain_result(
-        &receipt,
+        &combined,
         &effect.network,
         hash,
         false,
         effect.external_originating_address(),
     )
-    .ok()?;
-    let status = receipt.pointer("/receipt/status").and_then(Value::as_str)?;
-    if !receipt
-        .pointer("/receipt/transactionHash")
-        .and_then(Value::as_str)
-        .is_some_and(|observed| observed.eq_ignore_ascii_case(hash))
-        || !matches!(status, "0x0" | "0x1")
-        || receipt
-            .pointer("/receipt/blockNumber")
-            .and_then(Value::as_str)
-            .is_none()
-    {
-        return None;
-    }
-    Some(receipt)
+    .map_err(bad_gateway_error)?;
+    effect.receipt = Some(combined);
+    Ok(())
 }
 
 pub(super) fn managed_receipt_looks_mined(result: &Value, expected_hash: &str) -> bool {

@@ -2035,14 +2035,12 @@ mod approved_request_resume_tests {
                     }
                 }
                 "receipt" => Ok(json!({
-                    "schema": "elastos.chain.receipt/v1",
-                    "network": "esc-mainnet",
+                    "network": request["network"],
                     "hash": self.expected_hash,
                     "receipt": self.receipt_answer.lock().await.clone(),
                 })),
                 "transaction" => Ok(json!({
-                    "schema": "elastos.chain.transaction/v1",
-                    "network": "esc-mainnet",
+                    "network": request["network"],
                     "hash": self.expected_hash,
                     "transaction": self.tx_answer.lock().await.clone(),
                 })),
@@ -2062,6 +2060,117 @@ mod approved_request_resume_tests {
             };
             result.map(|data| json!({ "status": "ok", "data": data }))
         }
+    }
+
+    #[tokio::test]
+    async fn original_external_mined_receipt_keeps_sender_across_wallet_projection_and_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let principal = "principal:test";
+        let authority =
+            test_authority(principal, "session:test", CREATOR_CAPSULE_ID, "launch:test");
+        let (_, mut effect, _, hash) = exact_resume_fixture(&authority);
+        effect.request_binding["metadata"]["product_operation"] =
+            json!("protected_content_creator_mint");
+        effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ExternalConnector {
+            connector_id: "external-wallet".into(),
+            originating_address: effect.address.clone(),
+        });
+        effect.wallet_transaction_hash = Some(hash.clone());
+        effect.requested_audit_completed = true;
+        effect.completion_audit_completed = true;
+
+        let transaction = json!({
+            "hash": hash, "from": effect.address, "to": effect.intent["to"],
+            "value": effect.intent["value"], "input": effect.intent["data"],
+        });
+        let receipt = json!({ "transactionHash": hash, "blockNumber": "0x21", "status": "0x1" });
+        let chain = Arc::new(MockReconcileChainProvider {
+            expected_hash: hash.clone(),
+            broadcast_results: Mutex::new(vec![]),
+            receipt_answer: Mutex::new(receipt.clone()),
+            tx_answer: Mutex::new(transaction.clone()),
+            nonce_spent: Mutex::new(false),
+            broadcast_calls: AtomicUsize::new(0),
+        });
+        let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider("chain", chain.clone())
+            .await
+            .unwrap();
+        registry
+            .register_sub_provider("wallet", wallet.clone())
+            .await
+            .unwrap();
+        let state = test_gateway_state(root.path(), Some(registry));
+
+        // Both the fresh transaction and an older receipt-only record reach the same Wallet outcome.
+        for (initial_state, observation) in [
+            (
+                TransactionEffectState::ReceiptConfirmed,
+                json!({ "network": effect.network, "hash": hash, "transaction": transaction }),
+            ),
+            (
+                TransactionEffectState::CompletionPending,
+                json!({ "network": effect.network, "hash": hash, "receipt": receipt }),
+            ),
+        ] {
+            let mut store = RuntimeTransactionEffectStore::empty(principal);
+            let mut attempt = effect.clone();
+            attempt.state = initial_state;
+            attempt.receipt = Some(observation);
+            store.effects.push(attempt);
+            let mut resumed: RuntimeTransactionEffectStore =
+                serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+            resumed.validate(principal).unwrap();
+
+            refresh_external_chain_observation(&state, &mut resumed.effects[0])
+                .await
+                .unwrap();
+            finish_transaction_completion(&state, &authority, &mut resumed, 0).await;
+            assert_eq!(resumed.effects[0].state, TransactionEffectState::Complete);
+            let calls = wallet.requests.lock().await;
+            let request: WalletProviderRequestV2 =
+                serde_json::from_value(calls.last().unwrap()["request"].clone()).unwrap();
+            let WalletProviderOperationV2::AttachValidatedChainOutcome { outcome } =
+                request.operation
+            else {
+                panic!("expected Wallet chain outcome")
+            };
+            assert_eq!(outcome.transaction_hash, hash);
+            assert_eq!(outcome.chain_observation["transaction"], transaction);
+            assert_eq!(outcome.chain_observation["receipt"], receipt);
+            drop(calls);
+
+            let mut reloaded: RuntimeTransactionEffectStore =
+                serde_json::from_slice(&serde_json::to_vec(&resumed).unwrap()).unwrap();
+            reloaded.validate(principal).unwrap();
+            let calls_before = wallet.attach_calls.load(Ordering::SeqCst);
+            refresh_external_chain_observation(&state, &mut reloaded.effects[0])
+                .await
+                .unwrap();
+            finish_transaction_completion(&state, &authority, &mut reloaded, 0).await;
+            assert_eq!(reloaded.effects[0].state, TransactionEffectState::Complete);
+            assert_eq!(wallet.attach_calls.load(Ordering::SeqCst), calls_before);
+        }
+        effect.receipt =
+            Some(json!({ "network": effect.network, "hash": hash, "receipt": receipt }));
+        let stored = effect.receipt.clone();
+        for (field, other) in [
+            ("from", json!("0x3333333333333333333333333333333333333333")),
+            ("hash", json!(format!("0x{}", "3".repeat(64)))),
+        ] {
+            let mut mismatch = transaction.clone();
+            mismatch[field] = other;
+            *chain.tx_answer.lock().await = mismatch;
+            let err = refresh_external_chain_observation(&state, &mut effect)
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+            assert_eq!(effect.receipt, stored);
+        }
+        assert_eq!(chain.broadcast_calls.load(Ordering::SeqCst), 0);
+        assert!(!state.data_dir.exists());
     }
 
     #[tokio::test]
