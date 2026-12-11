@@ -504,7 +504,7 @@ async fn member_drops_after_all_shares_before_copy_and_resumes_same_mint() {
     let resumed = [1, 2, 3].map(|i| FakePoolNode::new(i, i == 3));
     let result = coordinator_with(RuntimeMintJournal::new(&root), inputs(&draft, &resumed))
         .with_pool_provisioning(pool)
-        .provision_deferred_pool(&draft, &envelope, NOW + 120, NOW + 600)
+        .recheck_pool_after_copy_failure(&draft, &envelope, NOW + 120, NOW + 600)
         .await
         .unwrap();
     let RuntimeMintDeferredPoolOutcome::HandoffPending { pair } = result else {

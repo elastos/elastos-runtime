@@ -186,6 +186,26 @@ impl<'a> PreparedPoolMint<'a> {
         RuntimeCustodyAttemptConflict::error(reason)
     }
 
+    pub(crate) async fn recheck_after_copy_failure(
+        &mut self,
+        coordinator: &RuntimeMintCoordinator<'_>,
+        draft: &RuntimeMintDraft,
+        envelope: &CustodyEnvelopeV1,
+        now: u64,
+    ) -> anyhow::Result<bool> {
+        let Some(deadline) = self.deferred_deadline(draft, now) else {
+            return Ok(false);
+        };
+        let result = coordinator
+            .recheck_pool_after_copy_failure(draft, envelope, now, deadline)
+            .await?;
+        if let RuntimeMintDeferredPoolOutcome::HandoffPending { pair } = result {
+            self.retain_pending(*pair)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(crate) fn retain_pending(&mut self, pair: RuntimeMintHandoffPair) -> anyhow::Result<()> {
         anyhow::ensure!(
             pair.tickets().iter().all(|ticket| {

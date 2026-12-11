@@ -481,7 +481,7 @@ impl<'a> RuntimeMintCoordinator<'a> {
         now_unix_seconds: u64,
     ) -> Result<RuntimeMintCoordinatorOutcome, RuntimeMintCoordinatorError> {
         match self
-            .provision_inner(draft, envelope, now_unix_seconds, None)
+            .provision_inner(draft, envelope, now_unix_seconds, None, false)
             .await?
         {
             RuntimeMintDeferredPoolOutcome::Strict(outcome) => Ok(outcome),
@@ -500,6 +500,43 @@ impl<'a> RuntimeMintCoordinator<'a> {
         now_unix_seconds: u64,
         policy_expires_at: u64,
     ) -> Result<RuntimeMintDeferredPoolOutcome, RuntimeMintCoordinatorError> {
+        self.validate_deferred_pool(draft, now_unix_seconds, policy_expires_at)?;
+        self.provision_inner(
+            draft,
+            envelope,
+            now_unix_seconds,
+            Some(policy_expires_at),
+            false,
+        )
+        .await
+    }
+
+    /// After verified placement fails, recheck the already-receipted operations
+    /// to identify a missing member before issuing any copy-recovery tickets.
+    pub async fn recheck_pool_after_copy_failure(
+        &self,
+        draft: &RuntimeMintDraft,
+        envelope: &CustodyEnvelopeV1,
+        now_unix_seconds: u64,
+        policy_expires_at: u64,
+    ) -> Result<RuntimeMintDeferredPoolOutcome, RuntimeMintCoordinatorError> {
+        self.validate_deferred_pool(draft, now_unix_seconds, policy_expires_at)?;
+        self.provision_inner(
+            draft,
+            envelope,
+            now_unix_seconds,
+            Some(policy_expires_at),
+            true,
+        )
+        .await
+    }
+
+    fn validate_deferred_pool(
+        &self,
+        draft: &RuntimeMintDraft,
+        now_unix_seconds: u64,
+        policy_expires_at: u64,
+    ) -> Result<(), RuntimeMintCoordinatorError> {
         let pool = self
             .pool
             .as_ref()
@@ -522,8 +559,7 @@ impl<'a> RuntimeMintCoordinator<'a> {
         if policy_expires_at <= now {
             return Err(RuntimeMintCoordinatorError::OperationAuthority);
         }
-        self.provision_inner(draft, envelope, now_unix_seconds, Some(policy_expires_at))
-            .await
+        Ok(())
     }
 
     async fn provision_inner(
@@ -532,6 +568,7 @@ impl<'a> RuntimeMintCoordinator<'a> {
         envelope: &CustodyEnvelopeV1,
         now_unix_seconds: u64,
         deferred_policy_expiry: Option<u64>,
+        recheck_placement: bool,
     ) -> Result<RuntimeMintDeferredPoolOutcome, RuntimeMintCoordinatorError> {
         self.require_selected_match_draft(draft)?;
         if let Some(pool) = &self.pool {
@@ -547,7 +584,7 @@ impl<'a> RuntimeMintCoordinator<'a> {
         let resume_pool = deferred_policy_expiry.is_some();
         let persisted = match self.journal.load(draft.mint_id()) {
             Ok(existing) => existing,
-            Err(RuntimeMintJournalError::NotFound) => {
+            Err(RuntimeMintJournalError::NotFound) if !recheck_placement => {
                 validate_pq_hybrid_envelope(draft, envelope)?;
                 self.journal.persist_bound(draft)?
             }
@@ -559,7 +596,9 @@ impl<'a> RuntimeMintCoordinator<'a> {
         // A member may go offline after it accepted its share and before it
         // copied the ciphertext. A saved WCI attempt can recheck the same
         // provisioning operations while content placement is still open.
-        let recheck_placement = resume_pool && persisted.awaiting_full_pool_placement();
+        if recheck_placement && !persisted.awaiting_full_pool_placement() {
+            return Err(RuntimeMintCoordinatorError::Conflict);
+        }
         if !recheck_placement {
             if let Some(outcome) = self.outcome_from_persisted(&persisted, resume_pool)? {
                 return Ok(RuntimeMintDeferredPoolOutcome::Strict(outcome));

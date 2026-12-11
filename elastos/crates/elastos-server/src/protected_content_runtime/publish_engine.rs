@@ -784,17 +784,16 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
             };
             // A member can leave after accepting its share. Recheck those same
             // operations once, while the encrypted package is still available.
-            super::library_publish::provision_prepared_pool_mint(
-                &coordinator,
-                &mint_draft,
-                protected.envelope(),
-                Some(mint),
-                true,
-                crate::auth::now_ts(),
-            )
-            .await
-            .map_err(PreparedPoolMint::saved_placement_error)?;
-            if mint.pending.is_none() {
+            if !mint
+                .recheck_after_copy_failure(
+                    &coordinator,
+                    &mint_draft,
+                    protected.envelope(),
+                    crate::auth::now_ts(),
+                )
+                .await
+                .map_err(PreparedPoolMint::saved_placement_error)?
+            {
                 return Err(PreparedPoolMint::saved_placement_error(error));
             }
             verify(Some(mint))
