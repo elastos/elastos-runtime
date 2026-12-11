@@ -168,11 +168,11 @@ fn quorum_refuses_duplicate_missing_identity_scope_and_content_mismatches() {
             .custody_ready_for_publish());
     }
     assert!(RuntimeMintVerifiedQuorumEvidence::new(
-        proof.missing_recipient,
-        proof.provisioning_id,
-        proof.record_identity,
-        proof.content_receipt_digest,
-        [proof.copies[0].clone(), proof.copies[0].clone()]
+        proof.missing_recipient(),
+        proof.provisioning_id(),
+        proof.record_identity(),
+        proof.content_receipt_digest(),
+        [proof.copies()[0].clone(), proof.copies()[0].clone()]
     )
     .is_err());
 }

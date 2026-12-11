@@ -11,6 +11,7 @@ mod coordinator;
 mod journal;
 mod mint;
 mod mint_journal;
+mod mint_quorum;
 mod open;
 mod policy_seal;
 mod pool_client;
