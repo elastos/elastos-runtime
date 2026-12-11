@@ -147,8 +147,11 @@ def run(args):
     baseline = provenance()
     for role in ROLES:
         assert not (data(role) / 'protected-content').exists(), 'Use a freshly staged six-Home set'
+    journeys = {'video': args.video}
+    if not args.video_only:
+        journeys['document'] = args.pdf
     report = dict(candidate_sha=args.sha, candidate_tree=receipt['tree'], scenario=args.scenario,
-                  provenance=baseline, passed=False, checks={})
+                  journeys=list(journeys), provenance=baseline, passed=False, checks={})
     # The private purchase driver consumes disposable addresses and the listing
     # binding. Only selected public proof fields enter the portable receipt.
     handoff = EVIDENCE / 'candidate-journey.json'
@@ -246,7 +249,7 @@ def run(args):
                                              '--data-dir', data(creator)])
             key = bytes.fromhex(re.search(r'0x([0-9a-f]{64})', issuer).group(1))
             assets = {}
-            for kind, file in (('video', args.video), ('document', args.pdf)):
+            for kind, file in journeys.items():
                 active(homes.gateways, pair)
                 title = file.stem
                 journal = data(creator) / 'protected-content/runtime-mint'
@@ -392,10 +395,11 @@ def run(args):
                        reads=fresh['successful_reads'], presented_frames=fresh['presented_frames'],
                        open_requested_at=fresh['open_requested_at'], first_read_requested_at=fresh['first_read_requested_at']))
             call('closeViewer', 'buyer')
-            pdf = open_item('document')
-            assert pdf['verified_document_bytes'] > 0 and pdf['page1']['raster_sha256'] != pdf['page2']['raster_sha256']
-            checkpoint('fresh_buyer_reader', dict(verified_bytes=pdf['verified_document_bytes'],
-                       page_hashes=[pdf[key]['raster_sha256'] for key in ('page1', 'page2')]))
+            if 'document' in assets:
+                pdf = open_item('document')
+                assert pdf['verified_document_bytes'] > 0 and pdf['page1']['raster_sha256'] != pdf['page2']['raster_sha256']
+                checkpoint('fresh_buyer_reader', dict(verified_bytes=pdf['verified_document_bytes'],
+                           page_hashes=[pdf[key]['raster_sha256'] for key in ('page1', 'page2')]))
             video = assets['video']
             denied = call('directOwnViewer', 'nonbuyer', mint=video['mint'], link=video['link'], already_imported=True)
             assert denied['entitlement_refused'] and denied['decoded_frames'] == 0
@@ -427,6 +431,8 @@ def main():
                         default='separate-outage', help='Use a new six-Home staging root for each run')
     parser.add_argument('--sha', required=True, help='Full staged candidate commit')
     parser.add_argument('--video', type=Path, required=True)
+    parser.add_argument('--video-only', action='store_true',
+                        help='Run one video journey including the custody and refusal checks. The default also tests PDF.')
     parser.add_argument('--pdf', type=Path, required=True)
     args = parser.parse_args()
     if not __debug__:
