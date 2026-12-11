@@ -2793,6 +2793,7 @@ mod plan_b_non_holder {
             include_str!("../protected_content_runtime/library_publish.rs"),
             include_str!("../protected_content_runtime/listing.rs"),
             include_str!("../protected_content_runtime/viewer.rs"),
+            include_str!("../protected_content_runtime/viewer_wallet.rs"),
         );
         let rebuild = &source[source
             .find("async fn rebuild_runtime_portable_content(")
@@ -2814,6 +2815,7 @@ mod plan_b_non_holder {
             include_str!("../protected_content_runtime/library_publish.rs"),
             include_str!("../protected_content_runtime/listing.rs"),
             include_str!("../protected_content_runtime/viewer.rs"),
+            include_str!("../protected_content_runtime/viewer_wallet.rs"),
         );
         let body = |name: &str| {
             let start = source

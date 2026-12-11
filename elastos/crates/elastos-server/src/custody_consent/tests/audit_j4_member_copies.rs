@@ -436,6 +436,7 @@ fn audit_a2_f1_members_are_asked_again_after_the_mint() {
         include_str!("../../protected_content_runtime/library_publish.rs"),
         include_str!("../../protected_content_runtime/listing.rs"),
         include_str!("../../protected_content_runtime/viewer.rs"),
+        include_str!("../../protected_content_runtime/viewer_wallet.rs"),
     );
     const PROXY: &str = concat!(
         include_str!("../../api/gateway_provider_proxy.rs"),

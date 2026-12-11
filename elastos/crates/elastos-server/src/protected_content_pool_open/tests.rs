@@ -47,6 +47,7 @@ const RUNTIME_SOURCE: &str = concat!(
     include_str!("../protected_content_runtime/library_publish.rs"),
     include_str!("../protected_content_runtime/listing.rs"),
     include_str!("../protected_content_runtime/viewer.rs"),
+    include_str!("../protected_content_runtime/viewer_wallet.rs"),
 );
 const SERVER_INFRA_SOURCE: &str = include_str!("../server_infra.rs");
 const LIBRARY_SOURCE: &str = include_str!("../library.rs");
