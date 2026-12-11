@@ -443,9 +443,9 @@ const RUNTIME_CUSTODY_VIEWER_SCHEMA_V2: &str = "elastos.library.runtime-custody-
 /// First bytes of the staged Merkle leaves of one v2 viewer session.
 const RUNTIME_VIEWER_LEAVES_MAGIC: &[u8; 8] = b"epc-lv01";
 
-const MAX_RUNTIME_VIEWER_RECONCILE_MINT_DIRS: usize = 256;
+pub(super) const MAX_RUNTIME_VIEWER_RECONCILE_MINT_DIRS: usize = 256;
 
-const MAX_RUNTIME_VIEWER_RECONCILE_RECORDS: usize = 1024;
+pub(super) const MAX_RUNTIME_VIEWER_RECONCILE_RECORDS: usize = 1024;
 
 const MAX_RUNTIME_VIEWER_RECORD_BYTES: u64 = 64 * 1024;
 
@@ -940,6 +940,12 @@ impl RuntimeCustodyPendingRelease {
         )
         .map_err(release_unavailable!())
     }
+
+    pub(super) fn pool_sessions(
+        &self,
+    ) -> Option<&crate::protected_content_pool_open::PoolPendingSessions> {
+        self.pool.as_ref()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -954,14 +960,14 @@ pub(super) enum RuntimeCustodyViewerLifecycleStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RuntimeCustodyOpenPendingCloseResult {
+pub(super) enum RuntimeCustodyOpenPendingCloseResult {
     Closed,
     AlreadyAbsent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RuntimeCustodyOpenPendingCancelResult {
+pub(super) enum RuntimeCustodyOpenPendingCancelResult {
     Cancelled,
     AlreadyAbsent,
 }
@@ -1063,12 +1069,20 @@ impl RuntimeCustodyViewerRecord {
     }
 
     /// Whether this viewer reads through the pool (Plan B T4.4).
-    fn is_pool(&self) -> bool {
+    pub(super) fn is_pool(&self) -> bool {
         self.pool.is_some()
             || self
                 .pending_release
                 .as_ref()
                 .is_some_and(|pending| pending.pool.is_some())
+    }
+
+    pub(super) fn profile_did(&self) -> &str {
+        &self.profile_did
+    }
+
+    pub(super) fn has_partial_cleanup(&self) -> bool {
+        self.pending_close_result.is_some() || self.pending_cancel_result.is_some()
     }
 
     fn validates_authority_identity(
@@ -1097,7 +1111,7 @@ impl RuntimeCustodyViewerRecord {
             == hex::encode(runtime_session_binding.digest().as_bytes())
     }
 
-    fn audit_request_id(&self) -> anyhow::Result<Digest32> {
+    pub(super) fn audit_request_id(&self) -> anyhow::Result<Digest32> {
         Ok(Digest32::new(
             decode_hex_bytes(&self.audit_request_id)
                 .map_err(|_| anyhow::anyhow!("Runtime custody viewer session is unavailable"))?
@@ -1106,7 +1120,7 @@ impl RuntimeCustodyViewerRecord {
         ))
     }
 
-    fn viewer_session_handle_bytes(
+    pub(super) fn viewer_session_handle_bytes(
         &self,
     ) -> anyhow::Result<[u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1]> {
         decode_hex_bytes(&self.viewer_session_handle)
@@ -1115,7 +1129,7 @@ impl RuntimeCustodyViewerRecord {
             .map_err(|_| anyhow::anyhow!("Runtime custody viewer session is unavailable"))
     }
 
-    fn to_runtime_viewer_session(
+    pub(super) fn to_runtime_viewer_session(
         &self,
         encrypted_content: &EncryptedContentIdentityV1,
     ) -> anyhow::Result<RuntimeViewerSession> {
@@ -1265,15 +1279,17 @@ impl RuntimeCustodyViewerRecord {
         Ok(())
     }
 
-    fn open_pending_close_result(&self) -> Option<RuntimeCustodyOpenPendingCloseResult> {
+    pub(super) fn open_pending_close_result(&self) -> Option<RuntimeCustodyOpenPendingCloseResult> {
         self.pending_close_result
     }
 
-    fn open_pending_cancel_result(&self) -> Option<RuntimeCustodyOpenPendingCancelResult> {
+    pub(super) fn open_pending_cancel_result(
+        &self,
+    ) -> Option<RuntimeCustodyOpenPendingCancelResult> {
         self.pending_cancel_result
     }
 
-    fn mark_open_pending_close_result(
+    pub(super) fn mark_open_pending_close_result(
         &mut self,
         result: RuntimeViewerSessionCloseResult,
         now: u64,
@@ -1287,7 +1303,7 @@ impl RuntimeCustodyViewerRecord {
         self.updated_at = now;
     }
 
-    fn mark_open_pending_cancel_result(
+    pub(super) fn mark_open_pending_cancel_result(
         &mut self,
         result: RuntimePreparedRecipientCancelResult,
         now: u64,
@@ -1316,7 +1332,7 @@ impl RuntimeCustodyViewerRecord {
     /// never outlives the session that verified it. Absent is the normal case
     /// for a media session and for one whose staging failed, so a missing file
     /// is not an error.
-    fn release_staged_object(data_dir: &Path, principal_id: &str, mint_id: Digest32) {
+    pub(super) fn release_staged_object(data_dir: &Path, principal_id: &str, mint_id: Digest32) {
         let path = runtime_viewer_object_path(data_dir, principal_id, mint_id);
         match fs::remove_file(&path) {
             Ok(()) => tracing::debug!("runtime custody cleanup: staged object released"),
@@ -1668,11 +1684,13 @@ pub(crate) async fn open_runtime_custody_viewer(
             return Err(runtime_custody_open_denied());
         }
         let viewer_now = crate::auth::now_ts();
-        match record.lifecycle_status {
+        let viewer_mode = ViewerMode::from_record(&record);
+        match viewer_mode {
             // A pool viewer is reused only while its delivery secret lives in
             // this process (Plan B T4.4); otherwise it settles below and the
             // open starts fresh.
-            RuntimeCustodyViewerLifecycleStatus::Active
+            ViewerMode::Local(LocalViewerState::Active)
+            | ViewerMode::Pool(PoolViewerState::Active)
                 if record.matches_runtime_session_binding(&runtime_session_binding)
                     && !record.is_expired(viewer_now)
                     && runtime_custody_pool_record_has_secret(&record, viewer_now) =>
@@ -1686,11 +1704,10 @@ pub(crate) async fn open_runtime_custody_viewer(
                     session.expires_at(),
                 );
             }
-            RuntimeCustodyViewerLifecycleStatus::OpenPending
-                if record.pending_release.is_some()
-                    && record.matches_runtime_session_binding(&runtime_session_binding)
-                    && !record.is_expired(viewer_now)
-                    && runtime_custody_pool_record_has_secret(&record, viewer_now) =>
+            mode if mode.can_resume_pending_release()
+                && record.matches_runtime_session_binding(&runtime_session_binding)
+                && !record.is_expired(viewer_now)
+                && runtime_custody_pool_record_has_secret(&record, viewer_now) =>
             {
                 tracing::debug!(
                     mint_id = %hex::encode(mint_id.as_bytes()),
@@ -1704,7 +1721,8 @@ pub(crate) async fn open_runtime_custody_viewer(
             // (closed at its servers, its secret dropped) and this launch
             // opens fresh, instead of a final "different account" refusal
             // for the rest of the old session's life.
-            RuntimeCustodyViewerLifecycleStatus::Active
+            ViewerMode::Local(LocalViewerState::Active)
+            | ViewerMode::Pool(PoolViewerState::Active)
                 if !record.matches_runtime_session_binding(&runtime_session_binding)
                     && !record.is_expired(viewer_now) =>
             {
@@ -1722,9 +1740,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                 )
                 .await?;
             }
-            RuntimeCustodyViewerLifecycleStatus::OpenPending
-            | RuntimeCustodyViewerLifecycleStatus::Active
-            | RuntimeCustodyViewerLifecycleStatus::CleanupPending => {
+            mode if mode.needs_cleanup() => {
                 let _ = settle_runtime_custody_viewer_cleanup(
                     data_dir,
                     registry.clone(),
@@ -1735,8 +1751,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                 )
                 .await?;
             }
-            RuntimeCustodyViewerLifecycleStatus::Closed
-            | RuntimeCustodyViewerLifecycleStatus::AlreadyAbsent => {}
+            _ => {}
         }
     }
     // J3-F5: a failed fresh check is an unavailable (resumable) answer, so a
@@ -3639,9 +3654,9 @@ pub(crate) async fn close_runtime_custody_viewer(
         }
         // Plan B T4.5: a pool viewer ends its server sessions and drops its
         // delivery secret; this Home's decrypt provider is not involved.
-        RuntimeCustodyViewerLifecycleStatus::Active if record.is_pool() => {
-            Some(runtime_custody_close_pool_viewer(data_dir, &registry, &handle).await)
-        }
+        RuntimeCustodyViewerLifecycleStatus::Active if record.is_pool() => Some(
+            runtime_custody_close_pool_viewer(data_dir, &registry, &handle, Some(&record)).await?,
+        ),
         RuntimeCustodyViewerLifecycleStatus::Active => {
             let session =
                 record.to_runtime_viewer_session(asset.content_identity.encrypted_content())?;
@@ -3686,7 +3701,7 @@ pub(crate) async fn close_runtime_custody_viewer(
     }))
 }
 
-fn validate_runtime_custody_viewer_asset(
+pub(super) fn validate_runtime_custody_viewer_asset(
     listing: &RuntimeCustodyListingRecord,
     principal_id: &str,
     profile_did: &str,
@@ -3801,7 +3816,7 @@ pub(super) fn load_runtime_custody_viewer_record(
     Ok(Some(record))
 }
 
-fn load_runtime_custody_viewer_record_from_path(
+pub(super) fn load_runtime_custody_viewer_record_from_path(
     path: &Path,
 ) -> anyhow::Result<Option<RuntimeCustodyViewerRecord>> {
     let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
@@ -3909,315 +3924,6 @@ pub(super) fn persist_runtime_custody_viewer_record(
         &runtime_viewer_path(data_dir, principal_id, mint_id),
         &bytes,
     )
-}
-
-/// Plan B T4.5: closes a pool viewer's server sessions and drops its
-/// delivery secret, as a local close result.
-async fn runtime_custody_close_pool_viewer(
-    data_dir: &Path,
-    registry: &Arc<ProviderRegistry>,
-    handle: &[u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1],
-) -> RuntimeViewerSessionCloseResult {
-    let sessions = elastos_protected_content_runtime::PoolSessionClient::new(
-        crate::custody_pool_resolver::RegistryPoolSessionTransport::new(data_dir, registry.clone()),
-    );
-    match crate::protected_content_pool_open::close_pool_viewer(
-        handle,
-        &sessions,
-        crate::protected_content_pool_open::PoolDeliveryKeys::global(),
-    )
-    .await
-    {
-        crate::protected_content_pool_open::PoolCloseResult::Closed => {
-            RuntimeViewerSessionCloseResult::Closed
-        }
-        crate::protected_content_pool_open::PoolCloseResult::AlreadyAbsent => {
-            RuntimeViewerSessionCloseResult::AlreadyAbsent
-        }
-    }
-}
-
-pub(super) async fn settle_runtime_custody_viewer_cleanup(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-    listing: &RuntimeCustodyListingRecord,
-    principal_id: &str,
-    mint_id: Digest32,
-    mut record: RuntimeCustodyViewerRecord,
-) -> anyhow::Result<RuntimeCustodyViewerRecord> {
-    let purchase = load_runtime_custody_purchase(data_dir, principal_id, mint_id)?
-        .ok_or_else(|| anyhow::anyhow!("Runtime custody viewer session is unavailable"))?;
-    let asset = validate_runtime_custody_viewer_asset(
-        listing,
-        principal_id,
-        &record.profile_did,
-        mint_id,
-        &purchase,
-    )?;
-    // Plan B T4.4/T4.5: a pool viewer holds nothing in this Home's decrypt
-    // provider. It settles by `session.close` at its servers, which drops
-    // its delivery secret; a server that does not answer keeps its session
-    // only until the session's end.
-    if record.is_pool() {
-        let result = match record.viewer_session_handle_bytes() {
-            Ok(handle) => runtime_custody_close_pool_viewer(data_dir, &registry, &handle).await,
-            Err(_) => RuntimeViewerSessionCloseResult::AlreadyAbsent,
-        };
-        record.mark_terminal(result, crate::auth::now_ts());
-        persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record)?;
-        return Ok(record);
-    }
-    // Plan B T4.5: a Home with no ready decrypt target holds no local
-    // session or recipient, so an old local record settles here as absent
-    // and no longer blocks the next open, which goes through the pool.
-    if !registry
-        .has_ready_runtime_provider_target(PROTECTED_CONTENT_DECRYPT_PROVIDER_ID)
-        .await
-    {
-        tracing::debug!(
-            "runtime custody viewer: no decrypt target; a local record settles as absent"
-        );
-        record.mark_terminal(
-            RuntimeViewerSessionCloseResult::AlreadyAbsent,
-            crate::auth::now_ts(),
-        );
-        RuntimeCustodyViewerRecord::release_staged_object(data_dir, principal_id, mint_id);
-        persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record)?;
-        return Ok(record);
-    }
-    let decrypt = RuntimeDecryptRegistryAdapter::new(registry);
-    match record.lifecycle_status {
-        RuntimeCustodyViewerLifecycleStatus::OpenPending => {
-            let session =
-                record.to_runtime_viewer_session(asset.content_identity.encrypted_content())?;
-            let close_result = match record.open_pending_close_result() {
-                Some(RuntimeCustodyOpenPendingCloseResult::Closed) => {
-                    RuntimeViewerSessionCloseResult::Closed
-                }
-                Some(RuntimeCustodyOpenPendingCloseResult::AlreadyAbsent) => {
-                    RuntimeViewerSessionCloseResult::AlreadyAbsent
-                }
-                None => {
-                    let result = close_viewer_session_with_result(&decrypt, &session)
-                        .await
-                        .map_err(|_| {
-                            anyhow::anyhow!(RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE)
-                        })?;
-                    record.mark_open_pending_close_result(result, crate::auth::now_ts());
-                    persist_runtime_custody_viewer_record(
-                        data_dir,
-                        principal_id,
-                        mint_id,
-                        &record,
-                    )?;
-                    result
-                }
-            };
-            let cancel_result = match record.open_pending_cancel_result() {
-                Some(RuntimeCustodyOpenPendingCancelResult::Cancelled) => {
-                    RuntimePreparedRecipientCancelResult::Cancelled
-                }
-                Some(RuntimeCustodyOpenPendingCancelResult::AlreadyAbsent) => {
-                    RuntimePreparedRecipientCancelResult::AlreadyAbsent
-                }
-                None => {
-                    let result = cancel_prepared_recipient_with_result_by_handle(
-                        &decrypt,
-                        record.audit_request_id()?,
-                        record.viewer_session_handle_bytes()?,
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!(RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE))?;
-                    record.mark_open_pending_cancel_result(result, crate::auth::now_ts());
-                    persist_runtime_custody_viewer_record(
-                        data_dir,
-                        principal_id,
-                        mint_id,
-                        &record,
-                    )?;
-                    result
-                }
-            };
-            let _ = cancel_result;
-            record.mark_terminal(close_result, crate::auth::now_ts());
-            RuntimeCustodyViewerRecord::release_staged_object(data_dir, principal_id, mint_id);
-            persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record)?;
-            Ok(record)
-        }
-        RuntimeCustodyViewerLifecycleStatus::Active
-        | RuntimeCustodyViewerLifecycleStatus::CleanupPending => {
-            let session =
-                record.to_runtime_viewer_session(asset.content_identity.encrypted_content())?;
-            match close_viewer_session_with_result(&decrypt, &session).await {
-                Ok(result) => {
-                    record.mark_terminal(result, crate::auth::now_ts());
-                    RuntimeCustodyViewerRecord::release_staged_object(
-                        data_dir,
-                        principal_id,
-                        mint_id,
-                    );
-                    persist_runtime_custody_viewer_record(
-                        data_dir,
-                        principal_id,
-                        mint_id,
-                        &record,
-                    )?;
-                    Ok(record)
-                }
-                Err(_) => {
-                    record.mark_cleanup_pending(crate::auth::now_ts());
-                    persist_runtime_custody_viewer_record(
-                        data_dir,
-                        principal_id,
-                        mint_id,
-                        &record,
-                    )?;
-                    anyhow::bail!(RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE);
-                }
-            }
-        }
-        RuntimeCustodyViewerLifecycleStatus::Closed
-        | RuntimeCustodyViewerLifecycleStatus::AlreadyAbsent => Ok(record),
-    }
-}
-
-/// Reconciles durable protected-content viewer records after canonical decrypt
-/// provider registration so restart cleanup can settle exact viewer sessions.
-pub async fn reconcile_runtime_custody_viewers_after_decrypt_registration(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-) -> anyhow::Result<()> {
-    reconcile_runtime_custody_viewer_records(data_dir, registry, false).await
-}
-
-/// Plan B T4.5: at boot, whether or not a decrypt target registers, pool
-/// viewer records settle. Their delivery secrets lived only in the process
-/// that stopped, so each one is dropped and its next open starts fresh.
-pub async fn reconcile_runtime_custody_pool_viewers_at_boot(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-) {
-    if let Err(error) = reconcile_runtime_custody_viewer_records(data_dir, registry, true).await {
-        tracing::warn!(
-            error = %error,
-            "Runtime custody pool viewer reconciliation at boot failed closed"
-        );
-    }
-}
-
-/// Settles every unresolved viewer record, or only the pool ones.
-async fn reconcile_runtime_custody_viewer_records(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-    only_pool: bool,
-) -> anyhow::Result<()> {
-    let root = data_dir.join(RUNTIME_OPEN_MATERIAL_ROOT);
-    if !root.is_dir() {
-        return Ok(());
-    }
-    let mut unresolved_mint_dirs = 0usize;
-    let mut unresolved_viewer_records = 0usize;
-    for mint_entry in fs::read_dir(&root)? {
-        let mint_entry = mint_entry?;
-        if !mint_entry.file_type()?.is_dir() {
-            continue;
-        }
-        let viewers_dir = mint_entry.path().join("viewers");
-        if !viewers_dir.is_dir() {
-            continue;
-        }
-        let mut counted_mint_dir = false;
-        for viewer_entry in fs::read_dir(&viewers_dir)? {
-            let viewer_entry = viewer_entry?;
-            if !viewer_entry.file_type()?.is_file() {
-                continue;
-            }
-            let path = viewer_entry.path();
-            let _viewer_lifecycle_guard =
-                acquire_runtime_custody_viewer_lifecycle_guard_for_path(&path).await;
-            let Some(record) = load_runtime_custody_viewer_record_from_path(&path)? else {
-                continue;
-            };
-            let lifecycle_status = record.lifecycle_status;
-            if only_pool && !record.is_pool() {
-                continue;
-            }
-            if !matches!(
-                record.lifecycle_status,
-                RuntimeCustodyViewerLifecycleStatus::OpenPending
-                    | RuntimeCustodyViewerLifecycleStatus::Active
-                    | RuntimeCustodyViewerLifecycleStatus::CleanupPending
-            ) {
-                if validate_runtime_custody_viewer_record_identity(data_dir, &path, &record)
-                    .is_err()
-                {
-                    continue;
-                }
-                continue;
-            }
-            if !counted_mint_dir {
-                unresolved_mint_dirs += 1;
-                counted_mint_dir = true;
-                if unresolved_mint_dirs > MAX_RUNTIME_VIEWER_RECONCILE_MINT_DIRS {
-                    anyhow::bail!(
-                        "Runtime custody viewer reconciliation exceeds unresolved mint directory limit"
-                    );
-                }
-            }
-            unresolved_viewer_records += 1;
-            if unresolved_viewer_records > MAX_RUNTIME_VIEWER_RECONCILE_RECORDS {
-                anyhow::bail!(
-                    "Runtime custody viewer reconciliation exceeds unresolved record limit"
-                );
-            }
-            let (mint_id, listing) = validate_runtime_custody_viewer_record_identity(
-                data_dir, &path, &record,
-            )
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "Runtime custody viewer reconciliation found invalid {:?} record at {}: {}",
-                    lifecycle_status,
-                    path.display(),
-                    error
-                )
-            })?;
-            let principal_id = record.principal_id.clone();
-            if let Err(error) = settle_runtime_custody_viewer_cleanup(
-                data_dir,
-                registry.clone(),
-                &listing,
-                &principal_id,
-                mint_id,
-                record,
-            )
-            .await
-            {
-                tracing::warn!(
-                    "Runtime custody viewer cleanup reconciliation remains pending at {}: {}",
-                    path.display(),
-                    error
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Boot-path hook after successful Runtime-only decrypt registration.
-/// Viewer records created before decrypt came up are the state this reconcile
-/// exists for. Boot keeps serving when reconciliation fails closed.
-pub async fn reconcile_runtime_custody_viewers_after_decrypt_boot(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-) {
-    if let Err(error) =
-        reconcile_runtime_custody_viewers_after_decrypt_registration(data_dir, registry).await
-    {
-        tracing::warn!(
-            error = %error,
-            "Runtime custody viewer reconciliation after decrypt registration failed closed"
-        );
-    }
 }
 
 pub(super) fn reconstructed_buy_receipt(
@@ -5413,7 +5119,7 @@ pub(super) async fn acquire_runtime_custody_viewer_lifecycle_guard(
     acquire_runtime_custody_viewer_lifecycle_guard_by_key(key).await
 }
 
-async fn acquire_runtime_custody_viewer_lifecycle_guard_for_path(
+pub(super) async fn acquire_runtime_custody_viewer_lifecycle_guard_for_path(
     path: &Path,
 ) -> RuntimeViewerLifecycleExecutionGuard {
     acquire_runtime_custody_viewer_lifecycle_guard_by_key(

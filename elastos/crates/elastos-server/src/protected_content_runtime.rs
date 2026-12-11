@@ -245,12 +245,14 @@ mod listing;
 mod mint_staging;
 mod publish_engine;
 mod viewer;
+mod viewer_lifecycle;
 
 pub use self::creator::*;
 pub use self::custody::*;
 pub use self::library_publish::*;
 pub(crate) use self::listing::*;
-pub use self::viewer::*;
+pub(crate) use self::viewer::*;
+pub use self::viewer_lifecycle::*;
 pub(crate) use custody::provision_handoff_share_child;
 
 const PROTECTED_CONTENT_ROOT: &str = "protected-content";

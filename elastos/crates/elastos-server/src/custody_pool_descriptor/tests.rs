@@ -1595,3 +1595,497 @@ async fn owner_descriptor_preserves_stored_default_serve_policy() {
     assert_eq!(reread, stored_default);
     assert_eq!(*reread.statement().serve_policy(), ServePolicyV1::DEFAULT);
 }
+
+#[tokio::test]
+async fn rollover_crash_recovery_finishes_activation_and_syncs_notices_and_members() {
+    use ed25519_dalek::Signer as _;
+    use elastos_protected_content_contracts::{
+        PoolRolloverConsentV1, PoolRolloverReadinessV1, SignedPoolRolloverReadinessV1,
+    };
+
+    let (dir, data_dir) = new_owner_dir();
+    let nodes: Vec<Party> = NODE_LABELS
+        .iter()
+        .map(|(name, _)| Party::new(name, true))
+        .collect();
+    let cards = nodes
+        .iter()
+        .zip(NODE_LABELS)
+        .map(|(node, (name, location))| {
+            card_for_party_with_node_key(node, name, location, &node.device.verifying_key())
+        })
+        .collect::<Vec<_>>();
+    crate::custody_pool_setup::install(&data_dir, &cards, 365)
+        .await
+        .unwrap();
+    let owner = Owner {
+        _dir: dir,
+        data_dir,
+        nodes,
+    };
+    let now = now();
+    let previous = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
+    let old_fingerprint = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(
+            std::fs::read(runtime_custody_composition_config_path(&owner.data_dir)).unwrap(),
+        ))
+    );
+    let initial_pool = crate::custody_pool_setup::read_pool(&owner.data_dir)
+        .unwrap()
+        .unwrap();
+    let share_for = |home: &str| {
+        initial_pool
+            .members
+            .iter()
+            .find(|m| m.home_id.as_deref() == Some(home))
+            .unwrap()
+            .share
+    };
+    let bob_home = owner.nodes[0].did();
+    let carol_home = owner.nodes[1].did();
+    let dave_home = owner.nodes[2].did();
+    let notices_path = protected_content_root(&owner.data_dir).join("custody-pool-notices.json");
+    let members_path = protected_content_root(&owner.data_dir).join("custody-pool-members.json");
+    write_owner_only_bytes(
+        &notices_path,
+        &serde_json::to_vec(&serde_json::json!({
+            "schema": "elastos.protected-content.custody-pool-notices/v1",
+            "fingerprint_full": old_fingerprint,
+            "local_profile_did": "did:elastos:admin",
+            "members": [
+                {
+                    "share": share_for(&bob_home),
+                    "recipient_home": bob_home,
+                    "recipient_profile_did": "did:elastos:profile-bob",
+                    "recipient_name": "Bob",
+                    "state": "delivered",
+                    "code": null,
+                    "descriptor": null
+                },
+                {
+                    "share": share_for(&carol_home),
+                    "recipient_home": carol_home,
+                    "recipient_profile_did": "did:elastos:profile-carol",
+                    "recipient_name": "Carol",
+                    "state": "delivered",
+                    "code": null,
+                    "descriptor": null
+                },
+                {
+                    "share": share_for(&dave_home),
+                    "recipient_home": dave_home,
+                    "recipient_profile_did": "did:elastos:profile-dave",
+                    "recipient_name": "Dave",
+                    "state": "delivered",
+                    "code": null,
+                    "descriptor": null
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let replacement = Party::new("Eve", true);
+    let replacement_signing = ed25519_dalek::SigningKey::from_bytes(&[93; 32]);
+    let mut next_cards = cards;
+    let (name, location) = NODE_LABELS[2];
+    next_cards[2] = card_for_party_with_node_key(
+        &replacement,
+        name,
+        location,
+        &replacement_signing.verifying_key(),
+    );
+
+    let operation = [0x41; 16];
+    let write = lock_custody_writes().await;
+    let prepared = crate::custody_pool_setup::prepare_rollover(
+        &write,
+        &owner.data_dir,
+        &next_cards,
+        365,
+        operation,
+        now,
+    )
+    .unwrap();
+    let proposal: SignedPoolRolloverProposalV1 =
+        decode_canonical_contract_base64(&prepared.proposal_base64, 4096, "test proposal").unwrap();
+    let candidate: SignedPoolDescriptorV3 = decode_canonical_contract_base64(
+        &prepared.descriptor_base64,
+        MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1,
+        "test candidate",
+    )
+    .unwrap();
+    let proposal_digest = proposal.canonical_hash().unwrap();
+    let successor = candidate.statement().epochs().last().unwrap();
+    let mut inputs = Vec::new();
+    for (index, node) in successor
+        .signed_epoch()
+        .statement()
+        .nodes()
+        .iter()
+        .enumerate()
+    {
+        let signer = if node.node_public_key()
+            == NodePublicKey::new(owner.nodes[0].device.verifying_key().to_bytes()).unwrap()
+        {
+            &owner.nodes[0].device
+        } else if node.node_public_key()
+            == NodePublicKey::new(owner.nodes[1].device.verifying_key().to_bytes()).unwrap()
+        {
+            &owner.nodes[1].device
+        } else {
+            &replacement_signing
+        };
+        let peer_did = candidate
+            .statement()
+            .members()
+            .iter()
+            .find(|member| member.node_public_key() == node.node_public_key())
+            .unwrap()
+            .route()
+            .peer_did()
+            .to_owned();
+        let consent_statement = PoolRolloverConsentV1 {
+            proposal_digest,
+            node: node.node_public_key(),
+            approved: true,
+            issued_at: now,
+            expires_at: now + 120,
+        };
+        let consent = SignedPoolRolloverConsentV1::new(
+            consent_statement.clone(),
+            signer
+                .sign(&consent_statement.canonical_bytes().unwrap())
+                .to_bytes(),
+        )
+        .unwrap();
+        let consent_base64 =
+            base64::engine::general_purpose::STANDARD.encode(consent.canonical_bytes().unwrap());
+        record_rollover_consent(&write, &owner.data_dir, operation, &consent_base64, now).unwrap();
+        let marker = u8::try_from(index + 1).unwrap();
+        let readiness_statement = PoolRolloverReadinessV1 {
+            proposal_digest,
+            node: node.node_public_key(),
+            custody_key: node.custody_public_key(),
+            peer_did: peer_did.clone(),
+            staged_state_digest: Digest32::new([marker; 32]),
+            provider_binary_digest: Digest32::new([0x74; 32]),
+            generation: [marker; 16],
+            challenge: [marker + 5; 16],
+            issued_at: now,
+            expires_at: now + 60,
+        };
+        let readiness = SignedPoolRolloverReadinessV1::new(
+            readiness_statement.clone(),
+            signer
+                .sign(&readiness_statement.canonical_bytes().unwrap())
+                .to_bytes(),
+        )
+        .unwrap();
+        inputs.push(RolloverMemberEvidenceInputV1 {
+            authenticated_peer_did: peer_did,
+            staged_state_digest_hex: hex::encode([marker; 32]),
+            provider_binary_digest_hex: hex::encode([0x74; 32]),
+            generation_hex: hex::encode([marker; 16]),
+            challenge_hex: hex::encode([marker + 5; 16]),
+            challenge_issued_at: now,
+            challenge_expires_at: now + 60,
+            consent_base64,
+            readiness_base64: base64::engine::general_purpose::STANDARD
+                .encode(readiness.canonical_bytes().unwrap()),
+        });
+    }
+
+    // Simulate crash right after step 1 (owner_descriptor committed) before
+    // composition write, members config_sha256 update, notices sync, or staged removal.
+    let staged_members_path =
+        crate::custody_pool_setup::staged_rollover_members_path(&owner.data_dir);
+    assert!(staged_members_path.exists());
+    let saved_staged_members_bytes = std::fs::read(&staged_members_path).unwrap();
+    let staged_path = protected_content_root(&owner.data_dir).join(STAGED_ROLLOVER_FILE);
+    let saved_staged_bytes = std::fs::read(&staged_path).unwrap();
+    store_owner_descriptor(&owner.data_dir, &candidate).unwrap();
+    assert!(staged_path.exists());
+
+    // Activating with another operation_id is refused while ActivationInProgress completes cleanly.
+    assert!(
+        activate_owner_rollover(&write, &owner.data_dir, [0x99; 16], &inputs, now + 1).is_err()
+    );
+    assert!(!staged_path.exists());
+    assert!(!staged_members_path.exists());
+
+    let new_fingerprint = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(
+            std::fs::read(runtime_custody_composition_config_path(&owner.data_dir)).unwrap(),
+        ))
+    );
+    assert_ne!(new_fingerprint, old_fingerprint);
+    let notices_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&notices_path).unwrap()).unwrap();
+    assert_eq!(notices_json["fingerprint_full"], new_fingerprint);
+    let members_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&members_path).unwrap()).unwrap();
+    assert_eq!(members_json["config_sha256"], new_fingerprint);
+    let synced_cards = members_json["members"].as_array().unwrap();
+    assert_eq!(
+        synced_cards.len(),
+        3,
+        "rollover must persist full kept + added member metadata in custody-pool-members.json: {synced_cards:?}"
+    );
+    assert!(
+        !synced_cards
+            .iter()
+            .any(|m| m["home_id"].as_str() == Some(dave_home.as_str())),
+        "removed member Dave must not remain in custody-pool-members.json"
+    );
+    let eve_did = replacement.did();
+    assert!(
+        synced_cards.iter().any(|m| {
+            m["home_id"].as_str() == Some(eve_did.as_str())
+                && m["location"].as_str() == Some("Rome")
+                && m["card"].is_string()
+        }),
+        "added replacement member Eve must retain location and card after rollover: {synced_cards:?}"
+    );
+    let _ = saved_staged_members_bytes;
+
+    // Re-simulate crash where members and notices sync fail temporarily; staged-rollover.json
+    // MUST remain on disk until both succeed durably, and retry completes both cleanly.
+    let stale_notices_bytes = serde_json::to_vec(&serde_json::json!({
+        "schema": "elastos.protected-content.custody-pool-notices/v1",
+        "fingerprint_full": old_fingerprint,
+        "local_profile_did": "did:elastos:admin",
+        "members": [
+            {
+                "share": share_for(&bob_home),
+                "recipient_home": bob_home,
+                "recipient_profile_did": "did:elastos:profile-bob",
+                "recipient_name": "Bob",
+                "state": "delivered",
+                "code": null,
+                "descriptor": null
+            },
+            {
+                "share": share_for(&carol_home),
+                "recipient_home": carol_home,
+                "recipient_profile_did": "did:elastos:profile-carol",
+                "recipient_name": "Carol",
+                "state": "delivered",
+                "code": null,
+                "descriptor": null
+            },
+            {
+                "share": share_for(&dave_home),
+                "recipient_home": dave_home,
+                "recipient_profile_did": "did:elastos:profile-dave",
+                "recipient_name": "Dave",
+                "state": "delivered",
+                "code": null,
+                "descriptor": null
+            }
+        ]
+    }))
+    .unwrap();
+    let stale_members_bytes = serde_json::to_vec(&serde_json::json!({
+        "schema": "elastos.protected-content.custody-pool-members/v1",
+        "config_sha256": old_fingerprint,
+        "members": [],
+    }))
+    .unwrap();
+    write_owner_only_bytes(&staged_path, &saved_staged_bytes).unwrap();
+    write_owner_only_bytes(&members_path, &stale_members_bytes).unwrap();
+    write_owner_only_bytes(&notices_path, b"{not-valid-json").unwrap();
+    assert!(
+        finish_in_progress_rollover(&owner.data_dir, now + 2).is_err(),
+        "failed notices sync must surface and keep staged rollover for retry"
+    );
+    assert!(
+        staged_path.exists(),
+        "staged rollover must stay on disk when notices sync fails"
+    );
+    // Restore valid stale notices and force members sync failure: staged-rollover.json still remains.
+    write_owner_only_bytes(&notices_path, &stale_notices_bytes).unwrap();
+    write_owner_only_bytes(&members_path, b"{not-valid-json").unwrap();
+    assert!(
+        finish_in_progress_rollover(&owner.data_dir, now + 2).is_err(),
+        "failed members sync must surface and keep staged rollover for retry"
+    );
+    assert!(
+        staged_path.exists(),
+        "staged rollover must stay on disk when members sync fails"
+    );
+    // Restore valid stale members record and confirm recovery finishes both and removes staged file.
+    write_owner_only_bytes(&members_path, &stale_members_bytes).unwrap();
+    finish_in_progress_rollover(&owner.data_dir, now + 2).unwrap();
+    assert!(!staged_path.exists());
+    let notices_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&notices_path).unwrap()).unwrap();
+    assert_eq!(notices_json["fingerprint_full"], new_fingerprint);
+    let synced_members = notices_json["members"].as_array().unwrap();
+    assert_eq!(synced_members.len(), 3);
+    assert!(
+        !synced_members
+            .iter()
+            .any(|m| m["recipient_home"].as_str() == Some(dave_home.as_str())),
+        "removed member Dave must be dropped from custody-pool-notices.json: {synced_members:?}"
+    );
+    let updated_pool = crate::custody_pool_setup::read_pool(&owner.data_dir)
+        .unwrap()
+        .unwrap();
+    let eve_home = updated_pool
+        .members
+        .iter()
+        .find_map(|m| {
+            let home = m.home_id.as_deref()?;
+            (home != bob_home && home != carol_home).then(|| home.to_string())
+        })
+        .unwrap();
+    assert!(
+        synced_members.iter().any(|m| {
+            m["recipient_home"].as_str() == Some(bob_home.as_str()) && m["state"] == "delivered"
+        }),
+        "kept member Bob must retain Delivered status"
+    );
+    assert!(
+        synced_members.iter().any(|m| {
+            m["recipient_home"].as_str() == Some(carol_home.as_str()) && m["state"] == "delivered"
+        }),
+        "kept member Carol must retain Delivered status"
+    );
+    assert!(
+        synced_members.iter().any(|m| {
+            m["recipient_home"].as_str() == Some(eve_home.as_str())
+                && m["state"] == "skipped"
+                && m["code"] == "not_contact"
+        }),
+        "added replacement member Eve must be reconciled into notices for renew(): {synced_members:?}"
+    );
+    let members_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&members_path).unwrap()).unwrap();
+    assert_eq!(members_json["config_sha256"], new_fingerprint);
+    assert_eq!(
+        owner_descriptor(&owner.data_dir, now + 3)
+            .unwrap()
+            .unwrap()
+            .statement()
+            .sequence(),
+        previous.statement().sequence() + 1
+    );
+
+    // Stale staged-rollover.json matching an epoch/sequence of a DIFFERENT current
+    // descriptor (e.g., after RC.2 Undo + another descriptor update) must NEVER
+    // be classified as ActivationInProgress or overwrite active composition/notices.
+    let advanced = set_owner_policies(
+        &write,
+        &owner.data_dir,
+        ServePolicyV1 {
+            max_servers_per_session: 1,
+            ..ServePolicyV1::DEFAULT
+        },
+        candidate.statement().mint_policy().clone(),
+        now + 4,
+    )
+    .unwrap();
+    assert_ne!(
+        advanced.canonical_hash().unwrap(),
+        candidate.canonical_hash().unwrap()
+    );
+    write_owner_only_bytes(&staged_path, &saved_staged_bytes).unwrap();
+    let recovered_staged = StagedRolloverV1::load(&staged_path).unwrap().unwrap();
+    assert!(
+        !matches!(
+            rollover::derive_rollover_state(
+                Some(&SignedPoolDescriptorAnyV1::V3(advanced)),
+                Some(recovered_staged),
+                now + 5,
+            )
+            .unwrap(),
+            rollover::RolloverState::ActivationInProgress(_)
+        ),
+        "stale staged-rollover.json must not match a newer descriptor with a different hash"
+    );
+    write_owner_only_bytes(&notices_path, &stale_notices_bytes).unwrap();
+    finish_in_progress_rollover(&owner.data_dir, now + 5).unwrap();
+    let notices_after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&notices_path).unwrap()).unwrap();
+    assert_eq!(notices_after["fingerprint_full"], old_fingerprint);
+}
+
+#[tokio::test]
+async fn declined_staged_rollover_is_immediately_superseded_by_new_proposal() {
+    use ed25519_dalek::Signer as _;
+    use elastos_protected_content_contracts::PoolRolloverConsentV1;
+
+    let owner = card_owner().await;
+    let now = now();
+    let write = lock_custody_writes().await;
+    let first_op = [0x51; 16];
+    let replacement = Party::new("Eve", true);
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[94; 32]);
+    let mut cards: Vec<CardInput> = owner
+        .nodes
+        .iter()
+        .zip(NODE_LABELS)
+        .map(|(node, (name, location))| {
+            card_for_party_with_node_key(node, name, location, &node.device.verifying_key())
+        })
+        .collect();
+    let (name, location) = NODE_LABELS[2];
+    cards[2] =
+        card_for_party_with_node_key(&replacement, name, location, &signing_key.verifying_key());
+    let prepared = crate::custody_pool_setup::prepare_rollover(
+        &write,
+        &owner.data_dir,
+        &cards,
+        365,
+        first_op,
+        now,
+    )
+    .unwrap();
+    let proposal: SignedPoolRolloverProposalV1 =
+        decode_canonical_contract_base64(&prepared.proposal_base64, 4096, "test proposal").unwrap();
+    let node = NodePublicKey::new(signing_key.verifying_key().to_bytes()).unwrap();
+    let consent = PoolRolloverConsentV1 {
+        proposal_digest: proposal.canonical_hash().unwrap(),
+        node,
+        approved: false,
+        issued_at: now,
+        expires_at: now + 60,
+    };
+    let signed = SignedPoolRolloverConsentV1::new(
+        consent.clone(),
+        signing_key
+            .sign(&consent.canonical_bytes().unwrap())
+            .to_bytes(),
+    )
+    .unwrap();
+    let decline_b64 =
+        base64::engine::general_purpose::STANDARD.encode(signed.canonical_bytes().unwrap());
+    let recorded =
+        record_rollover_consent(&write, &owner.data_dir, first_op, &decline_b64, now).unwrap();
+    assert!(!recorded.approved);
+
+    // Without waiting 24h, staging a new proposal supersedes StagedDeclined.
+    let second_op = [0x52; 16];
+    let superseded = crate::custody_pool_setup::prepare_rollover(
+        &write,
+        &owner.data_dir,
+        &cards,
+        365,
+        second_op,
+        now + 1,
+    )
+    .unwrap();
+    let staged =
+        StagedRolloverV1::load(&protected_content_root(&owner.data_dir).join(STAGED_ROLLOVER_FILE))
+            .unwrap()
+            .unwrap();
+    assert_eq!(staged.operation_id, second_op);
+    assert_eq!(
+        staged.prepared.descriptor_base64,
+        superseded.descriptor_base64
+    );
+}
