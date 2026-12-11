@@ -1,3 +1,7 @@
+#[path = "creator_publish/quorum_listing.rs"]
+mod quorum_listing;
+pub(crate) use quorum_listing::complete_runtime_custody_quorum_listing;
+
 use super::*;
 
 pub(super) const RUNTIME_CUSTODY_CREATOR_PENDING_MESSAGE: &str =
@@ -1891,128 +1895,6 @@ pub(crate) async fn place_runtime_custody_listing_copies(
             "runtime custody listing: the pool's members were not asked to keep a copy"
         );
     }
-}
-
-pub(crate) async fn complete_runtime_custody_quorum_listing(
-    registry: Arc<ProviderRegistry>,
-    data_dir: &std::path::Path,
-    mint_id: elastos_protected_content_contracts::Digest32,
-    source: (&str, &str, &str),
-) -> anyhow::Result<Option<elastos_protected_content_contracts::Digest32>> {
-    use elastos_protected_content_runtime::RuntimeCustodyTerminalKind;
-
-    let mint = crate::protected_content_runtime::runtime_mint_journal(data_dir)
-        .load(mint_id)
-        .map_err(creator_mint_unavailable!())?;
-    if mint.custody_terminal() != Some(RuntimeCustodyTerminalKind::QuorumProvisioned) {
-        return Ok(None);
-    }
-    anyhow::ensure!(
-        mint.custody_ready_for_publish(),
-        RUNTIME_CUSTODY_CREATOR_UNAVAILABLE_MESSAGE
-    );
-    let proof = mint
-        .quorum_evidence()
-        .ok_or_else(creator_mint_unavailable_missing!())?;
-    let completion = async {
-        let listing =
-            crate::protected_content_runtime::load_runtime_custody_listing(data_dir, mint_id)?
-                .ok_or_else(creator_mint_unavailable_missing!())?;
-        let crate::protected_content_runtime::RuntimeCustodyListingOrigin::LocalCreator {
-            listing_uri,
-            ..
-        } = &listing.origin
-        else {
-            anyhow::bail!(RUNTIME_CUSTODY_CREATOR_UNAVAILABLE_MESSAGE);
-        };
-        let cid = listing_uri
-            .strip_prefix("elastos://")
-            .ok_or_else(creator_mint_unavailable_missing!())?;
-        let share = crate::protected_content_runtime::listing_pool_mint_share(&listing.package)?
-            .ok_or_else(creator_mint_unavailable_missing!())?;
-        share.verify_for_item(
-            mint.draft().key_envelope(),
-            mint.draft().content_access_id(),
-        )?;
-        if crate::library::quorum_listing_publication_recorded(
-            data_dir,
-            source.0,
-            mint_id,
-            listing_uri,
-            proof.provisioning_id().digest(),
-        ) {
-            return anyhow::Ok(());
-        }
-        // Resume uses the descriptor recorded for this exact creator source,
-        // including ordinary creators who neither own nor serve the pool.
-        let mint_pool = crate::protected_content_runtime::load_runtime_custody_mint_pool(
-            data_dir,
-            Arc::clone(&registry),
-            None,
-            Some(source),
-        )?;
-        let descriptor = mint_pool
-            .used
-            .as_ref()
-            .ok_or_else(creator_mint_unavailable_missing!())?;
-        anyhow::ensure!(
-            descriptor.pool() == share.pool(),
-            "the recorded custody pool differs from the listing"
-        );
-        // This descriptor records who kept the original journaled shares.
-        // The exact authenticated holders check their current serving authority
-        // when they acknowledge the handoff, even after this record expires.
-        let pool = descriptor.verify_for_release_continuity(crate::auth::now_ts())?;
-        anyhow::ensure!(
-            pool.epoch_for(mint.draft().key_envelope()).is_some(),
-            "the recorded custody epoch differs from the listing"
-        );
-        let mut holders = Vec::with_capacity(2);
-        for copy in proof.copies() {
-            let member = pool
-                .member(copy.holder_receipt().node_public_key())
-                .ok_or_else(creator_mint_unavailable_missing!())?;
-            anyhow::ensure!(
-                member.roles().hold,
-                "the custody listing holder is unavailable"
-            );
-            holders.push(member.route().peer_did().to_owned());
-        }
-        anyhow::ensure!(
-            holders.len() == 2 && holders[0] != holders[1],
-            "custody listing holders must be distinct"
-        );
-        // Always ask these two exact holders. The ordinary mint-only placement
-        // cache proves neither this CID nor its matching handoff outbox entry.
-        crate::content::ensure_placement_via_provider(
-            &registry,
-            cid,
-            None,
-            runtime_custody_listing_requirements()?.with_placement_targets(holders.clone()),
-        )
-        .await?;
-        for holder in &holders {
-            crate::carrier::confirm_mint_handoff_listing(
-                &registry,
-                data_dir,
-                holder,
-                cid,
-                proof.provisioning_id().digest(),
-            )
-            .await?;
-        }
-        anyhow::Ok(())
-    }
-    .await;
-    if let Err(error) = completion {
-        tracing::debug!(mint_id = %hex::encode(mint_id.as_bytes()), %error,
-            "quorum listing waits for both custody holder outboxes");
-        return Err(runtime_custody_creator_effect_pending(
-            crate::protected_content_runtime::creator_listing_awaiting_handoff(&mint),
-            line!(),
-        ));
-    }
-    Ok(Some(proof.provisioning_id().digest()))
 }
 
 const LISTING_COPY_PLACEMENTS_SCHEMA: &str = "elastos.runtime.listing-copy-placements/v1";

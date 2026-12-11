@@ -619,16 +619,11 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
     .map_err(|_| anyhow::anyhow!("Runtime custody mint draft is invalid"))?;
     protected.persist_creator_recovery_wrap(data_dir, &mint_draft)?;
 
-    let mint_pool_bundle = super::load_runtime_custody_mint_pool(
+    let mut replicas = PreparedPoolMint::prepare(
         data_dir,
-        registry.clone(),
-        artifact.pool_did(),
-        Some(source),
-    )?;
-    let mut replicas = PreparedPoolMint::prepare_for_publish(
-        data_dir,
+        &registry,
         &mint_draft,
-        &mint_pool_bundle,
+        used_pool.as_ref(),
         policy.body(),
         &device_key,
         mint_intent.request_id(),
@@ -642,7 +637,7 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
     )
     .map_err(|_| anyhow::anyhow!("Runtime custody mint coordinator is invalid"))?
     .with_dispatch_clock(crate::auth::now_ts);
-    if let Some(mint) = replicas.as_mut().filter(|mint| !mint.owner_copy_only()) {
+    if let Some(mint) = replicas.as_mut() {
         if protected.staging_is_retained() {
             mint.authorize_saved_dispatch(registry.clone(), &mint_draft, crate::auth::now_ts())
                 .await?;
@@ -687,12 +682,16 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
     let content_id = runtime_protected_content_id(mint_draft.encrypted_content())?;
     let publisher_profile_did =
         load_runtime_custody_profile_did(data_dir, artifact.principal_id())?;
+    let minimum_replicas = match replicas.as_ref() {
+        Some(mint) => mint.minimum_replicas(&device_did, crate::auth::now_ts())?,
+        None => PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET,
+    };
     let requirement = RuntimeContentAvailabilityRequirement::new(
         device_did,
         content_id.clone(),
         publisher_profile_did,
         PROTECTED_CONTENT_REPLICATION_POLICY,
-        PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET,
+        minimum_replicas,
         PROTECTED_CONTENT_AVAILABILITY_MAX_AGE_SECS,
         PROTECTED_CONTENT_AVAILABILITY_MAX_FUTURE_SKEW_SECS,
     )
@@ -760,13 +759,20 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
         "runtime custody publish: content availability verified"
     );
 
-    match coordinator
-        .record_content_availability(&mint_draft, &requirement, evidence.clone())
-        .map_err(|_| anyhow::anyhow!("Runtime custody availability record failed"))?
-    {
-        RuntimeMintCoordinatorOutcome::ContentAvailable { mint_id }
-            if mint_id == mint_draft.mint_id() => {}
-        _ => anyhow::bail!("Runtime custody availability record failed"),
+    let committed_quorum = replicas
+        .as_ref()
+        .map(|source| source.commit_pending_availability(&mint_draft, &requirement, &evidence))
+        .transpose()?
+        .unwrap_or(false);
+    if !committed_quorum {
+        match coordinator
+            .record_content_availability(&mint_draft, &requirement, evidence.clone())
+            .map_err(|_| anyhow::anyhow!("Runtime custody availability record failed"))?
+        {
+            RuntimeMintCoordinatorOutcome::ContentAvailable { mint_id }
+                if mint_id == mint_draft.mint_id() => {}
+            _ => anyhow::bail!("Runtime custody availability record failed"),
+        }
     }
 
     let facts = runtime_custody_library_publish_facts(
@@ -779,5 +785,6 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
     mint_journal
         .mark_intent_completed(mint_intent.request_id(), mint_draft.mint_id())
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
+    super::mint_staging::remove_retained_mint_staging(data_dir, mint_intent.request_id());
     Ok(facts)
 }

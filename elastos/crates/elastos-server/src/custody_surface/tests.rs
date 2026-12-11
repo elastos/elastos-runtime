@@ -508,10 +508,14 @@ fn custody_wire_values_stay_fixed() {
     );
     assert_eq!(TARGET_CUSTODY_POOL, "custody-pool");
     assert_eq!(OP_CUSTODY_POOL_DESCRIBE, "describe");
-    assert_eq!(OP_CUSTODY_POOL_SESSION_PREPARE, "session.prepare.v2");
-    assert_eq!(OP_CUSTODY_POOL_SESSION_OPEN, "session.open.v2");
-    assert!(!carrier_op_allowed(TARGET_CUSTODY_POOL, "session.prepare"));
-    assert!(!carrier_op_allowed(TARGET_CUSTODY_POOL, "session.open"));
+    assert_eq!(OP_CUSTODY_POOL_SESSION_PREPARE, "session.prepare");
+    assert_eq!(OP_CUSTODY_POOL_SESSION_OPEN, "session.open");
+    for op in [
+        elastos_protected_content_runtime::POOL_OP_SESSION_PREPARE,
+        elastos_protected_content_runtime::POOL_OP_SESSION_OPEN,
+    ] {
+        assert!(carrier_op_allowed(TARGET_CUSTODY_POOL, op));
+    }
     assert_eq!(OP_CUSTODY_POOL_SESSION_READ, "session.read");
     assert_eq!(OP_CUSTODY_POOL_SESSION_CLOSE, "session.close");
     assert_eq!(ROUTE_POOLS_KNOWN, "/api/apps/custody/pools/known");

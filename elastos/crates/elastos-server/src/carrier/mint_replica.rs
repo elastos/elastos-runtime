@@ -21,6 +21,8 @@ const WINDOW_SECS: u64 = 15 * 60;
 
 pub(super) mod handoff;
 pub(super) mod handoff_receive;
+mod handoff_worker;
+pub use handoff_worker::{spawn_catchup_worker, wake_catchup_worker};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,12 +49,14 @@ struct ConfirmedHandoff {
     scope_binding: Digest32,
 }
 
-struct Grants {
+pub(super) struct Grants {
     id: String,
     home: PathBuf,
     cid: String,
     targets: Vec<String>,
     proofs: Vec<Value>,
+    local_grant: Option<(String, Value)>,
+    update_required: std::sync::atomic::AtomicBool,
     confirmations: Mutex<BTreeMap<NodePublicKey, ConfirmedHandoff>>,
     expires_at: u64,
 }
@@ -95,21 +99,20 @@ impl MintReplicaScope {
         let nonce = hex::encode(nonce);
         let mut targets = Vec::new();
         let mut proofs = Vec::new();
+        let mut local_grant = None;
+        let mut routes = std::collections::BTreeSet::new();
         for node in epoch.signed_epoch().statement().nodes() {
             let handoff = signed_for_holders.get(&node.node_public_key());
-            if !signed_for_holders.is_empty() && handoff.is_none() {
-                continue;
-            }
             let member = verified
                 .member(node.node_public_key())
                 .context("mint member has no Carrier route")?
                 .route()
                 .peer_did();
-            if member == did {
-                ensure!(
-                    handoff.is_none(),
-                    "Creator cannot hold its own pending delivery"
-                );
+            ensure!(
+                routes.insert(member),
+                "custody members must have distinct Home routes"
+            );
+            if handoff.is_none() && (!signed_for_holders.is_empty() || member == did) {
                 continue;
             }
             let payload = serde_json::to_value(Payload {
@@ -122,8 +125,13 @@ impl MintReplicaScope {
             })?;
             let (signature, signer_did) =
                 crate::crypto::domain_separated_sign(&key, DOMAIN, &serde_json::to_vec(&payload)?);
-            targets.push(member.to_owned());
-            proofs.push(serde_json::json!({ "payload": payload, "signature": signature, "signer_did": signer_did }));
+            let proof = serde_json::json!({ "payload": payload, "signature": signature, "signer_did": signer_did });
+            if member == did {
+                local_grant = Some((member.to_owned(), proof));
+            } else {
+                targets.push(member.to_owned());
+                proofs.push(proof);
+            }
         }
         ensure!(!targets.is_empty(), "mint has no remote members");
         let grants = Arc::new(Grants {
@@ -132,6 +140,8 @@ impl MintReplicaScope {
             cid: cid.to_owned(),
             targets,
             proofs,
+            local_grant,
+            update_required: std::sync::atomic::AtomicBool::new(false),
             confirmations: Mutex::new(BTreeMap::new()),
             expires_at,
         });
@@ -146,8 +156,62 @@ impl MintReplicaScope {
         &self.0.id
     }
 
+    pub(crate) fn check_holder_versions(&self) -> Result<()> {
+        if self
+            .0
+            .update_required
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(holder_update_required());
+        }
+        Ok(())
+    }
+
     pub(crate) fn placement_targets(&self) -> &[String] {
         &self.0.targets
+    }
+
+    /// A local pool member takes the same custody duty as a remote receiver.
+    /// The ordinary publication pin alone supplies no custody evidence.
+    pub(crate) async fn admit_local_holder(
+        &self,
+        registry: &Arc<elastos_runtime::provider::ProviderRegistry>,
+    ) -> Result<bool> {
+        let Some((member, grant)) = &self.0.local_grant else {
+            return Ok(false);
+        };
+        let cid = &self.0.cid;
+        let request = serde_json::json!({
+            "op": "ensure",
+            "cid": cid,
+            "availability_policy": "carrier_replica",
+            "availability_requirements": {
+                "min_replicas": 1,
+                "max_replicas": 1,
+                "require_live_multi_peer_proof": false
+            }
+        });
+        let reply = ensure(registry, &self.0.home, member, cid, grant, &request)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("local custody member refused the mint copy: {error}")
+            })?;
+        let receipt = super::remote_content_receipt_summary(&reply, cid)?
+            .context("local custody member did not sign its copy")?;
+        ensure!(
+            reply["status"] == "ok"
+                && receipt["signer_did"].as_str() == Some(member)
+                && receipt["replicas"].as_u64().is_some_and(|n| n >= 1)
+                && matches!(
+                    receipt["status"].as_str(),
+                    Some("local_pinned" | "available" | "network_available")
+                )
+                && super::local_cid_pinned(registry, cid).await == Some(true),
+            "local custody member has no verified copy"
+        );
+        let ack = verify_ack(grant, member, &reply)?;
+        confirm_handoff(&self.0.home, cid, member, grant, &ack)?;
+        Ok(true)
     }
 
     /// Join the two independently verified scoped copy acknowledgments with
@@ -253,6 +317,50 @@ impl Drop for MintReplicaScope {
 }
 
 pub(super) fn active_grant(data_dir: &Path, cid: &str, peer: &str, id: &str) -> Option<Value> {
+    scoped_grant(data_dir, cid, peer, id).map(|(grant, _)| grant)
+}
+
+fn holder_update_required() -> anyhow::Error {
+    use crate::protected_content_runtime::{
+        RuntimeCustodyAttemptConflict, RuntimeCustodyAttemptConflictReason,
+    };
+    RuntimeCustodyAttemptConflict::error(RuntimeCustodyAttemptConflictReason::HolderUpdateRequired)
+}
+
+impl Grants {
+    pub(super) fn record_version_error(&self, error: &anyhow::Error) {
+        // Only verify_ack's exact, correctly signed legacy reply carries this type.
+        if error.is::<crate::protected_content_runtime::RuntimeCustodyAttemptConflict>() {
+            self.update_required
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn check_handoff_admission(&self, member: &str, admission: &Value) -> Result<()> {
+        ensure!(
+            admission
+                .pointer("/receipt/signer_did")
+                .and_then(Value::as_str)
+                == Some(member),
+            "another Home signed the custody holder's admission"
+        );
+        if admission["mint_handoff_protocol"].as_str()
+            != Some(crate::content::MINT_HANDOFF_PROTOCOL)
+        {
+            self.update_required
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(holder_update_required());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn scoped_grant(
+    data_dir: &Path,
+    cid: &str,
+    peer: &str,
+    id: &str,
+) -> Option<(Value, Arc<Grants>)> {
     let now = now_secs();
     let active = ACTIVE
         .lock()
@@ -262,7 +370,7 @@ pub(super) fn active_grant(data_dir: &Path, cid: &str, peer: &str, id: &str) -> 
         .filter(|g| g.id == id && g.home == data_dir && g.cid == cid && now < g.expires_at)
         .find_map(|g| {
             let i = g.targets.iter().position(|target| target == peer)?;
-            Some(g.proofs[i].clone())
+            Some((g.proofs[i].clone(), Arc::clone(g)))
         })
 }
 
@@ -331,7 +439,18 @@ fn receipt_binding(grant: &Value, receipt: &Value) -> Result<Value> {
     let digest = |value: &Value| -> Result<String> {
         Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
     };
-    Ok(serde_json::json!({"grant_sha256": digest(grant)?, "receipt_sha256": digest(receipt)?}))
+    let mut binding =
+        serde_json::json!({"grant_sha256": digest(grant)?, "receipt_sha256": digest(receipt)?});
+    if grant
+        .pointer("/payload/handoff")
+        .and_then(Value::as_str)
+        .is_some()
+    {
+        // The grant digest binds the exact ticket. This statement distinguishes a
+        // durable outbox acknowledgment from the old ordinary copy acknowledgment.
+        binding["retained_handoff"] = serde_json::json!(crate::content::MINT_HANDOFF_PROTOCOL);
+    }
+    Ok(binding)
 }
 
 pub(super) fn attach_ack(data_dir: &Path, grant: &Value, response: &mut Value) -> Result<()> {
@@ -361,8 +480,21 @@ pub(super) fn verify_ack(grant: &Value, member: &str, response: &Value) -> Resul
         RECEIPT_DOMAIN,
         &[member.to_owned()],
     )?;
+    let binding = receipt_binding(grant, receipt)?;
+    if binding.get("retained_handoff").is_some()
+        && checked["payload"].get("retained_handoff").is_none()
+    {
+        let mut old_binding = binding.clone();
+        old_binding
+            .as_object_mut()
+            .expect("receipt binding is an object")
+            .remove("retained_handoff");
+        if checked["payload"] == old_binding {
+            return Err(holder_update_required());
+        }
+    }
     ensure!(
-        checked["payload"] == receipt_binding(grant, receipt)?,
+        checked["payload"] == binding,
         "mint copy acknowledgment is for a different transfer"
     );
     Ok(checked)
@@ -396,11 +528,15 @@ pub(super) fn confirm_handoff(
                 && scope.cid == cid
                 && scope.id == payload.nonce
                 && scope.expires_at > now
-                && scope
-                    .targets
-                    .iter()
-                    .zip(&scope.proofs)
-                    .any(|(target, proof)| target == member && proof == grant)
+                && (scope
+                    .local_grant
+                    .as_ref()
+                    .is_some_and(|(target, proof)| target == member && proof == grant)
+                    || scope
+                        .targets
+                        .iter()
+                        .zip(&scope.proofs)
+                        .any(|(target, proof)| target == member && proof == grant))
         })
         .context("the handoff scope expired or changed")?;
     let digest = |value: &Value| -> Result<Digest32> {
@@ -454,6 +590,7 @@ pub(super) async fn ensure(
         listing_pool: share.key_envelope().custody_pool(),
         statement: Some(share.clone()),
         mint_expires_at: Some(expiry),
+        require_mint_share: true,
     };
     let pool = ask.pool(data_dir).ok_or_else(refused)?;
     let staged = super::stage_member_copy(registry, data_dir, requester, cid, false, Some(grant))
@@ -488,6 +625,7 @@ pub(super) async fn ensure(
                 )
             };
             if ask.pool(&dir).as_ref() != Some(&pool)
+                || crate::custody_consent::member_copy_for_pool(&dir, &cid, &pool).is_none()
                 || super::local_cid_pinned(&registry, &cid).await != Some(true)
             {
                 return Err(error());
@@ -518,13 +656,16 @@ mod tests {
         RuntimeOperationIssuerKeyV1, SignedPoolMintShareV2,
     };
 
-    #[test]
-    fn the_two_holders_confirm_the_same_sealed_share_for_the_absent_member() {
+    #[tokio::test]
+    async fn two_signed_handoffs_stop_before_copy_when_a_holder_uses_the_old_protocol() {
+        use crate::carrier::tests::MockCarrierProviderPlaneInvoker;
         use elastos_protected_content_contracts::test_fixtures::{
-            node_public_key, pool_did, pool_provisioning_record, runtime_custody_provisioning,
-            runtime_issuer,
+            node_public_key, pool_did, pool_provisioning_record,
         };
-        use elastos_protected_content_contracts::PoolMintHandoffStatementV1;
+        use elastos_protected_content_contracts::{
+            PoolMintHandoffStatementV1, RuntimeCustodyProvisioningIdV1,
+            RuntimeCustodyProvisioningStatementV1, SignedRuntimeCustodyProvisioningV1,
+        };
 
         let now = now_secs();
         let epoch = pool_bundle(
@@ -539,10 +680,12 @@ mod tests {
         );
         let encrypted = EncryptedContentIdentityV1::new(Digest32::new([3; 32]), 4096).unwrap();
         let record = pool_provisioning_record(&epoch, &encrypted, 3);
-        let minter = signing_key(0x44);
+        let home = tempfile::tempdir().unwrap();
+        let (minter, _) = elastos_identity::load_or_create_did(home.path()).unwrap();
+        let issuer = RuntimeOperationIssuerKeyV1::new(minter.verifying_key().to_bytes()).unwrap();
         let statement = PoolMintShareStatementV2::new(
             pool_did(),
-            runtime_issuer(0x44),
+            issuer,
             record.key_envelope_identity().clone(),
             ContentAccessIdV1::new([4; 16]).unwrap(),
             8453,
@@ -554,10 +697,21 @@ mod tests {
             .to_bytes();
         let share = SignedPoolMintShareV2::new(statement, signature.to_vec()).unwrap();
         let make_handoff = |holder, operation_seed| {
+            let provision = RuntimeCustodyProvisioningStatementV1::new(
+                issuer,
+                record.record_identity().unwrap(),
+                RuntimeCustodyProvisioningIdV1::new(Digest32::new([operation_seed; 32])).unwrap(),
+                now,
+                now + 60,
+            )
+            .unwrap();
+            let signature = minter
+                .sign(&provision.canonical_bytes().unwrap())
+                .to_bytes();
             let statement = PoolMintHandoffStatementV1::new(
                 share.clone(),
                 record.clone(),
-                runtime_custody_provisioning(&record, 0x44, operation_seed, now),
+                SignedRuntimeCustodyProvisioningV1::new(provision, signature.to_vec()).unwrap(),
                 node_public_key(holder),
                 now,
                 now + 86_400,
@@ -571,8 +725,13 @@ mod tests {
         let first = make_handoff(1, 0x81);
         let second = make_handoff(2, 0x81);
         let current_share = share.clone().into();
-        let only_holders =
-            handoff_grants(&[first.clone(), second], &current_share, &epoch, now).unwrap();
+        let only_holders = handoff_grants(
+            &[first.clone(), second.clone()],
+            &current_share,
+            &epoch,
+            now,
+        )
+        .unwrap();
         assert_eq!(only_holders.len(), 2);
         assert!(only_holders.contains_key(&node_public_key(1)));
         assert!(only_holders.contains_key(&node_public_key(2)));
@@ -580,8 +739,78 @@ mod tests {
         assert!(
             handoff_grants(&[first.clone(), first.clone()], &current_share, &epoch, now).is_err()
         );
+        assert!(handoff_grants(
+            &[first.clone(), make_handoff(2, 0x82)],
+            &current_share,
+            &epoch,
+            now
+        )
+        .is_err());
+
+        let (_, older_member) = elastos_identity::derive_did(&[45; 32]);
+        let descriptor = pool_descriptor_routed(&epoch, 1, now, POOL_AUTHORITY_SEED, &|seed| {
+            if seed == 1 {
+                older_member.clone()
+            } else {
+                elastos_identity::encode_signing_key_did(&signing_key(seed))
+            }
+        })
+        .into();
+        let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        let scope = MintReplicaScope::open(
+            home.path(),
+            cid,
+            &descriptor,
+            &current_share,
+            &[first, second],
+        )
+        .unwrap();
+        let request = serde_json::json!({"requirements": {"mint_replica_scope": scope.id()}});
+        let replica = super::super::placement_target_candidate(&older_member, now);
+        let registry = elastos_runtime::provider::ProviderRegistry::new();
+        // An unreachable holder yields no signed answer about its software.
         assert!(
-            handoff_grants(&[first, make_handoff(2, 0x82)], &current_share, &epoch, now).is_err()
+            super::super::ensure_content_via_carrier_provider_invocation(
+                &registry,
+                &replica,
+                cid,
+                &request,
+                Some(home.path()),
+            )
+            .await
+            .is_err()
+        );
+        scope.check_holder_versions().unwrap();
+
+        let older_peer = Arc::new(MockCarrierProviderPlaneInvoker::default());
+        registry.set_carrier_invoker(older_peer.clone()).await;
+        let error = super::super::ensure_content_via_carrier_provider_invocation(
+            &registry,
+            &replica,
+            cid,
+            &request,
+            Some(home.path()),
+        )
+        .await
+        .unwrap_err();
+        let conflict = crate::library::provider_error_from_for_test(&error);
+        assert_eq!(
+            conflict["attempt_conflict"]["reason"],
+            "custody_holder_update_required"
+        );
+        assert_eq!(conflict["attempt_conflict"]["can_resume"], true);
+        assert!(conflict["detail"]
+            .as_str()
+            .unwrap()
+            .contains("pool operator"));
+        assert!(scope.check_holder_versions().is_err());
+        assert!(scope.0.confirmations.lock().unwrap().is_empty());
+        let calls = older_peer.requests.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["op"], "admission");
+        assert_eq!(
+            calls[0]["request"]["mint_handoff_protocol"],
+            crate::content::MINT_HANDOFF_PROTOCOL
         );
     }
 
@@ -665,6 +894,28 @@ mod tests {
         let mut reply =
             serde_json::json!({"data":{"receipt":{"test":"signed availability bytes"}}});
         attach_ack(home.path(), &grant, &mut reply).unwrap();
+        // The earlier holder signs only the grant and the copy receipt. Its
+        // ordinary copy ACK cannot satisfy an offer carrying a handoff ticket.
+        let mut handoff_offer = grant.clone();
+        handoff_offer["payload"]["handoff"] = serde_json::json!("ticket");
+        let mut old_reply = reply.clone();
+        let mut old_payload =
+            receipt_binding(&handoff_offer, &old_reply["data"]["receipt"]).unwrap();
+        old_payload
+            .as_object_mut()
+            .unwrap()
+            .remove("retained_handoff");
+        let (signature, signer_did) = crate::crypto::domain_separated_sign(
+            &key,
+            RECEIPT_DOMAIN,
+            &serde_json::to_vec(&old_payload).unwrap(),
+        );
+        old_reply["data"]["mint_replica_ack"] = serde_json::json!({
+            "payload": old_payload, "signature": signature, "signer_did": signer_did
+        });
+        assert!(verify_ack(&handoff_offer, &sender, &old_reply).is_err());
+        attach_ack(home.path(), &handoff_offer, &mut old_reply).unwrap();
+        assert!(verify_ack(&handoff_offer, &sender, &old_reply).is_ok());
         assert!(verify_ack(&grant, &sender, &reply).is_ok());
         assert!(verify_ack(other_grant, &sender, &reply).is_err());
         assert!(verify_ack(&grant, &targets[1], &reply).is_err());
