@@ -141,24 +141,13 @@ elif [ -n "$shard" ]; then
     echo "invalid --shard range: $shard (expected 1 <= K <= N)" >&2
     exit 2
   fi
-  # release-publish.test.mjs (~9.6m) dominates serial wall time. When running 3+
-  # shards, dedicate shard 1 to it and round-robin every other file across 2..N.
-  heavy_file="scripts/release-publish.test.mjs"
+  # Round-robin every test file evenly across all N shards; each shard still runs
+  # browser/smoke tests serially in its own browser lane alongside pure-node tests.
   rest_idx=0
   for file in "${all_files[@]}"; do
-    if [ "$shard_total" -ge 3 ]; then
-      if [ "$file" = "$heavy_file" ]; then
-        [ "$shard_index" -eq 1 ] && selected_files+=("$file")
-      else
-        target_shard=$(( (rest_idx % (shard_total - 1)) + 2 ))
-        [ "$shard_index" -eq "$target_shard" ] && selected_files+=("$file")
-        rest_idx=$((rest_idx + 1))
-      fi
-    else
-      target_shard=$(( (rest_idx % shard_total) + 1 ))
-      [ "$shard_index" -eq "$target_shard" ] && selected_files+=("$file")
-      rest_idx=$((rest_idx + 1))
-    fi
+    target_shard=$(( (rest_idx % shard_total) + 1 ))
+    [ "$shard_index" -eq "$target_shard" ] && selected_files+=("$file")
+    rest_idx=$((rest_idx + 1))
   done
   if [ "${#selected_files[@]}" -eq 0 ]; then
     echo "shard $shard selected zero test files" >&2
@@ -449,7 +438,7 @@ fi
 export NODE_PATH="${browser}/node_modules"
 export BROWSER_OPERATOR_PLAYWRIGHT_CORE="${core}/node_modules/playwright-core"
 
-if [ -n "$shard" ] || [ "${#explicit_files[@]}" -gt 0 ] || [ "${ELASTOS_BEHAVIOUR_LANES:-3}" = "1" ]; then
+if [ "${#explicit_files[@]}" -gt 0 ] || [ "${ELASTOS_BEHAVIOUR_LANES:-3}" = "1" ]; then
   read -ra runner_cmd <<< "node ${RUNNER_SCRIPT}"
   exec "${runner_cmd[@]}" ${bail:+--bail} "${selected_files[@]}"
 fi
