@@ -515,7 +515,7 @@ assert(
 // every surface says to add the pool in Custody instead of offering Buy,
 // Open or Download.
 assert(
-  marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder"];')
+  marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder", "buyer_balances"];')
     && marketListingJs.includes('export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];')
     && marketListingJs.includes("Connect the default hosting pool, then try again.")
     && cardJs.includes('data-action="connect-default-pool"')
