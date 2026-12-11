@@ -905,9 +905,9 @@ export function creatorMintFrom(envelope) {
 
 /**
  * Reads the refusal of an earlier attempt that cannot continue as it stands:
- * the file changed, the account or deployment it started under changed, or a
- * request it sent has an unknown outcome. Each stays refused, and each is
- * answered by Start over.
+ * the file changed, the account or deployment it started under changed, a
+ * request it sent has an unknown outcome, or its media preparation failed.
+ * Each stays refused, and each is answered by Start over.
  */
 export function attemptConflictFrom(envelope) {
   const conflict = envelope && envelope.attempt_conflict;
@@ -1232,6 +1232,7 @@ export function failureDetailRows(error) {
       dispatch_uncertain: "a request it sent has an unknown outcome",
       approval_open: "its approval is still open. Decline it in Wallet, then try again, or resume it",
       listing_unreadable: "its listing could not be read, so it is kept as it is",
+      media_preparation_failed: "its media preparation failed",
     };
     // Why an approval could not be confirmed closed changes what helps.
     const causes = {

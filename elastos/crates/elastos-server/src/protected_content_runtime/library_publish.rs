@@ -859,8 +859,12 @@ pub(super) async fn prepare_runtime_custody_library_source(
         RuntimeMediaPreparationState::EffectPending => {
             anyhow::bail!(RUNTIME_MEDIA_PREPARATION_RECONCILIATION_MESSAGE);
         }
+        // Failed for this attempt; Start over sets it aside so a new attempt
+        // prepares the file again.
         RuntimeMediaPreparationState::Failed => {
-            anyhow::bail!("Runtime custody media preparation failed");
+            return Err(RuntimeCustodyAttemptConflict::media_preparation_failed(
+                None,
+            ));
         }
         RuntimeMediaPreparationState::Prepared => {
             validate_runtime_media_staging_root(&staging_root)?;
@@ -971,12 +975,9 @@ pub(super) async fn prepare_runtime_custody_library_source(
                 reason = failure.map_or("unknown", RuntimeMediaPreparationFailure::code),
                 "media preparation failed"
             );
-            match failure {
-                Some(failure) => {
-                    return Err(RuntimeCustodyMediaPreparationFailed::new(failure).into())
-                }
-                None => anyhow::bail!("Runtime custody media preparation failed"),
-            }
+            return Err(RuntimeCustodyAttemptConflict::media_preparation_failed(
+                failure,
+            ));
         }
         Err(RuntimeMediaProviderPrepareError::Unknown) => {
             anyhow::bail!(RUNTIME_MEDIA_PREPARATION_RECONCILIATION_MESSAGE);

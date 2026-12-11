@@ -226,9 +226,12 @@ async fn runtime_media_preparation_unknown_settlement_never_redispatches() {
     );
 }
 
+/// A settled failure stays settled for its attempt, but is answered by Start
+/// over: once the attempt is set aside, the same file asks the media provider
+/// again under an operation of its own.
 #[cfg(unix)]
 #[tokio::test]
-async fn runtime_media_preparation_settled_failure_is_terminal_and_cleans_staging() {
+async fn runtime_media_preparation_settled_failure_is_answered_by_start_over() {
     let temp = tempfile::tempdir().unwrap();
     let (data_dir, staging_root) = setup_media_preparation_root(temp.path());
     let input = media_preparation_source_input(temp.path(), "person:local:media-failed");
@@ -254,6 +257,14 @@ async fn runtime_media_preparation_settled_failure_is_terminal_and_cleans_stagin
             .await
             .expect_err("settled provider failure must remain terminal");
         assert!(error.to_string().contains("media preparation failed"));
+        let conflict = error
+            .downcast_ref::<RuntimeCustodyAttemptConflict>()
+            .expect("a settled media failure is an attempt conflict");
+        assert_eq!(
+            conflict.reason(),
+            RuntimeCustodyAttemptConflictReason::MediaPreparationFailed
+        );
+        assert!(conflict.answered_by_start_over());
     }
     assert_eq!(provider.requests.lock().await.len(), 1);
     assert_eq!(
@@ -263,7 +274,32 @@ async fn runtime_media_preparation_settled_failure_is_terminal_and_cleans_stagin
             .state(),
         RuntimeMediaPreparationState::Failed
     );
-    assert!(fs::read_dir(staging_root).unwrap().next().is_none());
+    assert!(fs::read_dir(&staging_root).unwrap().next().is_none());
+
+    // Start over sets the preparation-only attempt aside.
+    let archived = archive_runtime_custody_attempt(
+        &data_dir,
+        &input.principal_id,
+        &input.object_uri,
+        &input.source_storage,
+        RuntimeCustodyAttemptArchive {
+            mint: None,
+            stage: None,
+            reason: RuntimeCustodyAttemptArchiveReason::StartOver,
+            approval_declined: false,
+        },
+    )
+    .unwrap();
+    assert!(archived.is_some());
+    prepare_runtime_custody_library_source(&data_dir, registry.as_ref(), &input)
+        .await
+        .expect_err("the provider still fails");
+    let requests = provider.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert_ne!(
+        requests[0], requests[1],
+        "a new attempt has its own operation"
+    );
 }
 
 /// The provider's reason reaches the caller as a typed failure with a plain
@@ -309,12 +345,13 @@ async fn runtime_media_preparation_settled_failure_keeps_the_provider_reason() {
         let error = prepare_runtime_custody_library_source(&data_dir, registry.as_ref(), &input)
             .await
             .expect_err("a settled provider failure fails the preparation");
-        let typed = error.downcast_ref::<RuntimeCustodyMediaPreparationFailed>();
-        assert_eq!(typed.map(|failed| failed.failure()), expected, "{code}");
+        let typed = error
+            .downcast_ref::<RuntimeCustodyAttemptConflict>()
+            .expect("a settled media failure is an attempt conflict");
+        assert_eq!(typed.media_failure(), expected, "{code}");
         match expected {
             Some(failure) => {
                 assert_eq!(error.to_string(), failure.sentence(), "{code}");
-                assert_eq!(typed.unwrap().as_json()["reason"], code);
                 assert!(!error.to_string().contains(code), "{code}");
             }
             None => assert_eq!(

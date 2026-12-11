@@ -9893,12 +9893,6 @@ fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
     // The typed error's own sentence. It is product text for the caller.
     // A generic cause chain stays in the Runtime log.
     let mut typed_sentence = None;
-    if let Some(failed) = error
-        .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyMediaPreparationFailed>(
-    ) {
-        response["media_preparation"] = failed.as_json();
-        typed_sentence = Some(failed.to_string());
-    }
     if let Some(blocked) =
         error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorMintBlocked>()
     {
@@ -9911,6 +9905,9 @@ fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
         error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyAttemptConflict>()
     {
         response["attempt_conflict"] = conflict.as_json();
+        if let Some(failure) = conflict.media_failure() {
+            response["media_preparation"] = json!({"reason": failure.code()});
+        }
         typed_sentence = Some(conflict.to_string());
     }
     if let Some(unusable) = error
@@ -10469,6 +10466,11 @@ mod tests {
                 "dispatch_uncertain",
                 "Runtime custody mint requires cleanup reconciliation",
             ),
+            (
+                RuntimeCustodyAttemptConflictReason::MediaPreparationFailed,
+                "media_preparation_failed",
+                "Runtime custody media preparation failed",
+            ),
         ] {
             let value = super::provider_error_from(
                 "library_error",
@@ -10617,15 +10619,30 @@ mod tests {
     #[test]
     fn provider_error_from_carries_the_media_preparation_reason() {
         use crate::protected_content_runtime::{
-            RuntimeCustodyMediaPreparationFailed, RuntimeMediaPreparationFailure,
+            RuntimeCustodyAttemptConflict, RuntimeMediaPreparationFailure,
         };
         let failure = RuntimeMediaPreparationFailure::ToolsUnavailable;
         let value = super::provider_error_from(
             "library_error",
-            &anyhow::Error::new(RuntimeCustodyMediaPreparationFailed::new(failure)),
+            &RuntimeCustodyAttemptConflict::media_preparation_failed(Some(failure)),
         );
         assert_eq!(value["media_preparation"]["reason"], "tools_unavailable");
+        assert_eq!(
+            value["attempt_conflict"]["reason"],
+            "media_preparation_failed"
+        );
         assert_eq!(value["message"], failure.sentence());
+        // Without a known reason: the conflict alone, with the plain sentence.
+        let value = super::provider_error_from(
+            "library_error",
+            &RuntimeCustodyAttemptConflict::media_preparation_failed(None),
+        );
+        assert!(value.get("media_preparation").is_none());
+        assert_eq!(
+            value["attempt_conflict"]["reason"],
+            "media_preparation_failed"
+        );
+        assert_eq!(value["message"], "Runtime custody media preparation failed");
     }
 
     /// Waiting for a wallet or for finality is the expected state of a mint,

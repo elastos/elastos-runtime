@@ -1714,6 +1714,28 @@ test("Creator shows the media preparation reason the server gives", () => {
   );
 });
 
+test("a failed media preparation is answered by Start over and keeps its reason", () => {
+  const tools =
+    "This Home's media tools are not working, so it cannot prepare video or audio. The Home's operator needs to reinstall them.";
+  const response = {
+    status: "error",
+    code: "library_error",
+    message: tools,
+    media_preparation: { reason: "tools_unavailable" },
+    attempt_conflict: { reason: "media_preparation_failed", can_start_over: true, can_resume: false },
+  };
+  const error = { message: response.message, attemptConflict: attemptConflictFrom(response) };
+  assert.deepEqual(recoveryActionsFor(error), ["start_over"]);
+  assert.equal(creatorPublicErrorMessage(response.message, error), tools);
+  assert.deepEqual(
+    failureDetailRows(error).find((row) => row.label === "Earlier attempt"),
+    {
+      label: "Earlier attempt",
+      value: "cannot continue: its media preparation failed. Start over to protect it again",
+    },
+  );
+});
+
 test("a pool share refusal gives Creator the cause without a wallet, storage or retry action", () => {
   const response = {
     status: "error",

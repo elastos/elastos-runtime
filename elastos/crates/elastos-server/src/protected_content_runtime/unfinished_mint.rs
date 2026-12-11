@@ -580,6 +580,9 @@ pub(crate) enum RuntimeCustodyAttemptConflictReason {
     /// The attempt settled and its listing file cannot be read, so whether it
     /// is a live listing cannot be told; it is kept as it is.
     ListingUnreadable,
+    /// The attempt's media preparation failed and stays failed for it. Nothing
+    /// went on chain, so a new attempt prepares the file again.
+    MediaPreparationFailed,
 }
 
 /// A refusal of the kind above, carried as data so Creator can offer Start
@@ -593,6 +596,8 @@ pub(crate) struct RuntimeCustodyAttemptConflict {
     can_start_over: bool,
     /// For an approval that could not be confirmed closed: why.
     approval: Option<RuntimeCustodyApprovalConflict>,
+    /// For a failed media preparation: the provider's reason, when it gave one.
+    media_failure: Option<super::RuntimeMediaPreparationFailure>,
 }
 
 /// Why an earlier attempt's Wallet approval could not be confirmed closed.
@@ -615,7 +620,26 @@ impl RuntimeCustodyAttemptConflict {
             reason,
             can_start_over: false,
             approval: None,
+            media_failure: None,
         })
+    }
+
+    /// The refusal of an attempt whose media preparation failed, with the
+    /// provider's reason when it gave one.
+    pub(crate) fn media_preparation_failed(
+        failure: Option<super::RuntimeMediaPreparationFailure>,
+    ) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            reason: RuntimeCustodyAttemptConflictReason::MediaPreparationFailed,
+            can_start_over: false,
+            approval: None,
+            media_failure: failure,
+        })
+    }
+
+    /// The media provider's reason, for a failed media preparation.
+    pub(crate) const fn media_failure(&self) -> Option<super::RuntimeMediaPreparationFailure> {
+        self.media_failure
     }
 
     /// The refusal of an attempt whose approval could not be confirmed
@@ -631,6 +655,7 @@ impl RuntimeCustodyAttemptConflict {
             reason,
             can_start_over: false,
             approval: Some(approval),
+            media_failure: None,
         })
     }
 
@@ -643,14 +668,15 @@ impl RuntimeCustodyAttemptConflict {
         )
     }
 
-    /// Only the three refusals that stand in the way of a fresh attempt are
-    /// answered by Start over; the other two need the Wallet or an operator.
+    /// Only the refusals that stand in the way of a fresh attempt are
+    /// answered by Start over; the others need the Wallet or an operator.
     pub(crate) const fn answered_by_start_over(&self) -> bool {
         matches!(
             self.reason,
             RuntimeCustodyAttemptConflictReason::SourceChanged
                 | RuntimeCustodyAttemptConflictReason::AuthorityChanged
                 | RuntimeCustodyAttemptConflictReason::DispatchUncertain
+                | RuntimeCustodyAttemptConflictReason::MediaPreparationFailed
         )
     }
 
@@ -673,6 +699,9 @@ impl RuntimeCustodyAttemptConflict {
                 RuntimeCustodyAttemptConflictReason::ApprovalOpen => "approval_open",
                 RuntimeCustodyAttemptConflictReason::ApprovalInConnector => "approval_in_connector",
                 RuntimeCustodyAttemptConflictReason::ListingUnreadable => "listing_unreadable",
+                RuntimeCustodyAttemptConflictReason::MediaPreparationFailed => {
+                    "media_preparation_failed"
+                }
             },
             "can_start_over": self.can_start_over,
             "can_resume": self.can_resume(),
@@ -717,6 +746,9 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             }
             Some(RuntimeCustodyApprovalConflict::StillOpen) | None => {}
         }
+        if let Some(failure) = self.media_failure {
+            return formatter.write_str(failure.sentence());
+        }
         formatter.write_str(match self.reason {
             RuntimeCustodyAttemptConflictReason::SourceChanged => {
                 "Runtime custody media preparation conflicts with existing authority"
@@ -735,6 +767,9 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             }
             RuntimeCustodyAttemptConflictReason::ListingUnreadable => {
                 "This file's listing could not be read, so its earlier attempt is kept as it is"
+            }
+            RuntimeCustodyAttemptConflictReason::MediaPreparationFailed => {
+                "Runtime custody media preparation failed"
             }
         })
     }

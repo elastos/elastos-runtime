@@ -4108,35 +4108,6 @@ impl RuntimeMediaPreparationFailure {
     }
 }
 
-/// A media preparation the provider settled as failed for a known reason.
-/// Its text is the sentence for that reason; `as_json` carries the code.
-#[derive(Debug)]
-pub struct RuntimeCustodyMediaPreparationFailed {
-    failure: RuntimeMediaPreparationFailure,
-}
-
-impl RuntimeCustodyMediaPreparationFailed {
-    pub fn new(failure: RuntimeMediaPreparationFailure) -> Self {
-        Self { failure }
-    }
-
-    pub fn failure(&self) -> RuntimeMediaPreparationFailure {
-        self.failure
-    }
-
-    pub fn as_json(&self) -> Value {
-        json!({"reason": self.failure.code()})
-    }
-}
-
-impl std::fmt::Display for RuntimeCustodyMediaPreparationFailed {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.failure.sentence())
-    }
-}
-
-impl std::error::Error for RuntimeCustodyMediaPreparationFailed {}
-
 pub(super) fn runtime_media_staging_root(data_dir: &Path) -> PathBuf {
     data_dir
         .join(PROTECTED_CONTENT_ROOT)
