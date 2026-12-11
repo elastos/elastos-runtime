@@ -8,10 +8,26 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::RwLock;
 
 use super::token::TokenId;
+
+/// Durable reason a granted capability token is permanently inactive across restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DurableInactivity {
+    Expired,
+    Revoked,
+    Exhausted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TryUseFailure {
+    LimitExceeded(u32),
+    PersistenceFailed(String),
+}
+
+const DEFAULT_MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Capability store - manages token state
 ///
@@ -25,11 +41,33 @@ pub struct CapabilityStore {
     /// Per-token use counts
     use_counts: RwLock<HashMap<TokenId, u32>>,
 
-    /// Individually revoked token IDs
+    /// Subset of `use_counts` durably persisted on disk.
+    persisted_use_counts: RwLock<HashMap<TokenId, u32>>,
+
+    /// Tokens that have exhausted their bounded `max_uses` (also mirrored into `revoked_tokens` on disk
+    /// for `#706` Undo compatibility with older binaries while keeping `UseLimitExceeded` semantics).
+    exhausted_tokens: RwLock<HashSet<TokenId>>,
+
+    /// Individually revoked token IDs (in-memory fail-closed set).
     revoked_tokens: RwLock<HashSet<TokenId>>,
+
+    /// Subset of `revoked_tokens` durably persisted on disk.
+    persisted_revoked_tokens: RwLock<HashSet<TokenId>>,
+
+    /// Epoch at which each revoked/counted token was observed, enabling safe epoch compaction.
+    entry_epochs: RwLock<HashMap<TokenId, u64>>,
 
     /// Path for persistence (optional)
     storage_path: Option<PathBuf>,
+
+    /// Maximum serialized size permitted for `revoked_tokens` and `use_counts`.
+    max_state_file_bytes: u64,
+
+    /// Tracks whether `epoch` advanced on disk before compacted state + `state_epoch` synced.
+    state_epoch_dirty: AtomicBool,
+
+    /// Serializes epoch persistence and in-memory update.
+    epoch_write_lock: std::sync::Mutex<()>,
 }
 
 impl CapabilityStore {
@@ -38,13 +76,27 @@ impl CapabilityStore {
         Self {
             epoch: AtomicU64::new(0),
             use_counts: RwLock::new(HashMap::new()),
+            persisted_use_counts: RwLock::new(HashMap::new()),
+            exhausted_tokens: RwLock::new(HashSet::new()),
             revoked_tokens: RwLock::new(HashSet::new()),
+            persisted_revoked_tokens: RwLock::new(HashSet::new()),
+            entry_epochs: RwLock::new(HashMap::new()),
             storage_path: None,
+            max_state_file_bytes: DEFAULT_MAX_STATE_FILE_BYTES,
+            state_epoch_dirty: AtomicBool::new(false),
+            epoch_write_lock: std::sync::Mutex::new(()),
         }
     }
 
     /// Create a capability store with persistence
     pub async fn with_persistence(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Self::with_persistence_and_limit(path, DEFAULT_MAX_STATE_FILE_BYTES).await
+    }
+
+    async fn with_persistence_and_limit(
+        path: impl AsRef<Path>,
+        max_state_file_bytes: u64,
+    ) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
 
         // Create directory if needed
@@ -53,8 +105,15 @@ impl CapabilityStore {
         let store = Self {
             epoch: AtomicU64::new(0),
             use_counts: RwLock::new(HashMap::new()),
+            persisted_use_counts: RwLock::new(HashMap::new()),
+            exhausted_tokens: RwLock::new(HashSet::new()),
             revoked_tokens: RwLock::new(HashSet::new()),
+            persisted_revoked_tokens: RwLock::new(HashSet::new()),
+            entry_epochs: RwLock::new(HashMap::new()),
             storage_path: Some(path.clone()),
+            max_state_file_bytes,
+            state_epoch_dirty: AtomicBool::new(false),
+            epoch_write_lock: std::sync::Mutex::new(()),
         };
 
         // Load persisted state
@@ -68,38 +127,146 @@ impl CapabilityStore {
         self.epoch.load(Ordering::SeqCst)
     }
 
-    /// Advance the epoch (mass revocation)
-    ///
-    /// All tokens with epoch < new_epoch will be rejected.
-    /// Persists BEFORE updating in-memory to prevent crash-revive:
-    /// if the process dies after persist but before in-memory update,
-    /// the next startup loads the higher epoch and tokens stay revoked.
-    /// Returns the new epoch value.
-    pub fn advance_epoch(&self) -> u64 {
-        let new_epoch = self.epoch.load(Ordering::SeqCst) + 1;
-
-        // Persist FIRST — crash-safe ordering
-        if let Some(path) = &self.storage_path {
-            let epoch_path = path.join("epoch");
-            let tmp_path = path.join("epoch.tmp");
-            if let Err(e) = fs::write(&tmp_path, new_epoch.to_string())
-                .and_then(|_| fs::rename(&tmp_path, &epoch_path))
+    fn write_state_file_atomic(
+        dir: &Path,
+        filename: &str,
+        write_contents: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let target_path = dir.join(filename);
+        let tmp_path = dir.join(format!("{filename}.tmp.{}", uuid::Uuid::new_v4()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = options.open(&tmp_path)?;
+            write_contents(&mut file)?;
+            file.sync_all()?;
+            fs::rename(&tmp_path, &target_path)?;
+            let dir_handle = fs::File::open(dir)?;
+            dir_handle.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn write_u64_durable(path: &Path, filename: &str, value: u64) -> std::io::Result<()> {
+        use std::io::Write;
+        Self::write_state_file_atomic(path, filename, |file| {
+            file.write_all(value.to_string().as_bytes())
+        })
+    }
+
+    fn write_epoch_durable(path: &Path, epoch: u64) -> std::io::Result<()> {
+        Self::write_u64_durable(path, "epoch", epoch)
+    }
+
+    fn compact_for_epoch_locked(
+        current_epoch: u64,
+        revoked: &mut HashSet<TokenId>,
+        exhausted: &mut HashSet<TokenId>,
+        counts: &mut HashMap<TokenId, u32>,
+        epochs: &mut HashMap<TokenId, u64>,
+    ) {
+        revoked.retain(|id| epochs.get(id).copied().unwrap_or(current_epoch) >= current_epoch);
+        exhausted.retain(|id| epochs.get(id).copied().unwrap_or(current_epoch) >= current_epoch);
+        counts.retain(|id, _| epochs.get(id).copied().unwrap_or(current_epoch) >= current_epoch);
+        epochs.retain(|id, ep| {
+            *ep >= current_epoch
+                && (revoked.contains(id) || exhausted.contains(id) || counts.contains_key(id))
+        });
+    }
+
+    /// Advance the epoch durably and return `(old_epoch, new_epoch)` under the write lock.
+    pub fn try_advance_epoch_pair(&self) -> std::io::Result<(u64, u64)> {
+        let _guard = self
+            .epoch_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old_epoch = self.epoch.load(Ordering::SeqCst);
+        let new_epoch = old_epoch.checked_add(1).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "capability revocation epoch overflow",
+            )
+        })?;
+
+        if let Some(path) = &self.storage_path {
+            // Record pre-advance `state_epoch` BEFORE updating `epoch` so any crash between
+            // `write_epoch_durable` and compaction leaves `state_epoch < epoch` on reload.
+            Self::write_u64_durable(path, "state_epoch", old_epoch)?;
+            self.state_epoch_dirty.store(true, Ordering::SeqCst);
+            if let Err(e) = Self::write_epoch_durable(path, new_epoch) {
+                self.state_epoch_dirty.store(false, Ordering::SeqCst);
+                let epoch_path = path.join("epoch");
                 tracing::error!(
-                    "CRITICAL: Failed to persist epoch to {}: {}. Epoch advance aborted.",
+                    "CRITICAL: Failed to durably persist epoch to {}: {}. Epoch advance aborted.",
                     epoch_path.display(),
                     e
                 );
-                // Do NOT advance in-memory if persistence failed —
-                // better to fail the revocation than to have in-memory
-                // and on-disk diverge.
-                return self.epoch.load(Ordering::SeqCst);
+                return Err(e);
             }
         }
 
-        // Only update in-memory after successful persistence
         self.epoch.store(new_epoch, Ordering::SeqCst);
-        new_epoch
+
+        // Immediately compact obsolete pre-epoch entries under canonical lock order.
+        let mut revoked = self
+            .revoked_tokens
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut exhausted = self
+            .exhausted_tokens
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut counts = self.use_counts.write().unwrap_or_else(|e| e.into_inner());
+        let mut epochs = self.entry_epochs.write().unwrap_or_else(|e| e.into_inner());
+        Self::compact_for_epoch_locked(
+            new_epoch,
+            &mut revoked,
+            &mut exhausted,
+            &mut counts,
+            &mut epochs,
+        );
+        drop(epochs);
+        if let Some(path) = &self.storage_path {
+            self.persist_revoked_tokens(&revoked, &exhausted)?;
+            *self
+                .persisted_revoked_tokens
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = revoked.clone();
+            self.persist_use_counts(&counts, &exhausted)?;
+            *self
+                .persisted_use_counts
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = counts.clone();
+            Self::write_u64_durable(path, "state_epoch", new_epoch)?;
+            self.state_epoch_dirty.store(false, Ordering::SeqCst);
+        }
+
+        Ok((old_epoch, new_epoch))
+    }
+
+    /// Advance the epoch durably (mass revocation).
+    ///
+    /// Persists, fsyncs file and parent directory, and updates in-memory state
+    /// only after durable persistence succeeds.
+    pub fn try_advance_epoch(&self) -> std::io::Result<u64> {
+        self.try_advance_epoch_pair()
+            .map(|(_, new_epoch)| new_epoch)
+    }
+
+    /// Advance the epoch (mass revocation), returning the unchanged epoch on failure.
+    pub fn advance_epoch(&self) -> u64 {
+        self.try_advance_epoch()
+            .unwrap_or_else(|_| self.epoch.load(Ordering::SeqCst))
     }
 
     /// Set the epoch to a specific value (for initialization/loading)
@@ -114,7 +281,7 @@ impl CapabilityStore {
 
     /// Get the use count for a token
     pub async fn get_use_count(&self, token_id: &TokenId) -> u32 {
-        let counts = self.use_counts.read().await;
+        let counts = self.use_counts.read().unwrap_or_else(|e| e.into_inner());
         counts.get(token_id).copied().unwrap_or(0)
     }
 
@@ -122,7 +289,7 @@ impl CapabilityStore {
     ///
     /// Returns the new use count.
     pub async fn increment_use_count(&self, token_id: &TokenId) -> u32 {
-        let mut counts = self.use_counts.write().await;
+        let mut counts = self.use_counts.write().unwrap_or_else(|e| e.into_inner());
         let count = counts.entry(*token_id).or_insert(0);
         *count += 1;
         *count
@@ -138,98 +305,553 @@ impl CapabilityStore {
     ///
     /// This prevents the TOCTOU race in separate read-then-write use-count checks.
     pub async fn try_use_token(&self, token_id: &TokenId, max_uses: u32) -> Result<u32, u32> {
-        let mut counts = self.use_counts.write().await;
-        let count = counts.entry(*token_id).or_insert(0);
-        if *count >= max_uses {
-            return Err(*count);
+        match self.try_use_token_durable(token_id, max_uses).await {
+            Ok(n) => Ok(n),
+            Err(TryUseFailure::LimitExceeded(current)) => Err(current),
+            Err(TryUseFailure::PersistenceFailed(_)) => Err(0),
         }
-        *count += 1;
-        Ok(*count)
+    }
+
+    pub(crate) async fn try_use_token_durable(
+        &self,
+        token_id: &TokenId,
+        max_uses: u32,
+    ) -> Result<u32, TryUseFailure> {
+        let _epoch_guard = self
+            .epoch_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut revoked = self
+            .revoked_tokens
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut exhausted = self
+            .exhausted_tokens
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut counts = self.use_counts.write().unwrap_or_else(|e| e.into_inner());
+        let mut epochs = self.entry_epochs.write().unwrap_or_else(|e| e.into_inner());
+        let current_epoch = self.current_epoch();
+        Self::compact_for_epoch_locked(
+            current_epoch,
+            &mut revoked,
+            &mut exhausted,
+            &mut counts,
+            &mut epochs,
+        );
+        let current = counts.get(token_id).copied().unwrap_or(0);
+        if current >= max_uses {
+            return Err(TryUseFailure::LimitExceeded(current));
+        }
+        let new_count = current + 1;
+        let had_epoch = epochs.contains_key(token_id);
+        let was_exhausted = exhausted.contains(token_id);
+        counts.insert(*token_id, new_count);
+        epochs.entry(*token_id).or_insert(current_epoch);
+        let became_exhausted = new_count >= max_uses;
+        if became_exhausted {
+            exhausted.insert(*token_id);
+        }
+        if let Some(path) = &self.storage_path {
+            let dirty = self.state_epoch_dirty.load(Ordering::SeqCst);
+            // Commit `revoked_tokens` BEFORE `use_counts` when exhaustion occurs so an Undo crash
+            // between the two files always fails closed on older binaries (which only read `revoked_tokens`).
+            if became_exhausted || dirty {
+                if let Err(err) = self.persist_revoked_tokens(&revoked, &exhausted) {
+                    if current == 0 {
+                        counts.remove(token_id);
+                    } else {
+                        counts.insert(*token_id, current);
+                    }
+                    if became_exhausted && !was_exhausted {
+                        exhausted.remove(token_id);
+                    }
+                    if !had_epoch && current == 0 && !revoked.contains(token_id) && !was_exhausted {
+                        epochs.remove(token_id);
+                    }
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to persist capability revoked/exhausted tokens; failing closed"
+                    );
+                    return Err(TryUseFailure::PersistenceFailed(err.to_string()));
+                }
+                *self
+                    .persisted_revoked_tokens
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = revoked.clone();
+            }
+            if let Err(err) = self.persist_use_counts(&counts, &exhausted) {
+                // If `revoked_tokens` already recorded exhaustion on disk, keep in-memory `exhausted`
+                // and `counts` consistent with fail-closed behavior while still returning PersistenceFailed.
+                if !became_exhausted {
+                    if current == 0 {
+                        counts.remove(token_id);
+                    } else {
+                        counts.insert(*token_id, current);
+                    }
+                    if !had_epoch && current == 0 && !revoked.contains(token_id) && !was_exhausted {
+                        epochs.remove(token_id);
+                    }
+                }
+                tracing::warn!(
+                    error = %err,
+                    "Failed to persist capability token use count; failing closed"
+                );
+                return Err(TryUseFailure::PersistenceFailed(err.to_string()));
+            }
+            *self
+                .persisted_use_counts
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = counts.clone();
+            if dirty {
+                Self::write_u64_durable(path, "state_epoch", current_epoch)
+                    .map_err(|err| TryUseFailure::PersistenceFailed(err.to_string()))?;
+                self.state_epoch_dirty.store(false, Ordering::SeqCst);
+            }
+        }
+        Ok(new_count)
     }
 
     /// Revoke a specific token
     pub async fn revoke_token(&self, token_id: TokenId) -> std::io::Result<()> {
-        let mut revoked = self.revoked_tokens.write().await;
-        revoked.insert(token_id);
+        let _epoch_guard = self
+            .epoch_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut revoked = self
+            .revoked_tokens
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut exhausted = self
+            .exhausted_tokens
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut counts = self.use_counts.write().unwrap_or_else(|e| e.into_inner());
+        let mut epochs = self.entry_epochs.write().unwrap_or_else(|e| e.into_inner());
+        let current_epoch = self.current_epoch();
+        Self::compact_for_epoch_locked(
+            current_epoch,
+            &mut revoked,
+            &mut exhausted,
+            &mut counts,
+            &mut epochs,
+        );
+        let was_present = !revoked.insert(token_id);
+        let had_epoch = epochs.contains_key(&token_id);
+        epochs.entry(token_id).or_insert(current_epoch);
         // Serialize the snapshot and its replacement under the same lock.
-        // An I/O error still leaves the token revoked in this process.
-        self.persist_revoked_tokens(&revoked)
+        // For bounded-capacity InvalidData errors before disk publish, keep state loadable;
+        // for I/O errors, keep in-memory revocation while only updating `persisted_revoked_tokens` on success.
+        if let Err(err) = self.persist_revoked_tokens(&revoked, &exhausted) {
+            if err.kind() == std::io::ErrorKind::InvalidData && !was_present {
+                revoked.remove(&token_id);
+                if !had_epoch && !exhausted.contains(&token_id) && !counts.contains_key(&token_id) {
+                    epochs.remove(&token_id);
+                }
+            }
+            return Err(err);
+        }
+        if let Some(path) = &self.storage_path {
+            *self
+                .persisted_revoked_tokens
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = revoked.clone();
+            if self.state_epoch_dirty.load(Ordering::SeqCst) {
+                self.persist_use_counts(&counts, &exhausted)?;
+                *self
+                    .persisted_use_counts
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = counts.clone();
+                Self::write_u64_durable(path, "state_epoch", current_epoch)?;
+                self.state_epoch_dirty.store(false, Ordering::SeqCst);
+            }
+        }
+        Ok(())
     }
 
     /// Check if a specific token is revoked
     pub async fn is_token_revoked(&self, token_id: &TokenId) -> bool {
-        let revoked = self.revoked_tokens.read().await;
+        let revoked = self
+            .revoked_tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         revoked.contains(token_id)
+    }
+
+    /// Returns a durable inactivity reason if the token is permanently invalid across restarts
+    /// (time-expired, below persisted epoch, or durably persisted in `revoked_tokens`).
+    pub(crate) async fn durable_inactivity(
+        &self,
+        token: &super::token::CapabilityToken,
+    ) -> Option<DurableInactivity> {
+        let now = crate::primitives::time::SecureTimestamp::now();
+        if token
+            .expiry()
+            .is_some_and(|exp| exp.unix_secs <= now.unix_secs)
+        {
+            return Some(DurableInactivity::Expired);
+        }
+        let revoked_in_store = if self.storage_path.is_some() {
+            self.persisted_revoked_tokens
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&token.id)
+        } else {
+            self.revoked_tokens
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&token.id)
+        };
+        if token.constraints.epoch < self.current_epoch() || revoked_in_store {
+            return Some(DurableInactivity::Revoked);
+        }
+        if let Some(max_uses) = token.constraints.max_uses {
+            let used_in_store = if self.storage_path.is_some() {
+                self.persisted_use_counts
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&token.id)
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                self.use_counts
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&token.id)
+                    .copied()
+                    .unwrap_or(0)
+            };
+            if used_in_store >= max_uses {
+                return Some(DurableInactivity::Exhausted);
+            }
+        }
+        None
+    }
+
+    /// Returns true if a token is expired, invalidated by epoch/revocation, or has exhausted uses.
+    pub async fn is_token_inactive(&self, token: &super::token::CapabilityToken) -> bool {
+        if self.durable_inactivity(token).await.is_some() {
+            return true;
+        }
+        if self.is_token_revoked(&token.id).await {
+            return true;
+        }
+        if let Some(max_uses) = token.constraints.max_uses {
+            return self.get_use_count(&token.id).await >= max_uses;
+        }
+        false
     }
 
     /// Persist state to disk
     pub async fn persist(&self) -> std::io::Result<()> {
         if let Some(path) = &self.storage_path {
-            // Persist epoch
-            let epoch_path = path.join("epoch");
-            fs::write(epoch_path, self.current_epoch().to_string())?;
+            let _guard = self
+                .epoch_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_epoch = self.current_epoch();
+            Self::write_epoch_durable(path, current_epoch)?;
 
-            // Persist revoked tokens
-            self.persist_revoked_tokens(&*self.revoked_tokens.write().await)?;
+            let mut revoked = self
+                .revoked_tokens
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut exhausted = self
+                .exhausted_tokens
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut counts = self.use_counts.write().unwrap_or_else(|e| e.into_inner());
+            let mut epochs = self.entry_epochs.write().unwrap_or_else(|e| e.into_inner());
+            Self::compact_for_epoch_locked(
+                current_epoch,
+                &mut revoked,
+                &mut exhausted,
+                &mut counts,
+                &mut epochs,
+            );
+            drop(epochs);
+            self.persist_revoked_tokens(&revoked, &exhausted)?;
+            *self
+                .persisted_revoked_tokens
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = revoked.clone();
+            self.persist_use_counts(&counts, &exhausted)?;
+            *self
+                .persisted_use_counts
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = counts.clone();
+            Self::write_u64_durable(path, "state_epoch", current_epoch)?;
+            self.state_epoch_dirty.store(false, Ordering::SeqCst);
         }
         Ok(())
     }
 
-    /// Load state from disk
+    fn read_bounded_state_file(path: &Path, max_bytes: u64) -> std::io::Result<Option<String>> {
+        use std::io::Read as _;
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid capability state file {}", path.display()),
+            ));
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(path)?;
+        let fmeta = file.metadata()?;
+        if !fmeta.is_file() || fmeta.len() > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("oversized capability state file {}", path.display()),
+            ));
+        }
+        let mut content = String::with_capacity(fmeta.len() as usize);
+        (&mut file)
+            .take(max_bytes + 1)
+            .read_to_string(&mut content)?;
+        if content.len() as u64 > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("oversized capability state file {}", path.display()),
+            ));
+        }
+        Ok(Some(content))
+    }
+
+    /// Load state from disk (fail closed if an existing epoch or revocation file is unreadable/corrupt).
     async fn load_state(&self) -> std::io::Result<()> {
+        const MAX_EPOCH_FILE_BYTES: u64 = 64;
         if let Some(path) = &self.storage_path {
             // Load epoch
             let epoch_path = path.join("epoch");
-            if epoch_path.exists() {
-                if let Ok(content) = fs::read_to_string(&epoch_path) {
-                    if let Ok(epoch) = content.trim().parse::<u64>() {
-                        self.set_epoch(epoch);
+            if let Some(content) = Self::read_bounded_state_file(&epoch_path, MAX_EPOCH_FILE_BYTES)?
+            {
+                let epoch = content.trim().parse::<u64>().map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid persisted epoch {}: {}", epoch_path.display(), e),
+                    )
+                })?;
+                self.set_epoch(epoch);
+            }
+            let loaded_epoch = self.current_epoch();
+
+            let state_epoch_path = path.join("state_epoch");
+            let state_epoch = if let Some(content) =
+                Self::read_bounded_state_file(&state_epoch_path, MAX_EPOCH_FILE_BYTES)?
+            {
+                Some(content.trim().parse::<u64>().map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "invalid persisted state_epoch {}: {}",
+                            state_epoch_path.display(),
+                            e
+                        ),
+                    )
+                })?)
+            } else {
+                None
+            };
+            // If an epoch advance crashed after committing `epoch` before compacting old files,
+            // every record in `revoked_tokens`/`use_counts` is strictly from `< loaded_epoch`.
+            if state_epoch.is_some_and(|se| se < loaded_epoch) {
+                let empty_revoked = HashSet::new();
+                let empty_counts = HashMap::new();
+                self.persist_revoked_tokens(&empty_revoked, &empty_revoked)?;
+                self.persist_use_counts(&empty_counts, &empty_revoked)?;
+                Self::write_u64_durable(path, "state_epoch", loaded_epoch)?;
+                return Ok(());
+            }
+
+            // Load persisted use counts first so exhausted tokens are separated from explicit
+            // revocations (preserving UseLimitExceeded while `#706` Undo still sees `revoked_tokens`).
+            let use_counts_path = path.join("use_counts");
+            if let Some(content) =
+                Self::read_bounded_state_file(&use_counts_path, self.max_state_file_bytes)?
+            {
+                let mut exhausted = self
+                    .exhausted_tokens
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut counts = self.use_counts.write().unwrap_or_else(|e| e.into_inner());
+                let mut epochs = self.entry_epochs.write().unwrap_or_else(|e| e.into_inner());
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
                     }
+                    let mut parts = trimmed.split(':');
+                    let id_hex = parts.next().ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid use count entry in {}", use_counts_path.display()),
+                        )
+                    })?;
+                    let count_str = parts.next().ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid use count entry in {}", use_counts_path.display()),
+                        )
+                    })?;
+                    let exhausted_flag = match parts.next() {
+                        Some("1") => true,
+                        Some("0") | None => false,
+                        Some(_) => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("invalid exhausted flag in {}", use_counts_path.display()),
+                            ));
+                        }
+                    };
+                    if parts.next().is_some() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid trailing field in {}", use_counts_path.display()),
+                        ));
+                    }
+                    let bytes = hex::decode(id_hex.trim()).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid token id in {}: {}", use_counts_path.display(), e),
+                        )
+                    })?;
+                    if bytes.len() != 16 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid token id length in {}", use_counts_path.display()),
+                        ));
+                    }
+                    let count = count_str.trim().parse::<u32>().map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid use count in {}: {}", use_counts_path.display(), e),
+                        )
+                    })?;
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(&bytes);
+                    let id = TokenId(arr);
+                    counts.insert(id, count);
+                    if exhausted_flag {
+                        exhausted.insert(id);
+                    }
+                    epochs.entry(id).or_insert(loaded_epoch);
                 }
+                *self
+                    .persisted_use_counts
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = counts.clone();
             }
 
             // Load revoked tokens
             let revoked_path = path.join("revoked_tokens");
-            if revoked_path.exists() {
-                if let Ok(content) = fs::read_to_string(&revoked_path) {
-                    let mut revoked = self.revoked_tokens.write().await;
-                    for line in content.lines() {
-                        if let Ok(bytes) = hex::decode(line.trim()) {
-                            if bytes.len() == 16 {
-                                let mut arr = [0u8; 16];
-                                arr.copy_from_slice(&bytes);
-                                revoked.insert(TokenId(arr));
-                            }
-                        }
+            if let Some(content) =
+                Self::read_bounded_state_file(&revoked_path, self.max_state_file_bytes)?
+            {
+                let mut revoked = self
+                    .revoked_tokens
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let exhausted = self
+                    .exhausted_tokens
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut epochs = self.entry_epochs.write().unwrap_or_else(|e| e.into_inner());
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
                     }
+                    let bytes = hex::decode(trimmed).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid revoked token entry in {}: {}",
+                                revoked_path.display(),
+                                e
+                            ),
+                        )
+                    })?;
+                    if bytes.len() != 16 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid revoked token length in {}", revoked_path.display()),
+                        ));
+                    }
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(&bytes);
+                    let id = TokenId(arr);
+                    if !exhausted.contains(&id) {
+                        revoked.insert(id);
+                    }
+                    epochs.entry(id).or_insert(loaded_epoch);
                 }
+                *self
+                    .persisted_revoked_tokens
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = revoked.clone();
             }
         }
         Ok(())
     }
 
-    /// Persist revoked tokens to disk (atomic write via temp + rename)
-    fn persist_revoked_tokens(&self, revoked: &HashSet<TokenId>) -> std::io::Result<()> {
+    fn write_bounded_state_bytes(&self, filename: &str, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
+        if bytes.len() as u64 > self.max_state_file_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "capability state file {} exceeds maximum size ({} > {})",
+                    filename,
+                    bytes.len(),
+                    self.max_state_file_bytes
+                ),
+            ));
+        }
         if let Some(path) = &self.storage_path {
-            let revoked_path = path.join("revoked_tokens");
-            let tmp_path = path.join("revoked_tokens.tmp");
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut file = options.open(&tmp_path)?;
-            for id in revoked {
-                writeln!(file, "{}", hex::encode(id.0))?;
-            }
-            file.sync_all()?;
-            fs::rename(&tmp_path, &revoked_path)?;
-            fs::File::open(path)?.sync_all()?;
+            Self::write_state_file_atomic(path, filename, |file| file.write_all(bytes))?;
         }
         Ok(())
+    }
+
+    /// Persist revoked + exhausted tokens to disk (`revoked_tokens` stays pure hex lines for `#706` Undo).
+    fn persist_revoked_tokens(
+        &self,
+        revoked: &HashSet<TokenId>,
+        exhausted: &HashSet<TokenId>,
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        for id in revoked.union(exhausted) {
+            writeln!(buf, "{}", hex::encode(id.0))?;
+        }
+        self.write_bounded_state_bytes("revoked_tokens", &buf)
+    }
+
+    /// Persist token use counts to disk (atomic write via temp + rename, bounded to `max_state_file_bytes`)
+    fn persist_use_counts(
+        &self,
+        counts: &HashMap<TokenId, u32>,
+        exhausted: &HashSet<TokenId>,
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        for (id, count) in counts {
+            if *count > 0 {
+                let flag = u8::from(exhausted.contains(id));
+                writeln!(buf, "{}:{count}:{flag}", hex::encode(id.0))?;
+            }
+        }
+        self.write_bounded_state_bytes("use_counts", &buf)
     }
 }
 
@@ -323,5 +945,226 @@ mod tests {
             let token_id = TokenId::from_bytes([1u8; 16]);
             assert!(store.is_token_revoked(&token_id).await);
         }
+    }
+
+    #[tokio::test]
+    async fn test_try_advance_epoch_fails_when_epoch_target_is_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(temp_dir.path())
+            .await
+            .unwrap();
+        assert_eq!(store.current_epoch(), 0);
+        // Replacing `epoch` with a non-empty directory makes rename fail reliably.
+        let epoch_dir = temp_dir.path().join("epoch");
+        fs::create_dir(&epoch_dir).unwrap();
+        fs::write(epoch_dir.join("keep"), b"x").unwrap();
+
+        let err = store.try_advance_epoch().unwrap_err();
+        assert!(err.raw_os_error().is_some());
+        assert_eq!(store.current_epoch(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_load_state_fails_closed_on_corrupted_epoch() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(temp_dir.path().join("epoch"), b"").unwrap();
+        let err = CapabilityStore::with_persistence(temp_dir.path())
+            .await
+            .err()
+            .expect("empty/corrupted epoch file must fail closed instead of resetting to 0");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn test_use_counts_persist_across_reload() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let token_id = TokenId::from_bytes([7u8; 16]);
+        {
+            let store = CapabilityStore::with_persistence(temp_dir.path())
+                .await
+                .unwrap();
+            assert_eq!(store.try_use_token(&token_id, 1).await, Ok(1));
+            assert_eq!(store.try_use_token(&token_id, 1).await, Err(1));
+        }
+
+        let reloaded = CapabilityStore::with_persistence(temp_dir.path())
+            .await
+            .unwrap();
+        assert_eq!(reloaded.get_use_count(&token_id).await, 1);
+        assert_eq!(reloaded.try_use_token(&token_id, 1).await, Err(1));
+    }
+
+    #[tokio::test]
+    async fn test_try_use_token_fails_closed_when_use_counts_target_is_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(temp_dir.path())
+            .await
+            .unwrap();
+        fs::create_dir(temp_dir.path().join("use_counts")).unwrap();
+        let token_id = TokenId::from_bytes([9u8; 16]);
+        assert!(matches!(
+            store.try_use_token_durable(&token_id, 1).await,
+            Err(TryUseFailure::PersistenceFailed(_))
+        ));
+        assert_eq!(store.get_use_count(&token_id).await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_bounded_writer_and_epoch_compaction_keep_store_reloadable() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // Each revoked_tokens line is 33 bytes, so 100 bytes allows at most 3 entries.
+        let store = CapabilityStore::with_persistence_and_limit(temp_dir.path(), 100)
+            .await
+            .unwrap();
+        for i in 1u8..=3 {
+            store
+                .revoke_token(TokenId::from_bytes([i; 16]))
+                .await
+                .unwrap();
+        }
+        let err = store
+            .revoke_token(TokenId::from_bytes([4u8; 16]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Existing persisted state remains safely loadable (never exceeds loader limit).
+        let reloaded = CapabilityStore::with_persistence_and_limit(temp_dir.path(), 100)
+            .await
+            .unwrap();
+        // Advancing epoch makes the 3 epoch-0 revocations redundant and compacts them away.
+        assert_eq!(reloaded.try_advance_epoch_pair().unwrap(), (0, 1));
+        reloaded
+            .revoke_token(TokenId::from_bytes([4u8; 16]))
+            .await
+            .unwrap();
+        assert!(
+            reloaded
+                .is_token_revoked(&TokenId::from_bytes([4u8; 16]))
+                .await
+        );
+        assert!(
+            !reloaded
+                .is_token_revoked(&TokenId::from_bytes([1u8; 16]))
+                .await
+        );
+        assert!(reloaded.entry_epochs.read().unwrap().len() <= 1);
+    }
+
+    #[tokio::test]
+    async fn test_exhausted_once_token_writes_revoked_tokens_for_undo_and_recovers_crash_compaction(
+    ) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let once_id = TokenId::from_bytes([11u8; 16]);
+        {
+            let store = CapabilityStore::with_persistence(temp_dir.path())
+                .await
+                .unwrap();
+            assert_eq!(store.try_use_token_durable(&once_id, 1).await, Ok(1));
+            // Old binary on Undo reads `revoked_tokens` and MUST see `once_id`!
+            let revoked_raw = fs::read_to_string(temp_dir.path().join("revoked_tokens")).unwrap();
+            assert!(revoked_raw.contains(&hex::encode(once_id.0)));
+        }
+
+        // Current binary still sees UseLimitExceeded (NOT TokenRevoked) on reopen.
+        let reopened = CapabilityStore::with_persistence(temp_dir.path())
+            .await
+            .unwrap();
+        assert!(!reopened.is_token_revoked(&once_id).await);
+        assert_eq!(
+            reopened.try_use_token_durable(&once_id, 1).await,
+            Err(TryUseFailure::LimitExceeded(1))
+        );
+
+        // Simulate crash after `epoch` advanced to 1 while `state_epoch` remained 0 and files
+        // still contain epoch-0 entries: reload must immediately compact them away.
+        fs::write(temp_dir.path().join("state_epoch"), b"0").unwrap();
+        fs::write(temp_dir.path().join("epoch"), b"1").unwrap();
+        let crashed_reload = CapabilityStore::with_persistence(temp_dir.path())
+            .await
+            .unwrap();
+        assert_eq!(crashed_reload.current_epoch(), 1);
+        assert_eq!(crashed_reload.get_use_count(&once_id).await, 0);
+        assert!(fs::read_to_string(temp_dir.path().join("revoked_tokens"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            fs::read_to_string(temp_dir.path().join("state_epoch")).unwrap(),
+            "1"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_exhausted_once_token_writes_revoked_tokens_before_use_counts_on_fault() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(temp_dir.path())
+            .await
+            .unwrap();
+        let once_id = TokenId::from_bytes([21u8; 16]);
+        fs::create_dir(temp_dir.path().join("use_counts")).unwrap();
+
+        let res = store.try_use_token_durable(&once_id, 1).await;
+        assert!(matches!(res, Err(TryUseFailure::PersistenceFailed(_))));
+
+        // Even when `use_counts` failed, `revoked_tokens` already committed first so Undo fails closed.
+        let revoked_raw = fs::read_to_string(temp_dir.path().join("revoked_tokens")).unwrap();
+        assert!(revoked_raw.contains(&hex::encode(once_id.0)));
+
+        // Reloading (after removing the obstructing directory) still sees the token disabled.
+        fs::remove_dir(temp_dir.path().join("use_counts")).unwrap();
+        let reloaded = CapabilityStore::with_persistence(temp_dir.path())
+            .await
+            .unwrap();
+        assert!(reloaded.is_token_revoked(&once_id).await);
+    }
+
+    #[tokio::test]
+    async fn test_try_advance_epoch_propagates_compaction_failure_and_serializes_mutations() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            CapabilityStore::with_persistence(temp_dir.path())
+                .await
+                .unwrap(),
+        );
+        // Obstruct `revoked_tokens` compaction target with a directory so post-epoch compaction fails.
+        fs::create_dir(temp_dir.path().join("revoked_tokens")).unwrap();
+        let err = store.try_advance_epoch_pair().unwrap_err();
+        assert!(err.kind() == std::io::ErrorKind::IsADirectory || !err.to_string().is_empty());
+        assert_eq!(store.current_epoch(), 1);
+        fs::remove_dir(temp_dir.path().join("revoked_tokens")).unwrap();
+
+        // Next mutation under epoch_write_lock heals dirty state_epoch and retains new-epoch state.
+        let new_tok = TokenId::from_bytes([33u8; 16]);
+        store.revoke_token(new_tok).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(temp_dir.path().join("state_epoch")).unwrap(),
+            "1"
+        );
+        let reloaded = CapabilityStore::with_persistence(temp_dir.path())
+            .await
+            .unwrap();
+        assert!(reloaded.is_token_revoked(&new_tok).await);
+
+        // Concurrent epoch advances and revocations serialize cleanly under epoch_write_lock.
+        let s1 = std::sync::Arc::clone(&store);
+        let s2 = std::sync::Arc::clone(&store);
+        let t1 = tokio::spawn(async move {
+            for _ in 0..8 {
+                let _ = s1.try_advance_epoch_pair().unwrap();
+            }
+        });
+        let t2 = tokio::spawn(async move {
+            for i in 0..8u8 {
+                s2.revoke_token(TokenId::from_bytes([100 + i; 16]))
+                    .await
+                    .unwrap();
+            }
+        });
+        t1.await.unwrap();
+        t2.await.unwrap();
+        assert_eq!(
+            fs::read_to_string(temp_dir.path().join("state_epoch")).unwrap(),
+            store.current_epoch().to_string()
+        );
     }
 }

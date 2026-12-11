@@ -30,21 +30,12 @@ async fn discard_staged_setup(
     authorize()?;
     crate::api::model_provider_config::require_staged_hosted_key(data_dir, id)?;
     #[cfg(unix)]
-    let _ended = crate::api::model_provider_egress_decision::end_offer(data_dir, id)?;
+    let _end = crate::api::hosted_egress_admission::begin_hosted_end(data_dir, id).await;
+    authorize()?;
     #[cfg(unix)]
-    let _end = if _ended > 0 {
-        Some(crate::api::hosted_egress_admission::begin_hosted_end(data_dir, id).await)
-    } else {
-        None
-    };
+    let _ended = crate::api::model_provider_egress_decision::end_offer(data_dir, id)?;
     authorize()?;
     crate::api::model_provider_config::discard_staged_hosted_key(data_dir, id)?;
-    #[cfg(unix)]
-    let _cleanup_end = if _end.is_none() {
-        Some(crate::api::hosted_egress_admission::begin_hosted_end(data_dir, id).await)
-    } else {
-        None
-    };
     Ok(())
 }
 
@@ -635,6 +626,13 @@ pub(super) async fn system_approval_lens_revoke(
     if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
         return system_error_response(err);
     }
+    // Drain and fence active hosted egress BEFORE rechecking admin + committing durable End on disk.
+    #[cfg(unix)]
+    let _end =
+        crate::api::hosted_egress_admission::begin_hosted_end(&state.data_dir, &req.id).await;
+    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
+        return system_error_response(err);
+    }
     #[cfg(unix)]
     let ended_https =
         match crate::api::model_provider_egress_decision::end_offer(&state.data_dir, &req.id) {
@@ -648,13 +646,6 @@ pub(super) async fn system_approval_lens_revoke(
         crate::jev_approval_lens::end_connection_approval(&state.data_dir, &req.id)
     } else {
         Ok(())
-    };
-    // Commit the owner's authority change before cancelling admitted sends.
-    #[cfg(unix)]
-    let _end = if ended_https > 0 {
-        Some(crate::api::hosted_egress_admission::begin_hosted_end(&state.data_dir, &req.id).await)
-    } else {
-        None
     };
     if let Err(err) = ended_jev {
         return system_error_response(err);
@@ -974,23 +965,24 @@ pub(super) async fn system_ai_provider_delete(
         Ok(offer_id) => offer_id,
         Err(err) => return system_error_response(err),
     };
+    let _model_share_guard = super::gateway_model_service::model_share_gate()
+        .write()
+        .await;
+    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
+        return system_error_response(err);
+    }
+    #[cfg(unix)]
+    let _end =
+        crate::api::hosted_egress_admission::begin_hosted_end(&state.data_dir, &offer_id).await;
+    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
+        return system_error_response(err);
+    }
     #[cfg(unix)]
     let _ended =
         match crate::api::model_provider_egress_decision::end_offer(&state.data_dir, &offer_id) {
             Ok(ended) => ended,
             Err(err) => return system_error_response(err),
         };
-    #[cfg(unix)]
-    let _end = if _ended > 0 {
-        Some(
-            crate::api::hosted_egress_admission::begin_hosted_end(&state.data_dir, &offer_id).await,
-        )
-    } else {
-        None
-    };
-    let _model_share_guard = super::gateway_model_service::model_share_gate()
-        .write()
-        .await;
     if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
         return system_error_response(err);
     }
@@ -1000,14 +992,6 @@ pub(super) async fn system_ai_provider_delete(
     ) {
         return system_error_response(err);
     }
-    #[cfg(unix)]
-    let _removal_end = if _end.is_none() {
-        Some(
-            crate::api::hosted_egress_admission::begin_hosted_end(&state.data_dir, &offer_id).await,
-        )
-    } else {
-        None
-    };
     if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
         return system_error_response(err);
     }
@@ -1312,5 +1296,77 @@ mod parse_tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "fixture/model");
         assert_eq!(models[0].privacy.as_deref(), Some("private"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discard_staged_setup_rechecks_auth_after_drain_before_ending_offer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let offer_id = "openrouter-staged-revoked";
+        let owner_proof_id = "proof:passkey:owner";
+        crate::api::model_provider_config::stage_hosted_key(
+            dir.path(),
+            offer_id,
+            "OpenRouter",
+            "sk-or-v1-test",
+            None,
+        )
+        .unwrap();
+        let mut decisions =
+            crate::api::model_provider_egress_decision::decisions(dir.path()).unwrap();
+        decisions.decisions.push(
+            crate::api::model_provider_egress_decision::EgressDecision {
+                id: "dec-1".into(),
+                offer_id: offer_id.into(),
+                effect: "probe".into(),
+                method: "GET".into(),
+                url: "https://openrouter.ai/api/v1/key".into(),
+                configuration_id: "cfg-1".into(),
+                recipient: "openrouter".into(),
+                payer: owner_proof_id.into(),
+                owner_proof_binding_id: owner_proof_id.into(),
+                status: crate::api::model_provider_egress_decision::DecisionStatus::Approved,
+                decided_at_ms: 1,
+                expires_at_ms: u64::MAX / 2,
+                remaining_uses: None,
+            },
+        );
+        crate::api::model_provider_config::write_hosted_egress_decisions(
+            dir.path(),
+            &serde_json::to_vec(&decisions).unwrap(),
+        )
+        .unwrap();
+
+        let held = crate::api::hosted_egress_admission::hold_admission_for_test(dir.path(), offer_id)
+            .await;
+        let authorized = Arc::new(AtomicBool::new(true));
+        let auth_flag = Arc::clone(&authorized);
+        let data_dir = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            super::discard_staged_setup(&data_dir, offer_id, || {
+                if auth_flag.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    anyhow::bail!("passkey revoked mid-drain")
+                }
+            })
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        authorized.store(false, Ordering::SeqCst);
+        drop(held);
+
+        let err = task.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("revoked mid-drain"));
+        let after = crate::api::model_provider_egress_decision::decisions(dir.path()).unwrap();
+        assert_eq!(
+            after.decisions[0].status,
+            crate::api::model_provider_egress_decision::DecisionStatus::Approved,
+            "passkey revoked during drain must not durably end provider offer"
+        );
     }
 }

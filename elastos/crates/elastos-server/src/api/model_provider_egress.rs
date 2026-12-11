@@ -2,7 +2,7 @@
 //! The provider names an offer and effect; Runtime selects the destination,
 //! checks current owner authority, and adds the stored credential.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -21,12 +21,34 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use url::Url;
 
+#[cfg(test)]
+use super::hosted_egress_admission::begin_hosted_end;
+use super::hosted_egress_admission::{acquire_admission, admission_gate, AdmissionLease};
+#[cfg(test)]
+use super::model_provider_config::read_hosted_job_bindings;
 use super::model_provider_config::{
     load_hosted_validate_fixtures, load_model_provider_operator_offers, read_hosted_egress_grants,
-    read_hosted_job_bindings, read_hosted_secret, write_hosted_egress_grants,
-    write_hosted_job_bindings,
+    read_hosted_secret, write_hosted_egress_grants,
 };
-use super::model_provider_egress_decision::{self, ActiveDecision, ConnectionScope, EgressScope};
+use super::model_provider_egress_decision::{
+    self, ActiveDecision, ConnectionScope, DecisionLockGuard, EgressScope,
+};
+
+mod job_bindings;
+mod stream_io;
+use job_bindings::{
+    current_job_binding, mark_job_create_attempt_async, record_job_create_async,
+    recorded_job_create_async, remove_pending_job_create_async, reserve_job_create_async,
+};
+#[cfg(test)]
+use job_bindings::{
+    job_bindings, job_create_has_capacity, mark_job_create_attempt, record_job_create,
+    recorded_job_create, reserve_job_create, JobBindingState, MAX_PENDING_JOB_CREATES,
+};
+use stream_io::{
+    end_stream_for_lost_access, format_response_head, write_chunk_admitted, write_frame_admitted,
+    write_job_replay_admitted, write_response_head_admitted, DiskGrantProbe,
+};
 
 #[derive(Clone, Copy)]
 #[cfg_attr(test, allow(dead_code))]
@@ -79,43 +101,11 @@ enum DestinationClass {
     Fixture,
     Public,
 }
-type JobCreateKey = (String, String, String);
-static JOB_CREATES: OnceLock<Mutex<HashSet<JobCreateKey>>> = OnceLock::new();
 static EGRESS_GRANTS: OnceLock<Mutex<()>> = OnceLock::new();
-use super::hosted_egress_admission::admission_gate;
-#[cfg(test)]
-use super::hosted_egress_admission::begin_hosted_end;
 
-struct JobCreateReservation(JobCreateKey);
-
-impl Drop for JobCreateReservation {
-    fn drop(&mut self) {
-        job_creates()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&self.0);
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JobBindingsFile {
-    schema: String,
-    bindings: Vec<JobBinding>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JobBinding {
-    offer_id: String,
-    run_id: String,
-    request_id: String,
-    // None means create may have reached upstream, but Runtime has no result.
-    // Keep that state across restart so an identical request cannot dispatch twice.
-    #[serde(default)]
-    job_id: Option<String>,
-    backend_id: String,
-    recorded_at_ms: u64,
+struct AdmittedStream<'a> {
+    stream: &'a mut UnixStream,
+    admission: AdmissionLease,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -156,6 +146,7 @@ struct EffectRequest {
     body: Vec<u8>,
 }
 
+#[derive(Clone)]
 struct Destination {
     url: Url,
     grant_url: String,
@@ -293,9 +284,7 @@ async fn fetch_validation_inner(
         None,
     )?;
     let gate = admission_gate(data_dir, offer_id);
-    let admission = gate.lock.read().await;
-    let mut ended = gate.changed.subscribe();
-    ended.borrow_and_update();
+    let mut admission = acquire_admission(&gate).await;
     anyhow::ensure!(
         gate.ending.load(Ordering::Acquire) == 0,
         "hosted access is ending"
@@ -309,40 +298,63 @@ async fn fetch_validation_inner(
         Some(owner_proof_binding_id),
         None,
     )?;
-    let client = pinned_client(
+    let disk_probe = DiskGrantProbe::new_offer_grant(
+        data_dir,
+        offer_id,
+        effect,
+        reqwest::Method::GET,
+        &destination,
+        owner_proof_binding_id,
+    );
+    let Some(send_snapshot) = disk_probe.snapshot().await else {
+        anyhow::bail!("hosted egress authority unavailable");
+    };
+    let (builder, addresses) = match pinned_client_builder_admitted(
         data_dir,
         &destination.url,
         &destination.grant_url,
         destination.fixture_ca_pem.as_deref(),
+        &mut admission.ended,
+        |host, port| async move {
+            Ok(tokio::net::lookup_host((host.as_str(), port))
+                .await?
+                .collect())
+        },
+    )
+    .await
+    {
+        Ok(parts) => parts,
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+            anyhow::bail!("hosted access ended during DNS resolution")
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let relay = stream_io::AdmittedHttpRelay::prepare(
+        builder,
+        &destination.url,
+        addresses,
+        admission.ended.clone(),
+        gate.clone(),
+        Arc::new(|| true),
+        disk_probe.clone(),
     )
     .await?;
-    current_grant_for(
-        data_dir,
-        offer_id,
-        effect,
-        "GET",
-        &destination,
-        Some(owner_proof_binding_id),
-        None,
-    )?;
-    let send = client
-        .get(destination.url.clone())
-        .bearer_auth(api_key)
-        .send();
-    tokio::pin!(send);
-    let mut monitor = tokio::time::interval(Duration::from_millis(250));
-    let mut response = loop {
-        tokio::select! {
-            biased;
-            _ = ended.changed() => anyhow::bail!("hosted access ended during send"),
-            result = &mut send => break result?,
-            _ = monitor.tick() => current_grant_for(
-                data_dir, offer_id, effect, "GET", &destination,
-                Some(owner_proof_binding_id), None,
-            )?,
-        }
+    let outbound = relay.request(reqwest::Method::GET).bearer_auth(api_key);
+    let mut response = match relay
+        .send_observed(
+            outbound,
+            &mut admission.ended,
+            &gate,
+            || true,
+            &disk_probe,
+            send_snapshot,
+        )
+        .await
+    {
+        Some(res) => res?,
+        None => anyhow::bail!("hosted egress authority revoked before send"),
     };
-    drop(admission);
+    let mut monitor = tokio::time::interval(Duration::from_millis(250));
     if response.status().is_redirection() {
         anyhow::bail!("hosted validation redirect denied");
     }
@@ -350,39 +362,28 @@ async fn fetch_validation_inner(
     let mut bytes = Vec::new();
     loop {
         let chunk = tokio::select! {
+            biased;
+            _ = admission.ended.changed() => anyhow::bail!("hosted access ended during response"),
             result = response.chunk() => result?,
             _ = monitor.tick() => {
-                current_grant_for(
-                    data_dir, offer_id, effect, "GET", &destination,
-                    Some(owner_proof_binding_id), None,
-                )?;
+                if disk_probe.snapshot().await.is_none() {
+                    anyhow::bail!("hosted egress authority revoked");
+                }
                 continue;
             }
         };
         let Some(chunk) = chunk else { break };
-        current_grant_for(
-            data_dir,
-            offer_id,
-            effect,
-            "GET",
-            &destination,
-            Some(owner_proof_binding_id),
-            None,
-        )?;
+        if disk_probe.snapshot().await.is_none() {
+            anyhow::bail!("hosted egress authority revoked");
+        }
         if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
             anyhow::bail!("hosted validation response too large");
         }
         bytes.extend_from_slice(&chunk);
     }
-    current_grant_for(
-        data_dir,
-        offer_id,
-        effect,
-        "GET",
-        &destination,
-        Some(owner_proof_binding_id),
-        None,
-    )?;
+    if disk_probe.snapshot().await.is_none() {
+        anyhow::bail!("hosted egress authority revoked");
+    }
     Ok((status, bytes))
 }
 
@@ -429,7 +430,7 @@ pub fn start(
 
 async fn handle(
     mut stream: UnixStream,
-    bridge: &ProviderBridge,
+    bridge: &Arc<ProviderBridge>,
     provider_pid: u32,
     data_dir: &Path,
 ) -> io::Result<()> {
@@ -490,7 +491,7 @@ async fn handle(
         };
         return deny_access(&mut stream, state).await;
     }
-    let _grant = RequestGrant::hold(data_dir, &request, &destination);
+    let grant = RequestGrant::hold(data_dir, &request, &destination);
     if create_grant_after_decision(
         data_dir,
         &request.offer_id,
@@ -503,15 +504,17 @@ async fn handle(
     .is_err()
         || current_grant(data_dir, &request, &destination).is_err()
     {
+        grant.release().await;
         return deny(&mut stream).await;
     }
+    let drive_probe = DiskGrantProbe::new(data_dir, &request, &destination, "", false);
+    let bridge_run = Arc::clone(bridge);
+    let run_offer = request.offer_id.clone();
+    let run_id = request.run_id.clone();
+    let req_id = request.request_id.clone();
     let result = drive_forward(
-        forward(&mut stream, data_dir, &request, &destination, || {
-            bridge.confined_model_run_matches(
-                &request.offer_id,
-                &request.run_id,
-                &request.request_id,
-            )
+        forward(&mut stream, data_dir, &request, &destination, move || {
+            bridge_run.confined_model_run_matches(&run_offer, &run_id, &req_id)
         }),
         || {
             bridge.confined_model_identity().map(|(pid, _)| pid) == Some(provider_pid)
@@ -521,9 +524,10 @@ async fn handle(
                     &request.request_id,
                 )
         },
-        || current_grant(data_dir, &request, &destination).is_ok(),
+        drive_probe,
     )
     .await;
+    grant.release().await;
     if result.is_err() {
         let _ = stream.shutdown().await;
     }
@@ -538,7 +542,7 @@ async fn handle(
 async fn drive_forward(
     outbound: impl Future<Output = io::Result<()>>,
     run_still_ours: impl Fn() -> bool,
-    still_granted: impl Fn() -> bool,
+    disk_probe: DiskGrantProbe,
 ) -> io::Result<()> {
     tokio::pin!(outbound);
     let mut monitor = tokio::time::interval(AUTHORITY_CHECK_INTERVAL);
@@ -549,7 +553,7 @@ async fn drive_forward(
                 if !run_still_ours() {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "hosted authority ended"));
                 }
-                if !still_granted() {
+                if !disk_probe.is_valid().await {
                     return match tokio::time::timeout(ENDED_REQUEST_GRACE, outbound.as_mut()).await {
                         Ok(result) => result,
                         Err(_) => Err(io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended")),
@@ -795,8 +799,8 @@ fn current_grant(
     data_dir: &Path,
     request: &EffectRequest,
     destination: &Destination,
-) -> anyhow::Result<()> {
-    current_grant_for(
+) -> anyhow::Result<u64> {
+    let expires_at_ms = current_grant_for(
         data_dir,
         &request.offer_id,
         &request.effect,
@@ -808,7 +812,7 @@ fn current_grant(
     if request.request_id.is_empty() || request.request_id.len() > 256 {
         anyhow::bail!("invalid hosted request binding");
     }
-    Ok(())
+    Ok(expires_at_ms)
 }
 
 fn egress_scope(
@@ -949,15 +953,27 @@ fn active_decision(
     destination: &Destination,
     proof: Option<&str>,
 ) -> anyhow::Result<ActiveDecision> {
+    let guard = model_provider_egress_decision::lock_decisions();
+    active_decision_locked(&guard, data_dir, scope, destination, proof)
+}
+
+fn active_decision_locked(
+    guard: &DecisionLockGuard<'_>,
+    data_dir: &Path,
+    scope: &EgressScope,
+    destination: &Destination,
+    proof: Option<&str>,
+) -> anyhow::Result<ActiveDecision> {
     if uses_connection_authority(data_dir, &scope.offer_id, &scope.effect)? {
-        model_provider_egress_decision::active_connection(
+        model_provider_egress_decision::active_connection_locked(
+            guard,
             data_dir,
             scope,
             &connection_scope(scope, destination)?,
             proof,
         )
     } else {
-        model_provider_egress_decision::active(data_dir, scope, proof)
+        model_provider_egress_decision::active_locked(guard, data_dir, scope, proof)
     }
 }
 
@@ -1015,14 +1031,22 @@ fn create_grant_after_decision(
     run_binding: Option<(&str, &str)>,
 ) -> anyhow::Result<()> {
     let scope = egress_scope(offer_id, effect, method, destination)?;
-    let decision = active_decision(data_dir, &scope, destination, current_admin_proof)?;
+    // Canonical lock order: DECISION_LOCK -> EGRESS_GRANTS.
+    let decision_guard = model_provider_egress_decision::lock_decisions();
+    let decision = active_decision_locked(
+        &decision_guard,
+        data_dir,
+        &scope,
+        destination,
+        current_admin_proof,
+    )?;
     let _guard = EGRESS_GRANTS
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut file = grant_file(data_dir)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-    let approved = model_provider_egress_decision::approved_ids(data_dir)?;
+    let approved = model_provider_egress_decision::approved_ids_locked(&decision_guard, data_dir)?;
     file.grants.retain(|grant| {
         grant.active && grant.expires_at_ms > now && approved.contains(&grant.decision_id)
     });
@@ -1080,6 +1104,18 @@ fn release_request_grant(key: &RequestGrantKey) -> anyhow::Result<()> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    // Re-check active users while holding EGRESS_GRANTS so a concurrent RequestGrant::hold
+    // racing after decrement cannot have its newly registered grant deleted by stale cleanup.
+    if REQUEST_GRANT_USERS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .copied()
+        .unwrap_or(0)
+        > 0
+    {
+        return Ok(());
+    }
     let mut file = grant_file(&key.data_dir)?;
     let before = file.grants.len();
     file.grants.retain(|grant| {
@@ -1093,12 +1129,31 @@ fn release_request_grant(key: &RequestGrantKey) -> anyhow::Result<()> {
     if file.grants.len() == before {
         return Ok(());
     }
-    write_hosted_egress_grants(&key.data_dir, &serde_json::to_vec(&file)?)
+    write_hosted_egress_grants(&key.data_dir, &serde_json::to_vec(&file)?)?;
+    super::hosted_egress_admission::bump_hosted_revocation_epoch();
+    Ok(())
+}
+
+fn decrement_request_grant_user(key: &RequestGrantKey) -> bool {
+    let mut users = REQUEST_GRANT_USERS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(count) = users.get_mut(key) else {
+        return false;
+    };
+    *count -= 1;
+    if *count == 0 {
+        users.remove(key);
+        true
+    } else {
+        false
+    }
 }
 
 /// Releases a request's grant on every exit path, including cancellation.
 struct RequestGrant {
     key: RequestGrantKey,
+    released: bool,
 }
 
 impl RequestGrant {
@@ -1117,24 +1172,40 @@ impl RequestGrant {
             .unwrap_or_else(|error| error.into_inner())
             .entry(key.clone())
             .or_default() += 1;
-        Self { key }
+        Self {
+            key,
+            released: false,
+        }
+    }
+
+    async fn release(mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if decrement_request_grant_user(&self.key) {
+            let key = self.key.clone();
+            let _ = tokio::task::spawn_blocking(move || release_request_grant(&key)).await;
+        }
     }
 }
 
 impl Drop for RequestGrant {
     fn drop(&mut self) {
-        // Held across the file write so a request starting now waits and
-        // then creates its grant afresh.
-        let mut users = REQUEST_GRANT_USERS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(count) = users.get_mut(&self.key) else {
+        if self.released {
             return;
-        };
-        *count -= 1;
-        if *count == 0 {
-            users.remove(&self.key);
-            let _ = release_request_grant(&self.key);
+        }
+        self.released = true;
+        if decrement_request_grant_user(&self.key) {
+            let key = self.key.clone();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                // Avoid blocking sync fsync on Tokio runtime worker threads during cancellation.
+                tokio::task::spawn_blocking(move || {
+                    let _ = release_request_grant(&key);
+                });
+            } else {
+                let _ = release_request_grant(&key);
+            }
         }
     }
 }
@@ -1147,9 +1218,21 @@ fn current_grant_for(
     destination: &Destination,
     current_admin_proof: Option<&str>,
     run_binding: Option<(&str, &str)>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let scope = egress_scope(offer_id, effect, method, destination)?;
-    let decision = active_decision(data_dir, &scope, destination, current_admin_proof)?;
+    // Canonical lock order: DECISION_LOCK -> EGRESS_GRANTS.
+    let decision_guard = model_provider_egress_decision::lock_decisions();
+    let decision = active_decision_locked(
+        &decision_guard,
+        data_dir,
+        &scope,
+        destination,
+        current_admin_proof,
+    )?;
+    let _grants_guard = EGRESS_GRANTS
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let file = grant_file(data_dir)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
     let host = destination
@@ -1188,241 +1271,7 @@ fn current_grant_for(
         crate::auth::is_admin(&principal) && principal.proof_binding.passkey.is_some(),
         "hosted egress owner unavailable"
     );
-    Ok(())
-}
-
-fn job_creates() -> &'static Mutex<HashSet<JobCreateKey>> {
-    JOB_CREATES.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn job_bindings(data_dir: &Path) -> anyhow::Result<JobBindingsFile> {
-    let Some(bytes) = read_hosted_job_bindings(data_dir)? else {
-        return Ok(JobBindingsFile {
-            schema: "elastos.model.egress-job-bindings/v1".into(),
-            bindings: Vec::new(),
-        });
-    };
-    let file: JobBindingsFile = serde_json::from_slice(&bytes)?;
-    anyhow::ensure!(
-        file.schema == "elastos.model.egress-job-bindings/v1"
-            && file.bindings.len() <= MAX_JOB_BINDINGS
-            && file.bindings.iter().all(|binding| {
-                binding.job_id.as_deref().is_none_or(valid_job_id)
-                    && binding.backend_id.len() == 64
-                    && binding
-                        .backend_id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_hexdigit())
-            }),
-        "invalid hosted job bindings"
-    );
-    let mut seen = HashSet::new();
-    anyhow::ensure!(
-        file.bindings.iter().all(|binding| {
-            seen.insert((
-                binding.offer_id.as_str(),
-                binding.run_id.as_str(),
-                binding.request_id.as_str(),
-            ))
-        }),
-        "duplicate hosted job binding"
-    );
-    Ok(file)
-}
-
-fn job_binding_time_ms() -> anyhow::Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64)
-}
-
-fn job_binding_id(request: &EffectRequest) -> anyhow::Result<String> {
-    match request.effect.as_str() {
-        "job_status" => request
-            .job_id
-            .as_deref()
-            .map(str::to_string)
-            .ok_or_else(|| anyhow::anyhow!("job id unavailable")),
-        "job_cancel" => {
-            let body: serde_json::Value = serde_json::from_slice(&request.body)?;
-            body.get("job_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| anyhow::anyhow!("job id unavailable"))
-        }
-        _ => anyhow::bail!("job binding unavailable"),
-    }
-}
-
-fn current_job_binding(
-    data_dir: &Path,
-    request: &EffectRequest,
-    backend_id: &str,
-) -> anyhow::Result<()> {
-    let job_id = job_binding_id(request)?;
-    anyhow::ensure!(valid_job_id(&job_id), "invalid hosted job id");
-    let now = job_binding_time_ms()?;
-    let file = job_bindings(data_dir)?;
-    anyhow::ensure!(
-        file.bindings.iter().any(|binding| {
-            binding.offer_id == request.offer_id
-                && binding.run_id == request.run_id
-                && binding.request_id == request.request_id
-                && binding.job_id.as_deref() == Some(job_id.as_str())
-                && binding.backend_id == backend_id
-                && binding.recorded_at_ms <= now
-                && now - binding.recorded_at_ms <= JOB_BINDING_LIFETIME_MS
-        }),
-        "hosted job result unavailable"
-    );
-    Ok(())
-}
-
-fn recorded_job_create(
-    data_dir: &Path,
-    request: &EffectRequest,
-    backend_id: &str,
-) -> anyhow::Result<Option<String>> {
-    let now = job_binding_time_ms()?;
-    let file = job_bindings(data_dir)?;
-    let Some(binding) = file.bindings.iter().find(|binding| {
-        binding.offer_id == request.offer_id
-            && binding.run_id == request.run_id
-            && binding.request_id == request.request_id
-    }) else {
-        return Ok(None);
-    };
-    let job_id = binding
-        .job_id
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("hosted job create settlement unknown"))?;
-    anyhow::ensure!(
-        binding.recorded_at_ms <= now
-            && now - binding.recorded_at_ms <= JOB_BINDING_LIFETIME_MS
-            && binding.backend_id == backend_id,
-        "hosted job result expired or backend changed"
-    );
-    Ok(Some(job_id.to_string()))
-}
-
-fn job_create_has_capacity(
-    data_dir: &Path,
-    request: &EffectRequest,
-    pending: usize,
-) -> anyhow::Result<()> {
-    let now = job_binding_time_ms()?;
-    let mut file = job_bindings(data_dir)?;
-    anyhow::ensure!(
-        !file.bindings.iter().any(|binding| {
-            binding.offer_id == request.offer_id
-                && binding.run_id == request.run_id
-                && binding.request_id == request.request_id
-        }),
-        "hosted job create already recorded"
-    );
-    // Unknown attempts stay until upstream settlement can be reconciled. The
-    // bounded journal fails closed rather than allowing a duplicate create.
-    file.bindings.retain(|binding| {
-        binding.job_id.is_none()
-            || (binding.recorded_at_ms <= now
-                && now - binding.recorded_at_ms <= JOB_BINDING_LIFETIME_MS)
-    });
-    anyhow::ensure!(
-        file.bindings.len().saturating_add(pending) < MAX_JOB_BINDINGS,
-        "hosted job bindings full"
-    );
-    // All incoming identifiers are bounded to 256 bytes and job IDs to 512.
-    anyhow::ensure!(
-        serde_json::to_vec(&file)?
-            .len()
-            .saturating_add(1600usize.saturating_mul(pending.saturating_add(1)))
-            <= MAX_JOB_BINDINGS_BYTES,
-        "hosted job bindings full"
-    );
-    Ok(())
-}
-
-fn reserve_job_create(
-    data_dir: &Path,
-    request: &EffectRequest,
-) -> anyhow::Result<JobCreateReservation> {
-    let key = (
-        request.offer_id.clone(),
-        request.run_id.clone(),
-        request.request_id.clone(),
-    );
-    let mut pending = job_creates()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    anyhow::ensure!(
-        !pending.contains(&key),
-        "hosted job create already in flight"
-    );
-    job_create_has_capacity(data_dir, request, pending.len())?;
-    pending.insert(key.clone());
-    Ok(JobCreateReservation(key))
-}
-
-fn mark_job_create_attempt(
-    data_dir: &Path,
-    request: &EffectRequest,
-    backend_id: &str,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(backend_id.len() == 64, "invalid hosted job backend");
-    let _pending = job_creates()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    job_create_has_capacity(data_dir, request, 0)?;
-    let mut file = job_bindings(data_dir)?;
-    let now = job_binding_time_ms()?;
-    file.bindings.retain(|binding| {
-        binding.job_id.is_none()
-            || (binding.recorded_at_ms <= now
-                && now - binding.recorded_at_ms <= JOB_BINDING_LIFETIME_MS)
-    });
-    file.bindings.push(JobBinding {
-        offer_id: request.offer_id.clone(),
-        run_id: request.run_id.clone(),
-        request_id: request.request_id.clone(),
-        job_id: None,
-        backend_id: backend_id.to_string(),
-        recorded_at_ms: now,
-    });
-    write_hosted_job_bindings(data_dir, &serde_json::to_vec(&file)?)
-}
-
-fn record_job_create(
-    data_dir: &Path,
-    request: &EffectRequest,
-    backend_id: &str,
-    body: &[u8],
-) -> anyhow::Result<()> {
-    let response: serde_json::Value = serde_json::from_slice(body)?;
-    let job_id = response
-        .get("job_id")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("hosted create result has no job id"))?;
-    anyhow::ensure!(valid_job_id(job_id), "invalid hosted create job id");
-    anyhow::ensure!(backend_id.len() == 64, "invalid hosted job backend");
-    let _pending = job_creates()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let mut file = job_bindings(data_dir)?;
-    let now = job_binding_time_ms()?;
-    let binding = file
-        .bindings
-        .iter_mut()
-        .find(|binding| {
-            binding.offer_id == request.offer_id
-                && binding.run_id == request.run_id
-                && binding.request_id == request.request_id
-        })
-        .ok_or_else(|| anyhow::anyhow!("hosted job create attempt unavailable"))?;
-    anyhow::ensure!(
-        binding.job_id.is_none() && binding.backend_id == backend_id,
-        "hosted job create attempt changed"
-    );
-    binding.job_id = Some(job_id.to_string());
-    binding.recorded_at_ms = now;
-    write_hosted_job_bindings(data_dir, &serde_json::to_vec(&file)?)
+    Ok(grant.expires_at_ms.min(decision.expires_at_ms))
 }
 
 async fn forward(
@@ -1430,59 +1279,117 @@ async fn forward(
     data_dir: &Path,
     request: &EffectRequest,
     destination: &Destination,
-    run_authorized: impl Fn() -> bool,
+    run_authorized: impl Fn() -> bool + Send + Sync + 'static,
 ) -> io::Result<()> {
     let backend_id = destination.job_backend_id.as_deref().unwrap_or_default();
-    let _create_reservation = if request.effect == "job_create" {
-        if backend_id.is_empty()
-            || !run_authorized()
-            || current_grant(data_dir, request, destination).is_err()
-        {
-            return deny(stream).await;
-        }
-        match recorded_job_create(data_dir, request, backend_id) {
-            Ok(Some(job_id)) => return write_job_replay(stream, &job_id).await,
-            Ok(None) => {}
-            Err(_) => return deny(stream).await,
-        }
-        match reserve_job_create(data_dir, request) {
-            Ok(reservation) => Some(reservation),
-            Err(_) => return deny(stream).await,
-        }
-    } else {
-        None
-    };
-    if matches!(request.effect.as_str(), "job_status" | "job_cancel")
-        && current_job_binding(data_dir, request, backend_id).is_err()
-    {
-        return deny(stream).await;
-    }
-    let url = &destination.url;
-    let client = match pinned_client(
-        data_dir,
-        url,
-        &destination.grant_url,
-        destination.fixture_ca_pem.as_deref(),
-    )
-    .await
-    {
-        Ok(client) => client,
-        Err(_) => return deny(stream).await,
-    };
     let gate = admission_gate(data_dir, &request.offer_id);
-    let admission = gate.lock.read().await;
-    let mut ended = gate.changed.subscribe();
-    ended.borrow_and_update();
+    let mut admission = acquire_admission(&gate).await;
+    let disk_probe = DiskGrantProbe::new(
+        data_dir,
+        request,
+        destination,
+        backend_id,
+        matches!(request.effect.as_str(), "job_status" | "job_cancel"),
+    );
+    let still_granted_fn: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(run_authorized);
+    let still_granted_sync = || still_granted_fn();
     if gate.ending.load(Ordering::Acquire) != 0
-        || !run_authorized()
-        || current_grant(data_dir, request, destination).is_err()
-        || (matches!(request.effect.as_str(), "job_status" | "job_cancel")
-            && current_job_binding(data_dir, request, backend_id).is_err())
+        || !still_granted_sync()
+        || !disk_probe.is_valid().await
     {
         drop(admission);
         return deny(stream).await;
     }
-    let mut outbound = client.request(request.method.clone(), url.clone());
+    let _create_reservation = if request.effect == "job_create" {
+        if backend_id.is_empty() {
+            drop(admission);
+            return deny(stream).await;
+        }
+        match recorded_job_create_async(
+            data_dir.to_path_buf(),
+            request.clone(),
+            backend_id.to_string(),
+        )
+        .await
+        {
+            Ok(Some(job_id)) => {
+                let mut admitted = AdmittedStream { stream, admission };
+                return write_job_replay_admitted(
+                    admitted.stream,
+                    &job_id,
+                    &mut admitted.admission.ended,
+                    &still_granted_sync,
+                    &disk_probe,
+                )
+                .await;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                drop(admission);
+                return deny(stream).await;
+            }
+        }
+        match reserve_job_create_async(data_dir.to_path_buf(), request.clone()).await {
+            Ok(reservation) => Some(reservation),
+            Err(_) => {
+                drop(admission);
+                return deny(stream).await;
+            }
+        }
+    } else {
+        None
+    };
+    let url = &destination.url;
+    let (builder, addresses) = match pinned_client_builder_admitted(
+        data_dir,
+        url,
+        &destination.grant_url,
+        destination.fixture_ca_pem.as_deref(),
+        &mut admission.ended,
+        |host, port| async move {
+            Ok(tokio::net::lookup_host((host.as_str(), port))
+                .await?
+                .collect())
+        },
+    )
+    .await
+    {
+        Ok(parts) => parts,
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+            drop(admission);
+            return unavailable(stream).await;
+        }
+        Err(_) => {
+            drop(admission);
+            return deny(stream).await;
+        }
+    };
+    if gate.ending.load(Ordering::Acquire) != 0
+        || admission.ended.has_changed().unwrap_or(false)
+        || !still_granted_sync()
+        || !disk_probe.is_valid().await
+    {
+        drop(admission);
+        return deny(stream).await;
+    }
+    let relay = match stream_io::AdmittedHttpRelay::prepare(
+        builder,
+        url,
+        addresses,
+        admission.ended.clone(),
+        gate.clone(),
+        Arc::clone(&still_granted_fn),
+        disk_probe.clone(),
+    )
+    .await
+    {
+        Ok(relay) => relay,
+        Err(_) => {
+            drop(admission);
+            return unavailable(stream).await;
+        }
+    };
+    let mut outbound = relay.request(request.method.clone());
     if let Some(credential) = destination.credential.as_deref() {
         outbound = outbound.bearer_auth(credential);
     }
@@ -1500,34 +1407,91 @@ async fn forward(
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&body).map_err(io::Error::other)?);
     }
-    if request.effect == "job_create"
-        && mark_job_create_attempt(data_dir, request, backend_id).is_err()
-    {
-        drop(admission);
-        return deny(stream).await;
-    }
-    let sent = {
-        let send = outbound.send();
-        tokio::pin!(send);
-        let mut check = tokio::time::interval(AUTHORITY_CHECK_INTERVAL);
-        loop {
-            tokio::select! {
-                biased;
-                _ = ended.changed() => break None,
-                result = &mut send => break Some(result),
-                _ = check.tick() => {
-                    if !run_authorized() || current_grant(data_dir, request, destination).is_err() {
-                        break None;
-                    }
-                }
+    let mut pending_job_guard = if request.effect == "job_create" {
+        match mark_job_create_attempt_async(
+            data_dir.to_path_buf(),
+            request.clone(),
+            backend_id.to_string(),
+        )
+        .await
+        {
+            Ok(mut guard) => {
+                guard.bind_dispatched(relay.dispatched_flag());
+                Some(guard)
+            }
+            Err(_) => {
+                drop(admission);
+                return deny(stream).await;
             }
         }
+    } else {
+        None
     };
-    drop(admission);
+    let attempt_gen = pending_job_guard.as_ref().map(|guard| guard.generation());
+    let Some(send_snapshot) = disk_probe.snapshot().await else {
+        if let Some(guard) = pending_job_guard.take() {
+            guard.cleanup_now().await;
+        }
+        drop(admission);
+        return deny(stream).await;
+    };
+    let sent = relay
+        .send_observed(
+            outbound,
+            &mut admission.ended,
+            &gate,
+            &still_granted_sync,
+            &disk_probe,
+            send_snapshot,
+        )
+        .await;
     let mut response = match sent {
-        None => return unavailable(stream).await,
-        Some(Ok(response)) if !response.status().is_redirection() => response,
-        _ => return unavailable(stream).await,
+        None => {
+            if request.effect == "job_create" {
+                if relay.was_dispatched() {
+                    drop(pending_job_guard);
+                } else if let Some(guard) = pending_job_guard.take() {
+                    guard.cleanup_now().await;
+                }
+            }
+            drop(admission);
+            return unavailable(stream).await;
+        }
+        Some(Err(err)) => {
+            if request.effect == "job_create" {
+                if !relay.was_dispatched() || err.is_connect() {
+                    drop(pending_job_guard);
+                    remove_pending_job_create_async(
+                        data_dir.to_path_buf(),
+                        request.offer_id.clone(),
+                        request.run_id.clone(),
+                        request.request_id.clone(),
+                        backend_id.to_string(),
+                        attempt_gen,
+                    )
+                    .await;
+                } else {
+                    drop(pending_job_guard);
+                }
+            }
+            drop(admission);
+            return unavailable(stream).await;
+        }
+        Some(Ok(response)) if response.status().is_redirection() => {
+            if let Some(mut guard) = pending_job_guard.take() {
+                guard.disarm();
+            }
+            // Keep PendingCreate on 3xx after dispatch: upstream may have processed the POST.
+            drop(admission);
+            return unavailable(stream).await;
+        }
+        Some(Ok(response)) => {
+            if let Some(mut guard) = pending_job_guard.take() {
+                guard.disarm();
+            }
+            // Keep PendingCreate on 4xx/5xx after dispatch so retries cannot duplicate a job.
+            response
+        }
     };
     let status = response.status();
     let content_type = response
@@ -1542,15 +1506,18 @@ async fn forward(
         .unwrap_or("application/json")
         .to_string();
     if request.effect == "job_create" && status.is_success() {
+        let mut admitted = AdmittedStream { stream, admission };
         let mut body = Vec::new();
         let mut monitor = tokio::time::interval(Duration::from_millis(250));
         loop {
             let chunk = tokio::select! {
                 biased;
-                _ = ended.changed() => return unavailable(stream).await,
+                _ = admitted.admission.ended.changed() => {
+                    return unavailable(admitted.stream).await;
+                }
                 _ = monitor.tick() => {
-                    if !run_authorized() || current_grant(data_dir, request, destination).is_err() {
-                        return unavailable(stream).await;
+                    if !still_granted_sync() || !disk_probe.is_valid().await {
+                        return unavailable(admitted.stream).await;
                     }
                     continue;
                 }
@@ -1558,28 +1525,53 @@ async fn forward(
             };
             let Some(chunk) = chunk else { break };
             if body.len().saturating_add(chunk.len()) > MAX_BODY
-                || !run_authorized()
-                || current_grant(data_dir, request, destination).is_err()
+                || !still_granted_sync()
+                || !disk_probe.is_valid().await
             {
-                return unavailable(stream).await;
+                return unavailable(admitted.stream).await;
             }
             body.extend_from_slice(&chunk);
         }
-        if !run_authorized()
-            || current_grant(data_dir, request, destination).is_err()
-            || record_job_create(data_dir, request, backend_id, &body).is_err()
+        if !still_granted_sync()
+            || !disk_probe.is_valid().await
+            || record_job_create_async(
+                data_dir.to_path_buf(),
+                request.clone(),
+                backend_id.to_string(),
+                body.clone(),
+            )
+            .await
+            .is_err()
         {
-            return unavailable(stream).await;
+            return unavailable(admitted.stream).await;
         }
-        write_response_head(stream, status, &content_type).await?;
-        stream
-            .write_all(format!("{:X}\r\n", body.len()).as_bytes())
-            .await?;
-        stream.write_all(&body).await?;
-        stream.write_all(b"\r\n0\r\n\r\n").await?;
+        let head = format_response_head(status, &content_type);
+        let chunk_hdr = format!("{:X}\r\n", body.len());
+        let mut frame = Vec::with_capacity(head.len() + chunk_hdr.len() + body.len() + 7);
+        frame.extend_from_slice(head.as_bytes());
+        frame.extend_from_slice(chunk_hdr.as_bytes());
+        frame.extend_from_slice(&body);
+        frame.extend_from_slice(b"\r\n0\r\n\r\n");
+        write_frame_admitted(
+            admitted.stream,
+            &frame,
+            &mut admitted.admission.ended,
+            &still_granted_sync,
+            &disk_probe,
+        )
+        .await?;
         return Ok(());
     }
-    write_response_head(stream, status, &content_type).await?;
+    let mut admitted = AdmittedStream { stream, admission };
+    write_response_head_admitted(
+        admitted.stream,
+        status,
+        &content_type,
+        &mut admitted.admission.ended,
+        &still_granted_sync,
+        &disk_probe,
+    )
+    .await?;
     // A streamed reply is forwarded in whole lines, so when hosted access ends
     // mid-reply Runtime can say so in-band on a line of its own before closing.
     // Only Runtime may write that line: upstream copies of it are dropped.
@@ -1587,12 +1579,22 @@ async fn forward(
     let mut held = Vec::new();
     let mut total = 0usize;
     let mut tick = tokio::time::interval(AUTHORITY_CHECK_INTERVAL);
-    let still_granted = || current_grant(data_dir, request, destination).is_ok();
+    let mut rev_rx = super::hosted_egress_admission::subscribe_hosted_revocation();
     loop {
         let chunk = tokio::select! {
+            biased;
+            _ = admitted.admission.ended.changed() => {
+                return end_stream_for_lost_access(admitted.stream, event_stream).await;
+            }
+            _ = rev_rx.changed() => {
+                if !still_granted_sync() || !disk_probe.is_valid().await {
+                    return end_stream_for_lost_access(admitted.stream, event_stream).await;
+                }
+                continue;
+            }
             _ = tick.tick() => {
-                if !still_granted() {
-                    return end_stream_for_lost_access(stream, event_stream).await;
+                if !still_granted_sync() || !disk_probe.is_valid().await {
+                    return end_stream_for_lost_access(admitted.stream, event_stream).await;
                 }
                 continue;
             }
@@ -1606,8 +1608,8 @@ async fn forward(
                 "hosted stream ended",
             ));
         }
-        if !still_granted() {
-            return end_stream_for_lost_access(stream, event_stream).await;
+        if !still_granted_sync() || !disk_probe.is_valid().await {
+            return end_stream_for_lost_access(admitted.stream, event_stream).await;
         }
         let ready = if event_stream {
             held.extend_from_slice(&chunk);
@@ -1618,7 +1620,14 @@ async fn forward(
         } else {
             chunk.to_vec()
         };
-        write_chunk(stream, &ready).await?;
+        write_chunk_admitted(
+            admitted.stream,
+            &ready,
+            &mut admitted.admission.ended,
+            &still_granted_sync,
+            &disk_probe,
+        )
+        .await?;
     }
     if !held.is_empty() {
         let rest = if event_stream {
@@ -1626,9 +1635,23 @@ async fn forward(
         } else {
             held
         };
-        write_chunk(stream, &rest).await?;
+        write_chunk_admitted(
+            admitted.stream,
+            &rest,
+            &mut admitted.admission.ended,
+            &still_granted_sync,
+            &disk_probe,
+        )
+        .await?;
     }
-    stream.write_all(b"0\r\n\r\n").await?;
+    write_frame_admitted(
+        admitted.stream,
+        b"0\r\n\r\n",
+        &mut admitted.admission.ended,
+        &still_granted_sync,
+        &disk_probe,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1640,7 +1663,7 @@ const AUTHORITY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const ENDED_REQUEST_GRACE: Duration = Duration::from_secs(1);
 
 /// The line a streamed hosted reply ends with when its access ended mid-reply.
-const HOSTED_ACCESS_ENDED_LINE: &[u8] = b": elastos-hosted-access ended\n\n";
+pub(super) const HOSTED_ACCESS_ENDED_LINE: &[u8] = b": elastos-hosted-access ended\n\n";
 
 /// Runtime's reserved SSE comment inside a forwarded reply.
 const RESERVED_COMMENT_PREFIX: &[u8] = b": elastos-hosted-access";
@@ -1659,53 +1682,74 @@ fn without_reserved_lines(lines: &[u8]) -> Vec<u8> {
     kept
 }
 
-/// Writes one chunk. An empty chunk would end the chunked body, so it is skipped.
-async fn write_chunk(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    stream
-        .write_all(format!("{:X}\r\n", bytes.len()).as_bytes())
-        .await?;
-    stream.write_all(bytes).await?;
-    stream.write_all(b"\r\n").await
-}
-
-async fn end_stream_for_lost_access(stream: &mut UnixStream, event_stream: bool) -> io::Result<()> {
-    if event_stream {
-        write_chunk(stream, HOSTED_ACCESS_ENDED_LINE).await?;
-    }
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "hosted access ended",
-    ))
-}
-
-async fn write_job_replay(stream: &mut UnixStream, job_id: &str) -> io::Result<()> {
-    let body = serde_json::json!({"job_id": job_id}).to_string();
-    write_response_head(stream, reqwest::StatusCode::OK, "application/json").await?;
-    stream
-        .write_all(format!("{:X}\r\n{body}\r\n0\r\n\r\n", body.len()).as_bytes())
-        .await
-}
-
+#[cfg(test)]
 async fn write_response_head(
     stream: &mut UnixStream,
     status: reqwest::StatusCode,
     content_type: &str,
 ) -> io::Result<()> {
-    stream.write_all(format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-        status.as_u16(), status.canonical_reason().unwrap_or("Response"), content_type,
-    ).as_bytes()).await
+    stream
+        .write_all(format_response_head(status, content_type).as_bytes())
+        .await
 }
 
+#[cfg(test)]
 async fn pinned_client(
     data_dir: &Path,
     url: &Url,
     grant_url: &str,
     ca_pem: Option<&str>,
 ) -> io::Result<reqwest::Client> {
+    let (_tx, mut never_ended) = tokio::sync::watch::channel(0u64);
+    pinned_client_admitted(
+        data_dir,
+        url,
+        grant_url,
+        ca_pem,
+        &mut never_ended,
+        |host, port| async move {
+            Ok(tokio::net::lookup_host((host.as_str(), port))
+                .await?
+                .collect())
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn pinned_client_admitted<F, Fut>(
+    data_dir: &Path,
+    url: &Url,
+    grant_url: &str,
+    ca_pem: Option<&str>,
+    ended: &mut tokio::sync::watch::Receiver<u64>,
+    lookup: F,
+) -> io::Result<reqwest::Client>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = io::Result<Vec<SocketAddr>>>,
+{
+    let host = url.host_str().ok_or_else(invalid_request)?.to_string();
+    let (builder, addresses) =
+        pinned_client_builder_admitted(data_dir, url, grant_url, ca_pem, ended, lookup).await?;
+    builder
+        .resolve_to_addrs(&host, &addresses)
+        .build()
+        .map_err(io::Error::other)
+}
+
+async fn pinned_client_builder_admitted<F, Fut>(
+    data_dir: &Path,
+    url: &Url,
+    grant_url: &str,
+    ca_pem: Option<&str>,
+    ended: &mut tokio::sync::watch::Receiver<u64>,
+    lookup: F,
+) -> io::Result<(reqwest::ClientBuilder, Vec<SocketAddr>)>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = io::Result<Vec<SocketAddr>>>,
+{
     let class =
         if fixture_destination_allowed(data_dir, url, grant_url).map_err(io::Error::other)? {
             DestinationClass::Fixture
@@ -1719,19 +1763,27 @@ async fn pinned_client(
         };
     let host = url.host_str().ok_or_else(invalid_request)?;
     let port = url.port_or_known_default().ok_or_else(invalid_request)?;
-    let addresses: Vec<SocketAddr> = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((host, port)),
-    )
-    .await??
-    .collect();
+    if ended.has_changed().unwrap_or(false) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "hosted egress ended",
+        ));
+    }
+    let addresses = tokio::select! {
+        biased;
+        _ = ended.changed() => {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "hosted egress ended"));
+        }
+        resolved = tokio::time::timeout(Duration::from_secs(5), lookup(host.to_string(), port)) => {
+            resolved??
+        }
+    };
     if !approved_destination_addresses(class, &addresses) {
         return Err(invalid_request());
     }
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, &addresses)
         .connect_timeout(Duration::from_secs(5))
         .timeout(STREAM_TIMEOUT);
     if class == DestinationClass::Fixture && url.scheme() == "https" {
@@ -1742,7 +1794,7 @@ async fn pinned_client(
             .tls_built_in_root_certs(false)
             .add_root_certificate(certificate);
     }
-    builder.build().map_err(io::Error::other)
+    Ok((builder, addresses))
 }
 
 fn approved_destination_addresses(class: DestinationClass, addresses: &[SocketAddr]) -> bool {
@@ -2721,7 +2773,8 @@ mod tests {
         assert!(current_job_binding(dir.path(), &status, &backend_id).is_err());
         assert!(record_job_create(dir.path(), &create, &backend_id, br#"{}"#).is_err());
         assert!(read_hosted_job_bindings(dir.path()).unwrap().is_none());
-        mark_job_create_attempt(dir.path(), &create, &backend_id).unwrap();
+        let mut pending_guard = mark_job_create_attempt(dir.path(), &create, &backend_id).unwrap();
+        pending_guard.disarm();
         assert!(recorded_job_create(dir.path(), &create, &backend_id).is_err());
         record_job_create(dir.path(), &create, &backend_id, br#"{"job_id":"job-1"}"#).unwrap();
         assert!(job_create_has_capacity(dir.path(), &create, 0).is_err());
@@ -2901,9 +2954,10 @@ mod tests {
             "{first_response}"
         );
         let sink = sink_task.await.unwrap();
-        assert!(job_bindings(dir.path()).unwrap().bindings[0]
-            .job_id
-            .is_none());
+        assert!(matches!(
+            job_bindings(dir.path()).unwrap().bindings[0].state,
+            JobBindingState::PendingCreate
+        ));
         assert!(recorded_job_create(dir.path(), &request, &backend_id).is_err());
 
         let (mut broker, mut provider) = UnixStream::pair().unwrap();
@@ -3176,7 +3230,7 @@ mod tests {
                     true
                 }),
                 || true,
-                || current_grant(dir.path(), &request, &destination).is_ok(),
+                DiskGrantProbe::new(dir.path(), &request, &destination, "", false),
             ),
         )
         .await
@@ -3190,7 +3244,7 @@ mod tests {
             "returned {:?} after End",
             returned.duration_since(ended)
         );
-        drop(guard);
+        guard.release().await;
         let closed = tokio::time::timeout(Duration::from_secs(2), closed_rx)
             .await
             .expect("upstream sees the connection close")
@@ -4468,5 +4522,1338 @@ mod tests {
             DestinationClass::Public,
             &[]
         ));
+    }
+
+    #[tokio::test]
+    async fn begin_hosted_end_blocks_until_stream_finishes_and_cuts_immediately() {
+        let StreamedReplyFixture {
+            dir,
+            proof: _,
+            sink,
+            request,
+            destination,
+            decision: _,
+        } = streamed_reply_fixture().await;
+        let (streaming_tx, streaming_rx) = tokio::sync::oneshot::channel();
+        let sink_task = tokio::spawn(async move {
+            let (mut socket, _) = sink.accept().await.unwrap();
+            let mut bytes = vec![0u8; 4096];
+            let _ = socket.read(&mut bytes).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            socket
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n")
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            streaming_tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(socket);
+        });
+
+        let (mut broker_side, mut provider_side) = UnixStream::pair().unwrap();
+        let forward_task = tokio::spawn({
+            let data_dir = dir.path().to_path_buf();
+            let request = request.clone();
+            async move {
+                let res =
+                    forward(&mut broker_side, &data_dir, &request, &destination, || true).await;
+                drop(broker_side);
+                res
+            }
+        });
+
+        // Wait until the SSE stream is actively forwarding chunks to the provider
+        // (proving `forward` is inside the streaming loop holding `AdmissionLease`).
+        let mut initial = vec![0u8; 512];
+        let mut initial_len = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for initial SSE chunk"
+            );
+            let n =
+                tokio::time::timeout(remaining, provider_side.read(&mut initial[initial_len..]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(n > 0, "provider stream closed before initial SSE chunk");
+            initial_len += n;
+            if String::from_utf8_lossy(&initial[..initial_len]).contains("\"content\":\"Hi\"") {
+                break;
+            }
+        }
+        streaming_rx.await.unwrap();
+        let started_end = std::time::Instant::now();
+        // `begin_hosted_end` notifies `ended.changed()` immediately and waits for the stream's
+        // `AdmissionLease` to drop before returning.
+        let end_guard = tokio::time::timeout(
+            Duration::from_millis(180),
+            begin_hosted_end(dir.path(), &request.offer_id),
+        )
+        .await
+        .expect("begin_hosted_end should cut stream immediately via ended.changed() (<250ms poll)");
+        let elapsed = started_end.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(180),
+            "expected immediate cut via watch channel, took {elapsed:?}"
+        );
+        drop(end_guard);
+
+        let forward_res = tokio::time::timeout(Duration::from_secs(2), forward_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(forward_res.is_err());
+
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            provider_side.read_to_end(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let response = format!(
+            "{}{}",
+            String::from_utf8_lossy(&initial[..initial_len]),
+            String::from_utf8_lossy(&response)
+        );
+        assert!(response.contains("\n: elastos-hosted-access ended\n\n"));
+        sink_task.abort();
+    }
+
+    #[tokio::test]
+    async fn begin_hosted_end_blocks_until_record_job_create_body_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof = admin_proof(dir.path());
+        let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let offer_id = "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let backend_id = "a".repeat(64);
+        let url = format!("http://127.0.0.1:{port}/create");
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![json!({
+                "id": offer_id,
+                "enabled": true,
+                "adapter": {
+                    "kind": "http_job_artifact",
+                    "create_url": url,
+                    "status_url": format!("http://127.0.0.1:{port}/status"),
+                    "cancel_url": format!("http://127.0.0.1:{port}/cancel"),
+                    "bearer_token": "secret-token"
+                }
+            })],
+        )
+        .unwrap();
+        write_private(
+            &dir.path()
+                .join("providers/model-provider/validate-fixtures.json"),
+            json!({
+                "openrouter_models_url": format!("http://127.0.0.1:{port}/models"),
+                "venice_rate_limits_url": format!("http://127.0.0.1:{port}/limits"),
+                "venice_models_url": format!("http://127.0.0.1:{port}/venice-models"),
+                "openrouter_chat_url": url
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let request = EffectRequest {
+            offer_id: offer_id.into(),
+            effect: "job_create".into(),
+            run_id: format!("run:sha256:{}", "3".repeat(64)),
+            request_id: "job-drain-test".into(),
+            job_id: None,
+            method: reqwest::Method::POST,
+            body: json!({"offer_id": offer_id, "request_id": "job-drain-test"})
+                .to_string()
+                .into_bytes(),
+        };
+        let destination = resolve_effect(dir.path(), &request).unwrap();
+        approve_fixture(
+            dir.path(),
+            &request.offer_id,
+            &request.effect,
+            "POST",
+            &destination,
+            &proof,
+            Some((&request.run_id, &request.request_id)),
+        );
+
+        let (head_sent_tx, head_sent_rx) = tokio::sync::oneshot::channel();
+        let sink_task = tokio::spawn(async move {
+            let (mut socket, _) = sink.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"job_id\":",
+                )
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            head_sent_tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(socket);
+        });
+
+        let backend_id_actual = destination.job_backend_id.clone().unwrap();
+        let _ = backend_id;
+        let (mut broker, mut provider) = UnixStream::pair().unwrap();
+        let forward_task = tokio::spawn({
+            let data_dir = dir.path().to_path_buf();
+            let req = request.clone();
+            async move {
+                let res = forward(&mut broker, &data_dir, &req, &destination, || true).await;
+                let _ = broker.shutdown().await;
+                res
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), head_sent_rx)
+            .await
+            .expect("upstream did not receive job_create request in time")
+            .unwrap();
+        // Give reqwest a moment to parse the 200 OK headers and enter the body-read loop
+        // holding `AdmissionLease` with `PendingCreate` disarmed.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Because `admission` stays held across `job_create` body + `record_job_create`,
+        // `begin_hosted_end` cuts the in-flight body via `ended.changed()` and waits for
+        // `AdmissionLease` to drop.
+        let end_guard = tokio::time::timeout(
+            Duration::from_millis(200),
+            begin_hosted_end(dir.path(), &request.offer_id),
+        )
+        .await
+        .expect("begin_hosted_end must cut pending job_create body and drain");
+        drop(end_guard);
+        tokio::time::timeout(Duration::from_secs(2), forward_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let mut resp = String::new();
+        tokio::time::timeout(Duration::from_secs(2), provider.read_to_string(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 502 Bad Gateway"));
+        assert!(recorded_job_create(dir.path(), &request, &backend_id_actual).is_err());
+        sink_task.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_pre_job_creates_do_not_exhaust_4096_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof = admin_proof(dir.path());
+        // Bind and immediately drop to guarantee connection refused on `closed_port`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let offer_id = "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let backend_id = "a".repeat(64);
+        let closed_url = format!("http://127.0.0.1:{closed_port}/create");
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![json!({
+                "id": offer_id,
+                "enabled": true,
+                "adapter": {
+                    "kind": "http_job_artifact",
+                    "create_url": closed_url,
+                    "status_url": format!("http://127.0.0.1:{closed_port}/status"),
+                    "cancel_url": format!("http://127.0.0.1:{closed_port}/cancel"),
+                    "bearer_token": "secret-token"
+                }
+            })],
+        )
+        .unwrap();
+        write_private(
+            &dir.path()
+                .join("providers/model-provider/validate-fixtures.json"),
+            json!({
+                "openrouter_models_url": format!("http://127.0.0.1:{closed_port}/models"),
+                "venice_rate_limits_url": format!("http://127.0.0.1:{closed_port}/limits"),
+                "venice_models_url": format!("http://127.0.0.1:{closed_port}/venice-models"),
+                "openrouter_chat_url": closed_url
+            })
+            .to_string()
+            .as_bytes(),
+        );
+
+        let base_req = EffectRequest {
+            offer_id: offer_id.into(),
+            effect: "job_create".into(),
+            run_id: format!("run:sha256:{}", "4".repeat(64)),
+            request_id: "connect-fail-0".into(),
+            job_id: None,
+            method: reqwest::Method::POST,
+            body: json!({"offer_id": offer_id, "request_id": "connect-fail-0"})
+                .to_string()
+                .into_bytes(),
+        };
+        let destination = resolve_effect(dir.path(), &base_req).unwrap();
+        let scope =
+            egress_scope(&base_req.offer_id, &base_req.effect, "POST", &destination).unwrap();
+        let decision_id =
+            model_provider_egress_decision::request(dir.path(), &scope, None).unwrap();
+        model_provider_egress_decision::approve(dir.path(), &decision_id, &proof).unwrap();
+        // 1. Pre-job connect failures clean up immediately via PendingJobCreateGuard.
+        for idx in 0..8 {
+            let mut req = base_req.clone();
+            req.request_id = format!("connect-fail-{idx}");
+            req.body = json!({"offer_id": offer_id, "request_id": req.request_id})
+                .to_string()
+                .into_bytes();
+            create_grant_after_decision(
+                dir.path(),
+                &req.offer_id,
+                &req.effect,
+                "POST",
+                &destination,
+                None,
+                Some((&req.run_id, &req.request_id)),
+            )
+            .unwrap();
+            let (mut broker, mut provider) = UnixStream::pair().unwrap();
+            forward(&mut broker, dir.path(), &req, &destination, || true)
+                .await
+                .unwrap();
+            let _ = broker.shutdown().await;
+            let mut resp = String::new();
+            provider.read_to_string(&mut resp).await.unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 502 Bad Gateway"),
+                "connect failure should reach send and return 502, got {resp}"
+            );
+        }
+        assert!(job_bindings(dir.path()).unwrap().bindings.is_empty());
+
+        // 2. Expired Confirmed entries (> JOB_BINDING_LIFETIME_MS) are pruned so old completed
+        //    jobs never exhaust 4096 slots, while PendingCreate fences remain preserved across TTL!
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let expired_confirmed: Vec<serde_json::Value> = (0..MAX_JOB_BINDINGS)
+            .map(|idx| {
+                json!({
+                    "offer_id": offer_id,
+                    "run_id": base_req.run_id,
+                    "request_id": format!("expired-confirmed-{idx}"),
+                    "job_id": format!("job-expired-{idx}"),
+                    "backend_id": backend_id,
+                    "recorded_at_ms": now_ms.saturating_sub(JOB_BINDING_LIFETIME_MS + 60_000),
+                })
+            })
+            .collect();
+        super::super::model_provider_config::write_hosted_job_bindings(
+            dir.path(),
+            &serde_json::to_vec(&json!({
+                "schema": "elastos.model.egress-job-bindings/v1",
+                "bindings": expired_confirmed
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Fill MAX_PENDING_JOB_CREATES unresolved fences (one already older than JOB_BINDING_LIFETIME_MS)
+        // -> prunes aged Confirmed rows, PRESERVES aged PendingCreate fences, and fails closed at cap!
+        let mut aged_pending = base_req.clone();
+        aged_pending.request_id = "aged-ambiguous-fence".into();
+        let mut guard0 = mark_job_create_attempt(dir.path(), &aged_pending, &backend_id).unwrap();
+        guard0.disarm();
+        let mut persisted = job_bindings(dir.path()).unwrap();
+        persisted.bindings[0].recorded_at_ms =
+            now_ms.saturating_sub(JOB_BINDING_LIFETIME_MS + 60_000);
+        let aged_json = persisted
+            .bindings
+            .iter()
+            .map(|b| {
+                json!({
+                    "offer_id": b.offer_id,
+                    "run_id": b.run_id,
+                    "request_id": b.request_id,
+                    "job_id": match &b.state {
+                        JobBindingState::PendingCreate => serde_json::Value::Null,
+                        JobBindingState::Confirmed { job_id } => json!(job_id),
+                    },
+                    "backend_id": b.backend_id,
+                    "recorded_at_ms": b.recorded_at_ms,
+                })
+            })
+            .collect::<Vec<_>>();
+        super::super::model_provider_config::write_hosted_job_bindings(
+            dir.path(),
+            &serde_json::to_vec(&json!({
+                "schema": "elastos.model.egress-job-bindings/v1",
+                "bindings": aged_json
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Retrying the aged ambiguous PendingCreate after >2h MUST still be blocked!
+        assert!(mark_job_create_attempt(dir.path(), &aged_pending, &backend_id).is_err());
+
+        for idx in 1..MAX_PENDING_JOB_CREATES {
+            let mut req = base_req.clone();
+            req.request_id = format!("unresolved-{idx}");
+            let mut guard = mark_job_create_attempt(dir.path(), &req, &backend_id).unwrap();
+            guard.disarm();
+        }
+        let bindings = job_bindings(dir.path()).unwrap().bindings;
+        assert_eq!(bindings.len(), MAX_PENDING_JOB_CREATES);
+        assert!(bindings
+            .iter()
+            .any(|b| b.request_id == "aged-ambiguous-fence"));
+
+        let mut overflow_req = base_req.clone();
+        overflow_req.request_id = "after-full-unresolved".into();
+        let overflow_err = mark_job_create_attempt(dir.path(), &overflow_req, &backend_id)
+            .err()
+            .expect("full MAX_PENDING_JOB_CREATES must fail closed instead of evicting unresolved fences");
+        assert!(overflow_err
+            .to_string()
+            .contains("pending job creates full"));
+        // Earlier unresolved fence MUST remain intact on disk!
+        assert!(job_bindings(dir.path())
+            .unwrap()
+            .bindings
+            .iter()
+            .any(|b| b.request_id == "unresolved-1"));
+
+        // Completing one PendingCreate allows new creates without hitting 4096.
+        record_job_create(
+            dir.path(),
+            &EffectRequest {
+                request_id: "unresolved-1".into(),
+                ..base_req.clone()
+            },
+            &backend_id,
+            br#"{"job_id":"job-ok"}"#,
+        )
+        .unwrap();
+        let mut final_req = base_req;
+        final_req.request_id = "after-confirmed".into();
+        let mut guard = mark_job_create_attempt(dir.path(), &final_req, &backend_id).unwrap();
+        guard.disarm();
+        record_job_create(
+            dir.path(),
+            &final_req,
+            &backend_id,
+            br#"{"job_id":"job-ok-2"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            recorded_job_create(dir.path(), &final_req, &backend_id)
+                .unwrap()
+                .as_deref(),
+            Some("job-ok-2")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn decision_and_grant_lock_ordering_holds_without_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof = admin_proof(dir.path());
+        let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let offer_id = "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![json!({
+                "id": offer_id,
+                "enabled": true,
+                "adapter": {
+                    "kind": "http_job_artifact",
+                    "create_url": format!("http://127.0.0.1:{port}/create"),
+                    "status_url": format!("http://127.0.0.1:{port}/status"),
+                    "cancel_url": format!("http://127.0.0.1:{port}/cancel"),
+                    "bearer_token": "secret-token"
+                }
+            })],
+        )
+        .unwrap();
+        let request = EffectRequest {
+            offer_id: offer_id.into(),
+            effect: "job_create".into(),
+            run_id: format!("run:sha256:{}", "5".repeat(64)),
+            request_id: "lock-order".into(),
+            job_id: None,
+            method: reqwest::Method::POST,
+            body: br#"{"offer_id":"model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","request_id":"lock-order"}"#.to_vec(),
+        };
+        let destination = resolve_effect(dir.path(), &request).unwrap();
+        let scope = egress_scope(&request.offer_id, &request.effect, "POST", &destination).unwrap();
+        let decision_id =
+            model_provider_egress_decision::request(dir.path(), &scope, None).unwrap();
+        model_provider_egress_decision::approve(dir.path(), &decision_id, &proof).unwrap();
+
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let data_dir = dir.path().to_path_buf();
+            let req_id = format!("lock-order-{idx}");
+            let req = EffectRequest {
+                request_id: req_id.clone(),
+                body: json!({"offer_id": offer_id, "request_id": req_id})
+                    .to_string()
+                    .into_bytes(),
+                ..request.clone()
+            };
+            let dest = resolve_effect(&data_dir, &req).unwrap();
+            handles.push(tokio::spawn(async move {
+                for _ in 0..15 {
+                    let guard = RequestGrant::hold(&data_dir, &req, &dest);
+                    let dir_bg = data_dir.clone();
+                    let req_bg = req.clone();
+                    let dest_bg = dest.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = create_grant_after_decision(
+                            &dir_bg,
+                            &req_bg.offer_id,
+                            &req_bg.effect,
+                            "POST",
+                            &dest_bg,
+                            None,
+                            Some((&req_bg.run_id, &req_bg.request_id)),
+                        );
+                        let _ = current_grant(&dir_bg, &req_bg, &dest_bg);
+                    })
+                    .await
+                    .unwrap();
+                    guard.release().await;
+                }
+            }));
+        }
+        let ender = tokio::spawn({
+            let data_dir = dir.path().to_path_buf();
+            async move {
+                for _ in 0..10 {
+                    let dir_bg = data_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = model_provider_egress_decision::offer_state(&dir_bg, offer_id);
+                    })
+                    .await
+                    .unwrap();
+                    tokio::task::yield_now().await;
+                }
+                let dir_bg = data_dir.clone();
+                let dec_id = decision_id.clone();
+                let p = proof.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = model_provider_egress_decision::end_decision(&dir_bg, &dec_id, &p);
+                })
+                .await
+                .unwrap();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for h in handles {
+                h.await.unwrap();
+            }
+            ender.await.unwrap();
+        })
+        .await
+        .expect("concurrent DECISION_LOCK -> EGRESS_GRANTS operations must not deadlock");
+    }
+
+    #[tokio::test]
+    async fn live_in_flight_job_create_cannot_be_evicted_by_pending_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![],
+        )
+        .unwrap();
+        let backend = "c".repeat(64);
+        let live_req = EffectRequest {
+            offer_id: "model:live-evict".into(),
+            effect: "job_create".into(),
+            method: reqwest::Method::POST,
+            run_id: "run-live".into(),
+            request_id: "req-live-0".into(),
+            job_id: None,
+            body: b"{}".to_vec(),
+        };
+        let _reservation = reserve_job_create(dir.path(), &live_req).unwrap();
+        let mut live_guard = mark_job_create_attempt(dir.path(), &live_req, &backend).unwrap();
+        live_guard.disarm();
+
+        // Fill remaining unresolved PendingCreate slots up to MAX_PENDING_JOB_CREATES.
+        for idx in 1..MAX_PENDING_JOB_CREATES {
+            let req = EffectRequest {
+                request_id: format!("req-stale-{idx}"),
+                ..live_req.clone()
+            };
+            let mut g = mark_job_create_attempt(dir.path(), &req, &backend).unwrap();
+            g.disarm();
+        }
+        // Further unresolved create fails closed rather than evicting `req-live-0`.
+        let extra = EffectRequest {
+            request_id: "req-overflow".into(),
+            ..live_req.clone()
+        };
+        assert!(mark_job_create_attempt(dir.path(), &extra, &backend).is_err());
+
+        let bindings = job_bindings(dir.path()).unwrap();
+        assert!(
+            bindings
+                .bindings
+                .iter()
+                .any(|b| b.request_id == "req-live-0"),
+            "active in-flight JobCreateReservation must never be evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_request_grant_preserves_new_concurrent_user_grant() {
+        let StreamedReplyFixture {
+            dir,
+            request,
+            destination,
+            ..
+        } = streamed_reply_fixture().await;
+        let _old_guard = RequestGrant::hold(dir.path(), &request, &destination);
+        create_grant_after_decision(
+            dir.path(),
+            &request.offer_id,
+            &request.effect,
+            request.method.as_str(),
+            &destination,
+            None,
+            Some((&request.run_id, &request.request_id)),
+        )
+        .unwrap();
+        let key = RequestGrantKey {
+            data_dir: dir.path().to_path_buf(),
+            offer_id: request.offer_id.clone(),
+            effect: request.effect.clone(),
+            method: request.method.as_str().to_string(),
+            url: destination.grant_url.clone(),
+            run_id: request.run_id.clone(),
+            request_id: request.request_id.clone(),
+        };
+        // Drop old guard -> users drops to 0.
+        drop(_old_guard);
+        // Immediately register a new same-key user before delayed cleanup runs.
+        let new_guard = RequestGrant::hold(dir.path(), &request, &destination);
+        release_request_grant(&key).unwrap();
+        assert!(
+            current_grant(dir.path(), &request, &destination).is_ok(),
+            "stale async release must not delete grant after new RequestGrant::hold arrived"
+        );
+        new_guard.release().await;
+    }
+
+    #[tokio::test]
+    async fn begin_hosted_end_cuts_blocked_downstream_write_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let offer_id = "model:blocked-write";
+        let gate = admission_gate(dir.path(), offer_id);
+        let admission = acquire_admission(&gate).await;
+        let mut ended = admission.ended.clone();
+
+        let (mut broker_side, _stalled_provider) = UnixStream::pair().unwrap();
+        let big_payload = vec![b'a'; 2 * 1024 * 1024];
+        let ok_probe = DiskGrantProbe::always_ok();
+        let mut write_fut = Box::pin(write_chunk_admitted(
+            &mut broker_side,
+            &big_payload,
+            &mut ended,
+            || true,
+            &ok_probe,
+        ));
+        // Pump until write_fut blocks on full Unix socket buffer.
+        tokio::select! {
+            _ = &mut write_fut => panic!("expected downstream write to block on stalled peer"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+
+        let start = std::time::Instant::now();
+        let end_task = tokio::spawn(async move { begin_hosted_end(dir.path(), offer_id).await });
+        let err = tokio::time::timeout(Duration::from_millis(200), &mut write_fut)
+            .await
+            .expect("begin_hosted_end must cut blocked downstream write immediately (<250ms poll)")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(start.elapsed() < Duration::from_millis(200));
+        drop(admission);
+        let _end_guard = tokio::time::timeout(Duration::from_secs(1), end_task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_job_create_survives_cancellation_during_response_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof = admin_proof(dir.path());
+        let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let offer_id = "model:hosted-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let url_str = format!("http://127.0.0.1:{port}/create");
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![json!({
+                "id": offer_id,
+                "enabled": true,
+                "adapter": {
+                    "kind": "http_job_artifact",
+                    "create_url": url_str,
+                    "status_url": format!("http://127.0.0.1:{port}/status"),
+                    "cancel_url": format!("http://127.0.0.1:{port}/cancel"),
+                    "bearer_token": "secret-token"
+                }
+            })],
+        )
+        .unwrap();
+        write_private(
+            &dir.path()
+                .join("providers/model-provider/validate-fixtures.json"),
+            json!({
+                "openrouter_models_url": format!("http://127.0.0.1:{port}/models"),
+                "venice_rate_limits_url": format!("http://127.0.0.1:{port}/limits"),
+                "venice_models_url": format!("http://127.0.0.1:{port}/venice-models"),
+                "openrouter_chat_url": url_str
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let request = EffectRequest {
+            offer_id: offer_id.into(),
+            effect: "job_create".into(),
+            run_id: format!("run:sha256:{}", "4".repeat(64)),
+            request_id: "req-ambig-1".into(),
+            job_id: None,
+            method: reqwest::Method::POST,
+            body: json!({"offer_id": offer_id, "request_id": "req-ambig-1"})
+                .to_string()
+                .into_bytes(),
+        };
+        let destination = resolve_effect(dir.path(), &request).unwrap();
+        approve_fixture(
+            dir.path(),
+            &request.offer_id,
+            &request.effect,
+            "POST",
+            &destination,
+            &proof,
+            Some((&request.run_id, &request.request_id)),
+        );
+
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = sink.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let _ = received_tx.send(());
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let (mut broker_side, _provider_side) = UnixStream::pair().unwrap();
+        let mut forward_fut = Box::pin(forward(
+            &mut broker_side,
+            dir.path(),
+            &request,
+            &destination,
+            || true,
+        ));
+        tokio::select! {
+            _ = &mut forward_fut => panic!("expected wait for upstream response headers"),
+            _ = received_rx => {}
+        }
+        // Cancel while POST was received upstream and response headers never arrived.
+        drop(forward_fut);
+
+        // PendingCreate must remain persisted so an identical retry is blocked!
+        let backend = destination.job_backend_id.as_deref().unwrap();
+        let second = mark_job_create_attempt(dir.path(), &request, backend);
+        assert!(
+            second.is_err(),
+            "ambiguous cancelled in-flight job_create must stay recorded to block duplicate retry"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn natural_expiry_cancels_blocked_write_before_grace_period() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let offer_id = "model:expiry-write";
+        let gate = admission_gate(dir.path(), offer_id);
+        let admission = acquire_admission(&gate).await;
+        let mut ended = admission.ended.clone();
+        let granted = Arc::new(AtomicBool::new(true));
+
+        let (mut broker_side, _stalled_provider) = UnixStream::pair().unwrap();
+        let big_payload = vec![b'z'; 2 * 1024 * 1024];
+        let granted_check = Arc::clone(&granted);
+        let ok_probe = DiskGrantProbe::always_ok();
+        let mut write_fut = Box::pin(write_chunk_admitted(
+            &mut broker_side,
+            &big_payload,
+            &mut ended,
+            move || granted_check.load(Ordering::Acquire),
+            &ok_probe,
+        ));
+        tokio::select! {
+            _ = &mut write_fut => panic!("expected write_chunk_admitted to block on full Unix socket"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+
+        // Flip natural authority grant off WITHOUT calling begin_hosted_end.
+        let start = std::time::Instant::now();
+        granted.store(false, Ordering::Release);
+        let err = tokio::time::timeout(Duration::from_millis(200), &mut write_fut)
+            .await
+            .expect("natural authority loss must cut blocked write well before 1s grace")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn stale_raii_cleanup_cannot_delete_newer_attempt_and_redirect_4xx_keep_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof = admin_proof(dir.path());
+        let offer_id = "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let backend_id = "d".repeat(64);
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![json!({
+                "id": offer_id,
+                "enabled": true,
+                "adapter": {
+                    "kind": "http_job_artifact",
+                    "create_url": "http://127.0.0.1:1/create",
+                    "status_url": "http://127.0.0.1:1/status",
+                    "cancel_url": "http://127.0.0.1:1/cancel",
+                    "bearer_token": "secret-token"
+                }
+            })],
+        )
+        .unwrap();
+        let req = EffectRequest {
+            offer_id: offer_id.into(),
+            effect: "job_create".into(),
+            run_id: format!("run:sha256:{}", "6".repeat(64)),
+            request_id: "gen-race-0".into(),
+            job_id: None,
+            method: reqwest::Method::POST,
+            body: br#"{"offer_id":"x"}"#.to_vec(),
+        };
+
+        // 1. Stale generation cleanup from attempt A cannot delete attempt B's live PendingCreate.
+        let mut guard_a = mark_job_create_attempt(dir.path(), &req, &backend_id).unwrap();
+        let gen_a = guard_a.generation();
+        guard_a.disarm();
+        // Suppose attempt A's row was cleaned and attempt B later starts for the same key.
+        remove_pending_job_create_async(
+            dir.path().to_path_buf(),
+            req.offer_id.clone(),
+            req.run_id.clone(),
+            req.request_id.clone(),
+            backend_id.clone(),
+            Some(gen_a),
+        )
+        .await;
+        let mut guard_b = mark_job_create_attempt(dir.path(), &req, &backend_id).unwrap();
+        guard_b.disarm();
+        // A late async cleanup carrying `gen_a` must be ignored because `gen_b > gen_a`.
+        remove_pending_job_create_async(
+            dir.path().to_path_buf(),
+            req.offer_id.clone(),
+            req.run_id.clone(),
+            req.request_id.clone(),
+            backend_id.clone(),
+            Some(gen_a),
+        )
+        .await;
+        assert_eq!(job_bindings(dir.path()).unwrap().bindings.len(), 1);
+
+        // 2. HTTP 302 redirect and 400 client error after POST dispatch preserve PendingCreate fence.
+        for (idx, status_line) in [
+            "302 Found\r\nLocation: http://127.0.0.1:1/next",
+            "400 Bad Request",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir2 = tempfile::tempdir().unwrap();
+            let proof2 = admin_proof(dir2.path());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let create_url = format!("http://127.0.0.1:{port}/create");
+            super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+                dir2.path(),
+                vec![json!({
+                    "id": offer_id,
+                    "enabled": true,
+                    "adapter": {
+                        "kind": "http_job_artifact",
+                        "create_url": create_url,
+                        "status_url": format!("http://127.0.0.1:{port}/status"),
+                        "cancel_url": format!("http://127.0.0.1:{port}/cancel"),
+                        "bearer_token": "secret-token"
+                    }
+                })],
+            )
+            .unwrap();
+            write_private(
+                &dir2
+                    .path()
+                    .join("providers/model-provider/validate-fixtures.json"),
+                json!({
+                    "openrouter_models_url": format!("http://127.0.0.1:{port}/models"),
+                    "venice_rate_limits_url": format!("http://127.0.0.1:{port}/limits"),
+                    "venice_models_url": format!("http://127.0.0.1:{port}/venice-models"),
+                    "openrouter_chat_url": create_url
+                })
+                .to_string()
+                .as_bytes(),
+            );
+            let server = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            let mut post_req = req.clone();
+            post_req.request_id = format!("post-fence-{idx}");
+            post_req.body =
+                json!({"offer_id": post_req.offer_id, "request_id": post_req.request_id})
+                    .to_string()
+                    .into_bytes();
+            let dest = resolve_effect(dir2.path(), &post_req).unwrap();
+            let scope = egress_scope(&post_req.offer_id, &post_req.effect, "POST", &dest).unwrap();
+            let did = model_provider_egress_decision::request(dir2.path(), &scope, None).unwrap();
+            model_provider_egress_decision::approve(dir2.path(), &did, &proof2).unwrap();
+            create_grant_after_decision(
+                dir2.path(),
+                &post_req.offer_id,
+                &post_req.effect,
+                "POST",
+                &dest,
+                None,
+                Some((&post_req.run_id, &post_req.request_id)),
+            )
+            .unwrap();
+            let (mut broker, mut provider) = UnixStream::pair().unwrap();
+            forward(&mut broker, dir2.path(), &post_req, &dest, || true)
+                .await
+                .unwrap();
+            let _ = broker.shutdown().await;
+            let mut forwarded_resp = String::new();
+            provider.read_to_string(&mut forwarded_resp).await.unwrap();
+            assert!(
+                !forwarded_resp.starts_with("HTTP/1.1 403"),
+                "must not fail preflight: {forwarded_resp}"
+            );
+            let actual_backend = dest.job_backend_id.as_deref().unwrap();
+            assert!(
+                mark_job_create_attempt(dir2.path(), &post_req, actual_backend).is_err(),
+                "PendingCreate fence must remain persisted after {status_line}"
+            );
+            server.abort();
+        }
+
+        // Keep `proof` live through the first sub-check to satisfy lint cleanliness.
+        let _ = proof;
+    }
+
+    #[tokio::test]
+    async fn begin_hosted_end_interrupts_stalled_dns_lookup_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let offer_id = "model:dns-interrupt";
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![json!({
+                "id": offer_id,
+                "enabled": true,
+                "adapter": {
+                    "kind": "openai_responses",
+                    "base_url": "https://api.example.invalid/v1",
+                    "bearer_token": "secret-token"
+                }
+            })],
+        )
+        .unwrap();
+        let gate = admission_gate(dir.path(), offer_id);
+        let mut admission = acquire_admission(&gate).await;
+        let url = Url::parse(OPENROUTER_CHAT_URL).unwrap();
+        let grant_url = OPENROUTER_CHAT_URL;
+        let (lookup_started_tx, lookup_started_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let mut lookup_fut = Box::pin(pinned_client_admitted(
+            dir.path(),
+            &url,
+            grant_url,
+            None,
+            &mut admission.ended,
+            |_host, _port| async move {
+                let _ = lookup_started_tx.send(());
+                std::future::pending::<io::Result<Vec<SocketAddr>>>().await
+            },
+        ));
+        tokio::select! {
+            _ = &mut lookup_fut => panic!("expected DNS lookup to block before end"),
+            _ = lookup_started_rx => {}
+        }
+
+        let dir_end = dir.path().to_path_buf();
+        let end_task = tokio::spawn(async move {
+            let _ = begin_hosted_end(&dir_end, offer_id).await;
+        });
+        let err = tokio::time::timeout(Duration::from_millis(200), &mut lookup_fut)
+            .await
+            .expect("begin_hosted_end must interrupt stalled DNS resolution well before 5s")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        drop(lookup_fut);
+        drop(admission);
+        tokio::time::timeout(Duration::from_millis(200), end_task)
+            .await
+            .expect("begin_hosted_end drain must complete once interrupted DNS releases lease")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn clock_rollback_and_expired_same_key_fence_plus_job_binding_recheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let offer_id = "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let backend_id = "e".repeat(64);
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![json!({
+                "id": offer_id,
+                "enabled": true,
+                "adapter": {
+                    "kind": "http_job_artifact",
+                    "create_url": "http://127.0.0.1:1/create",
+                    "status_url": "http://127.0.0.1:1/status",
+                    "cancel_url": "http://127.0.0.1:1/cancel",
+                    "bearer_token": "secret-token"
+                }
+            })],
+        )
+        .unwrap();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        // 1. Clock rollback (`recorded_at_ms` ahead of `now_ms`) preserves PendingCreate fence,
+        // 1. Clock rollback (`recorded_at_ms` ahead of `now_ms`) and aged unresolved PendingCreate
+        //    (> JOB_BINDING_LIFETIME_MS) both preserve their duplicate-billing fence, while an
+        //    expired Confirmed binding (> JOB_BINDING_LIFETIME_MS) retires cleanly.
+        super::super::model_provider_config::write_hosted_job_bindings(
+            dir.path(),
+            &serde_json::to_vec(&json!({
+                "schema": "elastos.model.egress-job-bindings/v1",
+                "bindings": [
+                    {
+                        "offer_id": offer_id,
+                        "run_id": "run-rollback",
+                        "request_id": "req-future-clock",
+                        "job_id": null,
+                        "backend_id": backend_id,
+                        "recorded_at_ms": now_ms + 60_000,
+                    },
+                    {
+                        "offer_id": offer_id,
+                        "run_id": "run-expired-retry",
+                        "request_id": "req-expired-same-key",
+                        "job_id": null,
+                        "backend_id": backend_id,
+                        "recorded_at_ms": now_ms.saturating_sub(JOB_BINDING_LIFETIME_MS + 60_000),
+                    },
+                    {
+                        "offer_id": offer_id,
+                        "run_id": "run-expired-confirmed",
+                        "request_id": "req-expired-confirmed",
+                        "job_id": "job-old",
+                        "backend_id": backend_id,
+                        "recorded_at_ms": now_ms.saturating_sub(JOB_BINDING_LIFETIME_MS + 60_000),
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let retry_ambiguous = EffectRequest {
+            offer_id: offer_id.into(),
+            effect: "job_create".into(),
+            run_id: "run-expired-retry".into(),
+            request_id: "req-expired-same-key".into(),
+            job_id: None,
+            method: reqwest::Method::POST,
+            body: br#"{"offer_id":"model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.to_vec(),
+        };
+        assert!(
+            mark_job_create_attempt(dir.path(), &retry_ambiguous, &backend_id).is_err(),
+            "aged ambiguous PendingCreate fence must stay fail-closed after >2h"
+        );
+
+        let retry_confirmed = EffectRequest {
+            offer_id: offer_id.into(),
+            effect: "job_create".into(),
+            run_id: "run-expired-confirmed".into(),
+            request_id: "req-expired-confirmed".into(),
+            job_id: None,
+            method: reqwest::Method::POST,
+            body: br#"{"offer_id":"model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.to_vec(),
+        };
+        let mut guard = mark_job_create_attempt(dir.path(), &retry_confirmed, &backend_id)
+            .expect("expired Confirmed fence must retire itself");
+        guard.disarm();
+        let bindings = job_bindings(dir.path()).unwrap().bindings;
+        assert!(
+            bindings.iter().any(|b| b.request_id == "req-future-clock"),
+            "clock rollback must not delete future-dated unresolved PendingCreate fence"
+        );
+
+        // 2. Expiring a job_status binding before streaming immediately terminates downstream writes.
+        let proof = admin_proof(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status_url = format!("http://127.0.0.1:{port}/status");
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![json!({
+                "id": offer_id,
+                "enabled": true,
+                "adapter": {
+                    "kind": "http_job_artifact",
+                    "create_url": format!("http://127.0.0.1:{port}/create"),
+                    "status_url": status_url,
+                    "cancel_url": format!("http://127.0.0.1:{port}/cancel"),
+                    "bearer_token": "secret-token"
+                }
+            })],
+        )
+        .unwrap();
+        write_private(
+            &dir.path()
+                .join("providers/model-provider/validate-fixtures.json"),
+            json!({
+                "openrouter_models_url": format!("http://127.0.0.1:{port}/models"),
+                "venice_rate_limits_url": format!("http://127.0.0.1:{port}/limits"),
+                "venice_models_url": format!("http://127.0.0.1:{port}/venice-models"),
+                "openrouter_chat_url": status_url
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let run_id = format!("run:sha256:{}", "7".repeat(64));
+        let create_req = EffectRequest {
+            offer_id: offer_id.into(),
+            effect: "job_create".into(),
+            run_id: run_id.clone(),
+            request_id: "req-job-1".into(),
+            job_id: None,
+            method: reqwest::Method::POST,
+            body: json!({"offer_id": offer_id, "request_id": "req-job-1"})
+                .to_string()
+                .into_bytes(),
+        };
+        let create_dest = resolve_effect(dir.path(), &create_req).unwrap();
+        let actual_backend = create_dest.job_backend_id.as_deref().unwrap();
+        let mut cg = mark_job_create_attempt(dir.path(), &create_req, actual_backend).unwrap();
+        cg.disarm();
+        record_job_create(
+            dir.path(),
+            &create_req,
+            actual_backend,
+            br#"{"job_id":"job-live"}"#,
+        )
+        .unwrap();
+
+        let status_req = EffectRequest {
+            offer_id: offer_id.into(),
+            effect: "job_status".into(),
+            run_id,
+            request_id: "req-job-1".into(),
+            job_id: Some("job-live".into()),
+            method: reqwest::Method::GET,
+            body: Vec::new(),
+        };
+        let status_dest = resolve_effect(dir.path(), &status_req).unwrap();
+        let scope = egress_scope(
+            &status_req.offer_id,
+            &status_req.effect,
+            "GET",
+            &status_dest,
+        )
+        .unwrap();
+        let did = model_provider_egress_decision::request(dir.path(), &scope, None).unwrap();
+        model_provider_egress_decision::approve(dir.path(), &did, &proof).unwrap();
+        create_grant_after_decision(
+            dir.path(),
+            &status_req.offer_id,
+            &status_req.effect,
+            "GET",
+            &status_dest,
+            None,
+            Some((&status_req.run_id, &status_req.request_id)),
+        )
+        .unwrap();
+
+        let (allow_body_tx, allow_body_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                let _ = allow_body_rx.await;
+                let _ = sock.write_all(b"4\r\n{\"a\"\r\n0\r\n\r\n").await;
+            }
+        });
+        let (mut broker, mut provider) = UnixStream::pair().unwrap();
+        let mut fwd = Box::pin(forward(
+            &mut broker,
+            dir.path(),
+            &status_req,
+            &status_dest,
+            || true,
+        ));
+        let mut head_buf = [0u8; 512];
+        let mut head_len = 0usize;
+        tokio::select! {
+            _ = &mut fwd => panic!("expected wait on response chunk after 200 OK header"),
+            read_res = async {
+                loop {
+                    let n = provider.read(&mut head_buf[head_len..]).await.unwrap();
+                    assert!(n > 0, "broker closed before writing response head");
+                    head_len += n;
+                    if head_buf[..head_len].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            } => read_res,
+        }
+        assert!(String::from_utf8_lossy(&head_buf[..head_len]).starts_with("HTTP/1.1 200 OK"));
+        // Expire the job binding on disk mid-flight while grant itself stays active!
+        super::super::model_provider_config::write_hosted_job_bindings(
+            dir.path(),
+            &serde_json::to_vec(&json!({
+                "schema": "elastos.model.egress-job-bindings/v1",
+                "bindings": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = allow_body_tx.send(());
+        let res = fwd.await;
+        assert!(
+            res.is_err(),
+            "expiring job binding mid-stream must terminate forward"
+        );
+        drop(broker);
+        let mut rest = Vec::new();
+        let _ = provider.read_to_end(&mut rest).await;
+        assert!(
+            !String::from_utf8_lossy(&rest).contains("{\"a\""),
+            "no body chunk may be forwarded after job binding vanishes"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pre_payload_revocation_aborts_before_send_and_cleans_up_pending_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof = admin_proof(dir.path());
+        // Bind a listening port we immediately drop so TCP connect fails/stalls without accepting HTTP,
+        // AND hold HOSTED_WRITE_FENCE during first send poll via begin_hosted_revocation_write / end.
+        let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = sink.local_addr().unwrap().port();
+        drop(sink);
+        let offer_id = "model:hosted-cccccccccccccccccccccccccccccccc";
+        let url_str = format!("http://127.0.0.1:{port}/create");
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![json!({
+                "id": offer_id,
+                "enabled": true,
+                "adapter": {
+                    "kind": "http_job_artifact",
+                    "create_url": url_str,
+                    "status_url": format!("http://127.0.0.1:{port}/status"),
+                    "cancel_url": format!("http://127.0.0.1:{port}/cancel"),
+                    "bearer_token": "secret-token"
+                }
+            })],
+        )
+        .unwrap();
+        write_private(
+            &dir.path()
+                .join("providers/model-provider/validate-fixtures.json"),
+            json!({
+                "openrouter_models_url": format!("http://127.0.0.1:{port}/models"),
+                "venice_rate_limits_url": format!("http://127.0.0.1:{port}/limits"),
+                "venice_models_url": format!("http://127.0.0.1:{port}/venice-models"),
+                "openrouter_chat_url": url_str
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let request = EffectRequest {
+            offer_id: offer_id.into(),
+            effect: "job_create".into(),
+            run_id: format!("run:sha256:{}", "6".repeat(64)),
+            request_id: "req-pre-dispatch-cancel".into(),
+            job_id: None,
+            method: reqwest::Method::POST,
+            body: json!({"offer_id": offer_id, "request_id": "req-pre-dispatch-cancel"})
+                .to_string()
+                .into_bytes(),
+        };
+        let destination = resolve_effect(dir.path(), &request).unwrap();
+        approve_fixture(
+            dir.path(),
+            &request.offer_id,
+            &request.effect,
+            "POST",
+            &destination,
+            &proof,
+            Some((&request.run_id, &request.request_id)),
+        );
+
+        let (mut broker_side, mut provider_side) = UnixStream::pair().unwrap();
+        forward(&mut broker_side, dir.path(), &request, &destination, || {
+            true
+        })
+        .await
+        .unwrap();
+        broker_side.shutdown().await.unwrap();
+        let mut resp = String::new();
+        provider_side.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 502"));
+        assert!(
+            job_bindings::job_bindings(dir.path())
+                .unwrap()
+                .bindings
+                .is_empty(),
+            "pre-payload connect failure must clean up PendingCreate even after first poll"
+        );
     }
 }

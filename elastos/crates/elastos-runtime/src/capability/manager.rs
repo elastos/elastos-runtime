@@ -30,6 +30,7 @@ pub enum ValidationError {
     InvalidVersion { expected: u8, got: u8 },
     DelegationNotAllowed,
     DelegationScopeWidened,
+    PersistenceFailed(String),
 }
 
 impl std::fmt::Display for ValidationError {
@@ -76,6 +77,9 @@ impl std::fmt::Display for ValidationError {
             Self::DelegationNotAllowed => write!(f, "token is not delegatable"),
             Self::DelegationScopeWidened => {
                 write!(f, "delegated token cannot widen scope of parent")
+            }
+            Self::PersistenceFailed(msg) => {
+                write!(f, "capability state persistence failed: {}", msg)
             }
         }
     }
@@ -466,12 +470,23 @@ impl CapabilityManager {
 
         // 12. Use count verification (if limited) — atomic check-and-increment
         if let Some(max_uses) = token.constraints.max_uses {
-            if let Err(current) = self.store.try_use_token(&token.id, max_uses).await {
-                self.audit_validation_failure(token, caller_capsule_id, "use_limit_exceeded");
-                return Err(ValidationError::UseLimitExceeded {
-                    current,
-                    max: max_uses,
-                });
+            match self.store.try_use_token_durable(&token.id, max_uses).await {
+                Ok(_) => {}
+                Err(super::store::TryUseFailure::LimitExceeded(current)) => {
+                    self.audit_validation_failure(token, caller_capsule_id, "use_limit_exceeded");
+                    return Err(ValidationError::UseLimitExceeded {
+                        current,
+                        max: max_uses,
+                    });
+                }
+                Err(super::store::TryUseFailure::PersistenceFailed(msg)) => {
+                    self.audit_validation_failure(
+                        token,
+                        caller_capsule_id,
+                        "use_count_persistence_failed",
+                    );
+                    return Err(ValidationError::PersistenceFailed(msg));
+                }
             }
         }
 
@@ -570,15 +585,38 @@ impl CapabilityManager {
         result
     }
 
+    /// Returns true if a token is expired, invalidated by epoch/revocation, or exhausted.
+    pub async fn is_token_inactive(&self, token: &CapabilityToken) -> bool {
+        self.store.is_token_inactive(token).await
+    }
+
+    /// Returns a durable inactivity reason if the token is permanently invalid across restarts.
+    pub(crate) async fn durable_inactivity(
+        &self,
+        token: &CapabilityToken,
+    ) -> Option<super::store::DurableInactivity> {
+        self.store.durable_inactivity(token).await
+    }
+
+    /// Revoke all tokens by durably advancing the epoch.
+    pub fn try_revoke_all(&self, reason: &str) -> std::io::Result<u64> {
+        let (old_epoch, new_epoch) = self.store.try_advance_epoch_pair()?;
+        self.audit_log.epoch_advance(old_epoch, new_epoch, reason);
+        Ok(new_epoch)
+    }
+
     /// Revoke all tokens by advancing the epoch
     ///
     /// All tokens with epoch < new_epoch will be rejected.
     /// Returns the new epoch.
     pub fn revoke_all(&self, reason: &str) -> u64 {
-        let old_epoch = self.store.current_epoch();
-        let new_epoch = self.store.advance_epoch();
-        self.audit_log.epoch_advance(old_epoch, new_epoch, reason);
-        new_epoch
+        match self.store.try_advance_epoch_pair() {
+            Ok((old_epoch, new_epoch)) => {
+                self.audit_log.epoch_advance(old_epoch, new_epoch, reason);
+                new_epoch
+            }
+            Err(_) => self.store.current_epoch(),
+        }
     }
 
     /// Rotate the signing key: generate a new key, advance the epoch, persist.
@@ -1607,5 +1645,44 @@ mod tests {
             )
             .await
             .expect("fresh signing key must issue a valid token");
+    }
+
+    #[tokio::test]
+    async fn test_use_count_persistence_failure_reports_persistence_failed_not_use_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(CapabilityStore::with_persistence(dir.path()).await.unwrap());
+        let audit = Arc::new(AuditLog::new());
+        let metrics = Arc::new(MetricsManager::new());
+        let manager = CapabilityManager::new(store, Arc::clone(&audit), metrics);
+        let token = manager.grant(
+            "cap-persist",
+            ResourceId::new("elastos://did/1"),
+            Action::Read,
+            TokenConstraints::new(0, false, None, Some(1)),
+            None,
+        );
+        std::fs::create_dir(dir.path().join("use_counts")).unwrap();
+        let err = manager
+            .validate(
+                &token,
+                "cap-persist",
+                Action::Read,
+                &ResourceId::new("elastos://did/1"),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ValidationError::PersistenceFailed(_)),
+            "expected PersistenceFailed, got {err:?}"
+        );
+        let events = audit.recent_events(8);
+        assert!(events.iter().any(|ev| {
+            matches!(
+                ev,
+                crate::primitives::audit::AuditEvent::SecurityWarning { details, .. }
+                    if details.contains("use_count_persistence_failed")
+            )
+        }));
     }
 }

@@ -123,8 +123,9 @@ pub(super) struct StagedConnectionSummary {
 
 #[cfg(all(test, target_os = "macos"))]
 pub(super) fn staged_connections(data_dir: &Path) -> anyhow::Result<Vec<StagedConnectionSummary>> {
+    let guard = lock_decisions();
     let now = now_ms()?;
-    let file = read(data_dir)?;
+    let file = read(&guard, data_dir)?;
     let mut seen = std::collections::HashSet::new();
     Ok(file
         .decisions
@@ -160,8 +161,15 @@ impl HostedRouteSummary {
     }
 }
 
+pub(super) struct DecisionLockGuard<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
+
 fn lock() -> &'static Mutex<()> {
     DECISION_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Acquires `DECISION_LOCK`. Must always be acquired BEFORE `EGRESS_GRANTS`.
+pub(super) fn lock_decisions() -> DecisionLockGuard<'static> {
+    DecisionLockGuard(lock().lock().unwrap_or_else(|error| error.into_inner()))
 }
 
 // Product End holds this across its decision write and admission drain. Other
@@ -174,7 +182,7 @@ fn now_ms() -> anyhow::Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64)
 }
 
-fn read(data_dir: &Path) -> anyhow::Result<DecisionFile> {
+fn read(_lock: &DecisionLockGuard<'_>, data_dir: &Path) -> anyhow::Result<DecisionFile> {
     let Some(bytes) = read_hosted_egress_decisions(data_dir)? else {
         return Ok(DecisionFile {
             schema: SCHEMA.into(),
@@ -189,8 +197,14 @@ fn read(data_dir: &Path) -> anyhow::Result<DecisionFile> {
     Ok(file)
 }
 
-fn write(data_dir: &Path, file: &DecisionFile) -> anyhow::Result<()> {
-    write_hosted_egress_decisions(data_dir, &serde_json::to_vec(file)?)
+fn write(
+    _lock: &DecisionLockGuard<'_>,
+    data_dir: &Path,
+    file: &DecisionFile,
+) -> anyhow::Result<()> {
+    write_hosted_egress_decisions(data_dir, &serde_json::to_vec(file)?)?;
+    super::hosted_egress_admission::bump_hosted_revocation_epoch();
+    Ok(())
 }
 
 fn validate_scope(scope: &EgressScope) -> anyhow::Result<()> {
@@ -235,7 +249,12 @@ fn validate_scope(scope: &EgressScope) -> anyhow::Result<()> {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn archive_expired(data_dir: &Path, file: &mut DecisionFile, now: u64) -> anyhow::Result<()> {
+fn archive_expired(
+    lock_guard: &DecisionLockGuard<'_>,
+    data_dir: &Path,
+    file: &mut DecisionFile,
+    now: u64,
+) -> anyhow::Result<()> {
     let expired = file
         .decisions
         .iter()
@@ -251,7 +270,7 @@ fn archive_expired(data_dir: &Path, file: &mut DecisionFile, now: u64) -> anyhow
     if !expired.is_empty() {
         file.decisions
             .retain(|decision| decision.expires_at_ms > now);
-        write(data_dir, file)?;
+        write(lock_guard, data_dir, file)?;
     }
     Ok(())
 }
@@ -263,10 +282,10 @@ pub(super) fn request(
     requested_by_proof: Option<&str>,
 ) -> anyhow::Result<String> {
     validate_scope(scope)?;
-    let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
+    let guard = lock_decisions();
     let now = now_ms()?;
-    let mut file = read(data_dir)?;
-    archive_expired(data_dir, &mut file, now)?;
+    let mut file = read(&guard, data_dir)?;
+    archive_expired(&guard, data_dir, &mut file, now)?;
     let existing = file.decisions.iter().rev().find(|decision| {
         decision.connection.is_none()
             && decision.scope == *scope
@@ -300,7 +319,7 @@ pub(super) fn request(
         expires_at_ms: now + DURATION_MS,
         status: DecisionStatus::Pending,
     });
-    write(data_dir, &file)?;
+    write(&guard, data_dir, &file)?;
     Ok(id)
 }
 
@@ -330,10 +349,10 @@ pub(super) fn request_connection(
     proof: Option<&str>,
 ) -> anyhow::Result<String> {
     validate_connection(scope, connection)?;
-    let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
+    let guard = lock_decisions();
     let now = now_ms()?;
-    let mut file = read(data_dir)?;
-    archive_expired(data_dir, &mut file, now)?;
+    let mut file = read(&guard, data_dir)?;
+    archive_expired(&guard, data_dir, &mut file, now)?;
     if let Some(existing) = file.decisions.iter().rev().find(|decision| {
         decision.connection.as_ref() == Some(connection)
             && (proof.is_none()
@@ -352,7 +371,7 @@ pub(super) fn request_connection(
             "hosted connection request was denied"
         );
         if existing.status == DecisionStatus::Pending
-            || active_connection(data_dir, scope, connection, proof).is_ok()
+            || active_connection_from_file(data_dir, &file, scope, connection, proof).is_ok()
         {
             return Ok(existing.id.clone());
         }
@@ -389,7 +408,7 @@ pub(super) fn request_connection(
         expires_at_ms: now + DURATION_MS,
         status: DecisionStatus::Pending,
     });
-    write(data_dir, &file)?;
+    write(&guard, data_dir, &file)?;
     Ok(id)
 }
 
@@ -400,9 +419,9 @@ pub(super) fn approve(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<
         crate::auth::is_admin(&principal) && principal.proof_binding.passkey.is_some(),
         "hosted egress owner unavailable"
     );
-    let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
+    let guard = lock_decisions();
     let now = now_ms()?;
-    let mut file = read(data_dir)?;
+    let mut file = read(&guard, data_dir)?;
     let decision = file
         .decisions
         .iter_mut()
@@ -432,7 +451,7 @@ pub(super) fn approve(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<
     } else {
         now + DURATION_MS
     };
-    write(data_dir, &file)
+    write(&guard, data_dir, &file)
 }
 
 pub(super) fn deny(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<()> {
@@ -446,8 +465,8 @@ pub(super) fn deny(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<()>
                     .starts_with("proof:signin-wallet:")),
         "hosted egress owner unavailable"
     );
-    let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
-    let mut file = read(data_dir)?;
+    let guard = lock_decisions();
+    let mut file = read(&guard, data_dir)?;
     let decision = file
         .decisions
         .iter_mut()
@@ -459,7 +478,7 @@ pub(super) fn deny(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<()>
     );
     decision.status = DecisionStatus::Denied;
     decision.decided_at_ms = Some(now_ms()?);
-    write(data_dir, &file)
+    write(&guard, data_dir, &file)
 }
 
 pub(super) fn end_decision(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<()> {
@@ -473,9 +492,9 @@ pub(super) fn end_decision(data_dir: &Path, id: &str, proof: &str) -> anyhow::Re
                     .starts_with("proof:signin-wallet:")),
         "hosted egress owner unavailable"
     );
-    let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
+    let guard = lock_decisions();
     let now = now_ms()?;
-    let mut file = read(data_dir)?;
+    let mut file = read(&guard, data_dir)?;
     let decision = file
         .decisions
         .iter_mut()
@@ -493,7 +512,7 @@ pub(super) fn end_decision(data_dir: &Path, id: &str, proof: &str) -> anyhow::Re
     if decision.connection.is_some() {
         decision.expires_at_ms = now + DURATION_MS;
     }
-    write(data_dir, &file)
+    write(&guard, data_dir, &file)
 }
 
 pub(super) fn endable_decision_offer_id(
@@ -511,8 +530,8 @@ pub(super) fn endable_decision_offer_id(
                     .starts_with("proof:signin-wallet:")),
         "hosted egress owner unavailable"
     );
-    let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
-    let file = read(data_dir)?;
+    let guard = lock_decisions();
+    let file = read(&guard, data_dir)?;
     let decision = file
         .decisions
         .iter()
@@ -529,8 +548,9 @@ pub(super) fn endable_decision_offer_id(
 }
 
 pub(super) fn inbox_history(data_dir: &Path) -> anyhow::Result<Vec<HostedRouteSummary>> {
+    let guard = lock_decisions();
     let now = now_ms()?;
-    let file = read(data_dir)?;
+    let file = read(&guard, data_dir)?;
     let mut decisions = file.decisions;
     let mut known = decisions
         .iter()
@@ -594,8 +614,9 @@ pub(super) fn inbox_history(data_dir: &Path) -> anyhow::Result<Vec<HostedRouteSu
 /// Current decisions as Home events compare them: a request, decision, End or
 /// expiry changes what Inbox and System show for hosted access.
 pub(super) fn realtime_signature(data_dir: &Path) -> anyhow::Result<Vec<String>> {
+    let guard = lock_decisions();
     let now = now_ms()?;
-    Ok(read(data_dir)?
+    Ok(read(&guard, data_dir)?
         .decisions
         .iter()
         .map(|decision| {
@@ -611,8 +632,11 @@ pub(super) fn realtime_signature(data_dir: &Path) -> anyhow::Result<Vec<String>>
 
 /// Ids of decisions that still carry authority; grants of any other decision are dead.
 #[cfg(target_os = "macos")]
-pub(super) fn approved_ids(data_dir: &Path) -> anyhow::Result<std::collections::HashSet<String>> {
-    let file = read(data_dir)?;
+pub(super) fn approved_ids_locked(
+    guard: &DecisionLockGuard<'_>,
+    data_dir: &Path,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    let file = read(guard, data_dir)?;
     let now = now_ms()?;
     Ok(file
         .decisions
@@ -624,13 +648,33 @@ pub(super) fn approved_ids(data_dir: &Path) -> anyhow::Result<std::collections::
         .collect())
 }
 
-pub(super) fn active(
+pub(super) fn active_locked(
+    guard: &DecisionLockGuard<'_>,
     data_dir: &Path,
     scope: &EgressScope,
     proof: Option<&str>,
 ) -> anyhow::Result<ActiveDecision> {
     validate_scope(scope)?;
-    let file = read(data_dir)?;
+    let file = read(guard, data_dir)?;
+    active_from_file(data_dir, &file, scope, proof)
+}
+
+#[cfg(test)]
+pub(super) fn active(
+    data_dir: &Path,
+    scope: &EgressScope,
+    proof: Option<&str>,
+) -> anyhow::Result<ActiveDecision> {
+    let guard = lock_decisions();
+    active_locked(&guard, data_dir, scope, proof)
+}
+
+fn active_from_file(
+    data_dir: &Path,
+    file: &DecisionFile,
+    scope: &EgressScope,
+    proof: Option<&str>,
+) -> anyhow::Result<ActiveDecision> {
     let now = now_ms()?;
     let decision = file
         .decisions
@@ -666,14 +710,36 @@ pub(super) fn active(
     })
 }
 
-pub(super) fn active_connection(
+pub(super) fn active_connection_locked(
+    guard: &DecisionLockGuard<'_>,
     data_dir: &Path,
     scope: &EgressScope,
     connection: &ConnectionScope,
     proof: Option<&str>,
 ) -> anyhow::Result<ActiveDecision> {
     validate_connection(scope, connection)?;
-    let file = read(data_dir)?;
+    let file = read(guard, data_dir)?;
+    active_connection_from_file(data_dir, &file, scope, connection, proof)
+}
+
+#[cfg(test)]
+pub(super) fn active_connection(
+    data_dir: &Path,
+    scope: &EgressScope,
+    connection: &ConnectionScope,
+    proof: Option<&str>,
+) -> anyhow::Result<ActiveDecision> {
+    let guard = lock_decisions();
+    active_connection_locked(&guard, data_dir, scope, connection, proof)
+}
+
+fn active_connection_from_file(
+    data_dir: &Path,
+    file: &DecisionFile,
+    _scope: &EgressScope,
+    connection: &ConnectionScope,
+    proof: Option<&str>,
+) -> anyhow::Result<ActiveDecision> {
     let now = now_ms()?;
     let decision = file
         .decisions
@@ -718,7 +784,8 @@ pub(super) fn connection_state(
     connection: &ConnectionScope,
 ) -> anyhow::Result<&'static str> {
     validate_connection(scope, connection)?;
-    let file = read(data_dir)?;
+    let guard = lock_decisions();
+    let file = read(&guard, data_dir)?;
     let now = now_ms()?;
     let Some(decision) = file.decisions.iter().rev().find(|decision| {
         decision.connection.as_ref() == Some(connection) && decision.expires_at_ms > now
@@ -727,7 +794,7 @@ pub(super) fn connection_state(
     };
     Ok(match decision.status {
         DecisionStatus::Approved
-            if active_connection(data_dir, scope, connection, None).is_ok() =>
+            if active_connection_from_file(data_dir, &file, scope, connection, None).is_ok() =>
         {
             "approved"
         }
@@ -746,8 +813,9 @@ pub(super) fn refusal_state(
     if let Some(connection) = connection {
         validate_connection(scope, connection)?;
     }
+    let guard = lock_decisions();
     let now = now_ms()?;
-    let file = read(data_dir)?;
+    let file = read(&guard, data_dir)?;
     let latest = file.decisions.iter().rev().find(|decision| {
         decision.expires_at_ms > now
             && if let Some(connection) = connection {
@@ -765,8 +833,8 @@ pub(super) fn refusal_state(
 }
 
 pub(super) fn end_offer(data_dir: &Path, offer_id: &str) -> anyhow::Result<usize> {
-    let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
-    let mut file = read(data_dir)?;
+    let guard = lock_decisions();
+    let mut file = read(&guard, data_dir)?;
     let mut ended = 0;
     let now = now_ms()?;
     for decision in &mut file.decisions {
@@ -785,14 +853,15 @@ pub(super) fn end_offer(data_dir: &Path, offer_id: &str) -> anyhow::Result<usize
         }
     }
     if ended > 0 {
-        write(data_dir, &file)?;
+        write(&guard, data_dir, &file)?;
     }
     Ok(ended)
 }
 
 pub(super) fn offer_state(data_dir: &Path, offer_id: &str) -> anyhow::Result<&'static str> {
+    let guard = lock_decisions();
     let now = now_ms()?;
-    let file = read(data_dir)?;
+    let file = read(&guard, data_dir)?;
     let mut pending = false;
     for decision in file.decisions.iter().rev() {
         if decision.scope.offer_id != offer_id || decision.expires_at_ms <= now {
@@ -801,15 +870,17 @@ pub(super) fn offer_state(data_dir: &Path, offer_id: &str) -> anyhow::Result<&'s
         match decision.status {
             DecisionStatus::Approved => {
                 let approved = if let Some(connection) = &decision.connection {
-                    active_connection(
+                    active_connection_from_file(
                         data_dir,
+                        &file,
                         &decision.scope,
                         connection,
                         decision.requested_by_proof.as_deref(),
                     )
                 } else {
-                    active(
+                    active_from_file(
                         data_dir,
+                        &file,
                         &decision.scope,
                         decision.requested_by_proof.as_deref(),
                     )

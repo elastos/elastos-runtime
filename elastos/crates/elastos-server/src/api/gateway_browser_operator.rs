@@ -538,36 +538,39 @@ pub(in crate::api::gateway) async fn approve_admission(
             .err()
             .unwrap_or_else(|| failure(StatusCode::CONFLICT, "operator_owner_changed"));
     }
-    let token = service.capabilities.grant(
-        session.id.as_str(),
-        resource(&page_id, &id),
-        Action::Write,
-        TokenConstraints::new(
-            service.capabilities.current_epoch(),
-            false,
-            None,
-            Some(request.max_actions.into()),
-        ),
-        Some(SecureTimestamp::after_secs(
-            u64::from(request.duration_ms).div_ceil(1000),
-        )),
-    );
-    if service
+    let (_, token) = match service
         .pending
-        .grant_request(&id, token.clone(), GrantDuration::Session)
+        .grant_request_with(&id, GrantDuration::Session, |_| {
+            service.capabilities.grant(
+                session.id.as_str(),
+                resource(&page_id, &id),
+                Action::Write,
+                TokenConstraints::new(
+                    service.capabilities.current_epoch(),
+                    false,
+                    None,
+                    Some(request.max_actions.into()),
+                ),
+                Some(SecureTimestamp::after_secs(
+                    u64::from(request.duration_ms).div_ceil(1000),
+                )),
+            )
+        })
         .await
-        .is_err()
     {
-        record.phase = "revoked";
-        drop(records);
-        let _ = engine_input(
-            &state,
-            &owner,
-            serde_json::json!({"type":"operator_lease","command":"release","admission_id":id}),
-        )
-        .await;
-        return failure(StatusCode::CONFLICT, "operator_request_expired");
-    }
+        Ok(granted) => granted,
+        Err(_) => {
+            record.phase = "revoked";
+            drop(records);
+            let _ = engine_input(
+                &state,
+                &owner,
+                serde_json::json!({"type":"operator_lease","command":"release","admission_id":id}),
+            )
+            .await;
+            return failure(StatusCode::CONFLICT, "operator_request_expired");
+        }
+    };
     record.inspection_token = client::grant_inspection(&service, record, &id);
     record.token = Some(token);
     record.phase = "active";
@@ -617,7 +620,10 @@ pub(in crate::api::gateway) async fn revoke_admission(
                 );
             }
         }
-        service.pending.revoke_request(&id).await;
+        service
+            .pending
+            .revoke_request(&id, &service.capabilities)
+            .await;
         record.release_pending
     };
     if !release_pending {
@@ -679,7 +685,10 @@ pub(in crate::api::gateway) async fn return_page_to_owner(
                         "revocation_persistence_failed",
                     )
                 })?;
-            service.pending.revoke_request(&id).await;
+            service
+                .pending
+                .revoke_request(&id, &service.capabilities)
+                .await;
         }
 
         engine_input(
@@ -827,7 +836,10 @@ pub(in crate::api::gateway) async fn operator_input(
                 );
             }
         }
-        service.pending.revoke_request(&input.admission_id).await;
+        service
+            .pending
+            .revoke_request(&input.admission_id, &service.capabilities)
+            .await;
     }
     drop(records);
     if !accepted {

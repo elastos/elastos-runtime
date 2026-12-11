@@ -813,10 +813,11 @@ async fn dispatch_inbox_action(
         let _offer_id = crate::api::model_provider_egress_decision::endable_decision_offer_id(
             data_dir, request_id, proof,
         )?;
-        crate::api::model_provider_egress_decision::end_decision(data_dir, request_id, proof)?;
+        // Drain and fence active hosted egress BEFORE committing durable End on disk.
         #[cfg(unix)]
         let _end =
             crate::api::hosted_egress_admission::begin_hosted_end(data_dir, &_offer_id).await;
+        crate::api::model_provider_egress_decision::end_decision(data_dir, request_id, proof)?;
         let _ = crate::notifications::dismiss_external_http_request(data_dir, request_id);
         return Ok(
             "Ended this hosted access. A later request needs a new Inbox decision.".to_string(),
