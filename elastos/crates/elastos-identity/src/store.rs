@@ -261,19 +261,54 @@ pub fn save_nickname_with_device_key(
     let nickname = validate_nickname(nickname)?;
 
     let path = nickname_path(data_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let encrypted = encrypt_data(&derive_storage_key(device_key), nickname.as_bytes())?;
-    std::fs::write(&path, encrypted)?;
+    write_private_file(&path, &encrypted)?;
+    Ok(())
+}
 
+/// Atomically replace private state with a synced, owner-only file.
+/// The temporary file shares the destination directory so rename is atomic.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    write_private_file_with(path, |file| file.write_all(bytes))
+}
+
+fn write_private_file_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut directory = std::fs::DirBuilder::new();
+    directory.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
     }
-
-    Ok(())
+    directory.create(parent)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (temporary, mut file) = loop {
+        let temporary = parent.join(format!(".private-{:016x}.tmp", rand::random::<u64>()));
+        match options.open(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    // Close before rename or cleanup so Windows can move or remove the file.
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// Derive an Ed25519 SigningKey + `did:key` from a 32-byte secret.
@@ -1180,10 +1215,62 @@ mod tests {
     }
 
     #[test]
+    fn nickname_survives_partial_write_failure() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let key = [42; 32];
+        save_nickname_with_device_key(dir.path(), &key, "Old").unwrap();
+        let path = nickname_path(dir.path());
+        let before = std::fs::read(&path).unwrap();
+        let error = write_private_file_with(&path, |file| {
+            file.write_all(b"partial ciphertext")?;
+            Err(std::io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            load_nickname_with_device_key(dir.path(), &key)
+                .unwrap()
+                .as_deref(),
+            Some("Old")
+        );
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[test]
     fn test_nickname_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         save_nickname(dir.path(), "alice").unwrap();
         assert_eq!(load_nickname(dir.path()).unwrap().as_deref(), Some("alice"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nickname_creation_and_legacy_update_keep_owner_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key = [7u8; 32];
+        let path = nickname_path(dir.path());
+        for legacy in [false, true] {
+            if legacy {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            save_nickname_with_device_key(dir.path(), &key, "alice").unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                load_nickname_with_device_key(dir.path(), &key)
+                    .unwrap()
+                    .as_deref(),
+                Some("alice")
+            );
+        }
     }
 
     #[test]
