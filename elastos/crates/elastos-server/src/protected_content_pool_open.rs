@@ -17,6 +17,12 @@
 //! policy, device signing, release coordinator, chain and record store
 //! ([`PoolOpenPorts`]).
 
+mod session_close;
+use session_close::close_entry_sessions;
+pub(crate) use session_close::{
+    close_pool_viewer, close_pool_viewer_collecting_unresolved, PoolCloseResult,
+};
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -122,14 +128,7 @@ impl PoolDeliveryEntry {
             .map_err(|_| anyhow::anyhow!("the pool delivery key is invalid"))
     }
 
-    // Unused since T4.5 reads through the viewer record; kept for review.
-    #[allow(dead_code)]
-    pub(crate) fn secret(&self) -> &DeliverySecretKeyV1 {
-        self.secret.as_ref()
-    }
-
-    // Unused since T4.5 reads through the viewer record; kept for review.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn servers(&self) -> &[PoolMemberV2] {
         &self.servers
     }
@@ -233,6 +232,14 @@ pub(crate) struct PoolPendingSessions {
     attestations_b64: Vec<String>,
 }
 
+/// One validated slot decoded from [`PoolPendingSessions`].
+pub(crate) struct PoolPendingSlot {
+    pub(crate) server_key: NodePublicKey,
+    pub(crate) session_id: PoolSessionIdV1,
+    pub(crate) recipient_public_key: RecipientPublicKeyBytesV1,
+    pub(crate) attestation: SignedPoolRecipientAttestationV2,
+}
+
 impl PoolPendingSessions {
     pub(crate) fn from_prepared(prepared: &[PoolPreparedServer]) -> anyhow::Result<Self> {
         let mut sessions = Self {
@@ -264,10 +271,9 @@ impl PoolPendingSessions {
         Ok(sessions)
     }
 
-    /// The prepared servers again, with each member read from `resolved`.
-    /// `None` when a server left the descriptor or a field does not decode:
-    /// the open then starts fresh.
-    pub(crate) fn restore(&self, resolved: &ResolvedPoolV1) -> Option<Vec<PoolPreparedServer>> {
+    /// Validates that all four persisted parallel arrays have identical
+    /// non-zero length and decode cleanly into typed slot records.
+    pub(crate) fn slots(&self) -> Option<Vec<PoolPendingSlot>> {
         let count = self.servers_hex.len();
         if count == 0
             || self.session_ids_hex.len() != count
@@ -282,10 +288,7 @@ impl PoolPendingSessions {
                     .ok()?
                     .try_into()
                     .ok()?;
-                let member = resolved
-                    .descriptor
-                    .member(NodePublicKey::new(key).ok()?)?
-                    .clone();
+                let server_key = NodePublicKey::new(key).ok()?;
                 let session_id: PoolSessionIdV1 = hex::decode(&self.session_ids_hex[index])
                     .ok()?
                     .try_into()
@@ -303,26 +306,64 @@ impl PoolPendingSessions {
                         .ok()?,
                 )
                 .ok()?;
+                Some(PoolPendingSlot {
+                    server_key,
+                    session_id,
+                    recipient_public_key,
+                    attestation,
+                })
+            })
+            .collect()
+    }
+
+    /// The prepared servers again, with each member read from `resolved`.
+    /// `None` when a server left the descriptor or a field does not decode:
+    /// the open then starts fresh.
+    pub(crate) fn restore(&self, resolved: &ResolvedPoolV1) -> Option<Vec<PoolPreparedServer>> {
+        self.slots()?
+            .into_iter()
+            .map(|slot| {
+                let member = resolved.descriptor.member(slot.server_key)?.clone();
                 Some(PoolPreparedServer {
                     member,
                     prepared: PoolSessionPreparedV1 {
-                        session_id,
-                        recipient_public_key,
-                        attestation,
+                        session_id: slot.session_id,
+                        recipient_public_key: slot.recipient_public_key,
+                        attestation: slot.attestation,
                     },
                 })
             })
             .collect()
     }
 
-    // Unused since T4.5 settles through the viewer record; kept for review.
-    #[allow(dead_code)]
-    pub(crate) fn session_ids(&self) -> Vec<PoolSessionIdV1> {
-        self.session_ids_hex
-            .iter()
-            .filter_map(|id| hex::decode(id).ok()?.try_into().ok())
-            .collect()
+    pub(crate) fn persisted_sessions(
+        &self,
+    ) -> anyhow::Result<Vec<(NodePublicKey, PoolSessionIdV1)>> {
+        decode_persisted_session_pairs(&self.servers_hex, &self.session_ids_hex)
     }
+}
+
+fn decode_persisted_session_pairs(
+    servers_hex: &[String],
+    session_ids_hex: &[String],
+) -> anyhow::Result<Vec<(NodePublicKey, PoolSessionIdV1)>> {
+    anyhow::ensure!(
+        servers_hex.len() == session_ids_hex.len(),
+        "persisted pool session lists have mismatched lengths"
+    );
+    servers_hex
+        .iter()
+        .zip(session_ids_hex)
+        .map(|(s, id)| {
+            let key: [u8; 32] = hex::decode(s)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid persisted pool node public key"))?;
+            let session_id: PoolSessionIdV1 = hex::decode(id)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid persisted pool session id"))?;
+            Ok((NodePublicKey::new(key)?, session_id))
+        })
+        .collect()
 }
 
 /// The servers and sessions of an open pool viewer
@@ -345,14 +386,20 @@ impl PoolViewerSessions {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // T4.5 reads and closes with it
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn servers_hex(&self) -> &[String] {
         &self.servers_hex
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // T4.5 reads and closes with it
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn session_ids_hex(&self) -> &[String] {
         &self.session_ids_hex
+    }
+
+    pub(crate) fn persisted_sessions(
+        &self,
+    ) -> anyhow::Result<Vec<(NodePublicKey, PoolSessionIdV1)>> {
+        decode_persisted_session_pairs(&self.servers_hex, &self.session_ids_hex)
     }
 }
 
@@ -1477,22 +1524,6 @@ fn server_is_lost(error: &PoolTransportError) -> bool {
     }
 }
 
-/// Closes every server session of a taken entry, best effort: a server that
-/// does not answer keeps its session only until the session's end.
-async fn close_entry_sessions<S: PoolSessionCalls + ?Sized>(
-    entry: &PoolDeliveryEntry,
-    sessions: &S,
-) {
-    for (server, session_id) in entry.servers.iter().zip(&entry.session_ids) {
-        if let Err(error) = sessions.close(server, *session_id).await {
-            tracing::debug!(
-                ?error,
-                "pool close: a server session ends at the session's end instead"
-            );
-        }
-    }
-}
-
 /// Reads one part of an open pool viewer: the server [`stripe_index`]
 /// picks returns it sealed, and it opens here with the in-memory delivery
 /// secret and its `ViewerPartAadV1`. The buyer sends only the part index;
@@ -1649,25 +1680,4 @@ mod retry_cache_tests {
         assert_eq!(clear.as_slice(), [1, 2, 3, 4]);
         assert_eq!(sessions.0.load(Ordering::Relaxed), 0);
     }
-}
-
-/// How a pool viewer closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PoolCloseResult {
-    Closed,
-    /// No delivery entry here: the server sessions end at the session's end.
-    AlreadyAbsent,
-}
-
-/// Ends every server session of the viewer and drops its delivery secret.
-pub(crate) async fn close_pool_viewer<S: PoolSessionCalls + ?Sized>(
-    handle: &PoolViewerHandle,
-    sessions: &S,
-    keys: &PoolDeliveryKeys,
-) -> PoolCloseResult {
-    let Some(entry) = keys.take(handle) else {
-        return PoolCloseResult::AlreadyAbsent;
-    };
-    close_entry_sessions(&entry, sessions).await;
-    PoolCloseResult::Closed
 }

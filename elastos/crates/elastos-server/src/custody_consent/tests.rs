@@ -7415,3 +7415,101 @@ async fn an_oversized_cover_is_refused_before_import() {
         .iter()
         .any(|(op, _)| op == "add_bytes"));
 }
+
+#[tokio::test]
+async fn approve_partial_root_retains_approving_and_reports_incomplete_while_noroot_reverts_to_pending(
+) {
+    use crate::protected_content_config::tests::install_verified_custody_provider;
+
+    let now = crate::auth::now_ts();
+    // Case 1: provisioning fails with NoRoot (no root dir created) -> deletes entry
+    // and reverts Approving -> Pending, reclaiming the slot for retry.
+    let olivia = Owner::new("Olivia", now);
+    let node_a = node(now);
+    node_a.offer(true).await.unwrap();
+    assert_eq!(node_a.receive(&olivia, 1, now), Ok(()));
+    install_verified_custody_provider(&node_a.data_dir, b"#!/bin/sh\nexit 1\n");
+    assert!(node_a.approve(1, now).await.is_err());
+    assert_eq!(node_a.record(1).state, RequestState::Pending);
+    assert!(!served_pools(&node_a.data_dir)
+        .unwrap()
+        .entries
+        .contains_key(&olivia.pool_fingerprint()));
+    node_a.installs_provider_for(&olivia.issuer(), 0xe1);
+    node_a.approve(1, now).await.unwrap();
+    assert_eq!(node_a.record(1).state, RequestState::Approved);
+
+    // Case 2: provisioning fails after creating a root dir (NamesNobody) ->
+    // retains ServedPoolEntryV2 and Approving so retry reports Incomplete.
+    let oscar = Owner::new("Oscar", now);
+    let node_b = node(now);
+    node_b.offer(true).await.unwrap();
+    assert_eq!(node_b.receive(&oscar, 2, now), Ok(()));
+    install_verified_custody_provider(
+        &node_b.data_dir,
+        b"#!/bin/sh\nset -eu\nmkdir -p \"$3\"\nchmod 700 \"$3\"\nexit 1\n",
+    );
+    assert!(node_b.approve(2, now).await.is_err());
+    assert_eq!(node_b.record(2).state, RequestState::Approving);
+    assert!(served_pools(&node_b.data_dir)
+        .unwrap()
+        .entries
+        .contains_key(&oscar.pool_fingerprint()));
+    assert_eq!(
+        custody_root_trust_at(&node_b.data_dir, "inactive").unwrap(),
+        RootTrust::NamesNobody
+    );
+    // Even if a working provider is now installed, retry deterministically reports
+    // incomplete custody state rather than provisioning over the partial root.
+    node_b.installs_provider_for(&oscar.issuer(), 0xe9);
+    let retry_err = node_b.approve(2, now).await.unwrap_err();
+    let refusal = retry_err
+        .downcast_ref::<CustodyRefusal>()
+        .expect("retry on partial root must return incomplete CustodyRefusal");
+    assert_eq!(refusal.code(), "provision_failed");
+    assert_eq!(refusal.detail(), Some(INCOMPLETE_CUSTODY_STATE));
+}
+
+#[tokio::test]
+async fn approve_crash_after_provision_propagates_remember_consent_error_before_approved() {
+    let now = crate::auth::now_ts();
+    let olivia = Owner::new("Olivia", now);
+    let node = node(now);
+    node.offer(true).await.unwrap();
+    assert_eq!(node.receive(&olivia, 1, now), Ok(()));
+    node.installs_provider_for(&olivia.issuer(), 0xe2);
+    node.approve(1, now).await.unwrap();
+
+    // Simulate crash after provisioning when a renewed request was Approving:
+    // drop consent entry while leaving the trusted root on disk and Approving state.
+    let record = node.record(1);
+    let root = "inactive".to_string();
+    assert_eq!(
+        custody_root_trust_at(&node.data_dir, &root).unwrap(),
+        RootTrust::Trusts(olivia.did())
+    );
+    with_requests(&node.data_dir, now, |records| {
+        records[0].state = RequestState::Approving;
+        Ok(())
+    })
+    .unwrap();
+    update_served_pools(&node.data_dir, |pools| {
+        pools.entries.remove(&olivia.pool_fingerprint());
+        Ok(())
+    })
+    .unwrap();
+
+    // If served_pools write fails during remember_served_consent, error propagates.
+    let mut bad_dir = node.data_dir.clone();
+    bad_dir.push("nonexistent-dir-does-not-exist");
+    assert!(remember_served_consent(&bad_dir, &record, &root).is_err());
+    assert_eq!(node.record(1).state, RequestState::Approving);
+
+    // On a healthy node dir, FinishServed records consent and commits Approved.
+    node.approve(1, now + 1).await.unwrap();
+    assert_eq!(node.record(1).state, RequestState::Approved);
+    assert!(served_pools(&node.data_dir)
+        .unwrap()
+        .consent(&olivia.did(), &olivia.pool_fingerprint())
+        .is_some());
+}

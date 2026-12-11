@@ -239,8 +239,8 @@ async fn require_ready(registry: &Arc<ProviderRegistry>) -> Result<(), PublicMet
     let deadline = tokio::time::Instant::now() + STATUS_BUDGET;
     loop {
         let status = PublicIpfsStore::status(registry).await;
-        match status.liveness {
-            StoreLiveness::Running if status.ready => return Ok(()),
+        match status.liveness() {
+            StoreLiveness::Running if status.is_ready() => return Ok(()),
             StoreLiveness::Running => {
                 return Err(PublicMetadataError::not_ready(
                     "the public IPFS store has no peers yet",

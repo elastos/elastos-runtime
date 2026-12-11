@@ -4597,3 +4597,784 @@ fn a_pending_open_resumes_only_while_its_wallet_request_lives() {
         NOW
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_runtime_custody_viewer_does_not_resume_open_pending_with_partial_cleanup() {
+    let harness = runtime_custody_prebuy_availability_harness(
+        0x61,
+        ContentAvailabilityTestConfig::accepted_now(),
+    )
+    .await;
+    let principal_id = "person:local:runtime-custody-open-partial-cleanup";
+    write_device_key(&harness.data_dir, 0x61);
+    let (proof_binding_id, _) =
+        install_profile_authority_keeping_device_key(&harness.data_dir, principal_id);
+    let profile_did = load_profile_did_for_test(&harness.data_dir, principal_id);
+    let mint = runtime_mint_journal(&harness.data_dir)
+        .load(harness.mint_id)
+        .unwrap();
+    let purchase = persist_runtime_custody_purchase_for_mint(
+        &harness.data_dir,
+        &mint,
+        principal_id,
+        &profile_did,
+        NOW,
+    );
+    let session_id = "runtime-session:partial";
+    let grant_id = "grant:partial";
+    let binding = super::super::derive_runtime_custody_session_binding(
+        principal_id,
+        &profile_did,
+        TEST_VIEWER_EXECUTABLE_ACTOR,
+        TEST_VIEWER_LAUNCH_ID,
+        &proof_binding_id,
+        session_id,
+        grant_id,
+        mint.draft().mint_id(),
+    )
+    .unwrap();
+    let mut record = super::super::RuntimeCustodyViewerRecord::from_open_pending(
+        super::super::RuntimeCustodyOpenPendingInput {
+            principal_id,
+            profile_did: &profile_did,
+            mint_id: mint.draft().mint_id(),
+            content_id: &purchase.content_id,
+            runtime_session_binding: binding,
+            audit_request_id: digest(0x71),
+            viewer_session_handle: opaque_handle(0x72),
+            expires_at: NOW + 600,
+            now: NOW,
+        },
+    )
+    .unwrap();
+    let decrypt = PrepareOnlyCleanupDecryptProvider::with_expected_issuer_seed(0x61);
+    let pending_json = serde_json::json!({
+        "wallet_request_hex": hex::encode(b"wallet-req"),
+        "approval_request_id": "approval-partial",
+        "recipient_public_key_hex": hex::encode([0x55u8; 1216]),
+        "recipient_encryption_suite_id": CUSTODY_X_WING_AES256GCM_SUITE_ID_V1,
+        "recipient_key_id_hex": hex::encode(digest(0x73).as_bytes()),
+    });
+    let mut value = serde_json::to_value(&record).unwrap();
+    value["pending_release"] = pending_json;
+    record = serde_json::from_value(value).unwrap();
+    record.mark_open_pending_close_result(
+        super::super::RuntimeViewerSessionCloseResult::Closed,
+        NOW + 1,
+    );
+    assert!(
+        !super::super::ViewerMode::from_record(&record).can_resume_pending_release(),
+        "OpenPending with partial cleanup must never be resumable"
+    );
+    super::super::persist_runtime_custody_viewer_record(
+        &harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+        &record,
+    )
+    .unwrap();
+
+    harness
+        .registry
+        .register_runtime_provider_target(PROTECTED_CONTENT_DECRYPT_PROVIDER_ID, decrypt.clone())
+        .await
+        .unwrap();
+    let wallet = RecordingProvider::new("wallet", ok_provider_response(json!({})));
+    harness
+        .registry
+        .register_sub_provider("wallet", wallet.clone())
+        .await
+        .unwrap();
+
+    // Opening while partial cleanup is persisted refuses to resume the Wallet
+    // pending release and settles the stale OpenPending teardown instead.
+    let err = super::super::open_runtime_custody_viewer(
+        &harness.data_dir,
+        harness.registry.clone(),
+        super::super::RuntimeCustodyViewerOpenInput {
+            principal_id: principal_id.to_string(),
+            mint_id: hex::encode(mint.draft().mint_id().as_bytes()),
+            executable_actor: TEST_VIEWER_EXECUTABLE_ACTOR.to_string(),
+            launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
+            proof_binding_id: Some(proof_binding_id),
+            session_id: Some(session_id.to_string()),
+            grant_id: Some(grant_id.to_string()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.downcast_ref::<super::super::RuntimeCustodyOpenProgress>()
+            .is_none(),
+        "partial-cleanup OpenPending must not return resumable WaitingForApproval: {err:#}"
+    );
+    let wallet_reqs = wallet.requests().await;
+    assert!(
+        wallet_reqs.iter().all(|req| {
+            req.get("request_id").and_then(Value::as_str) != Some("approval-partial")
+                && req.get("wallet_request_hex").and_then(Value::as_str)
+                    != Some(hex::encode(b"wallet-req").as_str())
+        }),
+        "must not resume stale pending_release from partial-cleanup OpenPending: {wallet_reqs:?}"
+    );
+    let old_audit_json = serde_json::to_value(digest(0x71).as_bytes()).unwrap();
+    let old_handle_hex = hex::encode(opaque_handle(0x72));
+    let decrypt_reqs = decrypt.requests().await;
+    assert!(
+        decrypt_reqs.iter().any(|req| {
+            req.get("op").and_then(Value::as_str) == Some("cancel_prepared_recipient")
+                && req.get("prepared_recipient_handle").and_then(Value::as_str)
+                    == Some(old_handle_hex.as_str())
+                && req.get("audit_request_id") == Some(&old_audit_json)
+        }),
+        "stale OpenPending teardown must run against decrypt provider: {decrypt_reqs:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn boot_reconcile_issues_remote_session_close_from_persisted_pool_without_delivery_secret() {
+    use elastos_protected_content_contracts::test_fixtures::{
+        pool_bundle, pool_descriptor_with, runtime_issuer,
+    };
+    use elastos_protected_content_contracts::ServePolicyV1;
+    use elastos_runtime::provider::{
+        ProviderCarrierInvoker, ProviderCarrierRoute, ProviderInvocation,
+    };
+
+    struct RecordingCloseCarrier {
+        closes: std::sync::Mutex<Vec<(String, Value)>>,
+        online: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderCarrierInvoker for RecordingCloseCarrier {
+        async fn invoke_carrier_provider(
+            &self,
+            route: &ProviderCarrierRoute,
+            invocation: &ProviderInvocation,
+            request: Value,
+        ) -> Result<Value, ProviderError> {
+            assert_eq!(invocation.target, "custody-pool");
+            if !self.online.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ProviderError::Unavailable("carrier offline".into()));
+            }
+            let peer_did = match route {
+                ProviderCarrierRoute::PeerDid { peer_did, .. } => peer_did.clone(),
+                ProviderCarrierRoute::ConnectTicket { peer_did, .. } => {
+                    peer_did.clone().unwrap_or_default()
+                }
+            };
+            self.closes.lock().unwrap().push((peer_did, request));
+            Ok(json!({ "status": "ok", "data": { "closed": true } }))
+        }
+    }
+
+    let harness = runtime_custody_prebuy_availability_harness(
+        0x61,
+        ContentAvailabilityTestConfig::accepted(),
+    )
+    .await;
+    let principal_id = "person:local:runtime-custody-pool-boot-close";
+    let (proof_binding_id, _) =
+        install_profile_authority_keeping_device_key(&harness.data_dir, principal_id);
+    let profile_did = load_profile_did_for_test(&harness.data_dir, principal_id);
+    let mint = runtime_mint_journal(&harness.data_dir)
+        .load(harness.mint_id)
+        .unwrap();
+    let purchase = persist_runtime_custody_purchase_for_mint(
+        &harness.data_dir,
+        &mint,
+        principal_id,
+        &profile_did,
+        NOW,
+    );
+    let _session = persist_runtime_custody_active_viewer_for_purchase(
+        &harness.data_dir,
+        &mint,
+        &purchase,
+        &proof_binding_id,
+        "runtime-session:pool",
+        "grant:pool",
+        opaque_handle(0x88),
+        NOW + 600,
+    );
+    let mut record = super::super::load_runtime_custody_viewer_record(
+        &harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+    )
+    .unwrap()
+    .unwrap();
+
+    // Seed a known pool descriptor on disk and persist `record.pool` while RAM
+    // `PoolDeliveryKeys` remains empty (simulating process restart).
+    let bundle = pool_bundle(
+        |s| {
+            let dk = x_wing::DecapsulationKey::from([s; x_wing::DECAPSULATION_KEY_SIZE]);
+            dk.encapsulation_key().to_bytes().into()
+        },
+        NOW,
+    );
+    let v3 = pool_descriptor_with(
+        &bundle,
+        1,
+        ServePolicyV1::DEFAULT,
+        None,
+        runtime_issuer(0x43),
+        NOW,
+    );
+    let server_member = v3.statement().members()[0].member().clone();
+    let session_id: [u8; 16] = [0x99; 16];
+    let expected_peer = server_member.route().peer_did().to_string();
+    crate::custody_pool_resolver::tests::learn_successor_retain_original_for_test(
+        &harness.data_dir,
+        elastos_protected_content_contracts::SignedPoolDescriptorAnyV1::V3(v3),
+        NOW,
+    )
+    .await;
+    record.pool = Some(crate::protected_content_pool_open::PoolViewerSessions::new(
+        &[server_member],
+        &[session_id],
+    ));
+    super::super::persist_runtime_custody_viewer_record(
+        &harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+        &record,
+    )
+    .unwrap();
+
+    let carrier = Arc::new(RecordingCloseCarrier {
+        closes: std::sync::Mutex::new(Vec::new()),
+        online: std::sync::atomic::AtomicBool::new(true),
+    });
+    harness.registry.set_carrier_invoker(carrier.clone()).await;
+
+    super::super::reconcile_runtime_custody_pool_viewers_at_boot(
+        &harness.data_dir,
+        harness.registry.clone(),
+    )
+    .await;
+
+    let closes = carrier.closes.lock().unwrap().clone();
+    assert_eq!(closes.len(), 1);
+    assert_eq!(closes[0].0, expected_peer);
+    assert_eq!(closes[0].1["op"], "session.close");
+    let settled = super::super::load_runtime_custody_viewer_record(
+        &harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        settled.lifecycle_status,
+        super::super::RuntimeCustodyViewerLifecycleStatus::Closed
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn boot_reconcile_timeout_durably_persists_and_flushes_deferred_pool_close() {
+    use elastos_protected_content_contracts::test_fixtures::{
+        pool_bundle, pool_descriptor_with, runtime_issuer,
+    };
+    use elastos_protected_content_contracts::ServePolicyV1;
+    use elastos_runtime::provider::{
+        ProviderCarrierInvoker, ProviderCarrierRoute, ProviderInvocation,
+    };
+
+    struct SlowThenFastCloseCarrier {
+        closes: std::sync::Mutex<Vec<(String, Value)>>,
+        hang: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderCarrierInvoker for SlowThenFastCloseCarrier {
+        async fn invoke_carrier_provider(
+            &self,
+            route: &ProviderCarrierRoute,
+            invocation: &ProviderInvocation,
+            request: Value,
+        ) -> Result<Value, ProviderError> {
+            assert_eq!(invocation.target, "custody-pool");
+            if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                return Err(ProviderError::Unavailable("carrier offline".into()));
+            }
+            let peer_did = match route {
+                ProviderCarrierRoute::PeerDid { peer_did, .. } => peer_did.clone(),
+                ProviderCarrierRoute::ConnectTicket { peer_did, .. } => {
+                    peer_did.clone().unwrap_or_default()
+                }
+            };
+            self.closes.lock().unwrap().push((peer_did, request));
+            Ok(json!({ "status": "ok", "data": { "closed": true } }))
+        }
+    }
+
+    let harness = runtime_custody_prebuy_availability_harness(
+        0x62,
+        ContentAvailabilityTestConfig::accepted(),
+    )
+    .await;
+    let principal_id = "person:local:runtime-custody-pool-boot-timeout";
+    let (proof_binding_id, _) =
+        install_profile_authority_keeping_device_key(&harness.data_dir, principal_id);
+    let profile_did = load_profile_did_for_test(&harness.data_dir, principal_id);
+    let mint = runtime_mint_journal(&harness.data_dir)
+        .load(harness.mint_id)
+        .unwrap();
+    let purchase = persist_runtime_custody_purchase_for_mint(
+        &harness.data_dir,
+        &mint,
+        principal_id,
+        &profile_did,
+        NOW,
+    );
+    let _session = persist_runtime_custody_active_viewer_for_purchase(
+        &harness.data_dir,
+        &mint,
+        &purchase,
+        &proof_binding_id,
+        "runtime-session:pool-timeout",
+        "grant:pool-timeout",
+        opaque_handle(0x89),
+        NOW + 600,
+    );
+    let mut record = super::super::load_runtime_custody_viewer_record(
+        &harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+    )
+    .unwrap()
+    .unwrap();
+    let bundle = pool_bundle(
+        |s| {
+            let dk = x_wing::DecapsulationKey::from([s; x_wing::DECAPSULATION_KEY_SIZE]);
+            dk.encapsulation_key().to_bytes().into()
+        },
+        NOW,
+    );
+    let v3 = pool_descriptor_with(
+        &bundle,
+        2,
+        ServePolicyV1::DEFAULT,
+        None,
+        runtime_issuer(0x44),
+        NOW,
+    );
+    let server_member = v3.statement().members()[0].member().clone();
+    let pool_session_id: [u8; 16] = [0xaa; 16];
+    let expected_peer = server_member.route().peer_did().to_string();
+    crate::custody_pool_resolver::tests::learn_successor_retain_original_for_test(
+        &harness.data_dir,
+        elastos_protected_content_contracts::SignedPoolDescriptorAnyV1::V3(v3),
+        NOW,
+    )
+    .await;
+    record.pool = Some(crate::protected_content_pool_open::PoolViewerSessions::new(
+        &[server_member],
+        &[pool_session_id],
+    ));
+    super::super::persist_runtime_custody_viewer_record(
+        &harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+        &record,
+    )
+    .unwrap();
+
+    let carrier = Arc::new(SlowThenFastCloseCarrier {
+        closes: std::sync::Mutex::new(Vec::new()),
+        hang: std::sync::atomic::AtomicBool::new(true),
+    });
+    harness.registry.set_carrier_invoker(carrier.clone()).await;
+
+    super::super::reconcile_runtime_custody_pool_viewers_at_boot(
+        &harness.data_dir,
+        harness.registry.clone(),
+    )
+    .await;
+
+    let deferred_path =
+        super::super::viewer_lifecycle::deferred_pool_closes_path(&harness.data_dir);
+    assert!(
+        deferred_path.exists(),
+        "timed-out boot remote close must persist durable retry entry"
+    );
+    assert!(carrier.closes.lock().unwrap().is_empty());
+
+    // First flush while still hanging retains the durable queue entry; once Carrier recovers,
+    // flush completes the close and deletes the queue file.
+    carrier
+        .hang
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    super::super::flush_deferred_boot_pool_closes(&harness.registry).await;
+    let closes = carrier.closes.lock().unwrap().clone();
+    assert_eq!(closes.len(), 1);
+    assert_eq!(closes[0].0, expected_peer);
+    assert_eq!(closes[0].1["op"], "session.close");
+    assert!(
+        !deferred_path.exists(),
+        "durable retry file must be cleared once active deferred close succeeds"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persisted_pool_close_keeps_record_pending_on_queue_failure_and_handles_multi_pool_routes()
+{
+    use elastos_protected_content_contracts::test_fixtures::{
+        pool_bundle, pool_bundle_signed_by, pool_descriptor_routed, pool_descriptor_with,
+        runtime_issuer,
+    };
+    use elastos_protected_content_contracts::ServePolicyV1;
+    use elastos_runtime::provider::{
+        ProviderCarrierInvoker, ProviderCarrierRoute, ProviderInvocation,
+    };
+
+    struct MultiRouteCloseCarrier {
+        unknown_peer: String,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderCarrierInvoker for MultiRouteCloseCarrier {
+        async fn invoke_carrier_provider(
+            &self,
+            route: &ProviderCarrierRoute,
+            invocation: &ProviderInvocation,
+            _request: Value,
+        ) -> Result<Value, ProviderError> {
+            assert_eq!(invocation.target, "custody-pool");
+            let peer_did = match route {
+                ProviderCarrierRoute::PeerDid { peer_did, .. } => peer_did.clone(),
+                ProviderCarrierRoute::ConnectTicket { peer_did, .. } => {
+                    peer_did.clone().unwrap_or_default()
+                }
+            };
+            self.calls.lock().unwrap().push(peer_did.clone());
+            if peer_did == self.unknown_peer {
+                return Ok(json!({
+                    "status": "error",
+                    "code": "unknown_session",
+                    "message": "unknown session"
+                }));
+            }
+            Err(ProviderError::Unavailable("real peer offline".into()))
+        }
+    }
+
+    let harness = runtime_custody_prebuy_availability_harness(
+        0x64,
+        ContentAvailabilityTestConfig::accepted(),
+    )
+    .await;
+    let principal_id = "person:local:runtime-custody-pool-multi-route";
+    let (proof_binding_id, _) =
+        install_profile_authority_keeping_device_key(&harness.data_dir, principal_id);
+    let profile_did = load_profile_did_for_test(&harness.data_dir, principal_id);
+    let mint = runtime_mint_journal(&harness.data_dir)
+        .load(harness.mint_id)
+        .unwrap();
+    let purchase = persist_runtime_custody_purchase_for_mint(
+        &harness.data_dir,
+        &mint,
+        principal_id,
+        &profile_did,
+        NOW,
+    );
+    let _session = persist_runtime_custody_active_viewer_for_purchase(
+        &harness.data_dir,
+        &mint,
+        &purchase,
+        &proof_binding_id,
+        "runtime-session:multi-route",
+        "grant:multi-route",
+        opaque_handle(0x8b),
+        NOW + 600,
+    );
+    let mut record = super::super::load_runtime_custody_viewer_record(
+        &harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+    )
+    .unwrap()
+    .unwrap();
+    let xwing_fn = |s: u8| {
+        let dk = x_wing::DecapsulationKey::from([s; x_wing::DECAPSULATION_KEY_SIZE]);
+        dk.encapsulation_key().to_bytes().into()
+    };
+    let bundle_a = pool_bundle(xwing_fn, NOW);
+    let desc_a = pool_descriptor_with(
+        &bundle_a,
+        1,
+        ServePolicyV1::DEFAULT,
+        None,
+        runtime_issuer(0x46),
+        NOW,
+    );
+    let bundle_b = pool_bundle_signed_by(xwing_fn, NOW, None, None, 0x77);
+    let desc_b = pool_descriptor_routed(&bundle_b, 1, NOW, 0x77, &|seed| {
+        format!("did:key:z6MkAltPoolNode{seed:02x}")
+    });
+    let server_member = desc_a.statement().members()[0].member().clone();
+    let peer_a = server_member.route().peer_did().to_string();
+    let peer_b = desc_b.statement().members()[0]
+        .member()
+        .route()
+        .peer_did()
+        .to_string();
+    assert_ne!(peer_a, peer_b);
+    crate::custody_pool_resolver::tests::learn_pool_for_test(
+        &harness.data_dir,
+        elastos_protected_content_contracts::SignedPoolDescriptorAnyV1::V3(desc_a),
+        NOW,
+    )
+    .await;
+    crate::custody_pool_resolver::tests::learn_pool_for_test(
+        &harness.data_dir,
+        elastos_protected_content_contracts::SignedPoolDescriptorAnyV1::V3(desc_b),
+        NOW,
+    )
+    .await;
+    let pool_session_id: [u8; 16] = [0xbc; 16];
+    record.pool = Some(crate::protected_content_pool_open::PoolViewerSessions::new(
+        &[server_member],
+        &[pool_session_id],
+    ));
+    super::super::persist_runtime_custody_viewer_record(
+        &harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+        &record,
+    )
+    .unwrap();
+
+    let carrier = Arc::new(MultiRouteCloseCarrier {
+        unknown_peer: peer_a.clone(),
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    harness.registry.set_carrier_invoker(carrier.clone()).await;
+
+    let res = super::super::viewer_lifecycle::runtime_custody_close_pool_viewer(
+        &harness.data_dir,
+        &harness.registry,
+        &opaque_handle(0x8b),
+        Some(&record),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res,
+        super::super::RuntimeViewerSessionCloseResult::AlreadyAbsent
+    );
+    let calls = carrier.calls.lock().unwrap().clone();
+    assert!(calls.contains(&peer_a), "{calls:?}");
+    assert!(calls.contains(&peer_b), "{calls:?}");
+
+    // `unknown_session` on `peer_a` must not drop `peer_b`; only `peer_b` must be queued.
+    let deferred_path =
+        super::super::viewer_lifecycle::deferred_pool_closes_path(&harness.data_dir);
+    let queue_json: Value =
+        serde_json::from_slice(&std::fs::read(&deferred_path).unwrap()).unwrap();
+    let entries = queue_json["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["peer_did"], peer_b);
+
+    // If deferred-pool-closes.json is unreadable/corrupt, settlement fails closed
+    // and keeps the persisted viewer record non-terminal instead of losing retries.
+    crate::protected_content_runtime::write_owner_only_bytes(&deferred_path, b"{corrupt-json")
+        .unwrap();
+    let listing =
+        super::super::load_runtime_custody_listing(&harness.data_dir, mint.draft().mint_id())
+            .unwrap()
+            .unwrap();
+    let err = super::super::settle_runtime_custody_viewer_cleanup(
+        &harness.data_dir,
+        harness.registry.clone(),
+        &listing,
+        principal_id,
+        mint.draft().mint_id(),
+        record,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(!err.to_string().is_empty());
+    let persisted = super::super::load_runtime_custody_viewer_record(
+        &harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        super::super::ViewerMode::from_record(&persisted).needs_cleanup(),
+        "record must stay non-terminal when durable deferred-close persistence fails"
+    );
+
+    // Unresolvable descriptor route (no known/host descriptor for node_key) OR malformed
+    // persisted PoolViewerSessions must fail closed without falsely marking AlreadyAbsent.
+    let _ = std::fs::remove_file(&deferred_path);
+    let unknown_member = elastos_protected_content_contracts::PoolMemberV2::new(
+        elastos_protected_content_contracts::test_fixtures::node_public_key(0x55),
+        elastos_protected_content_contracts::PoolMemberRolesV1 {
+            hold: true,
+            serve: true,
+            seal: true,
+        },
+        elastos_protected_content_contracts::PoolMemberRouteV2::new(
+            "did:key:z6MkUnknownPoolMemberRoute11111111111111111111".to_string(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut unresolvable_record = persisted;
+    unresolvable_record.pool = Some(crate::protected_content_pool_open::PoolViewerSessions::new(
+        &[unknown_member],
+        &[[0xde; 16]],
+    ));
+    super::super::persist_runtime_custody_viewer_record(
+        &harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+        &unresolvable_record,
+    )
+    .unwrap();
+    assert!(
+        super::super::settle_runtime_custody_viewer_cleanup(
+            &harness.data_dir,
+            harness.registry.clone(),
+            &listing,
+            principal_id,
+            mint.draft().mint_id(),
+            unresolvable_record,
+        )
+        .await
+        .is_err(),
+        "missing descriptor route for persisted session must fail closed"
+    );
+    let still_pending = super::super::load_runtime_custody_viewer_record(
+        &harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(super::super::ViewerMode::from_record(&still_pending).needs_cleanup());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_pool_close_failure_persists_and_flushes_deferred_pool_close() {
+    use elastos_protected_content_contracts::test_fixtures::{
+        pool_bundle, pool_descriptor_with, runtime_issuer,
+    };
+    use elastos_protected_content_contracts::ServePolicyV1;
+    use elastos_protected_content_custody::DeliverySecretKeyV1;
+    use elastos_runtime::provider::{
+        ProviderCarrierInvoker, ProviderCarrierRoute, ProviderInvocation,
+    };
+
+    struct ToggleFailCloseCarrier {
+        closes: std::sync::Mutex<Vec<(String, Value)>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderCarrierInvoker for ToggleFailCloseCarrier {
+        async fn invoke_carrier_provider(
+            &self,
+            route: &ProviderCarrierRoute,
+            invocation: &ProviderInvocation,
+            request: Value,
+        ) -> Result<Value, ProviderError> {
+            assert_eq!(invocation.target, "custody-pool");
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ProviderError::Unavailable("peer offline".into()));
+            }
+            let peer_did = match route {
+                ProviderCarrierRoute::PeerDid { peer_did, .. } => peer_did.clone(),
+                ProviderCarrierRoute::ConnectTicket { peer_did, .. } => {
+                    peer_did.clone().unwrap_or_default()
+                }
+            };
+            self.closes.lock().unwrap().push((peer_did, request));
+            Ok(json!({ "status": "ok", "data": { "closed": true } }))
+        }
+    }
+
+    let harness = runtime_custody_prebuy_availability_harness(
+        0x63,
+        ContentAvailabilityTestConfig::accepted(),
+    )
+    .await;
+    let bundle = pool_bundle(
+        |s| {
+            let dk = x_wing::DecapsulationKey::from([s; x_wing::DECAPSULATION_KEY_SIZE]);
+            dk.encapsulation_key().to_bytes().into()
+        },
+        NOW,
+    );
+    let v3 = pool_descriptor_with(
+        &bundle,
+        2,
+        ServePolicyV1::DEFAULT,
+        None,
+        runtime_issuer(0x45),
+        NOW,
+    );
+    let server_member = v3.statement().members()[0].member().clone();
+    let pool_session_id: [u8; 16] = [0xab; 16];
+    let expected_peer = server_member.route().peer_did().to_string();
+    let handle = opaque_handle(0x8a);
+    let entry = crate::protected_content_pool_open::PoolDeliveryEntry::pending(
+        DeliverySecretKeyV1::generate().unwrap(),
+        vec![server_member],
+        vec![pool_session_id],
+        NOW + 600,
+    );
+    crate::protected_content_pool_open::PoolDeliveryKeys::global().insert(handle, entry);
+
+    let carrier = Arc::new(ToggleFailCloseCarrier {
+        closes: std::sync::Mutex::new(Vec::new()),
+        fail: std::sync::atomic::AtomicBool::new(true),
+    });
+    harness.registry.set_carrier_invoker(carrier.clone()).await;
+
+    let result = super::super::viewer_lifecycle::runtime_custody_close_pool_viewer(
+        &harness.data_dir,
+        &harness.registry,
+        &handle,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result,
+        super::super::RuntimeViewerSessionCloseResult::Closed
+    );
+    let deferred_path =
+        super::super::viewer_lifecycle::deferred_pool_closes_path(&harness.data_dir);
+    assert!(
+        deferred_path.exists(),
+        "failed active close must queue deferred remote close on disk"
+    );
+
+    carrier
+        .fail
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    super::super::flush_deferred_boot_pool_closes(&harness.registry).await;
+    let closes = carrier.closes.lock().unwrap().clone();
+    assert_eq!(closes.len(), 1);
+    assert_eq!(closes[0].0, expected_peer);
+    assert_eq!(closes[0].1["op"], "session.close");
+    assert!(
+        !deferred_path.exists(),
+        "durable retry file must be cleared once active deferred close succeeds"
+    );
+}

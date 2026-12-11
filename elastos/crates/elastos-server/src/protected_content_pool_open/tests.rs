@@ -48,6 +48,7 @@ const RUNTIME_SOURCE: &str = concat!(
     include_str!("../protected_content_runtime/listing.rs"),
     include_str!("../protected_content_runtime/viewer.rs"),
     include_str!("../protected_content_runtime/viewer_wallet.rs"),
+    include_str!("../protected_content_runtime/viewer_lifecycle.rs"),
 );
 const SERVER_INFRA_SOURCE: &str = include_str!("../server_infra.rs");
 const LIBRARY_SOURCE: &str = include_str!("../library.rs");
@@ -1095,16 +1096,16 @@ async fn pending_resume_without_delivery_secret_starts_fresh() {
         "a resume never replays without its delivery key"
     );
     assert_eq!(ports.replays.lock().unwrap().len(), replays_before);
-    // The open resumes only with the secret and a Wallet request that is
-    // still valid; otherwise the record settles and the open starts fresh
-    // (pcr's resume guard).
+    // The open resumes only with the secret, a Wallet request that is still
+    // valid and no partial cleanup; otherwise the record settles and the open
+    // starts fresh (pcr's resume guard).
     let open = fn_body(RUNTIME_SOURCE, "open_runtime_custody_viewer");
     // The live-request flag needs a pending release whose request is valid.
     assert!(open.contains(
         "let pending_wallet_request_live = record\n            .pending_release\n            .as_ref()\n            .is_some_and(|pending| pending.wallet_request_live(viewer_now));"
     ));
     let resume_arm = open
-        .find("RuntimeCustodyViewerLifecycleStatus::OpenPending\n                if pending_wallet_request_live")
+        .find("mode if mode.can_resume_pending_release()\n                && pending_wallet_request_live")
         .expect("the resume arm");
     let resume_end = open[resume_arm..].find("=>").unwrap();
     assert!(open[resume_arm..resume_arm + resume_end]
@@ -1127,17 +1128,16 @@ fn active_record_without_delivery_secret_reopens() {
     // and the open starts fresh.
     let open = fn_body(RUNTIME_SOURCE, "open_runtime_custody_viewer");
     let active_arm = open
-        .find(
-            "RuntimeCustodyViewerLifecycleStatus::Active\n                if record.matches_runtime_session_binding(&runtime_session_binding)",
-        )
+        .find("ViewerMode::Local(LocalViewerState::Active)\n            | ViewerMode::Pool(PoolViewerState::Active)")
         .expect("the Active shortcut");
     let active_end = open[active_arm..].find("=>").unwrap();
     assert!(open[active_arm..active_arm + active_end]
         .contains("runtime_custody_pool_record_has_secret(&record, viewer_now)"));
     // And the cleanup of a pool record drops its secret.
     assert!(
-        fn_body(RUNTIME_SOURCE, "settle_runtime_custody_viewer_cleanup")
-            .contains("runtime_custody_close_pool_viewer(data_dir, &registry, &handle)")
+        fn_body(RUNTIME_SOURCE, "settle_runtime_custody_viewer_cleanup").contains(
+            "runtime_custody_close_pool_viewer(data_dir, &registry, &handle, Some(&record))"
+        )
     );
 }
 
@@ -2453,11 +2453,13 @@ async fn close_closes_every_server_session_and_drops_the_secret() {
     );
     assert_eq!(servers.closes.lock().unwrap().len(), before);
     // pcr's close and cleanup both go through it, never the local decrypt.
-    assert!(fn_body(RUNTIME_SOURCE, "close_runtime_custody_viewer")
-        .contains("RuntimeCustodyViewerLifecycleStatus::Active if record.is_pool() => {"));
+    let close_src = fn_body(RUNTIME_SOURCE, "close_runtime_custody_viewer");
     assert!(
-        fn_body(RUNTIME_SOURCE, "runtime_custody_close_pool_viewer").contains("close_pool_viewer(")
+        close_src.contains("RuntimeCustodyViewerLifecycleStatus::Active if record.is_pool()")
+            && close_src.contains("runtime_custody_close_pool_viewer(")
     );
+    assert!(fn_body(RUNTIME_SOURCE, "runtime_custody_close_pool_viewer")
+        .contains("close_pool_viewer_collecting_unresolved("));
 }
 
 #[test]
@@ -2505,7 +2507,7 @@ async fn boot_reconcile_drops_pool_records_without_secret() {
     );
     assert!(
         fn_body(RUNTIME_SOURCE, "reconcile_runtime_custody_viewer_records")
-            .contains("if only_pool && !record.is_pool() {")
+            .contains("if only_pool && !mode.is_pool() {")
     );
 }
 
