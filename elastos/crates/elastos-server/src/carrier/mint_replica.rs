@@ -883,16 +883,20 @@ mod tests {
         let member = targets[0].clone();
         let id = scope.id().to_owned();
         let grant = active_grant(home.path(), cid, &member, &id).unwrap();
+        let expires_at = grant["payload"]["expires_at"].as_u64().unwrap();
+        let valid_at = now_secs();
         assert_eq!(
-            verify_grant(&grant, &sender, &member, cid, now)
+            verify_grant(&grant, &sender, &member, cid, valid_at)
                 .unwrap()
                 .share,
             share
         );
-        assert!(verify_grant(&grant, &sender, &targets[1], cid, now).is_err());
-        assert!(verify_grant(&grant, &targets[1], &member, cid, now).is_err());
-        assert!(verify_grant(&grant, &sender, &member, "another", now).is_err());
-        assert!(verify_grant(&grant, &sender, &member, cid, now + WINDOW_SECS + 1).is_err());
+        assert!(verify_grant(&grant, &sender, &targets[1], cid, valid_at).is_err());
+        assert!(verify_grant(&grant, &targets[1], &member, cid, valid_at).is_err());
+        assert!(verify_grant(&grant, &sender, &member, "another", valid_at).is_err());
+        assert!(verify_grant(&grant, &sender, &member, cid, expires_at - 1).is_ok());
+        assert!(verify_grant(&grant, &sender, &member, cid, expires_at).is_err());
+        assert!(verify_grant(&grant, &sender, &member, cid, expires_at - WINDOW_SECS - 1).is_err());
         let enrolled = pool_descriptor_routed(&epoch, 1, now, POOL_AUTHORITY_SEED, &|seed| {
             if seed == 1 {
                 sender.clone()
@@ -908,10 +912,15 @@ mod tests {
         assert_eq!(custom.placement_targets(), wci.placement_targets());
         let (owner, grant_to_owner) = wci.0.local_grant.as_ref().unwrap();
         assert_eq!(owner, &sender);
-        assert!(verify_grant(grant_to_owner, &sender, &sender, cid, now)
-            .unwrap()
-            .handoff
-            .is_none());
+        let owner_expiry = grant_to_owner["payload"]["expires_at"].as_u64().unwrap();
+        assert!(verify_grant(grant_to_owner, &sender, &sender, cid, now_secs()).is_ok());
+        assert!(verify_grant(grant_to_owner, &sender, &sender, cid, owner_expiry).is_err());
+        assert!(
+            verify_grant(grant_to_owner, &sender, &sender, cid, owner_expiry - 1)
+                .unwrap()
+                .handoff
+                .is_none()
+        );
         let other_scope =
             MintReplicaScope::open(home.path(), cid, &descriptor, &share, false, &[]).unwrap();
         let other_grant = &other_scope.0.proofs[0];
@@ -949,7 +958,7 @@ mod tests {
         drop(other_scope);
         let mut altered = grant.clone();
         altered["payload"]["member"] = serde_json::json!(targets[1]);
-        assert!(verify_grant(&altered, &sender, &targets[1], cid, now).is_err());
+        assert!(verify_grant(&altered, &sender, &targets[1], cid, valid_at).is_err());
         assert!(active_grant(home.path(), cid, &targets[1], &id).as_ref() != Some(&grant));
         assert!(active_grant(home.path(), cid, &sender, &id).is_none());
         assert!(active_grant(Path::new("/another-home"), cid, &member, &id).is_none());
