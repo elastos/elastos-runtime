@@ -577,6 +577,8 @@ pub(crate) enum RuntimeCustodyAttemptConflictReason {
     DispatchUncertain,
     /// The same local mint can continue when its custody Homes are ready.
     CustodySaved,
+    /// The remote sealer still needs verified receipts from its full committee.
+    RemoteSealSharesPending,
     /// A reachable holder signed an admission using an older copy protocol.
     HolderUpdateRequired,
     /// The journal is intact but its saved encrypted output is missing.
@@ -651,6 +653,7 @@ impl RuntimeCustodyAttemptConflict {
         matches!(
             self.reason,
             RuntimeCustodyAttemptConflictReason::CustodySaved
+                | RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending
                 | RuntimeCustodyAttemptConflictReason::HolderUpdateRequired
                 | RuntimeCustodyAttemptConflictReason::ApprovalOpen
                 | RuntimeCustodyAttemptConflictReason::ApprovalInConnector
@@ -686,6 +689,7 @@ impl RuntimeCustodyAttemptConflict {
                 RuntimeCustodyAttemptConflictReason::AuthorityChanged => "authority_changed",
                 RuntimeCustodyAttemptConflictReason::DispatchUncertain => "dispatch_uncertain",
                 RuntimeCustodyAttemptConflictReason::CustodySaved => "custody_saved",
+                RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending => "remote_seal_shares_pending",
                 RuntimeCustodyAttemptConflictReason::HolderUpdateRequired => "custody_holder_update_required",
                 RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable => "custody_staging_unavailable",
                 RuntimeCustodyAttemptConflictReason::CustodyTermEnded => "custody_term_ended",
@@ -757,6 +761,9 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             }
             RuntimeCustodyAttemptConflictReason::HolderUpdateRequired => {
                 "This attempt is saved. Ask the pool operator to update the custody Home software for share handoff. Then choose Resume."
+            }
+            RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending => {
+                "Remote sealing requires a key share receipt from every custody Home in this pool before Wallet approval. Ask the pool operator to check the missing confirmations, then choose Resume."
             }
             RuntimeCustodyAttemptConflictReason::CustodySaved => {
                 "This attempt is saved. Choose Resume to continue when your custody Homes are ready."

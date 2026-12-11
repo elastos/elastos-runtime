@@ -1245,7 +1245,7 @@ test("each fail-closed refusal of an earlier attempt offers Start over, never a 
 });
 
 test("a saved custody attempt uses the same publish request on Resume", () => {
-  for (const reason of ["custody_saved", "custody_holder_update_required"]) {
+  for (const reason of ["custody_saved", "custody_holder_update_required", "remote_seal_shares_pending"]) {
     const conflict = attemptConflictFrom({
       attempt_conflict: { reason, can_resume: true, can_start_over: false },
     });

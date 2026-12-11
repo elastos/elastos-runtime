@@ -1699,6 +1699,7 @@ async fn finish_runtime_custody_remote_mint<
 ) -> anyhow::Result<PersistedRuntimeMint> {
     use elastos_protected_content_runtime::{
         upload_remote_seal, verify_recorded_remote_seal_attestation, PoolRemoteSealTransport,
+        PoolTransportError, RemoteSealUploadError,
     };
 
     let remote = intent
@@ -1747,7 +1748,17 @@ async fn finish_runtime_custody_remote_mint<
         issuer,
         &crate::auth::now_ts,
     )
-    .await?;
+    .await
+    .map_err(|error| match &error {
+        RemoteSealUploadError::Transport(PoolTransportError::Refused(code))
+            if code == crate::custody_pool_seal::SEAL_SHARE_RECEIPTS_PENDING =>
+        {
+            RuntimeCustodyAttemptConflict::error(
+                RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending,
+            )
+        }
+        _ => anyhow::Error::new(error),
+    })?;
     let output = verify_recorded_remote_seal_attestation(
         &completion,
         remote.descriptor(),

@@ -973,7 +973,7 @@ export function recoveryActionsFor(error) {
   }
   const conflict = error?.attemptConflict;
   if (conflict) {
-    if (["custody_saved", "custody_holder_update_required"].includes(conflict.reason) && conflict.canResume) return ["retry"];
+    if (["custody_saved", "custody_holder_update_required", "remote_seal_shares_pending"].includes(conflict.reason) && conflict.canResume) return ["retry"];
     const actions = [];
     if (conflict.canResume) actions.push("resume");
     if (conflict.canStartOver) actions.push("start_over");
