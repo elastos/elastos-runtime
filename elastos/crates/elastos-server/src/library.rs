@@ -4,6 +4,7 @@ pub(crate) use quorum_listing::record_runtime_custody_publication_for_test;
 use quorum_listing::{listing_confirmation_pending, record_listing};
 pub(crate) use quorum_listing::{
     listing_publication_recorded, quorum_listing_publication_recorded,
+    quorum_listing_recovery_recorded,
 };
 
 use std::collections::BTreeSet;
@@ -9875,7 +9876,7 @@ pub(crate) fn provider_error_from_for_test(error: &anyhow::Error) -> Value {
 fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
     // The typed error's own sentence. It is product text for the caller.
     // A generic cause chain stays in the Runtime log.
-    let mut typed_sentence = None;
+    let mut typed_sentence = quorum_listing::attach_handoff_recovery(response, error);
     if let Some(blocked) =
         error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorMintBlocked>()
     {

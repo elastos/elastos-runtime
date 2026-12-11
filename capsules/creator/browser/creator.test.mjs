@@ -2251,3 +2251,10 @@ test("multi-mint session preserves selected currencies across reset and refuses 
   assert.equal(resolveOfferedPayToken(basePayTokens, "ELA"), null);
   assert.equal(nextCurrencyAfterReset(basePayTokens, "ELA"), "ETH");
 });
+
+test("a settled mint with an expired delivery gives the operator its original operation", () => {
+  const operation = "a1".repeat(32);
+  const failure = { handoffRecovery: operation };
+  assert.match(creatorPublicErrorMessage("", failure), new RegExp("custody pool operator.*" + operation));
+  assert.deepEqual(recoveryActionsFor(failure), []);
+});

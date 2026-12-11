@@ -281,6 +281,10 @@ export async function copyTextToClipboard(text, doc = document) {
 
 /** Use the server's typed failure to name the step that needs attention. */
 export function creatorPublicErrorMessage(message, error) {
+  if (error?.handoffRecovery) {
+    return "Your mint settled. Ask the custody pool operator to recover delivery " +
+      error.handoffRecovery + " before finishing the listing.";
+  }
   switch (error?.poolNodeRefused?.code) {
     case "provisioning_refused":
       return "A hosting pool node declined the key share for this file.";
@@ -3430,6 +3434,11 @@ function bootCreatorApp() {
       }
       if (response.wallet_drift) {
         error.walletDrift = response.wallet_drift;
+      }
+      if (response.code === "custody_handoff_recovery_required" &&
+          typeof response.provisioning_id === "string" && /^[0-9a-f]{64}$/.test(response.provisioning_id)) {
+        error.handoffRecovery = response.provisioning_id;
+        throw error;
       }
       const attemptConflict = attemptConflictFrom(response);
       if (attemptConflict) {

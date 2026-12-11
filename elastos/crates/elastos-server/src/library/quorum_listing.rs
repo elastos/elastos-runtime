@@ -1,5 +1,15 @@
 use super::*;
 
+pub(super) fn attach_handoff_recovery(
+    response: &mut Value,
+    error: &anyhow::Error,
+) -> Option<String> {
+    let recovery = error.downcast_ref::<crate::carrier::MintHandoffRecoveryRequired>()?;
+    response["code"] = json!("custody_handoff_recovery_required");
+    response["provisioning_id"] = json!(hex::encode(recovery.0.as_bytes()));
+    Some(recovery.to_string())
+}
+
 pub(super) async fn record_listing(
     data_dir: &Path,
     registry: &Arc<ProviderRegistry>,
@@ -9,8 +19,20 @@ pub(super) async fn record_listing(
     let mut record = runtime_custody_publish_record(source.1, facts);
     // Carrier reads the published index before serving a listing to its holders.
     // A provisional record admits readback and leaves the mint visible in Resume.
-    record.quorum_listing_confirmation = read_publish_record(data_dir, source.0, source.1)
+    let previous = read_publish_record(data_dir, source.0, source.1)
         .ok()
+        .filter(|previous| {
+            previous.cid == record.cid
+                && previous.listing_uri == record.listing_uri
+                && previous.content_security["mint_id"] == record.content_security["mint_id"]
+        });
+    if let Some(operation) = previous
+        .as_ref()
+        .and_then(|previous| previous.content_security["handoff_recovery_operation"].as_str())
+    {
+        record.content_security["handoff_recovery_operation"] = json!(operation);
+    }
+    record.quorum_listing_confirmation = previous
         .and_then(|previous| previous.quorum_listing_confirmation)
         .filter(|confirmation| {
             confirmation.mint_id == hex::encode(facts.mint_id.as_bytes())
@@ -20,13 +42,22 @@ pub(super) async fn record_listing(
         record.content_security["listing_confirmation_pending"] = json!(true);
     }
     write_publish_record(data_dir, source.0, &record)?;
-    let quorum_listing_complete = crate::api::gateway::complete_runtime_custody_quorum_listing(
+    let result = crate::api::gateway::complete_runtime_custody_quorum_listing(
         Arc::clone(registry),
         data_dir,
         facts.mint_id,
         source,
     )
-    .await?;
+    .await;
+    if let Err(error) = &result {
+        if let Some(recovery) = error.downcast_ref::<crate::carrier::MintHandoffRecoveryRequired>()
+        {
+            record.content_security["handoff_recovery_operation"] =
+                json!(hex::encode(recovery.0.as_bytes()));
+            write_publish_record(data_dir, source.0, &record)?;
+        }
+    }
+    let quorum_listing_complete = result?;
     if let Some(operation) = quorum_listing_complete {
         record.quorum_listing_confirmation = Some(QuorumListingConfirmationV1 {
             mint_id: hex::encode(facts.mint_id.as_bytes()),
@@ -42,6 +73,7 @@ pub(super) async fn record_listing(
     }
     if let Some(fields) = record.content_security.as_object_mut() {
         fields.remove("listing_confirmation_pending");
+        fields.remove("handoff_recovery_operation");
     }
     write_publish_record(data_dir, source.0, &record)?;
     // Full provisioning retains its asynchronous listing-copy placement.
@@ -139,6 +171,26 @@ pub(crate) fn quorum_listing_publication_recorded(
                             && confirmation.listing_uri == listing_uri
                             && confirmation.provisioning_id == operation
                     })
+        })
+}
+
+pub(crate) fn quorum_listing_recovery_recorded(
+    data_dir: &Path,
+    principal_id: &str,
+    mint_id: elastos_protected_content_contracts::Digest32,
+    listing_uri: &str,
+    operation: elastos_protected_content_contracts::Digest32,
+) -> bool {
+    let mint_id = hex::encode(mint_id.as_bytes());
+    let operation = hex::encode(operation.as_bytes());
+    publish_records(data_dir, principal_id)
+        .iter()
+        .any(|record| {
+            listing_confirmation_pending(record)
+                && record.listing_uri.as_deref() == Some(listing_uri)
+                && record.content_security["mint_id"].as_str() == Some(&mint_id)
+                && record.content_security["handoff_recovery_operation"].as_str()
+                    == Some(&operation)
         })
 }
 
@@ -241,6 +293,43 @@ pub(super) fn listing_confirmation_pending(record: &LibraryPublishRecord) -> boo
 mod tests {
     use super::catch_up_observation;
     use crate::carrier::MintHandoffState::*;
+
+    #[test]
+    fn operator_recovery_is_scoped_to_the_unfinished_publication() {
+        use super::*;
+        use elastos_protected_content_contracts::Digest32;
+        let home = tempfile::tempdir().unwrap();
+        let creator = "person:local:creator";
+        let mint = Digest32::new([1; 32]);
+        let operation = Digest32::new([2; 32]);
+        let listing = "elastos://bafylisting";
+        let mut record: LibraryPublishRecord = serde_json::from_value(json!({
+            "schema": "elastos.library.publish-record/v1", "object_uri": "file.pdf",
+            "cid": "bafycontent", "published_at": 1, "listing_uri": listing,
+            "content_security": { "mint_id": hex::encode(mint.as_bytes()), "listing_confirmation_pending": true,
+                "handoff_recovery_operation": hex::encode(operation.as_bytes()) },
+            "receipt": {}, "availability": {}
+        })).unwrap();
+        let found = |principal, id, uri, op| {
+            quorum_listing_recovery_recorded(home.path(), principal, id, uri, op)
+        };
+        write_publish_record(home.path(), creator, &record).unwrap();
+        assert!(found(creator, mint, listing, operation));
+        assert!(!found("another", mint, listing, operation));
+        assert!(!found(creator, operation, listing, operation));
+        assert!(!found(creator, mint, "elastos://other", operation));
+        assert!(!found(creator, mint, listing, mint));
+        assert!(!quorum_listing_publication_recorded(
+            home.path(),
+            creator,
+            mint,
+            listing,
+            operation
+        ));
+        record.content_security["listing_confirmation_pending"] = json!(false);
+        write_publish_record(home.path(), creator, &record).unwrap();
+        assert!(!found(creator, mint, listing, operation));
+    }
 
     #[test]
     fn catch_up_status_requires_positive_delivery_evidence() {

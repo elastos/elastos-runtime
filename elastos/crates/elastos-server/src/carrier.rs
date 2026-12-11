@@ -74,10 +74,11 @@ mod mint_replica;
 #[cfg(test)]
 pub(crate) use mint_replica::active_grant as active_mint_replica_grant_for_tests;
 pub(crate) use mint_replica::handoff::{
+    check_listing_recovery as check_mint_handoff_recovery,
     confirm_listing as confirm_mint_handoff_listing, counts_by_pool as mint_handoff_counts_by_pool,
     listing_status as mint_handoff_listing_status, query_listing as query_mint_handoff_listing,
     storage_bytes as mint_handoff_storage_bytes, withdraw_pool as withdraw_mint_handoffs,
-    MintHandoffRecovery, MintHandoffState,
+    MintHandoffRecovery, MintHandoffRecoveryRequired, MintHandoffState,
 };
 pub(crate) use mint_replica::handoff_receive::receive_wire as receive_mint_handoff;
 pub(crate) use mint_replica::MintReplicaScope;

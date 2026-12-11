@@ -3184,7 +3184,7 @@ async fn resume_runtime_custody_creator_finality_through_library(
     authority: &RuntimeWalletAuthority,
     registry: Arc<ProviderRegistry>,
     watch: &crate::protected_content_runtime::CreatorFinalityWatchV1,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<crate::protected_content_runtime::CreatorFinalityAdvance> {
     let request = serde_json::json!({
         "op": "publish",
         "principal_id": watch.principal_id,
@@ -3205,6 +3205,24 @@ async fn resume_runtime_custody_creator_finality_through_library(
             ),
         )
         .await;
+    if response["status"] == "error" {
+        if response["code"] == "custody_handoff_recovery_required" {
+            let mint = crate::protected_content_runtime::runtime_mint_journal(&state.data_dir)
+                .load(watch.mint_id()?)?;
+            let proof = mint
+                .quorum_evidence()
+                .ok_or_else(|| anyhow::anyhow!("watched mint has no handoff"))?;
+            anyhow::ensure!(
+                response["provisioning_id"]
+                    == hex::encode(proof.provisioning_id().digest().as_bytes()),
+                "listing recovery belongs to another operation"
+            );
+            return Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Deactivated);
+        }
+        if response["effect_pending"].is_object() {
+            return Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Pending);
+        }
+    }
     let failure = response["message"]
         .as_str()
         .unwrap_or("Library returned an invalid response");
@@ -3225,7 +3243,7 @@ async fn resume_runtime_custody_creator_finality_through_library(
             ),
         "creator finality Library publication is incomplete"
     );
-    Ok(())
+    Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Completed)
 }
 
 /// Advance one durable creator finality record without creating or reissuing a
@@ -3334,16 +3352,18 @@ pub(crate) async fn advance_runtime_custody_creator_finality_watch(
             terminal.seller().eq_ignore_ascii_case(&request.address),
             "creator finality watch seller disagrees with the settled mint"
         );
-        if crate::protected_content_runtime::creator_finality_publication_recorded(
+        let publication = crate::protected_content_runtime::creator_finality_publication_state(
             &state.data_dir,
             mint_id,
             Some(&watch.principal_id),
-        )? {
-            return Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Completed);
+        )?;
+        if publication != crate::protected_content_runtime::CreatorFinalityAdvance::Pending {
+            return Ok(publication);
         }
-        resume_runtime_custody_creator_finality_through_library(state, &authority, registry, watch)
-            .await?;
-        return Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Completed);
+        return resume_runtime_custody_creator_finality_through_library(
+            state, &authority, registry, watch,
+        )
+        .await;
     }
     let observed = if let Some(settled) = settled_transaction_effect(
         state,
@@ -3383,7 +3403,7 @@ pub(crate) async fn advance_runtime_custody_creator_finality_watch(
     )
     .await
     {
-        Ok(_) => Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Completed),
+        Ok(outcome) => Ok(outcome),
         Err(error)
             if error
                 .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyApprovalClosed>()

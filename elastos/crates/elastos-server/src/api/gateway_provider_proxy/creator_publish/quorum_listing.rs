@@ -50,42 +50,46 @@ pub(crate) async fn complete_runtime_custody_quorum_listing(
             &mint,
             &listing.package,
         )?;
-        // Always ask these two exact holders. The ordinary mint-only placement
-        // cache proves neither this CID nor its matching handoff outbox entry.
-        let local_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
-            .ok_or_else(creator_mint_unavailable_missing!())?;
-        let remote_holders: Vec<_> = holders
-            .iter()
-            .filter(|did| **did != local_did)
-            .cloned()
-            .collect();
-        let copies = if remote_holders.len() == holders.len() {
-            runtime_custody_listing_requirements()?
-        } else {
-            crate::carrier::keep_local_mint_listing(&registry, data_dir, cid).await?;
-            crate::content::ContentPublishRequirements::new(2, true)?
-        };
-        crate::content::ensure_placement_via_provider(
-            &registry,
-            cid,
-            None,
-            copies.with_placement_targets(remote_holders),
-        )
-        .await?;
-        for holder in &holders {
-            crate::carrier::confirm_mint_handoff_listing(
-                &registry,
+        let operation = proof.provisioning_id().digest();
+        let result = confirm_holder_listings(&registry, data_dir, &holders, cid, operation).await;
+        if let Err(error) = result {
+            if error.is::<crate::carrier::MintHandoffRecoveryRequired>() {
+                return Err(error);
+            }
+            if crate::library::quorum_listing_recovery_recorded(
                 data_dir,
-                holder,
-                cid,
-                proof.provisioning_id().digest(),
-            )
-            .await?;
+                source.0,
+                mint_id,
+                listing_uri,
+                operation,
+            ) {
+                return Err(crate::carrier::MintHandoffRecoveryRequired(operation).into());
+            }
+            // A disconnected holder and an expired ticket both prevent
+            // placement. Only an authenticated answer for this mint decides.
+            let check = |holder| {
+                crate::carrier::check_mint_handoff_recovery(
+                    &registry,
+                    data_dir,
+                    holder,
+                    cid,
+                    &listing.package.content_cid,
+                    operation,
+                )
+            };
+            let (first, second) = tokio::join!(check(&holders[0]), check(&holders[1]));
+            if first.is_ok() || second.is_ok() {
+                return Err(crate::carrier::MintHandoffRecoveryRequired(operation).into());
+            }
+            return Err(error);
         }
         anyhow::Ok(())
     }
     .await;
     if let Err(error) = completion {
+        if error.is::<crate::carrier::MintHandoffRecoveryRequired>() {
+            return Err(error);
+        }
         tracing::debug!(mint_id = %hex::encode(mint_id.as_bytes()), %error,
             "quorum listing waits for both custody holder outboxes");
         return Err(runtime_custody_creator_effect_pending(
@@ -94,4 +98,40 @@ pub(crate) async fn complete_runtime_custody_quorum_listing(
         ));
     }
     Ok(Some(proof.provisioning_id().digest()))
+}
+
+async fn confirm_holder_listings(
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &std::path::Path,
+    holders: &[String; 2],
+    cid: &str,
+    operation: elastos_protected_content_contracts::Digest32,
+) -> anyhow::Result<()> {
+    // Always ask these two exact holders. The ordinary mint-only placement
+    // cache proves neither this CID nor its matching handoff outbox entry.
+    let local_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
+        .ok_or_else(creator_mint_unavailable_missing!())?;
+    let remote_holders: Vec<_> = holders
+        .iter()
+        .filter(|did| **did != local_did)
+        .cloned()
+        .collect();
+    let copies = if remote_holders.len() == holders.len() {
+        runtime_custody_listing_requirements()?
+    } else {
+        crate::carrier::keep_local_mint_listing(registry, data_dir, cid).await?;
+        crate::content::ContentPublishRequirements::new(2, true)?
+    };
+    crate::content::ensure_placement_via_provider(
+        registry,
+        cid,
+        None,
+        copies.with_placement_targets(remote_holders),
+    )
+    .await?;
+    for holder in holders {
+        crate::carrier::confirm_mint_handoff_listing(registry, data_dir, holder, cid, operation)
+            .await?;
+    }
+    Ok(())
 }

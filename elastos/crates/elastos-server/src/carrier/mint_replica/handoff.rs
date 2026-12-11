@@ -362,6 +362,8 @@ pub(in crate::carrier) async fn note_listing(
 #[serde(deny_unknown_fields)]
 struct ListingStatus {
     listing_cid: String,
+    #[serde(default)]
+    recovery_for_ciphertext: Option<String>,
     provisioning_id: String,
 }
 
@@ -371,15 +373,23 @@ pub(crate) async fn listing_status(
     requester: &str,
     status: Value,
 ) -> Result<Value> {
+    listing_status_at(registry, data_dir, requester, status, super::now_secs()).await
+}
+
+async fn listing_status_at(
+    registry: &ProviderRegistry,
+    data_dir: &Path,
+    requester: &str,
+    status: Value,
+    now: u64,
+) -> Result<Value> {
     let status: ListingStatus = serde_json::from_value(status)?;
     super::validate_content_cid(&status.listing_cid).map_err(anyhow::Error::msg)?;
     let pending = load(data_dir)?;
     let item = pending
         .get(&status.provisioning_id)
         .context("handoff is not held")?;
-    ensure!(item.listing_candidate.as_deref() == Some(status.listing_cid.as_str()));
     let delivery = SignedPoolMintHandoffV1::from_canonical_bytes(&STANDARD.decode(&item.handoff)?)?;
-    let now = super::now_secs();
     // The signed record identifies the minting Home even after its authority to
     // write has ended. Historical verification is only used for this read.
     let note = delivery.verify_at(delivery.statement().issued_at())?;
@@ -394,7 +404,25 @@ pub(crate) async fn listing_status(
     );
     let local_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
         .context("custody handoff holder identity is absent")?;
+    ensure!(hex::encode(note.provisioning_id().digest().as_bytes()) == status.provisioning_id);
+    ensure!(item.expires_at == note.expires_at());
     let state = current_state(data_dir, item, &delivery, now)?;
+    if let Some(ciphertext) = &status.recovery_for_ciphertext {
+        // This is a read of the holder's original ticket. Even if expiry preceded
+        // placement, it can identify a stopped operation without claiming a pin.
+        ensure!(crate::host_trust::host_trusted(data_dir));
+        ensure!(recovery_matches(
+            item,
+            &status.listing_cid,
+            ciphertext,
+            state
+        ));
+        return Ok(json!({"status": "ok", "data": {
+            "recovery_for_ciphertext": ciphertext, "provisioning_id": status.provisioning_id,
+            "listing_cid": status.listing_cid, "repair_state": state
+        }}));
+    }
+    ensure!(item.listing_candidate.as_deref() == Some(status.listing_cid.as_str()));
     if state != MintHandoffState::RecoveryRequired && now < item.expires_at {
         verify_local_holder(data_dir, &local_did, &delivery, now)?;
     } else {
@@ -412,7 +440,6 @@ pub(crate) async fn listing_status(
             .is_some_and(|m| m.roles().hold && m.route().peer_did() == local_did));
         admit_root(data_dir, &descriptor, note.holder())?;
     }
-    ensure!(hex::encode(note.provisioning_id().digest().as_bytes()) == status.provisioning_id);
     let pool = crate::custody_node_card::Fingerprint::of(
         note.mint_share().statement().pool().issuer().as_bytes(),
     );
@@ -434,6 +461,57 @@ pub(crate) async fn listing_status(
     }))
 }
 
+fn recovery_matches(
+    item: &PendingHandoff,
+    listing_cid: &str,
+    ciphertext_cid: &str,
+    state: MintHandoffState,
+) -> bool {
+    state == MintHandoffState::RecoveryRequired
+        && item.cid == ciphertext_cid
+        && item
+            .listing_candidate
+            .as_deref()
+            .is_none_or(|cid| cid == listing_cid)
+}
+
+/// A positive answer identifies a stopped ticket even if neither the listing
+/// nor the prelisting copy remains pinned. A missing answer proves nothing.
+pub(crate) async fn check_listing_recovery(
+    registry: &ProviderRegistry,
+    data_dir: &Path,
+    holder_did: &str,
+    listing_cid: &str,
+    ciphertext_cid: &str,
+    operation: Digest32,
+) -> Result<()> {
+    super::validate_content_cid(listing_cid).map_err(anyhow::Error::msg)?;
+    super::validate_content_cid(ciphertext_cid).map_err(anyhow::Error::msg)?;
+    let operation = hex::encode(operation.as_bytes());
+    let status = json!({"listing_cid": listing_cid, "provisioning_id": operation,
+        "recovery_for_ciphertext": ciphertext_cid});
+    let response = request_listing_status(registry, data_dir, holder_did, status).await?;
+    ensure!(
+        response["status"] == "ok"
+            && response["data"]["provisioning_id"] == operation
+            && response["data"]["listing_cid"] == listing_cid
+            && response["data"]["recovery_for_ciphertext"] == ciphertext_cid
+            && response["data"]["repair_state"] == "recovery_required"
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct MintHandoffRecoveryRequired(pub(crate) Digest32);
+
+impl std::fmt::Display for MintHandoffRecoveryRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Your mint settled. Ask the custody pool operator to recover delivery {} before finishing the listing.", hex::encode(self.0.as_bytes()))
+    }
+}
+
+impl std::error::Error for MintHandoffRecoveryRequired {}
+
 /// A read from the authenticated holder, after normal placement of the exact
 /// listing. Only the original minting Home may get this confirmation.
 pub(crate) async fn confirm_listing(
@@ -443,11 +521,11 @@ pub(crate) async fn confirm_listing(
     listing_cid: &str,
     operation: Digest32,
 ) -> Result<()> {
-    ensure!(
-        query_listing(registry, data_dir, holder_did, listing_cid, operation).await?
-            != MintHandoffState::RecoveryRequired,
-        "the holder requires operator recovery"
-    );
+    if query_listing(registry, data_dir, holder_did, listing_cid, operation).await?
+        == MintHandoffState::RecoveryRequired
+    {
+        return Err(MintHandoffRecoveryRequired(operation).into());
+    }
     Ok(())
 }
 
@@ -461,10 +539,31 @@ pub(crate) async fn query_listing(
     super::validate_content_cid(listing_cid).map_err(anyhow::Error::msg)?;
     let operation = hex::encode(operation.as_bytes());
     let status = json!({"listing_cid": listing_cid, "provisioning_id": operation});
+    let response = request_listing_status(registry, data_dir, holder_did, status).await?;
+    ensure!(
+        response["status"] == "ok"
+            && response["data"]["listing_cid"] == listing_cid
+            && response["data"]["provisioning_id"] == operation,
+        "holder has not confirmed the exact listing in its handoff store"
+    );
+    let state: MintHandoffState = serde_json::from_value(response["data"]["repair_state"].clone())?;
+    ensure!(
+        response["data"]["recipient_delivered"].as_bool()
+            == Some(state == MintHandoffState::Delivered)
+    );
+    Ok(state)
+}
+
+async fn request_listing_status(
+    registry: &ProviderRegistry,
+    data_dir: &Path,
+    holder_did: &str,
+    status: Value,
+) -> Result<Value> {
     let local_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
         .context("minting Home identity is absent")?;
-    let response = if local_did == holder_did {
-        listing_status(registry, data_dir, &local_did, status).await?
+    if local_did == holder_did {
+        listing_status(registry, data_dir, &local_did, status).await
     } else {
         let tickets = crate::custody_pool_setup::kept_card_tickets(data_dir);
         let op = crate::custody_surface::OP_CUSTODY_PROVISION_POOL_NODE_SHARE;
@@ -483,20 +582,9 @@ pub(crate) async fn query_listing(
                     Some(5_000),
                 )),
             })
-            .await?
-    };
-    ensure!(
-        response["status"] == "ok"
-            && response["data"]["listing_cid"] == listing_cid
-            && response["data"]["provisioning_id"] == operation,
-        "holder has not confirmed the exact listing in its handoff store"
-    );
-    let state: MintHandoffState = serde_json::from_value(response["data"]["repair_state"].clone())?;
-    ensure!(
-        response["data"]["recipient_delivered"].as_bool()
-            == Some(state == MintHandoffState::Delivered)
-    );
-    Ok(state)
+            .await
+            .map_err(Into::into)
+    }
 }
 
 fn handoff_route(
@@ -746,6 +834,72 @@ mod tests {
         .unwrap();
         let signature = key.sign(&statement.canonical_bytes().unwrap()).to_bytes();
         SignedPoolMintHandoffV1::new(statement, signature.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn delayed_listing_reports_only_the_original_expired_ticket() {
+        let home = tempfile::tempdir().unwrap();
+        let data_dir = home.path();
+        elastos_identity::load_or_create_did(data_dir).unwrap();
+        crate::host_trust::write_host_trust(
+            data_dir,
+            crate::host_trust::HostTrustModeV1::WciOperated,
+            Some(MAX_BYTES as u64),
+        )
+        .unwrap();
+        crate::host_trust::seed_for_test(data_dir, true);
+        let now = 2_000_000_000;
+        let ticket = signed(now);
+        let ciphertext = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        let listing = cid::Cid::new_v1(
+            0x55,
+            cid::multihash::Multihash::wrap(0x12, &[1; 32]).unwrap(),
+        )
+        .to_string();
+        persist(data_dir, ciphertext, &ticket, now).unwrap();
+        let operation = ticket.statement().provisioning_id().digest();
+        let request = json!({"listing_cid": listing, "provisioning_id": hex::encode(operation.as_bytes()),
+            "recovery_for_ciphertext": ciphertext});
+        let registry = ProviderRegistry::new();
+        let requester =
+            elastos_identity::encode_did_key(&signing_key(0x44).verifying_key()).unwrap();
+        let status =
+            |request, when| listing_status_at(&registry, data_dir, &requester, request, when);
+        let deadline = ticket.statement().expires_at();
+        assert!(status(request.clone(), deadline - 1).await.is_err());
+        let reply = status(request.clone(), deadline).await.unwrap();
+        assert_eq!(reply["data"]["repair_state"], "recovery_required");
+        assert_eq!(reply["data"]["provisioning_id"], request["provisioning_id"]);
+        assert!(reply["data"].get("recipient_delivered").is_none());
+        let mut changed = request.clone();
+        changed["recovery_for_ciphertext"] = json!(listing);
+        assert!(status(changed, deadline).await.is_err());
+        let mut changed = request.clone();
+        changed["provisioning_id"] = json!(hex::encode([2; 32]));
+        assert!(status(changed, deadline).await.is_err());
+        let other = elastos_identity::encode_did_key(&signing_key(0x45).verifying_key()).unwrap();
+        assert!(
+            listing_status_at(&registry, data_dir, &other, request.clone(), deadline)
+                .await
+                .is_err()
+        );
+        let mut confirmation = request.clone();
+        confirmation
+            .as_object_mut()
+            .unwrap()
+            .remove("recovery_for_ciphertext");
+        assert!(status(confirmation, deadline).await.is_err());
+        assert!(load(data_dir)
+            .unwrap()
+            .values()
+            .all(|item| item.listing_candidate.is_none()));
+
+        let failure = crate::library::provider_error_from_for_test(
+            &MintHandoffRecoveryRequired(operation).into(),
+        );
+        assert_eq!(failure["code"], "custody_handoff_recovery_required");
+        assert_eq!(failure["provisioning_id"], request["provisioning_id"]);
+        assert!(failure.get("effect_pending").is_none());
     }
 
     #[tokio::test]
