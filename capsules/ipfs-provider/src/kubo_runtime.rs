@@ -482,8 +482,20 @@ mod tests {
         ));
         assert_eq!(runtime.wire_state(), KuboState::Error);
         assert!(runtime.child_pid().is_none());
+        // Bounded poll tolerates a brief (~1ms) concurrent `Command::spawn`
+        // `fork`-to-`exec` window in parallel tests before `O_CLOEXEC` closes
+        // any transiently duplicated fd; a genuine lock leak still fails.
+        let release_deadline = Instant::now() + Duration::from_millis(500);
+        let mut released = false;
+        while Instant::now() < release_deadline {
+            if flock(&contender, FlockOperation::NonBlockingLockExclusive).is_ok() {
+                released = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(
-            flock(&contender, FlockOperation::NonBlockingLockExclusive).is_ok(),
+            released,
             "startup flock must release once Unreaped child is reaped"
         );
     }

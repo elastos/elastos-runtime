@@ -4582,58 +4582,38 @@ mod tests {
         }
     }
 
-    /// Holds an fcntl write lock on `path` from a forked child, as a running
-    /// Kubo holds `repo.lock`; returns once it is held. Kill the pid when done.
+    /// Holds an fcntl write lock on `path` from a spawned child process (via
+    /// `posix_spawn`/`exec` so no parent `O_CLOEXEC` sockets or flocks are
+    /// inherited), as a running Kubo holds `repo.lock`; returns once it is held.
+    /// Callers kill and `waitpid` the returned pid when done.
+    #[allow(clippy::zombie_processes)]
     fn hold_repo_lock_in_another_process(path: &Path) -> libc::pid_t {
-        use std::os::unix::io::AsRawFd;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .unwrap();
-        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-        lock.l_type = libc::F_WRLCK as _;
-        lock.l_whence = libc::SEEK_SET as _;
-        let mut pipe = [0; 2];
-        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
-        // The child never execs, so it inherits every fd of this
-        // multithreaded test binary, including other tests' startup flocks;
-        // it closes all but its own two before locking. Bound read pre-fork.
-        let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-            0
-        );
-        let max_fd = limit.rlim_cur.min(1 << 16) as libc::c_int;
-        let keep = [file.as_raw_fd(), pipe[1]];
-        // The child makes only async-signal-safe calls.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0);
-        if pid == 0 {
-            unsafe {
-                for fd in 0..max_fd {
-                    if fd != keep[0] && fd != keep[1] {
-                        libc::close(fd);
-                    }
-                }
-                let held = [u8::from(libc::fcntl(keep[0], libc::F_SETLK, &lock) == 0)];
-                libc::write(pipe[1], held.as_ptr().cast(), 1);
-                loop {
-                    libc::pause();
-                }
-            }
-        }
-        let mut held = [0u8];
-        unsafe {
-            libc::close(pipe[1]);
-            assert_eq!(libc::read(pipe[0], held.as_mut_ptr().cast(), 1), 1);
-            libc::close(pipe[0]);
-        }
-        assert_eq!(held, [1], "the child could not lock {}", path.display());
+        use std::io::Read;
+        use std::process::Stdio;
+        let mut child = Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import fcntl, os, signal, sys\n\
+                 fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n\
+                 fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n\
+                 sys.stdout.write('1\\n')\n\
+                 sys.stdout.flush()\n\
+                 signal.pause()\n",
+            )
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn python3 repo.lock holder");
+        let mut stdout = child.stdout.take().unwrap();
+        let mut ready = [0u8; 2];
+        stdout
+            .read_exact(&mut ready)
+            .expect("repo.lock holder did not report lock acquisition");
+        assert_eq!(&ready, b"1\n");
         assert!(!repo_lock_is_free(path.parent().unwrap()));
-        pid
+        child.id() as libc::pid_t
     }
 
     /// Kubo runs offline, so a CID this repo lacks fails on its one local
@@ -8164,13 +8144,24 @@ mod tests {
             !public_coord_path(root.path()).exists(),
             "coord must be removed after /api/v0/id failure"
         );
+        #[cfg(unix)]
+        fn wait_flock_exclusive(file: &fs::File) -> bool {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                if try_flock_exclusive(file) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            try_flock_exclusive(file)
+        }
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(root.path().join(PUBLIC_LOCK_FILE))
             .unwrap();
         assert!(
-            try_flock_exclusive(&lock),
+            wait_flock_exclusive(&lock),
             "startup lock must be released after /api/v0/id failure"
         );
         if let Ok(pid_str) = fs::read_to_string(repo.with_extension("pid")) {
@@ -8220,6 +8211,10 @@ mod tests {
             .write(true)
             .open(root.path().join(PUBLIC_LOCK_FILE))
             .unwrap();
+        let release_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < release_deadline && !try_flock_exclusive(&lock) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(
             try_flock_exclusive(&lock),
             "startup lock must be released once unhealthy public child is reaped"

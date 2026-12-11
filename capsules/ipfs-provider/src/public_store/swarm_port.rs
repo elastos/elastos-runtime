@@ -161,15 +161,16 @@ mod tests {
     fn select_public_swarm_port_skips_excluded_ports_deterministically() {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("ipfs-public");
-        // Pick a non-ephemeral port outside OS dynamic ranges (Linux 32768..=60999,
-        // macOS 49152..=65535) and outside 4100..4900 so parallel tests binding `:0`
-        // cannot reclaim it between the probe and `select_public_swarm_port`.
-        let preferred = (24100u16..24900)
-            .find(|&port| swarm_port_free(port).is_ok())
-            .expect("free non-ephemeral preferred port");
-
-        let (first, first_busy) = select_public_swarm_port(preferred, &repo).unwrap();
-        assert!(!first_busy);
+        // Call `select_public_swarm_port` directly on a fresh non-ephemeral port
+        // (outside Linux 32768..=60999, macOS 49152..=65535, and 4100..4900) so we
+        // never probe the same port twice back-to-back while concurrent tests
+        // spawn child processes on macOS (which lacks atomic `SOCK_CLOEXEC`).
+        let (preferred, first) = (24100u16..24900)
+            .find_map(|port| {
+                let (selected, busy) = select_public_swarm_port(port, &repo).ok()?;
+                (!busy).then_some((port, selected))
+            })
+            .expect("select_public_swarm_port should pick a free non-ephemeral preferred port");
         assert_eq!(first, preferred);
 
         let mut excluded = BTreeSet::new();
