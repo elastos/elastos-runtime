@@ -88,13 +88,13 @@ pub(super) async fn public_ipfs_store_view(
         None => public_ipfs_store::PublicStoreStatus::DOWN,
     };
     PublicIpfsStoreView {
-        liveness: liveness_name(status.liveness),
-        ready: status.ready,
-        peers: status.peers,
-        swarm_port: status.swarm_port,
-        preferred_swarm_port: status.preferred_swarm_port,
-        preferred_port_busy: status.preferred_port_busy,
-        detail: status.detail,
+        liveness: liveness_name(status.liveness()),
+        ready: status.is_ready(),
+        peers: status.peers(),
+        swarm_port: status.swarm_port(),
+        preferred_swarm_port: status.preferred_swarm_port(),
+        preferred_port_busy: status.preferred_port_busy(),
+        detail: status.detail(),
     }
 }
 
@@ -314,8 +314,8 @@ fn public_metadata_card_state(state: &GatewayState) -> PublicMetadataCardState {
         .as_ref()
         .and_then(PublicIpfsStore::last_known)
         .map(|status| PublicMetadataStoreReading {
-            running: status.liveness == StoreLiveness::Running,
-            ready: status.ready,
+            running: status.liveness() == StoreLiveness::Running,
+            ready: status.is_ready(),
         });
     let with = |card, since| PublicMetadataCardState { card, store, since };
     match consent::read_withdrawal_marker(data_dir) {

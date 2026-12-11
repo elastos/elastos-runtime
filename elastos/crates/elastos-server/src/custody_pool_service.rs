@@ -859,6 +859,35 @@ where
         self
     }
 
+    /// Spawns a periodic background sweep for abandoned and expired sessions.
+    /// Holds only a `Weak` reference so the task exits when the provider is dropped.
+    pub(crate) fn spawn_background_sweep(
+        provider: &Arc<Self>,
+        period: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        P: 'static,
+        D: 'static,
+        C: 'static,
+        A: 'static,
+    {
+        let weak = Arc::downgrade(provider);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip the immediate initial tick.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(live) = weak.upgrade() else {
+                    break;
+                };
+                let now = (live.clock)();
+                live.server.sweep_stale(now).await;
+            }
+        })
+    }
+
     async fn refresh_readiness(&self) {
         if let Some(registry) = self.registry.as_ref().and_then(Weak::upgrade) {
             let ready = registry
@@ -1049,17 +1078,24 @@ pub(crate) async fn register_custody_pool_service(
         },
     )
     .with_node_budget(CUSTODY_NODE_SETTINGS.pool_sessions_per_node);
-    let provider: Arc<dyn Provider> = Arc::new(CustodyPoolServiceProvider::new(
+    let typed_provider = Arc::new(CustodyPoolServiceProvider::new(
         server,
         data_dir.to_path_buf(),
         decrypt_ready,
         Some(weak),
     ));
+    let provider: Arc<dyn Provider> = typed_provider.clone();
     match registry
         .register_runtime_provider_target(TARGET_CUSTODY_POOL, provider)
         .await
     {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            std::mem::drop(CustodyPoolServiceProvider::spawn_background_sweep(
+                &typed_provider,
+                std::time::Duration::from_secs(10),
+            ));
+            Ok(())
+        }
         Err(_)
             if registry
                 .has_ready_runtime_provider_target(TARGET_CUSTODY_POOL)

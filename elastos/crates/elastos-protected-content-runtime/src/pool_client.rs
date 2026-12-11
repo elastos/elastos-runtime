@@ -534,9 +534,17 @@ impl<T: PoolSessionTransport> PoolSessionClient<T> {
         server: &PoolMemberV2,
         session_id: PoolSessionIdV1,
     ) -> Result<(), PoolTransportError> {
+        self.close_route(server.route(), session_id).await
+    }
+
+    pub async fn close_route(
+        &self,
+        route: &PoolMemberRouteV2,
+        session_id: PoolSessionIdV1,
+    ) -> Result<(), PoolTransportError> {
         self.transport
             .call(
-                server.route(),
+                route,
                 POOL_OP_SESSION_CLOSE,
                 PoolCallClass::Control,
                 json!({ "session_id_hex": hex::encode(session_id) }),
