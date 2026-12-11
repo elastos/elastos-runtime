@@ -970,10 +970,23 @@ pub(crate) fn runtime_custody_creator_progress_with_public_metadata(
     creator_progress(mint, Some(stage), false)
 }
 
+/// When a creator's listing is expected to complete: the expected finality
+/// lag after its finality watch was recorded (the wallet transaction), or
+/// after `now` when no watch is readable or it names a later time. A lag
+/// longer than usual reads as "any moment now", never a time gone by.
+pub(crate) fn creator_finality_ready_at(watch_recorded_at: Option<u64>, now: u64) -> u64 {
+    watch_recorded_at
+        .unwrap_or(now)
+        .min(now)
+        .saturating_add(RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS)
+        .max(now.saturating_add(60))
+}
+
 pub(crate) fn creator_listing_awaiting_seal_finality(
     mint: &PersistedRuntimeMint,
+    ready_at: u64,
 ) -> RuntimeCustodyEffectPending {
-    RuntimeCustodyEffectPending::awaiting_chain_settlement().with_progress(creator_progress(
+    RuntimeCustodyEffectPending::awaiting_finality(ready_at).with_progress(creator_progress(
         mint,
         Some(RuntimeCustodyPublicMetadataStage::Done),
         true,
@@ -1101,6 +1114,10 @@ pub(crate) struct RuntimeCustodyEffectPending {
     /// thing arriving, and a second transport for progress would be a second
     /// thing to keep in step with it.
     progress: Option<Value>,
+    /// Set when the transaction is confirmed and the wait is for chain
+    /// finality: the expected completion time (unix seconds), an estimate
+    /// only, so an app can say roughly when instead of "something is wrong".
+    finality_ready_at: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1128,6 +1145,7 @@ impl RuntimeCustodyEffectPending {
                 connector_id: connector_id.map(ToString::to_string),
             }),
             progress: None,
+            finality_ready_at: None,
         }
     }
 
@@ -1137,6 +1155,18 @@ impl RuntimeCustodyEffectPending {
             reason: RuntimeCustodyEffectPendingReason::ChainSettlement,
             signer: None,
             progress: None,
+            finality_ready_at: None,
+        }
+    }
+
+    /// Confirmed already; waiting for chain finality, expected near
+    /// `ready_at` (unix seconds). Never needs a person.
+    pub(crate) const fn awaiting_finality(ready_at: u64) -> Self {
+        Self {
+            reason: RuntimeCustodyEffectPendingReason::ChainSettlement,
+            signer: None,
+            progress: None,
+            finality_ready_at: Some(ready_at),
         }
     }
 
@@ -1176,6 +1206,10 @@ impl RuntimeCustodyEffectPending {
         if let Some(progress) = self.progress.as_ref() {
             answer["progress"] = progress.clone();
         }
+        if let Some(ready_at) = self.finality_ready_at {
+            answer["wait"] = Value::from("finality");
+            answer["ready_at"] = Value::from(ready_at);
+        }
         answer
     }
 
@@ -1193,6 +1227,15 @@ impl RuntimeCustodyEffectPending {
 impl std::fmt::Display for RuntimeCustodyEffectPending {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.reason {
+            RuntimeCustodyEffectPendingReason::ChainSettlement
+                if self.finality_ready_at.is_some() =>
+            {
+                write!(
+                    formatter,
+                    "The transaction is confirmed and the network is finalizing it (usually about \
+                     15 minutes); the listing completes on its own"
+                )
+            }
             RuntimeCustodyEffectPendingReason::ChainSettlement => write!(
                 formatter,
                 "The transaction is approved and waiting for the network to confirm it; nothing \
@@ -1845,6 +1888,8 @@ pub fn load_runtime_media_provider_bridge_config(
             "max_source_fps": raw.max_source_fps,
             "max_segment_count": raw.max_segment_count,
             "max_total_output_bytes": raw.max_total_output_bytes,
+            "tool_check_timeout_ms": super::MEDIA_TOOL_CHECK_TIMEOUT_MS,
+            "tool_check_max_output_bytes": super::MEDIA_TOOL_CHECK_MAX_OUTPUT_BYTES,
         }),
         ..Default::default()
     }))
@@ -1866,6 +1911,17 @@ pub(crate) enum MediaToolsTrust {
     /// A differing private import is replaced, but only with bytes that hash to
     /// the signed release's digests.
     SignedRelease(SignedMediaToolDigests),
+}
+
+/// Refuse a private tool copy that does not start, naming the library its
+/// loader could not find when it said which one. A tool linked to a package
+/// manager's libraries is accepted while they are installed; one that stops
+/// starting after an upgrade is refused at the next import.
+fn require_media_tool_starts(path: &Path, name: &str) -> anyhow::Result<()> {
+    match super::media_tool_start::media_tool_start_refusal(path, name) {
+        Some(reason) => Err(invalid_media_provider_config(reason)),
+        None => Ok(()),
+    }
 }
 
 /// Whether a private import exists and either tool differs from the supplied pair.
@@ -1902,6 +1958,11 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
             if runtime_media_tool_matches(&mut ffmpeg, &tools.join("ffmpeg"), "ffmpeg")?
                 && runtime_media_tool_matches(&mut ffprobe, &tools.join("ffprobe"), "ffprobe")?
             {
+                // The same bytes may stop starting when a library they load
+                // is upgraded away, so the private pair is run again.
+                for name in ["ffmpeg", "ffprobe"] {
+                    require_media_tool_starts(&tools.join(name), name)?;
+                }
                 return Ok(());
             }
             let MediaToolsTrust::SignedRelease(digests) = trust else {
@@ -1976,6 +2037,8 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
             if ffprobe_import.created {
                 created_tools.push(ffprobe_import.path.clone());
             }
+            require_media_tool_starts(&ffmpeg_import.path, "ffmpeg")?;
+            require_media_tool_starts(&ffprobe_import.path, "ffprobe")?;
             let config = RuntimeMediaProviderConfigFile {
                 schema: MEDIA_PROVIDER_CONFIG_SCHEMA_V1.to_string(),
                 ffmpeg_path: media_path_string(&ffmpeg_import.path, "ffmpeg")?,
@@ -2349,6 +2412,7 @@ fn replace_runtime_media_pair(
             let destination = tools_root.join(name);
             validate_runtime_media_import(&destination, tools_root, name)?;
             if runtime_media_file_sha256(&destination, name)? == *expected {
+                require_media_tool_starts(&destination, name)?;
                 continue;
             }
             let temp_path = stage_runtime_media_tool(tools_root, name, source)?;
@@ -2358,6 +2422,9 @@ fn replace_runtime_media_pair(
                     "{name} does not match the signed release media tools"
                 )));
             }
+            // Run from the tools root it will be published in, before the
+            // rename, so a copy that cannot start publishes nothing.
+            require_media_tool_starts(&temp_path, name)?;
         }
         Ok(())
     })();
@@ -3981,8 +4048,65 @@ pub(super) enum RuntimeLibraryMediaPreparation {
 }
 
 pub(super) enum RuntimeMediaProviderPrepareError {
-    Settled,
+    /// The provider settled the operation as failed, with its reason when it
+    /// gave a known one.
+    Settled(Option<RuntimeMediaPreparationFailure>),
     Unknown,
+}
+
+/// Why the media provider could not prepare a source: the fixed reason codes
+/// it reports. Each has a plain sentence for the creator; tool output and
+/// local paths never reach it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeMediaPreparationFailure {
+    ToolsUnavailable,
+    ProbeFailed,
+    TranscodeFailed,
+    Stalled,
+    PartTooLarge,
+}
+
+impl RuntimeMediaPreparationFailure {
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "tools_unavailable" => Some(Self::ToolsUnavailable),
+            "probe_failed" => Some(Self::ProbeFailed),
+            "transcode_failed" => Some(Self::TranscodeFailed),
+            "stalled" => Some(Self::Stalled),
+            "part_too_large" => Some(Self::PartTooLarge),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ToolsUnavailable => "tools_unavailable",
+            Self::ProbeFailed => "probe_failed",
+            Self::TranscodeFailed => "transcode_failed",
+            Self::Stalled => "stalled",
+            Self::PartTooLarge => "part_too_large",
+        }
+    }
+
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::ToolsUnavailable => {
+                "This Home's media tools are not working, so it cannot prepare video or audio. The Home's operator needs to reinstall them."
+            }
+            Self::ProbeFailed => {
+                "This Home could not read this file as video or audio. Check that the file plays."
+            }
+            Self::TranscodeFailed => {
+                "This Home could not convert this file for streaming. Check that the file plays to the end."
+            }
+            Self::Stalled => {
+                "Converting this file stopped making progress, so this Home ended it."
+            }
+            Self::PartTooLarge => {
+                "A converted part of this file is over the 2 MiB part limit, so this Home cannot protect it."
+            }
+        }
+    }
 }
 
 pub(super) fn runtime_media_staging_root(data_dir: &Path) -> PathBuf {
@@ -4211,9 +4335,10 @@ pub(super) async fn invoke_runtime_media_provider_prepare(
         Some("ok") => response
             .get("data")
             .cloned()
-            .ok_or(RuntimeMediaProviderPrepareError::Settled)
+            .ok_or(RuntimeMediaProviderPrepareError::Settled(None))
             .and_then(|data| {
-                serde_json::from_value(data).map_err(|_| RuntimeMediaProviderPrepareError::Settled)
+                serde_json::from_value(data)
+                    .map_err(|_| RuntimeMediaProviderPrepareError::Settled(None))
             }),
         Some("error")
             if response
@@ -4222,7 +4347,17 @@ pub(super) async fn invoke_runtime_media_provider_prepare(
                 .and_then(Value::as_bool)
                 == Some(true) =>
         {
-            Err(RuntimeMediaProviderPrepareError::Settled)
+            let reason = response
+                .get("data")
+                .and_then(|data| data.get("reason"))
+                .and_then(Value::as_str);
+            tracing::debug!(
+                reason = reason.unwrap_or("none"),
+                "media provider settled the preparation as failed"
+            );
+            Err(RuntimeMediaProviderPrepareError::Settled(
+                reason.and_then(RuntimeMediaPreparationFailure::from_code),
+            ))
         }
         _ => Err(RuntimeMediaProviderPrepareError::Unknown),
     }

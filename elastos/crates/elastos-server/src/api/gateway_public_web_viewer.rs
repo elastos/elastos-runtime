@@ -38,10 +38,31 @@ use serde_json::json;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+pub use super::gateway_public_web_viewer_item::{
+    ViewerChainAsset, ViewerContentDescription, ViewerItemRef, ViewerRendition,
+};
+
+#[path = "gateway_public_web_viewer_error.rs"]
+mod error;
+#[path = "gateway_public_web_viewer_siwe.rs"]
+mod siwe;
+
+pub use error::PublicWebViewerError;
+pub(crate) use error::{backend_failure, backend_step};
+use siwe::*;
+
 type HmacSha256 = Hmac<Sha256>;
 
 const MAX_NONCE_TTL_SECS: u64 = 600;
-const MAX_SESSION_TTL_SECS: u64 = 300;
+/// A custody session lasts at most one viewing session.
+const MAX_SESSION_TTL_SECS: u64 = elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS;
+/// Login sessions (`session.v1`) outlive a custody session: they only let
+/// the wallet prepare, and every open still needs the wallet's own rights
+/// signature. Twice a viewing session means the login is still valid when a
+/// session ends, so continuing asks for one signature, not two.
+const MAX_LOGIN_SESSION_TTL_SECS: u64 =
+    2 * elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS;
+const _: () = assert!(MAX_LOGIN_SESSION_TTL_SECS >= MAX_SESSION_TTL_SECS);
 const MAX_PENDING_NONCES: usize = 4096;
 const MAX_MESSAGE_BYTES: usize = 4096;
 const MAX_TOKEN_BYTES: usize = 4096;
@@ -62,7 +83,9 @@ pub struct PublicWebViewerConfig {
     pub expected_chain_id: u64,
     pub nonce_ttl_secs: u64,
     pub max_pending_nonces: usize,
+    pub per_ip_max_pending_nonces: usize,
     pub session_ttl_secs: u64,
+    pub login_session_ttl_secs: u64,
     pub global_max_concurrent_streams: usize,
     pub per_ip_max_concurrent_streams: usize,
     pub per_wallet_max_concurrent_streams: usize,
@@ -81,7 +104,9 @@ impl Default for PublicWebViewerConfig {
             expected_chain_id: 8453,
             nonce_ttl_secs: 300,
             max_pending_nonces: 4096,
-            session_ttl_secs: 300,
+            per_ip_max_pending_nonces: 8,
+            session_ttl_secs: MAX_SESSION_TTL_SECS,
+            login_session_ttl_secs: MAX_LOGIN_SESSION_TTL_SECS,
             global_max_concurrent_streams: 64,
             per_ip_max_concurrent_streams: 8,
             per_wallet_max_concurrent_streams: 4,
@@ -132,9 +157,19 @@ impl PublicWebViewerConfig {
                 "pending nonce cap is outside the safe range",
             ));
         }
+        if !(1..=MAX_PENDING_NONCES).contains(&self.per_ip_max_pending_nonces) {
+            return Err(PublicWebViewerError::InvalidConfig(
+                "per-IP pending nonce cap is outside the safe range",
+            ));
+        }
         if !(1..=MAX_SESSION_TTL_SECS).contains(&self.session_ttl_secs) {
             return Err(PublicWebViewerError::InvalidConfig(
                 "session TTL is outside the safe range",
+            ));
+        }
+        if !(1..=MAX_LOGIN_SESSION_TTL_SECS).contains(&self.login_session_ttl_secs) {
+            return Err(PublicWebViewerError::InvalidConfig(
+                "login session TTL is outside the safe range",
             ));
         }
         if self.expected_chain_id == 0
@@ -245,6 +280,34 @@ pub struct CustodyOpenResult {
     pub expires_at: u64,
     pub content_kind: String,
     pub part_count: u32,
+    /// The pool session's read-ahead window, from the descriptor the open
+    /// verified; the pool enforces it, the viewer paces by it.
+    pub read_ahead_segments: u16,
+    pub content: ViewerContentDescription,
+}
+
+/// Capacity for prepared-but-unopened custody viewers: overall and per wallet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingLimits {
+    pub total: usize,
+    pub per_wallet: usize,
+}
+
+/// The wallet, and optional mint, a verified viewer session is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustodySessionScope<'a> {
+    pub wallet: &'a str,
+    pub mint_id: Option<&'a str>,
+}
+
+impl CustodySessionScope<'_> {
+    /// True when this session may act for `wallet` on `mint_id`.
+    pub fn covers(&self, wallet: &str, mint_id: &str) -> bool {
+        self.wallet == wallet
+            && self
+                .mint_id
+                .is_none_or(|scoped| scoped.eq_ignore_ascii_case(mint_id))
+    }
 }
 
 #[async_trait::async_trait]
@@ -265,6 +328,16 @@ pub trait PublicWebViewerBackend: Send + Sync {
         range_or_part: MediaRequest,
     ) -> Result<StagedChunk, PublicWebViewerError>;
 
+    /// The custody mint this gateway holds a listing for at a chain asset.
+    async fn resolve_custody_mint(
+        &self,
+        _asset: &ViewerChainAsset,
+        _expected_chain_id: u64,
+        _now: u64,
+    ) -> Result<String, PublicWebViewerError> {
+        Err(PublicWebViewerError::NotFound)
+    }
+
     async fn prepare_custody_viewer(
         &self,
         _wallet: &str,
@@ -272,15 +345,20 @@ pub trait PublicWebViewerBackend: Send + Sync {
         _now: u64,
         _session_ttl_secs: u64,
         _expected_chain_id: u64,
-        _max_pending: usize,
+        _limits: PendingLimits,
     ) -> Result<CustodyPrepareResult, PublicWebViewerError> {
         Err(PublicWebViewerError::Backend)
     }
 
+    /// `session` is the verified viewer session the caller presented. An
+    /// implementation refuses a pending prepare that belongs to another
+    /// wallet, or to another mint when the session is mint-scoped, before
+    /// it releases anything.
     async fn open_custody_viewer(
         &self,
         _prepare_id: &str,
         _signature: &str,
+        _session: CustodySessionScope<'_>,
         _now: u64,
     ) -> Result<CustodyOpenResult, PublicWebViewerError> {
         Err(PublicWebViewerError::Backend)
@@ -308,75 +386,10 @@ pub trait PublicWebViewerBackend: Send + Sync {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PublicWebViewerError {
-    InvalidConfig(&'static str),
-    BadRequest(&'static str),
-    Unauthorized,
-    Forbidden,
-    NotFound,
-    TooManyRequests,
-    Capacity,
-    RangeNotSatisfiable(u64),
-    Backend,
-}
-
-impl fmt::Display for PublicWebViewerError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidConfig(message) | Self::BadRequest(message) => {
-                formatter.write_str(message)
-            }
-            Self::Unauthorized => formatter.write_str("authentication required"),
-            Self::Forbidden => formatter.write_str("access denied"),
-            Self::NotFound => formatter.write_str("not found"),
-            Self::TooManyRequests => formatter.write_str("request rate exceeded"),
-            Self::Capacity => formatter.write_str("viewer capacity reached"),
-            Self::RangeNotSatisfiable(_) => formatter.write_str("requested range is unavailable"),
-            Self::Backend => formatter.write_str("viewer backend unavailable"),
-        }
-    }
-}
-
-impl std::error::Error for PublicWebViewerError {}
-
-impl PublicWebViewerError {
-    fn response(&self) -> Response {
-        let (status, message) = match self {
-            Self::InvalidConfig(_) | Self::BadRequest(_) => {
-                (StatusCode::BAD_REQUEST, self.to_string())
-            }
-            Self::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
-            Self::Forbidden => (StatusCode::FORBIDDEN, self.to_string()),
-            Self::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
-            Self::TooManyRequests | Self::Capacity => {
-                (StatusCode::TOO_MANY_REQUESTS, self.to_string())
-            }
-            Self::RangeNotSatisfiable(_) => (StatusCode::RANGE_NOT_SATISFIABLE, self.to_string()),
-            Self::Backend => (
-                StatusCode::BAD_GATEWAY,
-                "viewer backend unavailable".to_string(),
-            ),
-        };
-        let mut response = (status, Json(json!({ "error": message }))).into_response();
-        if matches!(self, Self::Unauthorized) {
-            response.headers_mut().insert(
-                WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer realm=\"public-viewer\""),
-            );
-        }
-        if let Self::RangeNotSatisfiable(total) = self {
-            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
-                response.headers_mut().insert(CONTENT_RANGE, value);
-            }
-        }
-        response
-    }
-}
-
 struct SessionKey(Zeroizing<[u8; 32]>);
 
 struct PendingNonce {
+    ip: IpAddr,
     wallet: String,
     mint_id: Option<String>,
     origin: String,
@@ -389,6 +402,15 @@ struct PendingNonce {
 struct NonceStore {
     entries: HashMap<String, PendingNonce>,
     order: VecDeque<String>,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl NonceStore {
+    fn remove(&mut self, nonce: &str) -> Option<PendingNonce> {
+        let pending = self.entries.remove(nonce)?;
+        decrement_count(&mut self.per_ip, &pending.ip);
+        Some(pending)
+    }
 }
 
 #[derive(Default)]
@@ -396,6 +418,42 @@ struct RateStore {
     minute: u64,
     ips: HashMap<IpAddr, u32>,
     wallets: HashMap<String, u32>,
+    /// SIWE challenge/verify budget, kept apart from the playback budgets so
+    /// unauthenticated login traffic cannot spend them.
+    preauth_ips: HashMap<IpAddr, u32>,
+    /// `/custody/close` allowance, kept apart from every playback budget so
+    /// releasing a session is never refused because playback is saturated.
+    close_ips: HashMap<IpAddr, u32>,
+    close_wallets: HashMap<String, u32>,
+}
+
+impl RateStore {
+    fn roll(&mut self, minute: u64) {
+        if self.minute != minute {
+            self.minute = minute;
+            self.ips.clear();
+            self.wallets.clear();
+            self.preauth_ips.clear();
+            self.close_ips.clear();
+            self.close_wallets.clear();
+        }
+    }
+}
+
+/// One per-minute counter: refuses at `limit`, and refuses a new key once
+/// `max_keys` distinct keys are tracked this minute.
+fn charge_minute<Key: Eq + std::hash::Hash + Clone>(
+    counts: &mut HashMap<Key, u32>,
+    key: &Key,
+    limit: u32,
+    max_keys: usize,
+) -> Result<(), PublicWebViewerError> {
+    let count = counts.get(key).copied().unwrap_or(0);
+    if count >= limit || (!counts.contains_key(key) && counts.len() >= max_keys) {
+        return Err(PublicWebViewerError::TooManyRequests);
+    }
+    counts.insert(key.clone(), count + 1);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -449,15 +507,8 @@ impl ViewerState {
 
     fn check_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
         let minute = self.now() / 60;
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
-        if rates.minute != minute {
-            rates.minute = minute;
-            rates.ips.clear();
-            rates.wallets.clear();
-        }
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
+        rates.roll(minute);
         let ip_count = rates.ips.get(&ip).copied().unwrap_or(0);
         if ip_count >= self.config.per_ip_requests_per_min {
             return Err(PublicWebViewerError::TooManyRequests);
@@ -469,17 +520,47 @@ impl ViewerState {
         Ok(())
     }
 
+    fn check_preauth_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
+        let minute = self.now() / 60;
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
+        rates.roll(minute);
+        let ip_count = rates.preauth_ips.get(&ip).copied().unwrap_or(0);
+        if ip_count >= self.config.per_ip_requests_per_min
+            || (!rates.preauth_ips.contains_key(&ip)
+                && rates.preauth_ips.len() >= self.config.max_pending_nonces)
+        {
+            return Err(PublicWebViewerError::TooManyRequests);
+        }
+        rates.preauth_ips.insert(ip, ip_count + 1);
+        Ok(())
+    }
+
+    fn check_close_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
+        rates.roll(self.now() / 60);
+        charge_minute(
+            &mut rates.close_ips,
+            &ip,
+            self.config.per_ip_requests_per_min,
+            self.config.max_pending_nonces,
+        )
+    }
+
+    fn check_close_wallet_rate(&self, wallet: &str) -> Result<(), PublicWebViewerError> {
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
+        rates.roll(self.now() / 60);
+        charge_minute(
+            &mut rates.close_wallets,
+            &wallet.to_string(),
+            self.config.per_wallet_requests_per_min,
+            self.config.max_pending_nonces,
+        )
+    }
+
     fn check_wallet_rate(&self, wallet: &str) -> Result<(), PublicWebViewerError> {
         let minute = self.now() / 60;
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
-        if rates.minute != minute {
-            rates.minute = minute;
-            rates.ips.clear();
-            rates.wallets.clear();
-        }
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
+        rates.roll(minute);
         let wallet_count = rates.wallets.get(wallet).copied().unwrap_or(0);
         if wallet_count >= self.config.per_wallet_requests_per_min {
             return Err(PublicWebViewerError::TooManyRequests);
@@ -501,7 +582,7 @@ impl ViewerState {
         let mut active = self
             .concurrent
             .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("stream limiter"))?;
         let ip_count = active.ips.get(&ip).copied().unwrap_or(0);
         let wallet_count = active.wallets.get(wallet).copied().unwrap_or(0);
         if active.global >= self.config.global_max_concurrent_streams
@@ -547,6 +628,7 @@ impl ViewerState {
 
     fn issue_nonce(
         &self,
+        ip: IpAddr,
         wallet: String,
         mint_id: Option<String>,
         origin: String,
@@ -554,7 +636,7 @@ impl ViewerState {
         let issued_at = self.now();
         let expires_at = issued_at
             .checked_add(self.config.nonce_ttl_secs)
-            .ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("sign-in nonce expiry", &"overflow"))?;
         let mut random = [0u8; 32];
         OsRng.fill_bytes(&mut random);
         let nonce = hex::encode(random);
@@ -570,7 +652,7 @@ impl ViewerState {
         let mut nonces = self
             .nonces
             .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("sign-in nonce store"))?;
         while let Some(oldest) = nonces.order.front() {
             let expired = nonces
                 .entries
@@ -580,18 +662,26 @@ impl ViewerState {
                 break;
             }
             let oldest = nonces.order.pop_front().expect("front exists");
-            nonces.entries.remove(&oldest);
+            nonces.remove(&oldest);
         }
-        while nonces.entries.len() >= self.config.max_pending_nonces {
-            let Some(oldest) = nonces.order.pop_front() else {
-                return Err(PublicWebViewerError::Capacity);
-            };
-            nonces.entries.remove(&oldest);
+        // Live challenges are never evicted: a full store or a caller at its
+        // own cap is refused instead, so one caller cannot push out others.
+        let per_ip_cap = self
+            .config
+            .per_ip_max_pending_nonces
+            .min(self.config.max_pending_nonces);
+        if nonces.per_ip.get(&ip).copied().unwrap_or(0) >= per_ip_cap {
+            return Err(PublicWebViewerError::TooManyRequests);
+        }
+        if nonces.entries.len() >= self.config.max_pending_nonces {
+            return Err(PublicWebViewerError::Capacity);
         }
         nonces.order.push_back(nonce.clone());
+        *nonces.per_ip.entry(ip).or_insert(0) += 1;
         nonces.entries.insert(
             nonce.clone(),
             PendingNonce {
+                ip,
                 wallet,
                 mint_id,
                 origin,
@@ -604,6 +694,7 @@ impl ViewerState {
             message,
             nonce,
             expires_at,
+            server_time: issued_at,
         })
     }
 
@@ -611,9 +702,8 @@ impl ViewerState {
         let mut nonces = self
             .nonces
             .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("sign-in nonce store"))?;
         let pending = nonces
-            .entries
             .remove(nonce)
             .ok_or(PublicWebViewerError::Unauthorized)?;
         nonces.order.retain(|candidate| candidate != nonce);
@@ -632,7 +722,7 @@ impl ViewerState {
             mint_id: mint_id.map(str::to_string),
             viewer_handle: None,
             issued_at,
-            expires_at: issued_at + self.config.session_ttl_secs,
+            expires_at: issued_at + self.config.login_session_ttl_secs,
             key_epoch: self.key_epoch,
         };
         self.sign_token_claims(&claims)
@@ -649,7 +739,10 @@ impl ViewerState {
             || validate_custody_mint_id(&opened.mint_id).is_err()
             || !valid_custody_handle(&opened.viewer_handle)
         {
-            return Err(PublicWebViewerError::Backend);
+            return Err(backend_failure(
+                "custody token",
+                &"the opened session is malformed",
+            ));
         }
         let claims = SessionClaims {
             schema: "elastos.public-web-viewer.custody-session.v1".to_string(),
@@ -664,9 +757,9 @@ impl ViewerState {
     }
 
     fn sign_token_claims(&self, claims: &SessionClaims) -> Result<String, PublicWebViewerError> {
-        let payload = serde_json::to_vec(&claims).map_err(|_| PublicWebViewerError::Backend)?;
+        let payload = serde_json::to_vec(&claims).map_err(backend_step("session token"))?;
         let mut mac = <HmacSha256 as Mac>::new_from_slice(self.key.0.as_ref())
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("session token"))?;
         mac.update(&payload);
         let tag = mac.finalize().into_bytes();
         Ok(format!(
@@ -693,7 +786,7 @@ impl ViewerState {
             .decode(tag)
             .map_err(|_| PublicWebViewerError::Unauthorized)?;
         let mut mac = <HmacSha256 as Mac>::new_from_slice(self.key.0.as_ref())
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("session token"))?;
         mac.update(&payload);
         mac.verify_slice(&tag)
             .map_err(|_| PublicWebViewerError::Unauthorized)?;
@@ -712,7 +805,12 @@ impl ViewerState {
             || claims.key_epoch != self.key_epoch
             || claims.issued_at > now.saturating_add(30)
             || claims.expires_at <= now
-            || claims.expires_at.saturating_sub(claims.issued_at) > self.config.session_ttl_secs
+            || claims.expires_at.saturating_sub(claims.issued_at)
+                > if legacy {
+                    self.config.login_session_ttl_secs
+                } else {
+                    self.config.session_ttl_secs
+                }
             || normalize_wallet(&claims.wallet).as_deref() != Ok(claims.wallet.as_str())
             || claims
                 .mint_id
@@ -722,6 +820,28 @@ impl ViewerState {
             return Err(PublicWebViewerError::Unauthorized);
         }
         Ok(claims)
+    }
+}
+
+impl ViewerState {
+    /// The viewer session (`session.v1`) presented as the bearer. Custody
+    /// tokens are not sessions and are refused.
+    fn session_claims(&self, headers: &HeaderMap) -> Result<SessionClaims, PublicWebViewerError> {
+        let claims = self.verify_token(bearer_token(headers)?)?;
+        if claims.schema != "elastos.public-web-viewer.session.v1" || claims.viewer_handle.is_some()
+        {
+            return Err(PublicWebViewerError::Unauthorized);
+        }
+        Ok(claims)
+    }
+}
+
+impl SessionClaims {
+    fn custody_scope(&self) -> CustodySessionScope<'_> {
+        CustodySessionScope {
+            wallet: &self.wallet,
+            mint_id: self.mint_id.as_deref(),
+        }
     }
 }
 
@@ -761,7 +881,7 @@ impl StagingGuard {
         let released = self
             .bytes
             .checked_sub(actual_bytes)
-            .ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("byte budget", &"underflow"))?;
         self.state
             .staged_bytes
             .fetch_sub(released, Ordering::AcqRel);
@@ -805,6 +925,7 @@ struct ChallengeResponse {
     message: String,
     nonce: String,
     expires_at: u64,
+    server_time: u64,
 }
 
 #[derive(Deserialize)]
@@ -820,13 +941,21 @@ struct VerifyRequest {
 struct VerifyResponse {
     token: String,
     expires_at: u64,
+    server_time: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CustodyPrepareRequest {
     wallet: String,
-    mint_id: String,
+    #[serde(default)]
+    mint_id: Option<String>,
+    #[serde(default)]
+    ledger: Option<String>,
+    #[serde(default)]
+    token_id: Option<String>,
+    #[serde(default)]
+    metadata_uri: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -834,6 +963,8 @@ struct CustodyPrepareResponse {
     prepare_id: String,
     signing_message: String,
     expires_at: u64,
+    mint_id: String,
+    server_time: u64,
 }
 
 #[derive(Deserialize)]
@@ -847,8 +978,15 @@ struct CustodyOpenRequest {
 struct CustodyOpenResponse {
     token: String,
     expires_at: u64,
+    server_time: u64,
+    mint_id: String,
     content_kind: String,
     part_count: u32,
+    mime_type: String,
+    codecs: Option<String>,
+    total_bytes: Option<u64>,
+    renditions: Vec<ViewerRendition>,
+    read_ahead_segments: u16,
 }
 
 #[derive(Default, Deserialize)]
@@ -869,17 +1007,6 @@ struct SessionClaims {
     issued_at: u64,
     expires_at: u64,
     key_epoch: u64,
-}
-
-struct ParsedSiwe<'a> {
-    domain: &'a str,
-    wallet: String,
-    uri: &'a str,
-    chain_id: u64,
-    nonce: &'a str,
-    issued_at: u64,
-    expires_at: u64,
-    mint_id: Option<&'a str>,
 }
 
 pub(crate) fn router(
@@ -1032,6 +1159,7 @@ async fn health(
         .unwrap_or_default();
     Json(json!({
         "enabled": true,
+        "server_time": state.now(),
         "capacity": {
             "active_streams": active,
             "active_ip_buckets": active_ips,
@@ -1057,9 +1185,8 @@ async fn challenge(
         if let Some(mint_id) = input.mint_id.as_deref() {
             validate_mint_id(mint_id)?;
         }
-        state.check_ip_rate(ip)?;
-        state.check_wallet_rate(&wallet)?;
-        state.issue_nonce(wallet, input.mint_id, origin)
+        state.check_preauth_ip_rate(ip)?;
+        state.issue_nonce(ip, wallet, input.mint_id, origin)
     })();
     match result {
         Ok(response) => Json(response).into_response(),
@@ -1089,8 +1216,7 @@ async fn verify_inner(
     let origin = required_origin(&state.config, headers)?;
     let ip = client_ip(&state.config, peer, headers)?;
     let parsed = parse_siwe(&input.message)?;
-    state.check_ip_rate(ip)?;
-    state.check_wallet_rate(&parsed.wallet)?;
+    state.check_preauth_ip_rate(ip)?;
     let pending = state.consume_nonce(parsed.nonce)?;
     if parsed.domain != state.config.siwe_domain
         || parsed.chain_id != state.config.expected_chain_id
@@ -1109,6 +1235,8 @@ async fn verify_inner(
     if recover_wallet_strict(&input.message, &input.signature)? != pending.wallet {
         return Err(PublicWebViewerError::Unauthorized);
     }
+    // The wallet's budget is charged only once the wallet has proven itself.
+    state.check_wallet_rate(&pending.wallet)?;
     if let Some(mint_id) = pending.mint_id.as_deref() {
         if !state
             .backend
@@ -1119,9 +1247,11 @@ async fn verify_inner(
         }
     }
     let token = state.issue_token(&pending.wallet, pending.mint_id.as_deref())?;
+    let now = state.now();
     Ok(VerifyResponse {
         token,
-        expires_at: state.now() + state.config.session_ttl_secs,
+        expires_at: now + state.config.login_session_ttl_secs,
+        server_time: now,
     })
 }
 
@@ -1135,25 +1265,55 @@ async fn custody_prepare(
         required_origin(&state.config, &headers)?;
         let ip = client_ip(&state.config, peer, &headers)?;
         let wallet = normalize_wallet(&input.wallet)?;
-        validate_custody_mint_id(&input.mint_id)?;
+        let item = ViewerItemRef::from_request(
+            input.mint_id,
+            input.ledger,
+            input.token_id,
+            input.metadata_uri,
+        )?;
+        if let ViewerItemRef::Mint(mint_id) = &item {
+            validate_custody_mint_id(mint_id)?;
+        }
         state.check_ip_rate(ip)?;
+        let session = state.session_claims(&headers)?;
+        let mint_id = match item {
+            ViewerItemRef::Mint(mint_id) => mint_id,
+            ViewerItemRef::Chain(asset) => {
+                let mint_id = state
+                    .backend
+                    .resolve_custody_mint(&asset, state.config.expected_chain_id, state.now())
+                    .await?;
+                validate_custody_mint_id(&mint_id).map_err(backend_step("resolved mint id"))?;
+                mint_id
+            }
+        };
+        if !session.custody_scope().covers(&wallet, &mint_id) {
+            tracing::debug!("public viewer: custody prepare refused for the presented session");
+            return Err(PublicWebViewerError::Forbidden);
+        }
         state.check_wallet_rate(&wallet)?;
         let _capacity = state.acquire_stream(ip, &wallet)?;
+        let now = state.now();
         let prepared = state
             .backend
             .prepare_custody_viewer(
                 &wallet,
-                &input.mint_id,
-                state.now(),
+                &mint_id,
+                now,
                 state.config.session_ttl_secs,
                 state.config.expected_chain_id,
-                state.config.max_pending_nonces,
+                PendingLimits {
+                    total: state.config.max_pending_nonces,
+                    per_wallet: state.config.per_wallet_max_concurrent_streams,
+                },
             )
             .await?;
         Ok::<_, PublicWebViewerError>(CustodyPrepareResponse {
             prepare_id: prepared.prepare_id,
             signing_message: prepared.signing_message,
             expires_at: prepared.expires_at,
+            mint_id,
+            server_time: now,
         })
     }
     .await;
@@ -1181,9 +1341,17 @@ async fn custody_open(
         {
             return Err(PublicWebViewerError::Unauthorized);
         }
+        let session = state.session_claims(&headers)?;
+        state.check_wallet_rate(&session.wallet)?;
+        let _capacity = state.acquire_stream(ip, &session.wallet)?;
         let opened = state
             .backend
-            .open_custody_viewer(&input.prepare_id, &input.signature, state.now())
+            .open_custody_viewer(
+                &input.prepare_id,
+                &input.signature,
+                session.custody_scope(),
+                state.now(),
+            )
             .await?;
         let token = match state.issue_custody_token(&opened) {
             Ok(token) => token,
@@ -1195,11 +1363,19 @@ async fn custody_open(
                 return Err(error);
             }
         };
+        let content = opened.content;
         Ok::<_, PublicWebViewerError>(CustodyOpenResponse {
             token,
             expires_at: opened.expires_at,
+            server_time: state.now(),
+            mint_id: opened.mint_id,
             content_kind: opened.content_kind,
             part_count: opened.part_count,
+            mime_type: content.mime_type,
+            codecs: content.codecs,
+            total_bytes: content.total_bytes,
+            renditions: content.renditions,
+            read_ahead_segments: opened.read_ahead_segments,
         })
     }
     .await;
@@ -1209,10 +1385,19 @@ async fn custody_open(
     }
 }
 
-async fn custody_close(State(state): State<Arc<ViewerState>>, headers: HeaderMap) -> Response {
+async fn custody_close(
+    State(state): State<Arc<ViewerState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Response {
     let result = async {
         required_origin(&state.config, &headers)?;
+        // Close has its own bounded allowance and takes no stream slot: a
+        // saturated playback budget must never keep a session open.
+        let ip = client_ip(&state.config, peer, &headers)?;
+        state.check_close_ip_rate(ip)?;
         let claims = state.verify_token(bearer_token(&headers)?)?;
+        state.check_close_wallet_rate(&claims.wallet)?;
         let mint_id = claims
             .mint_id
             .as_deref()
@@ -1329,10 +1514,21 @@ async fn stream_part_inner(
 ) -> Result<Response, PublicWebViewerError> {
     validate_mint_id(mint_id)?;
     let ip = client_ip(&state.config, peer, headers)?;
-    state.check_ip_rate(ip)?;
-    let token = bearer_token(headers)?;
-    let claims = state.verify_token(token)?;
-    state.check_wallet_rate(&claims.wallet)?;
+    let claims = match bearer_token(headers).and_then(|token| state.verify_token(token)) {
+        Ok(claims) => claims,
+        Err(error) => {
+            // A request without a valid session still spends the IP budget.
+            state.check_ip_rate(ip)?;
+            return Err(error);
+        }
+    };
+    // A custody read is bounded by its session (one signature per open, its
+    // lifetime, the stream caps below and the pool's byte budget), not by
+    // the minute counters: playback alone reads about once a second.
+    if claims.viewer_handle.is_none() {
+        state.check_ip_rate(ip)?;
+        state.check_wallet_rate(&claims.wallet)?;
+    }
     if claims
         .mint_id
         .as_deref()
@@ -1394,7 +1590,7 @@ async fn stream_part_inner(
         }
     };
     if chunk.bytes.is_empty() {
-        return Err(PublicWebViewerError::Backend);
+        return Err(backend_failure("media response", &"empty part"));
     }
     let len = chunk.bytes.len() as u64;
     staging_guard.shrink_to(len)?;
@@ -1418,22 +1614,24 @@ async fn stream_part_inner(
     }
     response.headers_mut().insert(
         CONTENT_LENGTH,
-        HeaderValue::from_str(&len.to_string()).map_err(|_| PublicWebViewerError::Backend)?,
+        HeaderValue::from_str(&len.to_string()).map_err(backend_step("media response"))?,
     );
     if partial {
         let start = chunk
             .range_start
             .take()
-            .ok_or(PublicWebViewerError::Backend)?;
-        let total = chunk.total_len.ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("media response", &"range header"))?;
+        let total = chunk
+            .total_len
+            .ok_or_else(|| backend_failure("media response", &"range header"))?;
         let end = start
             .checked_add(len - 1)
             .filter(|end| *end < total)
-            .ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("media response", &"range header"))?;
         response.headers_mut().insert(
             CONTENT_RANGE,
             HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
-                .map_err(|_| PublicWebViewerError::Backend)?,
+                .map_err(backend_step("media response"))?,
         );
     }
     Ok(response)
@@ -1587,7 +1785,7 @@ fn slice_staged_chunk(
     mut chunk: StagedChunk,
     range: Option<&ByteRange>,
 ) -> Result<StagedChunk, PublicWebViewerError> {
-    let total = u64::try_from(chunk.bytes.len()).map_err(|_| PublicWebViewerError::Backend)?;
+    let total = u64::try_from(chunk.bytes.len()).map_err(backend_step("media response"))?;
     let Some(range) = range else {
         chunk.total_len = Some(total);
         chunk.range_start = None;
@@ -1674,184 +1872,6 @@ fn reservation_for_range(range: Option<&ByteRange>, maximum: u64) -> u64 {
     }
 }
 
-fn siwe_message(
-    config: &PublicWebViewerConfig,
-    wallet: &str,
-    mint_id: Option<&str>,
-    origin: &str,
-    nonce: &str,
-    issued_at: u64,
-    expires_at: u64,
-) -> String {
-    let request_id = mint_id
-        .map(|mint| format!("\nRequest ID: {mint}"))
-        .unwrap_or_default();
-    format!(
-        "{} wants you to sign in with your Ethereum account:\n{}\n\n{}\n\nURI: {}\nVersion: 1\nChain ID: {}\nNonce: {}\nIssued At: {}\nExpiration Time: {}{}",
-        config.siwe_domain,
-        wallet,
-        SIWE_STATEMENT,
-        origin,
-        config.expected_chain_id,
-        nonce,
-        format_rfc3339(issued_at),
-        format_rfc3339(expires_at),
-        request_id,
-    )
-}
-
-fn parse_siwe(message: &str) -> Result<ParsedSiwe<'_>, PublicWebViewerError> {
-    if message.len() > MAX_MESSAGE_BYTES || message.contains('\r') {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE message"));
-    }
-    let lines: Vec<_> = message.lines().collect();
-    if !(lines.len() == 11 || lines.len() == 12)
-        || lines[1].is_empty()
-        || !lines[2].is_empty()
-        || lines[3] != SIWE_STATEMENT
-        || !lines[4].is_empty()
-        || lines[6] != "Version: 1"
-    {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE message"));
-    }
-    let domain = lines[0]
-        .strip_suffix(" wants you to sign in with your Ethereum account:")
-        .filter(|domain| !domain.is_empty())
-        .ok_or(PublicWebViewerError::BadRequest("invalid SIWE message"))?;
-    let wallet = normalize_wallet(lines[1])?;
-    let uri = field(lines[5], "URI: ")?;
-    validate_configured_origin(uri)
-        .map_err(|_| PublicWebViewerError::BadRequest("invalid SIWE URI"))?;
-    let chain_id = field(lines[7], "Chain ID: ")?
-        .parse()
-        .map_err(|_| PublicWebViewerError::BadRequest("invalid SIWE chain id"))?;
-    let nonce = field(lines[8], "Nonce: ")?;
-    if nonce.len() != 64 || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE nonce"));
-    }
-    let issued_at = parse_rfc3339(field(lines[9], "Issued At: ")?)?;
-    let expires_at = parse_rfc3339(field(lines[10], "Expiration Time: ")?)?;
-    if expires_at <= issued_at || expires_at - issued_at > MAX_NONCE_TTL_SECS {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE time window"));
-    }
-    let mint_id = lines
-        .get(11)
-        .map(|line| field(line, "Request ID: "))
-        .transpose()?;
-    if let Some(mint_id) = mint_id {
-        validate_mint_id(mint_id)?;
-    }
-    Ok(ParsedSiwe {
-        domain,
-        wallet,
-        uri,
-        chain_id,
-        nonce,
-        issued_at,
-        expires_at,
-        mint_id,
-    })
-}
-
-fn field<'a>(line: &'a str, prefix: &str) -> Result<&'a str, PublicWebViewerError> {
-    line.strip_prefix(prefix)
-        .filter(|value| !value.is_empty())
-        .ok_or(PublicWebViewerError::BadRequest("invalid SIWE message"))
-}
-
-fn format_rfc3339(timestamp: u64) -> String {
-    let days = (timestamp / 86_400) as i64;
-    let seconds = timestamp % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    )
-}
-
-fn parse_rfc3339(value: &str) -> Result<u64, PublicWebViewerError> {
-    let bytes = value.as_bytes();
-    if bytes.len() != 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || bytes[19] != b'Z'
-    {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE timestamp"));
-    }
-    let number = |start: usize, end: usize| {
-        std::str::from_utf8(&bytes[start..end])
-            .ok()
-            .and_then(|part| part.parse::<u32>().ok())
-            .ok_or(PublicWebViewerError::BadRequest("invalid SIWE timestamp"))
-    };
-    let year = number(0, 4)? as i32;
-    let month = number(5, 7)?;
-    let day = number(8, 10)?;
-    let hour = number(11, 13)?;
-    let minute = number(14, 16)?;
-    let second = number(17, 19)?;
-    if !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE timestamp"));
-    }
-    let days = days_from_civil(year, month, day);
-    let timestamp = days
-        .checked_mul(86_400)
-        .and_then(|base| base.checked_add((hour * 3600 + minute * 60 + second) as i64))
-        .and_then(|value| u64::try_from(value).ok())
-        .ok_or(PublicWebViewerError::BadRequest("invalid SIWE timestamp"))?;
-    if format_rfc3339(timestamp) != value {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE timestamp"));
-    }
-    Ok(timestamp)
-}
-
-fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        4 | 6 | 9 | 11 => 30,
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        _ => 31,
-    }
-}
-
-// Howard Hinnant's civil calendar algorithms, with day zero at 1970-01-01.
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let adjusted_year = year - i32::from(month <= 2);
-    let era = adjusted_year.div_euclid(400);
-    let year_of_era = adjusted_year - era * 400;
-    let adjusted_month = month as i32 + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * adjusted_month + 2) / 5 + day as i32 - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    (era * 146_097 + day_of_era - 719_468) as i64
-}
-
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = (year_of_era + era * 400) as i32;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += i32::from(month <= 2);
-    (year, month as u32, day as u32)
-}
-
 #[cfg(test)]
 pub(in crate::api) mod tests {
     use super::*;
@@ -1865,6 +1885,10 @@ pub(in crate::api) mod tests {
     const ORIGIN_VALUE: &str = "https://base.ela.city";
     const MINT: &str = "base:8453:0xabc:7";
     const CUSTODY_MINT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    /// The chain asset the mock gateway holds a listing for, as `CUSTODY_MINT`.
+    const CUSTODY_LEDGER: &str = "0x00000000000000000000000000000000000000aa";
+    const CUSTODY_TOKEN_ID_HEX: &str = "0x2a";
+    const CUSTODY_TOKEN_URI: &str = "ipfs://bafyfolder";
 
     struct MockCustodyPending {
         wallet: String,
@@ -1965,6 +1989,35 @@ pub(in crate::api) mod tests {
             }
         }
 
+        async fn resolve_custody_mint(
+            &self,
+            asset: &ViewerChainAsset,
+            expected_chain_id: u64,
+            now: u64,
+        ) -> Result<String, PublicWebViewerError> {
+            // This Home's own mint of token 44, still finalizing.
+            if expected_chain_id == 8453
+                && asset.ledger == CUSTODY_LEDGER
+                && asset.token_id == "0x2c"
+            {
+                return Err(PublicWebViewerError::pending_finality(now + 601, now));
+            }
+            if expected_chain_id != 8453
+                || asset.ledger != CUSTODY_LEDGER
+                || asset.token_id != CUSTODY_TOKEN_ID_HEX
+            {
+                return Err(PublicWebViewerError::NotListedHere);
+            }
+            if asset
+                .metadata_uri
+                .as_deref()
+                .is_some_and(|uri| uri != CUSTODY_TOKEN_URI)
+            {
+                return Err(PublicWebViewerError::Forbidden);
+            }
+            Ok(CUSTODY_MINT.to_string())
+        }
+
         async fn prepare_custody_viewer(
             &self,
             wallet: &str,
@@ -1972,7 +2025,7 @@ pub(in crate::api) mod tests {
             now: u64,
             session_ttl_secs: u64,
             _expected_chain_id: u64,
-            _max_pending: usize,
+            _limits: PendingLimits,
         ) -> Result<CustodyPrepareResult, PublicWebViewerError> {
             if !self.owner.load(Ordering::Acquire) {
                 return Err(PublicWebViewerError::Forbidden);
@@ -2002,14 +2055,19 @@ pub(in crate::api) mod tests {
             &self,
             prepare_id: &str,
             signature: &str,
+            session: CustodySessionScope<'_>,
             now: u64,
         ) -> Result<CustodyOpenResult, PublicWebViewerError> {
-            let pending = self
-                .custody_pending
-                .lock()
-                .unwrap()
-                .remove(prepare_id)
-                .ok_or(PublicWebViewerError::Unauthorized)?;
+            let pending = {
+                let mut pending = self.custody_pending.lock().unwrap();
+                let entry = pending
+                    .get(prepare_id)
+                    .ok_or(PublicWebViewerError::Unauthorized)?;
+                if !session.covers(&entry.wallet, &entry.mint_id) {
+                    return Err(PublicWebViewerError::Forbidden);
+                }
+                pending.remove(prepare_id).expect("entry present")
+            };
             if pending.expires_at <= now
                 || recover_wallet_strict(&pending.signing_message, signature)? != pending.wallet
             {
@@ -2030,6 +2088,26 @@ pub(in crate::api) mod tests {
                 expires_at: pending.expires_at,
                 content_kind: "media".to_string(),
                 part_count: 4,
+                read_ahead_segments: 4,
+                content: ViewerContentDescription {
+                    mime_type: "video/mp4".to_string(),
+                    codecs: None,
+                    total_bytes: None,
+                    renditions: vec![
+                        ViewerRendition {
+                            rendition: 0,
+                            mime_type: "video/mp4".to_string(),
+                            codecs: "avc1.640028".to_string(),
+                            segment_count: 1,
+                        },
+                        ViewerRendition {
+                            rendition: 1,
+                            mime_type: "audio/mp4".to_string(),
+                            codecs: "mp4a.40.2".to_string(),
+                            segment_count: 1,
+                        },
+                    ],
+                },
             })
         }
 
@@ -2156,6 +2234,21 @@ pub(in crate::api) mod tests {
             .extension(ConnectInfo(address))
             .body(Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap()
+    }
+
+    fn authed_json_request(
+        uri: &str,
+        token: &str,
+        body: serde_json::Value,
+        origin: &str,
+        address: SocketAddr,
+    ) -> Request<Body> {
+        let mut request = json_request(uri, body, origin, address);
+        request.headers_mut().insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        request
     }
 
     fn stream_request(
@@ -2466,17 +2559,136 @@ pub(in crate::api) mod tests {
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     }
 
+    /// #729: the 13:27 trace at the default limits. Sign-in, prepare and open,
+    /// a 34-read fill in 2 s, then a read a second for 2 minutes: custody
+    /// reads spend neither minute counter, and the control counter still
+    /// refuses at its limit.
+    #[tokio::test]
+    async fn custody_reads_spend_no_minute_budget_and_control_still_does() {
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let (app, state) =
+            app_and_state(enabled_config(), MockBackend::new(true), Arc::clone(&now));
+        let config = enabled_config();
+        assert_eq!(config.per_wallet_requests_per_min, 60);
+        let (key, wallet) = wallet_key(24);
+        let address = peer(9);
+
+        let challenge = challenge_for(&app, &wallet, None, address).await;
+        assert_eq!(
+            verify_for(&app, &key, &challenge, None, address)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let session = state.issue_token(&wallet, None).unwrap();
+        now.store(1_800_000_001, Ordering::Release);
+        let prepared = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/prepare",
+                &session,
+                json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                ORIGIN_VALUE,
+                address,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(prepared.status(), StatusCode::OK);
+        let prepared: CustodyPrepareResponse = response_json(prepared).await;
+        now.store(1_800_000_006, Ordering::Release);
+        let opened = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/open",
+                &session,
+                json!({
+                    "prepare_id": prepared.prepare_id,
+                    "signature": sign(&key, &prepared.signing_message),
+                }),
+                ORIGIN_VALUE,
+                address,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(opened.status(), StatusCode::OK);
+        let opened: CustodyOpenResponse = response_json(opened).await;
+
+        let read = |part: String, rendition: u8| {
+            let app = app.clone();
+            let token = opened.token.clone();
+            async move {
+                app.oneshot(stream_request(
+                    &format!("/media/{CUSTODY_MINT}?part={part}&rendition={rendition}"),
+                    &token,
+                    address,
+                    None,
+                ))
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        // The fill: both inits, then 16 segments per rendition, in 2 s.
+        let mut fill = vec![read("init".into(), 0).await, read("init".into(), 1).await];
+        for index in 0..16u32 {
+            now.store(1_800_000_006 + u64::from(index / 8), Ordering::Release);
+            for rendition in 0..2 {
+                fill.push(read(index.to_string(), rendition).await);
+            }
+        }
+        assert_eq!(fill.len(), 34);
+        assert!(
+            fill.iter().all(|status| *status == StatusCode::OK),
+            "{fill:?}"
+        );
+        // Then a read a second, alternating renditions, for 2 minutes.
+        for second in 0..120u32 {
+            now.store(1_800_000_008 + u64::from(second), Ordering::Release);
+            let status = read((16 + second / 2).to_string(), (second % 2) as u8).await;
+            assert_eq!(status, StatusCode::OK, "read at second {second}");
+        }
+
+        // In this same minute, after its reads, the control counter still
+        // allows exactly its limit and then refuses.
+        let control = |prepare_id: String| {
+            let app = app.clone();
+            let session = session.clone();
+            async move {
+                app.oneshot(authed_json_request(
+                    "/custody/open",
+                    &session,
+                    json!({ "prepare_id": prepare_id, "signature": "00" }),
+                    ORIGIN_VALUE,
+                    address,
+                ))
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        for attempt in 0..config.per_wallet_requests_per_min {
+            let status = control(format!("{attempt:064x}")).await;
+            assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "control {attempt}");
+        }
+        assert_eq!(
+            control(format!("{:064x}", u32::MAX)).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
     #[tokio::test]
     async fn custody_flow_is_single_use_bounded_and_revoked_on_close() {
         let now = Arc::new(AtomicU64::new(1_800_000_000));
         let backend = MockBackend::new(true);
-        let (app, _) = app_and_state(enabled_config(), backend.clone(), now);
+        let (app, state) = app_and_state(enabled_config(), backend.clone(), now);
         let (key, wallet) = wallet_key(23);
+        let session = state.issue_token(&wallet, None).unwrap();
 
         let wrong_origin = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/prepare",
+                &session,
                 json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
                 "https://evil.example",
                 peer(1),
@@ -2487,8 +2699,9 @@ pub(in crate::api) mod tests {
 
         let prepare_response = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/prepare",
+                &session,
                 json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
                 ORIGIN_VALUE,
                 peer(1),
@@ -2500,8 +2713,9 @@ pub(in crate::api) mod tests {
 
         let high_s_prepare_response = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/prepare",
+                &session,
                 json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
                 ORIGIN_VALUE,
                 peer(1),
@@ -2511,8 +2725,9 @@ pub(in crate::api) mod tests {
         let high_s_prepared: CustodyPrepareResponse = response_json(high_s_prepare_response).await;
         let high_s = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/open",
+                &session,
                 json!({
                     "prepare_id": high_s_prepared.prepare_id,
                     "signature": high_s_signature(&key, &high_s_prepared.signing_message),
@@ -2525,8 +2740,9 @@ pub(in crate::api) mod tests {
         assert_eq!(high_s.status(), StatusCode::UNAUTHORIZED);
         let consumed_after_high_s = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/open",
+                &session,
                 json!({
                     "prepare_id": high_s_prepared.prepare_id,
                     "signature": sign(&key, &high_s_prepared.signing_message),
@@ -2540,8 +2756,9 @@ pub(in crate::api) mod tests {
 
         let open_response = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/open",
+                &session,
                 json!({
                     "prepare_id": prepared.prepare_id,
                     "signature": sign(&key, &prepared.signing_message),
@@ -2558,8 +2775,9 @@ pub(in crate::api) mod tests {
 
         let replay = app
             .clone()
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/open",
+                &session,
                 json!({
                     "prepare_id": prepared.prepare_id,
                     "signature": sign(&key, &prepared.signing_message),
@@ -2648,8 +2866,9 @@ pub(in crate::api) mod tests {
 
         backend.owner.store(false, Ordering::Release);
         let non_owner = app
-            .oneshot(json_request(
+            .oneshot(authed_json_request(
                 "/custody/prepare",
+                &session,
                 json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
                 ORIGIN_VALUE,
                 peer(3),
@@ -2657,6 +2876,816 @@ pub(in crate::api) mod tests {
             .await
             .unwrap();
         assert_eq!(non_owner.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn prepare_by_chain_asset_and_open_return_every_contract_b_field() {
+        let clock = 1_800_000_000;
+        let now = Arc::new(AtomicU64::new(clock));
+        // The local PoC: the marketplace at https://localhost:3000 signs in
+        // with that origin's authority as its SIWE domain.
+        let mut config = enabled_config();
+        config.allowed_web_origins = vec!["https://localhost:3000".to_string()];
+        config.siwe_domain = "localhost:3000".to_string();
+        config.validate().unwrap();
+        let origin = "https://localhost:3000";
+        let (app, _state) = app_and_state(config, MockBackend::new(true), now);
+        let (key, wallet) = wallet_key(29);
+
+        // Login responses carry the gateway clock.
+        let challenge = app
+            .clone()
+            .oneshot(json_request(
+                "/siwe/challenge",
+                json!({ "wallet": wallet }),
+                origin,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(challenge.status(), StatusCode::OK);
+        let challenge: ChallengeResponse = response_json(challenge).await;
+        assert_eq!(challenge.server_time, clock);
+        assert!(challenge
+            .message
+            .starts_with("localhost:3000 wants you to sign in"));
+        let verified = app
+            .clone()
+            .oneshot(json_request(
+                "/siwe/verify",
+                json!({
+                    "message": challenge.message,
+                    "signature": sign(&key, &challenge.message),
+                }),
+                origin,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(verified.status(), StatusCode::OK);
+        let verified: serde_json::Value = response_json(verified).await;
+        assert_eq!(verified["server_time"], json!(clock));
+        let session = verified["token"].as_str().unwrap().to_string();
+
+        let prepare = |body: serde_json::Value| {
+            authed_json_request("/custody/prepare", &session, body, origin, peer(1))
+        };
+        // A decimal token id names the listing's `0x2a`; the ledger in any case.
+        let response = app
+            .clone()
+            .oneshot(prepare(json!({
+                "wallet": wallet,
+                "ledger": CUSTODY_LEDGER.to_ascii_uppercase().replace("0X", "0x"),
+                "token_id": "42",
+                "metadata_uri": CUSTODY_TOKEN_URI,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let prepared: serde_json::Value = response_json(response).await;
+        assert_eq!(prepared["mint_id"], json!(CUSTODY_MINT));
+        assert_eq!(prepared["server_time"], json!(clock));
+
+        // Every other 404 keeps its plain body.
+        let plain = PublicWebViewerError::NotFound.response();
+        assert_eq!(plain.status(), StatusCode::NOT_FOUND);
+        let plain: serde_json::Value = response_json(plain).await;
+        assert_eq!(plain, json!({ "error": "not found" }));
+
+        // Minutes are rounded up and never below one.
+        for (ready_in, minutes) in [(1, 1), (60, 1), (61, 2), (601, 11)] {
+            assert_eq!(
+                PublicWebViewerError::pending_finality(1_000 + ready_in, 1_000),
+                PublicWebViewerError::PendingFinality {
+                    ready_at: 1_000 + ready_in,
+                    minutes
+                }
+            );
+        }
+        assert_eq!(
+            PublicWebViewerError::pending_finality(900, 1_000).to_string(),
+            "still finalizing on the network, ready in about 1 minute"
+        );
+
+        // A session whose rights were lost mid-viewing ends with a stable code;
+        // a plain denial keeps its plain body.
+        let ended = PublicWebViewerError::AccessEnded.response();
+        assert_eq!(ended.status(), StatusCode::FORBIDDEN);
+        let ended: serde_json::Value = response_json(ended).await;
+        assert_eq!(
+            ended,
+            json!({ "error": "access denied", "code": "access_ended" })
+        );
+        let denied: serde_json::Value =
+            response_json(PublicWebViewerError::Forbidden.response()).await;
+        assert_eq!(denied, json!({ "error": "access denied" }));
+
+        // An item this Home does not list keeps its 404 and says why, with
+        // what to do, naming nothing else (no Homes, pools or listings).
+        let unlisted = app
+            .clone()
+            .oneshot(prepare(
+                json!({ "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "43" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unlisted.status(), StatusCode::NOT_FOUND);
+        let unlisted: serde_json::Value = response_json(unlisted).await;
+        assert_eq!(unlisted["error"], json!("not found"));
+        assert_eq!(unlisted["code"], json!("item_not_listed_here"));
+
+        // This Home's own item still finalizing: 409 with when to ask again,
+        // and only to a signed-in caller.
+        let pending_body = json!({ "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "44" });
+        let anonymous = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/prepare",
+                pending_body.clone(),
+                origin,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let pending = app.clone().oneshot(prepare(pending_body)).await.unwrap();
+        assert_eq!(pending.status(), StatusCode::CONFLICT);
+        let pending: serde_json::Value = response_json(pending).await;
+        assert_eq!(
+            pending,
+            json!({
+                "error": "still finalizing on the network, ready in about 11 minutes",
+                "code": "pending_finality",
+                "ready_at": clock + 601,
+            })
+        );
+        assert!(unlisted["hint"].as_str().unwrap().contains("Add listing"));
+        assert_eq!(unlisted.as_object().unwrap().len(), 3, "{unlisted}");
+
+        // Unknown items, a different token URI and malformed names stay closed.
+        for (body, status) in [
+            (
+                json!({ "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "43" }),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                json!({
+                    "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "42",
+                    "metadata_uri": "ipfs://another",
+                }),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                json!({ "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "0x2a" }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({
+                    "wallet": wallet, "mint_id": CUSTODY_MINT,
+                    "ledger": CUSTODY_LEDGER, "token_id": "42",
+                }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({ "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "42", "chain": 1 }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let refused = app.clone().oneshot(prepare(body.clone())).await.unwrap();
+            assert_eq!(refused.status(), status, "{body}");
+        }
+
+        let response = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/open",
+                &session,
+                json!({
+                    "prepare_id": prepared["prepare_id"],
+                    "signature": sign(&key, prepared["signing_message"].as_str().unwrap()),
+                }),
+                origin,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let opened: serde_json::Value = response_json(response).await;
+        assert_eq!(opened["server_time"], json!(clock));
+        assert_eq!(opened["mint_id"], json!(CUSTODY_MINT));
+        assert_eq!(opened["content_kind"], json!("media"));
+        assert_eq!(opened["part_count"], json!(4));
+        assert_eq!(opened["mime_type"], json!("video/mp4"));
+        // The pool session's own read-ahead window, as the open verified it.
+        assert_eq!(opened["read_ahead_segments"], json!(4));
+        // Null and empty values are still sent: the browser requires every key.
+        let keys = opened.as_object().unwrap();
+        for key in ["codecs", "total_bytes", "renditions"] {
+            assert!(keys.contains_key(key), "{key} is missing");
+        }
+        assert_eq!(opened["codecs"], serde_json::Value::Null);
+        assert_eq!(opened["total_bytes"], serde_json::Value::Null);
+        assert_eq!(
+            opened["renditions"],
+            json!([
+                {"rendition": 0, "mime_type": "video/mp4", "codecs": "avc1.640028", "segment_count": 1},
+                {"rendition": 1, "mime_type": "audio/mp4", "codecs": "mp4a.40.2", "segment_count": 1},
+            ])
+        );
+
+        // The browser origin preflights every call with both headers.
+        let preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/custody/prepare")
+            .header(ORIGIN, "https://localhost:3000")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization,content-type",
+            )
+            .extension(ConnectInfo(peer(1)))
+            .body(Body::empty())
+            .unwrap();
+        let preflight = app.clone().oneshot(preflight).await.unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight.headers()["access-control-allow-origin"],
+            "https://localhost:3000"
+        );
+    }
+
+    #[tokio::test]
+    async fn custody_prepare_and_open_require_the_buyer_session() {
+        const OTHER_CUSTODY_MINT: &str =
+            "2222222222222222222222222222222222222222222222222222222222222222";
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let backend = MockBackend::new(true);
+        let (app, state) = app_and_state(enabled_config(), backend.clone(), now);
+        let (key, wallet) = wallet_key(41);
+        let (_, other_wallet) = wallet_key(42);
+        let session = state.issue_token(&wallet, None).unwrap();
+        let scoped_session = state.issue_token(&wallet, Some(CUSTODY_MINT)).unwrap();
+        let other_mint_session = state
+            .issue_token(&wallet, Some(OTHER_CUSTODY_MINT))
+            .unwrap();
+        let other_wallet_session = state.issue_token(&other_wallet, None).unwrap();
+        let prepare_body = json!({ "wallet": wallet, "mint_id": CUSTODY_MINT });
+
+        // prepare: no bearer, a malformed bearer, another wallet, another mint.
+        let missing = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/prepare",
+                prepare_body.clone(),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        assert!(missing.headers().contains_key(WWW_AUTHENTICATE));
+        for (token, expected) in [
+            ("not-a-token", StatusCode::UNAUTHORIZED),
+            (other_wallet_session.as_str(), StatusCode::FORBIDDEN),
+            (other_mint_session.as_str(), StatusCode::FORBIDDEN),
+        ] {
+            let denied = app
+                .clone()
+                .oneshot(authed_json_request(
+                    "/custody/prepare",
+                    token,
+                    prepare_body.clone(),
+                    ORIGIN_VALUE,
+                    peer(1),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), expected);
+        }
+        assert!(backend.custody_pending.lock().unwrap().is_empty());
+
+        // A wallet-wide and a matching mint-scoped session both prepare.
+        let prepare = |token: String| {
+            let app = app.clone();
+            let body = prepare_body.clone();
+            async move {
+                let response = app
+                    .oneshot(authed_json_request(
+                        "/custody/prepare",
+                        &token,
+                        body,
+                        ORIGIN_VALUE,
+                        peer(1),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                response_json::<CustodyPrepareResponse>(response).await
+            }
+        };
+        let prepared = prepare(scoped_session.clone()).await;
+        let open_body = json!({
+            "prepare_id": prepared.prepare_id,
+            "signature": sign(&key, &prepared.signing_message),
+        });
+
+        // open: refused before the prepare is used, so the buyer can still open it.
+        let missing = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/open",
+                open_body.clone(),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        let custody_token = {
+            let opened = app
+                .clone()
+                .oneshot(authed_json_request(
+                    "/custody/open",
+                    &scoped_session,
+                    open_body,
+                    ORIGIN_VALUE,
+                    peer(1),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(opened.status(), StatusCode::OK);
+            response_json::<CustodyOpenResponse>(opened).await.token
+        };
+
+        // A custody token is not a session: it neither prepares nor opens.
+        let custody_as_session = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/prepare",
+                &custody_token,
+                prepare_body.clone(),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(custody_as_session.status(), StatusCode::UNAUTHORIZED);
+
+        // open with another wallet's or another mint's session is refused,
+        // and nothing is opened for it.
+        for (token, expected) in [
+            (&other_wallet_session, StatusCode::FORBIDDEN),
+            (&other_mint_session, StatusCode::FORBIDDEN),
+            (&custody_token, StatusCode::UNAUTHORIZED),
+        ] {
+            let prepared = prepare(session.clone()).await;
+            let sessions_before = backend.custody_sessions.lock().unwrap().len();
+            let denied = app
+                .clone()
+                .oneshot(authed_json_request(
+                    "/custody/open",
+                    token,
+                    json!({
+                        "prepare_id": prepared.prepare_id,
+                        "signature": sign(&key, &prepared.signing_message),
+                    }),
+                    ORIGIN_VALUE,
+                    peer(1),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), expected);
+            assert_eq!(
+                backend.custody_sessions.lock().unwrap().len(),
+                sessions_before
+            );
+        }
+    }
+
+    #[test]
+    fn login_session_ttl_is_bounded_separately_from_custody_sessions() {
+        for (ttl, valid) in [(0, false), (1, true), (3600, true), (3601, false)] {
+            let config = PublicWebViewerConfig {
+                login_session_ttl_secs: ttl,
+                ..enabled_config()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "login TTL {ttl}");
+        }
+        for (ttl, valid) in [(0, false), (1, true), (1800, true), (1801, false)] {
+            let config = PublicWebViewerConfig {
+                session_ttl_secs: ttl,
+                ..enabled_config()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "custody TTL {ttl}");
+        }
+    }
+
+    /// The viewing length is defined once: the custody session default and
+    /// cap are it, and the login is twice it, so one Continue costs one
+    /// signature.
+    #[test]
+    fn session_and_login_lengths_derive_from_the_viewing_session() {
+        use elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS;
+        let defaults = PublicWebViewerConfig::default();
+        assert_eq!(defaults.session_ttl_secs, VIEWING_SESSION_MAX_SECS);
+        assert_eq!(
+            defaults.login_session_ttl_secs,
+            2 * VIEWING_SESSION_MAX_SECS
+        );
+        assert_eq!(MAX_SESSION_TTL_SECS, VIEWING_SESSION_MAX_SECS);
+        assert_eq!(MAX_LOGIN_SESSION_TTL_SECS, 2 * VIEWING_SESSION_MAX_SECS);
+    }
+
+    #[tokio::test]
+    async fn login_session_outlives_custody_sessions_and_then_expires() {
+        let start = 1_800_000_000;
+        let now = Arc::new(AtomicU64::new(start));
+        let backend = MockBackend::new(true);
+        // An operator may run custody sessions shorter than the cap; the login
+        // keeps its derived default either way.
+        let custody_ttl = 300;
+        let login_ttl = MAX_LOGIN_SESSION_TTL_SECS;
+        let config = PublicWebViewerConfig {
+            session_ttl_secs: custody_ttl,
+            ..enabled_config()
+        };
+        assert_eq!(config.login_session_ttl_secs, login_ttl);
+        let (app, _) = app_and_state(config, backend, Arc::clone(&now));
+        let (key, wallet) = wallet_key(51);
+
+        let challenge = challenge_for(&app, &wallet, None, peer(1)).await;
+        let verified = verify_for(&app, &key, &challenge, None, peer(1)).await;
+        assert_eq!(verified.status(), StatusCode::OK);
+        let verified: VerifyResponse = response_json(verified).await;
+        assert_eq!(verified.expires_at, start + login_ttl);
+
+        let prepare_and_open = |session: String| {
+            let app = app.clone();
+            let key = key.clone();
+            let wallet = wallet.clone();
+            async move {
+                let prepared = app
+                    .clone()
+                    .oneshot(authed_json_request(
+                        "/custody/prepare",
+                        &session,
+                        json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                        ORIGIN_VALUE,
+                        peer(1),
+                    ))
+                    .await
+                    .unwrap();
+                if prepared.status() != StatusCode::OK {
+                    return Err(prepared.status());
+                }
+                let prepared: CustodyPrepareResponse = response_json(prepared).await;
+                let opened = app
+                    .oneshot(authed_json_request(
+                        "/custody/open",
+                        &session,
+                        json!({
+                            "prepare_id": prepared.prepare_id,
+                            "signature": sign(&key, &prepared.signing_message),
+                        }),
+                        ORIGIN_VALUE,
+                        peer(1),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(opened.status(), StatusCode::OK);
+                Ok(response_json::<CustodyOpenResponse>(opened).await)
+            }
+        };
+
+        // Past the custody TTL the login session still prepares and opens;
+        // the custody session it opens stays within the custody TTL.
+        now.store(start + 1200, Ordering::Release);
+        let opened = prepare_and_open(verified.token.clone()).await.unwrap();
+        assert!(opened.expires_at <= start + 1200 + custody_ttl);
+
+        // The custody session expires on its own clock while the login
+        // session is still valid and can open a new one.
+        now.store(opened.expires_at - 1, Ordering::Release);
+        let read = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/object/{CUSTODY_MINT}/0"),
+                &opened.token,
+                peer(1),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+        now.store(opened.expires_at, Ordering::Release);
+        let expired_read = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/object/{CUSTODY_MINT}/0"),
+                &opened.token,
+                peer(1),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(expired_read.status(), StatusCode::UNAUTHORIZED);
+        assert!(prepare_and_open(verified.token.clone()).await.is_ok());
+
+        // The login session works up to its last second and not at expiry.
+        now.store(start + login_ttl - 1, Ordering::Release);
+        assert!(prepare_and_open(verified.token.clone()).await.is_ok());
+        now.store(start + login_ttl, Ordering::Release);
+        assert_eq!(
+            prepare_and_open(verified.token).await.err(),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_open_leaves_the_buyers_prepare_intact() {
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let (app, state) = app_and_state(enabled_config(), MockBackend::new(true), now);
+        let (key, wallet) = wallet_key(43);
+        let (_, other_wallet) = wallet_key(44);
+        let session = state.issue_token(&wallet, None).unwrap();
+        let other_session = state.issue_token(&other_wallet, None).unwrap();
+        let prepared = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/prepare",
+                &session,
+                json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        let prepared: CustodyPrepareResponse = response_json(prepared).await;
+        let open_body = json!({
+            "prepare_id": prepared.prepare_id,
+            "signature": sign(&key, &prepared.signing_message),
+        });
+        let refused = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/open",
+                &other_session,
+                open_body.clone(),
+                ORIGIN_VALUE,
+                peer(2),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let opened = app
+            .oneshot(authed_json_request(
+                "/custody/open",
+                &session,
+                open_body,
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(opened.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn custody_open_respects_playback_limits_and_close_has_its_own_allowance() {
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let mut config = enabled_config();
+        config.per_wallet_max_concurrent_streams = 1;
+        let (app, state) = app_and_state(config, MockBackend::new(true), Arc::clone(&now));
+        let (key, wallet) = wallet_key(45);
+        let session = state.issue_token(&wallet, None).unwrap();
+        let prepare = || {
+            let app = app.clone();
+            let session = session.clone();
+            let wallet = wallet.clone();
+            async move {
+                let response = app
+                    .oneshot(authed_json_request(
+                        "/custody/prepare",
+                        &session,
+                        json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                        ORIGIN_VALUE,
+                        peer(1),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                response_json::<CustodyPrepareResponse>(response).await
+            }
+        };
+        let open = |prepared: CustodyPrepareResponse| {
+            authed_json_request(
+                "/custody/open",
+                &session,
+                json!({
+                    "prepare_id": prepared.prepare_id,
+                    "signature": sign(&key, &prepared.signing_message),
+                }),
+                ORIGIN_VALUE,
+                peer(1),
+            )
+        };
+        let close = |token: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/custody/close")
+                .header(ORIGIN, ORIGIN_VALUE)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .extension(ConnectInfo(peer(1)))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let first = app.clone().oneshot(open(prepare().await)).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first: CustodyOpenResponse = response_json(first).await;
+        let second = prepare().await;
+
+        // While the wallet's one stream is busy, open is refused; close is not.
+        let held = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/media/{MINT}"),
+                &direct_token(&state, &wallet, MINT),
+                peer(1),
+                Some("bytes=0-0"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(held.status(), StatusCode::PARTIAL_CONTENT);
+        let busy_open = app.clone().oneshot(open(second)).await.unwrap();
+        assert_eq!(busy_open.status(), StatusCode::TOO_MANY_REQUESTS);
+        let busy_close = app.clone().oneshot(close(&first.token)).await.unwrap();
+        assert_eq!(busy_close.status(), StatusCode::NO_CONTENT);
+        drop(held);
+
+        // The wallet rate applies to open.
+        now.store(1_800_000_000 + 120, Ordering::Release);
+        let mut rated = enabled_config();
+        rated.per_wallet_requests_per_min = 1;
+        let (app, state) = app_and_state(rated, MockBackend::new(true), now);
+        let token = state.issue_token(&wallet, None).unwrap();
+        let prepared = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/prepare",
+                &token,
+                json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        let prepared: CustodyPrepareResponse = response_json(prepared).await;
+        let rated_open = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/open",
+                &token,
+                json!({
+                    "prepare_id": prepared.prepare_id,
+                    "signature": sign(&key, &prepared.signing_message),
+                }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rated_open.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Budget of two: prepare and open spend the playback budget, and close
+        // still succeeds from its own allowance, which is itself bounded.
+        let mut rated = enabled_config();
+        rated.per_wallet_requests_per_min = 2;
+        let now = Arc::new(AtomicU64::new(1_800_000_000 + 240));
+        let (app, state) = app_and_state(rated, MockBackend::new(true), now);
+        let token = state.issue_token(&wallet, None).unwrap();
+        let prepared = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/prepare",
+                &token,
+                json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        let prepared: CustodyPrepareResponse = response_json(prepared).await;
+        let opened = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/open",
+                &token,
+                json!({
+                    "prepare_id": prepared.prepare_id,
+                    "signature": sign(&key, &prepared.signing_message),
+                }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(opened.status(), StatusCode::OK);
+        let opened: CustodyOpenResponse = response_json(opened).await;
+        let mut closes = Vec::new();
+        for _ in 0..3 {
+            closes.push(
+                app.clone()
+                    .oneshot(close(&opened.token))
+                    .await
+                    .unwrap()
+                    .status(),
+            );
+        }
+        assert_eq!(
+            closes,
+            [
+                StatusCode::NO_CONTENT,
+                StatusCode::UNAUTHORIZED,
+                StatusCode::TOO_MANY_REQUESTS
+            ]
+        );
+        // Without a bearer, close is refused.
+        let unauthenticated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/custody/close")
+                    .header(ORIGIN, ORIGIN_VALUE)
+                    .extension(ConnectInfo(peer(2)))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn close_allowance_per_ip_is_bounded_and_separate_from_playback() {
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let mut config = enabled_config();
+        config.per_ip_requests_per_min = 2;
+        let (app, state) = app_and_state(config, MockBackend::new(true), now);
+        let (_, wallet) = wallet_key(46);
+        // Spend the IP's playback budget.
+        let token = direct_token(&state, &wallet, MINT);
+        for _ in 0..2 {
+            let _ = app
+                .clone()
+                .oneshot(stream_request(
+                    &format!("/object/{MINT}/0"),
+                    &token,
+                    peer(7),
+                    None,
+                ))
+                .await
+                .unwrap();
+        }
+        let spent = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/object/{MINT}/0"),
+                &token,
+                peer(7),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(spent.status(), StatusCode::TOO_MANY_REQUESTS);
+        // Close from that IP still reaches authentication, twice, then its own
+        // bound refuses it.
+        let mut closes = Vec::new();
+        for _ in 0..3 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/custody/close")
+                        .header(ORIGIN, ORIGIN_VALUE)
+                        .header(AUTHORIZATION, "Bearer not-a-token")
+                        .extension(ConnectInfo(peer(7)))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            closes.push(response.status());
+        }
+        assert_eq!(
+            closes,
+            [
+                StatusCode::UNAUTHORIZED,
+                StatusCode::UNAUTHORIZED,
+                StatusCode::TOO_MANY_REQUESTS
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2682,7 +3711,7 @@ pub(in crate::api) mod tests {
             .unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
 
-        now.fetch_add(301, Ordering::AcqRel);
+        now.fetch_add(MAX_LOGIN_SESSION_TTL_SECS + 1, Ordering::AcqRel);
         let expired = app
             .oneshot(stream_request(
                 &format!("/media/{MINT}"),
@@ -3020,31 +4049,42 @@ pub(in crate::api) mod tests {
             .unwrap();
         assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
 
+        // Challenges charge no wallet budget; authenticated calls do, across IPs.
         let mut per_wallet = enabled_config();
         per_wallet.per_ip_requests_per_min = 10;
         per_wallet.per_wallet_requests_per_min = 1;
-        let app = router(per_wallet, MockBackend::new(true)).unwrap();
-        let first = app
-            .clone()
-            .oneshot(json_request(
-                "/siwe/challenge",
-                json!({ "wallet": wallet_a }),
-                ORIGIN_VALUE,
-                peer(1),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(first.status(), StatusCode::OK);
-        let denied = app
-            .oneshot(json_request(
-                "/siwe/challenge",
-                json!({ "wallet": wallet_a }),
-                ORIGIN_VALUE,
-                peer(2),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let (app, state) = app_and_state(per_wallet, MockBackend::new(true), now);
+        for address in [peer(1), peer(2)] {
+            let challenge = app
+                .clone()
+                .oneshot(json_request(
+                    "/siwe/challenge",
+                    json!({ "wallet": wallet_a }),
+                    ORIGIN_VALUE,
+                    address,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(challenge.status(), StatusCode::OK);
+        }
+        let session = state.issue_token(&wallet_a, None).unwrap();
+        let mut statuses = Vec::new();
+        for address in [peer(3), peer(4)] {
+            let prepared = app
+                .clone()
+                .oneshot(authed_json_request(
+                    "/custody/prepare",
+                    &session,
+                    json!({ "wallet": wallet_a, "mint_id": CUSTODY_MINT }),
+                    ORIGIN_VALUE,
+                    address,
+                ))
+                .await
+                .unwrap();
+            statuses.push(prepared.status());
+        }
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS]);
 
         let mut stream_rate = enabled_config();
         stream_rate.per_ip_requests_per_min = 1;
@@ -3122,15 +4162,86 @@ pub(in crate::api) mod tests {
     }
 
     #[tokio::test]
-    async fn pending_nonce_map_is_bounded_and_evicts_oldest() {
+    async fn full_challenge_store_refuses_newcomers_and_keeps_live_challenges() {
         let mut config = enabled_config();
-        config.max_pending_nonces = 1;
-        let (key, wallet) = wallet_key(16);
+        config.max_pending_nonces = 2;
         let app = router(config, MockBackend::new(true)).unwrap();
-        let first = challenge_for(&app, &wallet, Some(MINT), peer(1)).await;
-        let _second = challenge_for(&app, &wallet, Some(MINT), peer(1)).await;
-        let evicted = verify_for(&app, &key, &first, Some(MINT), peer(1)).await;
-        assert_eq!(evicted.status(), StatusCode::UNAUTHORIZED);
+        let (key_a, wallet_a) = wallet_key(16);
+        let (key_b, wallet_b) = wallet_key(17);
+        let (_, wallet_c) = wallet_key(18);
+        let first = challenge_for(&app, &wallet_a, Some(MINT), peer(1)).await;
+        let second = challenge_for(&app, &wallet_b, Some(MINT), peer(2)).await;
+        let refused = app
+            .clone()
+            .oneshot(json_request(
+                "/siwe/challenge",
+                json!({ "wallet": wallet_c }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        for (key, challenge, address) in [(&key_a, &first, peer(1)), (&key_b, &second, peer(2))] {
+            let verified = verify_for(&app, key, challenge, Some(MINT), address).await;
+            assert_eq!(verified.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn per_ip_challenge_cap_refuses_only_that_caller() {
+        let mut config = enabled_config();
+        config.per_ip_max_pending_nonces = 1;
+        let app = router(config, MockBackend::new(true)).unwrap();
+        let (key, wallet) = wallet_key(19);
+        let (_, other) = wallet_key(20);
+        let first = challenge_for(&app, &wallet, None, peer(1)).await;
+        let second = app
+            .clone()
+            .oneshot(json_request(
+                "/siwe/challenge",
+                json!({ "wallet": other }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        challenge_for(&app, &other, None, peer(2)).await;
+        let verified = verify_for(&app, &key, &first, None, peer(1)).await;
+        assert_eq!(verified.status(), StatusCode::OK);
+        // A consumed challenge frees the caller's slot.
+        challenge_for(&app, &other, None, peer(1)).await;
+    }
+
+    #[tokio::test]
+    async fn login_traffic_does_not_spend_a_wallets_playback_budget() {
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let mut config = enabled_config();
+        config.per_wallet_requests_per_min = 2;
+        let (app, state) = app_and_state(config, MockBackend::new(true), now);
+        let (_, victim) = wallet_key(21);
+        let (attacker_key, _) = wallet_key(22);
+        for _ in 0..4 {
+            let challenge = challenge_for(&app, &victim, None, peer(9)).await;
+            let failed = verify_for(&app, &attacker_key, &challenge, None, peer(9)).await;
+            assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
+        }
+        let session = state.issue_token(&victim, None).unwrap();
+        for _ in 0..2 {
+            let prepared = app
+                .clone()
+                .oneshot(authed_json_request(
+                    "/custody/prepare",
+                    &session,
+                    json!({ "wallet": victim, "mint_id": CUSTODY_MINT }),
+                    ORIGIN_VALUE,
+                    peer(1),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(prepared.status(), StatusCode::OK);
+        }
     }
 
     #[test]

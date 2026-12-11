@@ -2479,6 +2479,7 @@ mod tests {
                 "protocol_version": MEDIA_PROVIDER_PROTOCOL_VERSION,
                 "version": "0.7.2-alpha.5",
                 "configured": true,
+                "tools_available": true,
                 "supported_operations": ["status", "prepare"],
             }
         })

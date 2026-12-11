@@ -859,8 +859,12 @@ pub(super) async fn prepare_runtime_custody_library_source(
         RuntimeMediaPreparationState::EffectPending => {
             anyhow::bail!(RUNTIME_MEDIA_PREPARATION_RECONCILIATION_MESSAGE);
         }
+        // Failed for this attempt; Start over sets it aside so a new attempt
+        // prepares the file again.
         RuntimeMediaPreparationState::Failed => {
-            anyhow::bail!("Runtime custody media preparation failed");
+            return Err(RuntimeCustodyAttemptConflict::media_preparation_failed(
+                None,
+            ));
         }
         RuntimeMediaPreparationState::Prepared => {
             validate_runtime_media_staging_root(&staging_root)?;
@@ -961,12 +965,19 @@ pub(super) async fn prepare_runtime_custody_library_source(
     let output = match invoke_runtime_media_provider_prepare(registry, record.operation_id()).await
     {
         Ok(output) => output,
-        Err(RuntimeMediaProviderPrepareError::Settled) => {
+        Err(RuntimeMediaProviderPrepareError::Settled(failure)) => {
             journal
                 .mark_media_preparation_failed(record.request_id())
                 .map_err(|_| anyhow::anyhow!(RUNTIME_MEDIA_PREPARATION_RECONCILIATION_MESSAGE))?;
             let _ = fs::remove_dir_all(&operation_root);
-            anyhow::bail!("Runtime custody media preparation failed");
+            tracing::warn!(
+                operation_id = %hex::encode(record.operation_id().as_bytes()),
+                reason = failure.map_or("unknown", RuntimeMediaPreparationFailure::code),
+                "media preparation failed"
+            );
+            return Err(RuntimeCustodyAttemptConflict::media_preparation_failed(
+                failure,
+            ));
         }
         Err(RuntimeMediaProviderPrepareError::Unknown) => {
             anyhow::bail!(RUNTIME_MEDIA_PREPARATION_RECONCILIATION_MESSAGE);

@@ -12,7 +12,8 @@ use crate::{
     WalletAddress, MAX_SESSION_RECIPIENTS_V2,
 };
 
-pub const MAX_RIGHTS_REQUEST_LIFETIME_SECS: u64 = 5 * 60;
+/// A rights request lives at most one viewing session.
+pub const MAX_RIGHTS_REQUEST_LIFETIME_SECS: u64 = crate::VIEWING_SESSION_MAX_SECS;
 pub const RIGHTS_CLOCK_SKEW_SECS: u64 = 5;
 const WALLET_SIGNATURE_BYTES: usize = 65;
 /// The version named on the first line of the V2 consent text and at the end

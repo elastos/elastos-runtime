@@ -43,6 +43,8 @@ struct InitRequestConfig {
     max_source_width: u32,
     max_source_height: u32,
     max_source_fps: u32,
+    tool_check_timeout_ms: u64,
+    tool_check_max_output_bytes: usize,
 }
 
 impl Default for InitRequestConfig {
@@ -58,6 +60,8 @@ impl Default for InitRequestConfig {
             max_source_width: 1920,
             max_source_height: 1080,
             max_source_fps: 60,
+            tool_check_timeout_ms: 3_000,
+            tool_check_max_output_bytes: 64 * 1024,
         }
     }
 }
@@ -209,7 +213,7 @@ impl ToolFixture {
         fs::write(
             &ffprobe_path,
             format!(
-                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" > '{pid}'\n: > '{args}'\nfor arg in \"$@\"; do\n  printf '%s\\n' \"$arg\" >> '{args}'\ndone\nmode=\"$(tr -d '\\n' < '{mode}')\"\ncat '{stdout}'\nif [ -s '{stderr}' ]; then\n  cat '{stderr}' >&2\nfi\nif [ \"$mode\" = 'hang_after_output' ]; then\n  while :; do sleep 1; done\nfi\n",
+                "#!/bin/sh\nset -eu\nmode=\"$(tr -d '\\n' < '{mode}')\"\nif [ \"$mode\" = 'broken' ]; then\n  exit 134\nfi\nif [ \"${{1:-}}\" = '-version' ]; then\n  if [ \"$mode\" = 'slow_version' ]; then\n    sleep 2\n  fi\n  echo 'mock version'\n  exit 0\nfi\nprintf '%s\\n' \"$$\" > '{pid}'\n: > '{args}'\nfor arg in \"$@\"; do\n  printf '%s\\n' \"$arg\" >> '{args}'\ndone\nmode=\"$(tr -d '\\n' < '{mode}')\"\ncat '{stdout}'\nif [ -s '{stderr}' ]; then\n  cat '{stderr}' >&2\nfi\nif [ \"$mode\" = 'hang_after_output' ]; then\n  while :; do sleep 1; done\nfi\n",
                 pid = ffprobe_pid.display(),
                 args = ffprobe_args_log.display(),
                 stdout = ffprobe_stdout.display(),
@@ -224,7 +228,7 @@ impl ToolFixture {
         fs::write(
             &ffmpeg_path,
             format!(
-                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" > '{pid}'\n: > '{args}'\nmanifest=''\nfor arg in \"$@\"; do\n  manifest=\"$arg\"\n  printf '%s\\n' \"$arg\" >> '{args}'\ndone\nmode=\"$(tr -d '\\n' < '{mode}')\"\nif [ -s '{stderr}' ]; then\n  cat '{stderr}' >&2\nfi\n\
+                "#!/bin/sh\nset -eu\nmode=\"$(tr -d '\\n' < '{mode}')\"\nif [ \"$mode\" = 'broken' ]; then\n  exit 134\nfi\nif [ \"${{1:-}}\" = '-version' ]; then\n  if [ \"$mode\" = 'slow_version' ]; then\n    sleep 2\n  fi\n  echo 'mock version'\n  exit 0\nfi\nprintf '%s\\n' \"$$\" > '{pid}'\n: > '{args}'\nmanifest=''\nfor arg in \"$@\"; do\n  manifest=\"$arg\"\n  printf '%s\\n' \"$arg\" >> '{args}'\ndone\nmode=\"$(tr -d '\\n' < '{mode}')\"\nif [ -s '{stderr}' ]; then\n  cat '{stderr}' >&2\nfi\n\
 video0() {{\n  cp '{init_src}' ./0/init.mp4\n  cp '{seg0}' ./0/segments/00000000.m4s\n  cp '{seg1}' ./0/segments/00000001.m4s\n}}\n\
 video1() {{\n  cp '{init_src}' ./0/init.mp4\n  cp '{seg0}' ./0/segments/00000001.m4s\n  cp '{seg1}' ./0/segments/00000002.m4s\n}}\n\
 audio1() {{\n  cp '{audio_init_src}' \"./$1/init.mp4\"\n  cp '{seg0}' \"./$1/segments/00000001.m4s\"\n  cp '{seg1}' \"./$1/segments/00000002.m4s\"\n}}\n\
@@ -288,7 +292,9 @@ case \"$mode\" in\n  success)\n    video0\n    cp '{audio_init_src}' ./1/init.mp
                     "max_source_height": config.max_source_height,
                     "max_source_fps": config.max_source_fps,
                     "max_segment_count": config.max_segment_count,
-                    "max_total_output_bytes": config.max_total_output_bytes
+                    "max_total_output_bytes": config.max_total_output_bytes,
+                    "tool_check_timeout_ms": config.tool_check_timeout_ms,
+                    "tool_check_max_output_bytes": config.tool_check_max_output_bytes
                 }
             }
         })
@@ -787,10 +793,12 @@ fn process_init_status_prepare_shutdown_emits_video_and_audio_renditions() {
     let init = provider.request_json(fixture.init_request(InitRequestConfig::default()));
     assert_eq!(init["status"], "ok");
     assert_eq!(init["data"]["configured"], true);
+    assert_eq!(init["data"]["tools_available"], true);
 
     let status = provider.request_json(json!({"op":"status"}));
     assert_eq!(status["status"], "ok");
     assert_eq!(status["data"]["provider"], "media-provider");
+    assert_eq!(status["data"]["tools_available"], true);
 
     let prepare = provider.request_json(runtime_prepare_request());
     assert_eq!(prepare["status"], "ok", "{prepare}");
@@ -907,6 +915,7 @@ fn process_stall_timeout_returns_settled_error_and_provider_remains_available() 
     assert_eq!(prepare["status"], "error");
     assert_eq!(prepare["code"], "internal_error");
     assert_eq!(prepare["data"]["operation_settled"], true);
+    assert_eq!(prepare["data"]["reason"], "stalled");
     assert!(!process_exists(read_pid_within(&fixture.ffmpeg_pid)));
 
     let status = provider.request_json(json!({"op":"status"}));
@@ -962,6 +971,7 @@ fn process_prepare_kills_ffmpeg_once_its_output_stops_growing() {
     assert_eq!(prepare["status"], "error");
     assert_eq!(prepare["code"], "internal_error");
     assert_eq!(prepare["data"]["operation_settled"], true);
+    assert_eq!(prepare["data"]["reason"], "stalled");
     assert!(!process_exists(read_pid_within(&fixture.ffmpeg_pid)));
 
     provider.shutdown_and_assert_clean();
@@ -1067,6 +1077,103 @@ fn process_prepare_rejects_nonzero_ffmpeg_exit() {
     provider.shutdown_and_assert_clean();
 }
 
+/// A tool that cannot start (a missing shared library aborts it the same way)
+/// is reported at init and named on every prepare, instead of reading as a
+/// fault in the source.
+#[test]
+fn process_reports_tools_unavailable_when_a_tool_cannot_run() {
+    for broken in ["ffprobe", "ffmpeg"] {
+        let fixture = ToolFixture::new();
+        match broken {
+            "ffprobe" => fixture.set_ffprobe_mode("broken"),
+            _ => fixture.set_ffmpeg_mode("broken"),
+        }
+        fixture.prepare_operation();
+        let mut provider = ProviderProcess::start();
+        let init = provider.request_json(fixture.init_request(InitRequestConfig::default()));
+        assert_eq!(init["status"], "ok", "{broken}: {init}");
+        assert_eq!(init["data"]["configured"], true);
+        assert_eq!(init["data"]["tools_available"], false, "{broken}");
+
+        let prepare = provider.request_json(runtime_prepare_request());
+        assert_eq!(prepare["status"], "error");
+        assert_eq!(prepare["code"], "internal_error");
+        assert_eq!(
+            prepare["message"], "media tools are unavailable",
+            "{broken}"
+        );
+        assert_eq!(prepare["data"]["reason"], "tools_unavailable", "{broken}");
+        assert_eq!(prepare["data"]["operation_settled"], true);
+
+        let status = provider.request_json(json!({"op":"status"}));
+        assert_eq!(status["data"]["tools_available"], false);
+        provider.shutdown_and_assert_clean();
+    }
+}
+
+/// A tool that stops starting after init (a package upgrade removed a library
+/// it loads) is found before the preparation does any work: the source is
+/// never probed and the preparation names the tools.
+#[test]
+fn process_prepare_checks_its_tools_before_any_work() {
+    for broken in ["ffprobe", "ffmpeg"] {
+        let fixture = ToolFixture::new();
+        fixture.prepare_operation();
+        let mut provider = ProviderProcess::start();
+        let init = provider.request_json(fixture.init_request(InitRequestConfig::default()));
+        assert_eq!(init["data"]["tools_available"], true, "{broken}");
+        match broken {
+            "ffprobe" => fixture.set_ffprobe_mode("broken"),
+            _ => fixture.set_ffmpeg_mode("broken"),
+        }
+
+        let prepare = provider.request_json(runtime_prepare_request());
+        assert_eq!(prepare["data"]["reason"], "tools_unavailable", "{broken}");
+        assert!(
+            !fixture.ffprobe_args_log.exists(),
+            "{broken}: the source was probed before the tools were checked"
+        );
+        provider.shutdown_and_assert_clean();
+    }
+}
+
+/// The start check's bound comes from the provider's config, which the
+/// Runtime writes from its one setting: a tool slower than it is unavailable.
+#[test]
+fn process_tool_check_uses_the_configured_bound() {
+    let fixture = ToolFixture::new();
+    fixture.set_ffmpeg_mode("slow_version");
+    fixture.prepare_operation();
+    let mut provider = ProviderProcess::start();
+    let init = provider.request_json(fixture.init_request(InitRequestConfig {
+        tool_check_timeout_ms: 300,
+        ..InitRequestConfig::default()
+    }));
+    assert_eq!(init["data"]["configured"], true, "{init}");
+    assert_eq!(init["data"]["tools_available"], false, "{init}");
+    provider.shutdown_and_assert_clean();
+}
+
+/// The bound is required: a config without it is not configured.
+#[test]
+fn process_init_requires_the_tool_check_bound() {
+    let fixture = ToolFixture::new();
+    let mut request = fixture.init_request(InitRequestConfig::default());
+    let extra = request["config"]["extra"].as_object_mut().unwrap();
+    extra.remove("tool_check_timeout_ms");
+    let mut provider = ProviderProcess::start();
+    let init = provider.request_json(request);
+    assert_ne!(init["data"]["configured"], true, "{init}");
+    let mut zero = fixture.init_request(InitRequestConfig {
+        tool_check_timeout_ms: 0,
+        ..InitRequestConfig::default()
+    });
+    zero["config"]["extra"]["tool_check_max_output_bytes"] = json!(64 * 1024);
+    let init = provider.request_json(zero);
+    assert_ne!(init["data"]["configured"], true, "{init}");
+    provider.shutdown_and_assert_clean();
+}
+
 #[test]
 fn process_prepare_rejects_malformed_probe_output() {
     let fixture = ToolFixture::new();
@@ -1079,6 +1186,8 @@ fn process_prepare_rejects_malformed_probe_output() {
     let prepare = provider.request_json(runtime_prepare_request());
     assert_eq!(prepare["status"], "error");
     assert_eq!(prepare["code"], "internal_error");
+    assert_eq!(prepare["message"], "the source could not be read as media");
+    assert_eq!(prepare["data"]["reason"], "probe_failed");
 
     provider.shutdown_and_assert_clean();
 }
@@ -1881,6 +1990,7 @@ fn process_prepare_refuses_a_part_over_the_part_rule_with_a_clear_message() {
         "a prepared media part exceeds the 2 MiB part limit"
     );
     assert_eq!(prepare["data"]["operation_settled"], true);
+    assert_eq!(prepare["data"]["reason"], "part_too_large");
 
     // The init is held to the same rule, with the same message.
     fixture.set_ffmpeg_mode("over_part_rule_init");
@@ -1893,7 +2003,8 @@ fn process_prepare_refuses_a_part_over_the_part_rule_with_a_clear_message() {
 
     fixture.set_ffmpeg_mode("exit_nonzero");
     let prepare = provider.request_json(runtime_prepare_request());
-    assert_eq!(prepare["message"], "media preparation failed");
+    assert_eq!(prepare["message"], "the source could not be converted");
+    assert_eq!(prepare["data"]["reason"], "transcode_failed");
 
     provider.shutdown_and_assert_clean();
 }

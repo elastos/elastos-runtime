@@ -41,7 +41,8 @@ backend verifies before it asks quorum holders for clear bytes:
 1. `POST /custody/prepare` — start a bounded read session for a mint the wallet
    owns. The caller sends the SIWE bearer token in the `Authorization` header.
 2. `POST /custody/open` — complete the session open after the rights signature
-   is validated. The JSON response includes a short-lived custody bearer token
+   is validated. The caller sends the same SIWE bearer token, for the same
+   wallet, in the `Authorization` header. The JSON response includes a short-lived custody bearer token
    (`elastos.public-web-viewer.custody-session.v1`) and a viewer session handle.
 3. `GET /media/<mint_id>` and `GET /object/<mint_id>/<chunk_index>` — stream one
    bounded part. Send the custody bearer from step 2 in the `Authorization:
@@ -56,8 +57,29 @@ backend those `GET /media/<mint_id>` and `GET /object/<mint_id>/<chunk_index>`
 calls return `401` until the wallet completes the prepare/open chain and uses
 the custody bearer from `POST /custody/open`.
 
-The gateway applies the same wallet, IP, request-rate, concurrent-stream, and
-temporary-staging limits on every path above.
+The gateway applies wallet, IP, request-rate, concurrent-stream, and
+temporary-staging limits on every path above, in separate budgets:
+
+- Sign-in (`/siwe/challenge`, `/siwe/verify`) has its own per-IP budget. A
+  wallet's budget is charged only after its signature is checked, so sign-in
+  traffic cannot spend a wallet's playback budget.
+- Prepare, open and reads share the playback budgets (per IP, per wallet, and
+  concurrent streams).
+- `POST /custody/close` has its own small per-IP and per-wallet allowance and
+  takes no stream slot, so a session can always be released while playback
+  limits are saturated.
+
+Pending sign-in challenges and pending prepares are never evicted to make room.
+When the global challenge store is full, or one IP holds
+`per_ip_max_pending_nonces` live challenges (default 8), a new challenge is
+refused with `429` until one is used or expires. Callers behind one shared NAT
+address share that per-IP allowance, so many buyers on one address can see
+refusals at busy times. Size `per_ip_max_pending_nonces` and the global
+`max_pending_nonces` for the expected NAT population, and rate-limit at the
+edge. Pending prepares are likewise refused, not evicted, at the global cap
+and at the per-wallet cap (`per_wallet_max_concurrent_streams`). The cap check
+made before the pool work starts is not a reservation: two prepares can both
+pass it, and the second is then refused when it is stored (fail closed).
 
 The injected backend performs the WCI ownership and 2-of-3 retrieval work. It
 returns one bounded staged part. The public module does not hold a custody

@@ -18,6 +18,14 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use zip::{ZipArchive, ZipWriter};
 
+#[path = "library_redaction.rs"]
+mod redaction;
+
+#[cfg(test)]
+use redaction::text_names_a_local_path;
+pub(crate) use redaction::{hides_a_local_path, is_raw_fault};
+use redaction::{redact_account_addresses, redact_evm_address_runs};
+
 const LIBRARY_OBJECT_SCHEMA: &str = "elastos.library.object/v1";
 const LIBRARY_ROOT_SCHEMA: &str = "elastos.library.root/v1";
 const LIBRARY_EVENT_SCHEMA: &str = "elastos.library.event/v1";
@@ -639,7 +647,7 @@ const RUNTIME_CUSTODY_ROYALTY_TOTAL_UNITS: u32 = 950;
 /// Upper bound on a cover thumbnail, before base64. Large enough for a real
 /// cover, small enough that a publish cannot be used to push arbitrary bulk
 /// through the metadata directory.
-const RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Validated listing terms. Distinct from the request type so nothing
 /// downstream can reach an unvalidated field.
@@ -9807,7 +9815,11 @@ fn provider_error_from(code: &str, error: &anyhow::Error) -> Value {
     let text = error.to_string();
     let hidden = hides_a_local_path(&text) || is_raw_fault(error);
     if hidden || error.chain().nth(1).is_some() {
-        tracing::warn!("Library request failed: {error:#}");
+        if crate::protected_content_runtime::is_expected_wait(error) {
+            tracing::debug!("Library request is waiting: {error:#}");
+        } else {
+            tracing::warn!("Library request failed: {error:#}");
+        }
     }
     let message = if hidden {
         LIBRARY_INTERNAL_ERROR_MESSAGE
@@ -9820,64 +9832,6 @@ fn provider_error_from(code: &str, error: &anyhow::Error) -> Value {
         response["reason"] = Value::String(reason.to_string());
     }
     response
-}
-
-/// Whether the outermost error is itself a file system or parse error, whose
-/// text is OS or parser output rather than a sentence for the caller.
-pub(crate) fn is_raw_fault(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .next()
-        .is_some_and(|outer| outer.is::<std::io::Error>() || outer.is::<serde_json::Error>())
-}
-
-/// Whether an error text must be replaced by a fixed sentence before it
-/// reaches a caller: it names an absolute local path.
-pub(crate) fn hides_a_local_path(text: &str) -> bool {
-    text_names_a_local_path(text)
-}
-
-/// Whether `text` names an absolute local path: a `/` that starts a word
-/// (after a space, quote or bracket) and is followed by a name, or a Windows
-/// drive path such as `C:\`. A URI such as `localhost://Users/x` and a
-/// relative name such as `Documents/a.txt` do not count.
-fn text_names_a_local_path(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.iter().enumerate().any(|(at, &byte)| {
-        let before = at.checked_sub(1).map(|i| bytes[i]);
-        let after = bytes.get(at + 1).copied();
-        let starts_word = matches!(
-            before,
-            None | Some(
-                b' ' | b'"'
-                    | b'\''
-                    | b'('
-                    | b'['
-                    | b'{'
-                    | b'<'
-                    | b'|'
-                    | b'@'
-                    | b'`'
-                    | b'='
-                    | b':'
-                    | b','
-                    | b';'
-                    | b'\t'
-                    | b'\n'
-            )
-        );
-        let file_uri_path =
-            bytes[..at].ends_with(b"file://") || bytes[..at].ends_with(b"file://localhost");
-        let unix = byte == b'/'
-            && (starts_word || file_uri_path)
-            && after.is_some_and(|next| {
-                next.is_ascii_alphanumeric() || matches!(next, b'.' | b'_' | b'~')
-            });
-        let windows = byte == b':'
-            && after == Some(b'\\')
-            && before.is_some_and(|letter| letter.is_ascii_alphabetic());
-        unix || windows
-    })
 }
 
 #[cfg(test)]
@@ -9901,6 +9855,9 @@ fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
         error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyAttemptConflict>()
     {
         response["attempt_conflict"] = conflict.as_json();
+        if let Some(failure) = conflict.media_failure() {
+            response["media_preparation"] = json!({"reason": failure.code()});
+        }
         typed_sentence = Some(conflict.to_string());
     }
     if let Some(unusable) = error
@@ -10027,7 +9984,11 @@ fn provider_error_with_detail(code: &str, error: &anyhow::Error, detail: String)
     let text = error.to_string();
     let hidden = hides_a_local_path(&text) || is_raw_fault(error);
     if hidden || error.chain().nth(1).is_some() {
-        tracing::warn!("Library request failed: {error:#}");
+        if crate::protected_content_runtime::is_expected_wait(error) {
+            tracing::debug!("Library request is waiting: {error:#}");
+        } else {
+            tracing::warn!("Library request failed: {error:#}");
+        }
     }
     let message = if hidden {
         LIBRARY_INTERNAL_ERROR_MESSAGE
@@ -10054,45 +10015,6 @@ fn marketplace_buy_error_from(marketplace_buy: bool, error: &anyhow::Error) -> V
     let mut response = provider_error_with_detail("library_error", error, detail);
     redact_account_addresses(&mut response);
     response
-}
-
-/// D14 for a Marketplace buy (R31): the page never learns this Home's account.
-/// A node's own sentence can name it ("insufficient funds ... address 0x…"),
-/// and `detail` carries such sentences, so every `0x` + 40-hex run in `message`
-/// and `detail` becomes `0x…`. Typed fields (`code`, `current`,
-/// `buy_progress`) are left exactly as they are: they are built to carry no
-/// account, and `current` names a seller the page was already shown.
-fn redact_account_addresses(response: &mut Value) {
-    for key in ["message", "detail"] {
-        if let Some(Value::String(text)) = response.get_mut(key) {
-            *text = redact_evm_address_runs(text);
-        }
-    }
-}
-
-/// Replace every `0x` followed by at least 40 hex digits with `0x…`.
-fn redact_evm_address_runs(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let is_prefix = bytes[index] == b'0' && matches!(bytes.get(index + 1), Some(b'x' | b'X'));
-        if is_prefix {
-            let digits = bytes[index + 2..]
-                .iter()
-                .take_while(|byte| byte.is_ascii_hexdigit())
-                .count();
-            if digits >= 40 {
-                out.push_str("0x\u{2026}");
-                index += 2 + digits;
-                continue;
-            }
-        }
-        let ch = text[index..].chars().next().unwrap_or('\u{fffd}');
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
 }
 
 /// The cause chain beneath the outermost error, outermost first.
@@ -10455,6 +10377,11 @@ mod tests {
                 "dispatch_uncertain",
                 "Runtime custody mint requires cleanup reconciliation",
             ),
+            (
+                RuntimeCustodyAttemptConflictReason::MediaPreparationFailed,
+                "media_preparation_failed",
+                "Runtime custody media preparation failed",
+            ),
         ] {
             let value = super::provider_error_from(
                 "library_error",
@@ -10598,6 +10525,57 @@ mod tests {
     /// over the old shared sentence is `awaits_person`: one of these needs the
     /// creator to go and approve something, and the other needs them to do
     /// nothing at all.
+    /// A failed media preparation answers with its fixed reason code and the
+    /// sentence for it, never with the generic "could not protect" text.
+    #[test]
+    fn provider_error_from_carries_the_media_preparation_reason() {
+        use crate::protected_content_runtime::{
+            RuntimeCustodyAttemptConflict, RuntimeMediaPreparationFailure,
+        };
+        let failure = RuntimeMediaPreparationFailure::ToolsUnavailable;
+        let value = super::provider_error_from(
+            "library_error",
+            &RuntimeCustodyAttemptConflict::media_preparation_failed(Some(failure)),
+        );
+        assert_eq!(value["media_preparation"]["reason"], "tools_unavailable");
+        assert_eq!(
+            value["attempt_conflict"]["reason"],
+            "media_preparation_failed"
+        );
+        assert_eq!(value["message"], failure.sentence());
+        // Without a known reason: the conflict alone, with the plain sentence.
+        let value = super::provider_error_from(
+            "library_error",
+            &RuntimeCustodyAttemptConflict::media_preparation_failed(None),
+        );
+        assert!(value.get("media_preparation").is_none());
+        assert_eq!(
+            value["attempt_conflict"]["reason"],
+            "media_preparation_failed"
+        );
+        assert_eq!(value["message"], "Runtime custody media preparation failed");
+    }
+
+    /// Waiting for a wallet or for finality is the expected state of a mint,
+    /// not a fault: it is told apart so the log keeps WARN for real failures.
+    #[test]
+    fn an_expected_wait_is_told_apart_from_a_failure() {
+        use crate::protected_content_runtime::{
+            is_expected_wait, provider_refusal_is_expected_wait, RuntimeCustodyEffectPending,
+        };
+        let pending = anyhow::Error::new(RuntimeCustodyEffectPending::awaiting_finality(1))
+            .context("Runtime custody creator mint is pending exact Wallet or Chain settlement");
+        assert!(is_expected_wait(&pending));
+        assert!(!is_expected_wait(&anyhow::anyhow!(
+            "chain provider is unavailable"
+        )));
+        assert!(provider_refusal_is_expected_wait("item_binding_not_final"));
+        assert!(provider_refusal_is_expected_wait(
+            "protected_content_mint_receipt_pending"
+        ));
+        assert!(!provider_refusal_is_expected_wait("internal_error"));
+    }
+
     #[test]
     fn provider_error_from_carries_the_typed_effect_pending_state() {
         let external =
@@ -10647,6 +10625,29 @@ mod tests {
         assert_eq!(value["effect_pending"]["awaits_person"], false);
         assert!(value["effect_pending"].get("external_signer").is_none());
         assert!(value["effect_pending"].get("connector_id").is_none());
+        assert!(value["effect_pending"].get("wait").is_none());
+        assert!(value["effect_pending"].get("ready_at").is_none());
+
+        // A confirmed transaction waiting for finality says so, with when to
+        // expect it, and its sentence no longer claims it is unconfirmed.
+        let finality =
+            crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_finality(
+                1_796_934_178,
+            );
+        assert!(!finality.awaits_person());
+        assert_eq!(finality.reason_label(), "chain_settlement");
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(finality));
+        assert_eq!(value["effect_pending"]["reason"], "chain_settlement");
+        assert_eq!(value["effect_pending"]["wait"], "finality");
+        assert_eq!(value["effect_pending"]["ready_at"], 1_796_934_178_u64);
+        let sentence =
+            crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_finality(1)
+                .to_string();
+        assert!(sentence.contains("confirmed"), "{sentence}");
+        assert!(
+            !sentence.contains("waiting for the network to confirm"),
+            "{sentence}"
+        );
 
         let plain = super::provider_error_from("library_error", &anyhow!("only"));
         assert!(plain.get("effect_pending").is_none());

@@ -39,6 +39,7 @@ fn audit_j3_f10_a_dropped_pool_read_answers_the_typed_transient_code() {
         include_str!("../../protected_content_runtime/library_publish.rs"),
         include_str!("../../protected_content_runtime/listing.rs"),
         include_str!("../../protected_content_runtime/viewer.rs"),
+        include_str!("../../protected_content_runtime/viewer_wallet.rs"),
     );
     let start = read
         .find("async fn read_runtime_custody_pool_part(")

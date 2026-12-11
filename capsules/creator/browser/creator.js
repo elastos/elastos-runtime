@@ -47,10 +47,13 @@
 // approving in a connector means leaving this page, finding the wallet and
 // coming back. The chain budget is short because nothing is being asked of
 // anyone — if Base has not produced evidence in two minutes, something is
-// wrong and saying so beats spinning.
+// wrong and saying so beats spinning. Finality is different: the transaction
+// is already confirmed and Base finalizes it in about 15 minutes, so that wait
+// gets a budget well past it.
 const PENDING_POLL_INTERVAL_MS = 3000;
 const PENDING_PERSON_BUDGET_MS = 5 * 60 * 1000;
 const PENDING_CHAIN_BUDGET_MS = 2 * 60 * 1000;
+const PENDING_FINALITY_BUDGET_MS = 30 * 60 * 1000;
 
 const CHUNKED_UPLOAD_THRESHOLD_BYTES = 512 * 1024;
 const CHUNKED_UPLOAD_BYTES = 512 * 1024;
@@ -902,9 +905,9 @@ export function creatorMintFrom(envelope) {
 
 /**
  * Reads the refusal of an earlier attempt that cannot continue as it stands:
- * the file changed, the account or deployment it started under changed, or a
- * request it sent has an unknown outcome. Each stays refused, and each is
- * answered by Start over.
+ * the file changed, the account or deployment it started under changed, a
+ * request it sent has an unknown outcome, or its media preparation failed.
+ * Each stays refused, and each is answered by Start over.
  */
 export function attemptConflictFrom(envelope) {
   const conflict = envelope && envelope.attempt_conflict;
@@ -991,7 +994,31 @@ export function effectPendingFrom(envelope) {
     reason: String(pending.reason || ""),
     awaitsPerson: pending.awaits_person === true,
     connectorId: pending.connector_id ? String(pending.connector_id) : "",
+    // A confirmed transaction waiting for finality, with the server's
+    // estimate (unix seconds) of when the listing completes, when it has one.
+    finality: pending.wait === "finality",
+    readyAt:
+      Number.isSafeInteger(pending.ready_at) && pending.ready_at > 0 ? pending.ready_at : null,
   };
+}
+
+/**
+ * What a finality wait says: the transaction is confirmed, the network is
+ * finalizing it, and roughly when the listing completes on its own.
+ */
+export function finalityWaitText(pending, nowMs) {
+  const readyAt = pending && pending.readyAt;
+  let when = "usually about 15 min";
+  if (readyAt) {
+    const leftMs = readyAt * 1000 - nowMs;
+    when =
+      leftMs <= 0
+        ? "any moment now"
+        : leftMs < 60_000
+          ? "under a minute left"
+          : `about ${Math.round(leftMs / 60_000)} min left`;
+  }
+  return `Confirmed on chain. The network is finalizing it (${when}); the listing completes on its own and you can leave this page.`;
 }
 
 /**
@@ -1010,7 +1037,8 @@ export function effectPendingFrom(envelope) {
  * inheriting the time spent waiting for something else.
  */
 export function pendingPhase(previous, pending, nowMs) {
-  const reason = pending && pending.awaitsPerson ? "person" : "chain";
+  const reason =
+    pending && pending.awaitsPerson ? "person" : pending && pending.finality ? "finality" : "chain";
   const startedAt = previous && previous.reason === reason ? previous.startedAt : nowMs;
   return { reason, startedAt, waitedMs: Math.max(0, nowMs - startedAt) };
 }
@@ -1019,9 +1047,10 @@ export function pendingPhase(previous, pending, nowMs) {
  * How long this page will keep asking, for the wait it is actually in.
  */
 export function pendingBudgetMs(phase) {
-  return phase && phase.reason === "person"
-    ? PENDING_PERSON_BUDGET_MS
-    : PENDING_CHAIN_BUDGET_MS;
+  if (phase && phase.reason === "person") {
+    return PENDING_PERSON_BUDGET_MS;
+  }
+  return phase && phase.reason === "finality" ? PENDING_FINALITY_BUDGET_MS : PENDING_CHAIN_BUDGET_MS;
 }
 
 /**
@@ -1181,7 +1210,9 @@ export function failureDetailRows(error) {
   if (pending) {
     push(
       "Waiting for",
-      pending.reason === "chain_settlement"
+      pending.finality
+        ? "the network to finalize the confirmed transaction"
+        : pending.reason === "chain_settlement"
         ? "the network to confirm the transaction"
         : `a wallet approval${pending.connectorId ? ` in ${pending.connectorId}` : ""}`,
     );
@@ -1201,6 +1232,7 @@ export function failureDetailRows(error) {
       dispatch_uncertain: "a request it sent has an unknown outcome",
       approval_open: "its approval is still open. Decline it in Wallet, then try again, or resume it",
       listing_unreadable: "its listing could not be read, so it is kept as it is",
+      media_preparation_failed: "its media preparation failed",
     };
     // Why an approval could not be confirmed closed changes what helps.
     const causes = {
@@ -3234,6 +3266,9 @@ function bootCreatorApp() {
       const where = pending.connectorId || "your wallet";
       return `Waiting for you to approve this transaction in ${where}${elapsed}...`;
     }
+    if (pending.finality) {
+      return finalityWaitText(pending, Date.now());
+    }
     if (pending.reason === "chain_settlement") {
       return `Approved. Waiting for the network to confirm the transaction${elapsed}...`;
     }
@@ -3423,13 +3458,17 @@ function bootCreatorApp() {
     const was =
       pending && pending.awaitsPerson
         ? `an approval in ${where}`
-        : "the network to confirm the transaction";
+        : pending && pending.finality
+          ? "the network to finalize the confirmed transaction"
+          : "the network to confirm the transaction";
     if (paused) {
       setStatus(
         `Checking paused. The last thing this was waiting for was ${was}; it may have finished since. Check again to pick up the same listing.`,
       );
     } else if (pending && pending.awaitsPerson) {
       setStatus(`Waiting for ${was}. The listing continues on its own once you approve it.`);
+    } else if (pending && pending.finality) {
+      setStatus(finalityWaitText(pending, Date.now()));
     } else {
       setStatus("The transaction is approved and the network has not confirmed it yet.");
     }

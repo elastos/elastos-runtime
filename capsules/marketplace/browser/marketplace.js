@@ -827,10 +827,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // An item the index published inside the finality window may not be
     // final yet, so its card starts waiting. Only shown cards are then read,
     // a few at a time; this asks the chain nothing by itself.
+    // Runtime sends how long finality usually trails a mint; without it no
+    // card is presumed waiting, and each one's own read decides.
     const nowSecs = Math.floor(Date.now() / 1000);
     for (const item of state.catalog) {
       const readyAt = item.catalogOnly && item.accessState === "available"
-        ? estimatedReadyAt(item.publishedAt, nowSecs)
+        ? estimatedReadyAt(item.publishedAt, nowSecs, answer.finalityLagSecs)
         : null;
       if (readyAt !== null) {
         finalityWatch.estimate(catalogLedgerKey(item), readyAt);

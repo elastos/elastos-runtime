@@ -1853,6 +1853,7 @@ pub fn require_media_provider_status(status: &Value) -> anyhow::Result<()> {
             "protocol_version",
             "version",
             "configured",
+            "tools_available",
             "supported_operations",
         ],
     )?;
@@ -1865,6 +1866,15 @@ pub fn require_media_provider_status(status: &Value) -> anyhow::Result<()> {
     }
     if data.get("configured").and_then(Value::as_bool) != Some(true) {
         anyhow::bail!("media-provider is not configured");
+    }
+    // Broken tools still register the provider, so every prepare names the
+    // cause; the operator learns it here, at startup.
+    match data.get("tools_available").and_then(Value::as_bool) {
+        Some(true) => {}
+        Some(false) => tracing::warn!(
+            "media tools unavailable: this Home cannot prepare video or audio until its operator reinstalls them"
+        ),
+        None => anyhow::bail!("media-provider status has an unsupported shape"),
     }
     require_exact_provider_operations(data, MEDIA_PROVIDER_OPERATIONS, "media-provider")
 }

@@ -4549,6 +4549,55 @@ async fn polling_an_open_while_the_copy_awaits_finality_raises_no_approval_reque
     .is_none());
 }
 
+/// A pending open is kept for the approval window, but the Wallet request it
+/// replays lapses at the Wallet's own bound. Inside that gap the open must
+/// not be resumed: the replay would be refused, and the open has to start
+/// fresh with a new Wallet request instead.
+#[test]
+fn a_pending_open_resumes_only_while_its_wallet_request_lives() {
+    use elastos_wallet_contract::MAX_INVOCATION_TTL_SECS;
+    const NOW: u64 = 1_900_000_000;
+    let context = VerifiedWalletInvocationContext::new(
+        "person:local:resume",
+        "runtime-session:resume",
+        Some("proof:resume".to_string()),
+        "grant:resume",
+        "runtime",
+        "runtime-open-resume",
+    )
+    .unwrap();
+    let request = WalletProviderRequestV2::new(
+        &context,
+        "wallet-request:0123456789abcdef0123456789abcdef",
+        NOW,
+        NOW + MAX_INVOCATION_TTL_SECS,
+        WalletProviderOperationV2::RequestProtectedContentRightsSignature {
+            account_id: "0x1111111111111111111111111111111111111111".to_string(),
+            canonical_rights_request_hex: "00".to_string(),
+            reason: "Open protected content".to_string(),
+        },
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(&request).unwrap();
+    let late = NOW + MAX_INVOCATION_TTL_SECS + 700;
+    // The gap is real: the pending record still lives when its request is gone.
+    assert!(late < NOW + super::super::RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS);
+
+    assert!(super::super::pending_wallet_request_live(
+        &bytes,
+        NOW + MAX_INVOCATION_TTL_SECS - 1
+    ));
+    assert!(!super::super::pending_wallet_request_live(
+        &bytes,
+        NOW + MAX_INVOCATION_TTL_SECS
+    ));
+    assert!(!super::super::pending_wallet_request_live(&bytes, late));
+    assert!(!super::super::pending_wallet_request_live(
+        b"not a request",
+        NOW
+    ));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn open_runtime_custody_viewer_does_not_resume_open_pending_with_partial_cleanup() {

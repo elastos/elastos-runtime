@@ -1746,9 +1746,16 @@ async fn publish_runtime_custody_creator_listing(
             .await
             .map_err(|error| {
                 if error.is::<crate::protected_content_runtime::RuntimeMintSealAwaitingFinality>() {
+                    let ready_at = crate::protected_content_runtime::creator_finality_ready_at(
+                        crate::protected_content_runtime::creator_finality_watch_recorded_at(
+                            data_dir,
+                            mint.draft().mint_id(),
+                        ),
+                        crate::auth::now_ts(),
+                    );
                     return runtime_custody_creator_effect_pending(
                         crate::protected_content_runtime::creator_listing_awaiting_seal_finality(
-                            mint,
+                            mint, ready_at,
                         ),
                         line!(),
                     );

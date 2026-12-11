@@ -34,8 +34,12 @@ use rand::RngCore as _;
 use serde_json::json;
 
 use super::gateway_public_web_viewer::{
-    CustodyOpenResult, CustodyPartRequest, CustodyPrepareResult, MediaRequest,
-    PublicWebViewerBackend, PublicWebViewerError, StagedChunk,
+    backend_failure, backend_step, CustodyOpenResult, CustodyPartRequest, CustodyPrepareResult,
+    CustodySessionScope, MediaRequest, PendingLimits, PublicWebViewerBackend, PublicWebViewerError,
+    StagedChunk,
+};
+use crate::api::gateway_public_web_viewer_item::{
+    describe_content, prepare_approval_expires_at, resolve_local_mint, ViewerChainAsset,
 };
 use crate::protected_content_pool_open::{
     close_pool_viewer, device_issuer_of, epoch_node_transport, open_pool_viewer, pool_content_ref,
@@ -50,6 +54,14 @@ use crate::protected_content_runtime::{
     RuntimeCustodyOpenProgress, RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS,
 };
 
+#[path = "gateway_public_web_viewer_parts.rs"]
+mod parts;
+#[cfg(test)]
+pub(crate) use parts::wallet_request_for_rights_for_test;
+use parts::{
+    content_shape, signed_rights, viewer_part, viewer_part_content_type, wallet_request_for_rights,
+};
+
 const MAX_PUBLIC_VIEWER_SESSIONS: usize = 4096;
 const CHAIN_ACCESS_OP: &str = "resolve_protected_content_purchase_access";
 
@@ -57,14 +69,118 @@ pub(crate) struct GatewayPublicWebViewerBackend {
     data_dir: PathBuf,
     registry: Option<Arc<ProviderRegistry>>,
     delivery_keys: PoolDeliveryKeys,
-    pending: Mutex<PendingStore>,
+    pending: Mutex<PendingStore<PendingCustodyOpen>>,
     sessions: Mutex<SessionStore>,
 }
 
-#[derive(Default)]
-struct PendingStore {
-    entries: HashMap<String, PendingCustodyOpen>,
+/// Prepared-but-unopened custody viewers. Live entries are never evicted to
+/// make room: a full store, or a wallet at its own cap, refuses the newcomer.
+/// Opening checks the caller's scope and takes the entry under one lock, so a
+/// caller outside the scope leaves the buyer's prepare untouched.
+struct PendingStore<T> {
+    entries: HashMap<String, T>,
     order: VecDeque<String>,
+}
+
+impl<T> Default for PendingStore<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+trait PendingEntry {
+    fn wallet(&self) -> &str;
+    fn mint_id_hex(&self) -> &str;
+    fn expires_at(&self) -> u64;
+    fn handle(&self) -> PoolViewerHandle;
+}
+
+impl<T: PendingEntry> PendingStore<T> {
+    /// Drops expired entries and returns their handles for closing.
+    fn purge_expired(&mut self, now: u64) -> Vec<PoolViewerHandle> {
+        let mut expired = Vec::new();
+        let previous = self.order.drain(..).collect::<Vec<_>>();
+        for id in previous {
+            match self.entries.get(&id) {
+                Some(entry) if entry.expires_at() > now => self.order.push_back(id),
+                Some(_) => {
+                    if let Some(entry) = self.entries.remove(&id) {
+                        expired.push(entry.handle());
+                    }
+                }
+                None => {}
+            }
+        }
+        expired
+    }
+
+    fn has_room(&self, wallet: &str, limits: PendingLimits) -> bool {
+        let total = limits.total.clamp(1, MAX_PUBLIC_VIEWER_SESSIONS);
+        let per_wallet = limits.per_wallet.clamp(1, total);
+        self.entries.len() < total
+            && self
+                .entries
+                .values()
+                .filter(|entry| entry.wallet() == wallet)
+                .count()
+                < per_wallet
+    }
+
+    fn insert(
+        &mut self,
+        prepare_id: String,
+        entry: T,
+        limits: PendingLimits,
+        now: u64,
+    ) -> (Result<(), T>, Vec<PoolViewerHandle>) {
+        let expired = self.purge_expired(now);
+        if !self.has_room(entry.wallet(), limits) {
+            return (Err(entry), expired);
+        }
+        self.order.push_back(prepare_id.clone());
+        self.entries.insert(prepare_id, entry);
+        (Ok(()), expired)
+    }
+
+    /// Takes the entry only when `session` covers its wallet and mint; any
+    /// refusal leaves it in place.
+    fn take(
+        &mut self,
+        prepare_id: &str,
+        session: CustodySessionScope<'_>,
+        now: u64,
+    ) -> (
+        Result<Option<T>, PublicWebViewerError>,
+        Vec<PoolViewerHandle>,
+    ) {
+        let expired = self.purge_expired(now);
+        let Some(entry) = self.entries.get(prepare_id) else {
+            return (Ok(None), expired);
+        };
+        if !session.covers(entry.wallet(), entry.mint_id_hex()) {
+            return (Err(PublicWebViewerError::Forbidden), expired);
+        }
+        self.order.retain(|id| id != prepare_id);
+        (Ok(self.entries.remove(prepare_id)), expired)
+    }
+}
+
+impl PendingEntry for PendingCustodyOpen {
+    fn wallet(&self) -> &str {
+        &self.wallet
+    }
+    fn mint_id_hex(&self) -> &str {
+        &self.mint_id_hex
+    }
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+    fn handle(&self) -> PoolViewerHandle {
+        self.handle
+    }
 }
 
 struct PendingCustodyOpen {
@@ -100,7 +216,18 @@ struct PublicCustodySession {
     mint_id: Digest32,
     identity: RuntimeContentIdentityV1,
     expires_at: u64,
+    /// What the rights re-check asks the chain about.
+    network: String,
+    content_access_id: ContentAccessIdV1,
+    /// When the wallet's access was last confirmed: the open, then each
+    /// re-check the chain answered with finalized access.
+    last_rights_check_at: u64,
 }
+
+/// How often an open viewing session re-confirms the wallet still holds
+/// access. A session lasts up to a whole viewing session after one consent;
+/// this keeps a transfer from going unnoticed for that long.
+pub(crate) const RIGHTS_RECHECK_INTERVAL_SECS: u64 = 300;
 
 impl GatewayPublicWebViewerBackend {
     pub(crate) fn new(data_dir: PathBuf, registry: Option<Arc<ProviderRegistry>>) -> Self {
@@ -114,7 +241,9 @@ impl GatewayPublicWebViewerBackend {
     }
 
     fn registry(&self) -> Result<Arc<ProviderRegistry>, PublicWebViewerError> {
-        self.registry.clone().ok_or(PublicWebViewerError::Backend)
+        self.registry
+            .clone()
+            .ok_or_else(|| backend_failure("provider registry", &"no provider registry"))
     }
 
     fn session_client(
@@ -129,8 +258,60 @@ impl GatewayPublicWebViewerBackend {
         )
     }
 
+    /// Re-confirms an open session's access on chain, the same way prepare
+    /// does. Only finalized access lets the read go on and moves the check
+    /// forward; access gone ends the session; anything else fails this read
+    /// and leaves the session for a retry. No lock is held across the chain
+    /// calls, so every read that finds the check due runs it.
+    async fn recheck_rights(
+        &self,
+        handle: &PoolViewerHandle,
+        session: &PublicCustodySession,
+        request_id: &str,
+        now: u64,
+    ) -> Result<(), PublicWebViewerError> {
+        let registry = self.registry()?;
+        let access_at = |block| {
+            chain_access_state(
+                registry.as_ref(),
+                &session.network,
+                &session.wallet,
+                session.content_access_id,
+                request_id,
+                block,
+            )
+        };
+        let finalized = access_at("finalized").await;
+        if finalized == RuntimeCustodyAccessAt::Granted {
+            let mut store = self
+                .sessions
+                .lock()
+                .map_err(backend_step("viewer session store"))?;
+            if let Some(live) = store.entries.get_mut(handle) {
+                live.last_rights_check_at = live.last_rights_check_at.max(now);
+            }
+            return Ok(());
+        }
+        let latest = access_at("latest").await;
+        match crate::protected_content_pool_open::rights_denied_class(finalized, latest) {
+            RightsDeniedClass::Denied => {
+                if let Ok(mut store) = self.sessions.lock() {
+                    store.entries.remove(handle);
+                    store.order.retain(|candidate| candidate != handle);
+                }
+                tracing::info!("public viewer session ended: access no longer held");
+                self.close_handle(handle).await;
+                Err(PublicWebViewerError::AccessEnded)
+            }
+            RightsDeniedClass::Finalizing | RightsDeniedClass::Unavailable => Err(backend_failure(
+                "rights re-check",
+                &"the chain did not confirm access; the read is refused for a retry",
+            )),
+        }
+    }
+
     async fn close_handle(&self, handle: &PoolViewerHandle) {
-        let Ok(registry) = self.registry() else {
+        let Some(registry) = self.registry.clone() else {
             let _ = self.delivery_keys.take(handle);
             return;
         };
@@ -145,12 +326,30 @@ impl GatewayPublicWebViewerBackend {
         now: u64,
         session_ttl_secs: u64,
         expected_chain_id: u64,
-        max_pending: usize,
+        limits: PendingLimits,
     ) -> Result<CustodyPrepareResult, PublicWebViewerError> {
         let mint_id = parse_digest32(mint_id_text)?;
+        // Refuse before any pool work when this wallet or the gateway is at
+        // its pending cap; the insert below re-checks under the same lock.
+        {
+            let (expired, room) = {
+                let mut store = self
+                    .pending
+                    .lock()
+                    .map_err(backend_step("pending prepare store"))?;
+                let expired = store.purge_expired(now);
+                (expired, store.has_room(wallet, limits))
+            };
+            for handle in expired {
+                self.close_handle(&handle).await;
+            }
+            if !room {
+                return Err(PublicWebViewerError::Capacity);
+            }
+        }
         let registry = self.registry()?;
         let listing = load_runtime_custody_listing(&self.data_dir, mint_id)
-            .map_err(|_| PublicWebViewerError::Backend)?
+            .map_err(backend_step("listing load"))?
             .ok_or(PublicWebViewerError::Forbidden)?;
         let (draft, _) = verify_fresh_runtime_custody_availability(
             &self.data_dir,
@@ -160,7 +359,7 @@ impl GatewayPublicWebViewerBackend {
             now,
         )
         .await
-        .map_err(|_| PublicWebViewerError::Backend)?;
+        .map_err(backend_step("content availability"))?;
         let finalized = chain_access_state(
             registry.as_ref(),
             &listing.package.network,
@@ -184,7 +383,7 @@ impl GatewayPublicWebViewerBackend {
                 match crate::protected_content_pool_open::rights_denied_class(finalized, latest) {
                     RightsDeniedClass::Denied => PublicWebViewerError::Forbidden,
                     RightsDeniedClass::Finalizing | RightsDeniedClass::Unavailable => {
-                        PublicWebViewerError::Backend
+                        backend_failure("rights check", &"the chain did not confirm access")
                     }
                 },
             );
@@ -196,21 +395,20 @@ impl GatewayPublicWebViewerBackend {
             &policy.1 == draft.policy(),
         )?;
         let own_node_keys = crate::protected_content_runtime::own_custody_node_keys(&self.data_dir)
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("custody node keys"))?;
         let resolved =
             crate::custody_pool_resolver::home_pool_resolver(&self.data_dir, registry.clone())
                 .resolve_for_release(draft.key_envelope(), &own_node_keys, now)
                 .await
-                .map_err(|_| PublicWebViewerError::Backend)?;
+                .map_err(backend_step("pool resolve"))?;
         let device_key = load_device_key(&self.data_dir)?;
         let binding = public_binding(&device_key, wallet, &draft)?;
         let handle = random_nonzero_32();
         let audit_request_id = RuntimeReleaseAuditIdV1::new(Digest32::new(random_nonzero_32()))
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("release audit id"))?;
         let prepare_id = hex::encode(random_nonzero_32());
-        let expires_at = now
-            .checked_add(session_ttl_secs)
-            .ok_or(PublicWebViewerError::Backend)?;
+        let expires_at = prepare_approval_expires_at(now, session_ttl_secs)
+            .ok_or_else(|| backend_failure("approval window", &"approval window overflow"))?;
         let capture = Mutex::new(PrepareCapture::default());
         let ports = PreparePorts {
             policy_body: policy.0.clone(),
@@ -241,14 +439,18 @@ impl GatewayPublicWebViewerBackend {
         )
         .await;
         if !matches!(outcome, Ok(PoolOpenOutcome::PendingApproval(_))) {
+            let detail = match &outcome {
+                Err(error) => format!("{error:#}"),
+                Ok(_) => "the pool answered without asking for approval".to_string(),
+            };
             self.close_handle(&handle).await;
-            return Err(PublicWebViewerError::Backend);
+            return Err(backend_failure("pool prepare", &detail));
         }
         let captured = match capture.into_inner() {
             Ok(captured) => captured,
-            Err(_) => {
+            Err(error) => {
                 self.close_handle(&handle).await;
-                return Err(PublicWebViewerError::Backend);
+                return Err(backend_failure("prepare capture", &error));
             }
         };
         let PrepareCapture {
@@ -259,16 +461,21 @@ impl GatewayPublicWebViewerBackend {
         } = captured
         else {
             self.close_handle(&handle).await;
-            return Err(PublicWebViewerError::Backend);
+            return Err(backend_failure(
+                "prepare capture",
+                &"the pool did not hand over the rights and Wallet requests",
+            ));
         };
         let signing_message = match rights.signing_message() {
             Ok(message) => message,
-            Err(_) => {
+            Err(error) => {
                 self.close_handle(&handle).await;
-                return Err(PublicWebViewerError::Backend);
+                return Err(backend_failure("rights signing message", &error));
             }
         };
-        let expires_at = rights.expires_at();
+        // A prepare lapses with its Wallet request: past it, the signature
+        // can no longer be used to open.
+        let expires_at = wallet_request.expires_at;
         let pending = PendingCustodyOpen {
             wallet: wallet.to_string(),
             mint_id,
@@ -289,15 +496,21 @@ impl GatewayPublicWebViewerBackend {
             own_node_keys,
             expires_at,
         };
-        let evicted = match self.insert_pending(prepare_id.clone(), pending, max_pending, now) {
-            Ok(evicted) => evicted,
-            Err(error) => {
-                self.close_handle(&handle).await;
-                return Err(error);
-            }
-        };
-        for handle in evicted {
+        let outcome = self
+            .pending
+            .lock()
+            .map(|mut store| store.insert(prepare_id.clone(), pending, limits, now))
+            .ok();
+        let Some((inserted, expired)) = outcome else {
             self.close_handle(&handle).await;
+            return Err(backend_failure("pending prepare store", &"failed"));
+        };
+        for handle in expired {
+            self.close_handle(&handle).await;
+        }
+        if inserted.is_err() {
+            self.close_handle(&handle).await;
+            return Err(PublicWebViewerError::Capacity);
         }
         Ok(CustodyPrepareResult {
             prepare_id,
@@ -306,86 +519,24 @@ impl GatewayPublicWebViewerBackend {
         })
     }
 
-    fn insert_pending(
-        &self,
-        prepare_id: String,
-        pending: PendingCustodyOpen,
-        max_pending: usize,
-        now: u64,
-    ) -> Result<Vec<PoolViewerHandle>, PublicWebViewerError> {
-        let cap = max_pending.clamp(1, MAX_PUBLIC_VIEWER_SESSIONS);
-        let mut store = self
-            .pending
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
-        let mut evicted = Vec::new();
-        let previous = store.order.drain(..).collect::<Vec<_>>();
-        for id in previous {
-            if store
-                .entries
-                .get(&id)
-                .is_some_and(|entry| entry.expires_at > now)
-            {
-                store.order.push_back(id);
-            } else if let Some(entry) = store.entries.remove(&id) {
-                evicted.push(entry.handle);
-            }
-        }
-        while store.entries.len() >= cap {
-            let oldest = store
-                .order
-                .pop_front()
-                .or_else(|| store.entries.keys().next().cloned())
-                .ok_or(PublicWebViewerError::Capacity)?;
-            if let Some(entry) = store.entries.remove(&oldest) {
-                evicted.push(entry.handle);
-            }
-        }
-        store.order.push_back(prepare_id.clone());
-        store.entries.insert(prepare_id, pending);
-        Ok(evicted)
-    }
-
-    fn take_pending(
-        &self,
-        prepare_id: &str,
-        now: u64,
-    ) -> Result<(Option<PendingCustodyOpen>, Vec<PoolViewerHandle>), PublicWebViewerError> {
-        let mut store = self
-            .pending
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
-        let previous = store.order.drain(..).collect::<Vec<_>>();
-        let mut evicted = Vec::new();
-        for id in previous {
-            if id == prepare_id {
-                continue;
-            }
-            if store
-                .entries
-                .get(&id)
-                .is_some_and(|entry| entry.expires_at > now)
-            {
-                store.order.push_back(id);
-            } else if let Some(entry) = store.entries.remove(&id) {
-                evicted.push(entry.handle);
-            }
-        }
-        let pending = store.entries.remove(prepare_id);
-        Ok((pending, evicted))
-    }
-
     async fn open(
         &self,
         prepare_id: &str,
         signature: &str,
+        session: CustodySessionScope<'_>,
         now: u64,
     ) -> Result<CustodyOpenResult, PublicWebViewerError> {
-        let (pending, evicted) = self.take_pending(prepare_id, now)?;
-        for handle in evicted {
+        let (taken, expired) = {
+            let mut store = self
+                .pending
+                .lock()
+                .map_err(backend_step("pending prepare store"))?;
+            store.take(prepare_id, session, now)
+        };
+        for handle in expired {
             self.close_handle(&handle).await;
         }
-        let pending = pending.ok_or(PublicWebViewerError::Unauthorized)?;
+        let pending = taken?.ok_or(PublicWebViewerError::Unauthorized)?;
         if pending.expires_at <= now {
             self.close_handle(&pending.handle).await;
             return Err(PublicWebViewerError::Unauthorized);
@@ -399,7 +550,10 @@ impl GatewayPublicWebViewerBackend {
             }
         };
         let identity = pending.draft.content_identity().clone();
-        let (content_kind, part_count) = match content_shape(&identity) {
+        let shape = content_shape(&identity).and_then(|(kind, count)| {
+            describe_content(&identity).map(|content| (kind, count, content))
+        });
+        let (content_kind, part_count, content) = match shape {
             Ok(shape) => shape,
             Err(error) => {
                 self.close_handle(&pending.handle).await;
@@ -411,6 +565,9 @@ impl GatewayPublicWebViewerBackend {
             mint_id: pending.mint_id,
             identity,
             expires_at: opened.expires_at,
+            network: pending.network.clone(),
+            content_access_id: pending.draft.content_access_id(),
+            last_rights_check_at: now,
         };
         let (inserted, evicted) = match self.insert_session(pending.handle, session, now) {
             Ok(result) => result,
@@ -433,6 +590,8 @@ impl GatewayPublicWebViewerBackend {
             expires_at: opened.expires_at,
             content_kind: content_kind.to_string(),
             part_count,
+            read_ahead_segments: opened.read_ahead_segments,
+            content,
         })
     }
 
@@ -458,19 +617,18 @@ impl GatewayPublicWebViewerBackend {
             &pending.wallet_request,
             WalletResultV2::Ok {
                 data: serde_json::to_value(signature_result)
-                    .map_err(|_| PublicWebViewerError::Backend)?,
+                    .map_err(backend_step("wallet response"))?,
             },
         );
         let wallet_response_bytes =
-            serde_json::to_vec(&wallet_response).map_err(|_| PublicWebViewerError::Backend)?;
+            serde_json::to_vec(&wallet_response).map_err(backend_step("wallet response"))?;
         let registry = self.registry()?;
         let device_key = load_device_key(&self.data_dir)?;
         let ports = OpenPorts {
             data_dir: &self.data_dir,
             registry: registry.clone(),
             device_key: &device_key,
-            runtime_issuer: device_issuer_of(&device_key)
-                .map_err(|_| PublicWebViewerError::Backend)?,
+            runtime_issuer: device_issuer_of(&device_key).map_err(backend_step("device issuer"))?,
             policy_body: &pending.policy_body,
             policy_identity: &pending.policy_identity,
             resolved: &pending.resolved,
@@ -494,7 +652,7 @@ impl GatewayPublicWebViewerBackend {
                 content: pool_content_ref(&pending.content_cid, &pending.draft),
                 audit_request_id: pending.audit_request_id,
                 handle: pending.handle,
-                approval_expires_at: pending.expires_at,
+                approval_expires_at: pending.rights.expires_at(),
                 resume: Some(PoolResume {
                     wallet_request: pending.wallet_request_bytes.clone(),
                     sessions: pending.pending_sessions.clone(),
@@ -513,7 +671,7 @@ impl GatewayPublicWebViewerBackend {
             {
                 PublicWebViewerError::Forbidden
             } else {
-                PublicWebViewerError::Backend
+                backend_failure("pool open", &format!("{error:#}"))
             }
         })? {
             PoolOpenOutcome::Opened(opened) => Ok(opened),
@@ -530,7 +688,7 @@ impl GatewayPublicWebViewerBackend {
         let mut store = self
             .sessions
             .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("viewer session store"))?;
         let previous = store.order.drain(..).collect::<Vec<_>>();
         let mut evicted = Vec::new();
         for candidate in previous {
@@ -567,7 +725,7 @@ impl GatewayPublicWebViewerBackend {
             let mut store = self
                 .sessions
                 .lock()
-                .map_err(|_| PublicWebViewerError::Backend)?;
+                .map_err(backend_step("viewer session store"))?;
             let Some(session) = store.entries.get(&handle).cloned() else {
                 return Err(PublicWebViewerError::Unauthorized);
             };
@@ -586,6 +744,14 @@ impl GatewayPublicWebViewerBackend {
             self.close_handle(&handle).await;
             return Err(PublicWebViewerError::Unauthorized);
         }
+        if now
+            >= session
+                .last_rights_check_at
+                .saturating_add(RIGHTS_RECHECK_INTERVAL_SECS)
+        {
+            self.recheck_rights(&handle, &session, mint_id_text, now)
+                .await?;
+        }
         let part = viewer_part(&session.identity, requested)?;
         let content_type = viewer_part_content_type(&session.identity, &part)?;
         let sessions = self.session_client(self.registry()?);
@@ -596,9 +762,9 @@ impl GatewayPublicWebViewerBackend {
                 | crate::protected_content_pool_open::PoolReadError::RenewalRequired => {
                     PublicWebViewerError::Unauthorized
                 }
-                crate::protected_content_pool_open::PoolReadError::ServerLost
-                | crate::protected_content_pool_open::PoolReadError::Invalid => {
-                    PublicWebViewerError::Backend
+                error @ (crate::protected_content_pool_open::PoolReadError::ServerLost
+                | crate::protected_content_pool_open::PoolReadError::Invalid) => {
+                    backend_failure("pool read", &format!("{error:?}"))
                 }
             })?;
         if clear.is_empty() || u64::try_from(clear.len()).unwrap_or(u64::MAX) > max_bytes {
@@ -624,7 +790,7 @@ impl GatewayPublicWebViewerBackend {
             let mut store = self
                 .sessions
                 .lock()
-                .map_err(|_| PublicWebViewerError::Backend)?;
+                .map_err(backend_step("viewer session store"))?;
             let session = store
                 .entries
                 .get(&handle)
@@ -649,7 +815,7 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
     ) -> Result<bool, PublicWebViewerError> {
         let mint_id = parse_digest32(mint_id)?;
         let Some(listing) = load_runtime_custody_listing(&self.data_dir, mint_id)
-            .map_err(|_| PublicWebViewerError::Backend)?
+            .map_err(backend_step("listing load"))?
         else {
             return Ok(false);
         };
@@ -662,7 +828,7 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
             crate::auth::now_ts(),
         )
         .await
-        .map_err(|_| PublicWebViewerError::Backend)?;
+        .map_err(backend_step("content availability"))?;
         chain_access(
             registry.as_ref(),
             &listing.package.network,
@@ -685,6 +851,15 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
         Err(PublicWebViewerError::Unauthorized)
     }
 
+    async fn resolve_custody_mint(
+        &self,
+        asset: &ViewerChainAsset,
+        expected_chain_id: u64,
+        now: u64,
+    ) -> Result<String, PublicWebViewerError> {
+        resolve_local_mint(&self.data_dir, expected_chain_id, asset, now)
+    }
+
     async fn prepare_custody_viewer(
         &self,
         wallet: &str,
@@ -692,7 +867,7 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
         now: u64,
         session_ttl_secs: u64,
         expected_chain_id: u64,
-        max_pending: usize,
+        limits: PendingLimits,
     ) -> Result<CustodyPrepareResult, PublicWebViewerError> {
         self.prepare(
             wallet,
@@ -700,7 +875,7 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
             now,
             session_ttl_secs,
             expected_chain_id,
-            max_pending,
+            limits,
         )
         .await
     }
@@ -709,9 +884,10 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
         &self,
         prepare_id: &str,
         signature: &str,
+        session: CustodySessionScope<'_>,
         now: u64,
     ) -> Result<CustodyOpenResult, PublicWebViewerError> {
-        self.open(prepare_id, signature, now).await
+        self.open(prepare_id, signature, session, now).await
     }
 
     async fn read_custody_viewer(
@@ -1248,7 +1424,9 @@ async fn chain_access(
     {
         RuntimeCustodyAccessAt::Granted => Ok(true),
         RuntimeCustodyAccessAt::NotGranted => Ok(false),
-        RuntimeCustodyAccessAt::Unanswered => Err(PublicWebViewerError::Backend),
+        RuntimeCustodyAccessAt::Unanswered => {
+            Err(backend_failure("rights check", &"the chain did not answer"))
+        }
     }
 }
 
@@ -1310,15 +1488,15 @@ async fn listing_policy(
         RightsActionV1::View,
     )
     .await
-    .map_err(|_| PublicWebViewerError::Backend)?;
+    .map_err(backend_step("listing policy"))?;
     Ok((policy.body().clone(), policy.identity().clone()))
 }
 
 fn load_device_key(data_dir: &Path) -> Result<ed25519_dalek::SigningKey, PublicWebViewerError> {
     crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)
-        .map_err(|_| PublicWebViewerError::Backend)?
+        .map_err(backend_step("device key"))?
         .map(|(key, _)| key)
-        .ok_or(PublicWebViewerError::Backend)
+        .ok_or_else(|| backend_failure("device key", &"no device key"))
 }
 
 fn public_binding(
@@ -1332,9 +1510,9 @@ fn public_binding(
         .try_into()
         .map_err(|_| PublicWebViewerError::BadRequest("invalid wallet address"))?;
     let profile = ProfileIdentityV1::from_public_key_bytes(device_key.verifying_key().to_bytes())
-        .map_err(|_| PublicWebViewerError::Backend)?;
+        .map_err(backend_step("request binding"))?;
     let runtime_session_binding = RuntimeSessionBindingV1::new(Digest32::new(random_nonzero_32()))
-        .map_err(|_| PublicWebViewerError::Backend)?;
+        .map_err(backend_step("request binding"))?;
     ProtectedContentBindingV1::new(
         draft.encrypted_content().clone(),
         draft.key_envelope().clone(),
@@ -1343,7 +1521,7 @@ fn public_binding(
         WalletAddress::new(wallet_bytes),
         runtime_session_binding,
     )
-    .map_err(|_| PublicWebViewerError::Backend)
+    .map_err(backend_step("request binding"))
 }
 
 fn random_nonzero_32() -> [u8; 32] {
@@ -1352,179 +1530,6 @@ fn random_nonzero_32() -> [u8; 32] {
         OsRng.fill_bytes(&mut bytes);
         if bytes != [0; 32] {
             return bytes;
-        }
-    }
-}
-
-fn wallet_request_for_rights(
-    wallet: &str,
-    prepare_id: &str,
-    handle: &PoolViewerHandle,
-    rights: &RightsRequestV2,
-    now: u64,
-) -> anyhow::Result<WalletProviderRequestV2> {
-    let context = VerifiedWalletInvocationContext::new(
-        format!("public-viewer:{wallet}"),
-        prepare_id,
-        None,
-        "public-viewer-rights",
-        crate::protected_content_runtime::RUNTIME_PROVIDER_ID,
-        format!("public-viewer:{}", hex::encode(handle)),
-    )?;
-    WalletProviderRequestV2::new(
-        &context,
-        format!("wallet-request:{}", &prepare_id[..32]),
-        now,
-        rights.expires_at(),
-        WalletProviderOperationV2::RequestProtectedContentRightsSignature {
-            account_id: wallet.to_string(),
-            canonical_rights_request_hex: hex::encode(rights.canonical_bytes()?),
-            reason: "Open protected content".to_string(),
-        },
-    )
-    .map_err(Into::into)
-}
-
-fn signed_rights(
-    rights: &RightsRequestV2,
-    wallet: &str,
-    signature: &str,
-    now: u64,
-) -> Result<WalletSignedRightsRequestV2, PublicWebViewerError> {
-    let message = rights
-        .signing_message()
-        .map_err(|_| PublicWebViewerError::Unauthorized)?;
-    let recovered = super::gateway_public_web_viewer::recover_wallet_strict(&message, signature)?;
-    if recovered != wallet {
-        return Err(PublicWebViewerError::Unauthorized);
-    }
-    let mut bytes = hex::decode(signature.strip_prefix("0x").unwrap_or(signature))
-        .map_err(|_| PublicWebViewerError::Unauthorized)?;
-    if bytes.len() != 65 {
-        return Err(PublicWebViewerError::Unauthorized);
-    }
-    bytes[64] = match bytes[64] {
-        0 | 1 => bytes[64],
-        27 | 28 => bytes[64] - 27,
-        _ => return Err(PublicWebViewerError::Unauthorized),
-    };
-    let signed = WalletSignedRightsRequestV2::new(rights.clone(), bytes)
-        .map_err(|_| PublicWebViewerError::Unauthorized)?;
-    signed
-        .verify_unclaimed_at(now)
-        .map_err(|_| PublicWebViewerError::Unauthorized)?;
-    Ok(signed)
-}
-
-fn content_shape(
-    identity: &RuntimeContentIdentityV1,
-) -> Result<(&'static str, u32), PublicWebViewerError> {
-    match identity {
-        RuntimeContentIdentityV1::Media(media) => {
-            let segments = u32::try_from(media.encrypted_segments().len())
-                .map_err(|_| PublicWebViewerError::Backend)?;
-            Ok((
-                crate::protected_content_runtime::RUNTIME_CUSTODY_VIEWER_CONTENT_KIND_MEDIA,
-                segments
-                    .checked_add(1)
-                    .ok_or(PublicWebViewerError::Backend)?,
-            ))
-        }
-        RuntimeContentIdentityV1::Object(object) => Ok((
-            crate::protected_content_runtime::RUNTIME_CUSTODY_VIEWER_CONTENT_KIND_OBJECT,
-            object.chunk_count(),
-        )),
-        RuntimeContentIdentityV1::MediaDash(head) => {
-            let count = head.renditions().iter().try_fold(0u32, |total, rendition| {
-                total
-                    .checked_add(rendition.segment_count())
-                    .and_then(|value| value.checked_add(1))
-            });
-            Ok((
-                crate::protected_content_runtime::RUNTIME_CUSTODY_VIEWER_CONTENT_KIND_MEDIA,
-                count.ok_or(PublicWebViewerError::Backend)?,
-            ))
-        }
-    }
-}
-
-fn viewer_part(
-    identity: &RuntimeContentIdentityV1,
-    requested: CustodyPartRequest,
-) -> Result<ViewerPartIndexV1, PublicWebViewerError> {
-    match (identity, requested) {
-        (RuntimeContentIdentityV1::Media(_), CustodyPartRequest::MediaInit { rendition: None }) => {
-            Ok(ViewerPartIndexV1::MediaV1Init)
-        }
-        (
-            RuntimeContentIdentityV1::Media(media),
-            CustodyPartRequest::MediaSegment {
-                index,
-                rendition: None,
-            },
-        ) if usize::try_from(index).ok() < Some(media.encrypted_segments().len()) => {
-            Ok(ViewerPartIndexV1::MediaV1Segment(index))
-        }
-        (
-            RuntimeContentIdentityV1::MediaDash(head),
-            CustodyPartRequest::MediaInit {
-                rendition: Some(rendition),
-            },
-        ) if usize::from(rendition) < head.renditions().len() => {
-            Ok(ViewerPartIndexV1::DashInit { rendition })
-        }
-        (
-            RuntimeContentIdentityV1::MediaDash(head),
-            CustodyPartRequest::MediaSegment {
-                index,
-                rendition: Some(rendition),
-            },
-        ) if head
-            .renditions()
-            .get(usize::from(rendition))
-            .is_some_and(|entry| index < entry.segment_count()) =>
-        {
-            Ok(ViewerPartIndexV1::DashSegment { rendition, index })
-        }
-        (
-            RuntimeContentIdentityV1::Object(object),
-            CustodyPartRequest::ObjectChunk { chunk_index },
-        ) if chunk_index < object.chunk_count() => Ok(ViewerPartIndexV1::ObjectChunk(chunk_index)),
-        (RuntimeContentIdentityV1::Media(_), CustodyPartRequest::MediaSegment { .. })
-        | (RuntimeContentIdentityV1::MediaDash(_), CustodyPartRequest::MediaInit { .. })
-        | (RuntimeContentIdentityV1::MediaDash(_), CustodyPartRequest::MediaSegment { .. })
-        | (RuntimeContentIdentityV1::Object(_), CustodyPartRequest::ObjectChunk { .. }) => {
-            Err(PublicWebViewerError::NotFound)
-        }
-        _ => Err(PublicWebViewerError::BadRequest(
-            "content part does not match its content kind",
-        )),
-    }
-}
-
-fn viewer_part_content_type(
-    identity: &RuntimeContentIdentityV1,
-    part: &ViewerPartIndexV1,
-) -> Result<String, PublicWebViewerError> {
-    let rendition = match part {
-        ViewerPartIndexV1::DashInit { rendition }
-        | ViewerPartIndexV1::DashSegment { rendition, .. } => Some(*rendition),
-        ViewerPartIndexV1::MediaV1Init
-        | ViewerPartIndexV1::MediaV1Segment(_)
-        | ViewerPartIndexV1::ObjectChunk(_) => None,
-    };
-    match (identity, rendition) {
-        (RuntimeContentIdentityV1::MediaDash(head), Some(rendition)) => head
-            .renditions()
-            .get(usize::from(rendition))
-            .map(|entry| entry.mime_type().to_string())
-            .ok_or(PublicWebViewerError::NotFound),
-        (RuntimeContentIdentityV1::MediaDash(_), None) => Err(PublicWebViewerError::Backend),
-        (RuntimeContentIdentityV1::Media(_) | RuntimeContentIdentityV1::Object(_), None) => {
-            Ok(identity.content_type().to_string())
-        }
-        (RuntimeContentIdentityV1::Media(_) | RuntimeContentIdentityV1::Object(_), Some(_)) => {
-            Err(PublicWebViewerError::Backend)
         }
     }
 }
@@ -1538,7 +1543,10 @@ fn validate_resolved_policy_binding(
         return Err(PublicWebViewerError::Forbidden);
     }
     if !identity_matches {
-        return Err(PublicWebViewerError::Backend);
+        return Err(backend_failure(
+            "listing policy binding",
+            &"the resolved policy is not the listing policy",
+        ));
     }
     Ok(())
 }
@@ -1565,7 +1573,245 @@ mod tests {
             mint_id,
             identity: object_identity(),
             expires_at,
+            network: "base".to_string(),
+            content_access_id: ContentAccessIdV1::new([9; 16]).unwrap(),
+            last_rights_check_at: 0,
         }
+    }
+
+    /// A chain provider that answers `has_access` per block, or fails.
+    struct RightsChain {
+        finalized: Option<bool>,
+        latest: Option<bool>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl elastos_runtime::provider::Provider for RightsChain {
+        async fn handle(
+            &self,
+            _request: elastos_runtime::provider::ResourceRequest,
+        ) -> Result<
+            elastos_runtime::provider::ResourceResponse,
+            elastos_runtime::provider::ProviderError,
+        > {
+            Err(elastos_runtime::provider::ProviderError::Provider(
+                "invoke-only".to_string(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec![elastos_protected_content_rights::CHAIN_PROVIDER_ID]
+        }
+
+        fn name(&self) -> &'static str {
+            elastos_protected_content_rights::CHAIN_PROVIDER_ID
+        }
+
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
+            let block = request["block"].as_str().unwrap_or_default().to_string();
+            self.calls.lock().unwrap().push(block.clone());
+            let answer = if block == "finalized" {
+                self.finalized
+            } else {
+                self.latest
+            };
+            match answer {
+                Some(has_access) => Ok(json!({
+                    "status": "ok",
+                    "data": {
+                        "request_id": request["request_id"],
+                        "content_access_id": request["content_access_id"],
+                        "has_access": has_access,
+                    }
+                })),
+                None => Err(elastos_runtime::provider::ProviderError::Provider(
+                    "chain unavailable".to_string(),
+                )),
+            }
+        }
+    }
+
+    async fn backend_with_chain(
+        directory: &Path,
+        finalized: Option<bool>,
+        latest: Option<bool>,
+    ) -> (GatewayPublicWebViewerBackend, Arc<RightsChain>) {
+        let chain = Arc::new(RightsChain {
+            finalized,
+            latest,
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider(
+                elastos_protected_content_rights::CHAIN_PROVIDER_ID,
+                chain.clone(),
+            )
+            .await
+            .unwrap();
+        (
+            GatewayPublicWebViewerBackend::new(directory.to_path_buf(), Some(registry)),
+            chain,
+        )
+    }
+
+    async fn read_at(
+        backend: &GatewayPublicWebViewerBackend,
+        handle: PoolViewerHandle,
+        mint_id: Digest32,
+        now: u64,
+    ) -> Result<StagedChunk, PublicWebViewerError> {
+        backend
+            .read(
+                WALLET,
+                &hex::encode(mint_id.as_bytes()),
+                &hex::encode(handle),
+                CustodyPartRequest::ObjectChunk { chunk_index: 0 },
+                4096,
+                now,
+            )
+            .await
+    }
+
+    fn stamp(backend: &GatewayPublicWebViewerBackend, handle: PoolViewerHandle) -> Option<u64> {
+        backend
+            .sessions
+            .lock()
+            .unwrap()
+            .entries
+            .get(&handle)
+            .map(|session| session.last_rights_check_at)
+    }
+
+    /// Before the re-check interval has passed no chain call is made.
+    #[tokio::test]
+    async fn rights_are_not_rechecked_before_the_interval() {
+        let directory = tempfile::tempdir().unwrap();
+        let (backend, chain) = backend_with_chain(directory.path(), Some(false), Some(false)).await;
+        let mint_id = Digest32::new([4; 32]);
+        let handle = [5; 32];
+        let mut opened = session(WALLET, mint_id, 5_000);
+        opened.last_rights_check_at = 1_000;
+        backend.insert_session(handle, opened, 1_000).unwrap();
+
+        let result = read_at(
+            &backend,
+            handle,
+            mint_id,
+            1_000 + RIGHTS_RECHECK_INTERVAL_SECS - 1,
+        )
+        .await;
+
+        assert_ne!(result.err(), Some(PublicWebViewerError::AccessEnded));
+        assert!(chain.calls.lock().unwrap().is_empty());
+        assert_eq!(stamp(&backend, handle), Some(1_000));
+    }
+
+    /// Past the interval, finalized access advances the stamp; it is the only
+    /// answer that does.
+    #[tokio::test]
+    async fn confirmed_access_advances_the_rights_check() {
+        let directory = tempfile::tempdir().unwrap();
+        let (backend, chain) = backend_with_chain(directory.path(), Some(true), None).await;
+        let mint_id = Digest32::new([4; 32]);
+        let handle = [5; 32];
+        let mut opened = session(WALLET, mint_id, 5_000);
+        opened.last_rights_check_at = 1_000;
+        backend.insert_session(handle, opened, 1_000).unwrap();
+        let now = 1_000 + RIGHTS_RECHECK_INTERVAL_SECS;
+
+        let result = read_at(&backend, handle, mint_id, now).await;
+
+        assert_ne!(result.err(), Some(PublicWebViewerError::AccessEnded));
+        assert_eq!(*chain.calls.lock().unwrap(), ["finalized"]);
+        assert_eq!(stamp(&backend, handle), Some(now));
+    }
+
+    /// Access gone on both blocks ends the session with `access_ended`
+    /// before any part is read.
+    #[tokio::test]
+    async fn lost_access_ends_the_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let (backend, _chain) =
+            backend_with_chain(directory.path(), Some(false), Some(false)).await;
+        let mint_id = Digest32::new([4; 32]);
+        let handle = [5; 32];
+        let mut opened = session(WALLET, mint_id, 5_000);
+        opened.last_rights_check_at = 1_000;
+        backend.insert_session(handle, opened, 1_000).unwrap();
+
+        let result = read_at(
+            &backend,
+            handle,
+            mint_id,
+            1_000 + RIGHTS_RECHECK_INTERVAL_SECS,
+        )
+        .await;
+
+        assert_eq!(result.err(), Some(PublicWebViewerError::AccessEnded));
+        assert_eq!(stamp(&backend, handle), None);
+    }
+
+    /// A chain that cannot answer, or answers "not final yet", fails the read
+    /// closed but keeps the session and its stamp for a retry.
+    #[tokio::test]
+    async fn an_unanswered_rights_check_fails_closed_and_keeps_the_session() {
+        for (finalized, latest) in [(None, None), (Some(false), Some(true)), (Some(false), None)] {
+            let directory = tempfile::tempdir().unwrap();
+            let (backend, _chain) = backend_with_chain(directory.path(), finalized, latest).await;
+            let mint_id = Digest32::new([4; 32]);
+            let handle = [5; 32];
+            let mut opened = session(WALLET, mint_id, 5_000);
+            opened.last_rights_check_at = 1_000;
+            backend.insert_session(handle, opened, 1_000).unwrap();
+
+            let result = read_at(
+                &backend,
+                handle,
+                mint_id,
+                1_000 + RIGHTS_RECHECK_INTERVAL_SECS,
+            )
+            .await;
+
+            assert_eq!(
+                result.err(),
+                Some(PublicWebViewerError::Backend),
+                "{finalized:?} {latest:?}"
+            );
+            assert_eq!(stamp(&backend, handle), Some(1_000));
+        }
+    }
+
+    /// Concurrent reads past the boundary cannot skip the check: with access
+    /// gone, none of them is served.
+    #[tokio::test]
+    async fn concurrent_reads_past_the_boundary_are_all_checked() {
+        let directory = tempfile::tempdir().unwrap();
+        let (backend, _chain) =
+            backend_with_chain(directory.path(), Some(false), Some(false)).await;
+        let mint_id = Digest32::new([4; 32]);
+        let handle = [5; 32];
+        let mut opened = session(WALLET, mint_id, 5_000);
+        opened.last_rights_check_at = 1_000;
+        backend.insert_session(handle, opened, 1_000).unwrap();
+        let now = 1_000 + RIGHTS_RECHECK_INTERVAL_SECS;
+
+        let (first, second) = tokio::join!(
+            read_at(&backend, handle, mint_id, now),
+            read_at(&backend, handle, mint_id, now)
+        );
+
+        for result in [first, second] {
+            assert!(matches!(
+                result,
+                Err(PublicWebViewerError::AccessEnded | PublicWebViewerError::Unauthorized)
+            ));
+        }
+        assert_eq!(stamp(&backend, handle), None);
     }
 
     #[test]
@@ -1684,5 +1930,131 @@ mod tests {
             backend.sessions.lock().unwrap().entries.len(),
             MAX_PUBLIC_VIEWER_SESSIONS
         );
+    }
+
+    struct FakePending {
+        wallet: &'static str,
+        mint: &'static str,
+        expires_at: u64,
+        handle: PoolViewerHandle,
+    }
+
+    impl PendingEntry for FakePending {
+        fn wallet(&self) -> &str {
+            self.wallet
+        }
+        fn mint_id_hex(&self) -> &str {
+            self.mint
+        }
+        fn expires_at(&self) -> u64 {
+            self.expires_at
+        }
+        fn handle(&self) -> PoolViewerHandle {
+            self.handle
+        }
+    }
+
+    const PENDING_MINT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const OTHER_PENDING_MINT: &str =
+        "2222222222222222222222222222222222222222222222222222222222222222";
+    const THIRD_WALLET: &str = "0x3333333333333333333333333333333333333333";
+
+    fn fake(wallet: &'static str, expires_at: u64, tag: u8) -> FakePending {
+        FakePending {
+            wallet,
+            mint: PENDING_MINT,
+            expires_at,
+            handle: [tag; 32],
+        }
+    }
+
+    fn scope<'a>(wallet: &'a str, mint_id: Option<&'a str>) -> CustodySessionScope<'a> {
+        CustodySessionScope { wallet, mint_id }
+    }
+
+    const ROOMY: PendingLimits = PendingLimits {
+        total: 8,
+        per_wallet: 8,
+    };
+
+    #[test]
+    fn pending_take_out_of_scope_leaves_the_prepare_for_its_buyer() {
+        let mut store = PendingStore::default();
+        let (inserted, _) = store.insert("p".to_string(), fake(WALLET, 100, 1), ROOMY, 10);
+        assert!(inserted.is_ok());
+        for refused in [
+            scope(OTHER_WALLET, None),
+            scope(WALLET, Some(OTHER_PENDING_MINT)),
+        ] {
+            let (taken, _) = store.take("p", refused, 10);
+            assert_eq!(taken.err(), Some(PublicWebViewerError::Forbidden));
+            assert!(store.entries.contains_key("p"));
+        }
+        let (taken, _) = store.take("p", scope(WALLET, Some(PENDING_MINT)), 10);
+        assert_eq!(taken.unwrap().map(|entry| entry.handle), Some([1; 32]));
+        let (again, _) = store.take("p", scope(WALLET, None), 10);
+        assert!(matches!(again, Ok(None)));
+    }
+
+    #[test]
+    fn pending_take_lets_exactly_one_authorized_open_win() {
+        let store = Arc::new(Mutex::new(PendingStore::default()));
+        let (inserted, _) =
+            store
+                .lock()
+                .unwrap()
+                .insert("p".to_string(), fake(WALLET, 100, 1), ROOMY, 10);
+        assert!(inserted.is_ok());
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let winners = (0..8)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let (taken, _) = store.lock().unwrap().take("p", scope(WALLET, None), 10);
+                    matches!(taken, Ok(Some(_)))
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn pending_store_refuses_at_capacity_and_never_evicts_live_prepares() {
+        let limits = PendingLimits {
+            total: 2,
+            per_wallet: 1,
+        };
+        let mut store = PendingStore::default();
+        assert!(store
+            .insert("a1".into(), fake(WALLET, 100, 1), limits, 10)
+            .0
+            .is_ok());
+        // The wallet is at its own cap: refused, its first prepare intact.
+        assert!(store
+            .insert("a2".into(), fake(WALLET, 100, 2), limits, 10)
+            .0
+            .is_err());
+        assert!(store
+            .insert("b1".into(), fake(OTHER_WALLET, 100, 3), limits, 10)
+            .0
+            .is_ok());
+        // The store is full: a third buyer is refused, nobody is evicted.
+        assert!(store
+            .insert("c1".into(), fake(THIRD_WALLET, 100, 4), limits, 10)
+            .0
+            .is_err());
+        assert!(store.entries.contains_key("a1") && store.entries.contains_key("b1"));
+        // Expired entries make room and are handed back for closing.
+        let (inserted, expired) =
+            store.insert("c1".into(), fake(THIRD_WALLET, 200, 4), limits, 100);
+        assert!(inserted.is_ok());
+        assert_eq!(expired.len(), 2);
+        assert_eq!(store.entries.len(), 1);
     }
 }

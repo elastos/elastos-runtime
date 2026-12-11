@@ -62,16 +62,16 @@ use x_wing::kem::{Decapsulator as _, KeyExport as _};
 use x_wing::TryKeyInit as _;
 
 use super::{
-    custody_provider_base, invoke_json_provider, list_unresolved_runtime_releases,
-    load_or_persist_runtime_mint_intent, load_runtime_custody_composition,
-    load_runtime_custody_composition_config, load_runtime_custody_purchase,
-    load_runtime_media_provider_bridge_config, load_runtime_prepared_media_v2,
-    load_runtime_protected_content_chain_provider_config, object_protected_content_files,
-    persist_runtime_custody_purchase, prepare_runtime_custody_library_source,
-    prepare_runtime_media_provider_prerequisite, protected_content_object_manifest_bytes,
-    publish_runtime_custody_library_object, publish_runtime_custody_library_object_content,
-    publish_runtime_custody_library_source, read_runtime_object_source,
-    register_custody_host_provider, register_custody_provider,
+    archive_runtime_custody_attempt, custody_provider_base, invoke_json_provider,
+    list_unresolved_runtime_releases, load_or_persist_runtime_mint_intent,
+    load_runtime_custody_composition, load_runtime_custody_composition_config,
+    load_runtime_custody_purchase, load_runtime_media_provider_bridge_config,
+    load_runtime_prepared_media_v2, load_runtime_protected_content_chain_provider_config,
+    object_protected_content_files, persist_runtime_custody_purchase,
+    prepare_runtime_custody_library_source, prepare_runtime_media_provider_prerequisite,
+    protected_content_object_manifest_bytes, publish_runtime_custody_library_object,
+    publish_runtime_custody_library_object_content, publish_runtime_custody_library_source,
+    read_runtime_object_source, register_custody_host_provider, register_custody_provider,
     register_custody_runtime_provider_target, register_protect_provider,
     register_protected_content_decrypt_provider, resolve_runtime_rights_policy,
     runtime_custody_object_chunk_for_read, runtime_media_source_digest, runtime_media_staging_root,
@@ -80,15 +80,16 @@ use super::{
     sha256_file, start_custody_provider_at_boot, unresolved_release_audit_records,
     verify_protected_content_object_directory, write_owner_only_bytes, CustodyProviderStartup,
     InactiveCustodyProvider, InactiveCustodyProviderParts, MediaToolsTrust,
-    ObjectFramedStagingSink, RuntimeCustodyAttemptConflict, RuntimeCustodyAttemptConflictReason,
-    RuntimeCustodyComposition, RuntimeCustodyCompositionConfigFile,
-    RuntimeCustodyConfirmedPurchaseStage, RuntimeCustodyLibraryPublishInput,
-    RuntimeCustodyLibraryPublishObjectInput, RuntimeCustodyLibrarySourceInput,
-    RuntimeCustodyPurchaseAccessEvidenceRecord, RuntimeCustodyPurchaseProgress,
-    RuntimeCustodyPurchaseRecord, RuntimeCustodyPurchaseStageRecord, RuntimeCustodyRegistryAdapter,
+    ObjectFramedStagingSink, RuntimeCustodyAttemptArchive, RuntimeCustodyAttemptArchiveReason,
+    RuntimeCustodyAttemptConflict, RuntimeCustodyAttemptConflictReason, RuntimeCustodyComposition,
+    RuntimeCustodyCompositionConfigFile, RuntimeCustodyConfirmedPurchaseStage,
+    RuntimeCustodyLibraryPublishInput, RuntimeCustodyLibraryPublishObjectInput,
+    RuntimeCustodyLibrarySourceInput, RuntimeCustodyPurchaseAccessEvidenceRecord,
+    RuntimeCustodyPurchaseProgress, RuntimeCustodyPurchaseRecord,
+    RuntimeCustodyPurchaseStageRecord, RuntimeCustodyRegistryAdapter,
     RuntimeCustodyRouteBindingConfig, RuntimeCustodyRouteTransportConfig,
     RuntimeCustodyTerminalPurchaseRecord, RuntimeDecryptRegistryAdapter,
-    RuntimeLibraryMediaPreparation, SignedMediaToolDigests,
+    RuntimeLibraryMediaPreparation, RuntimeMediaPreparationFailure, SignedMediaToolDigests,
     CHAIN_PROTECTED_CONTENT_POLICY_SCHEMA_V1, CUSTODY_COMPOSITION_SCHEMA_V1, CUSTODY_PROVIDER_ID,
     CUSTODY_PROVIDER_OPERATIONS, MAX_CHAIN_PROVIDER_CONFIG_BYTES, MEDIA_PROVIDER_CONFIG_SCHEMA_V1,
     MEDIA_PROVIDER_ID, MEDIA_PROVIDER_MAX_INPUT_BYTES_V1, MEDIA_PROVIDER_TIMEOUT_MS_V1,
@@ -398,6 +399,7 @@ mod provider_status_compatibility {
                         "protocol_version": "elastos.media-provider/v1",
                         "version": "0.7.2-alpha.5",
                         "configured": true,
+                        "tools_available": true,
                         "supported_operations": ["status", "prepare"],
                     }
                 }),
@@ -405,6 +407,22 @@ mod provider_status_compatibility {
                 "media-provider",
             ),
         ]
+    }
+
+    /// Broken tools do not stop the media provider from registering: every
+    /// prepare then names the cause. Only a non-boolean value is refused.
+    #[test]
+    fn media_status_accepts_unavailable_tools_and_refuses_a_garbled_flag() {
+        let [.., (status, check, label)] = cases();
+        assert_eq!(label, "media-provider");
+        let mut unavailable = status.clone();
+        unavailable["data"]["tools_available"] = json!(false);
+        check(&unavailable).unwrap();
+        for garbled in [Value::Null, json!("yes"), json!(1)] {
+            let mut invalid = status.clone();
+            invalid["data"]["tools_available"] = garbled;
+            assert!(check(&invalid).is_err());
+        }
     }
 
     #[test]
@@ -2775,6 +2793,7 @@ mod plan_b_non_holder {
             include_str!("../protected_content_runtime/library_publish.rs"),
             include_str!("../protected_content_runtime/listing.rs"),
             include_str!("../protected_content_runtime/viewer.rs"),
+            include_str!("../protected_content_runtime/viewer_wallet.rs"),
         );
         let rebuild = &source[source
             .find("async fn rebuild_runtime_portable_content(")
@@ -2796,6 +2815,7 @@ mod plan_b_non_holder {
             include_str!("../protected_content_runtime/library_publish.rs"),
             include_str!("../protected_content_runtime/listing.rs"),
             include_str!("../protected_content_runtime/viewer.rs"),
+            include_str!("../protected_content_runtime/viewer_wallet.rs"),
         );
         let body = |name: &str| {
             let start = source

@@ -5,6 +5,13 @@
 //! content keys, or expose capsule workflows.
 
 mod canonical;
+
+/// The longest a protected-content viewing session may last after one
+/// consent. Every lifetime bound on the open path -- the rights request, the
+/// recipient key authorization, and the Home's session and login lengths --
+/// is derived from this one value.
+pub const VIEWING_SESSION_MAX_SECS: u64 = 30 * 60;
+
 mod creator_mint_wire;
 mod custody_envelope;
 mod custody_epoch;
@@ -165,3 +172,20 @@ pub use terminal_receipt::{
     KeyReleaseOutcomeV1, NodeContributionRefV1, SignedTerminalReceiptV1, TerminalReceiptIssuerKey,
     TerminalReceiptStatementV1, MAX_TERMINAL_RECEIPT_LIFETIME_SECS,
 };
+
+#[cfg(test)]
+mod viewing_session_tests {
+    use super::*;
+
+    /// One viewing-session length; every lifetime bound on the open path is
+    /// that value, not a second number.
+    #[test]
+    fn the_viewing_session_length_is_one_value() {
+        assert_eq!(VIEWING_SESSION_MAX_SECS, 30 * 60);
+        assert_eq!(MAX_RIGHTS_REQUEST_LIFETIME_SECS, VIEWING_SESSION_MAX_SECS);
+        assert_eq!(
+            MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS,
+            VIEWING_SESSION_MAX_SECS
+        );
+    }
+}
