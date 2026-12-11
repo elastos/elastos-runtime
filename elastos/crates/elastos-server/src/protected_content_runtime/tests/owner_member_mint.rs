@@ -198,18 +198,49 @@ impl PeerContentProvider {
                 .map_err(|e| ProviderError::Provider(format!("invalid test manifest: {e}")))?,
             None => manifest,
         };
-        let manifest_bytes = files
+        files
             .entry(manifest_path.to_string())
             .or_insert_with(|| serde_json::to_vec(&manifest).unwrap());
-        let digest =
-            cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(manifest_bytes)).unwrap();
-        let cid_key = cid::Cid::new_v1(0x55, digest).to_string();
+        let entries = files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+            .collect();
+        let cid_key = fixture_directory(&entries).0.to_string();
         self.store
             .lock()
             .await
             .insert(cid_key.clone(), StoredObject { manifest, files });
         Ok(cid_key)
     }
+}
+
+/// Import the fixture's small files as raw leaves beneath UnixFS directories.
+/// Content expects the wrapped directory CID for both publication and reimport.
+fn fixture_directory(files: &BTreeMap<&str, &[u8]>) -> (cid::Cid, u64) {
+    use crate::public_metadata_car::test_car_builder::{dag_pb_block_v1, raw_block, unixfs, Link};
+    const UNIXFS_DIRECTORY: u64 = 1;
+    let mut children = BTreeMap::new();
+    let mut folders: BTreeMap<&str, BTreeMap<&str, &[u8]>> = BTreeMap::new();
+    for (&path, &bytes) in files {
+        if let Some((folder, relative)) = path.split_once('/') {
+            folders.entry(folder).or_default().insert(relative, bytes);
+        } else {
+            children.insert(path, (raw_block(bytes).0, bytes.len() as u64));
+        }
+    }
+    for (name, files) in folders {
+        children.insert(name, fixture_directory(&files));
+    }
+    let mut size = 0;
+    let links = children
+        .into_iter()
+        .map(|(name, (cid, bytes))| {
+            size += bytes;
+            Link::named(cid, name, bytes)
+        })
+        .collect::<Vec<_>>();
+    let (cid, block) = dag_pb_block_v1(&links, Some(&unixfs(UNIXFS_DIRECTORY, None)));
+    (cid, size + block.len() as u64)
 }
 
 #[async_trait]
@@ -504,12 +535,8 @@ impl ProviderCarrierInvoker for MultiHomeCarrierInvoker {
         )
         .await
         .map_err(|err| ProviderError::Provider(format!("carrier invoke refused: {err}")))?;
-        if raw.get("ok").and_then(Value::as_bool) == Some(true) {
-            if let Some(result) = raw.get("result") {
-                return Ok(result.clone());
-            }
-        }
-        Ok(raw)
+        crate::carrier::carrier_provider_result_for_test(raw)
+            .map_err(|error| ProviderError::Provider(format!("{error:#}")))
     }
 }
 

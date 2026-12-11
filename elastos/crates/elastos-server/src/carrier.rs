@@ -5913,6 +5913,13 @@ async fn fetch_content_via_carrier_provider_invocation(
 }
 
 #[cfg(test)]
+pub(crate) fn carrier_provider_result_for_test(
+    response: serde_json::Value,
+) -> Result<serde_json::Value> {
+    carrier_provider_invoke_result(response)
+}
+
+#[cfg(test)]
 pub(crate) async fn place_mint_copy_for_test(
     registry: &ProviderRegistry,
     peer: &str,
