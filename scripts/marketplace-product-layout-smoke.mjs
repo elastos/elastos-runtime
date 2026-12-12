@@ -2510,7 +2510,8 @@ async function run() {
       { downNotice },
     );
     const offlineCard = frame.locator(`.explore-local-section article[data-mint="${mediaAvailableMint}"]`);
-    await offlineCard.scrollIntoViewIfNeeded();
+    // Let click locate and scroll the current card in one action. A metadata
+    // response can replace the original card while it scrolls.
     await offlineCard.locator('[data-action="buy-media"]').click({ timeout: 10000 });
     await frame.locator(`#detail-modal.active [data-action="confirm-buy"][data-mint="${mediaAvailableMint}"]`).waitFor();
     await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
@@ -2737,6 +2738,28 @@ async function run() {
       (await menuToggle.getAttribute("aria-expanded")) === "true",
       "Opening the menu reveals the same actions a video shows plainly",
     );
+    // Repaint the shelf without clicking away, as a background update does.
+    const repaintShelf = () => frame.locator("#media-sort").dispatchEvent("change");
+    const download = paperCard.locator('[data-action="download-copy"]');
+    await download.focus();
+    await repaintShelf();
+    assert(
+      await paperCard.locator('[aria-expanded="true"] + .menu-list [data-action="download-copy"]:focus').isVisible(),
+      "A shelf refresh keeps the same document menu and focused action",
+    );
+    await page.keyboard.press("Escape");
+    assert(
+      !(await download.isVisible()) && await paperCard.locator('[data-action="card-menu"]:focus').isVisible(),
+      "Escape returns focus to the document that opened the menu",
+    );
+    await repaintShelf();
+    assert(!(await download.isVisible()), "A refresh leaves a dismissed menu closed");
+    await menuToggle.press("Enter");
+    await frame.locator("#search-input").fill("no matching title on this shelf");
+    assert((await paperCard.count()) === 0, "Filtering can remove the active document");
+    await frame.locator("#search-input").fill("");
+    assert(await menuToggle.isVisible() && !(await download.isVisible()), "A returning card starts with its menu closed");
+    await menuToggle.press("Enter");
     await frame.locator("#store-title").click();
     assert(
       !(await paperCard.locator('[data-action="download-copy"]').isVisible())
