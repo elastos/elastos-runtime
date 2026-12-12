@@ -165,8 +165,8 @@ def run(args):
         path.write_text(json.dumps(report, indent=2) + '\n')
         print(name, flush=True)
 
-    def approval_ids():
-        state = data(creator) / 'ElastOS/SystemServices/Wallet/wallet-state.json'
+    def approval_ids(role=creator):
+        state = data(role) / 'ElastOS/SystemServices/Wallet/wallet-state.json'
         return {row['request_id'] for row in json.loads(state.read_bytes())['approval_requests']}
 
     verifier = bound / 'scripts/install.sh'
@@ -312,9 +312,25 @@ def run(args):
                     for role in ('buyer', 'nonbuyer'):
                         call('connect', role, app='marketplace', link=link)
                     call('importListing', 'nonbuyer', link=link)
+                recover = args.recover_payment and kind == 'video'
+                if recover:
+                    previous_approvals = approval_ids('buyer')
                 start = int(rpc(tx, 'eth_blockNumber'), 16) + 1
-                call('buy', 'buyer', link=link, title=title, mint=mint, seller=listing['seller_address'])
+                bought = call('buy', 'buyer', link=link, title=title, mint=mint,
+                              seller=listing['seller_address'], recoverPayment=recover)
                 purchase = tx_for(tx, wallets['buyer'], start, channel, listing)
+                if recover:
+                    assert bought['marketplace_reopened'] and bought['continued_same_request']
+                    assert bought['same_mint'] == mint and bought['approval_in_this_call']
+                    added = approval_ids('buyer') - previous_approvals
+                    assert len(added) == 1, 'Recovery must keep exactly one Wallet request'
+                    request_hash = hashlib.sha256(added.pop().encode()).hexdigest()
+                    assert bought['approval_request_sha256'] == request_hash
+                    assert bought['confirmed_transaction_hash'].lower() == purchase[0]['hash'].lower()
+                    checkpoint('payment_recovery', dict(
+                        mint_id=mint, marketplace_reopened=True, continued_same_request=True,
+                        approval_request_sha256=request_hash, wallet_requests=1,
+                        confirmed_purchases=len(purchase), transaction=purchase[0]['hash']))
                 checkpoint(kind + '_purchase', dict(mint_id=mint, transaction=purchase[0]['hash']))
                 assets[kind] = dict(mint=mint, title=title, link=link, kid=signed['content_access_id'],
                                     listing=listing, proof=proof, deliveries=deliveries)
@@ -433,6 +449,8 @@ def main():
     parser.add_argument('--video', type=Path, required=True)
     parser.add_argument('--video-only', action='store_true',
                         help='Run one video journey including the custody and refusal checks. The default also tests PDF.')
+    parser.add_argument('--recover-payment', action='store_true',
+                        help='Close Marketplace during the pending video purchase and continue it after reopening.')
     parser.add_argument('--pdf', type=Path, required=True)
     args = parser.parse_args()
     if not __debug__:
