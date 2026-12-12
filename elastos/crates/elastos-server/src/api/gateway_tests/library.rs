@@ -9683,7 +9683,7 @@ async fn test_runtime_custody_creator_connector_approval_is_never_declined_or_se
 async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect() {
     struct ExternalMintChain {
         hash: String,
-        from: String,
+        payload: Value,
     }
 
     #[async_trait::async_trait]
@@ -9706,7 +9706,15 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
         async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
             let mut answer = MockChainProvider.send_raw(request).await?;
             if request["op"] == "transaction" && request["hash"] == self.hash {
-                answer["data"]["transaction"]["from"] = json!(self.from);
+                // The external broadcast must match the original approved mint on chain.
+                let tx = &mut answer["data"]["transaction"];
+                let chain_id = self.payload["chain_id"].as_u64().unwrap();
+                tx["chainId"] = json!(format!("0x{chain_id:x}"));
+                tx["from"] = self.payload["from"].clone();
+                tx["to"] = self.payload["to"].clone();
+                tx["value"] = self.payload["value"].clone();
+                tx["input"] = self.payload["data"].clone();
+                tx["nonce"] = self.payload["nonce"].clone();
             }
             Ok(answer)
         }
@@ -9785,7 +9793,7 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
             assert_eq!(fx.current_attempt(&input).attempt(), 0);
             // The Wallet provider's own suite proves late connector receipt acceptance;
             // here its completed answer must still finish the original mint.
-            {
+            let payload = {
                 let mut approvals = fx.wallet_provider.provider.approvals.lock().await;
                 let index = approvals
                     .iter()
@@ -9793,7 +9801,9 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
                     .unwrap();
                 let last = approvals.len() - 1;
                 approvals.swap(index, last);
-            }
+                approvals[last]["payload"].clone()
+            };
+            assert_eq!(payload["from"], input.wallet_account_address);
             let external_hash = fx
                 .wallet_provider
                 .provider
@@ -9805,7 +9815,7 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
                     "chain",
                     Arc::new(ExternalMintChain {
                         hash: external_hash,
-                        from: input.wallet_account_address.clone(),
+                        payload,
                     }),
                 )
                 .await
