@@ -12,7 +12,7 @@ const signinOnlyAddress = '0x' + 'ab'.repeat(20);
 const bothUsesLine = 'Payments in Wallet · Sign-in managed in System > Accounts';
 const signinOnlyLine = 'Sign-in managed in System > Accounts';
 const paymentOnlyLine = 'Payments in Wallet · Sign-in available in System > Accounts';
-async function setup(engine, width, {empty = false, preload = false} = {}) {
+async function setup(engine, width, {empty = false, preload = false, pricesReady} = {}) {
   const fixture = await signinFixture({walletPreload:preload});
   const state = fixture.state;
   state.connected = empty ? [] : [
@@ -32,6 +32,10 @@ async function setup(engine, width, {empty = false, preload = false} = {}) {
     const page = await context.newPage(); page.setDefaultTimeout(5000);
     const errors = [], requests = []; page.on('pageerror', error => errors.push(error.message));
     page.on('request', request => requests.push(new URL(request.url())));
+    if (pricesReady) await page.route('**/api/wallet/prices**', async route => {
+      await pricesReady;
+      await route.continue();
+    });
     await page.goto(fixture.origin + '/home/');
     await page.waitForFunction(() => window.fixtureReady);
     await page.evaluate(() => {walletFixture.chain=8453; window.showFixtureApps();});
@@ -49,6 +53,27 @@ async function setup(engine, width, {empty = false, preload = false} = {}) {
 }
 
 for (const engine of ['chromium','webkit']) for (const width of [1440,390]) {
+  test(`Wallet keeps Remove under the pointer when prices arrive in ${engine} at ${width}`, windowTestOptions(engine,30000), async()=>{
+    const prices=Promise.withResolvers();
+    const f=await setup(engine,width,{pricesReady:prices.promise});
+    try {
+      await f.show('wallet');
+      const remove=f.wallet.locator('[data-wallet-remove-account="app:phone"]');
+      await remove.scrollIntoViewIfNeeded();
+      const box=await remove.boundingBox();
+      await f.page.mouse.move(box.x+box.width/2,box.y+box.height/2);
+      await f.page.mouse.down();
+      prices.resolve();
+      await f.wallet.locator('#wallet-balance-state').filter({hasText:'without price'}).waitFor();
+      const after=await remove.boundingBox();
+      await f.page.mouse.up();
+      assert.deepEqual(after,box,'The price notice keeps the signer control in place');
+      await f.wallet.getByRole('button',{name:'Cancel',exact:true}).click();
+      assert(f.fixture.state.connected.some(account=>account.account_id==='app:phone'));
+      assert.deepEqual(f.errors,[]);
+    } finally {prices.resolve(); await f.close();}
+  });
+
   test(`rc.1 Wallet dashboard and System ownership in ${engine} at ${width}`, windowTestOptions(engine,30000), async()=>{
     const f=await setup(engine,width,{empty:true});
     try {
