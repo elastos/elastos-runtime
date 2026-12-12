@@ -99,7 +99,8 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === "/api/provider/model/offers_list") {
         json({ offers: [{ id: offerId, title: "Qwen installed fixture", operation: "text.generate",
-          input_modalities: ["text/plain"], output_modalities: ["text/plain"] }] }); return;
+          input_modalities: ["text/plain"], output_modalities: ["text/plain"],
+          context: { context_window_tokens: 4096, max_output_tokens: 1024 } }] }); return;
       }
       if (url.pathname === "/api/provider/model/runs_create") {
         json({ status: "error", code: "approval_required", message: "Approval required" }); return;
