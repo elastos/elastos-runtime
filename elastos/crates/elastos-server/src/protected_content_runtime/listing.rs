@@ -1125,7 +1125,7 @@ async fn verify_runtime_portable_metadata(
     registry: &ProviderRegistry,
     package: &RuntimePortableListingPackage,
     decoded: &DecodedRuntimePortableAsset,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     // `manifest.json` is where the runtime's document lives in a listing
     // published since the Elacity folder took the `metadata.json` name. Older
     // listings have it at `metadata.json` with no siblings, so that name is
@@ -1149,7 +1149,7 @@ async fn verify_runtime_portable_metadata(
     // refuses an asset whose metadata disagrees. Checking it here turns a
     // listing that would fail silently on chain into one that fails where the
     // cause is legible. Only a listing folder has the document to check.
-    if is_listing_folder {
+    let public_name = if is_listing_folder {
         let (_, listing_bytes) =
             fetch_runtime_portable_file(registry, &package.metadata_cid, "metadata.json").await?;
         let listing: serde_json::Value = serde_json::from_slice(&listing_bytes)
@@ -1165,7 +1165,11 @@ async fn verify_runtime_portable_metadata(
                 "the mint metadata disagrees on whether a seal is required",
             );
         }
-    }
+        // Older folders can lack a public name. Current shared datasets require it.
+        shared_text(&listing, "/name").ok()
+    } else {
+        None
+    };
     if metadata.rights_policy_seal_required.is_some() {
         anyhow::ensure!(
             metadata.rights_policy_seal_required == Some(true)
@@ -1201,7 +1205,7 @@ async fn verify_runtime_portable_metadata(
     {
         anyhow::bail!("Runtime custody portable listing is invalid");
     }
-    Ok(())
+    Ok(public_name)
 }
 
 async fn verify_runtime_portable_chain(
@@ -1973,7 +1977,7 @@ pub(crate) async fn import_runtime_custody_listing(
     )
     .await;
     stage.result(&result);
-    result?;
+    let public_name = result?;
     let mut stage = crate::action_trace::Stage::new("chain_verification", "chain");
     let result = tracing::Instrument::instrument(
         verify_runtime_portable_chain(&registry, &package),
@@ -2002,6 +2006,10 @@ pub(crate) async fn import_runtime_custody_listing(
         elastos_protected_content_runtime::RuntimeAvailabilityEvidenceV1::VerifiedFetch(_)
     ) {
         let mut local = package;
+        // Use the same public title as a paid adoption of this verified item.
+        if let Some(name) = public_name {
+            local.display_name = name;
+        }
         local.mint_id = hex::encode(draft.mint_id().as_bytes());
         // The original creator and token URI were chain-verified above.
         // Use adoption's account attribution without trusting an outer
