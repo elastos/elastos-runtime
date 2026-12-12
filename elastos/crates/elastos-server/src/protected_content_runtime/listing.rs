@@ -2074,11 +2074,11 @@ pub(crate) async fn import_runtime_custody_listing(
                 .is_some_and(|cid| Some(cid) == runtime_adopted_asset_cid(expected_asset)) =>
             {
                 *expected_asset = asset_uri.clone();
-                // Earlier imports kept the source title. A retry for the
-                // same verified source must preserve that package's digest.
-                if source_listing.as_ref() == Some(source)
-                    && existing.package.display_name == source_name
-                {
+                // Earlier imports kept the verified source title, even if
+                // the optional source write was interrupted. Preserve the
+                // package digest. The full origin comparison below still
+                // rejects any conflicting source.
+                if existing.package.display_name == source_name {
                     expected.package.display_name = source_name;
                 }
                 if source_listing.is_none() {

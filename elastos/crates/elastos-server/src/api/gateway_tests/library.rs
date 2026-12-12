@@ -18731,17 +18731,49 @@ async fn add_listing_imports_a_composition_mint_on_an_independent_known_pool_hom
     // An earlier import could store the source filename in place of the
     // public title. Only that verified alternative may survive a retry.
     assert_ne!(asset.package.display_name, local.package.display_name);
-    for (title, status) in [
-        (asset.package.display_name.as_str(), "ok"),
-        ("Unrelated title", "error"),
+    let extension_path = buyer
+        .runtime
+        .path()
+        .join("protected-content/runtime-listing-sources")
+        .join(format!("{local_hex}.json"));
+    #[derive(Debug)]
+    enum SavedSource {
+        Present,
+        Missing,
+        Conflicting,
+    }
+    let original = asset.package.display_name.as_str();
+    let public = local.package.display_name.as_str();
+    for (title, source_state, status) in [
+        (original, SavedSource::Present, "ok"),
+        (original, SavedSource::Missing, "ok"),
+        ("Unrelated title", SavedSource::Present, "error"),
+        ("Unrelated title", SavedSource::Missing, "error"),
+        (public, SavedSource::Conflicting, "error"),
+        (original, SavedSource::Conflicting, "error"),
     ] {
         let mut stored = after.clone();
         stored.package.display_name = title.to_owned();
+        if matches!(source_state, SavedSource::Conflicting) {
+            let crate::protected_content_runtime::RuntimeCustodyListingOrigin::Asset {
+                source_listing: Some(source),
+                ..
+            } = &mut stored.origin
+            else {
+                unreachable!()
+            };
+            source.package_sha256 = "cd".repeat(32);
+        }
         crate::protected_content_runtime::persist_runtime_custody_listing(
             buyer.runtime.path(),
             &stored,
         )
         .unwrap();
+        if matches!(source_state, SavedSource::Missing) {
+            // Older Homes wrote the base first. Interrupting the second
+            // write must leave the package usable on a verified retry.
+            std::fs::remove_file(&extension_path).unwrap();
+        }
         let (_, retry) = post_library(
             buyer.app.clone(),
             &buyer.market_token,
@@ -18749,7 +18781,10 @@ async fn add_listing_imports_a_composition_mint_on_an_independent_known_pool_hom
             json!({"listing_uri":listing_uri}),
         )
         .await;
-        assert_eq!(retry["status"], status, "{retry}");
+        assert_eq!(
+            retry["status"], status,
+            "title={title} source={source_state:?}: {retry}"
+        );
         let retained = crate::protected_content_runtime::load_runtime_custody_listing(
             buyer.runtime.path(),
             local_id,
@@ -18757,40 +18792,13 @@ async fn add_listing_imports_a_composition_mint_on_an_independent_known_pool_hom
         .unwrap()
         .unwrap();
         assert_eq!(retained.package, stored.package);
-        assert_eq!(retained.origin, stored.origin);
+        if matches!(source_state, SavedSource::Missing) && status == "error" {
+            assert_eq!(retained.origin.listing_uri(), None);
+            assert!(!extension_path.exists());
+        } else {
+            assert_eq!(retained.origin, stored.origin);
+        }
     }
-    let mut conflicting = after.clone();
-    let crate::protected_content_runtime::RuntimeCustodyListingOrigin::Asset {
-        source_listing: Some(source),
-        ..
-    } = &mut conflicting.origin
-    else {
-        unreachable!()
-    };
-    source.package_sha256 = "cd".repeat(32);
-    crate::protected_content_runtime::persist_runtime_custody_listing(
-        buyer.runtime.path(),
-        &conflicting,
-    )
-    .unwrap();
-    let (_, refused) = post_library(
-        buyer.app.clone(),
-        &buyer.market_token,
-        "import_runtime_custody",
-        json!({"listing_uri":listing_uri}),
-    )
-    .await;
-    assert_eq!(
-        refused["status"], "error",
-        "conflicting source provenance must not be overwritten: {refused}"
-    );
-    let unchanged = crate::protected_content_runtime::load_runtime_custody_listing(
-        buyer.runtime.path(),
-        local_id,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(unchanged.origin, conflicting.origin);
     crate::protected_content_runtime::persist_runtime_custody_listing(buyer.runtime.path(), &after)
         .unwrap();
     // Existing acquisition records remain authoritative. Exercise the real
