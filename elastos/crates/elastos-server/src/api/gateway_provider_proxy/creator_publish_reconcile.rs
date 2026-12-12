@@ -203,6 +203,11 @@ pub(super) fn map_escrow_error_with_pending_terms(
     source_storage: &str,
     error: anyhow::Error,
 ) -> anyhow::Error {
+    // A typed refusal already tells Creator which recovery actions are safe.
+    // An incomplete escrow journal alone cannot make that attempt resumable.
+    if error.is::<crate::protected_content_runtime::RuntimeCustodyAttemptConflict>() {
+        return error;
+    }
     if !is_recoverable_escrow_quorum_failure(
         data_dir,
         principal_id,
