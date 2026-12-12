@@ -18793,11 +18793,18 @@ async fn add_listing_imports_a_composition_mint_on_an_independent_known_pool_hom
         .unwrap();
         assert_eq!(retained.package, stored.package);
         if matches!(source_state, SavedSource::Missing) && status == "error" {
-            assert_eq!(retained.origin.listing_uri(), None);
+            // The original asset URI remains usable without a listing source.
+            let crate::protected_content_runtime::RuntimeCustodyListingOrigin::Asset {
+                source_listing,
+                ..
+            } = &mut stored.origin
+            else {
+                unreachable!()
+            };
+            *source_listing = None;
             assert!(!extension_path.exists());
-        } else {
-            assert_eq!(retained.origin, stored.origin);
         }
+        assert_eq!(retained.origin, stored.origin);
     }
     crate::protected_content_runtime::persist_runtime_custody_listing(buyer.runtime.path(), &after)
         .unwrap();
