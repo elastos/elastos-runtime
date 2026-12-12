@@ -984,7 +984,19 @@ jobs:
           cache-size: 1050M
       - name: verify compiler cache reuse and invalidation
         if: env.RUSTC_WRAPPER == 'sccache'
-        run: python3 scripts/ci-rust-cache-smoke.py --output-json "$RUNNER_TEMP/source-home-cache-probe.json"
+        run: |
+          # sccache probes rustup proxies with +stable. An extra toolchain
+          # changes the cache key shared with update-hop-linux.
+          before=$(rustup toolchain list --quiet)
+          compiler=$(rustup which rustc)
+          test -x "$compiler"
+          python3 scripts/ci-rust-cache-smoke.py --rustc "$compiler" \
+            --output-json "$RUNNER_TEMP/source-home-cache-probe.json"
+          after=$(rustup toolchain list --quiet)
+          if [[ "$before" != "$after" ]]; then
+            echo "::error::Linux cache probe changed the normalized Rust toolchains"
+            exit 1
+          fi
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
