@@ -153,10 +153,15 @@ for (const engine of ['chromium','webkit']) {
     const f=await setup(engine,1440);
     try {
       await f.show('wallet');
+      // The address count appears before the first balances and while Wallet is opening.
+      await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-chip').filter({hasText:/0\.5 ETH$/}).waitFor();
+      const phone=f.wallet.locator(`#wallet-methods [data-wallet-inventory-id="eip155:8453:${walletconnectAddress}"]`);
+      await phone.getByText(bothUsesLine,{exact:true}).waitFor();
       assert.equal(await f.wallet.getByRole('switch').count(),0);
       assert.equal(await f.wallet.locator('#wallet-signin-actions').count(),0);
       const methods=structuredClone(f.fixture.state.methods);
       const remove=f.wallet.locator('[data-wallet-remove-account="app:phone"]');
+      await remove.scrollIntoViewIfNeeded();
       await remove.click(); await f.wallet.getByRole('button',{name:'Cancel',exact:true}).click();
       assert(f.fixture.state.connected.some(account=>account.account_id==='app:phone'));
       await remove.click(); await f.wallet.locator('#wallet-modal').getByRole('button',{name:'Remove',exact:true}).click();
