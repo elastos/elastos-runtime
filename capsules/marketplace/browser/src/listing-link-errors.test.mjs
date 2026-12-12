@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { parseRuntimeCustodyListings, runtimeListingStateCopy, uint256Decimal } from "./listing.js";
+import { marketListingStartFromInput, parseRuntimeCustodyListings, runtimeListingStateCopy, uint256Decimal } from "./listing.js";
 import { catalogCardControl } from "./market-card.js";
 import { createReadSlots } from "./market-access.js";
 
@@ -50,13 +50,12 @@ function importActionHarness({ withoutUuid = false, failImport = false } = {}) {
   const slotAdmissions = [];
   const marketReadSlots = createReadSlots(2);
   let ids = 0;
-  const page = new Function("fetch", "crypto", "marketReadSlots", `
+  const page = new Function("fetch", "crypto", "marketReadSlots", "marketListingStartFromInput", `
     const homeToken = "fixture-home-token";
     let importInFlight = false;
     const els = { importInput: { value: "" }, importSubmit: {
       disabled: false, setAttribute() {}, removeAttribute() {}
     } };
-    const marketLinkFromInput = (value) => value;
     const legacyListingUriFromLink = (value) => value;
     const showToast = () => {};
     const publicError = (value) => value;
@@ -72,7 +71,7 @@ function importActionHarness({ withoutUuid = false, failImport = false } = {}) {
     if (failImport && route.endsWith("/import_runtime_custody")) throw new Error("unavailable");
     return { ok: true, json: async () => route === "/api/apps/marketplace/listing"
       ? { legacy_listing: true } : { status: "ok", data: {} } };
-  }, withoutUuid ? {} : { randomUUID: () => `00000000-0000-4000-8000-${String(++ids).padStart(12, "0")}` }, marketReadSlots);
+  }, withoutUuid ? {} : { randomUUID: () => `00000000-0000-4000-8000-${String(++ids).padStart(12, "0")}` }, marketReadSlots, marketListingStartFromInput);
   return { ...page, calls, slotAdmissions, marketReadSlots };
 }
 
@@ -96,6 +95,15 @@ test("one Add listing action joins lookup and legacy import, and the next click 
   }
   assert.deepEqual(JSON.parse(page.calls[0].init.body), { start: { token_uri: link } });
   assert.deepEqual(JSON.parse(page.calls[1].init.body), { listing_uri: link });
+});
+
+test("a site link identifies a single item and cannot start a legacy folder import", async () => {
+  const page = importActionHarness();
+  const ledger = `0x${"ab".repeat(20)}`;
+  await page.importListing(`https://base.ela.city/cinema/view/${ledger}/42`);
+  assert.deepEqual(page.calls.map(({ route, init }) => [route, JSON.parse(init.body)]), [
+    ["/api/apps/marketplace/listing", { start: { item: { ledger, token_id: "0x2a" } } }],
+  ]);
 });
 
 test("unrelated listing reads and object operations omit the optional action header", async () => {
@@ -168,7 +176,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   const calls = [];
   // Use the page’s Add, reload, filters, cards and action buttons. The fixture
   // supplies Runtime responses, chain access states, and DOM plumbing.
-  const page = new Function("fetch", "parseRuntimeCustodyListings", "uint256Decimal", "marketReadSlots", "catalogCardControl", `
+  const page = new Function("fetch", "parseRuntimeCustodyListings", "uint256Decimal", "marketReadSlots", "catalogCardControl", "marketListingStartFromInput", `
     const homeToken = "fixture-home-token";
     const crypto = { randomUUID: () => "fixture-add-action" };
     const window = { setTimeout() { return 1; }, clearTimeout() {} };
@@ -193,7 +201,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
     const pendingMarketDownloads = new Set(), catalogListingLoading = new Set();
     const formatMoney = (item) => ({ value: item.price, title: "" });
     const skeletonCards = () => "", addCardTile = () => "";
-    const marketLinkFromInput = (value) => value, legacyListingUriFromLink = (value) => value;
+    const legacyListingUriFromLink = (value) => value;
     const publicError = (value) => value, escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
     const icons = { media: "" }, spriteIcon = () => "", formatBadge = () => "MP4";
     const ownedLabel = () => "Purchased", sellerByline = () => "Seller";
@@ -207,7 +215,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
     const data = route.endsWith("/listing") ? { legacy_listing: true }
       : { status: "ok", data: route.endsWith("list_runtime_custody") ? payload : { status: "verified" } };
     return { ok: true, json: async () => data };
-  }, parseRuntimeCustodyListings, uint256Decimal, createReadSlots(2), catalogCardControl);
+  }, parseRuntimeCustodyListings, uint256Decimal, createReadSlots(2), catalogCardControl, marketListingStartFromInput);
   await page.importListing(`elastos://${cid}`);
   assert.deepEqual(calls, ["/api/apps/marketplace/listing", "/api/provider/object/import_runtime_custody",
     "/api/provider/object/list_runtime_custody"]);

@@ -1164,6 +1164,11 @@ function startServer() {
           json(response, marketExplorePaperListingFixture());
           return;
         }
+        if (start.item?.ledger === firstLoadMarketItem.ledger && start.item.token_id === "0x2a") {
+          // A valid listing for a different item must leave the buyer on Open link.
+          json(response, marketListingFixture());
+          return;
+        }
         if (start.item?.ledger === firstLoadMarketItem.ledger
             && start.item?.token_id === firstLoadMarketItem.tokenId) {
           const retry = state[token]?.accessRetry;
@@ -3481,6 +3486,28 @@ async function run() {
       ipfsListingRequest,
     );
     await closeSheet();
+
+    // A site link names an item. Home resolves it and the buyer chooses an offer.
+    const siteLink = `https://base.ela.city/cinema/view/${firstLoadMarketItem.ledger}`;
+    const beforeLink = requestLog.length;
+    await pasteLink(`${siteLink}/4`);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    const lookup = requestLog.slice(beforeLink).filter(entry =>
+      entry.path === "/api/apps/marketplace/listing" && !entry.body.card_access);
+    assert(
+      lookup.length === 1 && lookup[0].body.start.item?.ledger === firstLoadMarketItem.ledger
+        && lookup[0].body.start.item.token_id === firstLoadMarketItem.tokenId,
+      "Open link asks Home for the ledger and token from the site link", lookup,
+    );
+    await closeSheet();
+    await pasteLink(`${siteLink}/42`);
+    await frame.locator("#import-listing-submit:enabled").waitFor();
+    assert(
+      !(await frame.locator("#detail-modal.active").isVisible())
+        && await frame.locator("#import-listing-uri").inputValue() === `${siteLink}/42`
+        && await frame.locator("#toast").textContent() === "That link doesn’t match this item.",
+      "A different item cannot replace the one the buyer asked for. Keep the link for correction.",
+    );
 
     // Each `/listing` refusal is worded for a person (UI-M8, UI-M15).
     for (const [link, toast] of [

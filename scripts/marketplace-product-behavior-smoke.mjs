@@ -191,9 +191,9 @@ assert(
   // the shape Runtime has always required of it.
   js.includes("async function readMarketListing(start, actionId, cardAccess = false) {")
     && js.includes('postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId)')
-    && js.includes("function marketLinkFromInput(value) {")
+    && js.includes("const start = marketListingStartFromInput(value);")
     && js.includes("function legacyListingUriFromLink(link) {")
-    && js.includes("return marketListingLinkFromInput(value);")
+    && listingJs.includes("export function marketListingStartFromInput(value) {")
     && listingJs.includes("export function marketListingLinkFromInput(value) {")
     && listingJs.includes("const MARKET_LINK_FOLDER_URI =")
     && js.includes("result.legacy")

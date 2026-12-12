@@ -9,7 +9,6 @@ import {
   parseRuntimeCustodyListings,
   uint256Decimal,
   viewerForListing,
-  marketListingLinkFromInput,
   marketListingStartFromInput,
   runtimeListingStateCopy,
   feeReplacementStatusCopy,
@@ -3167,9 +3166,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     const isCardAnswer = cardAccess && answer?.schema === MARKET_CARD_ACCESS_SCHEMA_V1;
     const parsed = isCardAnswer ? parseMarketCardAccess(answer) : parseMarketListing(answer);
-    if (!parsed.ok || (isCardAnswer && catalogLedgerKey(parsed.listing.item)
-      !== catalogLedgerKey({ ledger: start.item.ledger, tokenId: start.item.token_id }))) {
+    if (!parsed.ok) {
       throw Object.assign(new Error("That listing could not be read."), { code: "malformed" });
+    }
+    if (start.item && catalogLedgerKey(parsed.listing.item) !== catalogLedgerKey(start.item)) {
+      throw Object.assign(new Error(marketListingErrorMessage("asset_mismatch")), { code: "asset_mismatch" });
     }
     return { legacy: false, listing: parsed.listing };
   }
@@ -4072,12 +4073,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // `ListingObject`, which opens the offer sheet instead -- nothing here
   // decides that an item is genuine either way.
   async function importListing(value) {
-    const start = typeof marketStartFromInput === "function"
-      ? marketStartFromInput(value)
-      : (() => {
-        const link = marketLinkFromInput(value);
-        return link ? { token_uri: link } : null;
-      })();
+    const start = marketListingStartFromInput(value);
     if (!start) {
       showToast("That does not look like a listing link.", true);
       return;
@@ -4097,8 +4093,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ? crypto.randomUUID()
         : `listing-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
       const result = await readMarketListing(start, actionId);
-      const link = start.token_uri || "";
-      if (result.legacy && link) {
+      if (result.legacy) {
+        const link = start.token_uri;
+        if (!link) {
+          showToast("That item could not be loaded.", true);
+          return;
+        }
         await postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId);
         els.importInput.value = "";
         showToast("Listing added.", false);
@@ -4117,19 +4117,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       marketReadSlots.resume();
       render();
     }
-  }
-
-  // Only `elastos://` or `ipfs://` plus exactly a folder CID -- a shared link
-  // names the asset alone (shared-context.md D3), never a seller. The one
-  // path Runtime also accepts, `ipfs://<cid>/<file>` (a token URI names the
-  // file inside the folder), is cut back to its folder first. Checked before
-  // Runtime is asked anything.
-  function marketLinkFromInput(value) {
-    return marketListingLinkFromInput(value);
-  }
-
-  function marketStartFromInput(value) {
-    return marketListingStartFromInput(value);
   }
 
   function openInboxFromMarketplace() {
