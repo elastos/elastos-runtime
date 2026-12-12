@@ -226,6 +226,8 @@ product-ui-source:
 
 product-ui-browser:
     node scripts/assistant-reply-layout-browser-smoke.mjs
+    node scripts/model-selection-browser-smoke.mjs
+    node scripts/assistant-convergence-browser-smoke.mjs
     node scripts/people-product-layout-smoke.mjs
     node scripts/inbox-product-layout-smoke.mjs
     node scripts/archive-product-layout-smoke.mjs
