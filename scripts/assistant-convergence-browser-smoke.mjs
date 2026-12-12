@@ -236,6 +236,9 @@ try {
   assert.ok(recovered, "Conflict must have a visible recovery entry");
   await choose(secondFrame, recovered.title);
   assert.equal(await secondFrame.locator("#agent-composer-input").inputValue(), firstDraft);
+  // Selecting the recovered session schedules a save that could overwrite the next fixture.
+  await until(() => stored.document.activeSessionId === recovered.id
+    && stored.document.composerDraft?.text === firstDraft, "recovered session selection saved");
   assertComplete(stored.document);
   assert.equal(calls.filter(call => call.path.includes("/runs_")).length, 0, "Opening, migration, modes and recovery must not invoke runs");
   stage = "pending approval stays tied to the saved prompt and connection";
