@@ -19,8 +19,6 @@ import {
   decimalIntegerToHexQuantity,
   humanSize,
   effectPendingFrom,
-  feeReplacementStatusCopy,
-  FEE_REPLACEMENT_GENERIC_COPY,
   libraryHandoffFromSearchParams,
   libraryHandoffRevisionRefusal,
   statRevisionForLibraryHandoff,
@@ -30,22 +28,25 @@ import {
   copyTextToClipboard,
   libraryHandoffFromQueryObject,
   libraryHandoffApplyPlan,
+  feeReplacementStatusCopy,
+  FEE_REPLACEMENT_GENERIC_COPY,
   LIBRARY_HANDOFF_BUSY_MESSAGE,
   collectUnfinishedProtectionFolderUris,
   mergeUnfinishedProtectionAnswers,
   awaitHomeOpenTargetAck,
   creatorSystemSecurityOpenMessage,
   creatorSystemSecurityOpenPayload,
+  creatorRecoveryCoverageNotice,
   listingShareLink,
   protectSubmitDisabled,
   dismissRecoveryBundleNudge,
-  creatorRecoveryKitNotice,
   publicIpfsPortNotice,
   resolveOfferedPayToken,
   nextCurrencyAfterReset,
   displayedCurrencyMatchesTerms,
   recoveryBundleNudgeVisible,
   RECOVERY_BUNDLE_NUDGE_STORAGE_KEY,
+  RECOVERY_COVERAGE_NUDGE_STORAGE_KEY,
   safeLocalStorage,
   royaltySplitValidation,
   defaultPoolConnectIntent,
@@ -1539,7 +1540,7 @@ test("Creator reads its scoped Recovery Kit status without using the auth route"
   assert.match(source, /\/api\/apps\/creator\/recovery/);
   assert.match(html, /Save your Recovery Kit/);
   assert.match(html, /id="recovery-bundle-nudge-heading"/);
-  assert.match(html, /Set up your Recovery Kit before your first mint/);
+  assert.match(html, /Save your Recovery Kit before your first mint/);
   assert.match(html, />Dismiss for now</);
   assert.match(html, /id="success-panel"[\s\S]*?Save a new Recovery Kit after each mint\.[\s\S]*?id="recovery-bundle-open-system-after-mint"/);
   assert.match(source, /recoveryBundleOpenSystemAfterMint\?\.addEventListener\("click", \(\) => \{\s+openRecoverySettingsFromHome\(\)/);
@@ -1763,7 +1764,7 @@ test("a pool share refusal gives Creator the cause without a wallet, storage or 
   const response = {
     status: "error",
     code: "library_error",
-    message: "A hosting pool node declined the key share for this file.",
+    message: "A custody Home in this hosting pool declined the key share for this file.",
     pool_node_refused: { code: "provisioning_refused" },
   };
   const error = { message: response.message, poolNodeRefused: creator.poolNodeRefusedFrom(response) };
@@ -1995,11 +1996,11 @@ test("STAB-33: a pool node's storage refusal names the pool and the host action,
     assert.match(creatorPublicErrorMessage("Runtime custody mint failed", { poolNodeRefused: refused }), /storage/);
     const rows = failureDetailRows({ message: "Runtime custody mint failed", poolNodeRefused: refused });
     assert.ok(
-      rows.some((row) => row.label === "Pool" && row.value === "did:key:zpool"),
+      rows.some((row) => row.label === "Hosting pool" && row.value === "did:key:zpool"),
       JSON.stringify(rows),
     );
     assert.ok(
-      rows.some((row) => row.label === "Pool node" && /storage/.test(row.value) && /try again/i.test(row.value)),
+      rows.some((row) => row.label === "Custody Home" && /storage/.test(row.value) && /try again/i.test(row.value)),
       JSON.stringify(rows),
     );
   }
@@ -2141,21 +2142,14 @@ test("recoveryBundleNudgeVisible respects dismiss state and hides after a mint",
   assert.equal(recoveryBundleNudgeVisible(api, { listed: true }), false);
 });
 
-test("creatorRecoveryKitNotice asks for a new kit when minted items are missing", () => {
-  assert.match(creatorRecoveryKitNotice({
-    status: "outdated",
-    finalized_count: 3,
-    missing_count: 1,
-  }), /1 item you minted\. Save a new kit in System/);
-  assert.match(creatorRecoveryKitNotice({
-    status: "outdated",
-    finalized_count: 3,
-    missing_count: 2,
-  }), /2 items you minted/);
-  assert.match(creatorRecoveryKitNotice({ status: "unknown", finalized_count: 3 }), /cannot check/);
-  assert.match(creatorRecoveryKitNotice({ status: "unavailable", finalized_count: 3 }), /check which recovery keys are available/);
-  assert.equal(creatorRecoveryKitNotice({ status: "current", finalized_count: 3 }), "");
-  assert.equal(creatorRecoveryKitNotice({ status: "unknown", finalized_count: 0 }), "");
+test("Creator reports coverage for one item, multiple items and unknown kit status", () => {
+  const notice = (coverage) => creatorRecoveryCoverageNotice(coverage)?.text || "";
+  assert.match(notice({ status: "outdated", finalized_count: 3, missing_count: 1 }), /1 minted item .*Save a new Recovery Kit/);
+  assert.match(notice({ status: "outdated", finalized_count: 3, missing_count: 2 }), /2 minted items/);
+  assert.match(notice({ status: "unknown", finalized_count: 3 }), /cannot verify/);
+  assert.match(notice({ status: "unavailable", finalized_count: 3 }), /could not check/);
+  assert.equal(notice({ status: "current", finalized_count: 3 }), "");
+  assert.equal(notice({ status: "unknown", finalized_count: 0 }), "");
 });
 
 test("safeLocalStorage handles sandboxed iframes whose localStorage getter throws SecurityError", () => {
@@ -2185,6 +2179,121 @@ test("Creator keeps the mint observation separate from the third Home’s delive
 test("Creator can reset the fee replacement form when a listing completes", () => {
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   assert.match(html, /id="fee-replacement"[^>]*hidden>[\s\S]*?<form[^>]*>[\s\S]*?name="replacement_hash"[\s\S]*?<button[^>]*type="submit"[\s\S]*?role="status"[\s\S]*?<\/form>/);
+});
+
+test("creator feeReplacementStatusCopy and effectPendingFrom validate replacement effects", () => {
+  const pending = "Home is still waiting to confirm this replacement. Check again shortly.";
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "awaiting_confirmation",
+      message: pending,
+      code: "protected_content_transaction_evidence_pending",
+    }),
+    pending,
+  );
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "error",
+      message: "upstream detail",
+    }),
+    FEE_REPLACEMENT_GENERIC_COPY,
+  );
+  const effectId = `transaction-effect:sha256:${"ab".repeat(32)}`;
+  assert.equal(
+    effectPendingFrom({
+      effect_pending: { reason: "chain_settlement", awaits_person: false, fee_replacement: { effect_id: effectId } },
+    }).feeReplacementEffectId,
+    effectId,
+  );
+  assert.equal(
+    effectPendingFrom({
+      effect_pending: { reason: "chain_settlement", awaits_person: false, fee_replacement: { effect_id: "bad" } },
+    }).feeReplacementEffectId,
+    undefined,
+  );
+});
+
+test("creator unfinished dialog suppresses Resume for reverted/cannot-land tx and offers saved resume for custody_saved/escrow_incomplete", () => {
+  const model = unfinishedDialogModel({
+    unfinished: [
+      {
+        uri: "localhost://Users/p/Creator/a.mp4",
+        name: "a.mp4",
+        mint_id: "aa".repeat(32),
+        stage: "transaction_reverted",
+        recoverable: true,
+        resume: "recorded_terms",
+        can_start_over: true,
+        terms: null,
+      },
+      {
+        uri: "localhost://Users/p/Creator/b.mp4",
+        name: "b.mp4",
+        mint_id: "",
+        stage: "escrow_incomplete",
+        recoverable: true,
+        resume: "recorded_terms",
+        can_start_over: true,
+        terms: { copies: "0x1", price: "0x0", channel: "elacity", royalties: [] },
+      },
+    ],
+  }, []);
+  assert.match(model.items[1].line, /This attempt is saved\. Choose Resume to continue\./);
+  const fakeDoc = () => {
+    const create = (tag) => ({
+      tagName: tag,
+      className: "",
+      type: "",
+      textContent: "",
+      children: [],
+      append(...nodes) { this.children.push(...nodes); },
+      addEventListener() {},
+    });
+    return { createElement: create };
+  };
+  const rendered = renderUnfinishedDialog(fakeDoc(), model, { onResume: () => {}, onStartOver: () => {} });
+  const list = rendered.children[1];
+  const firstButtons = list.children[0].children.at(-1).children.map((btn) => btn.textContent);
+  const secondButtons = list.children[1].children.at(-1).children.map((btn) => btn.textContent);
+  assert.deepEqual(firstButtons, ["Start over"]);
+  assert.deepEqual(secondButtons, ["Resume", "Start over"]);
+  const rows = failureDetailRows({ attemptConflict: { reason: "custody_saved", canStartOver: false } });
+  assert.ok(rows.some((r) => /saved while custody Homes finish/i.test(r.value)));
+  assert.ok(rows.every((r) => !/^cannot continue:/i.test(r.value)));
+});
+
+test("failureDetailRows avoids raw snake_case codes on unknown states and Creator HTML shows permanence hint", () => {
+  const rows = failureDetailRows({
+    progress: { stages: [{ name: "future_stage", state: "weird_state" }] },
+    publicMetadata: { code: "unexpected_meta_err" },
+    creatorMint: { state: "unknown_mint_state", mintId: "aa".repeat(32) },
+    attemptConflict: { reason: "unknown_conflict_reason", canStartOver: false },
+  });
+  for (const row of rows) {
+    assert.doesNotMatch(row.value, /future_stage|weird_state|unexpected_meta_err|unknown_mint_state|unknown_conflict_reason/);
+  }
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /Minting on Base is permanent and cannot be undone once confirmed\./);
+  assert.doesNotMatch(html, /get those files back/);
+});
+
+test("creatorRecoveryCoverageNotice surfaces outdated coverage even after pre-mint dismissal and re-surfaces on count change", () => {
+  const store = new Map();
+  const storage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => { store.set(k, v); },
+  };
+  dismissRecoveryBundleNudge(storage);
+  assert.equal(recoveryBundleNudgeVisible(storage, { listed: true, recoveryConfigured: true }), false);
+  const outdatedOne = { status: "outdated", missing_count: 1, finalized_count: 1, unavailable_count: 0 };
+  const noticeOne = creatorRecoveryCoverageNotice(outdatedOne);
+  assert.match(noticeOne.text, /1 minted item/);
+  assert.equal(recoveryBundleNudgeVisible(storage, { listed: true, recoveryConfigured: true, creatorKitCoverage: outdatedOne }), true);
+  dismissRecoveryBundleNudge(storage, outdatedOne);
+  assert.equal(store.get(RECOVERY_COVERAGE_NUDGE_STORAGE_KEY), noticeOne.fingerprint);
+  assert.equal(recoveryBundleNudgeVisible(storage, { listed: true, recoveryConfigured: true, creatorKitCoverage: outdatedOne }), false);
+  const outdatedTwo = { status: "outdated", missing_count: 2, finalized_count: 2, unavailable_count: 0 };
+  assert.equal(recoveryBundleNudgeVisible(storage, { listed: true, recoveryConfigured: true, creatorKitCoverage: outdatedTwo }), true);
 });
 
 test("publicIpfsPortNotice and gate detail surface fallback ports and not-ready reasons (#702)", async () => {

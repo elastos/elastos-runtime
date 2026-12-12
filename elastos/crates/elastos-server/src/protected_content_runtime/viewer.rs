@@ -145,8 +145,6 @@ pub(crate) enum RuntimeCustodyApprovalClosedReason {
     Rejected,
     /// It lapsed before anyone answered it.
     Expired,
-    /// Local authority expired after dispatch; the wallet may still send.
-    HandoffExpired,
 }
 
 impl RuntimeCustodyApprovalClosedReason {
@@ -154,7 +152,6 @@ impl RuntimeCustodyApprovalClosedReason {
         match self {
             Self::Rejected => "approval_rejected",
             Self::Expired => "approval_expired",
-            Self::HandoffExpired => "handoff_expired",
         }
     }
 }
@@ -165,9 +162,6 @@ impl RuntimeCustodyApprovalClosedReason {
 /// other than `completed` produced one "not completed" answer, so a declined
 /// transaction read exactly like one the person had not got to. A caller
 /// polling for completion waited on it forever.
-///
-/// An expired external handoff may still produce a transaction in the wallet.
-/// Its local approval is closed; the person checks the wallet before a new ask.
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeCustodyApprovalClosed {
     reason: RuntimeCustodyApprovalClosedReason,
@@ -203,9 +197,6 @@ impl std::fmt::Display for RuntimeCustodyApprovalClosed {
                 "This transaction approval expired before it was answered, so the listing did not \
                  complete"
             ),
-            RuntimeCustodyApprovalClosedReason::HandoffExpired => {
-                formatter.write_str(RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE)
-            }
         }
     }
 }

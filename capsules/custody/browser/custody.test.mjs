@@ -153,10 +153,10 @@ test("checkLine words passed rules and storage advice from the threshold", () =>
   assert.equal(pass("location"), "3 different places");
   assert.equal(pass("this_home"), "At most one slot is this Home");
   assert.equal(pass("roles"), "Every node provides custody and chain");
-  assert.equal(pass("copies", ["McKaya", "Ter"]), "Your Home serves the protected copy. Nodes keep key shares only.");
+  assert.equal(pass("copies", ["McKaya", "Ter"]), "Custody Homes keep encrypted copies and key shares for your protected items.");
   assert.equal(
     checkLine({ id: "copies", result: "advice", names: ["McKaya"], detail: null }, THRESHOLD),
-    "Your Home serves the protected copy. Nodes keep key shares only.",
+    "Custody Homes keep encrypted copies and key shares for your protected items.",
   );
 });
 
@@ -2514,7 +2514,7 @@ test("renders_known_pools_and_add_form", () => {
   assert.ok(card.length > 0, "the Pools screen ends with the pools this Home uses");
   assert.match(card, />Pools this Home uses for content</);
   assert.ok(card.includes(KNOWN_POOLS_LINE));
-  assert.equal(KNOWN_POOLS_LINE, "Add a pool to mint into it, and to buy and play items that its nodes keep.");
+  assert.equal(KNOWN_POOLS_LINE, "Add a hosting pool to mint into it, and to buy and play items that its custody Homes keep.");
   // Two readable pools; the row without a pool is left out.
   assert.equal((card.match(/class="cp-row" role="listitem"/g) || []).length, 2);
   assert.match(card, />2 servers</);

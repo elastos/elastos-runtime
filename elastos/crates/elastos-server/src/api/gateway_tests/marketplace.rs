@@ -258,7 +258,7 @@ mod plan_b_custody_route {
         assert_eq!(refusal_code(&unknown), None);
         assert_eq!(
             crate::protected_content_runtime::RUNTIME_CUSTODY_ELSEWHERE_MESSAGE,
-            "This item's pool cannot be reached from this Home yet. Add the pool in Custody."
+            "This item's hosting pool cannot be reached from this Home yet. Add the hosting pool in Custody."
         );
         // The guard runs before the purchase is driven, which is where the
         // Wallet is first asked (the end-to-end case is

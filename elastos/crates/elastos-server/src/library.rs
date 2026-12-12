@@ -663,49 +663,9 @@ const RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Validated listing terms. Distinct from the request type so nothing
 /// downstream can reach an unvalidated field.
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeCustodyListingTerms {
-    pub(crate) title: String,
-    pub(crate) description: String,
-    pub(crate) category: String,
-    pub(crate) tags: Vec<String>,
-    pub(crate) thumbnail: Option<RuntimeCustodyListingThumbnail>,
-    pub(crate) royalties: Vec<RuntimeCustodyListingRoyalty>,
-    /// The access method this mint creates, alongside the royalty split it
-    /// sits with: both are terms the chain call is re-encoded from on a
-    /// retry, not descriptions of the asset.
-    pub(crate) access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod,
-    pub(crate) reseller_cut: Option<u16>,
-    /// The decimal scale the creator's price was expressed in, checked against
-    /// the pay token the mint settles in before anything is signed.
-    pub(crate) adult: bool,
-    pub(crate) licensing: Option<Value>,
-    pub(crate) legal_attestation: Option<Value>,
-}
-
-#[derive(Clone)]
-pub(crate) struct RuntimeCustodyListingThumbnail {
-    pub(crate) mime: String,
-    pub(crate) bytes: Vec<u8>,
-}
-
-/// Never renders the image bytes: a debug line is for an operator, and an
-/// operator needs the size, not the picture.
-impl std::fmt::Debug for RuntimeCustodyListingThumbnail {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RuntimeCustodyListingThumbnail")
-            .field("mime", &self.mime)
-            .field("bytes", &self.bytes.len())
-            .finish()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeCustodyListingRoyalty {
-    pub(crate) address: String,
-    pub(crate) units: u32,
-}
+pub(crate) use crate::protected_content_runtime::pending_terms::{
+    RuntimeCustodyListingRoyalty, RuntimeCustodyListingTerms, RuntimeCustodyListingThumbnail,
+};
 
 struct LoadedRuntimeCustodyPublishInput {
     copies: String,
@@ -2594,12 +2554,18 @@ async fn library_publish(
         // this function's state machine.
         if loaded.new_attempt {
             Box::pin(crate::api::gateway::archive_runtime_custody_creator_attempt(
+                state, authority, principal_id, &target.uri, &source_storage,
+                crate::protected_content_runtime::RuntimeCustodyAttemptArchiveReason::NewAttempt,
+            )).await?;
+        } else if terms_source
+            == crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Recorded
+        {
+            Box::pin(crate::api::gateway::advance_aborted_escrow_for_resume(
                 state,
                 authority,
                 principal_id,
                 &target.uri,
                 &source_storage,
-                crate::protected_content_runtime::RuntimeCustodyAttemptArchiveReason::NewAttempt,
             ))
             .await?;
         }
@@ -8081,9 +8047,7 @@ fn validate_runtime_custody_publish_input(
 
 /// The publish input a resume runs with, read from the mint's own record.
 ///
-/// The creator tail takes its terms from the record when resuming and reads
-/// none of these; they are filled from it only so that every stage before the
-/// tail sees the same terms the record holds rather than blanks.
+/// Fill a `LoadedRuntimeCustodyPublishInput` from recorded terms when resuming.
 fn resumed_runtime_custody_publish_input(
     data_dir: &Path,
     principal_id: &str,
@@ -8096,15 +8060,22 @@ fn resumed_runtime_custody_publish_input(
         &target.uri,
         source_storage,
     )?;
+    let pending = crate::protected_content_runtime::pending_terms::load(
+        data_dir,
+        principal_id,
+        &target.uri,
+        source_storage,
+    )?;
+    let listing = pending.as_ref().and_then(|entry| entry.listing.clone());
+    let pool_did = pending.and_then(|entry| entry.pool_did);
     Ok(LoadedRuntimeCustodyPublishInput {
         copies: recorded.copies().to_string(),
         price: recorded.price().to_string(),
         channel: recorded.ledger().to_string(),
         pay_token: recorded.pay_token().to_string(),
-        listing: None,
+        listing,
         new_attempt: false,
-        // A resume keeps the pool its intent recorded (S7-lite T7.6).
-        pool_did: None,
+        pool_did,
     })
 }
 

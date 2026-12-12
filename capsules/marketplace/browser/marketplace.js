@@ -10,7 +10,9 @@ import {
   uint256Decimal,
   viewerForListing,
   marketListingLinkFromInput,
+  marketListingStartFromInput,
   runtimeListingStateCopy,
+  feeReplacementStatusCopy,
 } from "./src/listing.js";
 // The market listing contract (Runtime's `elastos.marketplace.listing/v1`)
 // and the `buy_offer` answer contract, read exactly as `src/market-listing.js`
@@ -259,6 +261,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     installedBadge: document.querySelector("#installed-badge"),
     detailModal: document.querySelector("#detail-modal"),
     detailContent: document.querySelector("#detail-content"),
+    feeReplacementDialog: document.querySelector("#fee-replacement-dialog"),
     searchInput: document.querySelector("#search-input"),
     mediaHead: document.querySelector("#media-head"),
     mediaTabs: document.querySelector("#media-tabs"),
@@ -454,6 +457,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
     });
     document.addEventListener("keydown", (event) => {
+      if (els.feeReplacementDialog?.open) return;
       if (event.key === "Escape" && document.querySelector(".menu-list:not([hidden])")) {
         event.preventDefault();
         closeCardMenus();
@@ -1215,6 +1219,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     document.querySelectorAll('[data-destination="media"]').forEach((node) => {
       node.hidden = !state.protectedContent;
     });
+    const mediaOffNote = document.querySelector?.("#media-off-note");
+    if (mediaOffNote) {
+      mediaOffNote.hidden = state.appLoading || Boolean(state.appLoadError) || state.protectedContent;
+    }
     if (!state.protectedContent && state.destination === "media") selectDestination("discover", { silent: true });
   }
 
@@ -2356,6 +2364,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // its "Notify me": this Home cannot tell anyone when a copy frees up.
   function cardActions(listing, state, size = "", overflow = false) {
     const mint = escapeAttr(listing.mintId);
+    if (!listing.catalogOnly && listing.accessState === "available" && pendingMediaBuys.get(listing.mintId)?.feeReplacementEffectId) {
+      return mediaActionButton(listing, size);
+    }
     if (state === "soldout") {
       return `<button class="btn btn-ghost ${size}" type="button" disabled>Sold out</button>`;
     }
@@ -2595,6 +2606,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (buyState.awaitsPerson) {
         return `<button class="btn btn-primary ${size}" type="button" data-action="open-wallet" data-mint="${mint}">Approve in wallet</button>`;
       }
+      if (buyState.stage === "external_wallet_result") {
+        return `<button class="btn btn-primary ${size}" type="button" data-action="resume-buy" data-mint="${mint}">Check status</button>`;
+      }
+      if (buyState.feeReplacementEffectId) {
+        const checkAgain = buyState.paused
+          ? `<button class="btn btn-primary ${size}" type="button" data-action="resume-buy" data-mint="${mint}">Continue</button>`
+          : "";
+        return `${checkAgain}<button class="btn btn-ghost ${size}" type="button" data-action="replace-buy-hash" data-mint="${mint}">Replacement hash</button>`;
+      }
       return `<button class="btn btn-ghost ${size}" type="button" data-action="buy-media" data-mint="${mint}" disabled aria-busy="true">${escapeHtml(buyStateLabel(buyState))}</button>`;
     }
     // The one control that acts on the item itself. What surrounds it -- the
@@ -2791,6 +2811,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ? `Approve this purchase in ${buyState.connectorId}.`
         : "Approve this purchase in your wallet.";
     }
+    if (buyState.stage === "external_wallet_result") {
+      return "Check your external wallet for the result. Runtime keeps this purchase open.";
+    }
     if (buyState.stage === "chain_settlement") {
       return "The network is confirming your purchase.";
     }
@@ -2805,9 +2828,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return "Manifest checked";
     }
     if (!detailed) {
-      return "Host availability checked";
+      return "Hosting pool availability checked";
     }
-    return `${availability.observedReplicas}/${availability.requiredReplicas} replicas checked`;
+    return `${availability.observedReplicas}/${availability.requiredReplicas} custody Homes checked`;
   }
 
   function accessStateLabel(accessState) {
@@ -3235,7 +3258,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const key = marketItemKey(item);
     const pending = pendingOfferBuys.get(key);
     if (pending) {
-      return { seller: pending.seller, recorded: null };
+      return { seller: pending.seller, recorded: pending.offer || null };
     }
     const recorded = recordedOfferAttempts.get(key);
     if (recorded) {
@@ -3316,6 +3339,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (downloadState.status) {
       notes.push(downloadState.status);
     }
+    const pending = pendingOfferBuys.get(marketItemKey(listing.item));
+    if (pending?.stage === "external_wallet_result") {
+      notes.push(buyStateNote(pending));
+    }
     if (inProgress && !offers.some((entry) => entry.seller === inProgress.seller)) {
       notes.push(`${OFFER_IN_PROGRESS_COPY}.`);
     }
@@ -3357,6 +3384,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       <footer class="modal-footer">
         <div class="modal-footer-price"></div>
         <div class="modal-footer-actions">
+          ${elsewhere
+            ? `<button class="modal-btn primary" type="button" data-action="connect-default-pool" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Connect default hosting pool</button>`
+            : ""}
           ${download
             ? `<button class="modal-btn primary" type="button" data-action="download-market-copy"${downloadState.busy ? ' disabled aria-busy="true" aria-disabled="true"' : ""}>${escapeHtml(downloadState.label)}</button>`
             : ""}
@@ -3461,7 +3491,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       rowClass = " offer-row-gone";
     } else if (owned) {
       action = "";
-    } else if (busy) {
+    } else if (busy && !busy.paused) {
       action = busy.awaitsPerson
         ? `<button class="modal-btn primary" type="button" data-action="open-wallet" data-seller="${seller}">Approve in wallet</button>`
         : `<button class="modal-btn secondary" type="button" aria-disabled="true" aria-busy="true" data-seller="${seller}">${escapeHtml(buyStateLabel(busy))}</button>`;
@@ -3471,12 +3501,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const recordedMoney = inProgress.recorded ? formatMoney(inProgress.recorded) : money;
       meta = `Purchase in progress · ${escapeHtml(recordedMoney.value)}${recordedMoney.unit ? ` ${escapeHtml(recordedMoney.unit)}` : ""}`;
       rowClass = " offer-row-in-progress";
-      action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(`Continue the purchase from ${offer.seller}`)}">Continue</button>`;
+      const label = busy?.stage === "external_wallet_result" ? "Check status" : "Continue";
+      const accessibleLabel = label === "Continue" ? `Continue the purchase from ${offer.seller}` : `Check status of the purchase from ${offer.seller}`;
+      action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(accessibleLabel)}">${label}</button>`;
     } else if (inProgress) {
       meta = OFFER_IN_PROGRESS_COPY;
       action = `<button class="modal-btn secondary" type="button" aria-disabled="true" data-seller="${seller}" aria-label="${escapeAttr(`Buy from ${offer.seller}: ${OFFER_IN_PROGRESS_COPY}`)}">Buy</button>`;
     } else {
       action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(`Buy from ${offer.seller} for ${money.title}`)}" title="${escapeAttr(`Buy from ${offer.seller}`)}">Buy</button>`;
+    }
+    if (busy?.feeReplacementEffectId && !owned && !offer._gone) {
+      action += `<button class="modal-btn secondary" type="button" data-action="replace-buy-hash" data-seller="${seller}">Replacement hash</button>`;
     }
     const price = offer._gone
       ? ""
@@ -3525,6 +3560,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (kind === "already_owned") {
       return "You already own this.";
     }
+    if (kind === "transaction_reverted" || kind === "allowance_reverted" || kind === "transaction_cannot_land") {
+      return buyRefusalCopy({ code: kind }) || "The purchase did not finish.";
+    }
     return "This listing no longer matches the item.";
   }
 
@@ -3537,6 +3575,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // item can never overwrite the sheet once it is showing something else.
   async function buyOffer(listing, offer) {
     const key = marketItemKey(listing.item);
+    const pending = pendingOfferBuys.get(key);
+    if (pending && !pending.paused) return;
     // One purchase of an item at a time: while one runs, or while Runtime
     // holds one recorded for another seller, only that seller's row acts.
     const inProgress = offerItemPurchaseInProgress(listing.item);
@@ -3632,7 +3672,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         renderOfferSheetIfShowing(listing.item);
         return;
       }
-      if (outcome.kind === "own_offer" || outcome.kind === "already_owned" || outcome.kind === "asset_mismatch") {
+      if (
+        outcome.kind === "own_offer"
+        || outcome.kind === "already_owned"
+        || outcome.kind === "asset_mismatch"
+        || outcome.kind === "transaction_reverted"
+        || outcome.kind === "allowance_reverted"
+        || outcome.kind === "transaction_cannot_land"
+      ) {
         pendingOfferBuys.delete(key);
         showToast(offerBareOutcomeMessage(outcome.kind), true);
         renderOfferSheetIfShowing(listing.item);
@@ -3647,13 +3694,27 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return;
       }
       if (outcome.kind === "wait") {
-        if (Date.now() > deadline) {
-          pendingOfferBuys.delete(key);
-          showToast("This purchase is still settling. Press Buy to pick it up again.", false);
+        const waiting = {
+          seller: offer.seller,
+          ...outcome,
+          ...(outcome.feeReplacementEffectId ? { offer } : {}),
+        };
+        if (waiting.stage === "external_wallet_result") {
+          pendingOfferBuys.set(key, { ...waiting, offer, paused: true });
           renderOfferSheetIfShowing(listing.item);
           return;
         }
-        pendingOfferBuys.set(key, { seller: offer.seller, ...outcome });
+        if (Date.now() > deadline) {
+          if (waiting.feeReplacementEffectId) {
+            pendingOfferBuys.set(key, { ...waiting, paused: true });
+          } else {
+            pendingOfferBuys.delete(key);
+            showToast("This purchase is still settling. Press Buy to pick it up again.", false);
+          }
+          renderOfferSheetIfShowing(listing.item);
+          return;
+        }
+        pendingOfferBuys.set(key, waiting);
         renderOfferSheetIfShowing(listing.item);
         await new Promise((resolve) => { window.setTimeout(resolve, BUY_POLL_MS); });
         continue;
@@ -3792,6 +3853,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         // here once adoption has written the mint (D10) -- reloading is
         // what lets that merge happen; nothing here invents a way to open it.
         await Promise.all([loadMediaData(), loadCatalogItems()]);
+      }
+      if (els.detailModal.classList.contains("active") && offerSheetShowingItem(result.listing.item)) {
+        openOfferSheet(result.listing, { properties: currentOfferSheetProperties });
       }
       render();
     } catch (error) {
@@ -3988,8 +4052,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // `ListingObject`, which opens the offer sheet instead -- nothing here
   // decides that an item is genuine either way.
   async function importListing(value) {
-    const link = marketLinkFromInput(value);
-    if (!link) {
+    const start = typeof marketStartFromInput === "function"
+      ? marketStartFromInput(value)
+      : (() => {
+        const link = marketLinkFromInput(value);
+        return link ? { token_uri: link } : null;
+      })();
+    if (!start) {
       showToast("That does not look like a listing link.", true);
       return;
     }
@@ -4007,8 +4076,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const actionId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
         : `listing-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-      const result = await readMarketListing({ token_uri: link }, actionId);
-      if (result.legacy) {
+      const result = await readMarketListing(start, actionId);
+      const link = start.token_uri || "";
+      if (result.legacy && link) {
         await postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId);
         els.importInput.value = "";
         showToast("Listing added.", false);
@@ -4036,6 +4106,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // Runtime is asked anything.
   function marketLinkFromInput(value) {
     return marketListingLinkFromInput(value);
+  }
+
+  function marketStartFromInput(value) {
+    return marketListingStartFromInput(value);
   }
 
   function openInboxFromMarketplace() {
@@ -4067,7 +4141,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       showToast("This item cannot be bought.", true);
       return;
     }
-    if (pendingMediaBuys.has(mintId)) {
+    const pending = pendingMediaBuys.get(mintId);
+    if (pending && !pending.paused) {
       return;
     }
     setBuyState(mintId, { kind: "waiting", stage: "", awaitsPerson: false, connectorId: "" });
@@ -4092,12 +4167,20 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             setBuyState(mintId, outcome);
             return;
           }
+          if (outcome.stage === "external_wallet_result") {
+            setBuyState(mintId, { ...outcome, paused: true });
+            return;
+          }
           if (Date.now() > deadline) {
             // Out of the time this page will spend watching. The purchase is
             // still Runtime's, so say what is true rather than calling it
             // failed: pressing Buy picks the same attempt back up.
-            pendingMediaBuys.delete(mintId);
-            showToast("This purchase is still settling. Press Buy to pick it up again.", false);
+            if (outcome.feeReplacementEffectId) {
+              setBuyState(mintId, { ...outcome, paused: true });
+            } else {
+              pendingMediaBuys.delete(mintId);
+              showToast("This purchase is still settling. Press Buy to pick it up again.", false);
+            }
             return;
           }
           setBuyState(mintId, outcome);
@@ -4174,6 +4257,86 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   function setBuyState(mintId, outcome) {
     pendingMediaBuys.set(mintId, outcome);
     render();
+  }
+
+  // The sheet and cards repaint while their buy polls. This one dialog stays
+  // mounted so the text and focus survive, and holds the exact effect it opened for.
+  function openPurchaseReplacement(target) {
+    if (!target.isConnected) return;
+    const { mint, seller } = target.dataset;
+    const listing = seller ? currentOfferListing : null;
+    if (seller && !listing) return;
+    const readState = listing
+      ? () => offerBuyStateFor(listing.item, seller)
+      : () => pendingMediaBuys.get(mint);
+    const effectId = readState()?.feeReplacementEffectId;
+    const dialog = els.feeReplacementDialog;
+    if (!effectId || !dialog || dialog.open) return;
+    const form = dialog.querySelector("form");
+    const submit = form.querySelector("button[type=submit]");
+    const status = form.querySelector("[role=status]");
+    form.reset();
+    status.textContent = "";
+    submit.disabled = false;
+    const close = () => dialog.close();
+    form.querySelector("[data-close-replacement]").onclick = close;
+    const send = async (event) => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      if (readState()?.feeReplacementEffectId !== effectId) {
+        status.textContent = "This purchase is no longer waiting for that transaction.";
+        return;
+      }
+      const replacementHash = form.elements.replacement_hash.value.trim();
+      if (!/^0x[0-9a-fA-F]{64}$/.test(replacementHash)) {
+        status.textContent = "Enter a transaction hash with 0x followed by 64 hexadecimal characters.";
+        return;
+      }
+      submit.disabled = true;
+      status.textContent = "Checking the replacement transaction…";
+      try {
+        const response = await fetch("/api/apps/protected-content/fee-replacement", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-elastos-home-token": homeToken },
+          body: JSON.stringify({ effect_id: effectId, replacement_hash: replacementHash }),
+        });
+        const body = await response.json();
+        if (!response.ok || body.status !== "verified") {
+          if (form.onsubmit !== send || !dialog.open) return;
+          status.textContent = feeReplacementStatusCopy(body);
+          submit.disabled = false;
+          return;
+        }
+      } catch {
+        if (form.onsubmit !== send || !dialog.open) return;
+        status.textContent = feeReplacementStatusCopy(null);
+        submit.disabled = false;
+        return;
+      }
+      if (form.onsubmit !== send || !dialog.open) return;
+      close();
+      const waiting = readState();
+      if (waiting?.feeReplacementEffectId === effectId) {
+        showToast("Replacement verified. Checking the purchase…", false);
+      }
+      if (waiting?.feeReplacementEffectId === effectId && waiting.paused) {
+        if (listing) void buyOffer(listing, waiting.offer);
+        else void buyMedia(mint);
+      }
+    };
+    form.onsubmit = send;
+    dialog.onclose = () => {
+      if (dialog.open) return;
+      if (target.isConnected) {
+        target.focus();
+      } else if (!listing || offerSheetShowingItem(listing.item)) {
+        const next = [...document.querySelectorAll("[data-action='replace-buy-hash']")].find(
+          (node) => node.dataset.mint === mint && node.dataset.seller === seller,
+        );
+        (next || (listing ? els.detailContent.querySelector("[data-action='close-detail']") : null))?.focus();
+      }
+    };
+    dialog.showModal();
   }
 
   function openWalletForApproval() {
@@ -4417,6 +4580,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
         if (action === "resume-buy") {
           buyMedia(target.dataset.mint);
+        }
+        if (action === "replace-buy-hash") {
+          openPurchaseReplacement(target);
         }
         if (action === "download-copy") {
           downloadOwnedCopy(target.dataset.mint);

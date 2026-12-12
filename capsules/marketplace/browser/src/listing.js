@@ -372,6 +372,58 @@ export function marketListingLinkFromInput(value) {
   return listingUriFromInput(text);
 }
 
+const LISTING_LEDGER_HEX = /^0x[0-9a-fA-F]{40}$/;
+const LISTING_TOKEN_ID_DEC = /^(?:0|[1-9][0-9]*)$/;
+const LISTING_TOKEN_ID_HEX = /^0x[0-9a-fA-F]{1,64}$/;
+const UINT256_LIMIT = 1n << 256n;
+
+/**
+ * Parse a listing link pasted into Marketplace Open link into the start
+ * parameter `/api/apps/marketplace/listing` expects: either
+ * `{ token_uri }` for CID/URI links or `{ item: { ledger, token_id } }` for
+ * `https://base.ela.city/.../0x<ledger>/<tokenId>` URLs.
+ */
+export function marketListingStartFromInput(value) {
+  const tokenUri = marketListingLinkFromInput(value);
+  if (tokenUri) {
+    return { token_uri: tokenUri };
+  }
+  const text = String(value ?? "").trim();
+  if (!text.startsWith("https://")) {
+    return null;
+  }
+  try {
+    const url = new URL(text);
+    if (url.protocol !== "https:" || url.hostname !== "base.ela.city") {
+      return null;
+    }
+    const parts = url.pathname.split("/").filter(Boolean);
+    for (let i = 0; i + 1 < parts.length; i += 1) {
+      const ledger = parts[i];
+      const rawTokenId = parts[i + 1];
+      if (!LISTING_LEDGER_HEX.test(ledger)) {
+        continue;
+      }
+      if (!LISTING_TOKEN_ID_DEC.test(rawTokenId) && !LISTING_TOKEN_ID_HEX.test(rawTokenId)) {
+        continue;
+      }
+      const parsed = BigInt(rawTokenId);
+      if (parsed < 0n || parsed >= UINT256_LIMIT) {
+        continue;
+      }
+      return {
+        item: {
+          ledger: ledger.toLowerCase(),
+          token_id: `0x${parsed.toString(16)}`,
+        },
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 // The stages Runtime reports while a purchase settles, and what each one means
 // for the person in front of the screen. Spelled as Runtime spells them, from
 // `elastos.protected-content.buy-progress/v1`.
@@ -379,6 +431,7 @@ export const BUY_PROGRESS_SCHEMA_V1 = "elastos.protected-content.buy-progress/v1
 const BUY_STAGES = [
   "allowance_approval",
   "purchase_approval",
+  "external_wallet_result",
   "chain_settlement",
   "access_evidence",
   "declined",
@@ -398,6 +451,30 @@ const BUY_STAGES = [
  * is a failure rather than a wait. Waiting on a state this app cannot read
  * would leave a person watching a spinner that no answer will ever end.
  */
+export function feeReplacementEffectFrom(progress) {
+  const effectId = progress?.fee_replacement?.effect_id;
+  return typeof effectId === "string" && /^transaction-effect:sha256:[0-9a-f]{64}$/.test(effectId)
+    ? { feeReplacementEffectId: effectId }
+    : {};
+}
+
+export const FEE_REPLACEMENT_GENERIC_COPY =
+  "Runtime could not verify this replacement. Check the hash and try again.";
+
+/** Safe copy for `/api/apps/protected-content/fee-replacement` without upstream text. */
+export function feeReplacementStatusCopy(body) {
+  if (body?.status === "verified") return "";
+  const typed = body?.status;
+  if (
+    (typed === "awaiting_confirmation" || typed === "rejected_candidate" || typed === "unavailable")
+    && typeof body?.message === "string"
+    && body.message
+  ) {
+    return body.message;
+  }
+  return FEE_REPLACEMENT_GENERIC_COPY;
+}
+
 export function buyOutcomeFromAnswer(answer) {
   const progress = answer && typeof answer === "object" ? answer.buy_progress : null;
   if (
@@ -424,6 +501,7 @@ export function buyOutcomeFromAnswer(answer) {
     stage: progress.stage,
     awaitsPerson: progress.awaits_person,
     connectorId,
+    ...feeReplacementEffectFrom(progress),
   };
 }
 

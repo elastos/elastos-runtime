@@ -99,6 +99,8 @@ mod gateway_inspect_actions;
 mod gateway_marketplace;
 #[path = "gateway_marketplace_buy.rs"]
 mod gateway_marketplace_buy;
+#[path = "gateway_marketplace_buy_reconcile.rs"]
+mod gateway_marketplace_buy_reconcile;
 #[path = "gateway_marketplace_directory.rs"]
 mod gateway_marketplace_directory;
 #[path = "gateway_marketplace_listing.rs"]
@@ -230,6 +232,7 @@ use gateway_marketplace_buy::*;
 pub(crate) use gateway_marketplace_buy::{
     runtime_custody_buy_offer_via_gateway, RuntimeMarketBuyRefusal,
 };
+use gateway_marketplace_buy_reconcile::*;
 use gateway_marketplace_directory::*;
 use gateway_marketplace_listing::*;
 use gateway_origin::*;
@@ -245,12 +248,12 @@ pub(super) use gateway_passkey_step_up::{
 };
 use gateway_provider_proxy::*;
 pub(crate) use gateway_provider_proxy::{
-    bus_model_provider_request, complete_runtime_custody_quorum_listing,
-    creator_publish_continuation_completed, place_runtime_custody_listing_copies,
-    resolve_runtime_custody_creator_publish_binding, runtime_custody_buy_via_gateway,
-    runtime_custody_download_owned_copy_via_gateway, runtime_custody_publish_object_via_gateway,
-    runtime_custody_publish_via_gateway, ResolvedProtectedContentMintReceipt,
-    ResolvedProtectedContentVerifiedListing,
+    advance_aborted_escrow_for_resume, bus_model_provider_request,
+    complete_runtime_custody_quorum_listing, creator_publish_continuation_completed,
+    place_runtime_custody_listing_copies, resolve_runtime_custody_creator_publish_binding,
+    runtime_custody_buy_via_gateway, runtime_custody_download_owned_copy_via_gateway,
+    runtime_custody_publish_object_via_gateway, runtime_custody_publish_via_gateway,
+    ResolvedProtectedContentMintReceipt, ResolvedProtectedContentVerifiedListing,
 };
 #[cfg(test)]
 pub(crate) use gateway_provider_proxy::{
@@ -1578,6 +1581,10 @@ fn gateway_router_with_public_viewer(
             get(creator_public_ipfs_read),
         )
         .route("/api/apps/creator/recovery", get(creator_recovery_status))
+        .route(
+            "/api/apps/protected-content/fee-replacement",
+            post(protected_content_fee_replacement),
+        )
         .route("/api/apps/chat-room/summary", get(chat_room_summary))
         .route(
             "/api/apps/chat-room/direct/conversations",

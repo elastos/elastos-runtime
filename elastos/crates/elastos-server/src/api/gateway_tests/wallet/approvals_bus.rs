@@ -32,11 +32,19 @@ fn approval_callers_use_wallet_bus_v2_while_deferred_paths_remain_explicit() {
     let browser_source = include_str!("../../gateway_browser_wallet.rs");
     let send_source = include_str!("../../gateway_wallet_send.rs");
     let transaction_effect_source = include_str!("../../gateway_transaction_effects.rs");
+    let transaction_effect_submodules = [
+        include_str!("../../gateway_transaction_effects/store.rs"),
+        include_str!("../../gateway_transaction_effects/store_validation.rs"),
+        include_str!("../../gateway_transaction_effects/reconcile.rs"),
+        include_str!("../../gateway_transaction_effects/replacement.rs"),
+    ]
+    .join("\n");
     let wallet_app_source = include_str!("../../gateway_wallet_app.rs");
     let transaction_sources = [
         browser_source,
         send_source,
         transaction_effect_source,
+        transaction_effect_submodules.as_str(),
         include_str!("../../gateway_wallet_adapter.rs"),
         include_str!("../../gateway_wallet_accounts.rs"),
         include_str!("../../auth_gateway.rs"),

@@ -18,7 +18,7 @@ const mediaErrorToken = "marketplace-media-error-token";
 const mediaMalformedToken = "marketplace-media-malformed-token";
 const mediaEmptyToken = "marketplace-media-empty-token";
 const mediaPendingBuyToken = "marketplace-media-pending-buy-token";
-const expiredHandoffMessage = "This request expired. Your wallet may still have sent the transaction. Check your wallet before starting a new request.";
+const expiredHandoffMessage = "Check your external wallet for the result. Runtime keeps this purchase open.";
 // A fresh page whose first market read fails once, and one whose market
 // cannot be reached at all. Both hold one listing of this Home's own.
 const marketRetryToken = "marketplace-market-retry-token";
@@ -227,6 +227,7 @@ const marketGoneRecordedLink = `elastos://Qm${"G".repeat(44)}`;
 // readability is `unknown` and its kid null, and it is still for sale. One
 // seller's Buy is refused as unavailable (R48); the other's completes.
 const marketUnknownLink = `elastos://Qm${"K".repeat(44)}`;
+const marketUnresolvedLink = `elastos://Qm${"R".repeat(44)}`;
 const marketSellerOwn = `0x${"a1".repeat(20)}`;
 const marketSellerOwned = `0x${"a2".repeat(20)}`;
 const marketSellerMismatch = `0x${"a3".repeat(20)}`;
@@ -1234,6 +1235,7 @@ function startServer() {
           [marketNullRaceLink, marketNullRaceListingFixture],
           [marketGoneRecordedLink, marketGoneRecordedListingFixture],
           [marketUnknownLink, marketUnknownListingFixture],
+          [marketUnresolvedLink, () => marketItemFixtureListing(marketUnresolvedLink, "7", "0x41", "Unresolved Film", [marketOfferFixture()], { custody_route: "unresolved" })],
           [marketPurchasedLink, () => marketHeldListingFixture(marketPurchasedLink, "e", "purchased")],
           [marketCreatorLink, () => marketHeldListingFixture(marketCreatorLink, "f", "creator")],
         ]);
@@ -1258,9 +1260,11 @@ function startServer() {
         if (scenario.expiredHandoffSeller === seller) {
           json(response, buyOfferRefusal("library_error", {
             message: expiredHandoffMessage,
-            approval_closed: {
-              schema: "elastos.protected-content.approval-closed/v1",
-              reason: "handoff_expired",
+            buy_progress: {
+              schema: "elastos.protected-content.buy-progress/v1",
+              stage: "external_wallet_result",
+              resumable: true,
+              awaits_person: false,
             },
           }));
           return;
@@ -1873,7 +1877,7 @@ async function assertModelsLayout(page, frame, { appPrimaryStyle, appRowStyle, r
     developer: document.querySelector(".modal-developer")?.textContent.trim(),
     status: [...document.querySelectorAll("[data-model-management] li:not([hidden])")].map((node) => node.textContent.trim()),
     actions: [...document.querySelectorAll(".modal-body .modal-section:nth-child(3) li")].map((node) => node.textContent.trim()),
-    footer: [...document.querySelectorAll(".modal-footer-actions button")].map((node) => node.textContent.trim()),
+    footer: [...document.querySelectorAll("#detail-content .modal-footer-actions button")].map((node) => node.textContent.trim()),
     chip: document.querySelector(".modal-footer .trust-chip")?.textContent.trim(),
   }));
   assert(
@@ -1945,7 +1949,7 @@ async function assertModelsLayout(page, frame, { appPrimaryStyle, appRowStyle, r
   await frame.locator("#detail-modal.active").waitFor();
   const shared = await frame.evaluate(() => ({
     developer: document.querySelector(".modal-developer")?.textContent.trim(),
-    footer: [...document.querySelectorAll(".modal-footer-actions button")].map((node) => node.textContent.trim()),
+    footer: [...document.querySelectorAll("#detail-content .modal-footer-actions button")].map((node) => node.textContent.trim()),
   }));
   assert(
     JSON.stringify(shared) === JSON.stringify({ developer: "Shared by Owner Home", footer: ["Close", "Open in Assistant"] }),
@@ -3502,15 +3506,17 @@ async function run() {
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     state[normalToken].expiredHandoffSeller = marketSellerDeclined;
     await pressBuy(marketSellerDeclined);
-    await waitForToast(expiredHandoffMessage);
+    await frame.locator(".offer-sheet-status").getByText(expiredHandoffMessage).waitFor();
     const afterExpiredHandoff = buyOfferCount();
     await page.waitForTimeout(200);
     assert(
       buyOfferCount() === afterExpiredHandoff
-        && await offerRow(marketSellerDeclined).locator('[data-action="buy-offer"]').isEnabled(),
-      "An expired handoff must stop polling and clear the busy control",
+        && await offerRow(marketSellerDeclined).locator('[data-action="buy-offer"]').textContent() === "Check status",
+      "An expired handoff keeps the purchase open for a status check",
     );
     delete state[normalToken].expiredHandoffSeller;
+    await pressBuy(marketSellerDeclined);
+    await waitForToast("You declined this in your wallet.");
     await closeSheet();
     await pasteLink(marketUnknownLink);
     await frame.locator("#detail-modal.active .offer-list").waitFor();
@@ -4104,6 +4110,47 @@ async function run() {
       screenshot: PHONE_DRAWER_SCREENSHOT,
     });
     await assertModelsPhone(page, frame);
+    await frame.evaluate(() => {
+      document.querySelector("#fee-replacement-dialog")?.showModal();
+    });
+    await frame.locator("#fee-replacement-dialog #fee-replacement-hash").waitFor();
+    const replacementInput = await frame.locator("#fee-replacement-dialog #fee-replacement-hash").evaluate((node) => {
+      const rect = node.getBoundingClientRect();
+      return { height: Math.round(rect.height), fontSize: getComputedStyle(node).fontSize };
+    });
+    const replacementButtons = await frame.locator("#fee-replacement-dialog .modal-btn").evaluateAll((btns) =>
+      btns.map((btn) => ({ label: btn.textContent.trim(), height: Math.round(btn.getBoundingClientRect().height) })),
+    );
+    assert(
+      replacementInput.height >= PHONE_TOUCH_TARGET_PX && replacementInput.fontSize === "16px",
+      "phone fee-replacement input must meet 44 px height and 16 px font size",
+      replacementInput,
+    );
+    assert(
+      replacementButtons.length >= 2 && replacementButtons.every((btn) => btn.height >= PHONE_TOUCH_TARGET_PX),
+      "phone fee-replacement dialog buttons must be 44 px targets",
+      replacementButtons,
+    );
+    await frame.evaluate(() => {
+      document.querySelector("#fee-replacement-dialog")?.close();
+    });
+
+    await frame.evaluate(() => document.querySelector('[data-destination="media"]')?.click());
+    await frame.locator("#import-listing-uri").fill(marketUnresolvedLink);
+    await frame.locator("#import-listing-submit").click();
+    const connectPoolBtn = frame.locator('#detail-content .modal-footer-actions [data-action="connect-default-pool"]');
+    await connectPoolBtn.waitFor();
+    const connectPoolRect = await connectPoolBtn.evaluate((node) => ({
+      text: node.textContent.trim(),
+      height: Math.round(node.getBoundingClientRect().height),
+    }));
+    assert(
+      connectPoolRect.text === "Connect default hosting pool" && connectPoolRect.height >= PHONE_TOUCH_TARGET_PX,
+      "phone offer sheet for unresolved pool must offer a 44 px Connect default hosting pool action",
+      connectPoolRect,
+    );
+    await frame.locator('#detail-content .modal-btn[data-action="close-detail"]').click();
+    await frame.evaluate(() => document.querySelector('[data-destination="discover"]')?.click());
     await setPhoneFormFactor(frame, false);
 
     // The Media checks below run at the narrow desktop width they were
@@ -4191,7 +4238,7 @@ async function run() {
     await page.goto(`http://127.0.0.1:${port}/fixture-media-malformed`);
     const mediaMalformedFrame = await waitForMarketplaceFrame(page);
     await mediaMalformedFrame.locator('[data-destination="media"]').click();
-    await mediaMalformedFrame.locator(".store-inline-note").waitFor();
+    await mediaMalformedFrame.locator("#store-sections .store-inline-note").waitFor();
     const mediaMalformedText = await mediaMalformedFrame.locator("#store-main").textContent();
     assert(
       /One item could not be read and is hidden/.test(mediaMalformedText || ""),

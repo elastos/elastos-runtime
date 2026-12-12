@@ -569,7 +569,7 @@ export function createLibraryDialog({
     const objectName = form.querySelector("[data-protect-and-list-object]")?.textContent || "this file";
     const summary = form.querySelector("[data-protect-and-list-summary]");
     if (!summary) return;
-    summary.textContent = `Open Creator for ${objectName}. Save your Recovery Kit so you can recover protected files if you lose access to Home.`;
+    summary.textContent = `Open Creator for ${objectName}. Save your Recovery Kit to back up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.`;
   }
 
   function confirmDestructive({ title, message, confirmLabel, targetUris = [] }) {

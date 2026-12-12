@@ -5,6 +5,7 @@ import vm from "node:vm";
 import test from "node:test";
 import {
   marketListingLinkFromInput,
+  marketListingStartFromInput,
   runtimeListingStateCopy,
   viewerForListing,
 } from "./listing.js";
@@ -287,6 +288,24 @@ test("Open link accepts base.ela.city and elastos listing URLs", () => {
   );
   assert.equal(marketListingLinkFromInput(`elastos://${cid}/metadata.json`), `elastos://${cid}`);
   assert.equal(marketListingLinkFromInput("https://example.com/x"), "");
+
+  const ledger = "0x0EBAC909d31eF0074495e752C0cf4EA49ba13c41";
+  assert.deepEqual(
+    marketListingStartFromInput(`https://base.ela.city/cinema/view/${ledger}/42`),
+    { item: { ledger: ledger.toLowerCase(), token_id: "0x2a" } },
+  );
+  assert.deepEqual(
+    marketListingStartFromInput(`https://base.ela.city/marketplace/${ledger}/0x02A`),
+    { item: { ledger: ledger.toLowerCase(), token_id: "0x2a" } },
+  );
+  assert.deepEqual(
+    marketListingStartFromInput(`https://base.ela.city/ipfs/${cid}`),
+    { token_uri: `elastos://${cid}` },
+  );
+  assert.equal(marketListingStartFromInput(`http://base.ela.city/cinema/view/${ledger}/42`), null);
+  assert.equal(marketListingStartFromInput(`https://evil.example/cinema/view/${ledger}/42`), null);
+  const tooLargeUint256 = (1n << 256n).toString();
+  assert.equal(marketListingStartFromInput(`https://base.ela.city/cinema/view/${ledger}/${tooLargeUint256}`), null);
 });
 
 test("documents and media route to Reader and Player by content kind", () => {

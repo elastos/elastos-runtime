@@ -9,6 +9,7 @@
 
 mod creator_finality_watcher;
 mod creator_recovery_escrow;
+pub(crate) mod pending_terms;
 #[cfg(test)]
 mod pool_mint_tests;
 pub mod remote_dash_source;
@@ -192,15 +193,15 @@ impl std::fmt::Display for RuntimeCustodyUnresolved {
 impl std::error::Error for RuntimeCustodyUnresolved {}
 
 pub(crate) const RUNTIME_CUSTODY_UNRESOLVED_MESSAGE: &str =
-    "This item's pool cannot be reached from this Home yet. Add the pool in Custody.";
+    "This item's hosting pool cannot be reached from this Home yet. Add the hosting pool in Custody.";
 
 pub(crate) const RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE: &str =
-    "This file isn't available from the pool right now. Try again later.";
+    "This file isn't available from its hosting pool right now. Try again later.";
 
 /// Plan B T4.4: the item's pool resolves, but none of its nodes can serve
 /// this Home now. Not resumable; the viewer offers Retry (S4-Q16).
 pub(crate) const RUNTIME_CUSTODY_NO_ELIGIBLE_SERVER_MESSAGE: &str =
-    "No node of this item's pool can play it now. Try again later.";
+    "No custody Home in this item's hosting pool can open it now. Try again later.";
 
 pub(crate) const RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE: &str =
     "Runtime custody content availability is unavailable";
@@ -239,6 +240,7 @@ macro_rules! release_unavailable_missing {
 }
 
 mod creator;
+mod creator_progress;
 mod custody;
 mod library_publish;
 mod listing;
@@ -248,6 +250,7 @@ mod viewer;
 mod viewer_lifecycle;
 
 pub use self::creator::*;
+pub(crate) use self::creator_progress::*;
 pub use self::custody::*;
 pub use self::library_publish::*;
 pub(crate) use self::listing::*;

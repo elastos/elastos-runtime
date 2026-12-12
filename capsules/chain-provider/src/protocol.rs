@@ -31,6 +31,12 @@ pub(super) const PROTECTED_CONTENT_PURCHASE_ACCESS_SCHEMA: &str =
     "elastos.chain.protected-content-purchase-access/v1";
 pub(super) const PROTECTED_CONTENT_ITEM_ACCESS_SCHEMA: &str =
     "elastos.chain.protected-content-item-access/v1";
+pub(super) const PROTECTED_CONTENT_TRANSACTION_OBSERVATION_SCHEMA: &str =
+    "elastos.chain.protected-content-transaction-observation/v1";
+pub(super) const PROTECTED_CONTENT_FEE_REPLACEMENT_SCHEMA: &str =
+    "elastos.chain.protected-content-fee-replacement/v1";
+pub(super) const PROTECTED_CONTENT_NONCE_SPENT_SCHEMA: &str =
+    "elastos.chain.protected-content-nonce-spent/v1";
 
 /// The block an access read is evaluated at: `latest` because a grant is
 /// readable in the block that carries it, `finalized` where only state no
@@ -283,8 +289,68 @@ pub(super) enum RightsMethodAbi {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProtectedContentRoyaltyShare {
-    pub address: String,
-    pub units: u32,
+    pub(super) address: String,
+    pub(super) units: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ProtectedContentTransactionType {
+    Legacy,
+    AccessList,
+    Eip1559,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProtectedContentAccessListEntry {
+    pub(super) address: String,
+    pub(super) storage_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ProtectedContentTransactionFee {
+    GasPrice {
+        gas_price: String,
+    },
+    Eip1559 {
+        max_fee_per_gas: String,
+        max_priority_fee_per_gas: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProtectedContentTransactionObservation {
+    pub(super) schema: String,
+    pub(super) network: String,
+    pub(super) chain_id: u64,
+    pub(super) hash: String,
+    pub(super) from: String,
+    pub(super) to: String,
+    pub(super) nonce: String,
+    pub(super) value: String,
+    pub(super) input: String,
+    pub(super) gas: String,
+    pub(super) transaction_type: ProtectedContentTransactionType,
+    #[serde(default)]
+    pub(super) access_list: Vec<ProtectedContentAccessListEntry>,
+    pub(super) fee: ProtectedContentTransactionFee,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProtectedContentExpectedReplacementIntent {
+    pub(super) original_hash: String,
+    pub(super) from: String,
+    pub(super) to: String,
+    pub(super) value: String,
+    pub(super) input: String,
+    #[serde(default)]
+    pub(super) nonce: Option<String>,
+    #[serde(default)]
+    pub(super) min_block_timestamp: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -358,6 +424,24 @@ pub(super) enum Request {
     },
     Receipt {
         network: String,
+        hash: String,
+    },
+    ObserveProtectedContentTransaction {
+        network: String,
+        hash: String,
+    },
+    VerifyProtectedContentFeeReplacement {
+        network: String,
+        #[serde(default)]
+        original: Option<Box<ProtectedContentTransactionObservation>>,
+        #[serde(default)]
+        expected_intent: Option<Box<ProtectedContentExpectedReplacementIntent>>,
+        replacement_hash: String,
+    },
+    CheckProtectedContentNonceSpent {
+        network: String,
+        from: String,
+        nonce: String,
         hash: String,
     },
     ProtectedContentRightsEvidence {

@@ -145,6 +145,43 @@ const NATIVE_PRICE_DECIMALS = 18;
 const MANUAL_CHANNEL_VALUE = "__manual__";
 
 export const RECOVERY_BUNDLE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-bundle-nudge.dismissed/v1";
+export const RECOVERY_COVERAGE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-coverage-nudge.dismissed/v1";
+
+export function creatorRecoveryCoverageNotice(coverage) {
+  if (!coverage || typeof coverage !== "object") {
+    return null;
+  }
+  const status = String(coverage.status || "").trim();
+  const missingCount = Number(coverage.missing_count) || 0;
+  const finalizedCount = Number(coverage.finalized_count) || 0;
+  const unavailableCount = Number(coverage.unavailable_count) || 0;
+  if (status === "outdated") {
+    const items = missingCount === 1 ? "1 minted item" : `${missingCount} minted items`;
+    return {
+      fingerprint: `outdated:${missingCount}:${finalizedCount}:${unavailableCount}`,
+      eyebrow: "Update Recovery Kit",
+      text: `Recovery records for ${items} are missing from your last Recovery Kit. Save a new Recovery Kit to include them. Keep copies of your files backed up separately.`,
+    };
+  }
+  if (status === "unknown" && finalizedCount > 0) {
+    return {
+      fingerprint: `unknown:${missingCount}:${finalizedCount}:${unavailableCount}`,
+      eyebrow: "Update Recovery Kit",
+      text: "Home cannot verify which creator recovery records your earlier Recovery Kit includes. Save a new Recovery Kit to record its coverage. Keep copies of your files backed up separately.",
+    };
+  }
+  if (status === "unavailable") {
+    const text = unavailableCount > 0
+      ? `Recovery records for ${unavailableCount === 1 ? "1 minted item" : `${unavailableCount} minted items`} are unavailable on this Home. A new Recovery Kit can include the other available records. Keep copies of your files backed up separately.`
+      : "Home could not check creator Recovery Kit coverage. Refresh System and try again.";
+    return {
+      fingerprint: `unavailable:${missingCount}:${finalizedCount}:${unavailableCount}`,
+      eyebrow: "Recovery Kit check",
+      text,
+    };
+  }
+  return null;
+}
 
 const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
 const LOCALHOST_LIBRARY_URI_PREFIX = "localhost://";
@@ -287,11 +324,11 @@ export function creatorPublicErrorMessage(message, error) {
   }
   switch (error?.poolNodeRefused?.code) {
     case "provisioning_refused":
-      return "A hosting pool node declined the key share for this file.";
+      return "A custody Home in this hosting pool declined the key share for this file.";
     case "storage_full":
-      return "A hosting pool node has run out of storage.";
+      return "A custody Home in this hosting pool has run out of storage.";
     case "storage_max_unset":
-      return "A hosting pool node needs a storage limit before it can accept this file.";
+      return "A custody Home in this hosting pool needs a storage limit before it can accept this file.";
   }
   if (error?.walletDefault) {
     return "Open Wallet and check the default account for this network, then try again.";
@@ -351,8 +388,19 @@ export function safeLocalStorage(win = globalThis) {
   }
 }
 
-/** Whether the one-time Recovery Bundle nudge should show before the first mint. */
-export function recoveryBundleNudgeVisible(storage, { listed = false, recoveryConfigured = false } = {}) {
+/** Whether the Recovery Kit nudge (or outdated coverage warning) should show. */
+export function recoveryBundleNudgeVisible(
+  storage,
+  { listed = false, recoveryConfigured = false, creatorKitCoverage = null } = {},
+) {
+  const coverageNotice = creatorRecoveryCoverageNotice(creatorKitCoverage);
+  if (coverageNotice) {
+    try {
+      return storage?.getItem(RECOVERY_COVERAGE_NUDGE_STORAGE_KEY) !== coverageNotice.fingerprint;
+    } catch {
+      return true;
+    }
+  }
   if (listed || recoveryConfigured) {
     return false;
   }
@@ -363,25 +411,13 @@ export function recoveryBundleNudgeVisible(storage, { listed = false, recoveryCo
   }
 }
 
-export function creatorRecoveryKitNotice(coverage) {
-  const finalized = coverage?.finalized_count;
-  if (!Number.isSafeInteger(finalized) || finalized < 1) return "";
-  const missing = coverage.missing_count;
-  if (coverage.status === "outdated" && Number.isSafeInteger(missing) && missing > 0 && missing <= finalized) {
-    const items = missing === 1 ? "1 item" : `${missing} items`;
-    return `Your last Recovery Kit is missing the recovery keys for ${items} you minted. Save a new kit in System.`;
-  }
-  if (coverage.status === "unknown") {
-    return "Creator cannot check which items your last Recovery Kit covers. Save a new kit in System.";
-  }
-  if (coverage.status === "unavailable") {
-    return "Open Recovery settings in System to check which recovery keys are available.";
-  }
-  return "";
-}
-
-export function dismissRecoveryBundleNudge(storage) {
+export function dismissRecoveryBundleNudge(storage, creatorKitCoverage = null) {
   try {
+    const coverageNotice = creatorRecoveryCoverageNotice(creatorKitCoverage);
+    if (coverageNotice) {
+      storage?.setItem(RECOVERY_COVERAGE_NUDGE_STORAGE_KEY, coverageNotice.fingerprint);
+      return;
+    }
     storage?.setItem(RECOVERY_BUNDLE_NUDGE_STORAGE_KEY, "1");
   } catch {
     // localStorage may be unavailable in some frames.
@@ -1184,7 +1220,13 @@ export function failureDetailRows(error) {
     const reading = { pending: "not started", active: "in progress", done: "done", err: "failed" };
     push(
       "Progress",
-      stages.map((stage) => `${naming[stage.name] || stage.name}: ${reading[stage.state] || stage.state}`).join(", "),
+      stages
+        .map((stage) => {
+          const label = Object.hasOwn(naming, stage.name) ? naming[stage.name] : "Publishing step";
+          const status = Object.hasOwn(reading, stage.state) ? reading[stage.state] : "not complete";
+          return `${label}: ${status}`;
+        })
+        .join(", "),
     );
   }
 
@@ -1192,7 +1234,7 @@ export function failureDetailRows(error) {
   if (publicMetadata) {
     const reading = Object.hasOwn(PUBLIC_METADATA_FAILURES, publicMetadata.code)
       ? PUBLIC_METADATA_FAILURES[publicMetadata.code]
-      : publicMetadata.code;
+      : "the metadata could not be published";
     push("Public metadata", `${reading}. No approval was raised, so you can try again`);
   }
 
@@ -1203,13 +1245,13 @@ export function failureDetailRows(error) {
         ? "its host storage is full"
         : poolNodeRefused.code === "storage_max_unset"
           ? "its host has no storage maximum set"
-          : poolNodeRefused.code;
+          : "its storage needs attention";
     push(
-      "Pool node",
-      `a node in this item's pool refused the key share: ${why}. ` +
-        "Ask that node's Home to free storage or raise its storage maximum, then try again",
+      "Custody Home",
+      `a custody Home in this item's hosting pool refused the key share: ${why}. ` +
+        "Ask that custody Home to free storage or raise its storage maximum, then try again",
     );
-    push("Pool", poolNodeRefused.poolDid);
+    push("Hosting pool", poolNodeRefused.poolDid);
   }
 
   const mint = error?.creatorMint;
@@ -1219,7 +1261,7 @@ export function failureDetailRows(error) {
       approval_outstanding: "waiting for a wallet approval already raised",
       already_minted: "already minted and listed",
     };
-    push("Existing attempt", states[mint.state] || mint.state);
+    push("Existing attempt", Object.hasOwn(states, mint.state) ? states[mint.state] : "recorded on this Home");
     push("Its listing id", mint.mintId);
     if (mint.recordedCopies || mint.recordedPrice) {
       push("Its recorded terms", `${mint.recordedCopies} copies at ${mint.recordedPrice}`);
@@ -1228,7 +1270,7 @@ export function failureDetailRows(error) {
       push(
         "Differs in",
         mint.differingTerms
-          .map((term) => (Object.hasOwn(TERM_NAMES, term) ? TERM_NAMES[term] : term))
+          .map((term) => (Object.hasOwn(TERM_NAMES, term) ? TERM_NAMES[term] : "terms"))
           .join(", "),
       );
     }
@@ -1258,7 +1300,9 @@ export function failureDetailRows(error) {
       source_changed: "this file is not the one it started from",
       authority_changed: "it started under another account or setup",
       dispatch_uncertain: "a request it sent has an unknown outcome",
+      custody_saved: "this attempt is saved while custody Homes finish. Choose Resume when they are ready",
       transaction_reverted: "the chain finalized the failed transaction",
+      transaction_cannot_land: "its wallet nonce was already used",
       approval_open: "its approval is still open. Decline it in Wallet, then try again, or resume it",
       listing_unreadable: "its listing could not be read, so it is kept as it is",
     };
@@ -1267,19 +1311,23 @@ export function failureDetailRows(error) {
       wallet_unreachable: "Wallet could not be reached to confirm its approval. Resume it to continue",
       not_on_record: "its approval is not on record here. Resume it to continue",
     };
-    let why = Object.hasOwn(reasons, conflict.reason) ? reasons[conflict.reason] : conflict.reason;
+    let why = Object.hasOwn(reasons, conflict.reason)
+      ? reasons[conflict.reason]
+      : "a previous protection attempt exists for this file";
     if (conflict.reason === "approval_open" && Object.hasOwn(causes, conflict.cause)) {
       why = causes[conflict.cause];
     }
     if (conflict.reason === "approval_in_connector") {
       why = `its approval went to ${conflict.connector || "an external wallet"}, which may have signed it. Resume it to finish`;
     }
-    push(
-      "Earlier attempt",
-      conflict.canStartOver
+    const summary = conflict.reason === "custody_saved"
+      ? (conflict.canStartOver
+        ? `${why}, or Start over to protect it again`
+        : why)
+      : (conflict.canStartOver
         ? `cannot continue: ${why}. Start over to protect it again`
-        : `cannot continue: ${why}`,
-    );
+        : `cannot continue: ${why}`);
+    push("Earlier attempt", summary);
   }
   if (error?.approvalClosed) {
     push("Approval", "closed without completing, so this attempt can never settle");
@@ -1311,6 +1359,7 @@ const UNFINISHED_STAGE_LABELS = {
   transaction_unconfirmed: "Chain confirmation",
   transaction_mined: "Assemble listing",
   transaction_reverted: "Transaction failed",
+  transaction_cannot_land: "Transaction cannot land",
   listing_not_assembled: "Assemble listing",
 };
 
@@ -1459,7 +1508,10 @@ export function renderUnfinishedDialog(doc, model, { onResume, onStartOver }) {
     }
     const actions = doc.createElement("div");
     actions.className = "success-actions";
-    if (item.entry.stage !== "transaction_reverted") {
+    if (
+      item.entry.stage !== "transaction_reverted"
+      && item.entry.stage !== "transaction_cannot_land"
+    ) {
       const resume = doc.createElement("button");
       resume.className = "btn";
       resume.type = "button";
@@ -1949,9 +2001,9 @@ function bootCreatorApp() {
   // Covers wallet approval, chain settlement, and in-flight publish work.
   let finalityPending = false;
   let recoveryConfigured = false;
-  let recoveryKitNotice = "";
   let recoveryStatusRequest = 0;
   const firstMintRecoveryText = els.recoveryBundleNudgeText?.textContent || "";
+  let creatorKitCoverage = null;
   // Interval id while a publish is in flight, so the side-channel progress
   // poll is stopped whether the publish succeeds, fails or throws.
   let progressPoll = null;
@@ -2020,11 +2072,13 @@ function bootCreatorApp() {
       const body = await response.json().catch(() => ({}));
       if (request !== recoveryStatusRequest) return;
       recoveryConfigured = response.ok && body.recovery_configured === true;
-      recoveryKitNotice = response.ok ? creatorRecoveryKitNotice(body.creator_kit_coverage) : "";
+      creatorKitCoverage = response.ok && body.creator_kit_coverage && typeof body.creator_kit_coverage === "object"
+        ? body.creator_kit_coverage
+        : null;
     } catch {
       if (request !== recoveryStatusRequest) return;
       recoveryConfigured = false;
-      recoveryKitNotice = "";
+      creatorKitCoverage = null;
     }
     refreshRecoveryBundleNudge();
   }
@@ -2151,14 +2205,17 @@ function bootCreatorApp() {
     if (!els.recoveryBundleNudge) {
       return;
     }
-    const showCoverage = Boolean(recoveryKitNotice) && !listed;
-    const showFirstMint =
+    const coverageNotice = creatorRecoveryCoverageNotice(creatorKitCoverage);
+    els.recoveryBundleNudgeHeading.textContent = coverageNotice?.eyebrow || "Before your first mint";
+    els.recoveryBundleNudgeText.textContent = coverageNotice?.text || firstMintRecoveryText;
+    const show =
       !recoveryBundleNudgeDismissed &&
-      recoveryBundleNudgeVisible(safeLocalStorage(window), { listed, recoveryConfigured });
-    els.recoveryBundleNudgeHeading.textContent = showCoverage ? "Recovery Kit" : "Before your first mint";
-    els.recoveryBundleNudgeText.textContent = showCoverage ? recoveryKitNotice : firstMintRecoveryText;
-    els.recoveryBundleDismiss.hidden = showCoverage;
-    els.recoveryBundleNudge.classList.toggle("hidden", !(showCoverage || showFirstMint));
+      recoveryBundleNudgeVisible(safeLocalStorage(window), {
+        listed,
+        recoveryConfigured,
+        creatorKitCoverage,
+      });
+    els.recoveryBundleNudge.classList.toggle("hidden", !show);
   }
 
   async function openRecoverySettingsFromHome() {
@@ -2549,7 +2606,7 @@ function bootCreatorApp() {
     });
     els.recoveryBundleDismiss?.addEventListener("click", () => {
       recoveryBundleNudgeDismissed = true;
-      dismissRecoveryBundleNudge(safeLocalStorage(window));
+      dismissRecoveryBundleNudge(safeLocalStorage(window), creatorKitCoverage);
       refreshRecoveryBundleNudge();
     });
     els.copyListingLinkButton?.addEventListener("click", () => {
@@ -3607,6 +3664,7 @@ function bootCreatorApp() {
   function showFeeReplacement(effectId, uri) {
     if (effectId && uri && feeReplacement?.effectId === effectId && feeReplacement.uri === uri) return;
     const panel = document.querySelector("#fee-replacement");
+    if (!panel) return;
     panel.hidden = !effectId || !uri;
     const form = panel.querySelector("form");
     form.reset();
