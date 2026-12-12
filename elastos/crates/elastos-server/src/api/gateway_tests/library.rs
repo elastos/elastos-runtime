@@ -18728,6 +18728,37 @@ async fn add_listing_imports_a_composition_mint_on_an_independent_known_pool_hom
     .unwrap();
     assert_eq!(after.package, local.package);
     assert_eq!(after.origin, local.origin);
+    // An earlier import could store the source filename in place of the
+    // public title. Only that verified alternative may survive a retry.
+    assert_ne!(asset.package.display_name, local.package.display_name);
+    for (title, status) in [
+        (asset.package.display_name.as_str(), "ok"),
+        ("Unrelated title", "error"),
+    ] {
+        let mut stored = after.clone();
+        stored.package.display_name = title.to_owned();
+        crate::protected_content_runtime::persist_runtime_custody_listing(
+            buyer.runtime.path(),
+            &stored,
+        )
+        .unwrap();
+        let (_, retry) = post_library(
+            buyer.app.clone(),
+            &buyer.market_token,
+            "import_runtime_custody",
+            json!({"listing_uri":listing_uri}),
+        )
+        .await;
+        assert_eq!(retry["status"], status, "{retry}");
+        let retained = crate::protected_content_runtime::load_runtime_custody_listing(
+            buyer.runtime.path(),
+            local_id,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(retained.package, stored.package);
+        assert_eq!(retained.origin, stored.origin);
+    }
     let mut conflicting = after.clone();
     let crate::protected_content_runtime::RuntimeCustodyListingOrigin::Asset {
         source_listing: Some(source),

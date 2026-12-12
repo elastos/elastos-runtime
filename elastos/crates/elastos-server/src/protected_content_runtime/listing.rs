@@ -2001,6 +2001,7 @@ pub(crate) async fn import_runtime_custody_listing(
         listing_uri: listing_uri.to_string(),
         package_sha256,
     };
+    let source_name = package.display_name.clone();
     let (origin, package) = if matches!(
         &verified_availability,
         elastos_protected_content_runtime::RuntimeAvailabilityEvidenceV1::VerifiedFetch(_)
@@ -2073,6 +2074,13 @@ pub(crate) async fn import_runtime_custody_listing(
                 .is_some_and(|cid| Some(cid) == runtime_adopted_asset_cid(expected_asset)) =>
             {
                 *expected_asset = asset_uri.clone();
+                // Earlier imports kept the source title. A retry for the
+                // same verified source must preserve that package's digest.
+                if source_listing.as_ref() == Some(source)
+                    && existing.package.display_name == source_name
+                {
+                    expected.package.display_name = source_name;
+                }
                 if source_listing.is_none() {
                     *source_listing = Some(source.clone());
                     true
