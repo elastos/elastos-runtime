@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -12,10 +12,11 @@ const env = { ...process.env };
 delete env.NODE_TEST_CONTEXT;
 // A pull request's behaviour job sets this; each suite chooses its own.
 delete env.ELASTOS_TEST_BAIL;
+delete env.ELASTOS_BEHAVIOUR_LANES;
 
 // Exercise the actual shell entry point with its real discovery arguments.
 // Only its test files and Browser package receipts are replaced by tiny fixtures.
-function suite(t, name, timeout = 10_000, overrides = {}, extraEnv = {}, args = []) {
+function suite(t, name, timeout = 10_000, overrides = {}, extraEnv = {}, args = [], run = spawnSync) {
   const root = mkdtempSync(join(tmpdir(), "node-runner-guard-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "scripts/lib"), { recursive: true });
@@ -42,11 +43,12 @@ function suite(t, name, timeout = 10_000, overrides = {}, extraEnv = {}, args = 
   // Short timeouts belong only to this isolated copy of the runner.
   if (timeout !== 10_000) {
     const path = join(root, "scripts/test-behaviour.sh");
-    writeFileSync(path, script.replace(/^(\s*(?:exec )?node scripts\/run-node-tests\.mjs)(?: --timeout=\d+)? /gm,
-      `$1 --timeout=${timeout} `));
+    const runner = "scripts/run-node-tests.mjs ";
+    assert.ok(script.includes(runner), "fixture can shorten the ordinary runner budget");
+    writeFileSync(path, script.replace(runner, `scripts/run-node-tests.mjs --timeout=${timeout} `));
   }
   const flags = typeof args === "function" ? args(paths) : args;
-  return spawnSync("bash", [join(root, "scripts/test-behaviour.sh"), ...flags], {
+  return run("bash", [join(root, "scripts/test-behaviour.sh"), ...flags], {
     cwd: root, env: { ...env, BEHAVIOUR_INPUTS: inputs, ...extraEnv }, encoding: "utf8", timeout: 60_000, maxBuffer: 5 * 1024 * 1024,
   });
 }
@@ -61,9 +63,13 @@ for (const name of ["cut-off.mjs", "early-exit.mjs"]) {
   });
 }
 
+const followSmoke = "scripts/assistant-follow-input-browser-smoke.mjs";
+// A later smoke in the same serial browser lane reveals whether that lane continued.
+const laterSmoke = "scripts/home-update-reload-browser-smoke.mjs";
+
 test("behaviour gate rejects an incomplete dedicated follow smoke", t => {
   const result = suite(t, "pass.mjs", 10_000, {
-    "scripts/assistant-follow-input-browser-smoke.mjs": "early-exit.mjs",
+    [followSmoke]: "early-exit.mjs",
   });
   assert.ifError(result.error);
   assert.notEqual(result.status, 0, result.stdout);
@@ -72,26 +78,104 @@ test("behaviour gate rejects an incomplete dedicated follow smoke", t => {
 
 test("behaviour gate forwards bail to the dedicated follow smoke", t => {
   const result = suite(t, "pass.mjs", 10_000, {
-    "scripts/assistant-follow-input-browser-smoke.mjs": "fail.mjs",
+    [laterSmoke]: "assertions.mjs",
+    [followSmoke]: "fail.mjs",
   }, { ELASTOS_TEST_BAIL: "1" });
   assert.ifError(result.error);
   assert.notEqual(result.status, 0, result.stdout);
   assert.match(result.stderr, /--bail: .*scripts\/assistant-follow-input-browser-smoke\.mjs failed/);
+  assert.doesNotMatch(result.stdout, /plain assertions completed/);
 });
 
 test("behaviour gate forwards the CLI bail flag to the dedicated follow smoke", t => {
   const result = suite(t, "pass.mjs", 10_000, {
-    "scripts/assistant-follow-input-browser-smoke.mjs": "fail.mjs",
+    [laterSmoke]: "assertions.mjs",
+    [followSmoke]: "fail.mjs",
   }, {}, ["--bail"]);
   assert.ifError(result.error);
   assert.notEqual(result.status, 0, result.stdout);
   assert.match(result.stderr, /--bail: .*scripts\/assistant-follow-input-browser-smoke\.mjs failed/);
+  assert.doesNotMatch(result.stdout, /plain assertions completed/);
+});
+
+for (const follow of ["fail.mjs", "early-exit.mjs"]) {
+  test(`non-bail behaviour continues after ${follow} in the dedicated follow smoke and still fails`, t => {
+    const result = suite(t, "pass.mjs", 10_000, {
+      [laterSmoke]: "assertions.mjs",
+      [followSmoke]: follow,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout + result.stderr, /scripts\/assistant-follow-input-browser-smoke\.mjs/);
+    assert.match(result.stdout, /plain assertions completed/);
+    assert.doesNotMatch(result.stderr, /--bail/);
+  });
+}
+
+test("non-bail behaviour reports remaining failures after the dedicated follow smoke fails", t => {
+  const result = suite(t, "pass.mjs", 10_000, {
+    [laterSmoke]: "fail.mjs",
+    [followSmoke]: "fail.mjs",
+  }, { ELASTOS_BEHAVIOUR_LANES: "1" });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout + result.stderr, /scripts\/assistant-follow-input-browser-smoke\.mjs/);
+  assert.match(result.stdout + result.stderr, /scripts\/home-update-reload-browser-smoke\.mjs/);
+});
+
+test("non-bail behaviour stops on SIGINT instead of starting remaining files", { timeout: 30_000 }, async t => {
+  let ready, laterStarted;
+  const child = suite(t, "pass.mjs", 10_000, {}, {}, [], (command, args, options) => {
+    ready = join(options.cwd, "follow-ready");
+    laterStarted = join(options.cwd, "later-started");
+    writeFileSync(join(options.cwd, laterSmoke),
+      `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(laterStarted)}, 'started');`);
+    writeFileSync(join(options.cwd, followSmoke),
+      `import { writeFileSync } from 'node:fs';writeFileSync(${JSON.stringify(ready)}, 'ready');setInterval(() => {}, 1000);`);
+    // A new session confines the signal to this fixture and its own workers.
+    return spawn(command, args, { ...options, detached: true });
+  });
+  let stderr = "";
+  child.stdout.resume();
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const closed = new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) => resolve({ code, signal }));
+  });
+  t.after(async () => {
+    // Let the coordinator terminate and reap its detached lane workers.
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    await closed;
+  });
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(ready) && Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.ok(existsSync(ready), `the dedicated smoke started: ${stderr}`);
+  process.kill(-child.pid, "SIGINT");
+  const result = await closed;
+  assert.notEqual(result.code, 0, stderr);
+  assert.equal(existsSync(laterStarted), false, "a cancelled lane must leave its next file unstarted");
+});
+
+test("a failed follow-only shard retains its failure without an empty runner", t => {
+  const result = suite(t, "pass.mjs", 10_000, {
+    [followSmoke]: "fail.mjs",
+  }, {}, paths => {
+    const index = paths.indexOf(followSmoke);
+    assert.ok(index >= 0);
+    return [`--shard=${index + 1}/${paths.length}`];
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal((result.stdout.match(/Node test guard: FAIL/g) ?? []).length, 1);
+  assert.doesNotMatch(result.stdout, /Node test guard: PASS/);
 });
 
 test("behaviour shards execute the dedicated follow smoke exactly once across the suite", t => {
   const counts = [1, 2].map(index => {
     const result = suite(t, "pass.mjs", 10_000, {
-      "scripts/assistant-follow-input-browser-smoke.mjs": "assertions.mjs",
+      [followSmoke]: "assertions.mjs",
     }, {}, [`--shard=${index}/2`]);
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
@@ -102,17 +186,45 @@ test("behaviour shards execute the dedicated follow smoke exactly once across th
 
 test("a shard containing only the dedicated follow smoke completes without an empty runner", t => {
   const result = suite(t, "pass.mjs", 10_000, {
-    "scripts/assistant-follow-input-browser-smoke.mjs": "assertions.mjs",
+    [followSmoke]: "assertions.mjs",
   }, {}, paths => {
-    const index = paths.indexOf("scripts/assistant-follow-input-browser-smoke.mjs");
+    const index = paths.indexOf(followSmoke);
     assert.ok(index >= 0);
-    // Shard 1 is reserved for release-publish; each remaining fixture gets a shard.
-    return [`--shard=${index + 2}/${paths.length + 1}`];
+    return [`--shard=${index + 1}/${paths.length}`];
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   assert.equal((result.stdout.match(/plain assertions completed/g) ?? []).length, 1);
   assert.equal((result.stdout.match(/Node test guard: PASS/g) ?? []).length, 1);
+});
+
+test("non-bail behaviour continues after the dedicated follow smoke times out", t => {
+  const result = suite(t, "pass.mjs", 3000, {
+    [followSmoke]: "open-handle.mjs",
+    [laterSmoke]: "assertions.mjs",
+  }, {}, [], (command, args, options) => {
+    // Shorten the dedicated watchdog only in the copied script.
+    const source = readFileSync(args[0], "utf8");
+    writeFileSync(args[0], source.replace("--timeout=240000", "--timeout=3000"));
+    return spawnSync(command, args, options);
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /scripts\/assistant-follow-input-browser-smoke\.mjs: timed out after 6000ms/);
+  assert.match(result.stdout, /plain assertions completed/);
+});
+
+test("explicit files give the slow Assistant smoke its own budget", t => {
+  // These scripts take 3.6s and hang, respectively. The ordinary file must
+  // still reach its 3s inactivity deadline after the Assistant file completes.
+  const result = suite(t, "pass.mjs", 1500, {
+    [followSmoke]: "slow-assertions.mjs",
+    [laterSmoke]: "open-handle.mjs",
+  }, {}, ["--", followSmoke, laterSmoke]);
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /whole-file assertions completed/);
+  assert.match(result.stderr, /scripts\/home-update-reload-browser-smoke\.mjs: timed out after 3000ms/);
 });
 
 test("behaviour gate accepts duplicates, nested tests, skips and todos", t => {

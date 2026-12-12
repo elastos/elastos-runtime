@@ -183,6 +183,11 @@ mode = sys.argv[1]
 bail = sys.argv[2] == "1"
 files = sys.argv[3:]
 runner_cmd = shlex.split(os.environ.get("ELASTOS_TEST_RUNNER_CMD", "")) or ["node"]
+bail_args = ["--bail"] if bail else []
+follow_path = "scripts/assistant-follow-input-browser-smoke.mjs"
+follow = next((path for path in files if os.path.normpath(path) == follow_path), None)
+if mode == "serial" and follow is None:
+    os.execvp(runner_cmd[0], [*runner_cmd, *bail_args, *files])
 
 # Browser/smoke marker tokens: any matching test stays strictly serialized in
 # the single browser lane so two WebKit/Chromium instances never contend.
@@ -248,14 +253,17 @@ def is_browser_entry(entry_path):
     return False
 
 
-lanes = {"browser": [], "release-publish": [], "node": []}
-for path in files:
-    if path == "scripts/release-publish.test.mjs":
-        lanes["release-publish"].append(path)
-    elif path.endswith("-smoke.mjs") or is_browser_entry(path):
-        lanes["browser"].append(path)
-    else:
-        lanes["node"].append(path)
+if mode == "serial":
+    lanes = {"serial": files}
+else:
+    lanes = {"browser": [], "release-publish": [], "node": []}
+    for path in files:
+        if path == "scripts/release-publish.test.mjs":
+            lanes["release-publish"].append(path)
+        elif path.endswith("-smoke.mjs") or is_browser_entry(path):
+            lanes["browser"].append(path)
+        else:
+            lanes["node"].append(path)
 
 if mode == "print":
     print(json.dumps(lanes))
@@ -319,7 +327,7 @@ def terminate_groups(active_map):
     active_map.clear()
 
 
-ordered_lanes = [name for name in ("browser", "release-publish", "node") if lanes[name]]
+ordered_lanes = [name for name, paths in lanes.items() if paths]
 with tempfile.TemporaryDirectory(prefix="behaviour-lanes-") as work_dir:
     outer_ledger = os.environ.get("ELASTOS_BROWSER_LAUNCH_LEDGER")
     if outer_ledger:
@@ -334,6 +342,28 @@ with tempfile.TemporaryDirectory(prefix="behaviour-lanes-") as work_dir:
     active = {}
     logs = {}
     failed_lanes = []
+    remaining = {}
+
+    def start_batch(name, paths, options=()):
+        out_path = os.path.join(work_dir, f"{name}.out")
+        err_path = os.path.join(work_dir, f"{name}.err")
+        logs[name] = (out_path, err_path)
+        out_fp = open(out_path, "w", encoding="utf-8")
+        err_fp = open(err_path, "w", encoding="utf-8")
+        cmd = [*runner_cmd, *options, *bail_args, *paths]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=out_fp,
+                stderr=err_fp,
+                env=child_env,
+                start_new_session=True,
+            )
+        except BaseException:
+            out_fp.close()
+            err_fp.close()
+            raise
+        active[name] = (proc, out_fp, err_fp)
 
     try:
         counts = ", ".join(f"{name}={len(lanes[name])}" for name in ordered_lanes)
@@ -342,28 +372,13 @@ with tempfile.TemporaryDirectory(prefix="behaviour-lanes-") as work_dir:
         for name in ordered_lanes:
             if interrupted_sig is not None:
                 break
-            out_path = os.path.join(work_dir, f"{name}.out")
-            err_path = os.path.join(work_dir, f"{name}.err")
-            logs[name] = (out_path, err_path)
-            out_fp = open(out_path, "w", encoding="utf-8")
-            err_fp = open(err_path, "w", encoding="utf-8")
-            cmd = list(runner_cmd)
-            if bail:
-                cmd.append("--bail")
-            cmd.extend(lanes[name])
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=out_fp,
-                    stderr=err_fp,
-                    env=child_env,
-                    start_new_session=True,
-                )
-            except BaseException:
-                out_fp.close()
-                err_fp.close()
-                raise
-            active[name] = (proc, out_fp, err_fp)
+            if follow in lanes[name]:
+                # Both input modes need 90 seconds each plus setup and cleanup.
+                # Keep the longer test timeout within the serialized browser lane.
+                remaining[name] = [p for p in lanes[name] if os.path.normpath(p) != follow_path]
+                start_batch(name, [follow], ["--timeout=240000"])
+            else:
+                start_batch(name, lanes[name])
 
         while interrupted_sig is None and active:
             if bail and failed_lanes:
@@ -401,6 +416,9 @@ with tempfile.TemporaryDirectory(prefix="behaviour-lanes-") as work_dir:
                     sys.stderr.flush()
                 if rc != 0:
                     failed_lanes.append((name, rc))
+                # Non-bail runs finish this lane even if the smoke timed out.
+                if remaining.get(name) and interrupted_sig is None and not (bail and failed_lanes):
+                    start_batch(name, remaining.pop(name))
             if not finished_any and active and not (bail and failed_lanes):
                 time.sleep(0.05)
     finally:
@@ -439,8 +457,7 @@ export NODE_PATH="${browser}/node_modules"
 export BROWSER_OPERATOR_PLAYWRIGHT_CORE="${core}/node_modules/playwright-core"
 
 if [ "${#explicit_files[@]}" -gt 0 ] || [ "${ELASTOS_BEHAVIOUR_LANES:-3}" = "1" ]; then
-  read -ra runner_cmd <<< "node ${RUNNER_SCRIPT}"
-  exec "${runner_cmd[@]}" ${bail:+--bail} "${selected_files[@]}"
+  run_behaviour_lanes serial "${bail:-0}" "${selected_files[@]}"
 fi
 
 run_behaviour_lanes run "${bail:-0}" "${selected_files[@]}"
