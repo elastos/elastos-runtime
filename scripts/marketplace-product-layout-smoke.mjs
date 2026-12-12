@@ -2771,6 +2771,20 @@ async function run() {
         && (await paperCard.locator('[data-action="card-menu"]').getAttribute("aria-expanded")) === "false",
       "A click elsewhere closes the menu",
     );
+    await menuToggle.press("Enter");
+    await paperCard.locator('[data-action="share-listing"]').press("Enter");
+    await frame.locator("#share-listing-uri:focus").waitFor();
+    await repaintShelf();
+    assert(
+      !(await download.isVisible()) && await frame.locator("#share-listing-uri:focus").isVisible(),
+      "Sharing closes the document menu and keeps the link focused through a refresh",
+    );
+    await page.keyboard.press("Escape");
+    assert(
+      !(await frame.locator("#detail-modal.active").isVisible())
+        && await paperCard.locator('[data-action="card-menu"]:focus').isVisible(),
+      "One Escape closes Share and returns to the same document after a refresh",
+    );
     // A video shows them plainly, in the room it has.
     const videoCard = frame.locator(`.card[data-mint="${mediaCreatorMint}"]`);
     assert(

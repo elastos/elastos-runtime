@@ -1484,8 +1484,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ? document.activeElement.dataset.action : null;
     drawSections();
     if (menu && !menu.isConnected) {
-      const trigger = Array.from(els.storeSections.querySelectorAll('[data-action="card-menu"]'))
-        .find(button => button.dataset.mint === menu.dataset.mint);
+      const trigger = cardMenuTrigger(menu.dataset.mint);
       if (trigger) {
         if (menu.getAttribute("aria-expanded") === "true") openCardMenu(trigger);
         if (focusedAction) {
@@ -3096,7 +3095,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (!listing || listing.accessState !== "creator") {
       return;
     }
-    detailPreviousFocus = document.activeElement;
+    // Share replaces the card menu. A single Escape returns to the card.
+    detailPreviousFocus = cardMenuTrigger(mintId) || document.activeElement;
+    closeCardMenus();
     els.detailContent.innerHTML = `
       <header class="modal-header">
         <div class="modal-title-section">
@@ -3894,7 +3895,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     els.detailModal.classList.remove("active");
     currentOfferListing = null;
     currentOfferSheetProperties = false;
-    const restore = detailPreviousFocus;
+    const restore = detailPreviousFocus?.dataset?.action === "card-menu"
+      ? cardMenuTrigger(detailPreviousFocus.dataset.mint) : detailPreviousFocus;
     detailPreviousFocus = null;
     if (restore && typeof restore.focus === "function" && document.contains(restore)) {
       restore.focus();
@@ -4656,6 +4658,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A menu stays open only while it is being used. Anywhere else, Escape and
   // the next click close it -- including a click on the control that opened
   // it, which is what makes it a toggle.
+  function cardMenuTrigger(mintId) {
+    return Array.from(els.storeSections.querySelectorAll('[data-action="card-menu"]'))
+      .find(button => button.dataset.mint === mintId);
+  }
+
   function openCardMenu(trigger) {
     const menu = trigger.parentElement.querySelector(".menu-list");
     menu.hidden = false;
