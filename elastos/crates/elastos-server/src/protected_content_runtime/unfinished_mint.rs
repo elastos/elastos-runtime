@@ -831,9 +831,6 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             RuntimeCustodyAttemptConflictReason::ApprovalInConnector => {
                 "The earlier approval for this file went to an external wallet. Runtime cannot tell whether it was signed there, so that attempt is kept. Resume it to finish."
             }
-            RuntimeCustodyAttemptConflictReason::CustodySaved => {
-                "This attempt is saved. Choose Resume to continue when your custody Homes are ready."
-            }
             RuntimeCustodyAttemptConflictReason::TransactionReverted => {
                 "The chain finalized the failed transaction. Start over to mint this file again."
             }
