@@ -167,7 +167,7 @@ pub(super) async fn hold_admission_for_test(
     }
 }
 
-/// Stop admitted sends and drain admission before the caller rechecks authority and commits End.
+/// After durable End succeeds, stop admitted sends and drain their admission.
 pub(crate) async fn begin_hosted_end(data_dir: &Path, offer_id: &str) -> HostedEndGuard {
     let gate = admission_gate(data_dir, offer_id);
     gate.ending.fetch_add(1, Ordering::AcqRel);

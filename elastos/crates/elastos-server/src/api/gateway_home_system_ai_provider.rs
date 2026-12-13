@@ -30,12 +30,21 @@ async fn discard_staged_setup(
     authorize()?;
     crate::api::model_provider_config::require_staged_hosted_key(data_dir, id)?;
     #[cfg(unix)]
-    let _end = crate::api::hosted_egress_admission::begin_hosted_end(data_dir, id).await;
-    authorize()?;
-    #[cfg(unix)]
     let _ended = crate::api::model_provider_egress_decision::end_offer(data_dir, id)?;
+    #[cfg(unix)]
+    let _end = if _ended > 0 {
+        Some(crate::api::hosted_egress_admission::begin_hosted_end(data_dir, id).await)
+    } else {
+        None
+    };
     authorize()?;
     crate::api::model_provider_config::discard_staged_hosted_key(data_dir, id)?;
+    #[cfg(unix)]
+    let _cleanup_end = if _end.is_none() {
+        Some(crate::api::hosted_egress_admission::begin_hosted_end(data_dir, id).await)
+    } else {
+        None
+    };
     Ok(())
 }
 
@@ -626,13 +635,6 @@ pub(super) async fn system_approval_lens_revoke(
     if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
         return system_error_response(err);
     }
-    // Drain and fence active hosted egress BEFORE rechecking admin + committing durable End on disk.
-    #[cfg(unix)]
-    let _end =
-        crate::api::hosted_egress_admission::begin_hosted_end(&state.data_dir, &req.id).await;
-    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
-        return system_error_response(err);
-    }
     #[cfg(unix)]
     let ended_https =
         match crate::api::model_provider_egress_decision::end_offer(&state.data_dir, &req.id) {
@@ -646,6 +648,13 @@ pub(super) async fn system_approval_lens_revoke(
         crate::jev_approval_lens::end_connection_approval(&state.data_dir, &req.id)
     } else {
         Ok(())
+    };
+    // Commit the owner's authority change before cancelling admitted sends.
+    #[cfg(unix)]
+    let _end = if ended_https > 0 {
+        Some(crate::api::hosted_egress_admission::begin_hosted_end(&state.data_dir, &req.id).await)
+    } else {
+        None
     };
     if let Err(err) = ended_jev {
         return system_error_response(err);
@@ -965,24 +974,23 @@ pub(super) async fn system_ai_provider_delete(
         Ok(offer_id) => offer_id,
         Err(err) => return system_error_response(err),
     };
-    let _model_share_guard = super::gateway_model_service::model_share_gate()
-        .write()
-        .await;
-    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
-        return system_error_response(err);
-    }
-    #[cfg(unix)]
-    let _end =
-        crate::api::hosted_egress_admission::begin_hosted_end(&state.data_dir, &offer_id).await;
-    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
-        return system_error_response(err);
-    }
     #[cfg(unix)]
     let _ended =
         match crate::api::model_provider_egress_decision::end_offer(&state.data_dir, &offer_id) {
             Ok(ended) => ended,
             Err(err) => return system_error_response(err),
         };
+    #[cfg(unix)]
+    let _end = if _ended > 0 {
+        Some(
+            crate::api::hosted_egress_admission::begin_hosted_end(&state.data_dir, &offer_id).await,
+        )
+    } else {
+        None
+    };
+    let _model_share_guard = super::gateway_model_service::model_share_gate()
+        .write()
+        .await;
     if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
         return system_error_response(err);
     }
@@ -992,6 +1000,14 @@ pub(super) async fn system_ai_provider_delete(
     ) {
         return system_error_response(err);
     }
+    #[cfg(unix)]
+    let _removal_end = if _end.is_none() {
+        Some(
+            crate::api::hosted_egress_admission::begin_hosted_end(&state.data_dir, &offer_id).await,
+        )
+    } else {
+        None
+    };
     if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
         return system_error_response(err);
     }
@@ -1300,7 +1316,7 @@ mod parse_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn discard_staged_setup_rechecks_auth_after_drain_before_ending_offer() {
+    async fn discard_staged_setup_rechecks_auth_after_drain_before_discarding_key() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
@@ -1369,24 +1385,36 @@ mod parse_tests {
             .await
         });
 
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    result = &mut task => panic!("discard returned before admission drained: {result:?}"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                        let bytes = crate::api::model_provider_config::read_hosted_egress_decisions(dir.path())
+                            .unwrap()
+                            .unwrap();
+                        let current: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        if current["decisions"][0]["status"] == "ended" {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut task)
-                .await
-                .is_err(),
-            "discard must wait for the held admission"
+            crate::api::model_provider_config::staged_hosted_key_present(dir.path(), offer_id),
+            "staged key remains intact until drain finishes and auth rechecks"
         );
         authorized.store(false, Ordering::SeqCst);
         drop(held);
 
         let err = task.await.unwrap().unwrap_err();
         assert!(err.to_string().contains("revoked mid-drain"));
-        let bytes = crate::api::model_provider_config::read_hosted_egress_decisions(dir.path())
-            .unwrap()
-            .unwrap();
-        let after: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            after["decisions"][0]["status"], "approved",
-            "passkey revoked during drain must not durably end provider offer"
+        assert!(
+            crate::api::model_provider_config::staged_hosted_key_present(dir.path(), offer_id),
+            "passkey revoked during drain must keep staged key untouched"
         );
     }
 }

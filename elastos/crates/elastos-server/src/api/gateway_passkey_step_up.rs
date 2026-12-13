@@ -517,12 +517,19 @@ pub(in crate::api) fn consume_passkey_step_up_token_with_approver(
     operation: &str,
     request: &serde_json::Value,
 ) -> anyhow::Result<String> {
-    anyhow::ensure!(
-        token.trim().len() <= PASSKEY_STEP_UP_MAX_TOKEN_BYTES,
-        "invalid passkey step-up token encoding"
-    );
-    let envelope: PasskeyStepUpEnvelope =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.trim())?)?;
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("missing passkey step-up token");
+    }
+    if trimmed.len() > PASSKEY_STEP_UP_MAX_TOKEN_BYTES {
+        anyhow::bail!("invalid passkey step-up token encoding");
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .map_err(|_| anyhow::anyhow!("invalid passkey step-up token encoding"))?;
+    require_step_up_schema(&bytes)?;
+    let envelope: PasskeyStepUpEnvelope = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("invalid passkey step-up token payload"))?;
     let approver = StepUpApprover::parse(
         &envelope.payload.proof_binding_id,
         envelope.payload.approving_passkey_id.as_deref(),
