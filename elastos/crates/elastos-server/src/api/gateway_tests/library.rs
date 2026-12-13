@@ -15062,6 +15062,13 @@ impl Provider for AdoptionMarketChain {
                     }
                 }))
             }
+            // The adoption buyer can pay for one copy. The shared chain
+            // fixture holds only one native token against a 5.5-token price.
+            Some("balance") => {
+                let mut answer = MockChainProvider.send_raw(request).await?;
+                answer["data"]["balance_hex"] = json!(MOCK_PROTECTED_CONTENT_LISTING_PRICE);
+                Ok(answer)
+            }
             Some("receipt")
                 if self
                     .revert_receipts
