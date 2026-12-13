@@ -242,9 +242,9 @@ async fn run_component_via_operator_runtime(
     let hostcall_handle = tokio::runtime::Handle::current();
     runtime.set_bridge_hostcall(std::sync::Arc::new(
         move |line, capsule_id, principal_id| {
-            let response = hostcall_handle
+            hostcall_handle
                 .block_on(
-                    elastos_server::resource_bridge::handle_remote_request_with_audit_dir(
+                    elastos_server::resource_bridge::handle_remote_request_encoded_with_audit_dir(
                         line,
                         &api_url,
                         &client_token,
@@ -254,8 +254,7 @@ async fn run_component_via_operator_runtime(
                         Some(audit_data_dir.as_path()),
                     ),
                 )
-                .map_err(|err| err.to_string())?;
-            serde_json::to_string(&response).map_err(|err| err.to_string())
+                .map_err(|err| err.to_string())
         },
     ));
 

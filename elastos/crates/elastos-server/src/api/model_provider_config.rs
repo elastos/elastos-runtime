@@ -1029,6 +1029,7 @@ pub(super) fn write_hosted_egress_grants(data_dir: &Path, bytes: &[u8]) -> anyho
         &model_provider_root_dir(data_dir),
         "model-provider config root",
     )?;
+    let _rev_guard = super::hosted_egress_admission::begin_hosted_revocation_write(data_dir);
     write_model_provider_config_atomic(
         &model_provider_root_dir(data_dir).join("egress-grants.json"),
         bytes,
@@ -1069,6 +1070,7 @@ pub(super) fn write_hosted_egress_decisions(data_dir: &Path, bytes: &[u8]) -> an
         &model_provider_root_dir(data_dir),
         "model-provider config root",
     )?;
+    let _rev_guard = super::hosted_egress_admission::begin_hosted_revocation_write(data_dir);
     write_model_provider_config_atomic(
         &model_provider_root_dir(data_dir).join("egress-decisions.json"),
         bytes,
@@ -1218,8 +1220,17 @@ pub(super) fn read_hosted_job_bindings(data_dir: &Path) -> anyhow::Result<Option
         .map(Some)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(super) fn write_hosted_job_bindings(data_dir: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    write_hosted_job_bindings_append(data_dir, bytes)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn write_hosted_job_bindings_append(
+    data_dir: &Path,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         bytes.len() <= 4 * 1024 * 1024,
         "hosted job bindings exceed limit"
@@ -1232,6 +1243,7 @@ pub(super) fn write_hosted_job_bindings(data_dir: &Path, bytes: &[u8]) -> anyhow
         &model_provider_root_dir(data_dir),
         "model-provider config root",
     )?;
+    let _rev_guard = super::hosted_egress_admission::begin_hosted_revocation_write(data_dir);
     write_model_provider_config_atomic(
         &model_provider_root_dir(data_dir).join("egress-job-bindings.json"),
         bytes,

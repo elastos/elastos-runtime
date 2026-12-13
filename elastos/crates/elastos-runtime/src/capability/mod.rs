@@ -16,7 +16,10 @@ pub use evaluator::PolicyEvaluator;
 #[allow(unused_imports)]
 pub use manager::CapabilityManager;
 #[allow(unused_imports)]
-pub use pending::{GrantDuration, PendingRequestStore, RequestStatus};
+pub use pending::{
+    CancelPendingOutcome, GrantDuration, GrantRequestError, PendingRequestStore, RequestStatus,
+    RevokeGrantPin, MAX_CAPABILITY_REASON_BYTES, MAX_CAPABILITY_RESOURCE_BYTES,
+};
 #[allow(unused_imports)]
 pub use policy::{
     AutoGrantVerifier, DecisionId, GrantProposal, PolicyDecision, PolicyOutcome, PolicyRule,

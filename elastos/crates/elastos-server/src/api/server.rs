@@ -257,9 +257,13 @@ pub async fn start_server_with_sessions(config: ServerConfig) -> anyhow::Result<
         .route("/api/session", get(handlers::session_info))
         .route(
             "/api/capability/request",
-            post(handlers::request_capability),
+            post(handlers::request_capability_http)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
-        .route("/api/capability/request/:id", get(handlers::request_status))
+        .route(
+            "/api/capability/request/:id",
+            get(handlers::request_status).delete(handlers::cancel_request),
+        )
         .route("/api/capability/list", get(handlers::list_capabilities))
         .layer(axum_middleware::from_fn_with_state(
             general_rate_state.clone(),

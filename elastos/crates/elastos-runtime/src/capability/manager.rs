@@ -30,6 +30,7 @@ pub enum ValidationError {
     InvalidVersion { expected: u8, got: u8 },
     DelegationNotAllowed,
     DelegationScopeWidened,
+    PersistenceFailed(String),
 }
 
 impl std::fmt::Display for ValidationError {
@@ -76,6 +77,9 @@ impl std::fmt::Display for ValidationError {
             Self::DelegationNotAllowed => write!(f, "token is not delegatable"),
             Self::DelegationScopeWidened => {
                 write!(f, "delegated token cannot widen scope of parent")
+            }
+            Self::PersistenceFailed(msg) => {
+                write!(f, "capability state persistence failed: {}", msg)
             }
         }
     }
@@ -466,12 +470,23 @@ impl CapabilityManager {
 
         // 12. Use count verification (if limited) — atomic check-and-increment
         if let Some(max_uses) = token.constraints.max_uses {
-            if let Err(current) = self.store.try_use_token(&token.id, max_uses).await {
-                self.audit_validation_failure(token, caller_capsule_id, "use_limit_exceeded");
-                return Err(ValidationError::UseLimitExceeded {
-                    current,
-                    max: max_uses,
-                });
+            match self.store.try_use_token_durable(&token.id, max_uses).await {
+                Ok(_) => {}
+                Err(super::store::TryUseFailure::LimitExceeded(current)) => {
+                    self.audit_validation_failure(token, caller_capsule_id, "use_limit_exceeded");
+                    return Err(ValidationError::UseLimitExceeded {
+                        current,
+                        max: max_uses,
+                    });
+                }
+                Err(super::store::TryUseFailure::PersistenceFailed(msg)) => {
+                    self.audit_validation_failure(
+                        token,
+                        caller_capsule_id,
+                        "use_count_persistence_failed",
+                    );
+                    return Err(ValidationError::PersistenceFailed(msg));
+                }
             }
         }
 
@@ -570,40 +585,63 @@ impl CapabilityManager {
         result
     }
 
+    /// Returns true if a token is expired, invalidated by epoch/revocation, or exhausted.
+    pub async fn is_token_inactive(&self, token: &CapabilityToken) -> bool {
+        self.store.is_token_inactive(token).await
+    }
+
+    /// Returns a durable inactivity reason if the token is permanently invalid across restarts.
+    pub(crate) async fn durable_inactivity(
+        &self,
+        token: &CapabilityToken,
+    ) -> Option<super::store::DurableInactivity> {
+        self.store.durable_inactivity(token).await
+    }
+
+    /// Revoke all tokens by durably advancing the epoch.
+    pub fn try_revoke_all(&self, reason: &str) -> std::io::Result<u64> {
+        let (old_epoch, new_epoch) = self.store.try_advance_epoch_pair()?;
+        self.audit_log.epoch_advance(old_epoch, new_epoch, reason);
+        Ok(new_epoch)
+    }
+
     /// Revoke all tokens by advancing the epoch
     ///
     /// All tokens with epoch < new_epoch will be rejected.
     /// Returns the new epoch.
+    #[cfg(test)]
     pub fn revoke_all(&self, reason: &str) -> u64 {
-        let old_epoch = self.store.current_epoch();
-        let new_epoch = self.store.advance_epoch();
-        self.audit_log.epoch_advance(old_epoch, new_epoch, reason);
-        new_epoch
+        match self.store.try_advance_epoch_pair() {
+            Ok((old_epoch, new_epoch)) => {
+                self.audit_log.epoch_advance(old_epoch, new_epoch, reason);
+                new_epoch
+            }
+            Err(_) => self.store.current_epoch(),
+        }
     }
 
     /// Rotate the signing key: generate a new key, advance the epoch, persist.
     ///
     /// All previously issued tokens become invalid (epoch revocation).
     /// Returns the new public key bytes.
-    pub fn rotate_signing_key(&mut self, data_dir: &Path, reason: &str) -> [u8; 32] {
+    pub fn rotate_signing_key(
+        &mut self,
+        data_dir: &Path,
+        reason: &str,
+    ) -> std::io::Result<[u8; 32]> {
         let new_key = SigningKey::generate(&mut rand::thread_rng());
         let new_pub = new_key.verifying_key();
-
-        // Persist new key with restrictive permissions
         let key_path = data_dir.join("signing_key");
-        if let Err(e) = std::fs::write(&key_path, new_key.to_bytes()) {
-            tracing::error!("Failed to persist rotated key: {}", e);
-        } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-            }
-        }
-
-        // Advance epoch to invalidate all existing tokens
-        let old_epoch = self.store.current_epoch();
-        let new_epoch = self.store.advance_epoch();
+        // The private temporary file owns cleanup if any persistence step fails.
+        use std::io::Write as _;
+        let mut staged = tempfile::Builder::new()
+            .prefix(".signing-key-")
+            .tempfile_in(data_dir)?;
+        staged.write_all(&new_key.to_bytes())?;
+        staged.as_file().sync_all()?;
+        let (old_epoch, new_epoch) = self.store.try_advance_epoch_pair()?;
+        staged.persist(&key_path).map_err(|err| err.error)?;
+        std::fs::File::open(data_dir)?.sync_all()?;
 
         self.audit_log.security_warning(
             "signing_key_rotated",
@@ -617,7 +655,7 @@ impl CapabilityManager {
         self.signing_key = new_key;
         self.verifying_key = new_pub;
 
-        pub_bytes
+        Ok(pub_bytes)
     }
 
     /// Get the current revocation epoch
@@ -1607,5 +1645,108 @@ mod tests {
             )
             .await
             .expect("fresh signing key must issue a valid token");
+    }
+
+    #[tokio::test]
+    async fn test_use_count_persistence_failure_reports_persistence_failed_not_use_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(CapabilityStore::with_persistence(dir.path()).await.unwrap());
+        let audit = Arc::new(AuditLog::new());
+        let metrics = Arc::new(MetricsManager::new());
+        let manager = CapabilityManager::new(store, Arc::clone(&audit), metrics);
+        let token = manager.grant(
+            "cap-persist",
+            ResourceId::new("elastos://did/1"),
+            Action::Read,
+            TokenConstraints::new(0, false, None, Some(1)),
+            None,
+        );
+        std::fs::create_dir(dir.path().join("use_counts")).unwrap();
+        let err = manager
+            .validate(
+                &token,
+                "cap-persist",
+                Action::Read,
+                &ResourceId::new("elastos://did/1"),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ValidationError::PersistenceFailed(_)),
+            "expected PersistenceFailed, got {err:?}"
+        );
+        let events = audit.recent_events(8);
+        assert!(events.iter().any(|ev| {
+            matches!(
+                ev,
+                crate::primitives::audit::AuditEvent::SecurityWarning { details, .. }
+                    if details.contains("use_count_persistence_failed")
+            )
+        }));
+    }
+    #[tokio::test]
+    async fn rotation_reports_key_and_epoch_persistence_failures() {
+        for fail_epoch in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(CapabilityStore::with_persistence(dir.path()).await.unwrap());
+            let mut manager = CapabilityManager::new(
+                store.clone(),
+                Arc::new(AuditLog::new()),
+                Arc::new(MetricsManager::new()),
+            );
+            let original_key = manager.verifying_key;
+            let original_secret = manager.signing_key.to_bytes();
+            if fail_epoch {
+                std::fs::write(dir.path().join("signing_key"), original_secret).unwrap();
+                std::fs::create_dir(dir.path().join("epoch")).unwrap();
+            } else {
+                std::fs::create_dir(dir.path().join("signing_key")).unwrap();
+            }
+            let result = manager.rotate_signing_key(dir.path(), "fixture");
+            assert!(
+                result.is_err(),
+                "rotation must report a persistence failure"
+            );
+            assert_eq!(manager.verifying_key, original_key);
+            if fail_epoch {
+                assert_eq!(store.current_epoch(), 0);
+                assert!(std::fs::read(dir.path().join("signing_key")).unwrap() == original_secret);
+            }
+            assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".signing-key-")
+            }));
+            std::fs::remove_dir(
+                dir.path()
+                    .join(if fail_epoch { "epoch" } else { "signing_key" }),
+            )
+            .unwrap();
+            let before = store.current_epoch();
+            let public = manager
+                .rotate_signing_key(dir.path(), "fixture retry")
+                .unwrap();
+            assert_eq!(public, manager.public_key_bytes());
+            assert_eq!(store.current_epoch(), before + 1);
+            assert!(
+                std::fs::read(dir.path().join("signing_key")).unwrap()
+                    == manager.signing_key.to_bytes()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(
+                    std::fs::metadata(dir.path().join("signing_key"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
+        }
     }
 }

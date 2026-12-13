@@ -21,11 +21,14 @@ use elastos_common::localhost::{
     rooted_localhost_uri,
 };
 use rand::RngCore;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 
 use elastos_runtime::auth::RuntimeAuditEventV1;
 use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
 use elastos_runtime::provider::ProviderRegistry;
+
+#[path = "resource_bridge/capability_wait.rs"]
+mod capability_wait;
 
 const CAPABILITY_APPROVAL_POLL_MS: u64 = 100;
 const CAPABILITY_APPROVAL_MAX_POLLS: usize = 300;
@@ -86,43 +89,46 @@ pub async fn spawn_resource_bridge(
         let (reader, mut writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
 
-        let mut line = String::new();
         loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) => break, // EOF — guest shut down
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::debug!("Resource bridge read error: {}", e);
-                    break;
-                }
-            }
+            let line =
+                match capability_wait::read_bounded_frame(&mut reader, MAX_RESOURCE_FRAME_BYTES)
+                    .await
+                {
+                    Ok(capability_wait::BoundedFrame::Eof) => break,
+                    Ok(capability_wait::BoundedFrame::TooLarge) => {
+                        tracing::warn!(
+                            "Resource bridge: frame exceeded {} bytes, closing stream",
+                            MAX_RESOURCE_FRAME_BYTES
+                        );
+                        let error = serialize_bridge_response(request_too_large_envelope());
+                        let _ = writer.write_all(&error).await;
+                        let _ = writer.flush().await;
+                        break;
+                    }
+                    Ok(capability_wait::BoundedFrame::Line(line)) => line,
+                    Err(e) => {
+                        tracing::debug!("Resource bridge read error: {}", e);
+                        break;
+                    }
+                };
 
-            if line.len() > MAX_RESOURCE_FRAME_BYTES {
-                tracing::warn!(
-                    "Resource bridge: oversized line ({} bytes), dropping",
-                    line.len()
-                );
-                let error = serialize_bridge_response(request_too_large_envelope());
-                let _ = writer.write_all(&error).await;
-                let _ = writer.flush().await;
-                continue;
-            }
-
-            let response = match handle_request(&line, &ctx).await {
-                Ok(resp) => {
+            let (response, delivery_guard) = match handle_request_with_delivery(&line, &ctx).await {
+                Ok((resp, guard)) => {
                     tracing::debug!(
                         "[serial-bridge] handled request id={}",
                         resp.get("id").and_then(|value| value.as_u64()).unwrap_or(0)
                     );
-                    resp
+                    (resp, guard)
                 }
                 Err(e) => {
                     tracing::warn!("[serial-bridge] error: {}", e);
-                    serde_json::json!({
-                        "id": 0,
-                        "response": {"type": "error", "code": "bridge_error", "message": e.to_string()}
-                    })
+                    (
+                        serde_json::json!({
+                            "id": 0,
+                            "response": {"type": "error", "code": "bridge_error", "message": e.to_string()}
+                        }),
+                        None,
+                    )
                 }
             };
 
@@ -132,6 +138,9 @@ pub async fn spawn_resource_bridge(
             }
             if writer.flush().await.is_err() {
                 break;
+            }
+            if let Some(mut guard) = delivery_guard {
+                guard.disarm();
             }
         }
         tracing::info!("Resource bridge closed for {}", socket_display);
@@ -869,7 +878,29 @@ fn provider_scheme_for_resource_uri(uri: &str) -> Result<String, String> {
     Ok(scheme.to_string())
 }
 
+pub(crate) async fn handle_component_resource_request_encoded(
+    line: &str,
+    ctx: BridgeContext,
+) -> Result<String> {
+    encode_with_delivery(handle_request_with_delivery(line, &Some(ctx)).await)
+}
+
+fn encode_with_delivery(
+    res: Result<(
+        serde_json::Value,
+        Option<capability_wait::CapabilityDeliveryGuard>,
+    )>,
+) -> Result<String> {
+    let (resp, guard) = res?;
+    let encoded = serde_json::to_string(&resp)?;
+    if let Some(mut guard) = guard {
+        guard.disarm();
+    }
+    Ok(encoded)
+}
+
 /// Handle a single request from a component capsule host call.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn handle_component_resource_request(
     line: &str,
     ctx: BridgeContext,
@@ -878,9 +909,27 @@ pub(crate) async fn handle_component_resource_request(
 }
 
 /// Handle a single request from the guest capsule.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde_json::Value> {
+    let (resp, guard) = handle_request_with_delivery(line, ctx).await?;
+    if let Some(mut guard) = guard {
+        guard.disarm();
+    }
+    Ok(resp)
+}
+
+async fn handle_request_with_delivery(
+    line: &str,
+    ctx: &Option<BridgeContext>,
+) -> Result<(
+    serde_json::Value,
+    Option<capability_wait::CapabilityDeliveryGuard>,
+)> {
     if line.len() > MAX_RESOURCE_FRAME_BYTES {
-        return Ok(request_too_large_envelope());
+        return Ok((request_too_large_envelope(), None));
+    }
+    if let Some(err) = capability_wait::check_request_capability_frame_size(line) {
+        return Ok((err, None));
     }
 
     let envelope: serde_json::Value =
@@ -889,6 +938,7 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
     let id = envelope["id"].as_u64().unwrap_or(0);
     let request = &envelope["request"];
     let request_type = request["type"].as_str().unwrap_or("");
+    let mut delivery_guard = None;
 
     let response = match request_type {
         "resource_invoke" => {
@@ -902,75 +952,100 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("").to_string();
+            if let Some(err) = capability_wait::validate_capability_request_bounds(
+                &serde_json::json!(id),
+                resource,
+                &reason,
+            ) {
+                return Ok((err, None));
+            }
 
             if let Some(ctx) = ctx {
                 if !is_supported_resource_scheme(resource) {
-                    return Ok(serde_json::json!({
-                        "id": id,
-                        "response": {
-                            "type": "error",
-                            "code": "unsupported_resource",
-                            "message": "capability resources must use elastos:// or localhost://",
-                        },
-                    }));
+                    return Ok((
+                        serde_json::json!({
+                            "id": id,
+                            "response": {
+                                "type": "error",
+                                "code": "unsupported_resource",
+                                "message": "capability resources must use elastos:// or localhost://",
+                            },
+                        }),
+                        None,
+                    ));
                 }
                 if is_system_only_backend_resource(resource) {
-                    return Ok(serde_json::json!({
-                        "id": id,
-                        "response": {
-                            "type": "error",
-                            "code": "system_backend_denied",
-                            "message": "system backends are not app capabilities; use elastos://content",
-                        },
-                    }));
+                    return Ok((
+                        serde_json::json!({
+                            "id": id,
+                            "response": {
+                                "type": "error",
+                                "code": "system_backend_denied",
+                                "message": "system backends are not app capabilities; use elastos://content",
+                            },
+                        }),
+                        None,
+                    ));
                 }
                 let scoped_resource =
                     match scope_current_user_alias(resource, ctx.principal_id.as_deref()) {
                         Ok(resource) => resource,
                         Err(message) => {
-                            return Ok(serde_json::json!({
-                                "id": id,
-                                "response": {
-                                    "type": "error",
-                                    "code": "principal_context_required",
-                                    "message": message,
-                                },
-                            }));
+                            return Ok((
+                                serde_json::json!({
+                                    "id": id,
+                                    "response": {
+                                        "type": "error",
+                                        "code": "principal_context_required",
+                                        "message": message,
+                                    },
+                                }),
+                                None,
+                            ));
                         }
                     };
                 let resource = scoped_resource.as_str();
                 let action = match parse_action(action_str) {
                     Some(a) => a,
                     None => {
-                        return Ok(serde_json::json!({
-                            "id": id,
-                            "response": {
-                                "type": "error",
-                                "code": "invalid_action",
-                                "message": format!("Unknown action: {}", action_str),
-                            }
-                        }));
+                        return Ok((
+                            serde_json::json!({
+                                "id": id,
+                                "response": {
+                                    "type": "error",
+                                    "code": "invalid_action",
+                                    "message": format!("Unknown action: {}", action_str),
+                                }
+                            }),
+                            None,
+                        ));
                     }
                 };
                 if let Err(message) = ensure_generic_wallet_capability(resource, action) {
-                    return Ok(serde_json::json!({
-                        "id": id,
-                        "response": {
-                            "type": "error",
-                            "code": "generic_wallet_denied",
-                            "message": message,
-                        },
-                    }));
+                    return Ok((
+                        serde_json::json!({
+                            "id": id,
+                            "response": {
+                                "type": "error",
+                                "code": "generic_wallet_denied",
+                                "message": message,
+                            },
+                        }),
+                        None,
+                    ));
                 }
                 if !manifest_allows_resource(
                     &ctx.manifest_capabilities,
                     resource,
                     ctx.principal_id.as_deref(),
                 ) {
-                    return Ok(serde_json::json!({
-                        "id": id,
-                        "response": manifest_denied_response(resource),
-                    }));
+                    return Ok((
+                        serde_json::json!({
+                            "id": id,
+                            "response": manifest_denied_response(resource),
+                        }),
+                        None,
+                    ));
                 }
                 let resource_id = elastos_runtime::capability::ResourceId::new(resource);
 
@@ -999,82 +1074,17 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                         "message": "capability request denied (too many pending)",
                     })
                 } else {
-                    // Poll for the shell's decision (AutoGrantEngine or manual).
-                    // The shell polls /api/capability/pending and grants/denies.
-                    let mut granted_token = None;
-                    for _ in 0..CAPABILITY_APPROVAL_MAX_POLLS {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            CAPABILITY_APPROVAL_POLL_MS,
-                        ))
-                        .await;
-                        if let Some(req) = ctx.pending_store.get_request(&request_id).await {
-                            match &req.status {
-                                elastos_runtime::capability::pending::RequestStatus::Granted {
-                                    token,
-                                    ..
-                                } => {
-                                    granted_token = Some(token.clone());
-                                    break;
-                                }
-                                elastos_runtime::capability::pending::RequestStatus::Denied {
-                                    reason,
-                                } => {
-                                    tracing::info!(
-                                        "bridge: denied {} {} for capsule '{}': {}",
-                                        action,
-                                        resource,
-                                        ctx.capsule_id,
-                                        reason,
-                                    );
-                                    return Ok(serde_json::json!({
-                                        "id": id,
-                                        "response": {
-                                            "type": "error",
-                                            "code": "denied",
-                                            "message": reason,
-                                        },
-                                    }));
-                                }
-                                elastos_runtime::capability::pending::RequestStatus::Expired => {
-                                    return Ok(serde_json::json!({
-                                        "id": id,
-                                        "response": {
-                                            "type": "error",
-                                            "code": "expired",
-                                            "message": "capability request expired",
-                                        },
-                                    }));
-                                }
-                                _ => {} // still pending
-                            }
-                        }
-                    }
-
-                    if let Some(token) = granted_token {
-                        let token_b64 = encode_bridge_capability_token(&token);
-                        tracing::info!(
-                            "bridge: shell granted {} {} to capsule '{}'",
-                            action,
-                            resource,
-                            ctx.capsule_id,
-                        );
-                        serde_json::json!({
-                            "type": "capability_token",
-                            "token": token_b64,
-                        })
-                    } else {
-                        tracing::warn!(
-                            "bridge: capability request timed out {} {} for capsule '{}'",
-                            action,
-                            resource,
-                            ctx.capsule_id,
-                        );
-                        serde_json::json!({
-                            "type": "error",
-                            "code": "timeout",
-                            "message": "capability request not approved within 30s",
-                        })
-                    }
+                    let (resp, guard) = capability_wait::await_local_capability_token(
+                        Arc::clone(&ctx.pending_store),
+                        Arc::clone(&ctx.capability_manager),
+                        &ctx.capsule_id,
+                        &request_id,
+                        action,
+                        resource,
+                    )
+                    .await;
+                    delivery_guard = guard;
+                    resp
                 }
             } else {
                 // Infrastructure trust domain: this capsule was launched without
@@ -1115,13 +1125,16 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
         }),
     };
 
-    Ok(serde_json::json!({
-        "id": id,
-        "response": response,
-    }))
+    Ok((
+        serde_json::json!({
+            "id": id,
+            "response": response,
+        }),
+        delivery_guard,
+    ))
 }
 
-fn encode_bridge_capability_token(
+pub(super) fn encode_bridge_capability_token(
     token: &elastos_runtime::capability::token::CapabilityToken,
 ) -> String {
     token.to_base64().unwrap_or_default()
@@ -1156,8 +1169,62 @@ pub async fn handle_remote_request_with_audit_dir(
     principal_id: Option<&str>,
     audit_data_dir: Option<&Path>,
 ) -> Result<serde_json::Value> {
+    let (resp, guard) = handle_remote_request_with_audit_dir_delivery(
+        line,
+        api_url,
+        client_token,
+        capsule_id,
+        manifest_capabilities,
+        principal_id,
+        audit_data_dir,
+    )
+    .await?;
+    if let Some(mut guard) = guard {
+        guard.disarm();
+    }
+    Ok(resp)
+}
+
+pub async fn handle_remote_request_encoded_with_audit_dir(
+    line: &str,
+    api_url: &str,
+    client_token: &str,
+    capsule_id: &str,
+    manifest_capabilities: &[String],
+    principal_id: Option<&str>,
+    audit_data_dir: Option<&Path>,
+) -> Result<String> {
+    encode_with_delivery(
+        handle_remote_request_with_audit_dir_delivery(
+            line,
+            api_url,
+            client_token,
+            capsule_id,
+            manifest_capabilities,
+            principal_id,
+            audit_data_dir,
+        )
+        .await,
+    )
+}
+
+async fn handle_remote_request_with_audit_dir_delivery(
+    line: &str,
+    api_url: &str,
+    client_token: &str,
+    capsule_id: &str,
+    manifest_capabilities: &[String],
+    principal_id: Option<&str>,
+    audit_data_dir: Option<&Path>,
+) -> Result<(
+    serde_json::Value,
+    Option<capability_wait::CapabilityDeliveryGuard>,
+)> {
     if line.len() > MAX_RESOURCE_FRAME_BYTES {
-        return Ok(request_too_large_envelope());
+        return Ok((request_too_large_envelope(), None));
+    }
+    if let Some(err) = capability_wait::check_request_capability_frame_size(line) {
+        return Ok((err, None));
     }
 
     let api_base = LoopbackHttpBaseUrl::parse(api_url).map_err(|e| {
@@ -1175,68 +1242,51 @@ pub async fn handle_remote_request_with_audit_dir(
     let request_type = request["type"].as_str().unwrap_or("");
     let client = reqwest::Client::new();
 
+    let wrap =
+        |resp: serde_json::Value| Ok((serde_json::json!({"id": id, "response": resp}), None));
+
     let response = match request_type {
         "resource_invoke" => {
             if request["uri"]
                 .as_str()
                 .is_some_and(|uri| provider_scheme_for_resource_uri(uri).as_deref() == Ok("object"))
             {
-                return Ok(serde_json::json!({
-                    "id": id,
-                    "response": resource_error_response(
-                        "principal_context_required",
-                        "principal-root storage requires an in-runtime protected storage bridge",
-                    ),
-                }));
+                return wrap(resource_error_response(
+                    "principal_context_required",
+                    "principal-root storage requires an in-runtime protected storage bridge",
+                ));
             }
             let dispatch = match resource_invoke_dispatch(request, principal_id) {
                 Ok(dispatch) => dispatch,
                 Err(err) => {
-                    return Ok(serde_json::json!({
-                        "id": id,
-                        "response": {
-                            "type": "error",
-                            "code": err.code,
-                            "message": err.message,
-                        }
+                    return wrap(serde_json::json!({
+                        "type": "error",
+                        "code": err.code,
+                        "message": err.message,
                     }));
                 }
             };
             let cap_token = request["token"].as_str().unwrap_or("");
             if !manifest_allows_resource(manifest_capabilities, &dispatch.resource, principal_id) {
-                return Ok(serde_json::json!({
-                    "id": id,
-                    "response": manifest_denied_response(&dispatch.resource),
-                }));
+                return wrap(manifest_denied_response(&dispatch.resource));
             }
             if cap_token.is_empty() {
-                return Ok(serde_json::json!({
-                    "id": id,
-                    "response": resource_error_response(
-                        "missing_token",
-                        "resource_invoke requires a capability token",
-                    ),
-                }));
+                return wrap(resource_error_response(
+                    "missing_token",
+                    "resource_invoke requires a capability token",
+                ));
             }
-
             if principal_root_read_write_uri(&dispatch.operation, &dispatch.request).is_some() {
-                return Ok(serde_json::json!({
-                    "id": id,
-                    "response": resource_error_response(
-                        "principal_context_required",
-                        "principal-root storage requires an in-runtime protected storage bridge",
-                    ),
-                }));
+                return wrap(resource_error_response(
+                    "principal_context_required",
+                    "principal-root storage requires an in-runtime protected storage bridge",
+                ));
             }
-
             if dispatch.scheme == "model" && dispatch.operation != "offers_list" {
-                return Ok(serde_json::json!({
-                    "id": id,
-                    "response": resource_error_response(
-                        "principal_context_required",
-                        "model runs require the in-runtime Bus bridge, which binds them to a principal",
-                    ),
-                }));
+                return wrap(resource_error_response(
+                    "principal_context_required",
+                    "model runs require the in-runtime Bus bridge, which binds them to a principal",
+                ));
             }
 
             let audit_id = format!(
@@ -1327,18 +1377,28 @@ pub async fn handle_remote_request_with_audit_dir(
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
+            if let Some(err) = capability_wait::validate_capability_request_bounds(
+                &serde_json::json!(id),
+                resource,
+                reason,
+            ) {
+                return Ok((err, None));
+            }
 
             let scoped_resource = match scope_current_user_alias(resource, principal_id) {
                 Ok(resource) => resource,
                 Err(message) => {
-                    return Ok(serde_json::json!({
-                        "id": id,
-                        "response": {
-                            "type": "error",
-                            "code": "principal_context_required",
-                            "message": message,
-                        }
-                    }));
+                    return Ok((
+                        serde_json::json!({
+                            "id": id,
+                            "response": {
+                                "type": "error",
+                                "code": "principal_context_required",
+                                "message": message,
+                            }
+                        }),
+                        None,
+                    ));
                 }
             };
             let resource = scoped_resource.as_str();
@@ -1346,98 +1406,43 @@ pub async fn handle_remote_request_with_audit_dir(
                 let action = match parse_action(action_str) {
                     Some(action) => action,
                     None => {
-                        return Ok(bridge_error_envelope(
-                            id,
-                            "invalid_action",
-                            &format!("Unknown action: {action_str}"),
+                        return Ok((
+                            bridge_error_envelope(
+                                id,
+                                "invalid_action",
+                                &format!("Unknown action: {action_str}"),
+                            ),
+                            None,
                         ));
                     }
                 };
                 if let Err(message) = ensure_generic_wallet_capability(resource, action) {
-                    return Ok(bridge_error_envelope(id, "generic_wallet_denied", &message));
+                    return Ok((
+                        bridge_error_envelope(id, "generic_wallet_denied", &message),
+                        None,
+                    ));
                 }
             }
             if !manifest_allows_resource(manifest_capabilities, resource, principal_id) {
-                return Ok(serde_json::json!({
-                    "id": id,
-                    "response": manifest_denied_response(resource),
-                }));
+                return Ok((
+                    serde_json::json!({
+                        "id": id,
+                        "response": manifest_denied_response(resource),
+                    }),
+                    None,
+                ));
             }
 
-            let resp = client
-                .post(api_base.join("/api/capability/request")?)
-                .header("Authorization", format!("Bearer {}", client_token))
-                .json(&serde_json::json!({
-                    "resource": resource,
-                    "action": action_str,
-                    "reason": reason,
-                }))
-                .send()
-                .await?;
-            let body: serde_json::Value = resp.json().await?;
-
-            if let Some(token) = body.get("token").and_then(|t| t.as_str()) {
-                serde_json::json!({
-                    "type": "capability_token",
-                    "token": token,
-                })
-            } else {
-                match body.get("status").and_then(|s| s.as_str()) {
-                    Some("denied") | Some("auto_denied") | Some("expired") => {
-                        return Ok(serde_json::json!({
-                            "id": id,
-                            "response": {
-                                "type": "error",
-                                "code": body.get("status").and_then(|s| s.as_str()).unwrap_or("denied"),
-                                "message": body.get("reason").and_then(|r| r.as_str()).unwrap_or("capability request denied"),
-                            }
-                        }));
-                    }
-                    _ => {}
-                }
-                let request_id = body
-                    .get("request_id")
-                    .and_then(|r| r.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("capability response missing request_id"))?;
-
-                let mut token = None;
-                for _ in 0..CAPABILITY_APPROVAL_MAX_POLLS {
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        CAPABILITY_APPROVAL_POLL_MS,
-                    ))
-                    .await;
-                    let resp = client
-                        .get(api_base.join(&format!("/api/capability/request/{}", request_id))?)
-                        .header("Authorization", format!("Bearer {}", client_token))
-                        .send()
-                        .await?;
-                    let status: serde_json::Value = resp.json().await?;
-                    if let Some(granted) = status.get("token").and_then(|t| t.as_str()) {
-                        token = Some(granted.to_string());
-                        break;
-                    }
-                    match status.get("status").and_then(|s| s.as_str()) {
-                        Some("denied") | Some("expired") => {
-                            return Ok(serde_json::json!({
-                                "id": id,
-                                "response": {
-                                    "type": "error",
-                                    "code": status.get("status").and_then(|s| s.as_str()).unwrap_or("error"),
-                                    "message": status.get("reason").and_then(|r| r.as_str()).unwrap_or("capability request failed"),
-                                }
-                            }));
-                        }
-                        _ => {}
-                    }
-                }
-
-                let token = token
-                    .ok_or_else(|| anyhow::anyhow!("capability request still pending after 30s"))?;
-                serde_json::json!({
-                    "type": "capability_token",
-                    "token": token,
-                })
-            }
+            return capability_wait::dispatch_remote_capability_request(
+                id,
+                &client,
+                &api_base,
+                client_token,
+                resource,
+                action_str,
+                reason,
+            )
+            .await;
         }
         "ping" => serde_json::json!({"type": "pong"}),
         "get_runtime_info" => serde_json::json!({
@@ -1458,10 +1463,13 @@ pub async fn handle_remote_request_with_audit_dir(
         }),
     };
 
-    Ok(serde_json::json!({
-        "id": id,
-        "response": response,
-    }))
+    Ok((
+        serde_json::json!({
+            "id": id,
+            "response": response,
+        }),
+        None,
+    ))
 }
 
 struct ComponentInvokeAudit<'a> {
@@ -3473,5 +3481,337 @@ mod tests {
             0,
             "a model run body was posted"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bridge_timeout_cancels_pending_request() {
+        let mut ctx = bridge_context();
+        ctx.manifest_capabilities = vec!["elastos://content/*".to_string()];
+        let pending_store = ctx.pending_store.clone();
+        let line = serde_json::json!({
+            "id": 98,
+            "request": {
+                "type": "request_capability",
+                "resource": "elastos://content/publish",
+                "action": "write",
+                "reason": "timeout test"
+            }
+        });
+
+        let response = handle_request(&line.to_string(), &Some(ctx)).await.unwrap();
+        assert_eq!(response["response"]["code"], "timeout");
+        assert!(
+            pending_store.list_pending().await.is_empty(),
+            "30s timeout must cancel the orphaned Pending request"
+        );
+        assert_eq!(pending_store.pending_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn bridge_cancelled_request_cancels_pending_request() {
+        let mut ctx = bridge_context();
+        ctx.manifest_capabilities = vec!["elastos://content/*".to_string()];
+        let pending_store = ctx.pending_store.clone();
+        let line = serde_json::json!({
+            "id": 99,
+            "request": {
+                "type": "request_capability",
+                "resource": "elastos://content/publish",
+                "action": "write",
+                "reason": "cancel test"
+            }
+        })
+        .to_string();
+
+        let ctx = Some(ctx);
+        let mut fut = Box::pin(handle_request(&line, &ctx));
+        tokio::select! {
+            _ = &mut fut => panic!("expected request_capability to wait for approval"),
+            _ = async {
+                loop {
+                    if !pending_store.list_pending().await.is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        let pending_id = pending_store.list_pending().await[0].id.to_string();
+        drop(fut);
+
+        assert!(
+            pending_store.list_pending().await.is_empty(),
+            "dropping/cancelling bridge request must cancel pending request"
+        );
+        let req = pending_store.get_request(&pending_id).await.unwrap();
+        assert!(!req.is_pending());
+    }
+
+    #[tokio::test]
+    async fn remote_bridge_cancel_dispatches_delete_on_abort_and_poll_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (delete_tx, delete_rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let mut delete_tx = Some(delete_tx);
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let line = req.lines().next().unwrap_or("");
+                if line.starts_with("POST /api/capability/request ") {
+                    let body = r#"{"status":"pending","request_id":"req-remote-1"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if line.starts_with("GET /api/capability/request/req-remote-1 ") {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno")
+                        .await;
+                } else if line.starts_with("DELETE /api/capability/request/req-remote-1 ") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    if let Some(tx) = delete_tx.take() {
+                        let _ = tx.send(line.to_string());
+                        break;
+                    }
+                }
+            }
+        });
+
+        let base = LoopbackHttpBaseUrl::parse(&format!("http://{}", addr)).unwrap();
+        let client = reqwest::Client::new();
+        let res = super::capability_wait::await_remote_capability_token(
+            &serde_json::json!(7),
+            &client,
+            &base,
+            "token-abc",
+            "req-remote-1",
+            None,
+        )
+        .await;
+        // Poll got invalid non-JSON ("no"), returning Err while Drop guard cancels req-remote-1.
+        assert!(res.is_err());
+
+        let deleted_line = tokio::time::timeout(std::time::Duration::from_secs(2), delete_rx)
+            .await
+            .expect("Drop guard must dispatch DELETE on poll error/cancellation")
+            .unwrap();
+        assert!(deleted_line.starts_with("DELETE /api/capability/request/req-remote-1 "));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dropped_delivery_guard_revokes_undelivered_local_grant_and_aborted_post_cancels_remote(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Local bridge: dropping the returned CapabilityDeliveryGuard before disarming
+        //    (e.g., if UnixStream write/flush fails) revokes the granted token.
+        let mut bridge_ctx = bridge_context();
+        bridge_ctx.manifest_capabilities = vec!["elastos://did/*".to_string()];
+        let cap_mgr = Arc::clone(&bridge_ctx.capability_manager);
+        let pending_store = Arc::clone(&bridge_ctx.pending_store);
+        let ctx = Some(bridge_ctx);
+
+        let req_line = r#"{"id":9,"request":{"type":"request_capability","resource":"elastos://did/1","action":"read","reason":"delivery guard test"}}"#;
+        let bridge_fut = tokio::spawn({
+            let line = req_line.to_string();
+            async move { handle_request_with_delivery(&line, &ctx).await }
+        });
+
+        let req_id = loop {
+            let pending = pending_store.list_pending().await;
+            if let Some(first) = pending.into_iter().next() {
+                break first.id.0;
+            }
+            tokio::task::yield_now().await;
+        };
+        let token = cap_mgr.grant(
+            "test-capsule",
+            elastos_runtime::capability::ResourceId::new("elastos://did/1"),
+            elastos_runtime::capability::Action::Read,
+            elastos_runtime::capability::TokenConstraints::default(),
+            None,
+        );
+        let token_copy = token.clone();
+        pending_store
+            .grant_request(
+                &req_id,
+                token,
+                elastos_runtime::capability::GrantDuration::Session,
+            )
+            .await
+            .unwrap();
+
+        let (resp, guard) = bridge_fut.await.unwrap().unwrap();
+        assert_eq!(resp["response"]["type"], "capability_token");
+        // Drop the guard WITHOUT calling disarm(), simulating socket write_all failure.
+        drop(guard);
+        for _ in 0..50 {
+            if cap_mgr.is_token_inactive(&token_copy).await
+                && !pending_store
+                    .get_request(&req_id)
+                    .await
+                    .unwrap()
+                    .is_granted()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!pending_store
+            .get_request(&req_id)
+            .await
+            .unwrap()
+            .is_granted());
+        assert!(cap_mgr.is_token_inactive(&token_copy).await);
+
+        // 2. Remote bridge: cancelling POST mid-response triggers DELETE /api/capability/request/:id.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (post_seen_tx, post_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (delete_tx, delete_rx) = tokio::sync::oneshot::channel::<String>();
+        let post_seen_tx = Arc::new(std::sync::Mutex::new(Some(post_seen_tx)));
+        let delete_tx = Arc::new(std::sync::Mutex::new(Some(delete_tx)));
+        let server = tokio::spawn({
+            let post_seen_tx = Arc::clone(&post_seen_tx);
+            let delete_tx = Arc::clone(&delete_tx);
+            async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let post_seen_tx = Arc::clone(&post_seen_tx);
+                    let delete_tx = Arc::clone(&delete_tx);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let line = req.lines().next().unwrap_or("");
+                        if line.starts_with("POST /api/capability/request ") {
+                            let body = r#"{"status":"pending","request_id":"req-post-abort"}"#;
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes()).await;
+                            if let Some(tx) = post_seen_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                            let _ = sock.write_all(body.as_bytes()).await;
+                        } else if line.starts_with("DELETE /api/capability/request/req-post-abort ")
+                        {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                )
+                                .await;
+                            if let Some(tx) = delete_tx.lock().unwrap().take() {
+                                let _ = tx.send(line.to_string());
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        let base = LoopbackHttpBaseUrl::parse(&format!("http://{}", addr)).unwrap();
+        let client = reqwest::Client::new();
+        let post_task = tokio::spawn({
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                super::capability_wait::send_remote_capability_request(
+                    &client,
+                    &base,
+                    "token-abc",
+                    "elastos://did/1",
+                    "read",
+                    "post abort test",
+                )
+                .await
+            }
+        });
+        post_seen_rx.await.unwrap();
+        post_task.abort();
+        let _ = post_task.await;
+
+        let deleted_line = tokio::time::timeout(std::time::Duration::from_secs(2), delete_rx)
+            .await
+            .expect("aborted POST must dispatch DELETE once response yields request_id")
+            .unwrap();
+        assert!(deleted_line.starts_with("DELETE /api/capability/request/req-post-abort "));
+        server.abort();
+
+        // 3. Remote bridge: truncated POST body with `x-elastos-capability-request-id` header
+        //    still dispatches DELETE /api/capability/request/:id on body parse failure.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let (delete2_tx, delete2_rx) = tokio::sync::oneshot::channel::<String>();
+        let delete2_tx = Arc::new(std::sync::Mutex::new(Some(delete2_tx)));
+        let server2 = tokio::spawn({
+            let delete2_tx = Arc::clone(&delete2_tx);
+            async move {
+                loop {
+                    let Ok((mut sock, _)) = listener2.accept().await else {
+                        break;
+                    };
+                    let delete2_tx = Arc::clone(&delete2_tx);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let line = req.lines().next().unwrap_or("");
+                        if line.starts_with("POST /api/capability/request ") {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nx-elastos-capability-request-id: req-header-cancel\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"truncated",
+                                )
+                                .await;
+                        } else if line
+                            .starts_with("DELETE /api/capability/request/req-header-cancel ")
+                        {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                )
+                                .await;
+                            if let Some(tx) = delete2_tx.lock().unwrap().take() {
+                                let _ = tx.send(line.to_string());
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        let base2 = LoopbackHttpBaseUrl::parse(&format!("http://{}", addr2)).unwrap();
+        let post_err = super::capability_wait::send_remote_capability_request(
+            &client,
+            &base2,
+            "token-abc",
+            "elastos://did/1",
+            "read",
+            "truncated body cancel test",
+        )
+        .await;
+        assert!(post_err.is_err());
+        let deleted2 = tokio::time::timeout(std::time::Duration::from_secs(2), delete2_rx)
+            .await
+            .expect("truncated POST body with header ID must dispatch DELETE")
+            .unwrap();
+        assert!(deleted2.starts_with("DELETE /api/capability/request/req-header-cancel "));
+        server2.abort();
     }
 }

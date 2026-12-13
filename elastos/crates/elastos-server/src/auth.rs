@@ -4731,7 +4731,10 @@ where
             .collect::<std::collections::BTreeSet<_>>();
         ensure_audit_chain_state(data_dir, &mut state)?;
         let value = mutation(&mut state)?;
-        if let Err(error) = save_auth_state(data_dir, &state, Some(&baseline)) {
+        #[cfg(unix)]
+        let _egress_revocation_guard =
+            crate::api::hosted_egress_admission::begin_hosted_revocation_write(data_dir);
+        if let Err(error) = save_auth_state_inner(data_dir, &state, Some(&baseline)) {
             let Some(probe) = commit_probe.as_ref() else {
                 return Err(error);
             };
@@ -4771,6 +4774,8 @@ where
             }
         }
         durable_commit = commit_probe.is_some();
+        #[cfg(unix)]
+        crate::api::hosted_egress_admission::bump_hosted_revocation_epoch(data_dir);
         if wallet_signin::observe_auth_commit(
             data_dir,
             &state,
@@ -5209,6 +5214,17 @@ pub fn verify_auth_audit_chain_ready(data_dir: &Path) -> anyhow::Result<()> {
 }
 
 pub(crate) fn save_auth_state(
+    data_dir: &Path,
+    state: &AuthState,
+    baseline: Option<&AuditBaseline>,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let _egress_revocation_guard =
+        crate::api::hosted_egress_admission::begin_hosted_revocation_write(data_dir);
+    save_auth_state_inner(data_dir, state, baseline)
+}
+
+fn save_auth_state_inner(
     data_dir: &Path,
     state: &AuthState,
     baseline: Option<&AuditBaseline>,
