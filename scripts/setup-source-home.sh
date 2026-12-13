@@ -12,11 +12,14 @@ Usage:
 Builds and installs source-based runtime providers into the Home data directory
 resolved from HOME/XDG_DATA_HOME.
 
-Configure tool paths with:
+Before setup, set SETUP_SOURCE_HOME_MEDIA_TOOLS_DIR to the reviewed directory
+that contains ffmpeg and ffprobe. Only the owner may access the directory
+and both executables.
+
+Tool paths and setup options:
   ELASTOS_CARGO_BIN
-  ELASTOS_NODE_BIN
+  ELASTOS_NODE_BIN (absolute path to Node if Home has no managed Node executable)
   ELASTOS_DEBUGFS_BIN
-  SETUP_SOURCE_HOME_MEDIA_TOOLS_DIR (owner-only directory containing ffmpeg and ffprobe)
   SETUP_SOURCE_HOME_RUNTIME_BIN (optional receipt-bound Runtime executable)
   SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN (optional receipt-bound ipfs-provider executable)
   ELASTOS_COLLABORATION_STARTUP_MODE (configured|isolated)
