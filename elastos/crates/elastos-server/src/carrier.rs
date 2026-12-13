@@ -2595,23 +2595,33 @@ pub(crate) async fn admit_carrier_peer_content_fetch(
     if let Some(grant) = request.get("mint_replica") {
         let peer =
             public_key_to_did(source).map_err(|_| carrier_peer_refusal("invalid mint member"))?;
-        return if request
+        let nonce = grant.pointer("/payload/nonce").and_then(|v| v.as_str());
+        let path_ok = request
             .get("path")
             .and_then(|v| v.as_str())
-            .is_some_and(|path| !path.is_empty() && validate_carrier_content_path(path).is_ok())
-            && grant
-                .pointer("/payload/nonce")
-                .and_then(|v| v.as_str())
+            .is_some_and(|path| !path.is_empty() && validate_carrier_content_path(path).is_ok());
+        if path_ok
+            && nonce
                 .and_then(|id| mint_replica::active_grant(data_dir, cid, &peer, id))
                 .as_ref()
                 == Some(grant)
         {
-            Ok(())
-        } else {
-            Err(carrier_peer_refusal(
-                "this Home is not offering this mint copy",
-            ))
+            return Ok(());
+        }
+        let reason = match nonce {
+            _ if !path_ok => "invalid_path",
+            None => "grant_without_nonce",
+            Some(id) => mint_replica::refusal_reason(data_dir, cid, &peer, id, grant),
         };
+        debug!(
+            reason,
+            cid,
+            peer = %peer,
+            "carrier: refused a member's read of a mint copy"
+        );
+        return Err(carrier_peer_refusal(
+            "this Home is not offering this mint copy",
+        ));
     }
     let audience = validate_content_cid(cid)
         .ok()
@@ -2682,17 +2692,25 @@ async fn admit_member_copy_read(
     cid: &str,
     count_read: bool,
 ) -> std::result::Result<(), serde_json::Value> {
-    let not_shared = || carrier_peer_refusal("this Home does not share this content");
+    let not_shared = |reason: &'static str| {
+        debug!(
+            reason,
+            cid,
+            peer = %public_key_to_did(source).unwrap_or_default(),
+            "carrier: refused a peer's read of content this Home does not share"
+        );
+        carrier_peer_refusal("this Home does not share this content")
+    };
     if validate_content_cid(cid).is_err() {
-        return Err(not_shared());
+        return Err(not_shared("invalid_cid"));
     }
     let copies = crate::custody_consent::served_member_copies(data_dir, cid);
     if copies.is_empty() {
-        return Err(not_shared());
+        return Err(not_shared("not_published_or_kept_here"));
     }
     match local_cid_pinned(registry, cid).await {
         Some(true) => {}
-        Some(false) => return Err(not_shared()),
+        Some(false) => return Err(not_shared("copy_not_pinned")),
         // STAB-43 (J4-F6): a pin state that cannot be read now decides
         // nothing; the reader may ask again (not a final refusal).
         None => {
@@ -2704,7 +2722,7 @@ async fn admit_member_copy_read(
         }
     }
     if count_read {
-        let peer = public_key_to_did(source).map_err(|_| not_shared())?;
+        let peer = public_key_to_did(source).map_err(|_| not_shared("invalid_peer"))?;
         let now = now_secs();
         // STAB-12 (J4-F4, A2-F6; D7): the copy's own pool reads it without
         // a limit: its owner and its current members, which serve pool
@@ -2758,9 +2776,21 @@ pub(crate) enum MemberCopyOutcome {
 /// One object staged from the owner: its charged folder, manifest and bytes.
 struct StagedMemberCopy {
     staging: crate::custody_consent::MemberCopyStaging,
-    manifest: crate::content::ContentObjectManifest,
+    /// The object's manifest; `None` for a plain IPFS file (a cover).
+    manifest: Option<crate::content::ContentObjectManifest>,
     bytes: u64,
 }
+
+/// What one member copy is: an object folder with its manifest, or a plain
+/// IPFS file, which is what Creator publishes a cover as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberCopyShape {
+    Object,
+    PlainFile,
+}
+
+/// The staged file of a plain-file copy, inside its staging folder.
+const MEMBER_COPY_PLAIN_FILE: &str = "file";
 
 /// Who asked for a listing's copies, and what its listing names, so each
 /// copy's commit can ask again which served pool they are for (MC-F2).
@@ -2883,8 +2913,11 @@ async fn keep_listing_copies(
                 <= crate::protected_content_runtime::MAX_RUNTIME_REMOTE_PORTABLE_LISTING_BYTES
         })
         .and_then(|bytes| {
-            crate::protected_content_runtime::protected_listing_package(&listing.manifest, &bytes)
-                .ok()
+            crate::protected_content_runtime::protected_listing_package(
+                listing.manifest.as_ref()?,
+                &bytes,
+            )
+            .ok()
         });
     let Some((package, listing_pool)) = package else {
         return Ok(MemberCopyOutcome::NotKept(
@@ -2922,7 +2955,17 @@ async fn keep_listing_copies(
         if artifact == cid {
             continue;
         }
-        if !keep_member_copy(registry, data_dir, &ask, &pool, &artifact, None).await? {
+        if !keep_member_copy(
+            registry,
+            data_dir,
+            &ask,
+            &pool,
+            &artifact,
+            MemberCopyShape::Object,
+            None,
+        )
+        .await?
+        {
             return Ok(MemberCopyOutcome::Failed(
                 "the requester did not serve the copy",
             ));
@@ -2932,7 +2975,17 @@ async fn keep_listing_copies(
     // cover-only artifact of the set, kept and served with the folder.
     match member_copy_cover(registry, &package.metadata_cid).await {
         Ok(Some(cover)) => {
-            if !keep_member_copy(registry, data_dir, &ask, &pool, &cover, None).await? {
+            if !keep_member_copy(
+                registry,
+                data_dir,
+                &ask,
+                &pool,
+                &cover,
+                MemberCopyShape::PlainFile,
+                None,
+            )
+            .await?
+            {
                 return Ok(MemberCopyOutcome::Failed(
                     "the requester did not serve the cover",
                 ));
@@ -2942,7 +2995,17 @@ async fn keep_listing_copies(
         Ok(None) => {}
         Err(reason) => return Ok(MemberCopyOutcome::Failed(reason)),
     }
-    if !keep_member_copy(registry, data_dir, &ask, &pool, cid, Some(listing)).await? {
+    if !keep_member_copy(
+        registry,
+        data_dir,
+        &ask,
+        &pool,
+        cid,
+        MemberCopyShape::Object,
+        Some(listing),
+    )
+    .await?
+    {
         return Ok(MemberCopyOutcome::Failed("the listing could not be kept"));
     }
     if let Err(error) = mint_replica::handoff::note_listing(data_dir, &package, cid).await {
@@ -3127,8 +3190,19 @@ async fn keep_member_copy(
     ask: &MemberCopyAsk,
     pool: &str,
     cid: &str,
+    shape: MemberCopyShape,
     staged: Option<StagedMemberCopy>,
 ) -> std::result::Result<bool, serde_json::Value> {
+    let stage = || async move {
+        match shape {
+            MemberCopyShape::Object => {
+                stage_member_copy(registry, data_dir, &ask.requester, cid, false, None).await
+            }
+            MemberCopyShape::PlainFile => {
+                stage_member_plain_file(registry, data_dir, &ask.requester, cid).await
+            }
+        }
+    };
     let pinned = local_cid_pinned(registry, cid).await == Some(true);
     if pinned && crate::custody_consent::member_copy_kept_for(data_dir, cid, pool) {
         return Ok(true);
@@ -3142,7 +3216,7 @@ async fn keep_member_copy(
         .map(|kept| kept.bytes);
     let mut staged = staged;
     if staged.is_none() && !(pinned && known.is_some()) {
-        staged = stage_member_copy(registry, data_dir, &ask.requester, cid, false, None).await?;
+        staged = stage().await?;
         if staged.is_none() {
             return Ok(false);
         }
@@ -3157,7 +3231,7 @@ async fn keep_member_copy(
         if commit_member_copy(registry, data_dir, ask, pool, cid, bytes, staged.take()).await? {
             return Ok(true);
         }
-        staged = stage_member_copy(registry, data_dir, &ask.requester, cid, false, None).await?;
+        staged = stage().await?;
         if staged.is_none() {
             return Ok(false);
         }
@@ -3311,9 +3385,101 @@ async fn stage_member_copy(
     }
     Ok(Some(StagedMemberCopy {
         staging,
-        manifest,
+        manifest: Some(manifest),
         bytes,
     }))
+}
+
+/// B-1: reads the plain IPFS file `cid` whole from `owner`, as any reader's
+/// read, into a staging folder charged to the host storage account. Only a
+/// cover's size is taken; its CID is checked when it is imported. `None`
+/// when the owner did not serve it within that bound.
+async fn stage_member_plain_file(
+    registry: &ProviderRegistry,
+    data_dir: &Path,
+    owner: &str,
+    cid: &str,
+) -> std::result::Result<Option<StagedMemberCopy>, serde_json::Value> {
+    let bytes = match fetch_content_via_carrier_provider_invocation(
+        registry, owner, "", cid, "", None, None,
+    )
+    .await
+    {
+        Ok((bytes, _)) => bytes,
+        Err(error) => {
+            warn!(error = %format!("{error:#}"), "carrier: a pool owner did not serve a copy's file");
+            return Ok(None);
+        }
+    };
+    if bytes.is_empty() || bytes.len() > crate::library::RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES {
+        warn!(
+            cid,
+            bytes = bytes.len(),
+            "carrier: a pool owner's plain file is not a cover's size; nothing was kept"
+        );
+        return Ok(None);
+    }
+    let size = bytes.len() as u64;
+    crate::custody_consent::prelisting_gc::reclaim_expired_prelisting_copies_if_needed(
+        data_dir,
+        registry,
+        now_secs(),
+    )
+    .await;
+    let staging = match crate::custody_consent::MemberCopyStaging::reserve(data_dir, size, || {
+        member_copy_held(data_dir, cid)
+    })
+    .await
+    {
+        Ok(staging) => staging,
+        Err(Some(refusal)) => return Err(member_copy_storage_refusal(&refusal)),
+        Err(None) => return Ok(None),
+    };
+    if std::fs::write(staging.path().join(MEMBER_COPY_PLAIN_FILE), &bytes).is_err() {
+        return Ok(None);
+    }
+    debug!(
+        cid,
+        bytes = size,
+        "carrier: staged a pool owner's plain file"
+    );
+    Ok(Some(StagedMemberCopy {
+        staging,
+        manifest: None,
+        bytes: size,
+    }))
+}
+
+/// Imports a staged copy without pinning it and answers the CID it imported
+/// as: an object folder by its manifest, a plain file by Kubo's add of its
+/// bytes, the way Creator published it. The caller compares that CID with
+/// the one asked for and keeps nothing when they differ.
+async fn import_staged_member_copy(
+    registry: &ProviderRegistry,
+    staged: &StagedMemberCopy,
+) -> std::result::Result<Option<String>, ProviderError> {
+    if staged.manifest.is_some() {
+        return crate::content::import_complete_local_object(registry, staged.staging.path()).await;
+    }
+    let bytes = std::fs::read(staged.staging.path().join(MEMBER_COPY_PLAIN_FILE))
+        .map_err(|_| ProviderError::Provider("the staged file is not readable".into()))?;
+    let answer = registry
+        .send_raw(
+            "ipfs",
+            &serde_json::json!({
+                "op": "add_bytes",
+                "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                "filename": "cover",
+                "pin": false,
+            }),
+        )
+        .await?;
+    if answer.get("status").and_then(|value| value.as_str()) != Some("ok") {
+        return Err(ProviderError::Provider(
+            "the staged file was not imported".into(),
+        ));
+    }
+    Ok(answer["data"]["cid"].as_str().map(str::to_string))
 }
 
 /// A copy this member already keeps, for any pool, costs nothing again.
@@ -3393,7 +3559,7 @@ async fn commit_member_copy(
                 let Some(staged) = staged.as_ref() else {
                     return Ok(serde_json::json!({"status":"error","code":"needs_bytes"}));
                 };
-                let computed = crate::content::import_complete_local_object(&registry, staged.staging.path()).await?;
+                let computed = import_staged_member_copy(&registry, staged).await?;
                 if computed.as_deref() != Some(cid.as_str()) {
                     return Ok(serde_json::json!({"status":"error","code":"cid_mismatch"}));
                 }
@@ -3403,7 +3569,7 @@ async fn commit_member_copy(
                 .map_err(|error| ProviderError::Provider(format!("{error:#}")))?;
             let kept = async {
                 if let (false, Some(staged)) = (present, staged) {
-                    match crate::content::import_complete_local_object(&registry, staged.staging.path()).await? {
+                    match import_staged_member_copy(&registry, &staged).await? {
                         Some(imported) if imported == cid => {}
                         Some(_) => return Ok(Some(serde_json::json!({ "status": "error", "code": "cid_mismatch" }))),
                         None => return Err(ProviderError::Provider("the staged copy is not complete".into())),

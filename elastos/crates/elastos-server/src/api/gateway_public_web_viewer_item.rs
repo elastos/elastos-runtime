@@ -145,7 +145,7 @@ pub(crate) fn resolve_local_mint(
         .map(|entry| entry.mint_id.to_ascii_lowercase());
     let Some(mint_id) = mints.next() else {
         tracing::debug!("public viewer: no local listing for the requested chain asset");
-        return Err(PublicWebViewerError::NotFound);
+        return Err(PublicWebViewerError::NotListedHere);
     };
     if mints.any(|other| other != mint_id) {
         tracing::warn!("public viewer: a chain asset has more than one local mint");
@@ -348,7 +348,7 @@ mod tests {
         let ledger = "0x0000000000000000000000000000000000000022";
         assert_eq!(
             resolve_local_mint(&data_dir, 8453, &asset(ledger, "1", None)),
-            Err(PublicWebViewerError::NotFound)
+            Err(PublicWebViewerError::NotListedHere)
         );
         let mint = Digest32::new([0x04; 32]);
         let record =
@@ -434,7 +434,7 @@ mod tests {
         ] {
             assert_eq!(
                 resolve_local_mint(&data_dir, chain_id, &asset(ledger, token_id, None)),
-                Err(PublicWebViewerError::NotFound)
+                Err(PublicWebViewerError::NotListedHere)
             );
         }
     }

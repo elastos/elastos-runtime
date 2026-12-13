@@ -764,10 +764,27 @@ pub(crate) fn runtime_custody_creator_progress_with_public_metadata(
     creator_progress(mint, Some(stage), false)
 }
 
+/// When a creator's listing is expected to complete: the expected finality
+/// lag after its finality watch was recorded (the wallet transaction), or
+/// after `now` when no watch is readable or it names a later time. A lag
+/// longer than usual reads as "any moment now", never a time gone by.
+pub(crate) fn creator_finality_ready_at(watch_recorded_at: Option<u64>, now: u64) -> u64 {
+    watch_recorded_at
+        .unwrap_or(now)
+        .min(now)
+        .saturating_add(RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS)
+        .max(now.saturating_add(60))
+}
+
 pub(crate) fn creator_listing_awaiting_seal_finality(
     mint: &PersistedRuntimeMint,
+    data_dir: &Path,
 ) -> RuntimeCustodyEffectPending {
-    RuntimeCustodyEffectPending::awaiting_chain_settlement().with_progress(creator_progress(
+    let ready_at = creator_finality_ready_at(
+        creator_finality_watch_recorded_at(data_dir, mint.draft().mint_id()),
+        crate::auth::now_ts(),
+    );
+    RuntimeCustodyEffectPending::awaiting_finality(ready_at).with_progress(creator_progress(
         mint,
         Some(RuntimeCustodyPublicMetadataStage::Done),
         true,

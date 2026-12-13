@@ -221,6 +221,10 @@ pub(crate) struct RuntimeCustodyEffectPending {
     reason: RuntimeCustodyEffectPendingReason,
     signer: Option<RuntimeCustodyEffectPendingSigner>,
     progress: Option<Value>,
+    /// Set when the transaction is confirmed and the wait is for chain
+    /// finality: the expected completion time (unix seconds), an estimate
+    /// only, so an app can say roughly when instead of "something is wrong".
+    finality_ready_at: Option<u64>,
     fee_replacement_effect_id: Option<String>,
 }
 
@@ -243,6 +247,7 @@ impl RuntimeCustodyEffectPending {
                 connector_id: connector_id.map(ToString::to_string),
             }),
             progress: None,
+            finality_ready_at: None,
             fee_replacement_effect_id: None,
         }
     }
@@ -253,6 +258,19 @@ impl RuntimeCustodyEffectPending {
             reason: RuntimeCustodyEffectPendingReason::ChainSettlement,
             signer: None,
             progress: None,
+            finality_ready_at: None,
+            fee_replacement_effect_id: None,
+        }
+    }
+
+    /// Confirmed already; waiting for chain finality, expected near
+    /// `ready_at` (unix seconds). Never needs a person.
+    pub(crate) const fn awaiting_finality(ready_at: u64) -> Self {
+        Self {
+            reason: RuntimeCustodyEffectPendingReason::ChainSettlement,
+            signer: None,
+            progress: None,
+            finality_ready_at: Some(ready_at),
             fee_replacement_effect_id: None,
         }
     }
@@ -262,6 +280,7 @@ impl RuntimeCustodyEffectPending {
             reason: RuntimeCustodyEffectPendingReason::HandoffListing,
             signer: None,
             progress: None,
+            finality_ready_at: None,
             fee_replacement_effect_id: None,
         }
     }
@@ -306,6 +325,10 @@ impl RuntimeCustodyEffectPending {
         if let Some(progress) = self.progress.as_ref() {
             answer["progress"] = progress.clone();
         }
+        if let Some(ready_at) = self.finality_ready_at {
+            answer["wait"] = Value::from("finality");
+            answer["ready_at"] = Value::from(ready_at);
+        }
         if let Some(effect_id) = &self.fee_replacement_effect_id {
             answer["fee_replacement"] = json!({ "effect_id": effect_id });
         }
@@ -325,6 +348,15 @@ impl std::fmt::Display for RuntimeCustodyEffectPending {
             RuntimeCustodyEffectPendingReason::HandoffListing => formatter.write_str(
                 "Custody Homes are retaining the listing for recovery. Runtime will check again.",
             ),
+            RuntimeCustodyEffectPendingReason::ChainSettlement
+                if self.finality_ready_at.is_some() =>
+            {
+                write!(
+                    formatter,
+                    "The transaction is confirmed and the network is finalizing it (usually about \
+                     15 minutes); the listing completes on its own"
+                )
+            }
             RuntimeCustodyEffectPendingReason::ChainSettlement => write!(
                 formatter,
                 "The transaction is approved and waiting for the network to confirm it; nothing \

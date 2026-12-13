@@ -226,6 +226,16 @@ fn read_creator_finality_watch_path(path: &Path) -> anyhow::Result<CreatorFinali
     Ok(watch)
 }
 
+/// When the mint's finality watch was recorded, if it is readable.
+pub(crate) fn creator_finality_watch_recorded_at(
+    data_dir: &Path,
+    mint_id: Digest32,
+) -> Option<u64> {
+    read_creator_finality_watch_path(&creator_finality_watch_path(data_dir, mint_id))
+        .ok()
+        .map(|watch| watch.recorded_at)
+}
+
 pub(super) fn creator_finality_watch_principal(
     data_dir: &Path,
     mint_id: Digest32,
