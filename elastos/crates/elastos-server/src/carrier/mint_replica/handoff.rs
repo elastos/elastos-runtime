@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 const FILE: &str = "custody-mint-handoffs.json";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HANDOFFS: usize = 512;
+const MAX_HANDOFFS_PER_MINTER: usize = 32;
 const MAX_DELIVERIES_PER_PASS: usize = 4;
 pub(super) const MAX_ENCODED_HANDOFF_BYTES: usize = 16 * 1024;
 
@@ -83,9 +84,7 @@ pub(crate) fn counts_by_pool(
 ) -> Result<BTreeMap<String, MintHandoffCounts>> {
     let mut counts = BTreeMap::new();
     for (operation, item) in load(data_dir)? {
-        if (item.delivered && item.expires_at <= now)
-            || (item.listing_candidate.is_none() && item.expires_at > now)
-        {
+        if item.listing_candidate.is_none() || (item.delivered && item.expires_at <= now) {
             continue;
         }
         let ticket = SignedPoolMintHandoffV1::from_canonical_bytes(
@@ -248,16 +247,24 @@ pub(super) fn verify_holder(
 }
 
 fn persist(data_dir: &Path, cid: &str, handoff: &SignedPoolMintHandoffV1, now: u64) -> Result<()> {
-    let statement = handoff.statement();
+    let statement = handoff.verify_at(now)?;
     let mut pending = load(data_dir)?;
-    pending.retain(|_, item| !item.delivered || item.expires_at > now);
+    let before = pending.len();
+    pending.retain(|_, item| {
+        item.expires_at > now || (!item.delivered && item.listing_candidate.is_some())
+    });
+    let pruned = pending.len() != before;
     let operation = hex::encode(statement.provisioning_id().digest().as_bytes());
     let encoded = STANDARD.encode(handoff.canonical_bytes()?);
     ensure!(encoded.len() <= MAX_ENCODED_HANDOFF_BYTES);
     match pending.get_mut(&operation) {
         Some(kept) => {
             if kept.cid == cid && kept.handoff == encoded {
-                return Ok(());
+                return if pruned {
+                    save(data_dir, &pending)
+                } else {
+                    Ok(())
+                };
             }
             let previous =
                 SignedPoolMintHandoffV1::from_canonical_bytes(&STANDARD.decode(&kept.handoff)?)?;
@@ -276,6 +283,22 @@ fn persist(data_dir: &Path, cid: &str, handoff: &SignedPoolMintHandoffV1, now: u
             kept.expires_at = statement.expires_at();
         }
         None => {
+            let minter = statement.mint_share().statement().minter_runtime_issuer();
+            let mut minter_count = 0;
+            for item in pending.values() {
+                let held = SignedPoolMintHandoffV1::from_canonical_bytes(
+                    &STANDARD.decode(&item.handoff)?,
+                )?;
+                // Listed recovery jobs can outlive their delivery authority.
+                let verified = held.verify_at(held.statement().issued_at())?;
+                if verified.mint_share().statement().minter_runtime_issuer() == minter {
+                    minter_count += 1;
+                }
+            }
+            ensure!(
+                minter_count < MAX_HANDOFFS_PER_MINTER,
+                "minter handoff limit reached"
+            );
             ensure!(
                 pending.len() < MAX_HANDOFFS,
                 "pending handoff limit reached"
@@ -777,7 +800,9 @@ pub(crate) async fn prune_expired(data_dir: &Path, now: u64) -> Result<()> {
     let _guard = crate::protected_content_runtime::lock_host_share_writes().await;
     let mut pending = load(data_dir)?;
     let before = pending.len();
-    pending.retain(|_, item| !item.delivered || item.expires_at > now);
+    pending.retain(|_, item| {
+        item.expires_at > now || (!item.delivered && item.listing_candidate.is_some())
+    });
     if pending.len() != before {
         crate::auth::atomic_write(&storage_path(data_dir), &serde_json::to_vec(&pending)?)?;
     }
@@ -798,6 +823,10 @@ mod tests {
     };
 
     fn signed(now: u64) -> SignedPoolMintHandoffV1 {
+        signed_for(now, 0x44, 0x73)
+    }
+
+    fn signed_for(now: u64, minter: u8, operation: u8) -> SignedPoolMintHandoffV1 {
         let pool = pool_bundle(
             |seed| {
                 use x_wing::{kem::Decapsulator as _, KeyExport as _};
@@ -810,10 +839,10 @@ mod tests {
         );
         let content = EncryptedContentIdentityV1::new(Digest32::new([1; 32]), 4096).unwrap();
         let record = pool_provisioning_record(&pool, &content, 3);
-        let key = signing_key(0x44);
+        let key = signing_key(minter);
         let share = PoolMintShareStatementV2::new(
             pool_did(),
-            runtime_issuer(0x44),
+            runtime_issuer(minter),
             record.key_envelope_identity().clone(),
             ContentAccessIdV1::new([5; 16]).unwrap(),
             8453,
@@ -822,7 +851,7 @@ mod tests {
         .unwrap();
         let signature = key.sign(&share.canonical_bytes().unwrap()).to_bytes();
         let share = SignedPoolMintShareV2::new(share, signature.to_vec()).unwrap();
-        let original = runtime_custody_provisioning(&record, 0x44, 0x73, now);
+        let original = runtime_custody_provisioning(&record, minter, operation, now);
         let statement = PoolMintHandoffStatementV1::new(
             share,
             record,
@@ -834,6 +863,108 @@ mod tests {
         .unwrap();
         let signature = key.sign(&statement.canonical_bytes().unwrap()).to_bytes();
         SignedPoolMintHandoffV1::new(statement, signature.to_vec()).unwrap()
+    }
+
+    const TEST_CID: &str = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+
+    fn test_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        crate::host_trust::write_host_trust(
+            home.path(),
+            crate::host_trust::HostTrustModeV1::WciOperated,
+            Some(MAX_BYTES as u64),
+        )
+        .unwrap();
+        home
+    }
+
+    #[tokio::test]
+    async fn persist_prunes_only_expired_unlisted_jobs() {
+        assert_expiry(true).await;
+    }
+
+    #[tokio::test]
+    async fn prune_expired_prunes_only_expired_unlisted_jobs() {
+        assert_expiry(false).await;
+    }
+
+    async fn assert_expiry(via_persist: bool) {
+        let now = 2_000_000_000;
+        let ticket = signed(now);
+        let deadline = ticket.statement().expires_at();
+        let fresh = signed_for(deadline - 1, 0x45, 0x74);
+        for listed in [false, true] {
+            let home = test_home();
+            let dir = home.path();
+            persist(dir, TEST_CID, &ticket, now).unwrap();
+            let mut pending = load(dir).unwrap();
+            let operation = pending.keys().next().unwrap().clone();
+            if listed {
+                pending.get_mut(&operation).unwrap().listing_candidate = Some(TEST_CID.into());
+                save(dir, &pending).unwrap();
+            }
+            if via_persist {
+                persist(dir, TEST_CID, &fresh, deadline - 1).unwrap();
+            } else {
+                prune_expired(dir, deadline - 1).await.unwrap();
+            }
+            assert!(load(dir).unwrap().contains_key(&operation));
+            if via_persist {
+                // A new operation makes persist save its pruned snapshot.
+                let another = signed_for(deadline, 0x46, 0x75);
+                persist(dir, TEST_CID, &another, deadline).unwrap();
+            } else {
+                prune_expired(dir, deadline).await.unwrap();
+            }
+            assert_eq!(
+                load(dir).unwrap().contains_key(&operation),
+                listed,
+                "persist={via_persist}, listed={listed}"
+            );
+        }
+    }
+
+    #[test]
+    fn persist_retry_prunes_expired_unlisted_job() {
+        let home = test_home();
+        let dir = home.path();
+        let now = 2_000_000_000;
+        let ticket = signed(now);
+        let deadline = ticket.statement().expires_at();
+        let fresh = signed_for(deadline - 1, 0x45, 0x74);
+        persist(dir, TEST_CID, &ticket, now).unwrap();
+        persist(dir, TEST_CID, &fresh, deadline - 1).unwrap();
+        persist(dir, TEST_CID, &fresh, deadline).unwrap();
+        assert_eq!(load(dir).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn operator_counts_hide_unlisted_expiry_without_waiting_for_pruning() {
+        let home = test_home();
+        let now = 2_000_000_000;
+        let ticket = signed(now);
+        persist(home.path(), TEST_CID, &ticket, now).unwrap();
+        assert!(counts_by_pool(home.path(), ticket.statement().expires_at())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn minter_quota_preserves_retries_and_other_minters() {
+        let home = test_home();
+        let dir = home.path();
+        let now = 2_000_000_000;
+        for operation in 1..=32 {
+            persist(dir, TEST_CID, &signed_for(now, 0x44, operation), now).unwrap();
+        }
+        let before = std::fs::read(storage_path(dir)).unwrap();
+        persist(dir, TEST_CID, &signed_for(now, 0x44, 1), now).unwrap();
+        assert_eq!(std::fs::read(storage_path(dir)).unwrap(), before);
+        let error = persist(dir, TEST_CID, &signed_for(now, 0x44, 33), now).unwrap_err();
+        assert!(error.to_string().contains("minter handoff limit"));
+        assert_eq!(std::fs::read(storage_path(dir)).unwrap(), before);
+        persist(dir, TEST_CID, &signed_for(now, 0x45, 33), now).unwrap();
+        assert_eq!(load(dir).unwrap().len(), 33);
     }
 
     #[tokio::test]
