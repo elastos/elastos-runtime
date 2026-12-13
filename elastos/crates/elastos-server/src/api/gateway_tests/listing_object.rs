@@ -120,6 +120,8 @@ pub(super) struct ListingChainFixture {
     /// The node refuses every broadcast with this sentence of its own.
     pub(super) broadcast_error: Option<String>,
     pub(super) prepare_unavailable: bool,
+    /// Account nonce after a previous transaction has been mined, including a revert.
+    pub(super) next_transaction_nonce: Option<u64>,
     pub(super) transaction_unseen: bool,
     /// Every transaction receipt reads as mined and reverted (`status` 0x0).
     pub(super) revert_receipt: bool,
@@ -330,7 +332,15 @@ impl Provider for ListingChainStub {
         // the market itself says.
         match self.answer(request) {
             Some(answer) => Ok(answer),
-            None => MockChainProvider.send_raw(request).await,
+            None => {
+                let mut answer = MockChainProvider.send_raw(request).await?;
+                if request.get("op").and_then(Value::as_str) == Some("prepare_transaction") {
+                    if let Some(nonce) = self.0.lock().unwrap().next_transaction_nonce {
+                        answer["data"]["nonce"] = json!(format!("0x{nonce:x}"));
+                    }
+                }
+                Ok(answer)
+            }
         }
     }
 }

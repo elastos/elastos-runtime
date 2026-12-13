@@ -549,13 +549,17 @@ async fn buy_offer_retries_a_reverted_buy_at_unchanged_terms_as_a_new_attempt() 
     let env = buy_env().await;
     env.buy_offer(native_buy_body()).await;
     let dead = env.market_purchase().unwrap();
-    env.wallet.complete_latest_transaction_approval().await;
+    let original_hash = env.wallet.complete_latest_transaction_approval().await;
     env.chain.lock().unwrap().revert_receipt = true;
     let (_, failed) = env.buy_offer(native_buy_body()).await;
     assert_eq!(failed["code"], "transaction_reverted", "{failed}");
     assert!(env.market_purchase().is_none());
 
-    env.chain.lock().unwrap().revert_receipt = false;
+    {
+        let mut chain = env.chain.lock().unwrap();
+        chain.revert_receipt = false;
+        chain.next_transaction_nonce = Some(2);
+    }
     let (_, retry) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
         retry["buy_progress"]["stage"], "purchase_approval",
@@ -570,7 +574,11 @@ async fn buy_offer_retries_a_reverted_buy_at_unchanged_terms_as_a_new_attempt() 
     assert_eq!(attempt.offer, dead.offer);
     assert_eq!(env.wallet_transaction_requests().await, 2);
 
-    env.wallet.complete_latest_transaction_approval().await;
+    let retry_hash = env.wallet.complete_latest_transaction_approval().await;
+    assert_ne!(
+        retry_hash, original_hash,
+        "a mined revert consumes its nonce"
+    );
     env.chain.lock().unwrap().has_access = true;
     let (_, done) = env.buy_offer(native_buy_body()).await;
     assert_eq!(done["status"], "ok", "{done}");
