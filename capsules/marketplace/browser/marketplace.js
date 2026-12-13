@@ -177,15 +177,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   const MODEL_CONTENT_CID = /^bafybei[a-z2-7]{51}[aeimquy4]$/;
   const MODEL_OFFER_ID = /^model:[0-9a-f]{64}$/;
 
-  // A market purchase's poll state, keyed by `marketItemKey(listing.item)` --
-  // the same discipline `pendingMediaBuys` keeps for a mint, applied to the
-  // chain's own key because a market item has no mint until it is adopted.
-  // One buy runs per item at a time, so each entry also names which seller
-  // it is for -- `{seller, kind, stage, awaitsPerson, connectorId}` -- read
-  // fresh at render time exactly as `mediaActionButton` reads
-  // `pendingMediaBuys`, rather than threaded through as a render option.
-  // This is also what lets the sheet redraw correctly when it is reopened
-  // for an item whose buy is still running in the background.
+  // Runtime owns each purchase. The page keeps its controls for the same
+  // account and asset, even if the seller changes the price or payment token.
   const pendingOfferBuys = new Map();
   // A purchase of an item Runtime answered is already in progress on terms
   // recorded earlier (`attempt_in_progress`), keyed like `pendingOfferBuys`:
@@ -3250,14 +3243,26 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
+  function offerPurchaseKey(listing) {
+    return JSON.stringify([marketItemKey(listing.item), listing.item.kid, listing.asset.uri, listing.accessSubject]);
+  }
+
   function openOfferSheet(listing, { properties = false, returnFocus = null } = {}) {
     // A named purchase can outlive every live offer. Keep Continue for
     // this buyer and asset. A hold with no seller ends on a fresh read.
-    const key = marketItemKey(listing.item);
+    const key = offerPurchaseKey(listing);
     const recorded = recordedOfferAttempts.get(key);
-    if (recorded && (!recorded.offer || recorded.assetUri !== listing.asset.uri
-        || recorded.subject !== listing.accessSubject || offerSheetOwnershipCopy(listing.accessState))) {
+    if (recorded && (!recorded.offer || offerSheetOwnershipCopy(listing.accessState))) {
       recordedOfferAttempts.delete(key);
+    }
+    // A new account or a different asset on this row stops the old poll.
+    // Returning to the original listing offers an explicit status check.
+    for (const [other, pending] of pendingOfferBuys) {
+      const item = pending.body.item;
+      if (!pending.paused && other !== key && item.chain_namespace === listing.item.chainNamespace
+          && (pending.subject !== listing.accessSubject || marketItemKey(item) === marketItemKey(listing.item))) {
+        pendingOfferBuys.set(other, { ...pending, paused: true });
+      }
     }
     detailPreviousFocus = returnFocus || document.activeElement;
     currentOfferListing = listing;
@@ -3274,8 +3279,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // rather than threaded in as a render option. This is what lets the sheet
   // show the right row as busy whether this call is a poll tick or a fresh
   // reopen of a sheet whose buy kept running in the background.
-  function offerBuyStateFor(item, seller) {
-    const pending = pendingOfferBuys.get(marketItemKey(item));
+  function offerBuyStateFor(listing, seller) {
+    const pending = pendingOfferBuys.get(offerPurchaseKey(listing));
     return pending && pending.seller === seller ? pending : null;
   }
 
@@ -3284,8 +3289,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // purchase of an item runs at a time, so every other seller's Buy waits.
   // `{seller, recorded}`: `seller` is `null` when Runtime named none, and
   // `recorded` is the offer Runtime recorded (what Continue sends).
-  function offerItemPurchaseInProgress(item) {
-    const key = marketItemKey(item);
+  function offerItemPurchaseInProgress(listing) {
+    const key = offerPurchaseKey(listing);
     const pending = pendingOfferBuys.get(key);
     if (pending) {
       return { seller: pending.seller, recorded: pending.offer || null };
@@ -3348,7 +3353,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // The properties say where the item opens, so the header does not.
     const readabilityCopy = properties ? "" : offerSheetReadabilityCopy(listing.asset.readability);
     const ownership = offerSheetOwnershipCopy(listing.accessState);
-    const inProgress = ownership ? null : offerItemPurchaseInProgress(listing.item);
+    const inProgress = ownership ? null : offerItemPurchaseInProgress(listing);
     // A purchase Runtime recorded keeps its row even when its seller no
     // longer lists the item (R44): Continue on its recorded terms is the
     // only press that moves it on.
@@ -3357,6 +3362,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // downloaded or opened until the pool is added in Custody, and the sheet
     // says so instead of offering it.
     const elsewhere = listing.custodyRoute === "unresolved";
+    const checkAccess = !elsewhere && !properties && !ownership && !inProgress
+      && listing.accessUnknown && Boolean(listing.accessSubject);
     const download = !elsewhere && listing.accessState === "purchased" && listing.asset.readability !== "foreign";
     const downloadState = downloadControl(download && pendingMarketDownloads.has(catalogLedgerKey(listing.item)));
     const notes = [];
@@ -3365,11 +3372,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     if (ownership) {
       notes.push(`${ownership}.`);
+    } else if (checkAccess) {
+      notes.push("We couldn’t check whether you already own this item.");
     }
     if (downloadState.status) {
       notes.push(downloadState.status);
     }
-    const pending = pendingOfferBuys.get(marketItemKey(listing.item));
+    const pending = pendingOfferBuys.get(offerPurchaseKey(listing));
     if (pending?.stage === "external_wallet_result") {
       notes.push(buyStateNote(pending));
     }
@@ -3399,9 +3408,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           <ul class="offer-list">
             ${offers.length
               ? offers.map((offer) => renderOfferRow(offer, {
-                busy: offerBuyStateFor(listing.item, offer.seller),
+                busy: offerBuyStateFor(listing, offer.seller),
                 highlighted: offer.seller === changedFor && !offer._gone,
-                owned: Boolean(ownership) || elsewhere,
+                readOnly: Boolean(ownership) || elsewhere || checkAccess,
                 inProgress,
                 buyerBalances: listing.buyerBalances,
               })).join("")
@@ -3417,6 +3426,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <div class="modal-footer-actions">
           ${elsewhere
             ? `<button class="modal-btn primary" type="button" data-action="connect-default-pool" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Connect default hosting pool</button>`
+            : ""}
+          ${checkAccess
+            ? `<button class="modal-btn primary" type="button" data-action="view-offers" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check access</button>`
             : ""}
           ${download
             ? `<button class="modal-btn primary" type="button" data-action="download-market-copy"${downloadState.busy ? ' disabled aria-busy="true" aria-disabled="true"' : ""}>${escapeHtml(downloadState.label)}</button>`
@@ -3510,7 +3522,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A control that cannot act right now is `aria-disabled`, not `disabled`:
   // it keeps focus through a repaint, and it carries no `data-action`, so
   // pressing it does nothing.
-  function renderOfferRow(offer, { busy, highlighted, owned, inProgress, buyerBalances } = {}) {
+  function renderOfferRow(offer, { busy, highlighted, readOnly, inProgress, buyerBalances } = {}) {
     // A seller can change the pay token while a purchase settles. Use the
     // recorded terms for both the price and the balance on that row.
     const terms = inProgress?.recorded?.seller === offer.seller ? inProgress.recorded : offer;
@@ -3523,7 +3535,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (offer._gone) {
       meta = "This offer is no longer available";
       rowClass = " offer-row-gone";
-    } else if (owned) {
+    } else if (readOnly) {
       action = "";
     } else if (busy && !busy.paused) {
       action = busy.awaitsPerson
@@ -3552,7 +3564,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const balance = formatMoney({ price: held, payToken: terms.payToken });
       meta += ` · You have ${escapeHtml(balance.value)}${balance.unit ? ` ${escapeHtml(balance.unit)}` : ""}`;
     }
-    if (busy?.feeReplacementEffectId && !owned && !offer._gone) {
+    if (busy?.feeReplacementEffectId && !readOnly && !offer._gone) {
       action += `<button class="modal-btn secondary" type="button" data-action="replace-buy-hash" data-seller="${seller}">Replacement hash</button>`;
     }
     const price = offer._gone
@@ -3616,27 +3628,30 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // repaint goes through `renderOfferSheetIfShowing`, so a poll tick for one
   // item can never overwrite the sheet once it is showing something else.
   async function buyOffer(listing, offer) {
-    const key = marketItemKey(listing.item);
+    const key = offerPurchaseKey(listing);
     const pending = pendingOfferBuys.get(key);
     if (pending && !pending.paused) return;
     // One purchase of an item at a time: while one runs, or while Runtime
     // holds one recorded for another seller, only that seller's row acts.
-    const inProgress = offerItemPurchaseInProgress(listing.item);
+    const inProgress = offerItemPurchaseInProgress(listing);
     if (inProgress && (inProgress.recorded === null || inProgress.seller !== offer.seller)) {
       return;
     }
     // A reopened sheet may have fresh terms. Keep the original request.
     const body = pending?.body || buyOfferRequestBody(listing, offer);
-    pendingOfferBuys.set(key, { seller: offer.seller, offer, body, kind: "wait", stage: "", awaitsPerson: false, connectorId: "" });
+    const purchase = { seller: offer.seller, offer, body, subject: listing.accessSubject };
+    let active = { ...purchase, kind: "wait", stage: "", awaitsPerson: false, connectorId: "" };
+    pendingOfferBuys.set(key, active);
     renderOfferSheetIfShowing(listing.item);
     const deadline = Date.now() + BUY_POLL_BUDGET_MS;
-    for (;;) {
+    while (pendingOfferBuys.get(key) === active) {
       let answer;
       try {
         answer = await postObjectProvider("buy_offer", body);
       } catch (error) {
         answer = error.answer;
       }
+      if (pendingOfferBuys.get(key) !== active) return;
       const outcome = parseBuyOfferAnswer(answer);
       // A running purchase keeps its recorded terms: a Continue row added
       // for a seller that no longer lists the item must stay on the sheet
@@ -3650,11 +3665,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         // sheet now shows which seller that purchase is with, and holds
         // every other seller's Buy until it is done.
         pendingOfferBuys.delete(key);
-        recordedOfferAttempts.set(key, {
-          offer: outcome.current,
-          assetUri: listing.asset.uri,
-          subject: listing.accessSubject,
-        });
+        recordedOfferAttempts.set(key, { offer: outcome.current });
         renderOfferSheetIfShowing(listing.item);
         // The in-sheet note is rebuilt on every paint; the toast is the
         // persistent status region, so this is what gets announced.
@@ -3743,13 +3754,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return;
       }
       if (outcome.kind === "wait") {
-        const waiting = { seller: offer.seller, offer, body, ...outcome };
-        if (waiting.stage === "external_wallet_result" || Date.now() > deadline) {
-          pendingOfferBuys.set(key, { ...waiting, paused: true });
+        active = { ...purchase, ...outcome };
+        if (active.stage === "external_wallet_result" || Date.now() > deadline) {
+          pendingOfferBuys.set(key, { ...active, paused: true });
           renderOfferSheetIfShowing(listing.item);
           return;
         }
-        pendingOfferBuys.set(key, waiting);
+        pendingOfferBuys.set(key, active);
         renderOfferSheetIfShowing(listing.item);
         await new Promise((resolve) => { window.setTimeout(resolve, BUY_POLL_MS); });
         continue;
@@ -4277,7 +4288,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const listing = seller ? currentOfferListing : null;
     if (seller && !listing) return;
     const readState = listing
-      ? () => offerBuyStateFor(listing.item, seller)
+      ? () => offerBuyStateFor(listing, seller)
       : () => pendingMediaBuys.get(mint);
     const effectId = readState()?.feeReplacementEffectId;
     const dialog = els.feeReplacementDialog;
@@ -4610,6 +4621,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           openMedia(target.dataset.mint);
         }
         if (action === "buy-listing" || action === "view-offers") {
+          if (els.detailContent.contains(target)) closeDetail();
           buyCatalogItem(target.dataset.ledger, target.dataset.token);
         }
         if (action === "view-listing") {
@@ -4631,7 +4643,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           const seller = target.dataset.seller;
           // A purchase Runtime recorded for this seller continues on the
           // recorded terms; anything else buys the row's live offer.
-          const inProgress = offerItemPurchaseInProgress(currentOfferListing.item);
+          const inProgress = offerItemPurchaseInProgress(currentOfferListing);
           const offer = inProgress?.recorded && inProgress.seller === seller
             ? inProgress.recorded
             : currentOfferListing.offers.find((entry) => entry.seller === seller && !entry._gone);

@@ -902,7 +902,8 @@ function startServer() {
       // `<ledger>|<token_id>` -> what Runtime answers for that item now:
       // `{readyAt}` while it waits, `{final: true}` once it is final.
       finality: new Map([
-        [finalityKey(finalityFreshItem), { readyAt: finalityNowSecs + 300, barrier: createBarrier() }],
+        // Settle before the other card reaches its five-minute access refresh.
+        [finalityKey(finalityFreshItem), { readyAt: finalityNowSecs + 180, barrier: createBarrier() }],
         [finalityKey(finalityPressedItem), { final: true }],
       ]),
     },
@@ -1118,7 +1119,8 @@ function startServer() {
         requestLog.push({ path: url.pathname, token, method: request.method, body });
         const start = (body && body.start) || {};
         const refreshed = state[token]?.refreshedListing;
-        if (refreshed && start.token_uri === refreshed.asset.uri) {
+        if (refreshed && (start.token_uri === refreshed.asset.uri
+            || (start.item?.ledger === refreshed.item.ledger && start.item?.token_id === refreshed.item.token_id))) {
           json(response, refreshed);
           return;
         }
@@ -1355,6 +1357,7 @@ function startServer() {
         if (seller === marketSellerRace
           || seller === marketSellerGoneOther
           || (seller === marketSellerRecorded && body?.agreed?.price !== marketRecordedOffer.price)) {
+          if (scenario.recordedBarrier) await scenario.recordedBarrier.promise;
           json(response, buyOfferRefusal("attempt_in_progress", { current: marketRecordedOffer }));
           return;
         }
@@ -2090,7 +2093,7 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
       before,
     );
     scenario.finality.get(finalityKey(finalityFreshItem)).barrier.release();
-    await waitForNote(frame, finalityFreshItem, "Confirming on Base · ready in about 5 min");
+    await waitForNote(frame, finalityFreshItem, "Confirming on Base · ready in about 3 min");
     await card(frame, finalityPressedItem).locator('[data-action="buy-listing"]').waitFor();
     assert(
       (await frame.locator('[data-action="buy-listing"]').count()) === 1,
@@ -2099,12 +2102,12 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
 
     // The estimate counts down where it is shown, and nothing is read early.
     await page.clock.fastForward(60_000);
-    await waitForNote(frame, finalityFreshItem, "Confirming on Base · ready in about 4 min");
+    await waitForNote(frame, finalityFreshItem, "Confirming on Base · ready in about 2 min");
     assert(listingReads(finalityFreshItem) === 1, "A waiting card is not read before ready_at");
 
     // Final at ready_at: the one re-check there enables Buy.
     scenario.finality.set(finalityKey(finalityFreshItem), { final: true });
-    await page.clock.fastForward(245_000);
+    await page.clock.fastForward(125_000);
     await frame.waitForFunction(
       (id) => document.querySelector(`[data-id="${id}"] [data-action="buy-listing"]`) !== null,
       `${finalityFreshItem.ledger}:${finalityFreshItem.tokenId}`,
@@ -3710,6 +3713,49 @@ async function run() {
       (await offerRow(marketSellerRecorded).count()) === 0,
       "The recorded seller must start with no row on this sheet",
     );
+    // Another account opens the same item before Runtime answers the first.
+    // It sees only its own actions, even after the old response arrives.
+    const delayed = createBarrier();
+    state[normalToken].recordedBarrier = delayed;
+    const late = page.waitForResponse(r => r.url().endsWith("/api/provider/object/buy_offer"));
+    await pressBuy(marketSellerGoneOther);
+    await closeSheet();
+    const switched = marketGoneRecordedListingFixture();
+    switched.access_subject = "bc".repeat(16);
+    state[normalToken].refreshedListing = switched;
+    await pasteLink(marketGoneRecordedLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    const newBuyer = offerRow(marketSellerGoneOther).locator('[data-action="buy-offer"]');
+    const freshControls = await newBuyer.count() === 1 && await newBuyer.textContent() === "Buy";
+    delayed.release();
+    await (await late).finished();
+    delete state[normalToken].recordedBarrier;
+    await closeSheet();
+    await pasteLink(marketGoneRecordedLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    assert(freshControls && await newBuyer.count() === 1 && await newBuyer.textContent() === "Buy"
+      && await offerRow(marketSellerRecorded).count() === 0,
+      "An account change must isolate pending actions and the delayed answer");
+    await closeSheet();
+    // View can show the seller while ownership is uncertain. Only an
+    // explicit retry fetches the current offer and balance for this buyer.
+    switched.access_unknown = true;
+    await pasteLink(marketGoneRecordedLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    const retryAccess = frame.getByRole("button", { name: "Check access", exact: true });
+    assert(await newBuyer.count() === 0 && await retryAccess.count() === 1,
+      "An unresolved access check offers a retry before Buy");
+    delete switched.access_unknown;
+    switched.buyer_balances = [{ pay_token: switched.offers[0].pay_token, balance: "0x1e8480" }];
+    const accessBefore = buyOfferCount();
+    await retryAccess.click();
+    await newBuyer.waitFor();
+    assert((await offerRow(marketSellerGoneOther).innerText()).includes("You have $2")
+      && buyOfferCount() === accessBefore, "Checking access reads the balance without buying");
+    await closeSheet();
+    delete state[normalToken].refreshedListing;
+    await pasteLink(marketGoneRecordedLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
     await pressBuy(marketSellerGoneOther);
     await frame.locator(`#detail-modal .offer-row-in-progress[data-seller="${marketSellerRecorded}"]`).waitFor();
     await waitForToast("Another purchase of this item is in progress.");
@@ -4366,7 +4412,15 @@ async function run() {
     await resumeOffer.waitFor({ timeout: 3_000 });
     await pendingBuyFrame.locator('#detail-modal .modal-footer [data-action="close-detail"]').click();
     const refreshed = marketScenarioListingFixture();
-    refreshed.asset.uri = `elastos://Qm${"X".repeat(44)}`;
+    // A different asset cannot continue the purchase, even on the same chain row.
+    const otherAsset = marketScenarioListingFixture();
+    otherAsset.asset.uri = `elastos://Qm${"X".repeat(44)}`;
+    scenario.refreshedListing = otherAsset;
+    await pendingBuyFrame.locator("#import-listing-uri").fill(otherAsset.asset.uri);
+    await pendingBuyFrame.locator("#import-listing-submit").click();
+    await pendingBuyFrame.locator("#detail-modal.active .offer-list").waitFor();
+    assert(await resumeOffer.count() === 0, "The previous asset's payment belongs only to that asset");
+    await pendingBuyFrame.locator('#detail-modal .modal-footer [data-action="close-detail"]').click();
     const changedOffer = refreshed.offers.find((row) => row.seller === marketSellerDeclined);
     changedOffer.price = "0x7a1200";
     changedOffer.pay_token = mediaPayToken;
