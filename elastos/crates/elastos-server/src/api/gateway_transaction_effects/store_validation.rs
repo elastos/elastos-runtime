@@ -812,3 +812,19 @@ pub(in crate::api::gateway::gateway_transaction_effects) fn require_effect_princ
     }
     Ok(())
 }
+
+pub(in crate::api::gateway::gateway_transaction_effects) fn require_effect_principal_and_actor(
+    effect: &RuntimeTransactionEffect,
+    authority: &RuntimeWalletAuthority,
+) -> Result<(), (StatusCode, String)> {
+    let context = authority.verified_context();
+    if effect.authority.principal_id != context.principal_id()
+        || effect.authority.actor != context.actor()
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "transaction effect belongs to a different Runtime app or principal".to_string(),
+        ));
+    }
+    Ok(())
+}
