@@ -2231,7 +2231,7 @@ async function run() {
     await clickMenu(page, "Protect and List...");
     await page.locator(".dialog-card").filter({ hasText: "Protect and List" }).first().waitFor();
     await page.locator("[data-protect-and-list-summary]").filter({
-      hasText: "Open Creator for Clip.mp4. Save your Recovery Kit so you can recover protected files if you lose access to Home.",
+      hasText: "Open Creator for Clip.mp4. Save your Recovery Kit to back up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.",
     }).waitFor();
     assert(
       (await page.locator('input[name="copies"]').count()) === 0 &&

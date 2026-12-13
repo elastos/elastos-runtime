@@ -9,7 +9,79 @@ import {
   parseRuntimeCustodyListings,
   uint256Decimal,
   viewerForListing,
+  feeReplacementStatusCopy,
+  FEE_REPLACEMENT_GENERIC_COPY,
 } from "./listing.js";
+import { parseBuyOfferAnswer } from "./market-listing.js";
+
+test("both purchase paths wait for the original external wallet result", () => {
+  const answer = { buy_progress: {
+    schema: "elastos.protected-content.buy-progress/v1",
+    stage: "external_wallet_result",
+    resumable: true,
+    awaits_person: false,
+  } };
+  const common = { stage: "external_wallet_result", awaitsPerson: false, connectorId: "" };
+  assert.deepEqual(buyOutcomeFromAnswer(answer), { kind: "waiting", ...common });
+  assert.deepEqual(parseBuyOfferAnswer(answer), { kind: "wait", ...common });
+});
+
+test("feeReplacementStatusCopy matches Runtime fee-replacement admission buckets", () => {
+  const pending =
+    "Home is still waiting to confirm this replacement. Check again shortly.";
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "awaiting_confirmation",
+      message: pending,
+      code: "protected_content_transaction_evidence_pending",
+    }),
+    pending,
+  );
+  const rejected =
+    "This transaction does not match a valid fees-only replacement for the original payment.";
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "rejected_candidate",
+      message: rejected,
+      code: "invalid_protected_content_fee_replacement",
+    }),
+    rejected,
+  );
+  const unknown = "Runtime could not verify this replacement right now. Try again in a moment.";
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "unavailable",
+      message: unknown,
+      code: "conflicting_protected_content_transaction_observations",
+    }),
+    unknown,
+  );
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "error",
+      message: "protected_content_transaction_evidence_pending: upstream detail",
+    }),
+    FEE_REPLACEMENT_GENERIC_COPY,
+  );
+});
+
+test("pending portable and seller purchases accept only a typed replacement effect", () => {
+  const effectId = `transaction-effect:sha256:${"ac".repeat(32)}`;
+  const progress = {
+    schema: "elastos.protected-content.buy-progress/v1",
+    stage: "chain_settlement",
+    awaits_person: false,
+    resumable: true,
+  };
+  for (const parse of [buyOutcomeFromAnswer, parseBuyOfferAnswer]) {
+    const result = (fee_replacement, resumable = true) => parse({ buy_progress: { ...progress, fee_replacement, resumable } });
+    assert.equal(result({ effect_id: effectId }).feeReplacementEffectId, effectId);
+    assert.equal(result({ effect_id: effectId }, false).feeReplacementEffectId, undefined);
+    for (const invalid of [null, effectId, {}, { effect_id: "invalid" }, { effect_id: 3 }]) {
+      assert.equal(result(invalid).feeReplacementEffectId, undefined);
+    }
+  }
+});
 
 // These fixtures are the exact documents Runtime publishes, field for field:
 // `runtime_custody_listing_summary` and `runtime_custody_listing_availability`

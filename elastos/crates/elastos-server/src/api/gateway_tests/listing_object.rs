@@ -119,6 +119,10 @@ pub(super) struct ListingChainFixture {
     pub(super) revert_broadcast: bool,
     /// The node refuses every broadcast with this sentence of its own.
     pub(super) broadcast_error: Option<String>,
+    pub(super) prepare_unavailable: bool,
+    /// Account nonce after a previous transaction has been mined, including a revert.
+    pub(super) next_transaction_nonce: Option<u64>,
+    pub(super) transaction_unseen: bool,
     /// Every transaction receipt reads as mined and reverted (`status` 0x0).
     pub(super) revert_receipt: bool,
     /// Run once, the next time the named op is asked -- to act as another
@@ -328,7 +332,15 @@ impl Provider for ListingChainStub {
         // the market itself says.
         match self.answer(request) {
             Some(answer) => Ok(answer),
-            None => MockChainProvider.send_raw(request).await,
+            None => {
+                let mut answer = MockChainProvider.send_raw(request).await?;
+                if request.get("op").and_then(Value::as_str) == Some("prepare_transaction") {
+                    if let Some(nonce) = self.0.lock().unwrap().next_transaction_nonce {
+                        answer["data"]["nonce"] = json!(format!("0x{nonce:x}"));
+                    }
+                }
+                Ok(answer)
+            }
         }
     }
 }
@@ -356,6 +368,18 @@ impl ListingChainStub {
                 listing_stub_error("upstream_rpc_error")
             }
             Some("resolve_protected_content_purchase") => fixture.purchase_answer(request),
+            Some("prepare_transaction") if fixture.prepare_unavailable => {
+                listing_stub_error("upstream_rpc_error")
+            }
+            Some("receipt" | "transaction") if fixture.transaction_unseen => json!({
+                "status": "ok",
+                "data": {
+                    "network": text("network"),
+                    "hash": text("hash"),
+                    "transaction": null,
+                    "receipt": null,
+                }
+            }),
             Some("receipt") if fixture.revert_receipt => json!({
                 "status": "ok",
                 "data": {
@@ -611,7 +635,7 @@ impl Provider for ListingContentStub {
 }
 
 pub(super) struct ListingEnv {
-    state: GatewayState,
+    pub(super) state: GatewayState,
     pub(super) _dir: tempfile::TempDir,
     pub(super) app: axum::Router,
     pub(super) token: String,

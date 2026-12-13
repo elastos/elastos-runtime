@@ -1155,10 +1155,10 @@ test("a dropped read is re-asked on its own a few times within seconds, then sta
 
 test("buyer copy shows reconnecting only while host retries are still scheduled", () => {
   const fallback = "Could not open this item right now. Try again shortly.";
-  const poolMessage = "This file isn't available from the pool right now. Try again later.";
+  const poolMessage = "This file isn't available from its hosting pool right now. Try again later.";
   assert.equal(
     buyerFacingReaderMessage(poolMessage, fallback, { code: POOL_READ_UNAVAILABLE, hostRetryActive: true }),
-    "Reconnecting to another host server...",
+    "Reconnecting to another custody Home...",
   );
   assert.equal(
     buyerFacingReaderMessage(poolMessage, fallback, { code: POOL_READ_UNAVAILABLE, hostRetryActive: false }),
