@@ -105,9 +105,24 @@ verifies Cloudflare Authenticated Origin Pulls, restores the client address
 only from Cloudflare networks, enforces the exact browser origin, and proxies
 streaming responses without buffering. The example upstream lists multiple
 gateway/WCI ingress nodes with passive failover. Each node uses the same
-policy, but each process has its own session key and rate counters. A client
-repeats SIWE after failover unless the load balancer keeps it on the node that
-issued its token.
+policy, but each process has its own sign-in nonces, session key, viewer
+sessions and rate counters, so the example hashes the client address to keep
+one viewer on one gateway from challenge to close. Clients behind one shared
+address land on the same gateway. Nginx retries only on connection errors or
+timeouts and passes gateway HTTP 502, 503 and 504 responses directly to the
+client. A client repeats SIWE after failover.
+
+The proxy keeps the `/public/viewer` path: the gateway serves the viewer under
+that prefix, so `proxy_pass` names the upstream without a URI part. Upstream
+connections are reused (`keepalive`, HTTP/1.1 and an empty `Connection`
+header) instead of opening one connection per media part.
+
+The example limits each client address at the edge. Sign-in, prepare and open
+share a per-minute request limit. Media and Reader reads have no per-minute
+limit, because playback needs a steady read rate; the cap of eight concurrent
+connections bounds them instead. `POST /custody/close` is kept out of both and
+has its own small allowance, so a player with reads in flight can still close
+its session. A refused request receives `429`.
 
 Set `trust_forwarded_for = true` only when the Runtime port accepts traffic
 from this hardened Nginx layer. Keep it `false` when a client can reach the
@@ -149,7 +164,9 @@ interface and restrict it with the host firewall.
    bytes=0-1023` read, and one Reader chunk. Confirm `200` or `206`, `no-store`,
    `nosniff`, and the expected content type. Then check a non-owner, a replayed
    nonce, and an expired token; each request stays closed.
-8. Exercise failover by taking one upstream node out of service. Confirm that
+8. Confirm that one viewer's requests, from challenge to close, reach a
+   single gateway, and that close returns `204` while reads are in flight.
+9. Exercise failover by taking one upstream node out of service. Confirm that
    Nginx selects another healthy node and that a fresh SIWE session can read
    the same mint through the WCI quorum.
 
