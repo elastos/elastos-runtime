@@ -1092,6 +1092,15 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
             .filter(|_| signed_result.get("signed_transaction").is_none())
         {
             validate_transaction_hash(external_hash).map_err(bad_gateway_error)?;
+            let normalized_hash = external_hash.to_ascii_lowercase();
+            if store
+                .hash_used_by_other_effect(&normalized_hash, &store.effects[effect_index].effect_id)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "This transaction hash belongs to another Wallet attempt.".to_string(),
+                ));
+            }
             let connector_id = required_value_str(&approval, "connector_id")?.to_string();
             let effect = &mut store.effects[effect_index];
             effect.approval_snapshot = Some(approval);
@@ -1099,7 +1108,7 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                 connector_id,
                 originating_address: effect.address.clone(),
             });
-            effect.wallet_transaction_hash = Some(external_hash.to_ascii_lowercase());
+            effect.wallet_transaction_hash = Some(normalized_hash);
             effect.signed_result = Some(signed_result);
             effect.state = TransactionEffectState::BroadcastInFlight;
             effect.completion_error = None;
@@ -1139,13 +1148,22 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                         .to_string(),
                 ));
             }
+            let normalized_hash = exact.transaction_hash.to_ascii_lowercase();
+            if store
+                .hash_used_by_other_effect(&normalized_hash, &store.effects[effect_index].effect_id)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "This transaction hash belongs to another Wallet attempt.".to_string(),
+                ));
+            }
             let effect = &mut store.effects[effect_index];
             effect.approval_snapshot = Some(approval);
             effect.signed_transaction = Some(exact.canonical);
             effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ManagedSigned {
                 signed_transaction_sha256: exact.sha256,
             });
-            effect.wallet_transaction_hash = Some(exact.transaction_hash);
+            effect.wallet_transaction_hash = Some(normalized_hash);
             effect.signed_result = Some(signed_result);
             effect.state = TransactionEffectState::Signed;
             effect.completion_error = None;

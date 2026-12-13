@@ -238,6 +238,8 @@ async fn record_external_fee_replacement(
                 "This Wallet transaction attempt was not found.",
             )
         })?;
+    super::store_validation::require_effect_authority(&store.effects[index], authority)
+        .map_err(|(status, message)| fee_replacement_plain_error(status, message))?;
     if store.hash_used_by_other_effect(&replacement_hash, &input.effect_id) {
         return Err(fee_replacement_plain_error(
             StatusCode::BAD_REQUEST,

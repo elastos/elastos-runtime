@@ -992,7 +992,7 @@ mod approved_request_resume_tests {
             "gas_limit": "0x5208",
             "requires_wallet_approval": true,
             "wallet_intent": "transaction_intent",
-            "method": "eth_sendTransaction"
+            "method": "wallet_send"
         });
         bind_transaction_intent_runtime_context(&mut intent, &request, authority, true).unwrap();
         let approval_request_id = wallet_request_id(&request.effect_id, "approval");
@@ -2930,6 +2930,175 @@ mod approved_request_resume_tests {
             },
         );
         assert!(overflow.is_err());
+    }
+
+    fn external_hash_fixture(hash: &str, replacement: Option<&str>) -> RuntimeTransactionEffect {
+        let authority = test_authority(
+            "principal:test",
+            "session:s",
+            CREATOR_CAPSULE_ID,
+            "launch:l",
+        );
+        let (_, mut effect, _, _) = approved_resume_fixture(&authority);
+        effect.request_binding["metadata"]["product_operation"] =
+            json!("protected_content_purchase_buy");
+        effect.state = TransactionEffectState::Indeterminate;
+        effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ExternalConnector {
+            connector_id: "wallet-metamask".into(),
+            originating_address: effect.address.clone(),
+        });
+        effect.wallet_transaction_hash = Some(hash.into());
+        if let Some(replacement) = replacement {
+            effect.external_fee_recovery = Some(ExternalFeeRecovery {
+                original: None,
+                replacement: Some(json!({
+                    "schema": EXTERNAL_FEE_REPLACEMENT_SCHEMA,
+                    "network": effect.network,
+                    "original_hash": hash,
+                    "replacement": {
+                        "schema": EXTERNAL_TRANSACTION_OBSERVATION_SCHEMA,
+                        "network": effect.network,
+                        "chain_id": 8453,
+                        "hash": replacement,
+                        "from": effect.address,
+                        "to": effect.intent["to"],
+                        "value": effect.intent["value"],
+                        "input": effect.intent["data"],
+                        "nonce": "0x1"
+                    },
+                    "receipt": {
+                        "transactionHash": replacement,
+                        "status": "0x1",
+                        "blockNumber": "0x10",
+                        "blockHash": format!("0x{}", "ff".repeat(32))
+                    }
+                })),
+            });
+        }
+        effect
+    }
+
+    #[test]
+    fn transaction_hash_uniqueness_covers_wallet_and_replacement_in_both_orders() {
+        let hash = format!("0x{}", "ab".repeat(32));
+        let upper = format!("0x{}", "AB".repeat(32));
+        for (first_replacement, second_replacement) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let first = external_hash_fixture(
+                if first_replacement {
+                    "0x1111111111111111111111111111111111111111111111111111111111111111"
+                } else {
+                    &hash
+                },
+                first_replacement.then_some(hash.as_str()),
+            );
+            let mut second = external_hash_fixture(
+                if second_replacement {
+                    "0x2222222222222222222222222222222222222222222222222222222222222222"
+                } else {
+                    &upper
+                },
+                second_replacement.then_some(upper.as_str()),
+            );
+            second.effect_id = format!("transaction-effect:sha256:{}", "b".repeat(64));
+            second.approval_request_id = "wallet-request:other".into();
+            first.validate("principal:test").unwrap();
+            second.validate("principal:test").unwrap();
+            let store = RuntimeTransactionEffectStore {
+                schema: TRANSACTION_EFFECT_STORE_SCHEMA.into(),
+                principal_id: "principal:test".into(),
+                effects: vec![first, second],
+            };
+            let err = store.validate("principal:test").unwrap_err();
+            if first_replacement && second_replacement {
+                assert!(err.to_string().contains("duplicate replacement hashes"));
+            }
+        }
+    }
+
+    #[test]
+    fn transaction_hash_uniqueness_rejects_same_effect_wallet_and_replacement() {
+        let effect = external_hash_fixture(
+            &format!("0x{}", "ab".repeat(32)),
+            Some(&format!("0x{}", "AB".repeat(32))),
+        );
+        assert!(effect.validate("principal:test").is_err());
+    }
+
+    #[tokio::test]
+    async fn transaction_hash_uniqueness_refuses_external_and_managed_approval_binding() {
+        for external in [true, false] {
+            for replacement in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let authority = test_authority(
+                    "principal:test",
+                    "session:s",
+                    CREATOR_CAPSULE_ID,
+                    "launch:l",
+                );
+                let (_, mut effect, mut approval, hash) = exact_resume_fixture(&authority);
+                effect.requested_audit_completed = true;
+                if external {
+                    approval["connector_id"] = json!("wallet-metamask");
+                    approval["signed_result"]["schema"] =
+                        json!("elastos.wallet.external-transaction-result/v1");
+                    approval["signed_result"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("signed_transaction");
+                }
+                approval["signed_result"]["transaction_hash"] =
+                    json!(format!("0x{}", hash[2..].to_ascii_uppercase()));
+                let mut holder = external_hash_fixture(
+                    if replacement {
+                        "0x1111111111111111111111111111111111111111111111111111111111111111"
+                    } else {
+                        &hash
+                    },
+                    replacement.then_some(hash.as_str()),
+                );
+                holder.effect_id = format!("transaction-effect:sha256:{}", "b".repeat(64));
+                holder.approval_request_id = "wallet-request:holder".into();
+                let registry = Arc::new(ProviderRegistry::new());
+                registry
+                    .register(Arc::new(MockApprovedWalletProvider::new(vec![approval])))
+                    .await;
+                let state = test_gateway_state(dir.path(), Some(registry));
+                let store = RuntimeTransactionEffectStore {
+                    schema: TRANSACTION_EFFECT_STORE_SCHEMA.into(),
+                    principal_id: "principal:test".into(),
+                    effects: vec![effect.clone(), holder],
+                };
+                save_transaction_effect_store(&state, &store).unwrap();
+                let (_, _, path) = transaction_effect_location(&state, "principal:test").unwrap();
+                let before = std::fs::read(&path).unwrap();
+                let err = complete_runtime_transaction_effect(
+                    &state,
+                    &authority,
+                    RuntimeTransactionLookup::ApprovalId(&effect.approval_request_id),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.0,
+                    StatusCode::CONFLICT,
+                    "external={external} replacement={replacement}: {err:?}"
+                );
+                assert_eq!(
+                    err.1,
+                    "This transaction hash belongs to another Wallet attempt."
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                let stored = load_transaction_effect_store(&state, "principal:test").unwrap();
+                assert!(stored.effects[0].wallet_transaction_hash.is_none());
+                assert!(stored.effects[0].wallet_binding.is_none());
+                assert!(stored.effects[0].signed_transaction.is_none());
+                assert!(stored.effects[0].signed_result.is_none());
+            }
+        }
     }
 
     #[tokio::test]

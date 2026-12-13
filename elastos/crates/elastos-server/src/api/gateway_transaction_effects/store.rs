@@ -262,6 +262,7 @@ impl RuntimeTransactionEffectStore {
         let mut effect_ids = HashSet::new();
         let mut approval_ids = HashSet::new();
         let mut seen_replacement_hashes = HashSet::new();
+        let mut seen_transaction_hashes = HashSet::new();
         for effect in &self.effects {
             effect.validate(principal_id)?;
             if !effect_ids.insert(effect.effect_id.as_str())
@@ -272,6 +273,16 @@ impl RuntimeTransactionEffectStore {
             if let Some(hash) = effect.replacement_transaction_hash() {
                 if !seen_replacement_hashes.insert(hash.to_ascii_lowercase()) {
                     anyhow::bail!("transaction effect store contains duplicate replacement hashes");
+                }
+            }
+            for hash in effect
+                .wallet_transaction_hash
+                .as_deref()
+                .into_iter()
+                .chain(effect.replacement_transaction_hash())
+            {
+                if !seen_transaction_hashes.insert(hash.to_ascii_lowercase()) {
+                    anyhow::bail!("transaction effect store contains duplicate transaction hashes");
                 }
             }
         }
