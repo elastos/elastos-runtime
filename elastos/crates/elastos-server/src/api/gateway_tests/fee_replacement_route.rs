@@ -206,16 +206,9 @@ async fn fee_replacement_route_drives_dropped_original_and_rejects_unauthorized(
     state.provider_registry = Some(registry);
     let owner = passkey_authority_with_name(dir.path(), Some("Owner"));
     let market_token = app_token_for_authority(dir.path(), MARKETPLACE_CAPSULE_ID, &owner);
-    let req_context = VerifiedWalletInvocationContext::new(
-        &owner.principal_id,
-        &owner.session_id,
-        Some(owner.proof_binding_id.clone()),
-        &owner.grant_id,
-        MARKETPLACE_CAPSULE_ID,
-        "launch-1",
-    )
-    .unwrap();
-    let effect_id = seed_external_effect(dir.path(), &req_context);
+    let req_authority =
+        runtime_wallet_authority_for_app_token(dir.path(), MARKETPLACE_CAPSULE_ID, &market_token);
+    let effect_id = seed_external_effect(dir.path(), req_authority.verified_context());
     let app = gateway_router(state);
 
     // 1. Unauthenticated request is refused before touching chain provider.
@@ -335,24 +328,27 @@ async fn fee_replacement_route_refuses_hash_reuse_and_different_effect_authority
         state.provider_registry = Some(registry);
         let owner = passkey_authority_with_name(dir.path(), Some("Owner"));
         let token = app_token_for_authority(dir.path(), MARKETPLACE_CAPSULE_ID, &owner);
+        let req_authority =
+            runtime_wallet_authority_for_app_token(dir.path(), MARKETPLACE_CAPSULE_ID, &token);
+        let token_context = req_authority.verified_context();
         let context = VerifiedWalletInvocationContext::new(
-            &owner.principal_id,
+            token_context.principal_id(),
             if refused == "session" {
                 "another-session"
             } else {
-                &owner.session_id
+                token_context.session_id()
             },
-            Some(owner.proof_binding_id.clone()),
-            &owner.grant_id,
+            token_context.proof_binding_id().map(ToString::to_string),
+            token_context.grant_id(),
             if refused == "actor" {
                 CREATOR_CAPSULE_ID
             } else {
-                MARKETPLACE_CAPSULE_ID
+                token_context.actor()
             },
             if refused == "launch" {
                 "another-launch"
             } else {
-                "launch-1"
+                token_context.launch_id()
             },
         )
         .unwrap();
