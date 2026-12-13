@@ -1021,6 +1021,12 @@ fn find_mut<'a>(
 enum ApproveStep {
     /// Provisioning runs next, outside the request lock.
     Provision(NodeRequestRecordV1, String),
+    /// Existing root trusts this owner; record consent before committing Approved.
+    FinishServed {
+        record: NodeRequestRecordV1,
+        root: String,
+        card: String,
+    },
     /// Answered with the node this Home already serves this pool with;
     /// `fresh` when this call approved it.
     Served {
@@ -1343,10 +1349,13 @@ fn served_consent(
 
 /// Keeps what an approval that already happened consented to, in the entry
 /// of its pool, with the root it serves from and the admin profile that
-/// approved. Without it a repeat request waits for the admin and the owner's
-/// pool notices are refused, so a failure here is logged, not returned.
-fn remember_served_consent(data_dir: &Path, approved: &NodeRequestRecordV1, root_path: &str) {
-    let stored = update_served_pools(data_dir, |pools| {
+/// approved. Errors propagate so `Approved` is never committed without consent.
+fn remember_served_consent(
+    data_dir: &Path,
+    approved: &NodeRequestRecordV1,
+    root_path: &str,
+) -> anyhow::Result<()> {
+    update_served_pools(data_dir, |pools| {
         let consent = ServedConsentV2 {
             term_days: approved.term_days,
             signing_key_fingerprint_full: approved.signing_key_fingerprint_full.clone(),
@@ -1376,13 +1385,7 @@ fn remember_served_consent(data_dir: &Path, approved: &NodeRequestRecordV1, root
             }
         }
         Ok(())
-    });
-    if let Err(error) = stored {
-        tracing::warn!(
-            error = %format!("{error:#}"),
-            "the approved custody consent was not kept; a repeat request waits for the admin"
-        );
-    }
+    })
 }
 
 /// Plan B T2.2 (S2-A3): keeps the admin profile that included, or confirmed,
@@ -1909,8 +1912,6 @@ const MEMBER_COPIES_SCHEMA_V1: &str = "elastos.protected-content.custody-member-
 const MAX_MEMBER_COPIES: usize = 4096;
 const MAX_MEMBER_COPIES_FILE_BYTES: usize = 2 * 1024 * 1024;
 
-static MEMBER_COPIES_LOCK: Mutex<()> = Mutex::new(());
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MemberCopiesFileV1 {
@@ -1923,43 +1924,14 @@ fn member_copies_path(data_dir: &Path) -> PathBuf {
 }
 
 fn member_copies(data_dir: &Path) -> anyhow::Result<Vec<MemberCopyV1>> {
-    let path = member_copies_path(data_dir);
-    if !present(&path)? {
-        return Ok(Vec::new());
-    }
-    let bytes = read_owner_only_file(&path, MAX_MEMBER_COPIES_FILE_BYTES, "custody member copies")?;
-    let file: MemberCopiesFileV1 = serde_json::from_slice(&bytes)?;
-    if file.schema != MEMBER_COPIES_SCHEMA_V1 || file.copies.len() > MAX_MEMBER_COPIES {
-        anyhow::bail!("custody member copies are not a known record");
-    }
-    Ok(file.copies)
+    prelisting_gc::read_member_copies_snapshot(data_dir)
 }
 
 fn update_member_copies<T>(
     data_dir: &Path,
     change: impl FnOnce(&mut Vec<MemberCopyV1>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let _guard = MEMBER_COPIES_LOCK
-        .lock()
-        .map_err(|_| anyhow::anyhow!("member copies lock is poisoned"))?;
-    let loaded = member_copies(data_dir)?;
-    let mut copies = loaded.clone();
-    let result = change(&mut copies)?;
-    if copies != loaded {
-        if copies.len() > MAX_MEMBER_COPIES {
-            anyhow::bail!("custody member copies exceed their limit");
-        }
-        let bytes = serde_json::to_vec(&MemberCopiesFileV1 {
-            schema: MEMBER_COPIES_SCHEMA_V1.to_string(),
-            copies,
-        })?;
-        if bytes.len() > MAX_MEMBER_COPIES_FILE_BYTES {
-            anyhow::bail!("custody member copies exceed their byte limit");
-        }
-        ensure_owner_only_dir(&protected_content_root(data_dir), "protected-content root")?;
-        crate::auth::atomic_write(&member_copies_path(data_dir), &bytes)?;
-    }
-    Ok(result)
+    prelisting_gc::update_member_copy_state(data_dir, |copies, _| change(copies))
 }
 
 /// A copy of `cid` this member keeps, if any, for any pool.
@@ -1973,41 +1945,13 @@ pub(crate) fn member_copy(data_dir: &Path, cid: &str) -> anyhow::Result<Option<M
 /// pools need is kept until neither does. `Ok(true)` when this call added
 /// the record, so a failed keep removes only what it added (MC-F3).
 pub(crate) fn record_member_copy(data_dir: &Path, copy: MemberCopyV1) -> anyhow::Result<bool> {
-    let cid = copy.cid.clone();
-    let pool = copy.pool_fingerprint.clone();
-    let (added, effective_prelisting) = update_member_copies(data_dir, |copies| {
-        if let Some(kept) = copies
-            .iter_mut()
-            .find(|kept| kept.cid == copy.cid && kept.pool_fingerprint == copy.pool_fingerprint)
-        {
-            // M0R2-F2: a commit that pinned an absent CID owns it from now.
-            kept.borrowed &= copy.borrowed;
-            kept.prelisting &= copy.prelisting;
-            kept.bytes = copy.bytes;
-            return Ok((false, kept.prelisting));
-        }
-        let prelisting = copy.prelisting;
-        copies.push(copy);
-        Ok((true, prelisting))
-    })?;
-    prelisting_gc::sync_prelisting_expiry_on_record(
-        data_dir,
-        &pool,
-        &cid,
-        crate::auth::now_ts(),
-        effective_prelisting,
-    )?;
-    Ok(added)
+    prelisting_gc::record_member_copy_atomic(data_dir, copy, crate::auth::now_ts())
 }
 
 /// Removes the record of `cid` for `pool` alone: a keep that reserved it and
 /// then failed.
 pub(crate) fn forget_member_copy(data_dir: &Path, cid: &str, pool: &str) -> anyhow::Result<()> {
-    update_member_copies(data_dir, |copies| {
-        copies.retain(|copy| !(copy.cid == cid && copy.pool_fingerprint == pool));
-        Ok(())
-    })?;
-    prelisting_gc::forget_prelisting_expiry(data_dir, pool, cid)
+    prelisting_gc::forget_member_copy_atomic(data_dir, cid, pool)
 }
 
 /// STAB-49 (J5-6): at start, a copy record whose pin is proven absent (a
@@ -2036,11 +1980,7 @@ pub(crate) async fn reconcile_member_copy_pins(registry: &ProviderRegistry, data
         if crate::carrier::local_cid_pinned(registry, &cid).await != Some(false) {
             continue;
         }
-        match update_member_copies(data_dir, |copies| {
-            let before = copies.len();
-            copies.retain(|copy| copy.cid != cid);
-            Ok(before - copies.len())
-        }) {
+        match prelisting_gc::drop_member_copies_for_cid(data_dir, &cid) {
             Ok(count) => dropped += count,
             Err(error) => tracing::warn!(
                 error = %format!("{error:#}"),
@@ -2614,22 +2554,15 @@ pub(crate) async fn approve(
         // checked first; a refusal here leaves the request as it was.
         approval_preconditions(record, host, now)?;
         // The owner this Home already serves for this pool asked for a new
-        // term: its node stands, so approving answers with its card and
-        // provisions nothing.
-        if custody == CustodyStateFor::Ours && record.state == RequestState::Pending {
+        // term (or crashed after provisioning while Approving): its node
+        // stands, so consent is recorded before committing Approved.
+        if custody == CustodyStateFor::Ours && record.state.is_live() {
             if let Some(root) = request_pool_root(data_dir, &pools, record)? {
                 if let Some(card) = served_card(data_dir, &root, host.ticket.as_deref())? {
-                    decide(
-                        record,
-                        host.outbox,
-                        Decision::Approved(card),
-                        now,
-                        &mut queued,
-                    )?;
-                    return Ok(ApproveStep::Served {
+                    return Ok(ApproveStep::FinishServed {
                         record: record.clone(),
                         root,
-                        fresh: true,
+                        card,
                     });
                 }
             }
@@ -2648,6 +2581,25 @@ pub(crate) async fn approve(
     });
     let (record, root) = match step {
         Ok(ApproveStep::Provision(record, root)) => (record, root),
+        Ok(ApproveStep::FinishServed { record, root, card }) => {
+            remember_served_consent(data_dir, &record, &root)?;
+            with_requests(data_dir, now, |records| {
+                let approved = find_mut(records, local_profile_did, request_id)?;
+                decide(
+                    approved,
+                    host.outbox,
+                    Decision::Approved(card),
+                    now,
+                    &mut queued,
+                )
+            })?;
+            send_queued(host.outbox, queued, now);
+            return Ok(ApprovedRequest {
+                owner_name: record.owner_name.clone(),
+                needs_restart: served_node_needs_restart(data_dir, host.registry, &root).await,
+                copies_pending: !settle_approved_replica_grant(data_dir, &root, &record),
+            });
+        }
         Ok(ApproveStep::Served {
             record,
             root,
@@ -2668,7 +2620,7 @@ pub(crate) async fn approve(
                 })
                 .unwrap_or(false);
             if fresh || backfill {
-                remember_served_consent(data_dir, &record, &root);
+                remember_served_consent(data_dir, &record, &root)?;
             }
             return Ok(ApprovedRequest {
                 owner_name: record.owner_name.clone(),
@@ -2688,10 +2640,11 @@ pub(crate) async fn approve(
     };
 
     // R3-D5 = B: the entry holds the reservation before provisioning starts,
-    // under `CustodyWriteGuard`; a failed provisioning releases it.
+    // under `CustodyWriteGuard`; a failed provisioning releases it only on
+    // `RootTrust::NoRoot`.
     let owner_issuer = runtime_issuer_for_did(&record.owner_home)?;
     let (_, own_did) = elastos_identity::load_existing_did(data_dir)?;
-    let reserved = reserve_served_pool_entry(data_dir, &record, &root, local_profile_did)?;
+    let _reserved = reserve_served_pool_entry(data_dir, &record, &root, local_profile_did)?;
     let provisioned = match provision_served_node(
         data_dir,
         host.registry,
@@ -2705,8 +2658,15 @@ pub(crate) async fn approve(
     {
         Ok(provisioned) => provisioned,
         Err(error) => {
-            if reserved {
-                release_served_pool_reservation(data_dir, &record.signing_key_fingerprint_full);
+            if release_served_pool_reservation(data_dir, &record.signing_key_fingerprint_full) {
+                let _ = with_requests(data_dir, now, |records| {
+                    if let Ok(current) = find_mut(records, local_profile_did, request_id) {
+                        if current.state == RequestState::Approving {
+                            current.state = RequestState::Pending;
+                        }
+                    }
+                    Ok(())
+                });
             }
             return Err(error);
         }
@@ -2725,6 +2685,7 @@ pub(crate) async fn approve(
         anyhow::bail!("this Home's node card does not carry the node it set up");
     }
 
+    remember_served_consent(data_dir, &record, &root)?;
     with_requests(data_dir, now, |records| {
         let approved = find_mut(records, local_profile_did, request_id)?;
         decide(
@@ -2761,7 +2722,6 @@ pub(crate) async fn approve(
         }
         Ok(())
     })?;
-    remember_served_consent(data_dir, &record, &root);
     let copies_pending = !settle_approved_replica_grant(data_dir, &root, &record);
     send_queued(host.outbox, queued, now);
     tracing::info!("this Home approved a custody request and serves its owner's pool");
@@ -2923,9 +2883,38 @@ fn reserve_served_pool_entry(
     })
 }
 
-/// A failed provisioning releases the reservation it made: the entry goes
-/// while it still serves nothing.
-fn release_served_pool_reservation(data_dir: &Path, fingerprint_full: &str) {
+/// A failed provisioning releases its reservation only when `RootTrust::NoRoot`
+/// is proven so an incomplete root retains its slot accounting.
+fn release_served_pool_reservation(data_dir: &Path, fingerprint_full: &str) -> bool {
+    let released = update_served_pools(data_dir, |pools| {
+        let Some(entry) = pools.entries.get(fingerprint_full) else {
+            return Ok(false);
+        };
+        if entry.served_pool.is_some() || entry.descriptor.is_some() {
+            return Ok(false);
+        }
+        if !matches!(
+            custody_root_trust_at(data_dir, &entry.root_path),
+            Ok(RootTrust::NoRoot)
+        ) {
+            return Ok(false);
+        }
+        pools.entries.remove(fingerprint_full);
+        Ok(true)
+    });
+    match released {
+        Ok(removed) => removed,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "a custody root reservation was not released"
+            );
+            false
+        }
+    }
+}
+
+fn release_declined_served_pool_reservation(data_dir: &Path, fingerprint_full: &str) {
     let released = update_served_pools(data_dir, |pools| {
         if pools
             .entries
@@ -2939,7 +2928,7 @@ fn release_served_pool_reservation(data_dir: &Path, fingerprint_full: &str) {
     if let Err(error) = released {
         tracing::warn!(
             error = %format!("{error:#}"),
-            "a custody root reservation was not released"
+            "a declined custody root reservation was not released"
         );
     }
 }
@@ -3139,7 +3128,7 @@ pub(crate) fn decline(
         }
     })?;
     if let Some(fingerprint) = release {
-        release_served_pool_reservation(data_dir, &fingerprint);
+        release_declined_served_pool_reservation(data_dir, &fingerprint);
     }
     send_queued(outbox, queued, now);
     Ok(())

@@ -18,6 +18,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const output = process.env.ASSISTANT_ROUTE_OUT;
 const sourceRef = process.env.ASSISTANT_ROUTE_REF;
 const playwright = await importProductSmokePlaywright();
+const homeReady = () => document.body?.dataset.homeStatus === 'ready';
 const version = 'home-20261101d';
 const files = new Map();
 const appearance = makeAppearanceRecord({ accent: 'blue', dock_auto_hide: false });
@@ -143,8 +144,11 @@ for (const engine of ['chromium', 'webkit']) {
         page.setDefaultTimeout(8000);
         await page.route('**/*', route => new URL(route.request().url()).origin === f.origin
           ? route.continue() : route.abort());
+        // Exercise the same predicate before the shell parser creates its body.
+        // The pageErrors assertion catches an early read even on fast loads.
+        await page.addInitScript(homeReady);
         await page.goto(`${f.origin}/apps/home/`);
-        await page.waitForFunction(() => document.body.dataset.homeStatus === 'ready');
+        await page.waitForFunction(homeReady);
         await page.evaluate(() => {
           window.routeRequests = [];
           addEventListener('message', event => {
@@ -153,7 +157,7 @@ for (const engine of ['chromium', 'webkit']) {
         });
         const shell = page.frameLocator('#active-shell-frame');
         const frame = await (await page.locator('#active-shell-frame').elementHandle()).contentFrame();
-        await frame.waitForFunction(() => document.body.dataset.homeStatus === 'ready');
+        await frame.waitForFunction(homeReady);
         await frame.evaluate(async ({ version, state }) => {
           const windows = await import(`./shell-windows.js?v=${version}`);
           const stages = await import(`./shell-stages.js?v=${version}`);

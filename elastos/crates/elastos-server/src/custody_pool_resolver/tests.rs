@@ -87,6 +87,20 @@ pub(crate) async fn learn_successor_retain_original_for_test(
     updated
 }
 
+pub(crate) async fn learn_pool_for_test(
+    reader: &Path,
+    descriptor: SignedPoolDescriptorAnyV1,
+    now: u64,
+) {
+    let address = address_for(*descriptor.pool());
+    let transport = FakeTransport::describing(&[descriptor]);
+    let client = PoolSessionClient::new(&transport);
+    let write = crate::custody_consent::lock_custody_writes().await;
+    add_known_pool_with(&write, reader, &client, &address, now)
+        .await
+        .unwrap();
+}
+
 fn sign_successor_for_test(
     original: &elastos_protected_content_contracts::SignedPoolDescriptorV3,
     successor: elastos_protected_content_contracts::PoolEpochBundleV1,

@@ -303,6 +303,15 @@ html[data-wallet-presentation="rail"] .wallet-hero {
 
 .wallet-hero-face-front {
   position: relative;
+  /* Keep signer controls in place when the market notice appears. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(1lh, auto);
+  row-gap: 6px;
+}
+
+#wallet-balance-state {
+  margin: 0;
 }
 
 .wallet-hero-face-back {

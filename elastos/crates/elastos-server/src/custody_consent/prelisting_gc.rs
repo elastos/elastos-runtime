@@ -11,8 +11,9 @@
 //! in RC.2 `custody-member-copies.json`) so version Undo to RC.2 stays seamless.
 
 use super::{
-    ensure_owner_only_dir, member_copies, present, protected_content_root, read_owner_only_file,
-    update_member_copies, MemberCopyV1, OtherOwners,
+    ensure_owner_only_dir, member_copies_path, present, protected_content_root,
+    read_owner_only_file, MemberCopiesFileV1, MemberCopyV1, OtherOwners, MAX_MEMBER_COPIES,
+    MAX_MEMBER_COPIES_FILE_BYTES, MEMBER_COPIES_SCHEMA_V1,
 };
 use elastos_runtime::provider::ProviderRegistry;
 use serde::{Deserialize, Serialize};
@@ -35,7 +36,115 @@ const PRELISTING_EXPIRIES_SCHEMA_V1: &str =
     "elastos.protected-content.custody-prelisting-expiries/v1";
 const MAX_PRELISTING_EXPIRIES_FILE_BYTES: usize = 512 * 1024;
 
-static PRELISTING_EXPIRIES_LOCK: Mutex<()> = Mutex::new(());
+/// Single lock governing both `custody-member-copies.json` and
+/// `custody-prelisting-expiries.json` so promoted copies can never retain
+/// active GC expiries across interleaved record/sweep operations.
+static MEMBER_COPY_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Whether this node owns the IPFS pin for a copy or borrows an existing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberCopyOwnership {
+    Owned,
+    Borrowed,
+}
+
+impl MemberCopyOwnership {
+    fn from_borrowed(borrowed: bool) -> Self {
+        if borrowed {
+            Self::Borrowed
+        } else {
+            Self::Owned
+        }
+    }
+
+    fn is_borrowed(self) -> bool {
+        matches!(self, Self::Borrowed)
+    }
+
+    fn merge(self, incoming_borrowed: bool) -> Self {
+        if !incoming_borrowed || self == Self::Owned {
+            Self::Owned
+        } else {
+            Self::Borrowed
+        }
+    }
+}
+
+/// Typed lifecycle of one `(pool_fingerprint, cid)` member copy decoded from
+/// the RC.2 `custody-member-copies.json` + `custody-prelisting-expiries.json`
+/// boundary. `Promoted` has no `expires_at`, making promoted+active-GC states
+/// unrepresentable on save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberCopyLifecycle {
+    Prelisting {
+        ownership: MemberCopyOwnership,
+        expires_at: Option<u64>,
+    },
+    Promoted {
+        ownership: MemberCopyOwnership,
+    },
+    Removed,
+}
+
+impl MemberCopyLifecycle {
+    pub(crate) fn from_persisted(copy: &MemberCopyV1, expiry: Option<u64>) -> Self {
+        let ownership = MemberCopyOwnership::from_borrowed(copy.borrowed);
+        if copy.prelisting {
+            Self::Prelisting {
+                ownership,
+                expires_at: expiry,
+            }
+        } else {
+            Self::Promoted { ownership }
+        }
+    }
+
+    pub(crate) fn apply_record(
+        self,
+        incoming_borrowed: bool,
+        incoming_prelisting: bool,
+        now: u64,
+    ) -> Self {
+        match self {
+            Self::Prelisting {
+                ownership,
+                expires_at,
+            } => {
+                let ownership = ownership.merge(incoming_borrowed);
+                if incoming_prelisting {
+                    let refreshed = effective_prelisting_expires_at(now, None);
+                    Self::Prelisting {
+                        ownership,
+                        expires_at: Some(expires_at.unwrap_or(refreshed).max(refreshed)),
+                    }
+                } else {
+                    Self::Promoted { ownership }
+                }
+            }
+            Self::Promoted { ownership } => Self::Promoted {
+                ownership: ownership.merge(incoming_borrowed),
+            },
+            Self::Removed => {
+                let ownership = MemberCopyOwnership::from_borrowed(incoming_borrowed);
+                if incoming_prelisting {
+                    Self::Prelisting {
+                        ownership,
+                        expires_at: Some(effective_prelisting_expires_at(now, None)),
+                    }
+                } else {
+                    Self::Promoted { ownership }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn prelisting_expiry(self) -> Option<u64> {
+        match self {
+            Self::Prelisting { expires_at, .. } => expires_at,
+            Self::Promoted { .. } | Self::Removed => None,
+        }
+    }
+}
 
 /// Per-pool map of `cid -> expires_at` for unpromoted `prelisting` copies.
 pub(crate) type PrelistingExpiries = BTreeMap<String, BTreeMap<String, u64>>;
@@ -51,7 +160,20 @@ fn prelisting_expiries_path(data_dir: &Path) -> PathBuf {
     protected_content_root(data_dir).join(PRELISTING_EXPIRIES_FILE)
 }
 
-fn load_prelisting_expiries(data_dir: &Path) -> anyhow::Result<PrelistingExpiries> {
+fn load_member_copies_unlocked(data_dir: &Path) -> anyhow::Result<Vec<MemberCopyV1>> {
+    let path = member_copies_path(data_dir);
+    if !present(&path)? {
+        return Ok(Vec::new());
+    }
+    let bytes = read_owner_only_file(&path, MAX_MEMBER_COPIES_FILE_BYTES, "custody member copies")?;
+    let file: MemberCopiesFileV1 = serde_json::from_slice(&bytes)?;
+    if file.schema != MEMBER_COPIES_SCHEMA_V1 || file.copies.len() > MAX_MEMBER_COPIES {
+        anyhow::bail!("custody member copies are not a known record");
+    }
+    Ok(file.copies)
+}
+
+fn load_prelisting_expiries_unlocked(data_dir: &Path) -> anyhow::Result<PrelistingExpiries> {
     let path = prelisting_expiries_path(data_dir);
     if !present(&path)? {
         return Ok(PrelistingExpiries::new());
@@ -68,27 +190,105 @@ fn load_prelisting_expiries(data_dir: &Path) -> anyhow::Result<PrelistingExpirie
     Ok(file.entries)
 }
 
-fn update_prelisting_expiries<T>(
-    data_dir: &Path,
-    change: impl FnOnce(&mut PrelistingExpiries) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    let _guard = PRELISTING_EXPIRIES_LOCK
+pub(super) fn read_member_copies_snapshot(data_dir: &Path) -> anyhow::Result<Vec<MemberCopyV1>> {
+    let _guard = MEMBER_COPY_STATE_LOCK
         .lock()
-        .map_err(|_| anyhow::anyhow!("prelisting expiries lock is poisoned"))?;
-    let loaded = load_prelisting_expiries(data_dir)?;
-    let mut entries = loaded.clone();
-    let result = change(&mut entries)?;
-    entries.retain(|_, cids| !cids.is_empty());
-    if entries != loaded {
+        .map_err(|_| anyhow::anyhow!("member copy state lock is poisoned"))?;
+    load_member_copies_unlocked(data_dir)
+}
+
+fn read_member_copy_state_snapshot(
+    data_dir: &Path,
+) -> anyhow::Result<(Vec<MemberCopyV1>, PrelistingExpiries)> {
+    let _guard = MEMBER_COPY_STATE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("member copy state lock is poisoned"))?;
+    Ok((
+        load_member_copies_unlocked(data_dir)?,
+        load_prelisting_expiries_unlocked(data_dir)?,
+    ))
+}
+
+fn normalize_expiries_for_copies(copies: &[MemberCopyV1], expiries: &mut PrelistingExpiries) {
+    let prelisting_keys: BTreeSet<(&str, &str)> = copies
+        .iter()
+        .filter(|copy| copy.prelisting)
+        .map(|copy| (copy.pool_fingerprint.as_str(), copy.cid.as_str()))
+        .collect();
+    expiries.retain(|pool, cids| {
+        cids.retain(|cid, _| prelisting_keys.contains(&(pool.as_str(), cid.as_str())));
+        !cids.is_empty()
+    });
+}
+
+pub(crate) fn update_member_copy_state<T>(
+    data_dir: &Path,
+    change: impl FnOnce(&mut Vec<MemberCopyV1>, &mut PrelistingExpiries) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _guard = MEMBER_COPY_STATE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("member copy state lock is poisoned"))?;
+    let loaded_copies = load_member_copies_unlocked(data_dir)?;
+    let loaded_expiries = load_prelisting_expiries_unlocked(data_dir)?;
+    let mut copies = loaded_copies.clone();
+    let mut expiries = loaded_expiries.clone();
+    let result = change(&mut copies, &mut expiries)?;
+    // Promoted or removed rows can never retain active GC expiries.
+    normalize_expiries_for_copies(&copies, &mut expiries);
+    // Validate and serialize both files before performing any disk mutation so a
+    // sidecar failure never commits an unpinned or untracked member copy.
+    let pending_copies = if copies != loaded_copies {
+        if copies.len() > MAX_MEMBER_COPIES {
+            anyhow::bail!("custody member copies exceed their limit");
+        }
+        let bytes = serde_json::to_vec(&MemberCopiesFileV1 {
+            schema: MEMBER_COPIES_SCHEMA_V1.to_string(),
+            copies,
+        })?;
+        if bytes.len() > MAX_MEMBER_COPIES_FILE_BYTES {
+            anyhow::bail!("custody member copies exceed their byte limit");
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+    let pending_expiries = if expiries != loaded_expiries {
         let bytes = serde_json::to_vec(&PrelistingExpiriesFileV1 {
             schema: PRELISTING_EXPIRIES_SCHEMA_V1.to_string(),
-            entries,
+            entries: expiries,
         })?;
         if bytes.len() > MAX_PRELISTING_EXPIRIES_FILE_BYTES {
             anyhow::bail!("custody prelisting expiries exceed their byte limit");
         }
+        Some(bytes)
+    } else {
+        None
+    };
+
+    if pending_copies.is_some() || pending_expiries.is_some() {
         ensure_owner_only_dir(&protected_content_root(data_dir), "protected-content root")?;
-        crate::auth::atomic_write(&prelisting_expiries_path(data_dir), &bytes)?;
+    }
+    let expiries_path = prelisting_expiries_path(data_dir);
+    let prior_expiries_bytes = if pending_expiries.is_some() && pending_copies.is_some() {
+        std::fs::read(&expiries_path).ok()
+    } else {
+        None
+    };
+    if let Some(expiries_bytes) = pending_expiries.as_ref() {
+        crate::auth::atomic_write(&expiries_path, expiries_bytes)?;
+    }
+    if let Some(copies_bytes) = pending_copies {
+        if let Err(error) = crate::auth::atomic_write(&member_copies_path(data_dir), &copies_bytes)
+        {
+            if pending_expiries.is_some() {
+                if let Some(prior) = prior_expiries_bytes {
+                    let _ = crate::auth::atomic_write(&expiries_path, &prior);
+                } else {
+                    let _ = std::fs::remove_file(&expiries_path);
+                }
+            }
+            return Err(error);
+        }
     }
     Ok(result)
 }
@@ -114,42 +314,85 @@ pub(crate) fn effective_prelisting_expires_at(now: u64, expires_at: Option<u64>)
     expires_at.unwrap_or_else(|| now.saturating_add(PRELISTING_ORPHAN_TTL_SECS))
 }
 
-/// Updates the sidecar deadline after `record_member_copy` commits:
-/// - `prelisting == true`: refreshes the deadline to at least `now + PRELISTING_ORPHAN_TTL_SECS`
-///   so an acknowledged retry never keeps an elapsed deadline and gets reaped right after ack.
-/// - `prelisting == false`: clears any prelisting deadline (copy was promoted).
-pub(crate) fn sync_prelisting_expiry_on_record(
+/// Records or promotes one member copy and updates its GC expiry atomically
+/// under `MEMBER_COPY_STATE_LOCK`.
+pub(super) fn record_member_copy_atomic(
     data_dir: &Path,
-    pool_fingerprint: &str,
-    cid: &str,
+    copy: MemberCopyV1,
     now: u64,
-    prelisting: bool,
-) -> anyhow::Result<()> {
-    update_prelisting_expiries(data_dir, |entries| {
-        if prelisting {
-            let refreshed = effective_prelisting_expires_at(now, None);
-            let slot = entries
-                .entry(pool_fingerprint.to_string())
-                .or_default()
-                .entry(cid.to_string())
-                .or_insert(refreshed);
-            *slot = (*slot).max(refreshed);
-        } else {
-            remove_expiry_entry(entries, pool_fingerprint, cid);
+) -> anyhow::Result<bool> {
+    update_member_copy_state(data_dir, |copies, expiries| {
+        let current_expiry = expiry_for(expiries, &copy.pool_fingerprint, &copy.cid);
+        if let Some(kept) = copies
+            .iter_mut()
+            .find(|kept| kept.cid == copy.cid && kept.pool_fingerprint == copy.pool_fingerprint)
+        {
+            let next = MemberCopyLifecycle::from_persisted(kept, current_expiry).apply_record(
+                copy.borrowed,
+                copy.prelisting,
+                now,
+            );
+            match next {
+                MemberCopyLifecycle::Prelisting {
+                    ownership,
+                    expires_at,
+                } => {
+                    kept.borrowed = ownership.is_borrowed();
+                    kept.prelisting = true;
+                    if let Some(deadline) = expires_at {
+                        expiries
+                            .entry(kept.pool_fingerprint.clone())
+                            .or_default()
+                            .insert(kept.cid.clone(), deadline);
+                    }
+                }
+                MemberCopyLifecycle::Promoted { ownership } => {
+                    kept.borrowed = ownership.is_borrowed();
+                    kept.prelisting = false;
+                    remove_expiry_entry(expiries, &kept.pool_fingerprint, &kept.cid);
+                }
+                MemberCopyLifecycle::Removed => {}
+            }
+            kept.bytes = copy.bytes;
+            return Ok(false);
         }
+        let next = MemberCopyLifecycle::Removed.apply_record(copy.borrowed, copy.prelisting, now);
+        let mut inserted = copy;
+        if let Some(deadline) = next.prelisting_expiry() {
+            expiries
+                .entry(inserted.pool_fingerprint.clone())
+                .or_default()
+                .insert(inserted.cid.clone(), deadline);
+        }
+        inserted.prelisting = matches!(next, MemberCopyLifecycle::Prelisting { .. });
+        copies.push(inserted);
+        Ok(true)
+    })
+}
+
+/// Removes one member copy and its GC expiry atomically under `MEMBER_COPY_STATE_LOCK`.
+pub(super) fn forget_member_copy_atomic(
+    data_dir: &Path,
+    cid: &str,
+    pool: &str,
+) -> anyhow::Result<()> {
+    update_member_copy_state(data_dir, |copies, expiries| {
+        copies.retain(|copy| !(copy.cid == cid && copy.pool_fingerprint == pool));
+        remove_expiry_entry(expiries, pool, cid);
         Ok(())
     })
 }
 
-/// Removes a failed reservation's sidecar deadline when `forget_member_copy` runs.
-pub(crate) fn forget_prelisting_expiry(
-    data_dir: &Path,
-    pool_fingerprint: &str,
-    cid: &str,
-) -> anyhow::Result<()> {
-    update_prelisting_expiries(data_dir, |entries| {
-        remove_expiry_entry(entries, pool_fingerprint, cid);
-        Ok(())
+/// Drops all member-copy rows for `cid` (used when pin reconciliation proves a
+/// pin absent) and clears their GC expiries under `MEMBER_COPY_STATE_LOCK`.
+pub(super) fn drop_member_copies_for_cid(data_dir: &Path, cid: &str) -> anyhow::Result<usize> {
+    update_member_copy_state(data_dir, |copies, expiries| {
+        let before = copies.len();
+        copies.retain(|copy| copy.cid != cid);
+        for pool_map in expiries.values_mut() {
+            pool_map.remove(cid);
+        }
+        Ok(before - copies.len())
     })
 }
 
@@ -206,10 +449,9 @@ pub(crate) fn prelisting_minter_quota_exceeded_for_dir(
     new_bytes: u64,
     now: u64,
 ) -> bool {
-    let Ok(copies) = member_copies(data_dir) else {
+    let Ok((copies, expiries)) = read_member_copy_state_snapshot(data_dir) else {
         return false;
     };
-    let expiries = load_prelisting_expiries(data_dir).unwrap_or_default();
     prelisting_minter_quota_exceeded(
         &copies,
         &expiries,
@@ -223,10 +465,7 @@ pub(crate) fn prelisting_minter_quota_exceeded_for_dir(
 
 /// Returns `true` if `data_dir` currently holds at least one expired `prelisting` entry.
 pub(crate) fn has_expired_prelisting_copies(data_dir: &Path, now: u64) -> bool {
-    let Ok(copies) = member_copies(data_dir) else {
-        return false;
-    };
-    let Ok(expiries) = load_prelisting_expiries(data_dir) else {
+    let Ok((copies, expiries)) = read_member_copy_state_snapshot(data_dir) else {
         return false;
     };
     copies
@@ -275,10 +514,7 @@ pub(crate) async fn sweep_expired_prelisting_copies(
     now: u64,
 ) -> usize {
     let _commits = crate::protected_content_runtime::lock_host_share_writes().await;
-    let Ok(snapshot) = member_copies(data_dir) else {
-        return 0;
-    };
-    let Ok(expiries) = load_prelisting_expiries(data_dir) else {
+    let Ok((snapshot, expiries)) = read_member_copy_state_snapshot(data_dir) else {
         return 0;
     };
     let needs_backfill = snapshot.iter().any(|copy| {
@@ -338,9 +574,9 @@ pub(crate) async fn sweep_expired_prelisting_copies(
         unpin_outcome.insert(cid, confirmed_absent);
     }
 
-    let outcome = update_member_copies(data_dir, |copies| {
+    let outcome = update_member_copy_state(data_dir, |copies, current_expiries| {
         let taken = std::mem::take(copies);
-        let (mut kept, expired) = partition_expired_prelisting_copies(taken, &expiries, now);
+        let (mut kept, expired) = partition_expired_prelisting_copies(taken, current_expiries, now);
         // Retain expired rows whose unpin failed so the next sweep retries unpinning.
         let mut dropped_count = 0usize;
         let mut owned_dropped_cids = BTreeSet::new();
@@ -360,17 +596,33 @@ pub(crate) async fn sweep_expired_prelisting_copies(
                 other.borrowed = false;
             }
         }
-        let surviving_prelisting: Vec<(String, String)> = kept
-            .iter()
-            .filter(|copy| copy.prelisting)
-            .map(|copy| (copy.pool_fingerprint.clone(), copy.cid.clone()))
-            .collect();
+        // If an unpinned CID was promoted or refreshed concurrently while unpin
+        // was in flight, re-pin it so a live/promoted copy never loses its pin.
+        let mut repin_cids = Vec::new();
+        for (cid, unpinned) in &unpin_outcome {
+            if *unpinned && kept.iter().any(|row| &row.cid == cid) {
+                repin_cids.push(cid.clone());
+            }
+        }
+        let default_deadline = effective_prelisting_expires_at(now, None);
+        let mut next_expiries = PrelistingExpiries::new();
+        for copy in &kept {
+            if copy.prelisting {
+                let deadline = expiry_for(current_expiries, &copy.pool_fingerprint, &copy.cid)
+                    .unwrap_or(default_deadline);
+                next_expiries
+                    .entry(copy.pool_fingerprint.clone())
+                    .or_default()
+                    .insert(copy.cid.clone(), deadline);
+            }
+        }
         *copies = kept;
-        Ok((dropped_count, surviving_prelisting))
+        *current_expiries = next_expiries;
+        Ok((dropped_count, repin_cids))
     });
 
-    let (dropped, surviving_prelisting) = match outcome {
-        Ok(res) => res,
+    let (dropped, repin_cids) = match outcome {
+        Ok(result) => result,
         Err(error) => {
             tracing::warn!(
                 error = %format!("{error:#}"),
@@ -380,20 +632,17 @@ pub(crate) async fn sweep_expired_prelisting_copies(
         }
     };
 
-    if let Err(error) = update_prelisting_expiries(data_dir, |entries| {
-        let mut next = PrelistingExpiries::new();
-        let default_deadline = effective_prelisting_expires_at(now, None);
-        for (pool, cid) in surviving_prelisting {
-            let deadline = expiry_for(entries, &pool, &cid).unwrap_or(default_deadline);
-            next.entry(pool).or_default().insert(cid, deadline);
+    for cid in repin_cids {
+        if let Err(error) = registry
+            .send_raw("ipfs", &serde_json::json!({ "op": "pin", "cid": cid }))
+            .await
+        {
+            tracing::warn!(
+                cid = %cid,
+                error = %format!("{error:#}"),
+                "concurrently promoted custody copy could not be re-pinned after sweep"
+            );
         }
-        *entries = next;
-        Ok(())
-    }) {
-        tracing::warn!(
-            error = %format!("{error:#}"),
-            "prelisting expiries sidecar could not be pruned"
-        );
     }
 
     if dropped > 0 {
@@ -429,7 +678,7 @@ mod tests {
     }
 
     fn set_expiry_for_test(data_dir: &Path, pool: &str, cid: &str, expires_at: u64) {
-        update_prelisting_expiries(data_dir, |entries| {
+        update_member_copy_state(data_dir, |_, entries| {
             entries
                 .entry(pool.to_string())
                 .or_default()
@@ -478,6 +727,10 @@ mod tests {
                     let is_pinned = self.pinned.lock().unwrap().contains(cid);
                     Ok(serde_json::json!({ "status": "ok", "data": { "pinned": is_pinned } }))
                 }
+                "pin" => {
+                    self.pinned.lock().unwrap().insert(cid.to_string());
+                    Ok(serde_json::json!({ "status": "ok", "data": {} }))
+                }
                 "unpin" => {
                     self.unpin_calls.lock().unwrap().push(cid.to_string());
                     if self.fail_unpin.load(Ordering::SeqCst) {
@@ -491,6 +744,11 @@ mod tests {
                 ))),
             }
         }
+    }
+
+    fn load_prelisting_expiries(data_dir: &Path) -> anyhow::Result<PrelistingExpiries> {
+        let (_copies, expiries) = read_member_copy_state_snapshot(data_dir)?;
+        Ok(expiries)
     }
 
     #[test]
@@ -820,5 +1078,109 @@ mod tests {
             }]
         );
         assert!(prelisting_expiries_path(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn concurrent_promotion_and_sweep_never_retains_active_expiry() {
+        let dir = tempdir().unwrap();
+        let now = 1_700_000_000u64;
+        let mock_ipfs = Arc::new(MockIpfsProvider::default());
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider("ipfs", mock_ipfs.clone())
+            .await
+            .unwrap();
+
+        // Deterministic subcase: promoting an already-expired prelisting copy
+        // clears its expiry under the unified lock so a subsequent sweep never unpins it.
+        mock_ipfs
+            .pinned
+            .lock()
+            .unwrap()
+            .insert("bafydet".to_string());
+        record_member_copy(
+            dir.path(),
+            copy("bafydet", "did:elastos:m1", "sha256:p1", 1024, true),
+        )
+        .unwrap();
+        set_expiry_for_test(dir.path(), "sha256:p1", "bafydet", now - 1);
+        record_member_copy(
+            dir.path(),
+            copy("bafydet", "did:elastos:m1", "sha256:p1", 1024, false),
+        )
+        .unwrap();
+        assert_eq!(
+            sweep_expired_prelisting_copies(dir.path(), &registry, now).await,
+            0
+        );
+        assert!(mock_ipfs.pinned.lock().unwrap().contains("bafydet"));
+        assert_eq!(
+            expiry_for(
+                &load_prelisting_expiries(dir.path()).unwrap(),
+                "sha256:p1",
+                "bafydet"
+            ),
+            None
+        );
+
+        for i in 0..24u32 {
+            let cid = format!("bafyconc{i}");
+            mock_ipfs.pinned.lock().unwrap().insert(cid.clone());
+            record_member_copy(
+                dir.path(),
+                copy(&cid, "did:elastos:m1", "sha256:p1", 1024, true),
+            )
+            .unwrap();
+            set_expiry_for_test(dir.path(), "sha256:p1", &cid, now - 1);
+
+            let promote_dir = dir.path().to_path_buf();
+            let promote_cid = cid.clone();
+            let pin_cid = cid.clone();
+            let promote_reg = registry.clone();
+            let promote = tokio::spawn(async move {
+                let inserted_fresh = tokio::task::spawn_blocking(move || {
+                    record_member_copy(
+                        &promote_dir,
+                        copy(&promote_cid, "did:elastos:m1", "sha256:p1", 1024, false),
+                    )
+                })
+                .await
+                .unwrap()?;
+                // Only re-pin if sweep already completed and removed the row
+                // before promotion ran (matching carrier.rs fresh-copy pin);
+                // when promotion updates the live row in place (Ok(false)),
+                // sweep's own concurrent repin path must keep it pinned.
+                if inserted_fresh {
+                    promote_reg
+                        .send_raw("ipfs", &serde_json::json!({ "op": "pin", "cid": pin_cid }))
+                        .await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            let sweep_dir = dir.path().to_path_buf();
+            let sweep_reg = registry.clone();
+            let sweep = tokio::spawn(async move {
+                sweep_expired_prelisting_copies(&sweep_dir, &sweep_reg, now).await
+            });
+            let (promoted, _) = tokio::join!(promote, sweep);
+            promoted.unwrap().unwrap();
+
+            let expiries = load_prelisting_expiries(dir.path()).unwrap();
+            assert_eq!(
+                expiry_for(&expiries, "sha256:p1", &cid),
+                None,
+                "copy {cid} must never keep an active GC expiry"
+            );
+            let pinned = mock_ipfs.pinned.lock().unwrap().contains(&cid);
+            match member_copy(dir.path(), &cid).unwrap() {
+                Some(stored) => {
+                    assert!(!stored.prelisting);
+                    assert!(pinned, "promoted copy {cid} must remain pinned");
+                }
+                None => {
+                    assert!(!pinned, "swept copy {cid} must be unpinned when removed");
+                }
+            }
+        }
     }
 }

@@ -50,6 +50,7 @@ pub(crate) mod custody_consent_protocol;
 pub(crate) mod custody_node_card;
 pub(crate) mod custody_owner_requests;
 pub(crate) mod custody_pool_descriptor;
+pub use custody_pool_descriptor::finish_in_progress_rollover as finish_in_progress_custody_rollover;
 pub(crate) mod custody_pool_notices;
 pub(crate) mod custody_pool_resolver;
 pub mod custody_pool_seal;
