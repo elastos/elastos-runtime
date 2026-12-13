@@ -346,15 +346,18 @@ fn fee_replacement_preserves_eip1559_access_list_and_fee_caps() {
 #[test]
 fn nonce_spent_requires_corroborated_absence_and_higher_finalized_nonce() {
     let source = |receipt: Value, count: &str| {
-        spawn_rpc_sequence_asserting_server(vec![
+        let mut reads = vec![
             ("eth_chainId", json!([]), json!("0x2105")),
-            ("eth_getTransactionReceipt", json!([OLD]), receipt),
             (
                 "eth_getTransactionCount",
                 json!([SENDER, "finalized"]),
                 json!(count),
             ),
-        ])
+        ];
+        if count == "0x6" {
+            reads.push(("eth_getTransactionReceipt", json!([OLD]), receipt));
+        }
+        spawn_rpc_sequence_asserting_server(reads)
     };
     let answer = ok_data(
         provider_with_creator_mint_rpc_and_market_sources(
@@ -370,11 +373,47 @@ fn nonce_spent_requires_corroborated_absence_and_higher_finalized_nonce() {
     );
     assert_eq!(answer["spent"], json!(true));
 
-    // When finalized count equals nonce, transaction could still land: spent=false.
-    let not_spent = ok_data(
+    // An equal or lower finalized count means this transaction could still land.
+    for count in ["0x4", "0x5"] {
+        let not_spent = ok_data(
+            provider_with_creator_mint_rpc_and_market_sources(
+                "http://127.0.0.1:9".into(),
+                vec![source(Value::Null, count), source(Value::Null, count)],
+            )
+            .handle(Request::CheckProtectedContentNonceSpent {
+                network: NETWORK.into(),
+                from: SENDER.into(),
+                nonce: "0x5".into(),
+                hash: OLD.into(),
+            }),
+        );
+        assert_eq!(not_spent["spent"], json!(false));
+    }
+}
+
+#[test]
+fn nonce_spent_receipt_read_after_finalized_count_keeps_just_mined_transaction() {
+    // The finalized count includes the transaction; its receipt is now visible.
+    // Reading absence before that count would retire an attempt that succeeded.
+    let source = || {
+        spawn_rpc_sequence_asserting_server(vec![
+            ("eth_chainId", json!([]), json!("0x2105")),
+            (
+                "eth_getTransactionCount",
+                json!([SENDER, "finalized"]),
+                json!("0x6"),
+            ),
+            (
+                "eth_getTransactionReceipt",
+                json!([OLD]),
+                json!({"transactionHash": OLD}),
+            ),
+        ])
+    };
+    let answer = ok_data(
         provider_with_creator_mint_rpc_and_market_sources(
             "http://127.0.0.1:9".into(),
-            vec![source(Value::Null, "0x5"), source(Value::Null, "0x5")],
+            vec![source(), source()],
         )
         .handle(Request::CheckProtectedContentNonceSpent {
             network: NETWORK.into(),
@@ -383,5 +422,5 @@ fn nonce_spent_requires_corroborated_absence_and_higher_finalized_nonce() {
             hash: OLD.into(),
         }),
     );
-    assert_eq!(not_spent["spent"], json!(false));
+    assert_eq!(answer["spent"], json!(false));
 }

@@ -206,16 +206,9 @@ async fn fee_replacement_route_drives_dropped_original_and_rejects_unauthorized(
     state.provider_registry = Some(registry);
     let owner = passkey_authority_with_name(dir.path(), Some("Owner"));
     let market_token = app_token_for_authority(dir.path(), MARKETPLACE_CAPSULE_ID, &owner);
-    let req_context = VerifiedWalletInvocationContext::new(
-        &owner.principal_id,
-        &owner.session_id,
-        Some(owner.proof_binding_id.clone()),
-        &owner.grant_id,
-        MARKETPLACE_CAPSULE_ID,
-        "launch-1",
-    )
-    .unwrap();
-    let effect_id = seed_external_effect(dir.path(), &req_context);
+    let req_authority =
+        runtime_wallet_authority_for_app_token(dir.path(), MARKETPLACE_CAPSULE_ID, &market_token);
+    let effect_id = seed_external_effect(dir.path(), req_authority.verified_context());
     let app = gateway_router(state);
 
     // 1. Unauthenticated request is refused before touching chain provider.
@@ -316,4 +309,181 @@ async fn fee_replacement_route_drives_dropped_original_and_rejects_unauthorized(
         saved_effect["external_fee_recovery"]["replacement"]["replacement"]["hash"],
         REPLACEMENT_HASH
     );
+}
+
+#[tokio::test]
+async fn fee_replacement_route_allows_same_app_after_relaunch_and_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
+    let chain = Arc::new(MockFeeReplacementChainProvider {
+        observe_original_present: false,
+        requests: StdMutex::new(Vec::new()),
+    });
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register(Arc::clone(&chain) as Arc<dyn Provider>)
+        .await;
+    let mut state = super::test_state(dir.path());
+    state.provider_registry = Some(registry);
+    let owner = passkey_authority_with_name(dir.path(), Some("Owner"));
+    let market_token = app_token_for_authority(dir.path(), MARKETPLACE_CAPSULE_ID, &owner);
+    let current_authority =
+        runtime_wallet_authority_for_app_token(dir.path(), MARKETPLACE_CAPSULE_ID, &market_token);
+    let current = current_authority.verified_context();
+    let earlier_context = VerifiedWalletInvocationContext::new(
+        current.principal_id(),
+        "earlier-session",
+        current.proof_binding_id().map(ToString::to_string),
+        "earlier-grant",
+        MARKETPLACE_CAPSULE_ID,
+        "earlier-launch",
+    )
+    .unwrap();
+    let effect_id = seed_external_effect(dir.path(), &earlier_context);
+
+    let response = gateway_router(state)
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri(ROUTE)
+                .header("x-elastos-home-token", market_token.as_str())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "effect_id": effect_id, "replacement_hash": REPLACEMENT_HASH })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let json_body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json_body["status"], "verified");
+}
+
+#[tokio::test]
+async fn fee_replacement_route_refuses_hash_reuse_and_different_effect_authority() {
+    for refused in ["wallet", "replacement", "actor"] {
+        let dir = tempfile::tempdir().unwrap();
+        enable_protected_content(dir.path());
+        let chain = Arc::new(MockFeeReplacementChainProvider {
+            observe_original_present: false,
+            requests: StdMutex::new(Vec::new()),
+        });
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register(Arc::clone(&chain) as Arc<dyn Provider>)
+            .await;
+        let mut state = super::test_state(dir.path());
+        state.provider_registry = Some(registry);
+        let owner = passkey_authority_with_name(dir.path(), Some("Owner"));
+        let token = app_token_for_authority(dir.path(), MARKETPLACE_CAPSULE_ID, &owner);
+        let req_authority =
+            runtime_wallet_authority_for_app_token(dir.path(), MARKETPLACE_CAPSULE_ID, &token);
+        let token_context = req_authority.verified_context();
+        let context = VerifiedWalletInvocationContext::new(
+            token_context.principal_id(),
+            token_context.session_id(),
+            token_context.proof_binding_id().map(ToString::to_string),
+            token_context.grant_id(),
+            if refused == "actor" {
+                CREATOR_CAPSULE_ID
+            } else {
+                token_context.actor()
+            },
+            token_context.launch_id(),
+        )
+        .unwrap();
+        let effect_id = seed_external_effect(dir.path(), &context);
+        let root = crate::auth::principal_localhost_root(&owner.principal_id);
+        let uri = format!("{root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+        let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+        let read_store = || {
+            crate::auth::read_principal_root_object(
+                dir.path(),
+                &owner.principal_id,
+                &root,
+                &uri,
+                &path,
+            )
+            .unwrap()
+        };
+        if matches!(refused, "wallet" | "replacement") {
+            let mut store: Value = serde_json::from_slice(&read_store()).unwrap();
+            let mut holder = store["effects"][0].clone();
+            holder["effect_id"] = json!(format!("transaction-effect:sha256:{}", "e".repeat(64)));
+            holder["approval_request_id"] = json!("wallet-request:holder");
+            holder["wallet_transaction_hash"] = json!(REPLACEMENT_HASH);
+            if refused == "replacement" {
+                let original = format!("0x{}", "3".repeat(64));
+                holder["wallet_transaction_hash"] = json!(original);
+                let response = chain
+                    .send_raw(&json!({
+                        "op": "verify_protected_content_fee_replacement",
+                        "replacement_hash": REPLACEMENT_HASH,
+                    }))
+                    .await
+                    .unwrap();
+                let mut evidence = response["data"].clone();
+                evidence["original_hash"] = json!(original);
+                holder["external_fee_recovery"] = json!({ "replacement": evidence });
+                chain.requests.lock().unwrap().clear();
+            }
+            store["effects"].as_array_mut().unwrap().push(holder);
+            crate::auth::write_principal_root_object(
+                dir.path(),
+                &owner.principal_id,
+                &root,
+                &uri,
+                &path,
+                &serde_json::to_vec_pretty(&store).unwrap(),
+            )
+            .unwrap();
+        }
+        let before = read_store();
+        let response = gateway_router(state)
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri(ROUTE)
+                    .header("x-elastos-home-token", token.as_str())
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "effect_id": effect_id, "replacement_hash": REPLACEMENT_HASH,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let hash_reuse = matches!(refused, "wallet" | "replacement");
+        assert_eq!(
+            response.status(),
+            if hash_reuse {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::FORBIDDEN
+            },
+            "{refused}"
+        );
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if hash_reuse {
+            assert_eq!(
+                body["message"],
+                "This transaction hash belongs to another Wallet attempt."
+            );
+        }
+        assert!(chain.requests.lock().unwrap().is_empty(), "{refused}");
+        assert_eq!(read_store(), before, "{refused}");
+    }
 }
