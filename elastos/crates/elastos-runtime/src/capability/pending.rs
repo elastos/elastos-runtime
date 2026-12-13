@@ -951,7 +951,7 @@ impl PendingRequestStore {
         &self,
         request_id: &str,
         capability_manager: &super::manager::CapabilityManager,
-    ) {
+    ) -> std::io::Result<()> {
         struct ScopedRevokePin<'a> {
             store: &'a PendingRequestStore,
             request_id: &'a str,
@@ -967,7 +967,7 @@ impl PendingRequestStore {
         }
 
         let Some(token_id) = self.begin_revoke_grant(request_id) else {
-            return;
+            return Ok(());
         };
         let mut pin = ScopedRevokePin {
             store: self,
@@ -986,15 +986,14 @@ impl PendingRequestStore {
             Some(ref tok) => capability_manager.durable_inactivity(tok).await.is_some(),
             None => false,
         };
-        if already_durable
-            || capability_manager
+        if !already_durable {
+            capability_manager
                 .revoke(token_id, "Revoked by user")
-                .await
-                .is_ok()
-        {
-            pin.armed = false;
-            self.finalize_revoked_grant(request_id, "Revoked by user");
+                .await?;
         }
+        pin.armed = false;
+        self.finalize_revoked_grant(request_id, "Revoked by user");
+        Ok(())
     }
 
     /// Atomically run epoch advancement and revoke all granted requests under ONE write lock
