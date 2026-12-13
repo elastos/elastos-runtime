@@ -264,6 +264,7 @@ impl CapabilityStore {
     }
 
     /// Advance the epoch (mass revocation), returning the unchanged epoch on failure.
+    #[cfg(test)]
     pub fn advance_epoch(&self) -> u64 {
         self.try_advance_epoch()
             .unwrap_or_else(|_| self.epoch.load(Ordering::SeqCst))
@@ -662,16 +663,13 @@ impl CapabilityStore {
             } else {
                 None
             };
-            // If an epoch advance crashed after committing `epoch` before compacting old files,
-            // every record in `revoked_tokens`/`use_counts` is strictly from `< loaded_epoch`.
-            if state_epoch.is_some_and(|se| se < loaded_epoch) {
-                let empty_revoked = HashSet::new();
-                let empty_counts = HashMap::new();
-                self.persist_revoked_tokens(&empty_revoked, &empty_revoked)?;
-                self.persist_use_counts(&empty_counts, &empty_revoked)?;
-                Self::write_u64_durable(path, "state_epoch", loaded_epoch)?;
-                return Ok(());
-            }
+            // An older binary can advance `epoch` and write new revocations without updating
+            // `state_epoch` after Undo. Retain all entries and tag them with loaded_epoch below;
+            // their original epoch cannot be established safely from these legacy files.
+            self.state_epoch_dirty.store(
+                state_epoch.is_some_and(|se| se < loaded_epoch),
+                Ordering::SeqCst,
+            );
 
             // Load persisted use counts first so exhausted tokens are separated from explicit
             // revocations (preserving UseLimitExceeded while `#706` Undo still sees `revoked_tokens`).
@@ -1006,7 +1004,12 @@ mod tests {
             store.try_use_token_durable(&token_id, 1).await,
             Err(TryUseFailure::PersistenceFailed(_))
         ));
-        assert_eq!(store.get_use_count(&token_id).await, 0);
+        // Exhaustion already reached revoked_tokens for Undo, so memory also stays spent.
+        assert_eq!(store.get_use_count(&token_id).await, 1);
+        assert_eq!(
+            store.try_use_token_durable(&token_id, 1).await,
+            Err(TryUseFailure::LimitExceeded(1))
+        );
     }
 
     #[tokio::test]
@@ -1052,8 +1055,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_exhausted_once_token_writes_revoked_tokens_for_undo_and_recovers_crash_compaction(
-    ) {
+    async fn test_exhausted_once_token_writes_revoked_tokens_for_undo_and_retains_uncertain_epoch()
+    {
         let temp_dir = tempfile::tempdir().unwrap();
         let once_id = TokenId::from_bytes([11u8; 16]);
         {
@@ -1077,20 +1080,20 @@ mod tests {
         );
 
         // Simulate crash after `epoch` advanced to 1 while `state_epoch` remained 0 and files
-        // still contain epoch-0 entries: reload must immediately compact them away.
+        // still contain entries whose epoch is uncertain: retain them conservatively.
         fs::write(temp_dir.path().join("state_epoch"), b"0").unwrap();
         fs::write(temp_dir.path().join("epoch"), b"1").unwrap();
         let crashed_reload = CapabilityStore::with_persistence(temp_dir.path())
             .await
             .unwrap();
         assert_eq!(crashed_reload.current_epoch(), 1);
-        assert_eq!(crashed_reload.get_use_count(&once_id).await, 0);
+        assert_eq!(crashed_reload.get_use_count(&once_id).await, 1);
         assert!(fs::read_to_string(temp_dir.path().join("revoked_tokens"))
             .unwrap()
-            .is_empty());
+            .contains(&hex::encode(once_id.0)));
         assert_eq!(
             fs::read_to_string(temp_dir.path().join("state_epoch")).unwrap(),
-            "1"
+            "0"
         );
     }
 
@@ -1166,5 +1169,62 @@ mod tests {
             fs::read_to_string(temp_dir.path().join("state_epoch")).unwrap(),
             store.current_epoch().to_string()
         );
+    }
+    #[tokio::test]
+    async fn old_format_revocations_load_without_state_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = TokenId::from_bytes([41; 16]);
+        fs::write(dir.path().join("epoch"), "3").unwrap();
+        fs::write(
+            dir.path().join("revoked_tokens"),
+            format!("{}\n", hex::encode(id.0)),
+        )
+        .unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        assert_eq!(store.current_epoch(), 3);
+        assert!(store.is_token_revoked(&id).await);
+    }
+
+    #[tokio::test]
+    async fn undo_epoch_advance_preserves_old_binary_revocations_on_reupgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = TokenId::from_bytes([42; 16]);
+        let counted = TokenId::from_bytes([43; 16]);
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        store.try_advance_epoch().unwrap();
+        drop(store);
+        // An older binary advances only `epoch`, then writes new-epoch records.
+        fs::write(dir.path().join("epoch"), "2").unwrap();
+        fs::write(
+            dir.path().join("revoked_tokens"),
+            format!("{}\n", hex::encode(id.0)),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("use_counts"),
+            format!("{}:1:0\n", hex::encode(counted.0)),
+        )
+        .unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        assert_eq!(store.current_epoch(), 2);
+        assert!(store.is_token_revoked(&id).await);
+        assert_eq!(store.get_use_count(&counted).await, 1);
+        assert_eq!(store.entry_epochs.read().unwrap().get(&id), Some(&2));
+        store.persist().await.unwrap();
+        drop(store);
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        assert!(store.is_token_revoked(&id).await);
+        assert_eq!(store.get_use_count(&counted).await, 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_use_counts_is_refused_at_load() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("use_counts"), " ".repeat(101)).unwrap();
+        let err = CapabilityStore::with_persistence_and_limit(dir.path(), 100)
+            .await
+            .err()
+            .expect("oversized counts must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
