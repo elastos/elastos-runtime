@@ -80,7 +80,10 @@ class EvidenceTest(unittest.TestCase):
     def creator_receipt(self, creator, full=False):
         roles = list(self.peers) if full else ['custody-a', 'custody-b']
         peers = [self.peers[r] for r in roles if r != creator]
-        peers.append(dict(role='local', node_did=self.dids[creator], status='local_pinned'))
+        local = dict(role='local', node_did=self.dids[creator], status='local_pinned')
+        if hasattr(self, 'owner_summary'):
+            local['remote_receipt'] = self.owner_summary
+        peers.append(local)
         row = self.sign(creator, dict(cid=self.cid, status='network_available', replicas=len(roles),
                                       policy='verified', peer_selection=dict(replicas=peers)))
         self.log(creator, row)
@@ -104,6 +107,26 @@ class EvidenceTest(unittest.TestCase):
         outbox.write_text(json.dumps({(b'i'*32).hex(): dict(cid=self.cid, delivered=False)}))
         self.assertEqual(set(self.holders('custody-a')), {'custody-a', 'custody-b'})
         (self.root / 'custody-a/protected-content/custody-member-copies.json').unlink()
+        with self.assertRaises(AssertionError):
+            self.holders('custody-a')
+
+    def test_owner_outage_checks_own_ack_when_present(self):
+        outbox = self.root / 'custody-a/protected-content/custody-mint-handoffs.json'
+        outbox.write_text(json.dumps({(b'i'*32).hex(): dict(cid=self.cid, delivered=False)}))
+        self.owner_summary = self.peers['custody-a']['remote_receipt']
+        self.assertEqual(set(self.holders('custody-a')), {'custody-a', 'custody-b'})
+        ack = self.owner_summary['mint_replica_ack']
+        ack['signature'] = 'invalid'
+        with self.assertRaises(AssertionError):
+            self.holders('custody-a')
+
+    def test_owner_outage_binds_own_ack_to_quorum_journal(self):
+        outbox = self.root / 'custody-a/protected-content/custody-mint-handoffs.json'
+        outbox.write_text(json.dumps({(b'i'*32).hex(): dict(cid=self.cid, delivered=False)}))
+        self.owner_summary = self.peers['custody-a']['remote_receipt']
+        binding = self.owner_summary['mint_replica_ack']['payload']
+        binding['grant_sha256'] = '12' * 32
+        self.owner_summary['mint_replica_ack'] = self.sign('custody-a', binding)
         with self.assertRaises(AssertionError):
             self.holders('custody-a')
 

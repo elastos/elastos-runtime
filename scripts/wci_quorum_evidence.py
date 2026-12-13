@@ -372,6 +372,23 @@ def full_pool_proof(raw, mint):
                 journal_sha256=hashlib.sha256(raw).hexdigest())
 
 
+def verified_copy_ack(summary, cid, did, receipts, record, verify_signature, quorum):
+    """Check the member signature and bind its copy to the journaled acknowledgment."""
+    assert summary['verified'] and summary['cid'] == cid and summary['signer_did'] == did
+    ack = summary['mint_replica_ack']
+    verify_signature(ack, did, 'elastos.protected-content.mint-replica-receipt.v1')
+    binding = ack['payload']
+    assert HEX_ID.fullmatch(binding['grant_sha256'])
+    original = receipts[binding['receipt_sha256']]
+    assert original['replicas'] >= 1 and original['status'] == summary['status']
+    assert summary['status'] in ('local_pinned', 'available', 'network_available')
+    ack_digest = fingerprint(ack)
+    if quorum:
+        assert binding.get('retained_handoff') == 'elastos.protected-content.mint-handoff/v1'
+        assert ack_digest == record['ack'] and fingerprint(binding) == record['binding']
+    return ack_digest
+
+
 def verified_member_copies(proof, data, cid, creator, dids, verify_signature, *,
                            pool_fingerprint=None, creator_receipt_offset=None):
     """Bind both remote signatures to the exact Creator receipt and original member records."""
@@ -418,6 +435,11 @@ def verified_member_copies(proof, data, cid, creator, dids, verify_signature, *,
             if 'missing' in proof:
                 # Runtime retained the local custody ACK digest in the quorum journal.
                 # The member path also emits its own signed single-copy Content receipt.
+                for peer in creator_receipt['peer_selection']['replicas']:
+                    summary = peer.get('remote_receipt') or {}
+                    if peer.get('node_did') == dids[role] and 'mint_replica_ack' in summary:
+                        verified_copy_ack(summary, cid, dids[role], receipts[role], record,
+                                          verify_signature, True)
                 assert held_copy(data(role), cid)
                 outbox = data(role) / 'protected-content/custody-mint-handoffs.json'
                 pending = json.loads(outbox.read_bytes())[proof['missing']['operation']]
@@ -445,18 +467,9 @@ def verified_member_copies(proof, data, cid, creator, dids, verify_signature, *,
                  if p.get('role') == 'remote' and p.get('node_did') == dids[role]]
         assert len(peers) == 1
         summary = peers[0]['remote_receipt']
-        assert summary['verified'] and summary['cid'] == cid and summary['signer_did'] == dids[role]
-        ack = summary['mint_replica_ack']
-        verify_signature(ack, dids[role], 'elastos.protected-content.mint-replica-receipt.v1')
-        binding = ack['payload']
-        assert HEX_ID.fullmatch(binding['grant_sha256'])
-        original = receipts[role][binding['receipt_sha256']]
-        assert original['replicas'] >= 1 and original['status'] == summary['status']
-        assert summary['status'] in ('local_pinned', 'available', 'network_available')
-        ack_digest = fingerprint(ack)
-        if 'missing' in proof:
-            assert binding.get('retained_handoff') == 'elastos.protected-content.mint-handoff/v1'
-            assert ack_digest == record['ack'] and fingerprint(binding) == record['binding']
+        ack_digest = verified_copy_ack(summary, cid, dids[role], receipts[role], record,
+                                       verify_signature, 'missing' in proof)
+        binding = summary['mint_replica_ack']['payload']
         result[role] = dict(node_sha256=hashlib.sha256(bytes.fromhex(key)).hexdigest(), share_sha256=share, ack_sha256=ack_digest,
                             receipt_sha256=binding['receipt_sha256'])
     assert len({r['node_sha256'] for r in result.values()}) == len(roles)
