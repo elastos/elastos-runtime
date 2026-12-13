@@ -716,6 +716,7 @@ pub(crate) async fn build_market_listing_object(
     authority: &RuntimeWalletAuthority,
     start: &MarketListingStart,
     card_access: bool,
+    deadline: tokio::time::Instant,
 ) -> Result<serde_json::Value, MarketListingRefusal> {
     let located = LocatedMarketStart::locate(state, start).await?;
     let item = located.item().clone();
@@ -824,14 +825,20 @@ pub(crate) async fn build_market_listing_object(
         if offers.truncated {
             object["offers_truncated"] = serde_json::Value::Bool(true);
         }
-        if let Some(account) = account.as_ref() {
+        // Explore checks every visible card. Only a full listing needs balances.
+        if let Some(account) = account.as_ref().filter(|_| !card_access) {
             let pay_tokens = offers
                 .offers
                 .iter()
                 .filter_map(|offer| offer.get("pay_token")?.as_str());
-            let balances =
-                market_buyer_pay_token_balances(state, &item.network, &account.address, pay_tokens)
-                    .await;
+            let balances = market_buyer_pay_token_balances(
+                state,
+                &item.network,
+                &account.address,
+                pay_tokens,
+                deadline,
+            )
+            .await;
             if !balances.is_empty() {
                 object["buyer_balances"] = serde_json::json!(balances);
             }
@@ -939,9 +946,17 @@ async fn marketplace_listing_inner(
     // classification -- runs inside one deadline. A read that has not
     // answered by then is `unavailable`, the same answer as any other
     // unreadable chain or folder.
+    let started = tokio::time::Instant::now();
+    let deadline = started + MARKET_LISTING_DEADLINE;
     let answer = async {
-        match build_market_listing_object(&state, &authority, &request.start, request.card_access)
-            .await
+        match build_market_listing_object(
+            &state,
+            &authority,
+            &request.start,
+            request.card_access,
+            deadline,
+        )
+        .await
         {
             Ok(object) => Json(object).into_response(),
             Err(MarketListingRefusal::AssetMismatch) => (
@@ -993,8 +1008,6 @@ async fn marketplace_listing_inner(
                 .into_response(),
         }
     };
-    let started = tokio::time::Instant::now();
-    let deadline = started + MARKET_LISTING_DEADLINE;
     // The bridge owns response draining once a read is written. Prevent
     // queued reads from writing after this request has already timed out.
     let fence = DispatchFence::current()

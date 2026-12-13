@@ -3268,3 +3268,93 @@ async fn listing_object_states_the_buyers_pay_token_balances() {
             .to_ascii_lowercase()
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn listing_balances_skip_cards_and_keep_completed_reads_when_one_stalls() {
+    use tokio::time::Instant;
+
+    let mut chain = chain_with_item(LISTING_FOLDER, LISTING_KID);
+    // The native token sorts first and stalls. The other 31 sellers share
+    // eight tokens. Completed reads should free slots for the later tokens.
+    let mut offers = vec![default_listing_offers()[1].clone()];
+    for index in 1..=31 {
+        let mut offer = default_listing_offers()[0].clone();
+        offer["seller"] = json!(format!("0x{index:040x}"));
+        offer["pay_token"] = json!(format!("0x{:040x}", 8 - index % 8));
+        offers.push(offer);
+    }
+    chain.offers = Some(Value::Array(offers));
+    chain.never_answers = Some("balance");
+    let env = ListingEnv::new(
+        chain,
+        content_with(
+            LISTING_FOLDER,
+            "metadata.json",
+            &elastos_v1_metadata(LISTING_KID),
+        ),
+    )
+    .await;
+    let count = |op: &str| {
+        env.chain
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|request| request["op"] == op)
+            .count()
+    };
+    let mut card = item_start();
+    card["card_access"] = json!(true);
+    let (status, answer) = env.post(card).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["offers"].as_array().unwrap().len(), 32);
+    assert!(answer.get("buyer_balances").is_none());
+    assert_eq!((count("balance"), count("contract_call")), (0, 0));
+
+    let started = Instant::now();
+    let (status, answer) = env.post(item_start()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!((count("balance"), count("contract_call")), (1, 8));
+    let balances = answer["buyer_balances"].as_array().unwrap();
+    assert_eq!(balances.len(), 8);
+    for (index, entry) in balances.iter().enumerate() {
+        assert_eq!(entry["pay_token"], format!("0x{:040x}", index + 1));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn listing_balances_bound_stalled_reads_and_purchase_checks_again() {
+    use tokio::time::Instant;
+
+    let chain = ListingChainFixture {
+        never_answers: Some("contract_call"),
+        ..ListingChainFixture::default()
+    };
+    let env = ListingEnv::new(chain, ListingContentFixture::default()).await;
+    let tokens: Vec<_> = (1..=32).map(|n| format!("0x{n:040x}")).collect();
+    let started = Instant::now();
+    for (seconds_left, expected_calls) in [(1, 0), (30, 4)] {
+        let balances = market_buyer_pay_token_balances(
+            &env.state,
+            "base-mainnet",
+            &env.buyer_address,
+            tokens.iter().map(String::as_str),
+            started + Duration::from_secs(seconds_left),
+        )
+        .await;
+        assert!(balances.is_empty());
+        assert_eq!(env.chain.lock().unwrap().requests.len(), expected_calls);
+    }
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let purchase =
+        read_market_pay_token_balance(&env.state, "base-mainnet", &tokens[0], &env.buyer_address);
+    let started = Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(4), purchase)
+        .await
+        .expect("the purchase balance has its own deadline")
+        .unwrap_err();
+    assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert_eq!(env.chain.lock().unwrap().requests.len(), 5);
+}
