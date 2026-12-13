@@ -421,7 +421,7 @@ pub(super) fn rpc_transaction_chain_id(transaction: &Value) -> anyhow::Result<u6
 
 fn decode_quantity_digits(raw: &str, field: &str) -> anyhow::Result<Vec<u8>> {
     let padded;
-    let encoded = if raw.len() % 2 == 0 {
+    let encoded = if raw.len().is_multiple_of(2) {
         raw
     } else {
         padded = format!("0{raw}");

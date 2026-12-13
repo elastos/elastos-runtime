@@ -9,7 +9,6 @@ use super::listing_object::{
     LISTING_NATIVE_PAY_TOKEN,
 };
 use super::*;
-use sha2::Digest as _;
 use std::{
     path::PathBuf,
     process::Stdio,
