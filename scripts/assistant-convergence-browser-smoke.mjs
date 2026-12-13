@@ -99,7 +99,8 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === "/api/provider/model/offers_list") {
         json({ offers: [{ id: offerId, title: "Qwen installed fixture", operation: "text.generate",
-          input_modalities: ["text/plain"], output_modalities: ["text/plain"] }] }); return;
+          input_modalities: ["text/plain"], output_modalities: ["text/plain"],
+          context: { context_window_tokens: 4096, max_output_tokens: 1024 } }] }); return;
       }
       if (url.pathname === "/api/provider/model/runs_create") {
         json({ status: "error", code: "approval_required", message: "Approval required" }); return;
@@ -235,6 +236,9 @@ try {
   assert.ok(recovered, "Conflict must have a visible recovery entry");
   await choose(secondFrame, recovered.title);
   assert.equal(await secondFrame.locator("#agent-composer-input").inputValue(), firstDraft);
+  // Selecting the recovered session schedules a save that could overwrite the next fixture.
+  await until(() => stored.document.activeSessionId === recovered.id
+    && stored.document.composerDraft?.text === firstDraft, "recovered session selection saved");
   assertComplete(stored.document);
   assert.equal(calls.filter(call => call.path.includes("/runs_")).length, 0, "Opening, migration, modes and recovery must not invoke runs");
   stage = "pending approval stays tied to the saved prompt and connection";

@@ -460,7 +460,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (els.feeReplacementDialog?.open) return;
       if (event.key === "Escape" && document.querySelector(".menu-list:not([hidden])")) {
         event.preventDefault();
+        const trigger = document.activeElement?.closest(".menu")?.querySelector('[aria-expanded="true"]');
         closeCardMenus();
+        trigger?.focus({ preventScroll: true });
         return;
       }
       if (event.key === "Escape" && els.detailModal.classList.contains("active")) {
@@ -1475,7 +1477,25 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function renderSections() {
+    // Access and metadata can change while someone is using a card. Keep
+    // their place, but take the available actions from the new card.
+    const menu = els.storeSections.querySelector?.('[data-action="card-menu"][aria-expanded="true"]')
+      || els.storeSections.querySelector?.('[data-action="card-menu"]:focus');
+    const focusedAction = menu?.parentElement.contains(document.activeElement)
+      ? document.activeElement.dataset.action : null;
     drawSections();
+    if (menu && !menu.isConnected) {
+      const trigger = Array.from(els.storeSections.querySelectorAll('[data-action="card-menu"]'))
+        .find(button => button.dataset.mint === menu.dataset.mint);
+      if (trigger) {
+        if (menu.getAttribute("aria-expanded") === "true") openCardMenu(trigger);
+        if (focusedAction) {
+          const action = Array.from(trigger.parentElement.querySelectorAll("button:enabled"))
+            .find(button => button.dataset.action === focusedAction);
+          (action || trigger).focus({ preventScroll: true });
+        }
+      }
+    }
     // Every paint says which waiting items are on screen; only those keep a
     // re-check running.
     syncFinalityWatch();
@@ -4504,13 +4524,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "card-menu") {
           // One menu open at a time, and the control says which state it is
           // in so a screen reader is told the same thing the arrow shows.
-          const menu = target.parentElement?.querySelector(".menu-list");
           const open = target.getAttribute("aria-expanded") === "true";
           closeCardMenus();
-          if (menu && !open) {
-            menu.hidden = false;
-            target.setAttribute("aria-expanded", "true");
-          }
+          if (!open) openCardMenu(target);
         }
         if (action === "open-creator") {
           openApp(CREATOR_CAPSULE_ID);
@@ -4650,6 +4666,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A menu stays open only while it is being used. Anywhere else, Escape and
   // the next click close it -- including a click on the control that opened
   // it, which is what makes it a toggle.
+  function openCardMenu(trigger) {
+    const menu = trigger.parentElement.querySelector(".menu-list");
+    menu.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+  }
+
   function closeCardMenus() {
     document.querySelectorAll(".menu-list:not([hidden])").forEach((menu) => {
       menu.hidden = true;
