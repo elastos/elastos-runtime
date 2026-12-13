@@ -151,6 +151,14 @@ impl ForkChain {
         answer["data"].clone()
     }
 
+    async fn assert_access(&self, ledger: &str, id: &str, buyer: &str, expected: bool) {
+        let access = self.data(json!({
+            "op": "resolve_protected_content_item_access", "request_id": "market-race-access",
+            "network": NETWORK, "wallet": buyer, "ledger": ledger, "token_id": id, "block": "finalized"
+        })).await;
+        assert_eq!(access["has_access"], expected);
+    }
+
     async fn finalized_receipt(&self, hash: &Value) {
         tokio::time::timeout(Duration::from_secs(90), async {
             loop {
@@ -209,6 +217,10 @@ impl Provider for ForkChain {
             && request["from"] == self.second_buyer
             && self.hold_prepare.swap(false, Ordering::SeqCst);
         if held {
+            // The same unsigned request must be valid while the copy is still
+            // available. Only the winner's purchase runs between estimates.
+            let before = self.provider(request).await;
+            assert_eq!(before["status"], "ok", "{}", before["code"]);
             self.preparing.notify_one();
             self.proceed.notified().await;
         }
@@ -245,7 +257,8 @@ async fn finish_gateway_purchase(
     token: &str,
     body: &Value,
     fork: &ForkChain,
-    tx_hash: String,
+    tx_hash: &str,
+    buyer: &str,
 ) {
     tokio::time::timeout(Duration::from_secs(90), async {
         loop {
@@ -264,6 +277,9 @@ async fn finish_gateway_purchase(
     .await
     .expect("purchase did not complete");
     fork.finalized_receipt(&json!(tx_hash)).await;
+    let payment = fork.rpc("eth_getTransactionByHash", json!([tx_hash])).await;
+    assert_eq!(payment["from"], buyer);
+    assert_eq!(payment["value"], body["agreed"]["price"]);
 }
 
 #[tokio::test]
@@ -328,7 +344,15 @@ async fn buy_offer_losing_last_copy_retries_after_restock() {
         .as_str()
         .unwrap();
     let seller = mock_managed_evm_address(3).unwrap();
+    assert_ne!(env.buyer_address, fork.second_buyer);
+    // These deterministic test accounts can inherit delegated code at the
+    // fork block. Give just the three fixture wallets plain account behavior.
     for address in [&seller, &env.buyer_address, &fork.second_buyer] {
+        fork.rpc("anvil_setCode", json!([address, "0x"])).await;
+        assert_eq!(
+            fork.rpc("eth_getCode", json!([address, "latest"])).await,
+            "0x"
+        );
         fork.rpc("anvil_setBalance", json!([address, "0x1158e460913d00000"]))
             .await;
     }
@@ -365,6 +389,8 @@ async fn buy_offer_losing_last_copy_retries_after_restock() {
         json!({"item":{"chain_namespace":"eip155:8453","network":NETWORK,"ledger":ledger,"token_id":id,"kid":kid},
         "asset_uri":format!("elastos://{LISTING_FOLDER}"),"seller":seller,"agreed":{"price":price,"quantity":"0x1","pay_token":LISTING_NATIVE_PAY_TOKEN}})
     };
+    let second_balance = || fork.rpc("eth_getBalance", json!([fork.second_buyer, "latest"]));
+    let unspent = second_balance().await;
     let first = buy(FIRST_PRICE);
     let (_, waiting) = env.buy_offer(first.clone()).await;
     assert_eq!(
@@ -403,7 +429,14 @@ async fn buy_offer_losing_last_copy_retries_after_restock() {
         };
         tokio::join!(
             release_when_mined,
-            finish_gateway_purchase(&env, &env.token, &first, &fork, winner_hash.clone())
+            finish_gateway_purchase(
+                &env,
+                &env.token,
+                &first,
+                &fork,
+                &winner_hash,
+                &env.buyer_address
+            )
         );
     };
     let ((_, refused), ()) =
@@ -411,6 +444,7 @@ async fn buy_offer_losing_last_copy_retries_after_restock() {
             .await
             .expect("second buyer did not reach preparation");
     assert_eq!(refused["status"], "error");
+    assert_eq!(refused["code"], "library_error");
     assert!(
         fork.reverted.load(Ordering::SeqCst),
         "real chain preparation must observe the sold-out listing"
@@ -429,6 +463,12 @@ async fn buy_offer_losing_last_copy_retries_after_restock() {
     assert_eq!(env.wallet_transaction_requests().await, 1);
 
     assert!(offer(stock().await).is_none_or(|o| o["quantity"] == "0x0"));
+    fork.assert_access(ledger, id, &env.buyer_address, true)
+        .await;
+    fork.assert_access(ledger, id, &fork.second_buyer, false)
+        .await;
+    assert_eq!(second_balance().await, unspent);
+
     fork.seller_call(&seller, gateway, &sell_one(ledger, id, NEW_PRICE))
         .await;
     let restocked = offer(stock().await).unwrap();
@@ -438,6 +478,7 @@ async fn buy_offer_losing_last_copy_retries_after_restock() {
     assert_eq!(stale["code"], "terms_changed");
     assert_eq!(stale["current"]["price"], NEW_PRICE);
     assert_eq!(env.wallet_transaction_requests().await, 1);
+    assert_eq!(second_balance().await, unspent);
     let fresh = buy(NEW_PRICE);
     let (_, waiting) = env.buy_offer_with_token(&token, fresh.clone()).await;
     assert_eq!(
@@ -445,12 +486,12 @@ async fn buy_offer_losing_last_copy_retries_after_restock() {
         "{waiting}"
     );
     let loser_hash = env.wallet.complete_latest_transaction_approval().await;
-    finish_gateway_purchase(&env, &token, &fresh, &fork, loser_hash).await;
+    assert_ne!(loser_hash, winner_hash);
+    finish_gateway_purchase(&env, &token, &fresh, &fork, &loser_hash, &fork.second_buyer).await;
+    assert_eq!(env.wallet_transaction_requests().await, 2);
     assert!(offer(stock().await).is_none_or(|o| o["quantity"] == "0x0"));
     for buyer in [&env.buyer_address, &fork.second_buyer] {
-        let access = fork.data(json!({"op":"resolve_protected_content_item_access","request_id":"market-race-access",
-            "network":NETWORK,"wallet":buyer,"ledger":ledger,"token_id":id,"block":"finalized"})).await;
-        assert_eq!(access["has_access"], true);
+        fork.assert_access(ledger, id, buyer, true).await;
     }
     let approvals = env.wallet.approvals.lock().await;
     for principal in [&env.authority.principal_id, &loser.principal_id] {
