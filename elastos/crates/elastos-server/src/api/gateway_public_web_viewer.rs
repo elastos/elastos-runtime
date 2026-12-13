@@ -38,6 +38,10 @@ use serde_json::json;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+pub use super::gateway_public_web_viewer_item::{
+    ViewerChainAsset, ViewerContentDescription, ViewerItemRef, ViewerRendition,
+};
+
 type HmacSha256 = Hmac<Sha256>;
 
 const MAX_NONCE_TTL_SECS: u64 = 600;
@@ -263,6 +267,7 @@ pub struct CustodyOpenResult {
     pub expires_at: u64,
     pub content_kind: String,
     pub part_count: u32,
+    pub content: ViewerContentDescription,
 }
 
 /// Capacity for prepared-but-unopened custody viewers: overall and per wallet.
@@ -306,6 +311,15 @@ pub trait PublicWebViewerBackend: Send + Sync {
         mint_id: &str,
         range_or_part: MediaRequest,
     ) -> Result<StagedChunk, PublicWebViewerError>;
+
+    /// The custody mint this gateway holds a listing for at a chain asset.
+    async fn resolve_custody_mint(
+        &self,
+        _asset: &ViewerChainAsset,
+        _expected_chain_id: u64,
+    ) -> Result<String, PublicWebViewerError> {
+        Err(PublicWebViewerError::NotFound)
+    }
 
     async fn prepare_custody_viewer(
         &self,
@@ -744,6 +758,7 @@ impl ViewerState {
             message,
             nonce,
             expires_at,
+            server_time: issued_at,
         })
     }
 
@@ -971,6 +986,7 @@ struct ChallengeResponse {
     message: String,
     nonce: String,
     expires_at: u64,
+    server_time: u64,
 }
 
 #[derive(Deserialize)]
@@ -986,13 +1002,21 @@ struct VerifyRequest {
 struct VerifyResponse {
     token: String,
     expires_at: u64,
+    server_time: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CustodyPrepareRequest {
     wallet: String,
-    mint_id: String,
+    #[serde(default)]
+    mint_id: Option<String>,
+    #[serde(default)]
+    ledger: Option<String>,
+    #[serde(default)]
+    token_id: Option<String>,
+    #[serde(default)]
+    metadata_uri: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1000,6 +1024,8 @@ struct CustodyPrepareResponse {
     prepare_id: String,
     signing_message: String,
     expires_at: u64,
+    mint_id: String,
+    server_time: u64,
 }
 
 #[derive(Deserialize)]
@@ -1013,8 +1039,14 @@ struct CustodyOpenRequest {
 struct CustodyOpenResponse {
     token: String,
     expires_at: u64,
+    server_time: u64,
+    mint_id: String,
     content_kind: String,
     part_count: u32,
+    mime_type: String,
+    codecs: Option<String>,
+    total_bytes: Option<u64>,
+    renditions: Vec<ViewerRendition>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1198,6 +1230,7 @@ async fn health(
         .unwrap_or_default();
     Json(json!({
         "enabled": true,
+        "server_time": state.now(),
         "capacity": {
             "active_streams": active,
             "active_ip_buckets": active_ips,
@@ -1285,9 +1318,11 @@ async fn verify_inner(
         }
     }
     let token = state.issue_token(&pending.wallet, pending.mint_id.as_deref())?;
+    let now = state.now();
     Ok(VerifyResponse {
         token,
-        expires_at: state.now() + state.config.login_session_ttl_secs,
+        expires_at: now + state.config.login_session_ttl_secs,
+        server_time: now,
     })
 }
 
@@ -1301,21 +1336,41 @@ async fn custody_prepare(
         required_origin(&state.config, &headers)?;
         let ip = client_ip(&state.config, peer, &headers)?;
         let wallet = normalize_wallet(&input.wallet)?;
-        validate_custody_mint_id(&input.mint_id)?;
+        let item = ViewerItemRef::from_request(
+            input.mint_id,
+            input.ledger,
+            input.token_id,
+            input.metadata_uri,
+        )?;
+        if let ViewerItemRef::Mint(mint_id) = &item {
+            validate_custody_mint_id(mint_id)?;
+        }
         state.check_ip_rate(ip)?;
         let session = state.session_claims(&headers)?;
-        if !session.custody_scope().covers(&wallet, &input.mint_id) {
+        let mint_id = match item {
+            ViewerItemRef::Mint(mint_id) => mint_id,
+            ViewerItemRef::Chain(asset) => {
+                let mint_id = state
+                    .backend
+                    .resolve_custody_mint(&asset, state.config.expected_chain_id)
+                    .await?;
+                validate_custody_mint_id(&mint_id).map_err(|_| PublicWebViewerError::Backend)?;
+                mint_id
+            }
+        };
+        if !session.custody_scope().covers(&wallet, &mint_id) {
             tracing::debug!("public viewer: custody prepare refused for the presented session");
             return Err(PublicWebViewerError::Forbidden);
         }
         state.check_wallet_rate(&wallet)?;
         let _capacity = state.acquire_stream(ip, &wallet)?;
+        let now = state.now();
         let prepared = state
             .backend
             .prepare_custody_viewer(
                 &wallet,
-                &input.mint_id,
-                state.now(),
+                &mint_id,
+                now,
                 state.config.session_ttl_secs,
                 state.config.expected_chain_id,
                 PendingLimits {
@@ -1328,6 +1383,8 @@ async fn custody_prepare(
             prepare_id: prepared.prepare_id,
             signing_message: prepared.signing_message,
             expires_at: prepared.expires_at,
+            mint_id,
+            server_time: now,
         })
     }
     .await;
@@ -1377,11 +1434,18 @@ async fn custody_open(
                 return Err(error);
             }
         };
+        let content = opened.content;
         Ok::<_, PublicWebViewerError>(CustodyOpenResponse {
             token,
             expires_at: opened.expires_at,
+            server_time: state.now(),
+            mint_id: opened.mint_id,
             content_kind: opened.content_kind,
             part_count: opened.part_count,
+            mime_type: content.mime_type,
+            codecs: content.codecs,
+            total_bytes: content.total_bytes,
+            renditions: content.renditions,
         })
     }
     .await;
@@ -2056,6 +2120,10 @@ pub(in crate::api) mod tests {
     const ORIGIN_VALUE: &str = "https://base.ela.city";
     const MINT: &str = "base:8453:0xabc:7";
     const CUSTODY_MINT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    /// The chain asset the mock gateway holds a listing for, as `CUSTODY_MINT`.
+    const CUSTODY_LEDGER: &str = "0x00000000000000000000000000000000000000aa";
+    const CUSTODY_TOKEN_ID_HEX: &str = "0x2a";
+    const CUSTODY_TOKEN_URI: &str = "ipfs://bafyfolder";
 
     struct MockCustodyPending {
         wallet: String,
@@ -2156,6 +2224,27 @@ pub(in crate::api) mod tests {
             }
         }
 
+        async fn resolve_custody_mint(
+            &self,
+            asset: &ViewerChainAsset,
+            expected_chain_id: u64,
+        ) -> Result<String, PublicWebViewerError> {
+            if expected_chain_id != 8453
+                || asset.ledger != CUSTODY_LEDGER
+                || asset.token_id != CUSTODY_TOKEN_ID_HEX
+            {
+                return Err(PublicWebViewerError::NotFound);
+            }
+            if asset
+                .metadata_uri
+                .as_deref()
+                .is_some_and(|uri| uri != CUSTODY_TOKEN_URI)
+            {
+                return Err(PublicWebViewerError::Forbidden);
+            }
+            Ok(CUSTODY_MINT.to_string())
+        }
+
         async fn prepare_custody_viewer(
             &self,
             wallet: &str,
@@ -2226,6 +2315,25 @@ pub(in crate::api) mod tests {
                 expires_at: pending.expires_at,
                 content_kind: "media".to_string(),
                 part_count: 4,
+                content: ViewerContentDescription {
+                    mime_type: "video/mp4".to_string(),
+                    codecs: None,
+                    total_bytes: None,
+                    renditions: vec![
+                        ViewerRendition {
+                            rendition: 0,
+                            mime_type: "video/mp4".to_string(),
+                            codecs: "avc1.640028".to_string(),
+                            segment_count: 1,
+                        },
+                        ViewerRendition {
+                            rendition: 1,
+                            mime_type: "audio/mp4".to_string(),
+                            codecs: "mp4a.40.2".to_string(),
+                            segment_count: 1,
+                        },
+                    ],
+                },
             })
         }
 
@@ -2877,6 +2985,164 @@ pub(in crate::api) mod tests {
             .await
             .unwrap();
         assert_eq!(non_owner.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn prepare_by_chain_asset_and_open_return_every_contract_b_field() {
+        let clock = 1_800_000_000;
+        let now = Arc::new(AtomicU64::new(clock));
+        // The local PoC: the marketplace at https://localhost:3000 signs in
+        // with that origin's authority as its SIWE domain.
+        let mut config = enabled_config();
+        config.allowed_web_origins = vec!["https://localhost:3000".to_string()];
+        config.siwe_domain = "localhost:3000".to_string();
+        config.validate().unwrap();
+        let origin = "https://localhost:3000";
+        let (app, _state) = app_and_state(config, MockBackend::new(true), now);
+        let (key, wallet) = wallet_key(29);
+
+        // Login responses carry the gateway clock.
+        let challenge = app
+            .clone()
+            .oneshot(json_request(
+                "/siwe/challenge",
+                json!({ "wallet": wallet }),
+                origin,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(challenge.status(), StatusCode::OK);
+        let challenge: ChallengeResponse = response_json(challenge).await;
+        assert_eq!(challenge.server_time, clock);
+        assert!(challenge
+            .message
+            .starts_with("localhost:3000 wants you to sign in"));
+        let verified = app
+            .clone()
+            .oneshot(json_request(
+                "/siwe/verify",
+                json!({
+                    "message": challenge.message,
+                    "signature": sign(&key, &challenge.message),
+                }),
+                origin,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(verified.status(), StatusCode::OK);
+        let verified: serde_json::Value = response_json(verified).await;
+        assert_eq!(verified["server_time"], json!(clock));
+        let session = verified["token"].as_str().unwrap().to_string();
+
+        let prepare = |body: serde_json::Value| {
+            authed_json_request("/custody/prepare", &session, body, origin, peer(1))
+        };
+        // A decimal token id names the listing's `0x2a`; the ledger in any case.
+        let response = app
+            .clone()
+            .oneshot(prepare(json!({
+                "wallet": wallet,
+                "ledger": CUSTODY_LEDGER.to_ascii_uppercase().replace("0X", "0x"),
+                "token_id": "42",
+                "metadata_uri": CUSTODY_TOKEN_URI,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let prepared: serde_json::Value = response_json(response).await;
+        assert_eq!(prepared["mint_id"], json!(CUSTODY_MINT));
+        assert_eq!(prepared["server_time"], json!(clock));
+
+        // Unknown items, a different token URI and malformed names stay closed.
+        for (body, status) in [
+            (
+                json!({ "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "43" }),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                json!({
+                    "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "42",
+                    "metadata_uri": "ipfs://another",
+                }),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                json!({ "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "0x2a" }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({
+                    "wallet": wallet, "mint_id": CUSTODY_MINT,
+                    "ledger": CUSTODY_LEDGER, "token_id": "42",
+                }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({ "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "42", "chain": 1 }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let refused = app.clone().oneshot(prepare(body.clone())).await.unwrap();
+            assert_eq!(refused.status(), status, "{body}");
+        }
+
+        let response = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/open",
+                &session,
+                json!({
+                    "prepare_id": prepared["prepare_id"],
+                    "signature": sign(&key, prepared["signing_message"].as_str().unwrap()),
+                }),
+                origin,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let opened: serde_json::Value = response_json(response).await;
+        assert_eq!(opened["server_time"], json!(clock));
+        assert_eq!(opened["mint_id"], json!(CUSTODY_MINT));
+        assert_eq!(opened["content_kind"], json!("media"));
+        assert_eq!(opened["part_count"], json!(4));
+        assert_eq!(opened["mime_type"], json!("video/mp4"));
+        // Null and empty values are still sent: the browser requires every key.
+        let keys = opened.as_object().unwrap();
+        for key in ["codecs", "total_bytes", "renditions"] {
+            assert!(keys.contains_key(key), "{key} is missing");
+        }
+        assert_eq!(opened["codecs"], serde_json::Value::Null);
+        assert_eq!(opened["total_bytes"], serde_json::Value::Null);
+        assert_eq!(
+            opened["renditions"],
+            json!([
+                {"rendition": 0, "mime_type": "video/mp4", "codecs": "avc1.640028", "segment_count": 1},
+                {"rendition": 1, "mime_type": "audio/mp4", "codecs": "mp4a.40.2", "segment_count": 1},
+            ])
+        );
+
+        // The browser origin preflights every call with both headers.
+        let preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/custody/prepare")
+            .header(ORIGIN, "https://localhost:3000")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization,content-type",
+            )
+            .extension(ConnectInfo(peer(1)))
+            .body(Body::empty())
+            .unwrap();
+        let preflight = app.clone().oneshot(preflight).await.unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight.headers()["access-control-allow-origin"],
+            "https://localhost:3000"
+        );
     }
 
     #[tokio::test]
