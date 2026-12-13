@@ -9977,13 +9977,17 @@ mod tests {
     #[test]
     fn crashed_legacy_role_reinvite_with_backdated_timestamp_blocks_admin_removal() {
         let tmp = tempfile::tempdir().unwrap();
-        let owner = room_test_profile(tmp.path(), 260, "Owner", Some("own"));
-        let other_admin = room_test_profile(tmp.path(), 261, "OtherAdmin", Some("oadmin"));
-        let target = room_test_profile(tmp.path(), 262, "Target", Some("tgt"));
+        let owner = room_test_profile(tmp.path(), 250, "Owner", Some("own"));
+        let other_admin = room_test_profile(tmp.path(), 251, "OtherAdmin", Some("oadmin"));
+        let target = room_test_profile(tmp.path(), 252, "Target", Some("tgt"));
         seed_room_owner_for_test(tmp.path(), &owner.profile, "Role Crash Room");
 
-        let oa_inv =
-            invite_room_member_for_test(tmp.path(), &owner, &other_admin.profile_did, RoomRole::Admin);
+        let oa_inv = invite_room_member_for_test(
+            tmp.path(),
+            &owner,
+            &other_admin.profile_did,
+            RoomRole::Admin,
+        );
         let _ = accept_room_invite_for_test(tmp.path(), &other_admin, &oa_inv.invite_id);
 
         let tgt_inv1 =
@@ -9994,8 +9998,6 @@ mod tests {
         // with NO removal epoch in key_epochs) followed by an Owner-approved Admin re-invite whose
         // InviteAccepted epoch was written with a backdated signer timestamp before crash.
         let paths = storage_paths(tmp.path()).unwrap();
-        let reinv =
-            invite_room_member_for_test(tmp.path(), &owner, &target.profile_did, RoomRole::Admin);
         let mut members: Vec<RoomMemberRecord> = read_json_or_default(&paths.members_path).unwrap();
         for m in &mut members {
             if m.member_did == target.profile_did {
@@ -10009,6 +10011,17 @@ mod tests {
 
         let mut epochs: Vec<RoomKeyEpochRecord> =
             read_json_or_default(&paths.key_epochs_path).unwrap();
+        // Legacy removal has no typed transition, including the prior acceptance.
+        epochs.retain(|epoch| {
+            !matches!(
+                &epoch.transition,
+                Some(lifecycle::RoomMembershipTransition::InviteAccepted { member_did, .. })
+                    if member_did == &target.profile_did
+            )
+        });
+        write_json_atomic_with_sync(&paths.key_epochs_path, &epochs, true).unwrap();
+        let reinv =
+            invite_room_member_for_test(tmp.path(), &owner, &target.profile_did, RoomRole::Admin);
         let next_ep = epochs.last().map(|e| e.epoch + 1).unwrap_or(1);
         epochs.push(RoomKeyEpochRecord {
             epoch: next_ep,
@@ -10048,7 +10061,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.to_string().contains("already accepted") || err.to_string().contains("cannot remove"),
+            err.to_string().contains("already accepted")
+                || err.to_string().contains("cannot remove"),
             "other admin must never remove crashed Owner-approved Admin re-invite: {err}"
         );
     }
