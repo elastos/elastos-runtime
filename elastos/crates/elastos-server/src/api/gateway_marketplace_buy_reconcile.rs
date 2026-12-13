@@ -107,6 +107,29 @@ pub(super) async fn check_unraised_market_offer(
     Ok(())
 }
 
+/// Before the first Wallet request, so no approval gas is spent on a buy the
+/// chain would refuse. An unread balance refuses nothing: the chain decides.
+pub(super) async fn runtime_market_buy_funds_guard(
+    state: &GatewayState,
+    network: &str,
+    offer: &crate::protected_content_market::RuntimeMarketOffer,
+    buyer: &str,
+) -> anyhow::Result<()> {
+    match read_market_pay_token_balance(state, network, &offer.pay_token, buyer).await {
+        Ok(held) if market_balance_below_price(&held, &offer.price) == Some(true) => Err(
+            runtime_market_buy_refused(RuntimeMarketBuyRefusal::InsufficientBalance, line!()),
+        ),
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::debug!(
+                ?error,
+                "market purchase: buyer balance unread; the chain decides"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Inspect a recorded attempt under `runtime_market_purchase_driver_lock`.
 /// Returns `Ok(true)` if a stale unraised/unsigned attempt was retired (so the
 /// caller proceeds as a fresh purchase), or `Ok(false)` to keep/resume `attempt`.
@@ -124,6 +147,10 @@ pub(super) async fn preflight_existing_market_attempt(
     if runtime_market_attempt_unraised(state, attempt) {
         if attempt.offer.same_terms_as(agreed) {
             runtime_market_buy_custody_guard(state, item, asset_uri).await?;
+            // Only the first unsigned request can still avoid approval costs.
+            // A later balance must not block collection of a dispatched payment.
+            runtime_market_buy_funds_guard(state, &item.network, &attempt.offer, &attempt.address)
+                .await?;
             return Ok(false);
         }
         return retire_runtime_market_attempt(state, attempt);

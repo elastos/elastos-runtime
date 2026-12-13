@@ -984,6 +984,26 @@ async fn buy_offer_writes_the_capsule_parser_fixture() {
     );
     answers.insert("wallet_default".into(), answer);
 
+    // Refused before any Wallet request: the buyer holds less than the price.
+    let env = buy_env().await;
+    env.chain.lock().unwrap().token_balance = Some("0x0".into());
+    let (_, answer) = env
+        .buy_offer(buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN))
+        .await;
+    assert_refused(&answer, "insufficient_balance");
+    answers.insert("insufficient_balance".into(), answer);
+
+    // The chain refuses the buy's estimate for its allowance.
+    let env = buy_env().await;
+    let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
+    env.buy_offer(body.clone()).await;
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().prepare_error =
+        Some(estimate_refusal("transfer amount exceeds allowance"));
+    let (_, answer) = env.buy_offer(body).await;
+    assert_refused(&answer, "insufficient_allowance");
+    answers.insert("insufficient_allowance".into(), answer);
+
     let serialized = serde_json::to_string(&answers)
         .unwrap()
         .to_ascii_lowercase();
@@ -2201,4 +2221,111 @@ async fn buy_offer_returns_typed_allowance_reverted_and_cannot_land_codes() {
     let err = anyhow::Error::new(RuntimeMarketBuyRefusal::TransactionCannotLand);
     let rendered = crate::library::provider_error_from_for_test(&err);
     assert_eq!(rendered["code"], "transaction_cannot_land", "{rendered}");
+}
+
+/// What the node says when its gas estimate of a stage reverts for `reason`.
+fn estimate_refusal(reason: &str) -> String {
+    format!(
+        "EVM RPC request rejected: eth_estimateGas: code 3: execution reverted: ERC20: {reason}"
+    )
+}
+
+/// A buyer holding less of the pay token than the price is refused before
+/// the allowance approval, so no gas is spent on a buy the chain would refuse.
+#[tokio::test]
+async fn buy_offer_refuses_an_unfunded_buyer_before_any_wallet_request() {
+    let env = buy_env().await;
+    env.chain.lock().unwrap().token_balance = Some("0xf423f".into());
+    let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
+    let (_, answer) = env.buy_offer(body.clone()).await;
+    assert_refused(&answer, "insufficient_balance");
+    assert_eq!(env.wallet_transaction_requests().await, 0);
+    assert!(env.market_purchase().is_none());
+
+    // Funded, the same press raises the allowance approval.
+    env.chain.lock().unwrap().token_balance = Some("0xf4240".into());
+    let (_, answer) = env.buy_offer(body).await;
+    assert_eq!(
+        answer["buy_progress"]["stage"], "allowance_approval",
+        "{answer}"
+    );
+}
+
+/// An unreadable balance refuses nothing: the chain decides at the buy.
+#[tokio::test]
+async fn buy_offer_goes_ahead_when_the_balance_cannot_be_read() {
+    let env = buy_env().await;
+    env.chain.lock().unwrap().token_balance = Some("not a quantity".into());
+    let (_, answer) = env
+        .buy_offer(buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN))
+        .await;
+    assert_eq!(
+        answer["buy_progress"]["stage"], "allowance_approval",
+        "{answer}"
+    );
+}
+
+/// The chain refuses the buy at its estimate for funds after the allowance
+/// was approved: the answer says so, nothing more is raised, and the attempt
+/// is kept with its approval, so the press after funding asks only for the buy.
+#[tokio::test]
+async fn buy_offer_keeps_the_attempt_when_the_buy_estimate_is_refused_for_funds() {
+    let env = buy_env().await;
+    let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
+    env.buy_offer(body.clone()).await;
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().prepare_error =
+        Some(estimate_refusal("transfer amount exceeds balance"));
+
+    let (_, answer) = env.buy_offer(body.clone()).await;
+    assert_refused(&answer, "insufficient_balance");
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+    assert!(env.market_purchase().is_some());
+
+    env.chain.lock().unwrap().prepare_error = None;
+    let (_, answer) = env.buy_offer(body.clone()).await;
+    assert_eq!(
+        answer["buy_progress"]["stage"], "purchase_approval",
+        "{answer}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 2);
+
+    // A payment can use the entire balance. Checking it again must collect
+    // the same purchase, even when a fresh order would now be refused.
+    let pending = env.market_purchase().unwrap();
+    env.wallet.complete_latest_transaction_approval().await;
+    {
+        let mut chain = env.chain.lock().unwrap();
+        chain.token_balance = Some("0x0".into());
+        chain.has_access = true;
+    }
+    let (_, done) = env.buy_offer(body.clone()).await;
+    assert_eq!(done["status"], "ok", "{done}");
+    let (_, reopened) = env.buy_offer(body).await;
+    assert_eq!(reopened["data"], done["data"]);
+    assert_eq!(env.wallet_transaction_requests().await, 2);
+    assert_eq!(
+        env.market_purchase().unwrap().attempt_id,
+        pending.attempt_id
+    );
+}
+
+/// Any other revert at the estimate stays the plain failure, attempt kept (M1).
+#[tokio::test]
+async fn buy_offer_answers_plain_failure_on_any_other_estimate_revert() {
+    let env = buy_env().await;
+    let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
+    env.buy_offer(body.clone()).await;
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().prepare_error = Some(
+        "EVM RPC request rejected: eth_estimateGas: code 3: execution reverted: listing closed"
+            .into(),
+    );
+    let (_, answer) = env.buy_offer(body).await;
+    assert_eq!(answer["code"], "library_error", "{answer}");
+    assert_eq!(
+        answer["message"],
+        crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE
+    );
+    assert!(env.market_purchase().is_some());
 }

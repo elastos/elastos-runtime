@@ -43,6 +43,9 @@ const localMediaLedger = "0x2222222222222222222222222222222222222223";
 // A market whose items Base has not finalized yet. Its page runs on a held
 // clock, so waiting for finality takes no real time.
 const marketFinalityToken = "marketplace-market-finality-token";
+// The lag an installed Runtime sends with every catalog answer
+// (`finalityLagSecs`, its RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS).
+const RUNTIME_FINALITY_LAG_SECS = 20 * 60;
 const finalityNowSecs = 1_790_000_000;
 const finalityLedger = `0x${"f1".repeat(20)}`;
 // Published two minutes ago: the card starts waiting before any read.
@@ -1071,6 +1074,7 @@ function startServer() {
             needsApproval: false,
             items: [],
             note: "market directory request failed: error sending request",
+            finalityLagSecs: RUNTIME_FINALITY_LAG_SECS,
           });
           return;
         }
@@ -1081,11 +1085,18 @@ function startServer() {
             needsApproval: false,
             items: [],
             note: "market directory returned 502: bad gateway",
+            finalityLagSecs: RUNTIME_FINALITY_LAG_SECS,
           });
           return;
         }
         if (scenario.catalogNeedsApproval) {
-          json(response, { asOf: 1_790_000_000, unavailable: true, needsApproval: true, items: [] });
+          json(response, {
+            asOf: 1_790_000_000,
+            unavailable: true,
+            needsApproval: true,
+            items: [],
+            finalityLagSecs: RUNTIME_FINALITY_LAG_SECS,
+          });
           return;
         }
         json(response, {
@@ -1093,6 +1104,7 @@ function startServer() {
           unavailable: false,
           needsApproval: false,
           items: scenario.catalogItems || [],
+          finalityLagSecs: RUNTIME_FINALITY_LAG_SECS,
         });
         return;
       }
@@ -1105,6 +1117,11 @@ function startServer() {
         const body = await readJsonBody(request);
         requestLog.push({ path: url.pathname, token, method: request.method, body });
         const start = (body && body.start) || {};
+        const refreshed = state[token]?.refreshedListing;
+        if (refreshed && start.token_uri === refreshed.asset.uri) {
+          json(response, refreshed);
+          return;
+        }
         if (start.token_uri === importedListingUri) {
           json(response, { legacy_listing: true });
           return;
@@ -1305,6 +1322,10 @@ function startServer() {
             message: "Runtime custody purchase is unavailable",
             detail: "gateway_marketplace_buy.rs:488: HTTP 429 Too Many Requests",
           }));
+          return;
+        }
+        if (seller === marketSellerDeclined && scenario.fundsRefusal) {
+          json(response, buyOfferRefusal(scenario.fundsRefusal));
           return;
         }
         if (seller === marketSellerDeclined) {
@@ -1648,7 +1669,7 @@ function startServer() {
             status: "error",
             code: "library_error",
             message: "Runtime custody purchase is pending exact Wallet or Chain settlement",
-            buy_progress: {
+            buy_progress: state[token].buyProgress || {
               schema: "elastos.protected-content.buy-progress/v1",
               stage: "purchase_approval",
               resumable: true,
@@ -4225,7 +4246,8 @@ async function run() {
     // A purchase waiting on the person is not a failed purchase. The row says
     // whose turn it is, the control goes where the approval is, and nothing
     // reports an error over a purchase that is proceeding normally.
-    await page.goto(`http://127.0.0.1:${port}/fixture-media-pending-buy`);
+    await page.clock.install();
+        await page.goto(`http://127.0.0.1:${port}/fixture-media-pending-buy`);
     const pendingBuyFrame = await waitForMarketplaceFrame(page);
     await pendingBuyFrame.locator('[data-destination="media"]').click();
     // A card is read for access only near the viewport, so the person
@@ -4276,6 +4298,98 @@ async function run() {
       "The approval control must take the person to the wallet holding the request",
       walletOpen,
     );
+
+    // A refusal ends the old attempt. Only the person can start a new one.
+    const scenario = state[mediaPendingBuyToken];
+    const progress = (stage) => ({
+      schema: "elastos.protected-content.buy-progress/v1",
+      stage, resumable: stage !== "declined", awaits_person: false,
+    });
+    const requests = (method) => requestLog.filter((r) =>
+      r.path === "/api/provider/object/" + method && r.token === mediaPendingBuyToken);
+    const card = pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"]`);
+    const again = card.getByRole("button", { name: "Buy again" });
+    const confirm = pendingBuyFrame.locator('#detail-modal.active [data-action="confirm-buy"]');
+    await page.clock.fastForward(16 * 60_000);
+    const check = card.getByRole("button", { name: "Check status" });
+    await check.waitFor({ timeout: 3_000 });
+    assert(await card.locator('[data-action="open-wallet"]').isVisible(), "Approval stays available");
+    scenario.buyProgress = progress("declined");
+    await check.click();
+    await again.waitFor();
+    const declinedCount = requests("buy").length;
+    await again.click();
+    await confirm.waitFor({ timeout: 3_000 });
+    await pendingBuyFrame.locator('#detail-content .modal-footer [data-action="close-detail"]').click();
+    await again.click();
+    await confirm.waitFor();
+    assert(requests("buy").length === declinedCount, "Reviewing or cancelling terms must leave payment alone");
+
+    // After the page stops polling, resume the same purchase, even on the offer sheet.
+    scenario.buyProgress = progress("chain_settlement");
+    await confirm.click();
+    await card.getByText("Confirming...", { exact: true }).waitFor();
+    await page.clock.fastForward(16 * 60_000);
+    await check.waitFor({ timeout: 3_000 });
+    assert(requests("buy").length === declinedCount + 2, "Confirm and one status poll were expected");
+    scenario.buyProgress = progress("declined");
+    await check.click();
+    await again.waitFor();
+    assert(requests("buy").length === declinedCount + 3 && !await confirm.isVisible(),
+      "Check status must continue once without offering a new purchase");
+
+    scenario.buyOfferWaitingSellers = new Set([marketSellerDeclined]);
+    await pendingBuyFrame.locator("#import-listing-uri").fill(marketScenarioLink);
+    await pendingBuyFrame.locator("#import-listing-submit").click();
+    const sellerRow = pendingBuyFrame.locator(`.offer-row[data-seller="${marketSellerDeclined}"]`);
+    const price = sellerRow.locator(".offer-row-price");
+    const agreedPrice = await price.getAttribute("title");
+    await sellerRow.locator('[data-action="buy-offer"]').click();
+    await sellerRow.getByText("Confirming...", { exact: true }).waitFor();
+    await page.clock.fastForward(16 * 60_000);
+    const resumeOffer = sellerRow.getByRole("button", { name: /Check status/ });
+    await resumeOffer.waitFor({ timeout: 3_000 });
+    await pendingBuyFrame.locator('#detail-modal .modal-footer [data-action="close-detail"]').click();
+    const refreshed = marketScenarioListingFixture();
+    refreshed.asset.uri = `elastos://Qm${"X".repeat(44)}`;
+    const changedOffer = refreshed.offers.find((row) => row.seller === marketSellerDeclined);
+    changedOffer.price = "0x7a1200";
+    changedOffer.pay_token = mediaPayToken;
+    refreshed.offers.find((row) => row.seller === marketSellerRace).pay_token = marketUnknownPayToken;
+    refreshed.buyer_balances = [
+      { pay_token: marketUnknownPayToken, balance: "0x0" },
+      { pay_token: mediaPayToken, balance: "0x1e8480" },
+    ];
+    scenario.refreshedListing = refreshed;
+    await pendingBuyFrame.locator("#import-listing-uri").fill(refreshed.asset.uri);
+    await pendingBuyFrame.locator("#import-listing-submit").click();
+    await resumeOffer.waitFor();
+    assert(agreedPrice && await price.getAttribute("title") === agreedPrice,
+      "A new price must not replace the terms of the purchase in progress");
+    assert((await sellerRow.textContent()).includes("You have 0 units"),
+      "Check status must show the remaining balance of the agreed token");
+    scenario.buyOfferWaitingSellers.clear();
+    await resumeOffer.click();
+    await pendingBuyFrame.locator(".toast").filter({ hasText: "You declined this in your wallet." }).waitFor();
+    const offerRequests = requests("buy_offer");
+    assert(offerRequests.length === 3 && offerRequests.every((r) =>
+      JSON.stringify(r.body) === JSON.stringify(offerRequests[0].body)),
+      "The status check must send the original seller and terms once");
+
+    assert((await price.getAttribute("title")) === "8 USDC" && (await sellerRow.textContent()).includes("You have $2"),
+      "After decline the current offer must show its own price and balance");
+    for (const [code, text] of [
+      ["insufficient_balance", "enough USDC"],
+      ["insufficient_allowance", "USDC spending approval"],
+    ]) {
+      scenario.fundsRefusal = code;
+      const before = requests("buy_offer").length;
+      await sellerRow.locator('[data-action="buy-offer"]').click();
+      await pendingBuyFrame.locator(".toast").filter({ hasText: text }).waitFor();
+      await page.clock.fastForward(5_000);
+      assert(requests("buy_offer").length === before + 1 && await sellerRow.getByText("Buy", { exact: true }).isVisible(),
+        "A funds refusal must wait for a new buyer decision");
+    }
 
     await page.goto(`http://127.0.0.1:${port}/fixture-media-error`);
     const mediaErrorFrame = await waitForMarketplaceFrame(page);

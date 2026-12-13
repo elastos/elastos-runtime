@@ -8,8 +8,10 @@
 use super::*;
 
 /// A `buy_offer` answer the page decides on as data rather than by reading a
-/// sentence (§5.3). Every one of them is a refusal that raised nothing: no
-/// Wallet request, no purchase record.
+/// sentence (§5.3). Every one of them is a refusal that signed nothing. All
+/// but the funds refusals also raised nothing: no Wallet request, no
+/// purchase record. A funds refusal met when the chain estimates the buy
+/// keeps its attempt, approval included, so a Buy after funding resumes it.
 #[derive(Debug)]
 pub(crate) enum RuntimeMarketBuyRefusal {
     /// The offer's price or pay token is not what the buyer agreed to, or it
@@ -40,6 +42,10 @@ pub(crate) enum RuntimeMarketBuyRefusal {
     /// An unsigned or timed-out purchase transaction can no longer land because
     /// its wallet nonce was already spent.
     TransactionCannotLand,
+    /// The buyer's wallet holds less of the offer's pay token than its price.
+    InsufficientBalance,
+    /// The pay token's allowance to the payment processor is below the price.
+    InsufficientAllowance,
 }
 
 impl RuntimeMarketBuyRefusal {
@@ -56,6 +62,8 @@ impl RuntimeMarketBuyRefusal {
             Self::TransactionReverted => "transaction_reverted",
             Self::AllowanceReverted => "allowance_reverted",
             Self::TransactionCannotLand => "transaction_cannot_land",
+            Self::InsufficientBalance => "insufficient_balance",
+            Self::InsufficientAllowance => "insufficient_allowance",
         }
     }
 
@@ -1049,6 +1057,8 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
             // buyer agreed to (checked just above), canonical, and carrying
             // the processor an ERC-20 offer pays through.
             let offer = runtime_market_offer_from_listing(&plan.verified_listing);
+            runtime_market_buy_funds_guard(state, &item.network, &offer, &buyer_account.address)
+                .await?;
             // A new attempt draws its own identity (R23); resuming reuses the
             // recorded one, so only a genuinely new attempt is a new effect.
             let attempt_id = crate::protected_content_market::new_runtime_market_attempt_id()

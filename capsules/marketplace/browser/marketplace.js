@@ -153,8 +153,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   // What each purchase in flight is waiting for, keyed by mint. A purchase
   // lives in Runtime, not here: this only remembers what to show while this
-  // page stays open, and pressing Buy again after a reload resumes the same
-  // attempt rather than starting a second one.
+  // page stays open. After a reload, Continue resumes the same attempt.
   const pendingMediaBuys = new Map();
   const pendingDownloads = new Set();
   let importInFlight = false;
@@ -832,10 +831,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // An item the index published inside the finality window may not be
     // final yet, so its card starts waiting. Only shown cards are then read,
     // a few at a time; this asks the chain nothing by itself.
+    // Runtime sends how long finality usually trails a mint; without it no
+    // card is presumed waiting, and each one's own read decides.
     const nowSecs = Math.floor(Date.now() / 1000);
     for (const item of state.catalog) {
       const readyAt = item.catalogOnly && item.accessState === "available"
-        ? estimatedReadyAt(item.publishedAt, nowSecs)
+        ? estimatedReadyAt(item.publishedAt, nowSecs, answer.finalityLagSecs)
         : null;
       if (readyAt !== null) {
         finalityWatch.estimate(catalogLedgerKey(item), readyAt);
@@ -2326,6 +2327,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       : { value: shown, unit: token.symbol, title: `${exact} ${token.symbol}` };
   }
 
+  // The pay token's symbol, when this Home's table names it.
+  function payTokenSymbol(payToken) {
+    return payTokens.get(String(payToken || "").toLowerCase())?.symbol || "";
+  }
+
   // `digits` divided by 10^decimals, exactly, as a decimal string. No
   // division and no Number: the point is moved through the digit string.
   function shiftDecimal(digits, decimals) {
@@ -2615,24 +2621,20 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return `<button class="btn btn-primary ${size}" type="button" data-action="resume-buy" data-mint="${mint}">Continue</button>`;
     }
     if (buyState) {
-      // Whose turn it is decides what the control does. When it is the
-      // person's, the control takes them to the wallet holding the request;
-      // when it is the network's, there is nothing to press.
       if (buyState.kind === "declined") {
         return `<button class="btn btn-primary ${size}" type="button" data-action="buy-media" data-mint="${mint}">Buy again</button>`;
       }
+      // A wallet request can outlast polling. Keep both actions available.
+      const checkAgain = buyState.paused
+        ? `<button class="btn btn-primary ${size}" type="button" data-action="resume-buy" data-mint="${mint}">Check status</button>`
+        : "";
       if (buyState.awaitsPerson) {
-        return `<button class="btn btn-primary ${size}" type="button" data-action="open-wallet" data-mint="${mint}">Approve in wallet</button>`;
-      }
-      if (buyState.stage === "external_wallet_result") {
-        return `<button class="btn btn-primary ${size}" type="button" data-action="resume-buy" data-mint="${mint}">Check status</button>`;
+        return `<button class="btn btn-primary ${size}" type="button" data-action="open-wallet" data-mint="${mint}">Approve in wallet</button>${checkAgain}`;
       }
       if (buyState.feeReplacementEffectId) {
-        const checkAgain = buyState.paused
-          ? `<button class="btn btn-primary ${size}" type="button" data-action="resume-buy" data-mint="${mint}">Continue</button>`
-          : "";
         return `${checkAgain}<button class="btn btn-ghost ${size}" type="button" data-action="replace-buy-hash" data-mint="${mint}">Replacement hash</button>`;
       }
+      if (checkAgain) return checkAgain;
       return `<button class="btn btn-ghost ${size}" type="button" data-action="buy-media" data-mint="${mint}" disabled aria-busy="true">${escapeHtml(buyStateLabel(buyState))}</button>`;
     }
     // The one control that acts on the item itself. What surrounds it -- the
@@ -3021,7 +3023,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // has already waited minutes to see them.
   function showBuyConfirmation(mintId) {
     const listing = state.mediaListings.find((entry) => entry.mintId === mintId);
-    if (!listing || listing.accessState !== "available" || pendingMediaBuys.has(mintId)) {
+    const pending = pendingMediaBuys.get(mintId);
+    if (!listing || listing.accessState !== "available" || (pending && pending.kind !== "declined")) {
       return;
     }
     detailPreviousFocus = document.activeElement;
@@ -3395,6 +3398,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
                 highlighted: offer.seller === changedFor && !offer._gone,
                 owned: Boolean(ownership) || elsewhere,
                 inProgress,
+                buyerBalances: listing.buyerBalances,
               })).join("")
               : `<li class="offer-row offer-row-empty">No live offers.</li>`}
           </ul>
@@ -3501,8 +3505,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A control that cannot act right now is `aria-disabled`, not `disabled`:
   // it keeps focus through a repaint, and it carries no `data-action`, so
   // pressing it does nothing.
-  function renderOfferRow(offer, { busy, highlighted, owned, inProgress } = {}) {
-    const money = formatMoney(offer);
+  function renderOfferRow(offer, { busy, highlighted, owned, inProgress, buyerBalances } = {}) {
+    // A seller can change the pay token while a purchase settles. Use the
+    // recorded terms for both the price and the balance on that row.
+    const terms = inProgress?.recorded?.seller === offer.seller ? inProgress.recorded : offer;
+    const money = formatMoney(terms);
     const sellerLabel = abbreviateAddress(offer.seller);
     const seller = escapeAttr(offer.seller);
     let meta = `${escapeHtml(uint256Decimal(offer.quantity))} available${highlighted ? " · new terms" : ""}`;
@@ -3520,17 +3527,25 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     } else if (inProgress && inProgress.seller === offer.seller) {
       // The purchase Runtime recorded for this seller: Continue sends exactly
       // the recorded terms, which is what lets Runtime resume it.
-      const recordedMoney = inProgress.recorded ? formatMoney(inProgress.recorded) : money;
-      meta = `Purchase in progress · ${escapeHtml(recordedMoney.value)}${recordedMoney.unit ? ` ${escapeHtml(recordedMoney.unit)}` : ""}`;
+      meta = "Purchase in progress";
       rowClass = " offer-row-in-progress";
-      const label = busy?.stage === "external_wallet_result" ? "Check status" : "Continue";
+      const label = busy?.paused ? "Check status" : "Continue";
       const accessibleLabel = label === "Continue" ? `Continue the purchase from ${offer.seller}` : `Check status of the purchase from ${offer.seller}`;
       action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(accessibleLabel)}">${label}</button>`;
+      if (busy?.awaitsPerson) {
+        action += `<button class="modal-btn secondary" type="button" data-action="open-wallet" data-seller="${seller}">Approve in wallet</button>`;
+      }
     } else if (inProgress) {
       meta = OFFER_IN_PROGRESS_COPY;
       action = `<button class="modal-btn secondary" type="button" aria-disabled="true" data-seller="${seller}" aria-label="${escapeAttr(`Buy from ${offer.seller}: ${OFFER_IN_PROGRESS_COPY}`)}">Buy</button>`;
     } else {
       action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(`Buy from ${offer.seller} for ${money.title}`)}" title="${escapeAttr(`Buy from ${offer.seller}`)}">Buy</button>`;
+    }
+    // Balance is informational. Runtime decides whether a new payment can start.
+    const held = buyerBalances?.[terms.payToken];
+    if (held && !offer._gone) {
+      const balance = formatMoney({ price: held, payToken: terms.payToken });
+      meta += ` · You have ${escapeHtml(balance.value)}${balance.unit ? ` ${escapeHtml(balance.unit)}` : ""}`;
     }
     if (busy?.feeReplacementEffectId && !owned && !offer._gone) {
       action += `<button class="modal-btn secondary" type="button" data-action="replace-buy-hash" data-seller="${seller}">Replacement hash</button>`;
@@ -3575,21 +3590,21 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     };
   }
 
-  function offerBareOutcomeMessage(kind) {
+  function offerBareOutcomeMessage(kind, payToken) {
     if (kind === "own_offer") {
       return "You can’t buy your own offer.";
     }
     if (kind === "already_owned") {
       return "You already own this.";
     }
-    if (kind === "transaction_reverted" || kind === "allowance_reverted" || kind === "transaction_cannot_land") {
-      return buyRefusalCopy({ code: kind }) || "The purchase did not finish.";
+    if (kind === "asset_mismatch") {
+      return "This listing no longer matches the item.";
     }
-    return "This listing no longer matches the item.";
+    return buyRefusalCopy({ code: kind }, payTokenSymbol(payToken)) || "The purchase did not finish.";
   }
 
-  // Mirrors `buyMedia`: the same poll budget, the same stages, resumed by
-  // pressing Buy again rather than by this loop retrying on its own. Unlike
+  // Mirrors `buyMedia`: the same poll budget and stages. Check status
+  // resumes the original request after polling pauses. Unlike
   // `buyMedia`, progress is shown in the sheet itself (one row per offer,
   // Task 9), not on a card, and `terms_changed` re-renders the sheet with
   // the fresh terms rather than ever retrying with the old ones. Every
@@ -3605,8 +3620,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (inProgress && (inProgress.recorded === null || inProgress.seller !== offer.seller)) {
       return;
     }
-    const body = buyOfferRequestBody(listing, offer);
-    pendingOfferBuys.set(key, { seller: offer.seller, kind: "wait", stage: "", awaitsPerson: false, connectorId: "" });
+    // A reopened sheet may have fresh terms. Keep the original request.
+    const body = pending?.body || buyOfferRequestBody(listing, offer);
+    pendingOfferBuys.set(key, { seller: offer.seller, offer, body, kind: "wait", stage: "", awaitsPerson: false, connectorId: "" });
     renderOfferSheetIfShowing(listing.item);
     const deadline = Date.now() + BUY_POLL_BUDGET_MS;
     for (;;) {
@@ -3701,9 +3717,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         || outcome.kind === "transaction_reverted"
         || outcome.kind === "allowance_reverted"
         || outcome.kind === "transaction_cannot_land"
+        || outcome.kind === "insufficient_balance"
+        || outcome.kind === "insufficient_allowance"
       ) {
         pendingOfferBuys.delete(key);
-        showToast(offerBareOutcomeMessage(outcome.kind), true);
+        showToast(offerBareOutcomeMessage(outcome.kind, offer.payToken), true);
         renderOfferSheetIfShowing(listing.item);
         return;
       }
@@ -3716,23 +3734,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return;
       }
       if (outcome.kind === "wait") {
-        const waiting = {
-          seller: offer.seller,
-          ...outcome,
-          ...(outcome.feeReplacementEffectId ? { offer } : {}),
-        };
-        if (waiting.stage === "external_wallet_result") {
-          pendingOfferBuys.set(key, { ...waiting, offer, paused: true });
-          renderOfferSheetIfShowing(listing.item);
-          return;
-        }
-        if (Date.now() > deadline) {
-          if (waiting.feeReplacementEffectId) {
-            pendingOfferBuys.set(key, { ...waiting, paused: true });
-          } else {
-            pendingOfferBuys.delete(key);
-            showToast("This purchase is still settling. Press Buy to pick it up again.", false);
-          }
+        const waiting = { seller: offer.seller, offer, body, ...outcome };
+        if (waiting.stage === "external_wallet_result" || Date.now() > deadline) {
+          pendingOfferBuys.set(key, { ...waiting, paused: true });
           renderOfferSheetIfShowing(listing.item);
           return;
         }
@@ -4176,20 +4180,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             setBuyState(mintId, outcome);
             return;
           }
-          if (outcome.stage === "external_wallet_result") {
+          if (outcome.stage === "external_wallet_result" || Date.now() > deadline) {
             setBuyState(mintId, { ...outcome, paused: true });
-            return;
-          }
-          if (Date.now() > deadline) {
-            // Out of the time this page will spend watching. The purchase is
-            // still Runtime's, so say what is true rather than calling it
-            // failed: pressing Buy picks the same attempt back up.
-            if (outcome.feeReplacementEffectId) {
-              setBuyState(mintId, { ...outcome, paused: true });
-            } else {
-              pendingMediaBuys.delete(mintId);
-              showToast("This purchase is still settling. Press Buy to pick it up again.", false);
-            }
             return;
           }
           setBuyState(mintId, outcome);
@@ -4568,6 +4560,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "confirm-buy") {
           const mintId = target.dataset.mint;
           closeDetail();
+          if (pendingMediaBuys.get(mintId)?.kind === "declined") {
+            pendingMediaBuys.delete(mintId);
+          }
           buyMedia(mintId);
         }
         if (action === "open-wallet") {

@@ -759,7 +759,19 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
         {
             return Ok(RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult);
         }
-        Err(error) => return Err(purchase_unavailable!()(error)),
+        Err(error) => {
+            if let Some(refusal) =
+                super::custody_buy_reconcile::runtime_custody_stage_funds_refusal(&error)
+            {
+                tracing::warn!(
+                    effect_id = %request.effect_id,
+                    code = refusal.code(),
+                    "runtime custody purchase: the chain refused the stage at estimation; nothing signed"
+                );
+                return Err(runtime_market_buy_refused(refusal, line!()));
+            }
+            return Err(purchase_unavailable!()(error));
+        }
     }
     let completion = match complete_runtime_transaction_effect(
         state,
