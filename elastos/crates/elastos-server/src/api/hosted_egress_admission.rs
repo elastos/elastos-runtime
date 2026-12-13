@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use tokio::sync::{watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+#[cfg(any(test, target_os = "macos"))]
+use tokio::sync::OwnedRwLockReadGuard;
+use tokio::sync::{watch, OwnedRwLockWriteGuard, RwLock};
 
 static HOSTED_REVOCATION_EPOCH: AtomicU64 = AtomicU64::new(0);
 static HOSTED_REVOCATION_WRITERS: AtomicUsize = AtomicUsize::new(0);
@@ -18,6 +20,7 @@ fn revocation_watch() -> &'static watch::Sender<u64> {
     })
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn subscribe_hosted_revocation() -> watch::Receiver<u64> {
     let mut rx = revocation_watch().subscribe();
     rx.borrow_and_update();
@@ -26,10 +29,12 @@ pub(crate) fn subscribe_hosted_revocation() -> watch::Receiver<u64> {
 
 /// Returns a monotonically increasing counter bumped synchronously whenever any hosted egress
 /// decision, grant, proof binding, or out-of-band job binding revocation/mutation commits.
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn hosted_revocation_epoch() -> u64 {
     HOSTED_REVOCATION_EPOCH.load(Ordering::SeqCst)
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn hosted_revocation_writers_in_flight() -> usize {
     HOSTED_REVOCATION_WRITERS.load(Ordering::SeqCst)
 }
@@ -42,6 +47,7 @@ pub(crate) fn bump_hosted_revocation_epoch() {
 /// Executes `f` while holding a non-blocking read lock on `HOSTED_WRITE_FENCE`, preventing any
 /// concurrent `HostedRevocationWriteGuard` publication or `begin_hosted_end` fence from committing
 /// between an authority check and the kernel socket `try_write` syscall.
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn with_revocation_read_fence<R>(f: impl FnOnce() -> R) -> Option<R> {
     let Ok(_guard) = HOSTED_WRITE_FENCE.try_read() else {
         return None;
@@ -86,11 +92,13 @@ pub(super) struct AdmissionGate {
 
 /// Read-side admission guard held across the full lifetime of an admitted egress request,
 /// including HTTP/SSE streaming bodies and `record_job_create`.
+#[cfg(any(test, target_os = "macos"))]
 pub(super) struct AdmissionLease {
     _read: OwnedRwLockReadGuard<()>,
     pub(super) ended: watch::Receiver<u64>,
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(super) async fn acquire_admission(gate: &Arc<AdmissionGate>) -> AdmissionLease {
     let read = gate.lock.clone().read_owned().await;
     let mut ended = gate.changed.subscribe();

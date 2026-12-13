@@ -322,6 +322,7 @@ pub(super) fn request(
     Ok(id)
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn validate_connection(scope: &EgressScope, connection: &ConnectionScope) -> anyhow::Result<()> {
     validate_scope(scope)?;
     anyhow::ensure!(
@@ -647,6 +648,7 @@ pub(super) fn approved_ids_locked(
         .collect())
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(super) fn active_locked(
     guard: &DecisionLockGuard<'_>,
     data_dir: &Path,
@@ -709,6 +711,7 @@ fn active_from_file(
     })
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(super) fn active_connection_locked(
     guard: &DecisionLockGuard<'_>,
     data_dir: &Path,
