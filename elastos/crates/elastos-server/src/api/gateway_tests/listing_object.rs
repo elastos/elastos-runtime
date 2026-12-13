@@ -121,6 +121,12 @@ pub(super) struct ListingChainFixture {
     pub(super) broadcast_error: Option<String>,
     /// Every transaction receipt reads as mined and reverted (`status` 0x0).
     pub(super) revert_receipt: bool,
+    /// What `balanceOf` answers for any holder; `None` is more than any
+    /// fixture price, so no buy is refused for funds.
+    pub(super) token_balance: Option<String>,
+    /// The node refuses every `prepare_transaction` (its gas estimate) with
+    /// this sentence of its own.
+    pub(super) prepare_error: Option<String>,
     /// Run once, the next time the named op is asked -- to act as another
     /// driver of the same purchase between two steps of this one.
     pub(super) hooks: HashMap<&'static str, Box<dyn FnOnce() + Send>>,
@@ -367,6 +373,25 @@ impl ListingChainStub {
                         "blockNumber": "0x2a",
                         "logs": [],
                     }
+                }
+            }),
+            Some("prepare_transaction") if fixture.prepare_error.is_some() => json!({
+                "status": "error",
+                "code": "upstream_rpc_error",
+                "message": fixture.prepare_error.clone().unwrap_or_default(),
+            }),
+            Some("contract_call") if text("data").starts_with("0x70a08231") => json!({
+                "status": "ok",
+                "data": {
+                    "schema": "elastos.chain.contract_call/v1",
+                    "network": text("network"),
+                    "to": text("to"),
+                    "data": text("data"),
+                    "block": "latest",
+                    "result": fixture
+                        .token_balance
+                        .clone()
+                        .unwrap_or_else(|| format!("0x{:064x}", u128::MAX)),
                 }
             }),
             Some("broadcast_transaction") if fixture.broadcast_error.is_some() => json!({
@@ -3186,4 +3211,36 @@ pub(super) fn listing_market_item() -> crate::protected_content_market::RuntimeM
         operative: LISTING_OPERATIVE.to_string(),
         kid: None,
     }
+}
+
+/// The Buy sheet is told what the buyer holds of each pay token the offers
+/// name -- the balance, never the account.
+#[tokio::test]
+async fn listing_object_states_the_buyers_pay_token_balances() {
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(
+            LISTING_FOLDER,
+            "metadata.json",
+            &elastos_v1_metadata(LISTING_KID),
+        ),
+    )
+    .await;
+    env.chain.lock().unwrap().token_balance = Some("0x186a0".into());
+    let (status, object) = env.post(item_start()).await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    let balances = object["buyer_balances"].as_array().expect("buyer_balances");
+    assert!(
+        balances.contains(&json!({ "pay_token": LISTING_PAY_TOKEN, "balance": "0x186a0" })),
+        "{object}"
+    );
+    assert!(balances
+        .iter()
+        .any(|entry| entry["pay_token"] == LISTING_NATIVE_PAY_TOKEN));
+    let serialized = object.to_string().to_ascii_lowercase();
+    assert!(!serialized.contains(
+        &env.buyer_address
+            .trim_start_matches("0x")
+            .to_ascii_lowercase()
+    ));
 }

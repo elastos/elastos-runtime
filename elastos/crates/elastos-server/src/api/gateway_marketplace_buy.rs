@@ -8,8 +8,10 @@
 use super::*;
 
 /// A `buy_offer` answer the page decides on as data rather than by reading a
-/// sentence (§5.3). Every one of them is a refusal that raised nothing: no
-/// Wallet request, no purchase record.
+/// sentence (§5.3). Every one of them is a refusal that signed nothing. All
+/// but the funds refusals also raised nothing: no Wallet request, no
+/// purchase record. A funds refusal met when the chain estimates the buy
+/// keeps its attempt, approval included, so a Buy after funding resumes it.
 #[derive(Debug)]
 pub(crate) enum RuntimeMarketBuyRefusal {
     /// The offer's price or pay token is not what the buyer agreed to, or it
@@ -33,6 +35,10 @@ pub(crate) enum RuntimeMarketBuyRefusal {
     /// is the recorded attempt's offer, or `None` when the purchase in
     /// progress is not a market offer the page can show.
     AttemptInProgress { current: Option<serde_json::Value> },
+    /// The buyer's wallet holds less of the offer's pay token than its price.
+    InsufficientBalance,
+    /// The pay token's allowance to the payment processor is below the price.
+    InsufficientAllowance,
 }
 
 impl RuntimeMarketBuyRefusal {
@@ -46,6 +52,8 @@ impl RuntimeMarketBuyRefusal {
                 crate::protected_content_runtime::RuntimeCustodyElsewhere::CODE
             }
             Self::AttemptInProgress { .. } => "attempt_in_progress",
+            Self::InsufficientBalance => "insufficient_balance",
+            Self::InsufficientAllowance => "insufficient_allowance",
         }
     }
 
@@ -1007,6 +1015,13 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
     if let Some(existing) = existing.as_ref() {
         if runtime_market_attempt_unraised(state, existing) {
             runtime_market_buy_custody_guard(state, &item, &asset_uri).await?;
+            runtime_market_buy_funds_guard(
+                state,
+                &item.network,
+                &existing.offer,
+                &existing.address,
+            )
+            .await?;
         }
     }
     let (purchase, buyer_account) = match existing {
@@ -1073,6 +1088,8 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
             // buyer agreed to (checked just above), canonical, and carrying
             // the processor an ERC-20 offer pays through.
             let offer = runtime_market_offer_from_listing(&plan.verified_listing);
+            runtime_market_buy_funds_guard(state, &item.network, &offer, &buyer_account.address)
+                .await?;
             // A new attempt draws its own identity (R23); resuming reuses the
             // recorded one, so only a genuinely new attempt is a new effect.
             let attempt_id = crate::protected_content_market::new_runtime_market_attempt_id()
@@ -1231,6 +1248,29 @@ fn runtime_market_attempt_unraised(
         .as_ref()
         .unwrap_or(&attempt.acquisition_stage);
     !runtime_transaction_approval_raised(state, &attempt.principal_id, &first.approval_request_id)
+}
+
+/// Before the first Wallet request, so no approval gas is spent on a buy the
+/// chain would refuse. An unread balance refuses nothing: the chain decides.
+async fn runtime_market_buy_funds_guard(
+    state: &GatewayState,
+    network: &str,
+    offer: &crate::protected_content_market::RuntimeMarketOffer,
+    buyer: &str,
+) -> anyhow::Result<()> {
+    match read_market_pay_token_balance(state, network, &offer.pay_token, buyer).await {
+        Ok(held) if market_balance_below_price(&held, &offer.price) == Some(true) => Err(
+            runtime_market_buy_refused(RuntimeMarketBuyRefusal::InsufficientBalance, line!()),
+        ),
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::debug!(
+                ?error,
+                "market purchase: buyer balance unread; the chain decides"
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Access evidence: from `hasAccessByContentId` asked with the item's proven

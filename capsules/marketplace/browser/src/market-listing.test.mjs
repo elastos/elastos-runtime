@@ -10,6 +10,7 @@ import {
   CUSTODY_UNRESOLVED_LABEL,
   MARKET_CUSTODY_ROUTES,
   buyRefusalCopy,
+  fundsRefusalCopy,
   offerCompletionMessage,
   DOWNLOAD_CONFIRMING_COPY,
   DOWNLOAD_PROGRESS_COPY,
@@ -806,4 +807,54 @@ test("an expired external handoff stops both buy paths with the wallet check ins
   assert.equal(parseBuyOfferAnswer(answer).kind, "failed");
   assert.equal(buyRefusalCopy(answer), answer.message);
   assert.equal(buyRefusalCopy({ ...answer, approval_closed: undefined }), null);
+});
+
+test("buyer balances parse to a pay-token map, and only in their exact shape", () => {
+  const token = addr(9);
+  const listed = parseMarketListing(listingFixture({
+    buyer_balances: [{ pay_token: token, balance: "0x186a0" }],
+  }));
+  assert.equal(listed.ok, true);
+  assert.deepEqual(listed.listing.buyerBalances, { [token]: "0x186a0" });
+
+  const absent = parseMarketListing(listingFixture());
+  assert.equal(Object.prototype.hasOwnProperty.call(absent.listing, "buyerBalances"), false);
+
+  for (const bad of [
+    { pay_token: token, balance: "0x00186a0" },
+    { pay_token: token, balance: 100000 },
+    { pay_token: "0xABC", balance: "0x1" },
+    { pay_token: token, balance: "0x1", account: addr(1) },
+    { pay_token: token },
+  ]) {
+    assert.equal(parseMarketListing(listingFixture({ buyer_balances: [bad] })).ok, false, JSON.stringify(bad));
+  }
+  assert.equal(parseMarketListing(listingFixture({ buyer_balances: {} })).ok, false);
+});
+
+test("funds refusals are typed answers with their own words, never the unreachable market", () => {
+  assert.equal(parseBuyOfferAnswer({ status: "error", code: "insufficient_balance" }).kind, "insufficient_balance");
+  assert.equal(parseBuyOfferAnswer({ status: "error", code: "insufficient_allowance" }).kind, "insufficient_allowance");
+
+  assert.equal(
+    fundsRefusalCopy("insufficient_balance", "USDC"),
+    "Your wallet doesn’t hold enough USDC for this purchase. Add USDC, then press Buy again.",
+  );
+  assert.equal(
+    fundsRefusalCopy("insufficient_balance", ""),
+    "Your wallet doesn’t hold enough funds for this purchase. Add funds, then press Buy again.",
+  );
+  assert.equal(
+    fundsRefusalCopy("insufficient_allowance", "USDC"),
+    "The network refused this purchase: the USDC spending approval is below the price.",
+  );
+  assert.equal(fundsRefusalCopy("library_error", "USDC"), null);
+  // The listing-package path words the same refusal from its answer.
+  assert.equal(
+    buyRefusalCopy({ code: "insufficient_balance" }),
+    fundsRefusalCopy("insufficient_balance", ""),
+  );
+  for (const code of ["insufficient_balance", "insufficient_allowance"]) {
+    assert.doesNotMatch(fundsRefusalCopy(code, "USDC"), /couldn.t be reached|Try again/);
+  }
 });
