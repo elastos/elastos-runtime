@@ -203,7 +203,6 @@ fn write(
     file: &DecisionFile,
 ) -> anyhow::Result<()> {
     write_hosted_egress_decisions(data_dir, &serde_json::to_vec(file)?)?;
-    super::hosted_egress_admission::bump_hosted_revocation_epoch();
     Ok(())
 }
 

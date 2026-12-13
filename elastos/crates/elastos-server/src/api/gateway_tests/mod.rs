@@ -1321,3 +1321,6 @@ mod wallet_signin;
 
 #[path = "../gateway_home_update/tests.rs"]
 mod home_update;
+
+#[cfg(unix)]
+mod sm_auth_ends;

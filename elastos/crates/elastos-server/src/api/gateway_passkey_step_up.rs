@@ -517,7 +517,10 @@ pub(in crate::api) fn consume_passkey_step_up_token_with_approver(
     operation: &str,
     request: &serde_json::Value,
 ) -> anyhow::Result<String> {
-    consume_passkey_step_up_token(data_dir, token, launch, max_age_secs, operation, request)?;
+    anyhow::ensure!(
+        token.trim().len() <= PASSKEY_STEP_UP_MAX_TOKEN_BYTES,
+        "invalid passkey step-up token encoding"
+    );
     let envelope: PasskeyStepUpEnvelope =
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.trim())?)?;
     let approver = StepUpApprover::parse(
@@ -533,6 +536,7 @@ pub(in crate::api) fn consume_passkey_step_up_token_with_approver(
                 .unwrap_or_default(),
         "passkey step-up session proof mismatches active launch proof"
     );
+    consume_passkey_step_up_token(data_dir, token, launch, max_age_secs, operation, request)?;
     Ok(approver.passkey_binding_id().to_string())
 }
 
@@ -2265,6 +2269,64 @@ mod tests {
     }
 
     #[test]
+    fn session_proof_mismatch_leaves_step_up_unspent() {
+        let mut fixture = fixture();
+        let request = serde_json::json!({ "request_id": "inspect-action-1" });
+        let token = issue_passkey_step_up_token_for_test(
+            fixture.data_dir.path(),
+            &fixture.app_token,
+            INBOX_CAPSULE_ID,
+            "inspect.approve",
+            &request,
+        )
+        .unwrap();
+        let before = consumed_passkey_step_up_count_for_test(fixture.data_dir.path());
+        let original = fixture.launch.context.proof_binding_id.clone();
+        fixture.launch.context.proof_binding_id = Some("proof:passkey:other".into());
+        let error = consume_passkey_step_up_token_with_approver(
+            fixture.data_dir.path(),
+            &token,
+            &fixture.launch,
+            180,
+            "inspect.approve",
+            &request,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("mismatch"));
+        assert_eq!(
+            consumed_passkey_step_up_count_for_test(fixture.data_dir.path()),
+            before
+        );
+        fixture.launch.context.proof_binding_id = original;
+        consume_passkey_step_up_token_with_approver(
+            fixture.data_dir.path(),
+            &token,
+            &fixture.launch,
+            180,
+            "inspect.approve",
+            &request,
+        )
+        .unwrap();
+        assert_eq!(
+            consumed_passkey_step_up_count_for_test(fixture.data_dir.path()),
+            before + 1
+        );
+    }
+
+    #[test]
+    fn strict_json_refuses_valid_json_over_64_kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.json");
+        let mut bytes = b"{}".to_vec();
+        bytes.resize(64 * 1024, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_strict_json::<serde_json::Value>(&path, "fixture").is_ok());
+        bytes.push(b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_strict_json::<serde_json::Value>(&path, "fixture").is_err());
+    }
+
+    #[test]
     fn token_rejects_expiry_mixed_schema_and_extra_envelope_fields() {
         let fixture = fixture();
         let request = serde_json::json!({ "request_id": "inspect-action-1" });
@@ -2864,6 +2926,15 @@ mod tests {
 
     #[tokio::test]
     async fn failed_pre_verification_check_does_not_corrupt_valid_completion() {
+        check_completion_recovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn bad_signature_purges_ceremony_and_refuses_retry() {
+        check_completion_recovery(true).await;
+    }
+
+    async fn check_completion_recovery(bad_signature: bool) {
         let data_dir = tempfile::tempdir().unwrap();
         let now = now_ts();
         let signing_key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
@@ -2978,6 +3049,55 @@ mod tests {
                 2,
             )
         };
+
+        if bad_signature {
+            let wrong_key = p256::ecdsa::SigningKey::from_slice(&[8u8; 32]).unwrap();
+            let response = signed_assertion_response(
+                &wrong_key,
+                &credential_id,
+                &begin.options.public_key.challenge,
+                &rp_id,
+                &rp_origin,
+                2,
+            );
+            let error = passkey_step_up_complete_inner(
+                &state,
+                &host_headers,
+                PasskeyStepUpCompleteRequest {
+                    schema: PASSKEY_STEP_UP_COMPLETE_REQUEST_SCHEMA.into(),
+                    ceremony_id: begin.ceremony_id.clone(),
+                    response,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.to_string().to_lowercase().contains("signature"),
+                "{error}"
+            );
+            assert!(!pending_path(data_dir.path(), &begin.ceremony_id)
+                .unwrap()
+                .exists());
+            assert!(!state
+                .identity_manager()
+                .unwrap()
+                .lock()
+                .await
+                .cancel_challenge(&begin.ceremony_id));
+            let retry = passkey_step_up_complete_inner(
+                &state,
+                &host_headers,
+                PasskeyStepUpCompleteRequest {
+                    schema: PASSKEY_STEP_UP_COMPLETE_REQUEST_SCHEMA.into(),
+                    ceremony_id: begin.ceremony_id.clone(),
+                    response: make_response(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(retry.to_string().contains("unavailable"));
+            return;
+        }
 
         // Pre-verification mismatch (wrong RP/Origin header) must fail WITHOUT unlinking
         // the pending ceremony file or consuming the challenge.

@@ -1223,7 +1223,6 @@ pub(super) fn read_hosted_job_bindings(data_dir: &Path) -> anyhow::Result<Option
 #[cfg(all(test, target_os = "macos"))]
 pub(super) fn write_hosted_job_bindings(data_dir: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     write_hosted_job_bindings_append(data_dir, bytes)?;
-    super::hosted_egress_admission::bump_hosted_revocation_epoch();
     Ok(())
 }
 

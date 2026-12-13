@@ -159,7 +159,7 @@ pub(super) async fn hold_admission_for_test(
     }
 }
 
-/// After durable End succeeds, stop admitted sends and drain their admission.
+/// Stop admitted sends and drain admission before the caller rechecks authority and commits End.
 pub(crate) async fn begin_hosted_end(data_dir: &Path, offer_id: &str) -> HostedEndGuard {
     let gate = admission_gate(data_dir, offer_id);
     gate.ending.fetch_add(1, Ordering::AcqRel);
@@ -204,6 +204,38 @@ mod tests {
             )
             .await
             .unwrap(),
+        );
+    }
+    #[tokio::test]
+    async fn failed_end_offer_cancels_admitted_send_and_releases_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let offer = "model:fixture";
+        let gate = admission_gate(dir.path(), offer);
+        let mut lease = acquire_admission(&gate).await;
+        let send = tokio::spawn(async move {
+            lease.ended.changed().await.unwrap();
+            drop(lease);
+        });
+        crate::api::seed_model_provider_operator_offers_for_test(dir.path(), vec![]).unwrap();
+        // The durable writer refuses malformed state after the send has drained.
+        crate::api::model_provider_config::write_hosted_egress_decisions(dir.path(), b"{}")
+            .unwrap();
+        {
+            let _end =
+                tokio::time::timeout(Duration::from_secs(1), begin_hosted_end(dir.path(), offer))
+                    .await
+                    .expect("End must cancel the admitted send before its durable write");
+            send.await.unwrap();
+            assert!(
+                crate::api::model_provider_egress_decision::end_offer(dir.path(), offer).is_err()
+            );
+            assert_eq!(gate.ending.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(gate.ending.load(Ordering::Acquire), 0);
+        drop(
+            tokio::time::timeout(Duration::from_secs(1), acquire_admission(&gate))
+                .await
+                .unwrap(),
         );
     }
 }
