@@ -103,11 +103,12 @@ try {
     }
     await frame.locator("#agent-model-picker").click();
     const menu = frame.locator("#agent-model-menu");
-    assert.equal(await menu.getByRole("option", { name: "Prepared model", exact: true }).count(), 1);
-    assert.equal(await menu.getByRole("option", { name: "Hosted service", exact: true }).count(), 1);
+    assert.equal(await menu.getByRole("option", { name: "Prepared model, This Home · local", exact: true }).count(), 1);
+    assert.equal(await menu.getByRole("option", { name: "Hosted service, This Home · local", exact: true }).count(), 1);
     {
       offers = [offer("chosen", "Prepared model")];
       await menu.getByRole("button", { name: "Refresh models", exact: true }).click();
+      await menu.getByRole("option", { name: "Hosted service, This Home · local", exact: true }).waitFor({ state: "detached" });
       const selected = menu.locator(`[data-model-cid="${cid}"][aria-selected="true"]`);
       await selected.waitFor({ state: "visible" });
       assert.equal(await menu.getByRole("option").count(), 1);
@@ -120,7 +121,7 @@ try {
       offers = [offer("chosen", "Prepared model"), offer("extra-a", "Another service"), offer("extra-b", "Third service")];
       await menu.getByRole("button", { name: "Refresh models", exact: true }).click();
       await selected.waitFor({ state: "visible" });
-      await menu.getByRole("option", { name: "Third service", exact: true }).waitFor();
+      await menu.getByRole("option", { name: "Third service, This Home · local", exact: true }).waitFor();
       responseDelay = 0;
       const geometry = await menu.evaluate(async element => {
         await Promise.all(element.getAnimations().map(animation => animation.finished));
@@ -139,10 +140,10 @@ try {
     }
     offers = [offer("hosted", "Hosted service")]; rows = [];
     await menu.getByRole("button", { name: "Refresh models", exact: true }).click();
-    await menu.getByRole("option", { name: "Prepared model", exact: true }).waitFor({ state: "detached" });
+    await menu.getByRole("option", { name: "Prepared model, This Home · local", exact: true }).waitFor({ state: "detached" });
     assert.equal(await send.isDisabled(), true);
     assert.equal(await draft.inputValue(), "Keep my draft");
-    await menu.getByRole("option", { name: "Hosted service", exact: true }).click();
+    await menu.getByRole("option", { name: "Hosted service, This Home · local", exact: true }).click();
     assert.equal(await send.isEnabled(), true);
     assert.equal(await draft.inputValue(), "Keep my draft");
     failed = true;
@@ -151,7 +152,7 @@ try {
     await frame.locator("#agent-composer-send:disabled").waitFor();
     await menu.locator('[role="option"][aria-selected="true"]').waitFor({ state: "detached" });
     assert.equal(await menu.locator('[role="option"][aria-selected="true"]').count(), 0, "failed refresh leaves no selectable current model");
-    await menu.getByRole("button", { name: "Open Models", exact: true }).click();
+    await menu.getByRole("button", { name: "Find models in Marketplace", exact: true }).click();
     const message = await page.waitForFunction(() => window.messages.find(m => m.type === "home:open-target"));
     assert.deepEqual(await message.jsonValue(), { type: "home:open-target", homeToken: "fixture", target: "marketplace", query: { category: "models" } });
     assert.equal(await draft.inputValue(), "Keep my draft");
