@@ -8,16 +8,26 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use tokio::sync::OwnedRwLockReadGuard;
 use tokio::sync::{watch, OwnedRwLockWriteGuard, RwLock};
 
+struct FenceState {
+    active: isize,
+    #[cfg(any(test, target_os = "macos"))]
+    waiting_writers: usize,
+}
+
 /// Panic-safe owned reader-writer fence scoped per `RevocationDomain`.
 struct OwnedReadWriteFence {
-    state: Mutex<isize>,
+    state: Mutex<FenceState>,
     cv: Condvar,
 }
 
 impl OwnedReadWriteFence {
     fn new() -> Self {
         Self {
-            state: Mutex::new(0),
+            state: Mutex::new(FenceState {
+                active: 0,
+                #[cfg(any(test, target_os = "macos"))]
+                waiting_writers: 0,
+            }),
             cv: Condvar::new(),
         }
     }
@@ -29,14 +39,22 @@ impl OwnedReadWriteFence {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            while *state != 0 {
+            #[cfg(any(test, target_os = "macos"))]
+            {
+                state.waiting_writers += 1;
+            }
+            while state.active != 0 {
                 state = domain
                     .fence
                     .cv
                     .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
-            *state = -1;
+            #[cfg(any(test, target_os = "macos"))]
+            {
+                state.waiting_writers -= 1;
+            }
+            state.active = -1;
         }
         domain.writers.fetch_add(1, Ordering::SeqCst);
         let next = domain.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
@@ -49,26 +67,34 @@ impl OwnedReadWriteFence {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *state != 0 {
+        #[cfg(any(test, target_os = "macos"))]
+        {
+            state.waiting_writers += 1;
+        }
+        while state.active != 0 {
             state = self
                 .cv
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        // Holding state mutex while `*state == 0` guarantees no reader is inside `try_read_with`.
+        #[cfg(any(test, target_os = "macos"))]
+        {
+            state.waiting_writers -= 1;
+        }
+        // Holding state mutex while `state.active == 0` guarantees no reader is inside `try_read_with`.
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(test, target_os = "macos"))]
     fn try_read_with<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
         {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *state < 0 {
+            if state.active < 0 || state.waiting_writers > 0 {
                 return None;
             }
-            *state += 1;
+            state.active += 1;
         }
         struct ReadGuard<'a>(&'a OwnedReadWriteFence);
         impl Drop for ReadGuard<'_> {
@@ -78,8 +104,8 @@ impl OwnedReadWriteFence {
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *state -= 1;
-                if *state == 0 {
+                state.active -= 1;
+                if state.active == 0 {
                     self.0.cv.notify_all();
                 }
             }
@@ -97,7 +123,7 @@ pub(crate) struct RevocationDomain {
 }
 
 impl RevocationDomain {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn new_isolated() -> Arc<Self> {
         let (watch, _) = watch::channel(0u64);
         Arc::new(Self {
@@ -195,7 +221,7 @@ impl Drop for HostedRevocationWriteGuard {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *state = 0;
+        state.active = 0;
         self.domain.fence.cv.notify_all();
     }
 }
@@ -291,16 +317,16 @@ pub(super) async fn hold_admission_for_test(
 pub(crate) async fn begin_hosted_end(data_dir: &Path, offer_id: &str) -> HostedEndGuard {
     let gate = admission_gate(data_dir, offer_id);
     gate.ending.fetch_add(1, Ordering::AcqRel);
-    {
-        let domain = revocation_domain(data_dir);
-        domain.fence.fence_once();
-    }
     let mut pending = PendingEnd {
         gate: gate.clone(),
         active: true,
     };
     gate.changed
         .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    {
+        let domain = revocation_domain(data_dir);
+        domain.fence.fence_once();
+    }
     let lock = gate.lock.clone().write_owned().await;
     pending.active = false;
     HostedEndGuard { gate, _lock: lock }
@@ -364,5 +390,41 @@ mod tests {
                 .await
                 .unwrap(),
         );
+    }
+
+    #[test]
+    fn queued_fence_blocks_new_readers_until_writer_completes() {
+        let fence = Arc::new(OwnedReadWriteFence::new());
+        let outer = fence.try_read_with(|| {
+            let fence_clone = Arc::clone(&fence);
+            let waiter = std::thread::spawn(move || {
+                fence_clone.fence_once();
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if fence
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .waiting_writers
+                    == 1
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for fence_once to queue"
+                );
+                std::thread::yield_now();
+            }
+            assert!(
+                fence.try_read_with(|| ()).is_none(),
+                "new readers must yield while a writer/fence is queued"
+            );
+            waiter
+        });
+        let waiter = outer.expect("outer reader must acquire fence");
+        waiter.join().expect("queued fence thread must complete");
+        assert_eq!(fence.try_read_with(|| 42), Some(42));
     }
 }
