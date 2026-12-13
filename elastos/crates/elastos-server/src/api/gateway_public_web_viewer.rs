@@ -42,14 +42,27 @@ pub use super::gateway_public_web_viewer_item::{
     ViewerChainAsset, ViewerContentDescription, ViewerItemRef, ViewerRendition,
 };
 
+#[path = "gateway_public_web_viewer_error.rs"]
+mod error;
+#[path = "gateway_public_web_viewer_siwe.rs"]
+mod siwe;
+
+pub use error::PublicWebViewerError;
+pub(crate) use error::{backend_failure, backend_step};
+use siwe::*;
+
 type HmacSha256 = Hmac<Sha256>;
 
 const MAX_NONCE_TTL_SECS: u64 = 600;
-const MAX_SESSION_TTL_SECS: u64 = 300;
-/// Login sessions (`session.v1`) may outlive a custody session: they only let
+/// A custody session lasts at most one viewing session.
+const MAX_SESSION_TTL_SECS: u64 = elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS;
+/// Login sessions (`session.v1`) outlive a custody session: they only let
 /// the wallet prepare, and every open still needs the wallet's own rights
-/// signature. Custody sessions stay capped at `MAX_SESSION_TTL_SECS`.
-const MAX_LOGIN_SESSION_TTL_SECS: u64 = 1800;
+/// signature. Twice a viewing session means the login is still valid when a
+/// session ends, so continuing asks for one signature, not two.
+const MAX_LOGIN_SESSION_TTL_SECS: u64 =
+    2 * elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS;
+const _: () = assert!(MAX_LOGIN_SESSION_TTL_SECS >= MAX_SESSION_TTL_SECS);
 const MAX_PENDING_NONCES: usize = 4096;
 const MAX_MESSAGE_BYTES: usize = 4096;
 const MAX_TOKEN_BYTES: usize = 4096;
@@ -92,8 +105,8 @@ impl Default for PublicWebViewerConfig {
             nonce_ttl_secs: 300,
             max_pending_nonces: 4096,
             per_ip_max_pending_nonces: 8,
-            session_ttl_secs: 300,
-            login_session_ttl_secs: 300,
+            session_ttl_secs: MAX_SESSION_TTL_SECS,
+            login_session_ttl_secs: MAX_LOGIN_SESSION_TTL_SECS,
             global_max_concurrent_streams: 64,
             per_ip_max_concurrent_streams: 8,
             per_wallet_max_concurrent_streams: 4,
@@ -317,6 +330,7 @@ pub trait PublicWebViewerBackend: Send + Sync {
         &self,
         _asset: &ViewerChainAsset,
         _expected_chain_id: u64,
+        _now: u64,
     ) -> Result<String, PublicWebViewerError> {
         Err(PublicWebViewerError::NotFound)
     }
@@ -366,85 +380,6 @@ pub trait PublicWebViewerBackend: Send + Sync {
         _viewer_handle: &str,
     ) -> Result<(), PublicWebViewerError> {
         Err(PublicWebViewerError::Backend)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PublicWebViewerError {
-    InvalidConfig(&'static str),
-    BadRequest(&'static str),
-    Unauthorized,
-    Forbidden,
-    NotFound,
-    /// Prepare named an item this Home holds no listing for. Still a 404,
-    /// with a stable code and a short hint; it names nothing beyond that.
-    NotListedHere,
-    TooManyRequests,
-    Capacity,
-    RangeNotSatisfiable(u64),
-    Backend,
-}
-
-impl fmt::Display for PublicWebViewerError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidConfig(message) | Self::BadRequest(message) => {
-                formatter.write_str(message)
-            }
-            Self::Unauthorized => formatter.write_str("authentication required"),
-            Self::Forbidden => formatter.write_str("access denied"),
-            Self::NotFound | Self::NotListedHere => formatter.write_str("not found"),
-            Self::TooManyRequests => formatter.write_str("request rate exceeded"),
-            Self::Capacity => formatter.write_str("viewer capacity reached"),
-            Self::RangeNotSatisfiable(_) => formatter.write_str("requested range is unavailable"),
-            Self::Backend => formatter.write_str("viewer backend unavailable"),
-        }
-    }
-}
-
-impl std::error::Error for PublicWebViewerError {}
-
-impl PublicWebViewerError {
-    fn response(&self) -> Response {
-        let (status, message) = match self {
-            Self::InvalidConfig(_) | Self::BadRequest(_) => {
-                (StatusCode::BAD_REQUEST, self.to_string())
-            }
-            Self::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
-            Self::Forbidden => (StatusCode::FORBIDDEN, self.to_string()),
-            Self::NotFound | Self::NotListedHere => (StatusCode::NOT_FOUND, self.to_string()),
-            Self::TooManyRequests | Self::Capacity => {
-                (StatusCode::TOO_MANY_REQUESTS, self.to_string())
-            }
-            Self::RangeNotSatisfiable(_) => (StatusCode::RANGE_NOT_SATISFIABLE, self.to_string()),
-            Self::Backend => (
-                StatusCode::BAD_GATEWAY,
-                "viewer backend unavailable".to_string(),
-            ),
-        };
-        let body = if matches!(self, Self::NotListedHere) {
-            json!({
-                "error": message,
-                "code": "item_not_listed_here",
-                "hint": "This Home does not list this item yet. Its owner can add it in \
-                         Marketplace with Add listing, using the item's listing link.",
-            })
-        } else {
-            json!({ "error": message })
-        };
-        let mut response = (status, Json(body)).into_response();
-        if matches!(self, Self::Unauthorized) {
-            response.headers_mut().insert(
-                WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer realm=\"public-viewer\""),
-            );
-        }
-        if let Self::RangeNotSatisfiable(total) = self {
-            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
-                response.headers_mut().insert(CONTENT_RANGE, value);
-            }
-        }
-        response
     }
 }
 
@@ -569,10 +504,7 @@ impl ViewerState {
 
     fn check_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
         let minute = self.now() / 60;
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
         rates.roll(minute);
         let ip_count = rates.ips.get(&ip).copied().unwrap_or(0);
         if ip_count >= self.config.per_ip_requests_per_min {
@@ -587,10 +519,7 @@ impl ViewerState {
 
     fn check_preauth_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
         let minute = self.now() / 60;
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
         rates.roll(minute);
         let ip_count = rates.preauth_ips.get(&ip).copied().unwrap_or(0);
         if ip_count >= self.config.per_ip_requests_per_min
@@ -604,10 +533,7 @@ impl ViewerState {
     }
 
     fn check_close_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
         rates.roll(self.now() / 60);
         charge_minute(
             &mut rates.close_ips,
@@ -618,10 +544,7 @@ impl ViewerState {
     }
 
     fn check_close_wallet_rate(&self, wallet: &str) -> Result<(), PublicWebViewerError> {
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
         rates.roll(self.now() / 60);
         charge_minute(
             &mut rates.close_wallets,
@@ -633,10 +556,7 @@ impl ViewerState {
 
     fn check_wallet_rate(&self, wallet: &str) -> Result<(), PublicWebViewerError> {
         let minute = self.now() / 60;
-        let mut rates = self
-            .rates
-            .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+        let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
         rates.roll(minute);
         let wallet_count = rates.wallets.get(wallet).copied().unwrap_or(0);
         if wallet_count >= self.config.per_wallet_requests_per_min {
@@ -659,7 +579,7 @@ impl ViewerState {
         let mut active = self
             .concurrent
             .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("stream limiter"))?;
         let ip_count = active.ips.get(&ip).copied().unwrap_or(0);
         let wallet_count = active.wallets.get(wallet).copied().unwrap_or(0);
         if active.global >= self.config.global_max_concurrent_streams
@@ -713,7 +633,7 @@ impl ViewerState {
         let issued_at = self.now();
         let expires_at = issued_at
             .checked_add(self.config.nonce_ttl_secs)
-            .ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("sign-in nonce expiry", &"overflow"))?;
         let mut random = [0u8; 32];
         OsRng.fill_bytes(&mut random);
         let nonce = hex::encode(random);
@@ -729,7 +649,7 @@ impl ViewerState {
         let mut nonces = self
             .nonces
             .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("sign-in nonce store"))?;
         while let Some(oldest) = nonces.order.front() {
             let expired = nonces
                 .entries
@@ -779,7 +699,7 @@ impl ViewerState {
         let mut nonces = self
             .nonces
             .lock()
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("sign-in nonce store"))?;
         let pending = nonces
             .remove(nonce)
             .ok_or(PublicWebViewerError::Unauthorized)?;
@@ -816,7 +736,10 @@ impl ViewerState {
             || validate_custody_mint_id(&opened.mint_id).is_err()
             || !valid_custody_handle(&opened.viewer_handle)
         {
-            return Err(PublicWebViewerError::Backend);
+            return Err(backend_failure(
+                "custody token",
+                &"the opened session is malformed",
+            ));
         }
         let claims = SessionClaims {
             schema: "elastos.public-web-viewer.custody-session.v1".to_string(),
@@ -831,9 +754,9 @@ impl ViewerState {
     }
 
     fn sign_token_claims(&self, claims: &SessionClaims) -> Result<String, PublicWebViewerError> {
-        let payload = serde_json::to_vec(&claims).map_err(|_| PublicWebViewerError::Backend)?;
+        let payload = serde_json::to_vec(&claims).map_err(backend_step("session token"))?;
         let mut mac = <HmacSha256 as Mac>::new_from_slice(self.key.0.as_ref())
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("session token"))?;
         mac.update(&payload);
         let tag = mac.finalize().into_bytes();
         Ok(format!(
@@ -860,7 +783,7 @@ impl ViewerState {
             .decode(tag)
             .map_err(|_| PublicWebViewerError::Unauthorized)?;
         let mut mac = <HmacSha256 as Mac>::new_from_slice(self.key.0.as_ref())
-            .map_err(|_| PublicWebViewerError::Backend)?;
+            .map_err(backend_step("session token"))?;
         mac.update(&payload);
         mac.verify_slice(&tag)
             .map_err(|_| PublicWebViewerError::Unauthorized)?;
@@ -955,7 +878,7 @@ impl StagingGuard {
         let released = self
             .bytes
             .checked_sub(actual_bytes)
-            .ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("byte budget", &"underflow"))?;
         self.state
             .staged_bytes
             .fetch_sub(released, Ordering::AcqRel);
@@ -1080,17 +1003,6 @@ struct SessionClaims {
     issued_at: u64,
     expires_at: u64,
     key_epoch: u64,
-}
-
-struct ParsedSiwe<'a> {
-    domain: &'a str,
-    wallet: String,
-    uri: &'a str,
-    chain_id: u64,
-    nonce: &'a str,
-    issued_at: u64,
-    expires_at: u64,
-    mint_id: Option<&'a str>,
 }
 
 pub(crate) fn router(
@@ -1365,9 +1277,9 @@ async fn custody_prepare(
             ViewerItemRef::Chain(asset) => {
                 let mint_id = state
                     .backend
-                    .resolve_custody_mint(&asset, state.config.expected_chain_id)
+                    .resolve_custody_mint(&asset, state.config.expected_chain_id, state.now())
                     .await?;
-                validate_custody_mint_id(&mint_id).map_err(|_| PublicWebViewerError::Backend)?;
+                validate_custody_mint_id(&mint_id).map_err(backend_step("resolved mint id"))?;
                 mint_id
             }
         };
@@ -1662,7 +1574,7 @@ async fn stream_part_inner(
         }
     };
     if chunk.bytes.is_empty() {
-        return Err(PublicWebViewerError::Backend);
+        return Err(backend_failure("media response", &"empty part"));
     }
     let len = chunk.bytes.len() as u64;
     staging_guard.shrink_to(len)?;
@@ -1686,22 +1598,24 @@ async fn stream_part_inner(
     }
     response.headers_mut().insert(
         CONTENT_LENGTH,
-        HeaderValue::from_str(&len.to_string()).map_err(|_| PublicWebViewerError::Backend)?,
+        HeaderValue::from_str(&len.to_string()).map_err(backend_step("media response"))?,
     );
     if partial {
         let start = chunk
             .range_start
             .take()
-            .ok_or(PublicWebViewerError::Backend)?;
-        let total = chunk.total_len.ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("media response", &"range header"))?;
+        let total = chunk
+            .total_len
+            .ok_or_else(|| backend_failure("media response", &"range header"))?;
         let end = start
             .checked_add(len - 1)
             .filter(|end| *end < total)
-            .ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("media response", &"range header"))?;
         response.headers_mut().insert(
             CONTENT_RANGE,
             HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
-                .map_err(|_| PublicWebViewerError::Backend)?,
+                .map_err(backend_step("media response"))?,
         );
     }
     Ok(response)
@@ -1855,7 +1769,7 @@ fn slice_staged_chunk(
     mut chunk: StagedChunk,
     range: Option<&ByteRange>,
 ) -> Result<StagedChunk, PublicWebViewerError> {
-    let total = u64::try_from(chunk.bytes.len()).map_err(|_| PublicWebViewerError::Backend)?;
+    let total = u64::try_from(chunk.bytes.len()).map_err(backend_step("media response"))?;
     let Some(range) = range else {
         chunk.total_len = Some(total);
         chunk.range_start = None;
@@ -1940,184 +1854,6 @@ fn reservation_for_range(range: Option<&ByteRange>, maximum: u64) -> u64 {
         Some(ByteRange::Suffix { length }) => (*length).min(maximum),
         Some(ByteRange::From { .. }) | None => maximum.min(MAX_SINGLE_READ_RESERVATION_BYTES),
     }
-}
-
-fn siwe_message(
-    config: &PublicWebViewerConfig,
-    wallet: &str,
-    mint_id: Option<&str>,
-    origin: &str,
-    nonce: &str,
-    issued_at: u64,
-    expires_at: u64,
-) -> String {
-    let request_id = mint_id
-        .map(|mint| format!("\nRequest ID: {mint}"))
-        .unwrap_or_default();
-    format!(
-        "{} wants you to sign in with your Ethereum account:\n{}\n\n{}\n\nURI: {}\nVersion: 1\nChain ID: {}\nNonce: {}\nIssued At: {}\nExpiration Time: {}{}",
-        config.siwe_domain,
-        wallet,
-        SIWE_STATEMENT,
-        origin,
-        config.expected_chain_id,
-        nonce,
-        format_rfc3339(issued_at),
-        format_rfc3339(expires_at),
-        request_id,
-    )
-}
-
-fn parse_siwe(message: &str) -> Result<ParsedSiwe<'_>, PublicWebViewerError> {
-    if message.len() > MAX_MESSAGE_BYTES || message.contains('\r') {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE message"));
-    }
-    let lines: Vec<_> = message.lines().collect();
-    if !(lines.len() == 11 || lines.len() == 12)
-        || lines[1].is_empty()
-        || !lines[2].is_empty()
-        || lines[3] != SIWE_STATEMENT
-        || !lines[4].is_empty()
-        || lines[6] != "Version: 1"
-    {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE message"));
-    }
-    let domain = lines[0]
-        .strip_suffix(" wants you to sign in with your Ethereum account:")
-        .filter(|domain| !domain.is_empty())
-        .ok_or(PublicWebViewerError::BadRequest("invalid SIWE message"))?;
-    let wallet = normalize_wallet(lines[1])?;
-    let uri = field(lines[5], "URI: ")?;
-    validate_configured_origin(uri)
-        .map_err(|_| PublicWebViewerError::BadRequest("invalid SIWE URI"))?;
-    let chain_id = field(lines[7], "Chain ID: ")?
-        .parse()
-        .map_err(|_| PublicWebViewerError::BadRequest("invalid SIWE chain id"))?;
-    let nonce = field(lines[8], "Nonce: ")?;
-    if nonce.len() != 64 || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE nonce"));
-    }
-    let issued_at = parse_rfc3339(field(lines[9], "Issued At: ")?)?;
-    let expires_at = parse_rfc3339(field(lines[10], "Expiration Time: ")?)?;
-    if expires_at <= issued_at || expires_at - issued_at > MAX_NONCE_TTL_SECS {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE time window"));
-    }
-    let mint_id = lines
-        .get(11)
-        .map(|line| field(line, "Request ID: "))
-        .transpose()?;
-    if let Some(mint_id) = mint_id {
-        validate_mint_id(mint_id)?;
-    }
-    Ok(ParsedSiwe {
-        domain,
-        wallet,
-        uri,
-        chain_id,
-        nonce,
-        issued_at,
-        expires_at,
-        mint_id,
-    })
-}
-
-fn field<'a>(line: &'a str, prefix: &str) -> Result<&'a str, PublicWebViewerError> {
-    line.strip_prefix(prefix)
-        .filter(|value| !value.is_empty())
-        .ok_or(PublicWebViewerError::BadRequest("invalid SIWE message"))
-}
-
-fn format_rfc3339(timestamp: u64) -> String {
-    let days = (timestamp / 86_400) as i64;
-    let seconds = timestamp % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    )
-}
-
-fn parse_rfc3339(value: &str) -> Result<u64, PublicWebViewerError> {
-    let bytes = value.as_bytes();
-    if bytes.len() != 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || bytes[19] != b'Z'
-    {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE timestamp"));
-    }
-    let number = |start: usize, end: usize| {
-        std::str::from_utf8(&bytes[start..end])
-            .ok()
-            .and_then(|part| part.parse::<u32>().ok())
-            .ok_or(PublicWebViewerError::BadRequest("invalid SIWE timestamp"))
-    };
-    let year = number(0, 4)? as i32;
-    let month = number(5, 7)?;
-    let day = number(8, 10)?;
-    let hour = number(11, 13)?;
-    let minute = number(14, 16)?;
-    let second = number(17, 19)?;
-    if !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE timestamp"));
-    }
-    let days = days_from_civil(year, month, day);
-    let timestamp = days
-        .checked_mul(86_400)
-        .and_then(|base| base.checked_add((hour * 3600 + minute * 60 + second) as i64))
-        .and_then(|value| u64::try_from(value).ok())
-        .ok_or(PublicWebViewerError::BadRequest("invalid SIWE timestamp"))?;
-    if format_rfc3339(timestamp) != value {
-        return Err(PublicWebViewerError::BadRequest("invalid SIWE timestamp"));
-    }
-    Ok(timestamp)
-}
-
-fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        4 | 6 | 9 | 11 => 30,
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        _ => 31,
-    }
-}
-
-// Howard Hinnant's civil calendar algorithms, with day zero at 1970-01-01.
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let adjusted_year = year - i32::from(month <= 2);
-    let era = adjusted_year.div_euclid(400);
-    let year_of_era = adjusted_year - era * 400;
-    let adjusted_month = month as i32 + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * adjusted_month + 2) / 5 + day as i32 - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    (era * 146_097 + day_of_era - 719_468) as i64
-}
-
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = (year_of_era + era * 400) as i32;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += i32::from(month <= 2);
-    (year, month as u32, day as u32)
 }
 
 #[cfg(test)]
@@ -2241,7 +1977,15 @@ pub(in crate::api) mod tests {
             &self,
             asset: &ViewerChainAsset,
             expected_chain_id: u64,
+            now: u64,
         ) -> Result<String, PublicWebViewerError> {
+            // This Home's own mint of token 44, still finalizing.
+            if expected_chain_id == 8453
+                && asset.ledger == CUSTODY_LEDGER
+                && asset.token_id == "0x2c"
+            {
+                return Err(PublicWebViewerError::pending_finality(now + 601, now));
+            }
             if expected_chain_id != 8453
                 || asset.ledger != CUSTODY_LEDGER
                 || asset.token_id != CUSTODY_TOKEN_ID_HEX
@@ -3074,6 +2818,34 @@ pub(in crate::api) mod tests {
         let plain: serde_json::Value = response_json(plain).await;
         assert_eq!(plain, json!({ "error": "not found" }));
 
+        // Minutes are rounded up and never below one.
+        for (ready_in, minutes) in [(1, 1), (60, 1), (61, 2), (601, 11)] {
+            assert_eq!(
+                PublicWebViewerError::pending_finality(1_000 + ready_in, 1_000),
+                PublicWebViewerError::PendingFinality {
+                    ready_at: 1_000 + ready_in,
+                    minutes
+                }
+            );
+        }
+        assert_eq!(
+            PublicWebViewerError::pending_finality(900, 1_000).to_string(),
+            "still finalizing on the network, ready in about 1 minute"
+        );
+
+        // A session whose rights were lost mid-viewing ends with a stable code;
+        // a plain denial keeps its plain body.
+        let ended = PublicWebViewerError::AccessEnded.response();
+        assert_eq!(ended.status(), StatusCode::FORBIDDEN);
+        let ended: serde_json::Value = response_json(ended).await;
+        assert_eq!(
+            ended,
+            json!({ "error": "access denied", "code": "access_ended" })
+        );
+        let denied: serde_json::Value =
+            response_json(PublicWebViewerError::Forbidden.response()).await;
+        assert_eq!(denied, json!({ "error": "access denied" }));
+
         // An item this Home does not list keeps its 404 and says why, with
         // what to do, naming nothing else (no Homes, pools or listings).
         let unlisted = app
@@ -3087,6 +2859,32 @@ pub(in crate::api) mod tests {
         let unlisted: serde_json::Value = response_json(unlisted).await;
         assert_eq!(unlisted["error"], json!("not found"));
         assert_eq!(unlisted["code"], json!("item_not_listed_here"));
+
+        // This Home's own item still finalizing: 409 with when to ask again,
+        // and only to a signed-in caller.
+        let pending_body = json!({ "wallet": wallet, "ledger": CUSTODY_LEDGER, "token_id": "44" });
+        let anonymous = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/prepare",
+                pending_body.clone(),
+                origin,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let pending = app.clone().oneshot(prepare(pending_body)).await.unwrap();
+        assert_eq!(pending.status(), StatusCode::CONFLICT);
+        let pending: serde_json::Value = response_json(pending).await;
+        assert_eq!(
+            pending,
+            json!({
+                "error": "still finalizing on the network, ready in about 11 minutes",
+                "code": "pending_finality",
+                "ready_at": clock + 601,
+            })
+        );
         assert!(unlisted["hint"].as_str().unwrap().contains("Add listing"));
         assert_eq!(unlisted.as_object().unwrap().len(), 3, "{unlisted}");
 
@@ -3330,19 +3128,36 @@ pub(in crate::api) mod tests {
 
     #[test]
     fn login_session_ttl_is_bounded_separately_from_custody_sessions() {
-        for (ttl, valid) in [(0, false), (1, true), (1800, true), (1801, false)] {
+        for (ttl, valid) in [(0, false), (1, true), (3600, true), (3601, false)] {
             let config = PublicWebViewerConfig {
                 login_session_ttl_secs: ttl,
                 ..enabled_config()
             };
             assert_eq!(config.validate().is_ok(), valid, "login TTL {ttl}");
         }
-        let custody_over_cap = PublicWebViewerConfig {
-            session_ttl_secs: 301,
-            login_session_ttl_secs: 1800,
-            ..enabled_config()
-        };
-        assert!(custody_over_cap.validate().is_err());
+        for (ttl, valid) in [(0, false), (1, true), (1800, true), (1801, false)] {
+            let config = PublicWebViewerConfig {
+                session_ttl_secs: ttl,
+                ..enabled_config()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "custody TTL {ttl}");
+        }
+    }
+
+    /// The viewing length is defined once: the custody session default and
+    /// cap are it, and the login is twice it, so one Continue costs one
+    /// signature.
+    #[test]
+    fn session_and_login_lengths_derive_from_the_viewing_session() {
+        use elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS;
+        let defaults = PublicWebViewerConfig::default();
+        assert_eq!(defaults.session_ttl_secs, VIEWING_SESSION_MAX_SECS);
+        assert_eq!(
+            defaults.login_session_ttl_secs,
+            2 * VIEWING_SESSION_MAX_SECS
+        );
+        assert_eq!(MAX_SESSION_TTL_SECS, VIEWING_SESSION_MAX_SECS);
+        assert_eq!(MAX_LOGIN_SESSION_TTL_SECS, 2 * VIEWING_SESSION_MAX_SECS);
     }
 
     #[tokio::test]
@@ -3350,10 +3165,15 @@ pub(in crate::api) mod tests {
         let start = 1_800_000_000;
         let now = Arc::new(AtomicU64::new(start));
         let backend = MockBackend::new(true);
+        // An operator may run custody sessions shorter than the cap; the login
+        // keeps its derived default either way.
+        let custody_ttl = 300;
+        let login_ttl = MAX_LOGIN_SESSION_TTL_SECS;
         let config = PublicWebViewerConfig {
-            login_session_ttl_secs: 1800,
+            session_ttl_secs: custody_ttl,
             ..enabled_config()
         };
+        assert_eq!(config.login_session_ttl_secs, login_ttl);
         let (app, _) = app_and_state(config, backend, Arc::clone(&now));
         let (key, wallet) = wallet_key(51);
 
@@ -3361,7 +3181,7 @@ pub(in crate::api) mod tests {
         let verified = verify_for(&app, &key, &challenge, None, peer(1)).await;
         assert_eq!(verified.status(), StatusCode::OK);
         let verified: VerifyResponse = response_json(verified).await;
-        assert_eq!(verified.expires_at, start + 1800);
+        assert_eq!(verified.expires_at, start + login_ttl);
 
         let prepare_and_open = |session: String| {
             let app = app.clone();
@@ -3401,11 +3221,11 @@ pub(in crate::api) mod tests {
             }
         };
 
-        // Past the 300 s custody TTL the login session still prepares and
-        // opens; the custody session it opens stays within 300 s.
+        // Past the custody TTL the login session still prepares and opens;
+        // the custody session it opens stays within the custody TTL.
         now.store(start + 1200, Ordering::Release);
         let opened = prepare_and_open(verified.token.clone()).await.unwrap();
-        assert!(opened.expires_at <= start + 1200 + 300);
+        assert!(opened.expires_at <= start + 1200 + custody_ttl);
 
         // The custody session expires on its own clock while the login
         // session is still valid and can open a new one.
@@ -3436,9 +3256,9 @@ pub(in crate::api) mod tests {
         assert!(prepare_and_open(verified.token.clone()).await.is_ok());
 
         // The login session works up to its last second and not at expiry.
-        now.store(start + 1799, Ordering::Release);
+        now.store(start + login_ttl - 1, Ordering::Release);
         assert!(prepare_and_open(verified.token.clone()).await.is_ok());
-        now.store(start + 1800, Ordering::Release);
+        now.store(start + login_ttl, Ordering::Release);
         assert_eq!(
             prepare_and_open(verified.token).await.err(),
             Some(StatusCode::UNAUTHORIZED)
@@ -3755,7 +3575,7 @@ pub(in crate::api) mod tests {
             .unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
 
-        now.fetch_add(301, Ordering::AcqRel);
+        now.fetch_add(MAX_LOGIN_SESSION_TTL_SECS + 1, Ordering::AcqRel);
         let expired = app
             .oneshot(stream_request(
                 &format!("/media/{MINT}"),

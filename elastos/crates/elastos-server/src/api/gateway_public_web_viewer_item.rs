@@ -12,10 +12,10 @@ use elastos_protected_content_runtime::RuntimeContentIdentityV1;
 use serde::{Deserialize, Serialize};
 
 use super::gateway::gateway_marketplace_listing::token_uri_folder_cid;
-use super::gateway_public_web_viewer::PublicWebViewerError;
+use super::gateway_public_web_viewer::{backend_failure, backend_step, PublicWebViewerError};
 use crate::protected_content_runtime::{
-    load_runtime_custody_listing, runtime_custody_listing_chain_index,
-    RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS,
+    creator_pending_finality_ready_at, load_runtime_custody_listing,
+    runtime_custody_listing_chain_index, RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS,
 };
 
 /// The listing join reports a per-person access state; the gateway only
@@ -124,17 +124,19 @@ pub(crate) fn decimal_uint256_to_hex(value: &str) -> Option<String> {
 }
 
 /// The mint this gateway holds a listing for at (`ledger`, `token_id`) on
-/// `expected_chain_id`. An item with no local listing, or with more than one
-/// mint, is not found; a `metadata_uri` that names another IPFS folder than
+/// `expected_chain_id`. An item with no local listing is not listed here,
+/// unless it is this Home's own mint still waiting for finality; one with more
+/// than one mint is not found; a `metadata_uri` that names another IPFS folder than
 /// the listing's token URI, or no folder at all, is refused.
 pub(crate) fn resolve_local_mint(
     data_dir: &Path,
     expected_chain_id: u64,
     asset: &ViewerChainAsset,
+    now: u64,
 ) -> Result<String, PublicWebViewerError> {
     let namespace = format!("eip155:{expected_chain_id}");
     let index = runtime_custody_listing_chain_index(data_dir, GATEWAY_LISTING_READER)
-        .map_err(|_| PublicWebViewerError::Backend)?;
+        .map_err(backend_step("listing index"))?;
     let mut mints = index
         .into_iter()
         .filter(|entry| {
@@ -144,6 +146,18 @@ pub(crate) fn resolve_local_mint(
         })
         .map(|entry| entry.mint_id.to_ascii_lowercase());
     let Some(mint_id) = mints.next() else {
+        let pending = creator_pending_finality_ready_at(
+            data_dir,
+            &namespace,
+            &asset.ledger,
+            &asset.token_id,
+            now,
+        )
+        .map_err(backend_step("finality watch"))?;
+        if let Some(ready_at) = pending {
+            tracing::debug!("public viewer: the requested chain asset is still finalizing");
+            return Err(PublicWebViewerError::pending_finality(ready_at, now));
+        }
         tracing::debug!("public viewer: no local listing for the requested chain asset");
         return Err(PublicWebViewerError::NotListedHere);
     };
@@ -155,9 +169,9 @@ pub(crate) fn resolve_local_mint(
         let digest = hex::decode(&mint_id)
             .ok()
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            .ok_or(PublicWebViewerError::Backend)?;
+            .ok_or_else(|| backend_failure("listing index", &"a listed mint id is malformed"))?;
         let listing = load_runtime_custody_listing(data_dir, Digest32::new(digest))
-            .map_err(|_| PublicWebViewerError::Backend)?
+            .map_err(backend_step("listing load"))?
             .ok_or(PublicWebViewerError::NotFound)?;
         // The chain and the marketplace name the folder's `metadata.json`;
         // a listing may store the folder itself. Both name one folder CID.
@@ -212,7 +226,7 @@ pub(crate) fn describe_content(
                 .map(|(index, entry)| {
                     Ok(ViewerRendition {
                         rendition: u8::try_from(index)
-                            .map_err(|_| PublicWebViewerError::Backend)?,
+                            .map_err(backend_step("content description"))?,
                         mime_type: entry.mime_type().to_string(),
                         codecs: entry.codecs().to_string(),
                         segment_count: entry.segment_count(),
@@ -257,13 +271,18 @@ mod tests {
     #[test]
     fn approval_window_never_outlives_the_rights_request_lifetime() {
         let now = 2_000_000_000;
-        for ttl in [1, 60, 289, 290, 291, 300, 600, u64::MAX / 2] {
+        for ttl in [1, 60, 290, 300, 1789, 1790, 1791, 1800, u64::MAX / 2] {
             let expires_at = prepare_approval_expires_at(now, ttl).unwrap();
             assert!(expires_at - now <= RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS);
-            // The rights request is issued 5 s behind `now`.
-            assert!(expires_at - (now - 5) <= MAX_RIGHTS_REQUEST_LIFETIME_SECS);
+            // The rights request is issued behind `now` by the backdate.
+            assert!(
+                expires_at - (now - crate::protected_content_runtime::OPEN_ISSUED_AT_BACKDATE_SECS)
+                    <= MAX_RIGHTS_REQUEST_LIFETIME_SECS
+            );
         }
         assert_eq!(prepare_approval_expires_at(now, 60), Some(now + 60));
+        // A 30-minute viewing session is no longer held to 290 s.
+        assert_eq!(prepare_approval_expires_at(now, 1800), Some(now + 1790));
         assert_eq!(prepare_approval_expires_at(u64::MAX, 1), None);
     }
 
@@ -347,7 +366,7 @@ mod tests {
         // Nothing held yet.
         let ledger = "0x0000000000000000000000000000000000000022";
         assert_eq!(
-            resolve_local_mint(&data_dir, 8453, &asset(ledger, "1", None)),
+            resolve_local_mint(&data_dir, 8453, &asset(ledger, "1", None), 0),
             Err(PublicWebViewerError::NotListedHere)
         );
         let mint = Digest32::new([0x04; 32]);
@@ -368,7 +387,8 @@ mod tests {
             resolve_local_mint(
                 &data_dir,
                 8453,
-                &asset(&ledger.to_ascii_uppercase().replace("0X", "0x"), "1", None)
+                &asset(&ledger.to_ascii_uppercase().replace("0X", "0x"), "1", None),
+                0,
             ),
             Ok(mint_hex.clone())
         );
@@ -389,14 +409,14 @@ mod tests {
                 format!("ipfs://{cid}/metadata.json"),
             ] {
                 assert_eq!(
-                    resolve_local_mint(&data_dir, 8453, &asset(ledger, token_id, Some(&named))),
+                    resolve_local_mint(&data_dir, 8453, &asset(ledger, token_id, Some(&named)), 0),
                     Ok(mint_hex.to_string()),
                     "{named}"
                 );
             }
             for named in &refused {
                 assert_eq!(
-                    resolve_local_mint(&data_dir, 8453, &asset(ledger, token_id, Some(named))),
+                    resolve_local_mint(&data_dir, 8453, &asset(ledger, token_id, Some(named)), 0),
                     Err(PublicWebViewerError::Forbidden),
                     "{named}"
                 );
@@ -433,7 +453,7 @@ mod tests {
             (1, ledger, "1"),
         ] {
             assert_eq!(
-                resolve_local_mint(&data_dir, chain_id, &asset(ledger, token_id, None)),
+                resolve_local_mint(&data_dir, chain_id, &asset(ledger, token_id, None), 0),
                 Err(PublicWebViewerError::NotListedHere)
             );
         }

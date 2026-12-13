@@ -47,6 +47,7 @@ const RUNTIME_SOURCE: &str = concat!(
     include_str!("../protected_content_runtime/library_publish.rs"),
     include_str!("../protected_content_runtime/listing.rs"),
     include_str!("../protected_content_runtime/viewer.rs"),
+    include_str!("../protected_content_runtime/viewer_wallet.rs"),
     include_str!("../protected_content_runtime/viewer_lifecycle.rs"),
 );
 const SERVER_INFRA_SOURCE: &str = include_str!("../server_infra.rs");
@@ -1095,11 +1096,16 @@ async fn pending_resume_without_delivery_secret_starts_fresh() {
         "a resume never replays without its delivery key"
     );
     assert_eq!(ports.replays.lock().unwrap().len(), replays_before);
-    // The open resumes only with the secret and without partial cleanup;
-    // otherwise the record settles and the open starts fresh (pcr's resume guard).
+    // The open resumes only with the secret, a Wallet request that is still
+    // valid and no partial cleanup; otherwise the record settles and the open
+    // starts fresh (pcr's resume guard).
     let open = fn_body(RUNTIME_SOURCE, "open_runtime_custody_viewer");
+    // The live-request flag needs a pending release whose request is valid.
+    assert!(open.contains(
+        "let pending_wallet_request_live = record\n            .pending_release\n            .as_ref()\n            .is_some_and(|pending| pending.wallet_request_live(viewer_now));"
+    ));
     let resume_arm = open
-        .find("mode if mode.can_resume_pending_release()")
+        .find("mode if mode.can_resume_pending_release()\n                && pending_wallet_request_live")
         .expect("the resume arm");
     let resume_end = open[resume_arm..].find("=>").unwrap();
     assert!(open[resume_arm..resume_arm + resume_end]
@@ -1879,6 +1885,38 @@ fn public_viewer_prepare_window_builds_a_rights_request_within_its_lifetime() {
         rights.expires_at() - rights.issued_at()
             <= elastos_protected_content_contracts::MAX_RIGHTS_REQUEST_LIFETIME_SECS
     );
+
+    // The Wallet request that asks for this signature keeps the Wallet's own
+    // bound: the person has the Wallet's window to sign, while the viewing
+    // session still runs to the rights request's expiry.
+    use elastos_wallet_contract::{WalletProviderRequestV2, MAX_INVOCATION_TTL_SECS};
+    let wallet = "0x1111111111111111111111111111111111111111";
+    let prepare_id = "ab".repeat(32);
+    let request = crate::api::gateway::wallet_request_for_rights_for_test(
+        wallet,
+        &prepare_id,
+        &[7; 32],
+        &rights,
+        NOW,
+    )
+    .expect("a 30-minute session's rights fit a Wallet request");
+    assert_eq!(request.expires_at, NOW + MAX_INVOCATION_TTL_SECS);
+    let bytes = serde_json::to_vec(&request).unwrap();
+    // Re-read at open: inside the window it holds, at its end it has lapsed.
+    assert!(WalletProviderRequestV2::decode_at(&bytes, NOW + MAX_INVOCATION_TTL_SECS - 1).is_ok());
+    assert!(WalletProviderRequestV2::decode_at(&bytes, NOW + MAX_INVOCATION_TTL_SECS).is_err());
+
+    // Rights that lapse sooner than the Wallet's window keep their own expiry.
+    let short = build(NOW + 120).unwrap();
+    let request = crate::api::gateway::wallet_request_for_rights_for_test(
+        wallet,
+        &prepare_id,
+        &[7; 32],
+        &short,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(request.expires_at, short.expires_at());
 }
 
 /// R5 (a): bytes that are not a current V2 request (a pre-alignment or
