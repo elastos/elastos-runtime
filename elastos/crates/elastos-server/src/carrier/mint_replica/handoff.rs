@@ -15,6 +15,10 @@ const FILE: &str = "custody-mint-handoffs.json";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HANDOFFS: usize = 512;
 const MAX_HANDOFFS_PER_MINTER: usize = 32;
+/// Retain expired unlisted tickets briefly so a delayed listing still learns
+/// `MintHandoffRecoveryRequired`, then prune them so abandoned or abusive
+/// mints cannot fill the holder outbox permanently.
+const UNLISTED_RECOVERY_GRACE_SECS: u64 = 24 * 60 * 60;
 const MAX_DELIVERIES_PER_PASS: usize = 4;
 pub(super) const MAX_ENCODED_HANDOFF_BYTES: usize = 16 * 1024;
 
@@ -246,13 +250,21 @@ pub(super) fn verify_holder(
     Ok(descriptor)
 }
 
+fn should_retain(item: &PendingHandoff, now: u64) -> bool {
+    if item.delivered {
+        item.expires_at > now
+    } else if item.listing_candidate.is_some() {
+        true
+    } else {
+        item.expires_at.saturating_add(UNLISTED_RECOVERY_GRACE_SECS) > now
+    }
+}
+
 fn persist(data_dir: &Path, cid: &str, handoff: &SignedPoolMintHandoffV1, now: u64) -> Result<()> {
     let statement = handoff.verify_at(now)?;
     let mut pending = load(data_dir)?;
     let before = pending.len();
-    pending.retain(|_, item| {
-        item.expires_at > now || (!item.delivered && item.listing_candidate.is_some())
-    });
+    pending.retain(|_, item| should_retain(item, now));
     let pruned = pending.len() != before;
     let operation = hex::encode(statement.provisioning_id().digest().as_bytes());
     let encoded = STANDARD.encode(handoff.canonical_bytes()?);
@@ -800,9 +812,7 @@ pub(crate) async fn prune_expired(data_dir: &Path, now: u64) -> Result<()> {
     let _guard = crate::protected_content_runtime::lock_host_share_writes().await;
     let mut pending = load(data_dir)?;
     let before = pending.len();
-    pending.retain(|_, item| {
-        item.expires_at > now || (!item.delivered && item.listing_candidate.is_some())
-    });
+    pending.retain(|_, item| should_retain(item, now));
     if pending.len() != before {
         crate::auth::atomic_write(&storage_path(data_dir), &serde_json::to_vec(&pending)?)?;
     }
@@ -892,7 +902,8 @@ mod tests {
         let now = 2_000_000_000;
         let ticket = signed(now);
         let deadline = ticket.statement().expires_at();
-        let fresh = signed_for(deadline - 1, 0x45, 0x74);
+        let grace_end = deadline + UNLISTED_RECOVERY_GRACE_SECS;
+        let fresh = signed_for(deadline, 0x45, 0x74);
         for listed in [false, true] {
             let home = test_home();
             let dir = home.path();
@@ -904,22 +915,26 @@ mod tests {
                 save(dir, &pending).unwrap();
             }
             if via_persist {
-                persist(dir, TEST_CID, &fresh, deadline - 1).unwrap();
-            } else {
-                prune_expired(dir, deadline - 1).await.unwrap();
-            }
-            assert!(load(dir).unwrap().contains_key(&operation));
-            if via_persist {
-                // A new operation makes persist save its pruned snapshot.
-                let another = signed_for(deadline, 0x46, 0x75);
-                persist(dir, TEST_CID, &another, deadline).unwrap();
+                persist(dir, TEST_CID, &fresh, deadline).unwrap();
             } else {
                 prune_expired(dir, deadline).await.unwrap();
+            }
+            // Expired unlisted tickets stay retained during the recovery grace window.
+            assert!(
+                load(dir).unwrap().contains_key(&operation),
+                "within grace window: persist={via_persist}, listed={listed}"
+            );
+            if via_persist {
+                // A new operation makes persist save its pruned snapshot.
+                let another = signed_for(grace_end, 0x46, 0x75);
+                persist(dir, TEST_CID, &another, grace_end).unwrap();
+            } else {
+                prune_expired(dir, grace_end).await.unwrap();
             }
             assert_eq!(
                 load(dir).unwrap().contains_key(&operation),
                 listed,
-                "persist={via_persist}, listed={listed}"
+                "after grace window: persist={via_persist}, listed={listed}"
             );
         }
     }
@@ -931,10 +946,12 @@ mod tests {
         let now = 2_000_000_000;
         let ticket = signed(now);
         let deadline = ticket.statement().expires_at();
-        let fresh = signed_for(deadline - 1, 0x45, 0x74);
+        let grace_end = deadline + UNLISTED_RECOVERY_GRACE_SECS;
+        let fresh = signed_for(grace_end - 1, 0x45, 0x74);
         persist(dir, TEST_CID, &ticket, now).unwrap();
-        persist(dir, TEST_CID, &fresh, deadline - 1).unwrap();
-        persist(dir, TEST_CID, &fresh, deadline).unwrap();
+        persist(dir, TEST_CID, &fresh, grace_end - 1).unwrap();
+        assert_eq!(load(dir).unwrap().len(), 2);
+        persist(dir, TEST_CID, &fresh, grace_end).unwrap();
         assert_eq!(load(dir).unwrap().len(), 1);
     }
 
@@ -998,6 +1015,7 @@ mod tests {
             |request, when| listing_status_at(&registry, data_dir, &requester, request, when);
         let deadline = ticket.statement().expires_at();
         assert!(status(request.clone(), deadline - 1).await.is_err());
+        prune_expired(data_dir, deadline).await.unwrap();
         let reply = status(request.clone(), deadline).await.unwrap();
         assert_eq!(reply["data"]["repair_state"], "recovery_required");
         assert_eq!(reply["data"]["provisioning_id"], request["provisioning_id"]);
