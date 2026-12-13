@@ -711,7 +711,7 @@ fn active_from_file(
     })
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(super) fn active_connection_locked(
     guard: &DecisionLockGuard<'_>,
     data_dir: &Path,
@@ -724,7 +724,7 @@ pub(super) fn active_connection_locked(
     active_connection_from_file(data_dir, &file, scope, connection, proof)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(super) fn active_connection(
     data_dir: &Path,
     scope: &EgressScope,
