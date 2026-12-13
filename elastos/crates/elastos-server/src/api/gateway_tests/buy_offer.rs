@@ -694,6 +694,35 @@ async fn buy_offer_keeps_a_stale_connector_handoff() {
 }
 
 #[tokio::test]
+async fn buy_offer_does_not_renew_an_expired_managed_request_at_stale_terms() {
+    for allowance in [false, true] {
+        let env = buy_env().await;
+        let original = if allowance {
+            buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN)
+        } else {
+            native_buy_body()
+        };
+        let (_, first) = env.buy_offer(original.clone()).await;
+        assert_eq!(first["buy_progress"]["resumable"], true, "{first}");
+        let old = env.market_purchase().unwrap();
+        env.wallet.expire_latest_transaction_approval().await;
+        let current = move_native_offer(&env);
+
+        let (_, changed) = env.buy_offer(original).await;
+        assert_refused(&changed, "terms_changed");
+        assert_eq!(env.wallet_transaction_requests().await, 1);
+        assert!(env.market_purchase().is_none());
+        assert!(chain_ops(&env, "broadcast_transaction").is_empty());
+
+        // Only a new choice of the live offer may open the next request.
+        let (_, next) = env.buy_offer(current).await;
+        assert_eq!(next["buy_progress"]["stage"], "purchase_approval", "{next}");
+        assert_ne!(env.market_purchase().unwrap().attempt_id, old.attempt_id);
+        assert_eq!(env.wallet_transaction_requests().await, 2);
+    }
+}
+
+#[tokio::test]
 async fn buy_offer_closes_a_stale_unsigned_allowance_approval() {
     let env = buy_env().await;
     let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);

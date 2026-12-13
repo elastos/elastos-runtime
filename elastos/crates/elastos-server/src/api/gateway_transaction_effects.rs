@@ -423,7 +423,7 @@ pub(in crate::api::gateway) async fn record_finalized_creator_revert(
 
 /// Close an exact managed purchase approval whose offer changed. Wallet
 /// serializes rejection and signing, and commits the first operation before
-/// responding. A rejected, never-approved request stays closed across retries.
+/// responding. An unsigned managed request can also expire before rejection.
 pub(in crate::api::gateway) async fn close_unsigned_market_purchase_approval(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -478,7 +478,7 @@ pub(in crate::api::gateway) async fn close_unsigned_market_purchase_approval(
         return Ok(false);
     }
     match approval.get("status").and_then(Value::as_str) {
-        Some("rejected") => return Ok(true),
+        Some("rejected" | "expired") => return Ok(true),
         Some("pending") => {}
         _ => return Ok(false),
     }
@@ -501,10 +501,10 @@ pub(in crate::api::gateway) async fn close_unsigned_market_purchase_approval(
         return Ok(false);
     };
     validate_approval_snapshot(effect, authority, &rejected)?;
-    Ok(
-        rejected.get("status").and_then(Value::as_str) == Some("rejected")
-            && is_unsigned_managed(&rejected),
-    )
+    Ok(matches!(
+        rejected.get("status").and_then(Value::as_str),
+        Some("rejected" | "expired")
+    ) && is_unsigned_managed(&rejected))
 }
 
 pub(in crate::api::gateway) async fn runtime_transaction_effect_approval_lapsed(
