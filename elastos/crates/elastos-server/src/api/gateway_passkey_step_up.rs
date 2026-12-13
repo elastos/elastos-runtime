@@ -15,6 +15,10 @@ use elastos_runtime::auth::{PasskeyWebAuthnBinding, ProofBinding, RuntimeAuditEv
 
 use super::*;
 
+#[path = "gateway_passkey_step_up_ceremony.rs"]
+mod ceremony;
+use ceremony::StepUpApprover;
+
 const PASSKEY_STEP_UP_SCHEMA: &str = "elastos.auth.passkey-step-up/v1";
 const PASSKEY_STEP_UP_DOMAIN: &str = "elastos.auth.passkey-step-up.v1";
 const PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA: &str = "elastos.auth.passkey-step-up.begin.request/v1";
@@ -376,25 +380,45 @@ async fn passkey_step_up_complete_inner(
     validate_ceremony_id(&input.ceremony_id)?;
     let host_context = require_home_token_context(&state.data_dir, headers)?;
     let rp = super::super::handlers::identity::derive_rp(headers)?;
-    let now = now_ts();
-    let pending = claim_pending(
+
+    let manager = state.identity_manager()?;
+    let mut manager = manager.lock().await;
+    let _state_guard = step_up_state_guard()?;
+    let validation_now = now_ts();
+    let pending = ceremony::validate_pending_ceremony(
         &state.data_dir,
         &input.ceremony_id,
         &host_context,
         &rp.id,
         &rp.origin,
         Some(&input.response.raw_id),
-        now,
+        validation_now,
     )?;
+    let expected_approver = StepUpApprover::parse(
+        &pending.proof_binding_id,
+        pending.approving_passkey_id.as_deref(),
+    )?
+    .passkey_binding_id()
+    .to_string();
 
-    let manager = state.identity_manager()?;
-    let mut manager = manager.lock().await;
-    let outcome = manager.complete_authentication(
+    let outcome = match manager.complete_authentication(
         &pending.ceremony_id,
         &input.response,
         &pending.rp_id,
         &pending.rp_origin,
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            // `complete_authentication` consumes the in-memory challenge on any assertion attempt,
+            // so purge the now-unusable pending disk ceremony and surface cleanup errors if any.
+            if let Err(cleanup_err) =
+                ceremony::consume_pending_ceremony(&state.data_dir, &pending.ceremony_id)
+            {
+                anyhow::bail!("{err}; failed to purge consumed ceremony: {cleanup_err}");
+            }
+            return Err(err);
+        }
+    };
     if !outcome.user_verified
         || outcome.credential.credential_id != pending.credential_id
         || outcome.credential.rp_id != pending.rp_id
@@ -410,16 +434,23 @@ async fn passkey_step_up_complete_inner(
             created_at: 0,
             last_used_at: 0,
             revoked_at: None,
-        }) != pending
-            .approving_passkey_id
-            .as_deref()
-            .unwrap_or(&pending.proof_binding_id)
+        }) != expected_approver
     {
+        if let Err(cleanup_err) =
+            ceremony::consume_pending_ceremony(&state.data_dir, &pending.ceremony_id)
+        {
+            anyhow::bail!(
+                "passkey step-up used a different registered passkey; cleanup failed: {cleanup_err}"
+            );
+        }
         anyhow::bail!("passkey step-up used a different registered passkey");
     }
+    ceremony::consume_pending_ceremony(&state.data_dir, &pending.ceremony_id)?;
+    drop(_state_guard);
     drop(manager);
 
-    complete_step_up(&state.data_dir, &pending, now)
+    let issue_now = now_ts();
+    complete_step_up(&state.data_dir, &pending, issue_now)
 }
 
 async fn passkey_step_up_cancel_inner(
@@ -433,7 +464,10 @@ async fn passkey_step_up_cancel_inner(
     validate_ceremony_id(&input.ceremony_id)?;
     let host_context = require_home_token_context(&state.data_dir, headers)?;
     let rp = super::super::handlers::identity::derive_rp(headers)?;
-    let pending = claim_pending(
+    let manager = state.identity_manager()?;
+    let mut manager = manager.lock().await;
+    let _state_guard = step_up_state_guard()?;
+    let pending = ceremony::validate_pending_ceremony(
         &state.data_dir,
         &input.ceremony_id,
         &host_context,
@@ -442,8 +476,11 @@ async fn passkey_step_up_cancel_inner(
         None,
         now_ts(),
     )?;
-    let manager = state.identity_manager()?;
-    manager.lock().await.cancel_challenge(&pending.ceremony_id);
+    let consume_res = ceremony::consume_pending_ceremony(&state.data_dir, &pending.ceremony_id);
+    // Cancel in-memory challenge unconditionally even if dir sync failed so memory and disk cannot diverge.
+    manager.cancel_challenge(&pending.ceremony_id);
+    drop(_state_guard);
+    consume_res?;
     Ok(PasskeyStepUpCancelResponse {
         schema: PASSKEY_STEP_UP_CANCEL_RESULT_SCHEMA.to_string(),
         ceremony_id: pending.ceremony_id,
@@ -480,13 +517,34 @@ pub(in crate::api) fn consume_passkey_step_up_token_with_approver(
     operation: &str,
     request: &serde_json::Value,
 ) -> anyhow::Result<String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("missing passkey step-up token");
+    }
+    if trimmed.len() > PASSKEY_STEP_UP_MAX_TOKEN_BYTES {
+        anyhow::bail!("invalid passkey step-up token encoding");
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .map_err(|_| anyhow::anyhow!("invalid passkey step-up token encoding"))?;
+    require_step_up_schema(&bytes)?;
+    let envelope: PasskeyStepUpEnvelope = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("invalid passkey step-up token payload"))?;
+    let approver = StepUpApprover::parse(
+        &envelope.payload.proof_binding_id,
+        envelope.payload.approving_passkey_id.as_deref(),
+    )?;
+    anyhow::ensure!(
+        approver.session_proof()
+            == launch
+                .context
+                .proof_binding_id
+                .as_deref()
+                .unwrap_or_default(),
+        "passkey step-up session proof mismatches active launch proof"
+    );
     consume_passkey_step_up_token(data_dir, token, launch, max_age_secs, operation, request)?;
-    let envelope: PasskeyStepUpEnvelope =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.trim())?)?;
-    Ok(envelope
-        .payload
-        .approving_passkey_id
-        .unwrap_or(envelope.payload.proof_binding_id))
+    Ok(approver.passkey_binding_id().to_string())
 }
 
 pub(in crate::api) fn consume_or_recover_passkey_step_up_effect(
@@ -607,13 +665,13 @@ fn consume_passkey_step_up_for_effect(
     {
         anyhow::bail!("passkey step-up authority context mismatch");
     }
+    let approver = StepUpApprover::parse(
+        &envelope.payload.proof_binding_id,
+        envelope.payload.approving_passkey_id.as_deref(),
+    )?;
     let principal = crate::auth::load_principal_for_proof_binding(
         &auth_data_dir,
-        envelope
-            .payload
-            .approving_passkey_id
-            .as_deref()
-            .unwrap_or(&envelope.payload.proof_binding_id),
+        approver.passkey_binding_id(),
     )?;
     crate::auth::ensure_proof_binding_not_revoked(&principal)?;
     if principal.principal_id != envelope.payload.principal_id
@@ -986,14 +1044,7 @@ impl PasskeyStepUpPayload {
         validate_authority_value(&self.grant_id, "grant")?;
         validate_step_up_operation(&self.operation)?;
         validate_sha256(&self.request_sha256)?;
-        if !self
-            .approving_passkey_id
-            .as_deref()
-            .unwrap_or(&self.proof_binding_id)
-            .starts_with("proof:passkey:")
-        {
-            anyhow::bail!("passkey step-up is not bound to a registered passkey");
-        }
+        StepUpApprover::parse(&self.proof_binding_id, self.approving_passkey_id.as_deref())?;
         if !self.non_delegatable
             || self.exp <= self.iat
             || self.exp.saturating_sub(self.iat) > PASSKEY_STEP_UP_TTL_SECS
@@ -1032,6 +1083,7 @@ impl PendingPasskeyStepUp {
         }
         validate_step_up_operation(&self.operation)?;
         validate_sha256(&self.request_sha256)?;
+        StepUpApprover::parse(&self.proof_binding_id, self.approving_passkey_id.as_deref())?;
         if !self.non_delegatable
             || self.expires_at <= self.created_at
             || self.expires_at.saturating_sub(self.created_at) > PASSKEY_STEP_UP_CEREMONY_TTL_SECS
@@ -1043,40 +1095,6 @@ impl PendingPasskeyStepUp {
         }
         Ok(())
     }
-}
-
-fn claim_pending(
-    data_dir: &Path,
-    ceremony_id: &str,
-    host_context: &HomeLaunchTokenContext,
-    rp_id: &str,
-    rp_origin: &str,
-    response_credential_id: Option<&str>,
-    now: u64,
-) -> anyhow::Result<PendingPasskeyStepUp> {
-    let _state_guard = step_up_state_guard()?;
-    let path = pending_path(data_dir, ceremony_id)?;
-    let root = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("passkey step-up state root is unavailable"))?;
-    ensure_private_record_root(root)?;
-    let pending: PendingPasskeyStepUp = read_strict_json(&path, "passkey step-up state")?;
-    pending.validate(now, true)?;
-    if pending.principal_id != host_context.principal_id
-        || pending.session_id != host_context.session_id
-        || host_context.proof_binding_id.as_deref() != Some(pending.proof_binding_id.as_str())
-        || pending.grant_id != host_context.grant_id
-        || pending.rp_id != rp_id
-        || pending.rp_origin.trim_end_matches('/') != rp_origin.trim_end_matches('/')
-    {
-        anyhow::bail!("passkey step-up ceremony authority mismatch");
-    }
-    if response_credential_id.is_some_and(|credential| credential != pending.credential_id) {
-        anyhow::bail!("passkey step-up used a different registered passkey");
-    }
-    std::fs::remove_file(&path)?;
-    sync_directory(root)?;
-    Ok(pending)
 }
 
 fn prepare_pending_capacity(data_dir: &Path, now: u64) -> anyhow::Result<Vec<String>> {
@@ -1312,7 +1330,10 @@ fn read_strict_json<T: serde::de::DeserializeOwned>(path: &Path, label: &str) ->
     }
     set_private_open_file_permissions(&file)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.read_to_end(&mut bytes)?;
+    (&mut file).take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > 64 * 1024 {
+        anyhow::bail!("malformed {label}");
+    }
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("malformed {label}"))
 }
 
@@ -2255,6 +2276,64 @@ mod tests {
     }
 
     #[test]
+    fn session_proof_mismatch_leaves_step_up_unspent() {
+        let mut fixture = fixture();
+        let request = serde_json::json!({ "request_id": "inspect-action-1" });
+        let token = issue_passkey_step_up_token_for_test(
+            fixture.data_dir.path(),
+            &fixture.app_token,
+            INBOX_CAPSULE_ID,
+            "inspect.approve",
+            &request,
+        )
+        .unwrap();
+        let before = consumed_passkey_step_up_count_for_test(fixture.data_dir.path());
+        let original = fixture.launch.context.proof_binding_id.clone();
+        fixture.launch.context.proof_binding_id = Some("proof:passkey:other".into());
+        let error = consume_passkey_step_up_token_with_approver(
+            fixture.data_dir.path(),
+            &token,
+            &fixture.launch,
+            180,
+            "inspect.approve",
+            &request,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("mismatch"));
+        assert_eq!(
+            consumed_passkey_step_up_count_for_test(fixture.data_dir.path()),
+            before
+        );
+        fixture.launch.context.proof_binding_id = original;
+        consume_passkey_step_up_token_with_approver(
+            fixture.data_dir.path(),
+            &token,
+            &fixture.launch,
+            180,
+            "inspect.approve",
+            &request,
+        )
+        .unwrap();
+        assert_eq!(
+            consumed_passkey_step_up_count_for_test(fixture.data_dir.path()),
+            before + 1
+        );
+    }
+
+    #[test]
+    fn strict_json_refuses_valid_json_over_64_kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.json");
+        let mut bytes = b"{}".to_vec();
+        bytes.resize(64 * 1024, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_strict_json::<serde_json::Value>(&path, "fixture").is_ok());
+        bytes.push(b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_strict_json::<serde_json::Value>(&path, "fixture").is_err());
+    }
+
+    #[test]
     fn token_rejects_expiry_mixed_schema_and_extra_envelope_fields() {
         let fixture = fixture();
         let request = serde_json::json!({ "request_id": "inspect-action-1" });
@@ -2758,5 +2837,325 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn es256_cose_public_key_b64(signing_key: &p256::ecdsa::SigningKey) -> String {
+        let point = signing_key.verifying_key().to_encoded_point(false);
+        let x = point.x().unwrap();
+        let y = point.y().unwrap();
+        // Minimal CBOR map: {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: bstr(32), -3: bstr(32)}
+        let mut cbor = Vec::new();
+        cbor.push(0xa5); // map(5)
+        cbor.extend_from_slice(&[0x01, 0x02]); // 1: 2
+        cbor.extend_from_slice(&[0x03, 0x26]); // 3: -7
+        cbor.extend_from_slice(&[0x20, 0x01]); // -1: 1
+        cbor.extend_from_slice(&[0x21, 0x58, 0x20]); // -2: bytes(32)
+        cbor.extend_from_slice(x.as_slice());
+        cbor.extend_from_slice(&[0x22, 0x58, 0x20]); // -3: bytes(32)
+        cbor.extend_from_slice(y.as_slice());
+        URL_SAFE_NO_PAD.encode(cbor)
+    }
+
+    fn signed_assertion_response(
+        signing_key: &p256::ecdsa::SigningKey,
+        credential_id: &str,
+        challenge: &str,
+        rp_id: &str,
+        origin: &str,
+        sign_count: u32,
+    ) -> AuthenticationResponse {
+        use p256::ecdsa::signature::Signer as _;
+        let client_data_bytes = serde_json::to_vec(&serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": challenge,
+            "origin": origin
+        }))
+        .unwrap();
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+        auth_data.push(0x01 | 0x04); // UP | UV
+        auth_data.extend_from_slice(&sign_count.to_be_bytes());
+        let mut signed_data = auth_data.clone();
+        signed_data.extend_from_slice(&Sha256::digest(&client_data_bytes));
+        let sig: p256::ecdsa::DerSignature = signing_key.sign(&signed_data);
+        AuthenticationResponse {
+            _id: credential_id.to_string(),
+            raw_id: credential_id.to_string(),
+            response: AuthenticatorAssertionResponse {
+                client_data_json: URL_SAFE_NO_PAD.encode(client_data_bytes),
+                authenticator_data: URL_SAFE_NO_PAD.encode(auth_data),
+                signature: URL_SAFE_NO_PAD.encode(sig.as_bytes()),
+                _user_handle: None,
+            },
+            _type: "public-key".to_string(),
+        }
+    }
+
+    #[test]
+    fn wrong_approver_binding_rejected() {
+        let fixture = fixture();
+        let now = now_ts();
+        assert!(StepUpApprover::parse("proof:passkey:aaa", Some("proof:passkey:bbb")).is_err());
+        assert!(StepUpApprover::parse("proof:signin-wallet:wallet1", None).is_err());
+        assert!(StepUpApprover::parse("proof:signin-wallet:wallet1", Some("proof:other")).is_err());
+        assert!(StepUpApprover::parse("proof:passkey:aaa", Some("proof:passkey:aaa")).is_ok());
+
+        let mut pending = pending_for(
+            &fixture,
+            "passkey:step-up:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            now,
+        );
+        pending.proof_binding_id = "proof:passkey:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        pending.approving_passkey_id =
+            Some("proof:passkey:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string());
+        assert!(pending.validate(now, false).is_err());
+
+        let payload = PasskeyStepUpPayload {
+            schema: PASSKEY_STEP_UP_SCHEMA.to_string(),
+            step_up_id: "step-up:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            original_launch_id: fixture.launch.launch_id.clone(),
+            launch_context: fixture.launch.launch_context.clone(),
+            principal_id: fixture.context.principal_id.clone(),
+            session_id: fixture.context.session_id.clone(),
+            proof_binding_id: "proof:passkey:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            approving_passkey_id: Some(
+                "proof:passkey:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            ),
+            grant_id: fixture.context.grant_id.clone(),
+            operation: "inspect.approve".to_string(),
+            request_sha256: "a".repeat(64),
+            iat: now,
+            exp: now + 60,
+            non_delegatable: true,
+        };
+        assert!(payload.validate(now, 180).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_pre_verification_check_does_not_corrupt_valid_completion() {
+        check_completion_recovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn bad_signature_purges_ceremony_and_refuses_retry() {
+        check_completion_recovery(true).await;
+    }
+
+    async fn check_completion_recovery(bad_signature: bool) {
+        let data_dir = tempfile::tempdir().unwrap();
+        let now = now_ts();
+        let signing_key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let credential_id = "real-es256-cred".to_string();
+        let public_key = es256_cose_public_key_b64(&signing_key);
+        let rp_id = "localhost".to_string();
+        let rp_origin = "http://localhost:61180".to_string();
+
+        let mut identity_store = IdentityStore::new(data_dir.path()).unwrap();
+        identity_store.load().unwrap();
+        identity_store.add_credential(StoredCredential {
+            credential_id: credential_id.clone(),
+            public_key: public_key.clone(),
+            sign_count: 1,
+            rp_id: rp_id.clone(),
+        });
+        identity_store.save().unwrap();
+
+        let binding = ProofBinding::passkey_webauthn(PasskeyWebAuthnBinding {
+            credential_id: credential_id.clone(),
+            public_key,
+            sign_count: 1,
+            user_verified: true,
+            origin: rp_origin.clone(),
+            rp_id: rp_id.clone(),
+            created_at: now,
+            last_used_at: now,
+            revoked_at: None,
+        });
+        let principal_id =
+            crate::auth::passkey_credential_principal_id("localhost", &credential_id).unwrap();
+        let principal = crate::auth::upsert_principal_for_binding_as_role_named(
+            data_dir.path(),
+            binding,
+            principal_id,
+            crate::auth::RuntimePrincipalRole::Admin,
+            Some("Real WebAuthn tester"),
+            now,
+        )
+        .unwrap();
+        let grant = AuthSessionGrantV1 {
+            schema: AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: format!("grant:{}", gateway_home_token::uuid_like_token()),
+            session_id: format!("auth:{}", gateway_home_token::uuid_like_token()),
+            principal_id: principal.principal_id,
+            proof_binding_id: principal.proof_binding_id,
+            issued_at: now,
+            expires_at: now.saturating_add(HOME_LAUNCH_TOKEN_TTL_SECS),
+            apps: vec![HOME_CAPSULE_ID.to_string(), INBOX_CAPSULE_ID.to_string()],
+        };
+        crate::auth::store_session_grant(data_dir.path(), grant.clone()).unwrap();
+        let context = HomeLaunchTokenContext {
+            principal_id: grant.principal_id.clone(),
+            session_id: grant.session_id.clone(),
+            proof_binding_id: Some(grant.proof_binding_id.clone()),
+            grant_id: grant.grant_id.clone(),
+        };
+        let home_token =
+            issue_home_launch_token_for_auth_grant(data_dir.path(), HOME_CAPSULE_ID, &grant)
+                .unwrap();
+        let app_token = issue_home_projection_launch_token_with_context(
+            data_dir.path(),
+            INBOX_CAPSULE_ID,
+            INBOX_CAPSULE_ID,
+            &context,
+        )
+        .unwrap();
+        let mut host_headers = HeaderMap::new();
+        host_headers.insert("x-elastos-home-token", home_token.parse().unwrap());
+        host_headers.insert("host", "localhost:61180".parse().unwrap());
+        host_headers.insert("origin", "http://localhost:61180".parse().unwrap());
+        host_headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+
+        let identity_manager = Arc::new(OnceLock::new());
+        let _ = identity_manager.set(Arc::new(tokio::sync::Mutex::new(
+            elastos_identity::IdentityManager::new(data_dir.path().to_path_buf()).unwrap(),
+        )));
+        let state = GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager,
+            cache_dir: data_dir.path().join("cache"),
+            data_dir: data_dir.path().to_path_buf(),
+        };
+
+        let begin = passkey_step_up_begin_inner(
+            &state,
+            &host_headers,
+            PasskeyStepUpBeginRequest {
+                schema: PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA.to_string(),
+                app_token,
+                operation: "inspect.approve".to_string(),
+                request: serde_json::json!({ "request_id": "inspect-action-1" }),
+                approving_passkey_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let make_response = || {
+            signed_assertion_response(
+                &signing_key,
+                &credential_id,
+                &begin.options.public_key.challenge,
+                &rp_id,
+                &rp_origin,
+                2,
+            )
+        };
+
+        if bad_signature {
+            let wrong_key = p256::ecdsa::SigningKey::from_slice(&[8u8; 32]).unwrap();
+            let response = signed_assertion_response(
+                &wrong_key,
+                &credential_id,
+                &begin.options.public_key.challenge,
+                &rp_id,
+                &rp_origin,
+                2,
+            );
+            let error = passkey_step_up_complete_inner(
+                &state,
+                &host_headers,
+                PasskeyStepUpCompleteRequest {
+                    schema: PASSKEY_STEP_UP_COMPLETE_REQUEST_SCHEMA.into(),
+                    ceremony_id: begin.ceremony_id.clone(),
+                    response,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.to_string().to_lowercase().contains("signature"),
+                "{error}"
+            );
+            assert!(!pending_path(data_dir.path(), &begin.ceremony_id)
+                .unwrap()
+                .exists());
+            assert!(!state
+                .identity_manager()
+                .unwrap()
+                .lock()
+                .await
+                .cancel_challenge(&begin.ceremony_id));
+            let retry = passkey_step_up_complete_inner(
+                &state,
+                &host_headers,
+                PasskeyStepUpCompleteRequest {
+                    schema: PASSKEY_STEP_UP_COMPLETE_REQUEST_SCHEMA.into(),
+                    ceremony_id: begin.ceremony_id.clone(),
+                    response: make_response(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(retry.to_string().contains("unavailable"));
+            return;
+        }
+
+        // Pre-verification mismatch (wrong RP/Origin header) must fail WITHOUT unlinking
+        // the pending ceremony file or consuming the challenge.
+        let mut wrong_rp_headers = host_headers.clone();
+        wrong_rp_headers.insert("host", "localhost:61181".parse().unwrap());
+        wrong_rp_headers.insert("origin", "http://localhost:61181".parse().unwrap());
+        let pre_err = passkey_step_up_complete_inner(
+            &state,
+            &wrong_rp_headers,
+            PasskeyStepUpCompleteRequest {
+                schema: PASSKEY_STEP_UP_COMPLETE_REQUEST_SCHEMA.to_string(),
+                ceremony_id: begin.ceremony_id.clone(),
+                response: make_response(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(pre_err.to_string().contains("authority mismatch"));
+        assert!(pending_path(data_dir.path(), &begin.ceremony_id)
+            .unwrap()
+            .is_file());
+
+        // Valid completion right afterward succeeds and atomically consumes the ceremony file.
+        let completed = passkey_step_up_complete_inner(
+            &state,
+            &host_headers,
+            PasskeyStepUpCompleteRequest {
+                schema: PASSKEY_STEP_UP_COMPLETE_REQUEST_SCHEMA.to_string(),
+                ceremony_id: begin.ceremony_id.clone(),
+                response: make_response(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed.schema, PASSKEY_STEP_UP_COMPLETE_RESULT_SCHEMA);
+        assert!(!pending_path(data_dir.path(), &begin.ceremony_id)
+            .unwrap()
+            .exists());
+
+        // Replay of the same verified assertion fails.
+        let replay = passkey_step_up_complete_inner(
+            &state,
+            &host_headers,
+            PasskeyStepUpCompleteRequest {
+                schema: PASSKEY_STEP_UP_COMPLETE_REQUEST_SCHEMA.to_string(),
+                ceremony_id: begin.ceremony_id,
+                response: make_response(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(replay.to_string().contains("unavailable"));
     }
 }

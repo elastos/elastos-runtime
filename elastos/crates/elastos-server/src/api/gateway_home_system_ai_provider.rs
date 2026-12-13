@@ -1313,4 +1313,108 @@ mod parse_tests {
         assert_eq!(models[0].id, "fixture/model");
         assert_eq!(models[0].privacy.as_deref(), Some("private"));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discard_staged_setup_rechecks_auth_after_drain_before_discarding_key() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let offer_id = "model:hosted-0123456789abcdef0123456789abcdef";
+        crate::api::model_provider_config::stage_hosted_key(
+            dir.path(),
+            crate::api::HostedAiProvider::OpenRouter,
+            offer_id,
+            "fixture-key",
+        )
+        .unwrap();
+        let configuration_id = "a".repeat(64);
+        let revision = "b".repeat(64);
+        let decisions = serde_json::json!({
+            "schema": "elastos.model.egress-decisions/v1",
+            "decisions": [{
+                "id": "dec-1",
+                "scope": {
+                    "offer_id": offer_id,
+                    "effect": "validate_models",
+                    "method": "GET",
+                    "url": "https://openrouter.ai/api/v1/models",
+                    "origin": "https://openrouter.ai",
+                    "recipient": "openrouter.ai",
+                    "payer": "this Home",
+                    "provider": "OpenRouter",
+                    "purpose": "Load hosted model choices",
+                    "configuration_id": configuration_id,
+                },
+                "connection": {
+                    "version": 1,
+                    "offer_id": offer_id,
+                    "provider": "OpenRouter",
+                    "origin": "https://openrouter.ai",
+                    "revision": revision,
+                },
+                "requested_by_proof": null,
+                "owner_proof_binding_id": "proof:fixture-owner",
+                "requested_at_ms": 1,
+                "decided_at_ms": 1,
+                "expires_at_ms": u64::MAX / 2,
+                "status": "approved",
+            }],
+        });
+        crate::api::model_provider_config::write_hosted_egress_decisions(
+            dir.path(),
+            &serde_json::to_vec(&decisions).unwrap(),
+        )
+        .unwrap();
+
+        let held =
+            crate::api::hosted_egress_admission::hold_admission_for_test(dir.path(), offer_id)
+                .await;
+        let authorized = Arc::new(AtomicBool::new(true));
+        let auth_flag = Arc::clone(&authorized);
+        let data_dir = dir.path().to_path_buf();
+        let mut task = tokio::spawn(async move {
+            super::discard_staged_setup(&data_dir, offer_id, || {
+                if auth_flag.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    anyhow::bail!("passkey revoked mid-drain")
+                }
+            })
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    result = &mut task => panic!("discard returned before admission drained: {result:?}"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                        let bytes = crate::api::model_provider_config::read_hosted_egress_decisions(dir.path())
+                            .unwrap()
+                            .unwrap();
+                        let current: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        if current["decisions"][0]["status"] == "ended" {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            crate::api::model_provider_config::staged_hosted_key_present(dir.path(), offer_id),
+            "staged key remains intact until drain finishes and auth rechecks"
+        );
+        authorized.store(false, Ordering::SeqCst);
+        drop(held);
+
+        let err = task.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("revoked mid-drain"));
+        assert!(
+            crate::api::model_provider_config::staged_hosted_key_present(dir.path(), offer_id),
+            "passkey revoked during drain must keep staged key untouched"
+        );
+    }
 }

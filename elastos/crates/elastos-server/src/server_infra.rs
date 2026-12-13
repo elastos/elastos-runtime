@@ -4515,7 +4515,7 @@ mod tests {
                 )
                 .await
                 .expect("grant still validates before revoke");
-            manager.revoke_all("test restart revoke");
+            manager.try_revoke_all("test restart revoke").unwrap();
             token
         };
 
