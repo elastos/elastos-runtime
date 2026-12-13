@@ -437,20 +437,6 @@ const BUY_STAGES = [
   "declined",
 ];
 
-/**
- * What the app should do next, read from a buy answer that did not succeed.
- *
- * A purchase is a sequence of waits: the wallet holds an approval, then the
- * network confirms what was approved, then the right becomes readable. All
- * three used to arrive as one sentence that this app filtered away, so a
- * purchase in progress looked exactly like one that had failed. The answer now
- * names its stage, and this turns that into the three things worth doing:
- * keep waiting, say whose turn it is, or stop.
- *
- * An answer that carries no progress, or one whose progress does not validate,
- * is a failure rather than a wait. Waiting on a state this app cannot read
- * would leave a person watching a spinner that no answer will ever end.
- */
 export function feeReplacementEffectFrom(progress) {
   const effectId = progress?.fee_replacement?.effect_id;
   return typeof effectId === "string" && /^transaction-effect:sha256:[0-9a-f]{64}$/.test(effectId)
@@ -475,6 +461,20 @@ export function feeReplacementStatusCopy(body) {
   return FEE_REPLACEMENT_GENERIC_COPY;
 }
 
+/**
+ * What the app should do next, read from a buy answer that did not succeed.
+ *
+ * A purchase is a sequence of waits: the wallet holds an approval, then the
+ * network confirms what was approved, then the right becomes readable. All
+ * three used to arrive as one sentence that this app filtered away, so a
+ * purchase in progress looked exactly like one that had failed. The answer now
+ * names its stage, and this turns that into the three things worth doing:
+ * keep waiting, say whose turn it is, or stop.
+ *
+ * An answer that carries no progress, or one whose progress does not validate,
+ * is a failure rather than a wait. Waiting on a state this app cannot read
+ * would leave a person watching a spinner that no answer will ever end.
+ */
 export function buyOutcomeFromAnswer(answer) {
   const progress = answer && typeof answer === "object" ? answer.buy_progress : null;
   if (
