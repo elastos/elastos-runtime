@@ -263,12 +263,19 @@ mod plan_b_custody_route {
         // The guard runs before the purchase is driven, which is where the
         // Wallet is first asked (the end-to-end case is
         // `library::foreign_pool_market_buy_is_refused_before_payment`).
-        let guard = BUY_SOURCE
-            .find("runtime_market_buy_custody_guard(state, &item, &asset_uri).await?")
+        let buy = fn_body(BUY_SOURCE, "runtime_custody_buy_offer_via_gateway")
+            .split_whitespace()
+            .collect::<String>()
+            .replace(",)", ")");
+        let guard = buy
+            .find("runtime_market_buy_custody_guard(state,&item,&asset_uri).await?")
             .expect("buy_offer runs the custody guard");
-        let drive = BUY_SOURCE
-            .find("drive_runtime_market_purchase(state, authority, registry, purchase, buyer_account)")
+        let drive = buy
+            .find("drive_runtime_market_purchase(")
             .expect("buy_offer drives the purchase");
+        assert!(buy[drive..].starts_with(
+            "drive_runtime_market_purchase(state,authority,registry,purchase,buyer_account,resuming)"
+        ));
         assert!(
             guard < drive,
             "the custody guard must run before any Wallet request"
