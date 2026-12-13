@@ -550,17 +550,6 @@ impl ChainProvider {
                 "source reports a different chain id",
             ));
         }
-        let Ok(receipt) = self.evm_rpc_within(
-            network,
-            "eth_getTransactionReceipt",
-            json!([hash]),
-            deadline,
-        ) else {
-            return Ok(None);
-        };
-        if !receipt.is_null() {
-            return Ok(Some(false));
-        }
         let Ok(count_value) = self.evm_rpc_within(
             network,
             "eth_getTransactionCount",
@@ -575,7 +564,18 @@ impl ChainProvider {
         else {
             return Ok(None);
         };
-        Ok(Some(count > requested_nonce))
+        if count <= requested_nonce {
+            return Ok(Some(false));
+        }
+        let Ok(receipt) = self.evm_rpc_within(
+            network,
+            "eth_getTransactionReceipt",
+            json!([hash]),
+            deadline,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(receipt.is_null()))
     }
 }
 
