@@ -1130,7 +1130,7 @@ fn release_request_grant(key: &RequestGrantKey) -> anyhow::Result<()> {
         return Ok(());
     }
     write_hosted_egress_grants(&key.data_dir, &serde_json::to_vec(&file)?)?;
-    super::hosted_egress_admission::bump_hosted_revocation_epoch();
+    super::hosted_egress_admission::bump_hosted_revocation_epoch(&key.data_dir);
     Ok(())
 }
 
@@ -1579,26 +1579,28 @@ async fn forward(
     let mut held = Vec::new();
     let mut total = 0usize;
     let mut tick = tokio::time::interval(AUTHORITY_CHECK_INTERVAL);
-    let mut rev_rx = super::hosted_egress_admission::subscribe_hosted_revocation();
+    let mut rev_rx = disk_probe.subscribe_revocations();
     loop {
         let chunk = tokio::select! {
             biased;
             _ = admitted.admission.ended.changed() => {
                 return end_stream_for_lost_access(admitted.stream, event_stream).await;
             }
+            chunk = response.chunk() => chunk.map_err(io::Error::other)?,
             _ = rev_rx.changed() => {
                 if !still_granted_sync() || !disk_probe.is_valid().await {
                     return end_stream_for_lost_access(admitted.stream, event_stream).await;
                 }
+                rev_rx.borrow_and_update();
                 continue;
             }
             _ = tick.tick() => {
                 if !still_granted_sync() || !disk_probe.is_valid().await {
                     return end_stream_for_lost_access(admitted.stream, event_stream).await;
                 }
+                rev_rx.borrow_and_update();
                 continue;
             }
-            chunk = response.chunk() => chunk.map_err(io::Error::other)?,
         };
         let Some(chunk) = chunk else { break };
         total = total.saturating_add(chunk.len());
@@ -3292,24 +3294,41 @@ mod tests {
             drop(socket);
         });
         let (mut broker_side, mut provider_side) = UnixStream::pair().unwrap();
-        let data_dir = dir.path().to_path_buf();
-        let ender = tokio::spawn(async move {
-            streaming_rx.await.unwrap();
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            model_provider_egress_decision::end_decision(&data_dir, &decision, &proof).unwrap();
+        let forward_task = tokio::spawn({
+            let data_dir = dir.path().to_path_buf();
+            async move {
+                let result =
+                    forward(&mut broker_side, &data_dir, &request, &destination, || true).await;
+                drop(broker_side);
+                result
+            }
         });
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            forward(&mut broker_side, dir.path(), &request, &destination, || {
-                true
-            }),
-        )
-        .await
-        .expect("End stops the streamed reply");
-        assert!(result.is_err());
-        ender.await.unwrap();
-        drop(broker_side);
         let mut response = Vec::new();
+        let mut buf = [0u8; 512];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for initial streamed reply chunk"
+            );
+            let n = tokio::time::timeout(remaining, provider_side.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0, "provider stream closed before initial SSE chunk");
+            response.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&response).contains("\"content\":\"Once\"") {
+                break;
+            }
+        }
+        streaming_rx.await.unwrap();
+        model_provider_egress_decision::end_decision(dir.path(), &decision, &proof).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), forward_task)
+            .await
+            .expect("End stops the streamed reply")
+            .unwrap();
+        assert!(result.is_err());
         provider_side.read_to_end(&mut response).await.unwrap();
         let response = String::from_utf8_lossy(&response);
         assert!(response.starts_with("HTTP/1.1 200 OK"));
@@ -3994,7 +4013,7 @@ mod tests {
                     data["http_status"], "HTTP/1.1 200 OK",
                     "hosted request {index}"
                 );
-                for _ in 0..100 {
+                for _ in 0..500 {
                     let file = grant_file(&data_dir).unwrap();
                     if !file
                         .grants
@@ -5123,6 +5142,19 @@ mod tests {
             ..
         } = streamed_reply_fixture().await;
         let _old_guard = RequestGrant::hold(dir.path(), &request, &destination);
+        let key = RequestGrantKey {
+            data_dir: dir.path().to_path_buf(),
+            offer_id: request.offer_id.clone(),
+            effect: request.effect.clone(),
+            method: request.method.as_str().to_string(),
+            url: destination.grant_url.clone(),
+            run_id: request.run_id.clone(),
+            request_id: request.request_id.clone(),
+        };
+        // Drop old guard before registering the concurrent user + creating the grant so an
+        // in-flight spawn_blocking cleanup from `_old_guard` cannot win ahead of the test.
+        drop(_old_guard);
+        let new_guard = RequestGrant::hold(dir.path(), &request, &destination);
         create_grant_after_decision(
             dir.path(),
             &request.offer_id,
@@ -5133,19 +5165,6 @@ mod tests {
             Some((&request.run_id, &request.request_id)),
         )
         .unwrap();
-        let key = RequestGrantKey {
-            data_dir: dir.path().to_path_buf(),
-            offer_id: request.offer_id.clone(),
-            effect: request.effect.clone(),
-            method: request.method.as_str().to_string(),
-            url: destination.grant_url.clone(),
-            run_id: request.run_id.clone(),
-            request_id: request.request_id.clone(),
-        };
-        // Drop old guard -> users drops to 0.
-        drop(_old_guard);
-        // Immediately register a new same-key user before delayed cleanup runs.
-        let new_guard = RequestGrant::hold(dir.path(), &request, &destination);
         release_request_grant(&key).unwrap();
         assert!(
             current_grant(dir.path(), &request, &destination).is_ok(),

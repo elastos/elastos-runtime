@@ -3,80 +3,200 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 #[cfg(any(test, target_os = "macos"))]
 use tokio::sync::OwnedRwLockReadGuard;
 use tokio::sync::{watch, OwnedRwLockWriteGuard, RwLock};
 
-static HOSTED_REVOCATION_EPOCH: AtomicU64 = AtomicU64::new(0);
-static HOSTED_REVOCATION_WRITERS: AtomicUsize = AtomicUsize::new(0);
-static HOSTED_WRITE_FENCE: std::sync::RwLock<()> = std::sync::RwLock::new(());
-static HOSTED_REVOCATION_WATCH: OnceLock<watch::Sender<u64>> = OnceLock::new();
-
-fn revocation_watch() -> &'static watch::Sender<u64> {
-    HOSTED_REVOCATION_WATCH.get_or_init(|| {
-        let (tx, _) = watch::channel(0u64);
-        tx
-    })
+/// Panic-safe owned reader-writer fence scoped per `RevocationDomain`.
+struct OwnedReadWriteFence {
+    state: Mutex<isize>,
+    cv: Condvar,
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn subscribe_hosted_revocation() -> watch::Receiver<u64> {
-    let mut rx = revocation_watch().subscribe();
-    rx.borrow_and_update();
-    rx
+impl OwnedReadWriteFence {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock_write_owned(domain: Arc<RevocationDomain>) -> HostedRevocationWriteGuard {
+        {
+            let mut state = domain
+                .fence
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while *state != 0 {
+                state = domain
+                    .fence
+                    .cv
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            *state = -1;
+        }
+        domain.writers.fetch_add(1, Ordering::SeqCst);
+        let next = domain.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        domain.watch.send_replace(next);
+        HostedRevocationWriteGuard { domain }
+    }
+
+    fn fence_once(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *state != 0 {
+            state = self
+                .cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        // Holding state mutex while `*state == 0` guarantees no reader is inside `try_read_with`.
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_read_with<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *state < 0 {
+                return None;
+            }
+            *state += 1;
+        }
+        struct ReadGuard<'a>(&'a OwnedReadWriteFence);
+        impl Drop for ReadGuard<'_> {
+            fn drop(&mut self) {
+                let mut state = self
+                    .0
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *state -= 1;
+                if *state == 0 {
+                    self.0.cv.notify_all();
+                }
+            }
+        }
+        let _read_guard = ReadGuard(self);
+        Some(f())
+    }
 }
 
-/// Returns a monotonically increasing counter bumped synchronously whenever any hosted egress
-/// decision, grant, proof binding, or out-of-band job binding revocation/mutation commits.
-#[cfg(target_os = "macos")]
-pub(crate) fn hosted_revocation_epoch() -> u64 {
-    HOSTED_REVOCATION_EPOCH.load(Ordering::SeqCst)
+pub(crate) struct RevocationDomain {
+    fence: OwnedReadWriteFence,
+    epoch: AtomicU64,
+    writers: AtomicUsize,
+    watch: watch::Sender<u64>,
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn hosted_revocation_writers_in_flight() -> usize {
-    HOSTED_REVOCATION_WRITERS.load(Ordering::SeqCst)
+impl RevocationDomain {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new_isolated() -> Arc<Self> {
+        let (watch, _) = watch::channel(0u64);
+        Arc::new(Self {
+            fence: OwnedReadWriteFence::new(),
+            epoch: AtomicU64::new(0),
+            writers: AtomicUsize::new(0),
+            watch,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+        let mut rx = self.watch.subscribe();
+        rx.borrow_and_update();
+        rx
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn writers_in_flight(&self) -> usize {
+        self.writers.load(Ordering::SeqCst)
+    }
+
+    /// Executes `f` while holding a non-blocking read fence on this domain, preventing any
+    /// concurrent `HostedRevocationWriteGuard` publication or `begin_hosted_end` fence from
+    /// committing between an authority check and the kernel socket `try_write` syscall.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_read_fence<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.fence.try_read_with(f)
+    }
 }
 
-pub(crate) fn bump_hosted_revocation_epoch() {
-    HOSTED_REVOCATION_EPOCH.fetch_add(1, Ordering::SeqCst);
-    revocation_watch().send_modify(|v| *v = v.wrapping_add(1));
+static REVOCATION_DOMAINS: OnceLock<Mutex<HashMap<PathBuf, Weak<RevocationDomain>>>> =
+    OnceLock::new();
+
+fn canonical_domain_key(data_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
 }
 
-/// Executes `f` while holding a non-blocking read lock on `HOSTED_WRITE_FENCE`, preventing any
-/// concurrent `HostedRevocationWriteGuard` publication or `begin_hosted_end` fence from committing
-/// between an authority check and the kernel socket `try_write` syscall.
-#[cfg(target_os = "macos")]
-pub(crate) fn with_revocation_read_fence<R>(f: impl FnOnce() -> R) -> Option<R> {
-    let Ok(_guard) = HOSTED_WRITE_FENCE.try_read() else {
-        return None;
-    };
-    Some(f())
+pub(crate) fn revocation_domain(data_dir: &Path) -> Arc<RevocationDomain> {
+    let key = canonical_domain_key(data_dir);
+    let domains = REVOCATION_DOMAINS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut domains = domains
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(domain) = domains.get(&key).and_then(Weak::upgrade) {
+        return domain;
+    }
+    domains.retain(|_, domain| domain.strong_count() > 0);
+    let (watch, _) = watch::channel(0u64);
+    let domain = Arc::new(RevocationDomain {
+        fence: OwnedReadWriteFence::new(),
+        epoch: AtomicU64::new(0),
+        writers: AtomicUsize::new(0),
+        watch,
+    });
+    domains.insert(key, Arc::downgrade(&domain));
+    domain
+}
+
+pub(crate) fn bump_hosted_revocation_epoch(data_dir: &Path) {
+    let domain = revocation_domain(data_dir);
+    let next = domain.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    domain.watch.send_replace(next);
 }
 
 /// RAII seqlock + write-fence guard held across any hosted authority write (decisions, grants,
 /// auth state, job bindings) so both pre-publish snapshots and post-rename error paths invalidate
 /// cached state and serialize cleanly against socket `try_write` syscalls.
 pub(crate) struct HostedRevocationWriteGuard {
-    _fence: std::sync::RwLockWriteGuard<'static, ()>,
+    domain: Arc<RevocationDomain>,
 }
 
-pub(crate) fn begin_hosted_revocation_write() -> HostedRevocationWriteGuard {
-    let fence = HOSTED_WRITE_FENCE
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    HOSTED_REVOCATION_WRITERS.fetch_add(1, Ordering::SeqCst);
-    HOSTED_REVOCATION_EPOCH.fetch_add(1, Ordering::SeqCst);
-    revocation_watch().send_modify(|v| *v = v.wrapping_add(1));
-    HostedRevocationWriteGuard { _fence: fence }
+pub(crate) fn begin_hosted_revocation_write(data_dir: &Path) -> HostedRevocationWriteGuard {
+    let domain = revocation_domain(data_dir);
+    OwnedReadWriteFence::lock_write_owned(domain)
 }
 
 impl Drop for HostedRevocationWriteGuard {
     fn drop(&mut self) {
-        HOSTED_REVOCATION_EPOCH.fetch_add(1, Ordering::SeqCst);
-        HOSTED_REVOCATION_WRITERS.fetch_sub(1, Ordering::SeqCst);
-        revocation_watch().send_modify(|v| *v = v.wrapping_add(1));
+        let next = self
+            .domain
+            .epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.domain.writers.fetch_sub(1, Ordering::SeqCst);
+        self.domain.watch.send_replace(next);
+        let mut state = self
+            .domain
+            .fence
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = 0;
+        self.domain.fence.cv.notify_all();
     }
 }
 
@@ -172,9 +292,8 @@ pub(crate) async fn begin_hosted_end(data_dir: &Path, offer_id: &str) -> HostedE
     let gate = admission_gate(data_dir, offer_id);
     gate.ending.fetch_add(1, Ordering::AcqRel);
     {
-        let _fence = HOSTED_WRITE_FENCE
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let domain = revocation_domain(data_dir);
+        domain.fence.fence_once();
     }
     let mut pending = PendingEnd {
         gate: gate.clone(),

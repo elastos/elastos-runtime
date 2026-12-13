@@ -210,7 +210,7 @@ fn pending_create_count(bindings: &[JobBinding]) -> usize {
         .count()
 }
 
-fn prune_bindings(bindings: &mut Vec<JobBinding>, now: u64) -> bool {
+fn prune_bindings(data_dir: &Path, bindings: &mut Vec<JobBinding>, now: u64) -> bool {
     let before = bindings.len();
     // Prune only Confirmed bindings whose replay window has expired. PendingCreate entries
     // represent either in-flight attempts or ambiguous post-dispatch outcomes whose upstream
@@ -220,7 +220,7 @@ fn prune_bindings(bindings: &mut Vec<JobBinding>, now: u64) -> bool {
             || now.saturating_sub(binding.recorded_at_ms) <= JOB_BINDING_LIFETIME_MS
     });
     if bindings.len() != before {
-        crate::api::hosted_egress_admission::bump_hosted_revocation_epoch();
+        crate::api::hosted_egress_admission::bump_hosted_revocation_epoch(data_dir);
         true
     } else {
         false
@@ -381,7 +381,7 @@ fn job_create_has_capacity_locked(
     let mut file = job_bindings(data_dir)?;
     // Prune expired Confirmed bindings BEFORE checking exact-key existence; unresolved PendingCreate
     // fences stay preserved across TTL so ambiguous upstream creates never double-bill.
-    prune_bindings(&mut file.bindings, now);
+    prune_bindings(data_dir, &mut file.bindings, now);
     anyhow::ensure!(
         !file.bindings.iter().any(|binding| {
             binding.offer_id == request.offer_id
@@ -456,7 +456,7 @@ pub(super) fn mark_job_create_attempt(
     job_create_has_capacity_locked(data_dir, request, 0)?;
     let mut file = job_bindings(data_dir)?;
     let now = job_binding_time_ms()?;
-    prune_bindings(&mut file.bindings, now);
+    prune_bindings(data_dir, &mut file.bindings, now);
     anyhow::ensure!(
         pending_create_count(&file.bindings) < MAX_PENDING_JOB_CREATES
             && file.bindings.len() < MAX_JOB_BINDINGS,

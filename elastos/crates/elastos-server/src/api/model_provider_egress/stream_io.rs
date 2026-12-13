@@ -11,30 +11,78 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 
-use super::super::hosted_egress_admission::{
-    hosted_revocation_epoch, hosted_revocation_writers_in_flight, subscribe_hosted_revocation,
-    with_revocation_read_fence, AdmissionGate,
-};
+use super::super::hosted_egress_admission::{revocation_domain, AdmissionGate, RevocationDomain};
 use super::{
     current_grant_for, current_job_binding, Destination, EffectRequest, AUTHORITY_CHECK_INTERVAL,
     HOSTED_ACCESS_ENDED_LINE,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct GrantSnapshot {
+    domain: Arc<RevocationDomain>,
     epoch: u64,
+    auth: Option<(Arc<RevocationDomain>, u64)>,
     exclusive_expires_at_ms: u64,
 }
 
 impl GrantSnapshot {
-    pub(super) fn still_valid_sync(self) -> bool {
+    pub(super) fn still_valid_sync(&self) -> bool {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(u64::MAX);
-        hosted_revocation_writers_in_flight() == 0
-            && hosted_revocation_epoch() == self.epoch
-            && now_ms < self.exclusive_expires_at_ms
+        let primary_ok = self.domain.writers_in_flight() == 0 && self.domain.epoch() == self.epoch;
+        let auth_ok = match self.auth {
+            None => true,
+            Some((ref d, e)) => d.writers_in_flight() == 0 && d.epoch() == e,
+        };
+        primary_ok && auth_ok && now_ms < self.exclusive_expires_at_ms
+    }
+
+    pub(super) fn with_read_fence<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        match self.auth {
+            None => self.domain.with_read_fence(f),
+            Some((ref auth_domain, _)) => {
+                let d_ptr = Arc::as_ptr(&self.domain) as usize;
+                let a_ptr = Arc::as_ptr(auth_domain) as usize;
+                let (first, second) = if d_ptr <= a_ptr {
+                    (&self.domain, auth_domain)
+                } else {
+                    (auth_domain, &self.domain)
+                };
+                first
+                    .with_read_fence(|| second.with_read_fence(f))
+                    .flatten()
+            }
+        }
+    }
+}
+
+pub(super) struct RevocationWatcher {
+    primary: tokio::sync::watch::Receiver<u64>,
+    auth: Option<tokio::sync::watch::Receiver<u64>>,
+}
+
+impl RevocationWatcher {
+    pub(super) fn borrow_and_update(&mut self) {
+        self.primary.borrow_and_update();
+        if let Some(ref mut auth) = self.auth {
+            auth.borrow_and_update();
+        }
+    }
+
+    pub(super) async fn changed(&mut self) {
+        match self.auth {
+            None => {
+                let _ = self.primary.changed().await;
+            }
+            Some(ref mut auth) => {
+                tokio::select! {
+                    _ = self.primary.changed() => {}
+                    _ = auth.changed() => {}
+                }
+            }
+        }
     }
 }
 
@@ -43,6 +91,8 @@ pub(super) struct DiskGrantProbe(Arc<DiskGrantProbeInner>);
 
 struct DiskGrantProbeInner {
     data_dir: PathBuf,
+    domain: Arc<RevocationDomain>,
+    auth_domain: Option<Arc<RevocationDomain>>,
     request: EffectRequest,
     destination: Destination,
     backend_id: String,
@@ -53,6 +103,25 @@ struct DiskGrantProbeInner {
 }
 
 impl DiskGrantProbe {
+    fn domains_for(data_dir: &Path) -> (Arc<RevocationDomain>, Option<Arc<RevocationDomain>>) {
+        let domain = revocation_domain(data_dir);
+        let auth_dir = crate::api::gateway::home_launch_auth_data_dir(data_dir);
+        let auth_dom = revocation_domain(&auth_dir);
+        let auth_domain = if Arc::ptr_eq(&domain, &auth_dom) {
+            None
+        } else {
+            Some(auth_dom)
+        };
+        (domain, auth_domain)
+    }
+
+    pub(super) fn subscribe_revocations(&self) -> RevocationWatcher {
+        RevocationWatcher {
+            primary: self.0.domain.subscribe(),
+            auth: self.0.auth_domain.as_ref().map(|d| d.subscribe()),
+        }
+    }
+
     pub(super) fn new(
         data_dir: &Path,
         request: &EffectRequest,
@@ -60,8 +129,11 @@ impl DiskGrantProbe {
         backend_id: &str,
         check_job_binding: bool,
     ) -> Self {
+        let (domain, auth_domain) = Self::domains_for(data_dir);
         Self(Arc::new(DiskGrantProbeInner {
             data_dir: data_dir.to_path_buf(),
+            domain,
+            auth_domain,
             request: request.clone(),
             destination: destination.clone(),
             backend_id: backend_id.to_string(),
@@ -80,8 +152,11 @@ impl DiskGrantProbe {
         destination: &Destination,
         owner_proof_binding_id: &str,
     ) -> Self {
+        let (domain, auth_domain) = Self::domains_for(data_dir);
         Self(Arc::new(DiskGrantProbeInner {
             data_dir: data_dir.to_path_buf(),
+            domain,
+            auth_domain,
             request: EffectRequest {
                 offer_id: offer_id.to_string(),
                 effect: effect.to_string(),
@@ -101,9 +176,14 @@ impl DiskGrantProbe {
     }
 
     #[cfg(test)]
-    pub(super) fn always_ok() -> Self {
+    fn always_ok_with_domains(
+        domain: Arc<RevocationDomain>,
+        auth_domain: Option<Arc<RevocationDomain>>,
+    ) -> Self {
         Self(Arc::new(DiskGrantProbeInner {
             data_dir: PathBuf::new(),
+            domain,
+            auth_domain,
             request: EffectRequest {
                 offer_id: String::new(),
                 effect: String::new(),
@@ -129,58 +209,122 @@ impl DiskGrantProbe {
         }))
     }
 
+    #[cfg(test)]
+    pub(super) fn always_ok() -> Self {
+        Self::always_ok_with_domains(RevocationDomain::new_isolated(), None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn always_ok_for(data_dir: &Path) -> Self {
+        let (domain, auth_domain) = Self::domains_for(data_dir);
+        Self::always_ok_with_domains(domain, auth_domain)
+    }
+
     /// Reads disk authority off the Tokio worker pool using an optimistic revocation-epoch
     /// seqlock so any returned snapshot can later be re-verified synchronously in nanoseconds.
     pub(super) async fn snapshot(&self) -> Option<GrantSnapshot> {
         #[cfg(test)]
         if self.0.always_ok {
-            if hosted_revocation_writers_in_flight() > 0 {
-                return None;
+            loop {
+                while self.0.domain.writers_in_flight() > 0
+                    || self
+                        .0
+                        .auth_domain
+                        .as_ref()
+                        .is_some_and(|d| d.writers_in_flight() > 0)
+                {
+                    tokio::task::yield_now().await;
+                }
+                let epoch = self.0.domain.epoch();
+                let auth_epoch = self
+                    .0
+                    .auth_domain
+                    .as_ref()
+                    .map(|d| (Arc::clone(d), d.epoch()));
+                fence(Ordering::SeqCst);
+                let ok = self.0.domain.writers_in_flight() == 0
+                    && self.0.domain.epoch() == epoch
+                    && auth_epoch
+                        .as_ref()
+                        .is_none_or(|(d, e)| d.writers_in_flight() == 0 && d.epoch() == *e);
+                if ok {
+                    return Some(GrantSnapshot {
+                        domain: Arc::clone(&self.0.domain),
+                        epoch,
+                        auth: auth_epoch,
+                        exclusive_expires_at_ms: u64::MAX,
+                    });
+                }
             }
-            return Some(GrantSnapshot {
-                epoch: hosted_revocation_epoch(),
-                exclusive_expires_at_ms: u64::MAX,
-            });
         }
         let inner = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || loop {
-            if hosted_revocation_writers_in_flight() > 0 {
-                std::thread::yield_now();
-                continue;
-            }
-            let epoch = hosted_revocation_epoch();
-            fence(Ordering::SeqCst);
-            let run_binding = if inner.owner_proof_binding_id.is_some() {
-                None
-            } else {
-                Some((
-                    inner.request.run_id.as_str(),
-                    inner.request.request_id.as_str(),
-                ))
-            };
-            let grant_exp = current_grant_for(
-                &inner.data_dir,
-                &inner.request.offer_id,
-                &inner.request.effect,
-                inner.request.method.as_str(),
-                &inner.destination,
-                inner.owner_proof_binding_id.as_deref(),
-                run_binding,
-            )
-            .ok()?;
-            let exp = if inner.check_job_binding {
-                let binding_exp =
-                    current_job_binding(&inner.data_dir, &inner.request, &inner.backend_id).ok()?;
-                grant_exp.min(binding_exp.saturating_add(1))
-            } else {
-                grant_exp
-            };
-            fence(Ordering::SeqCst);
-            if hosted_revocation_writers_in_flight() == 0 && hosted_revocation_epoch() == epoch {
-                return Some(GrantSnapshot {
-                    epoch,
-                    exclusive_expires_at_ms: exp,
-                });
+        tokio::task::spawn_blocking(move || {
+            let mut retries = 0u32;
+            loop {
+                if inner.domain.writers_in_flight() > 0
+                    || inner
+                        .auth_domain
+                        .as_ref()
+                        .is_some_and(|d| d.writers_in_flight() > 0)
+                {
+                    retries += 1;
+                    if retries > 8 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    } else {
+                        std::thread::yield_now();
+                    }
+                    continue;
+                }
+                let epoch = inner.domain.epoch();
+                let auth_epoch = inner
+                    .auth_domain
+                    .as_ref()
+                    .map(|d| (Arc::clone(d), d.epoch()));
+                fence(Ordering::SeqCst);
+                let run_binding = if inner.owner_proof_binding_id.is_some() {
+                    None
+                } else {
+                    Some((
+                        inner.request.run_id.as_str(),
+                        inner.request.request_id.as_str(),
+                    ))
+                };
+                let grant_exp = current_grant_for(
+                    &inner.data_dir,
+                    &inner.request.offer_id,
+                    &inner.request.effect,
+                    inner.request.method.as_str(),
+                    &inner.destination,
+                    inner.owner_proof_binding_id.as_deref(),
+                    run_binding,
+                )
+                .ok()?;
+                let exp = if inner.check_job_binding {
+                    let binding_exp =
+                        current_job_binding(&inner.data_dir, &inner.request, &inner.backend_id)
+                            .ok()?;
+                    grant_exp.min(binding_exp.saturating_add(1))
+                } else {
+                    grant_exp
+                };
+                fence(Ordering::SeqCst);
+                let ok = inner.domain.writers_in_flight() == 0
+                    && inner.domain.epoch() == epoch
+                    && auth_epoch
+                        .as_ref()
+                        .is_none_or(|(d, e)| d.writers_in_flight() == 0 && d.epoch() == *e);
+                if ok {
+                    return Some(GrantSnapshot {
+                        domain: Arc::clone(&inner.domain),
+                        epoch,
+                        auth: auth_epoch,
+                        exclusive_expires_at_ms: exp,
+                    });
+                }
+                retries += 1;
+                if retries > 8 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
         })
         .await
@@ -215,10 +359,11 @@ pub(super) async fn write_frame_admitted(
     let mut written = 0;
     let mut check = tokio::time::interval(Duration::from_millis(10));
     check.tick().await;
-    let mut rev_rx = subscribe_hosted_revocation();
+    let mut rev_rx = disk_probe.subscribe_revocations();
     let mut snapshot = disk_probe.snapshot().await;
+    rev_rx.borrow_and_update();
     while written < bytes.len() {
-        let Some(snap) = snapshot else {
+        let Some(ref snap) = snapshot else {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "hosted access ended",
@@ -232,6 +377,7 @@ pub(super) async fn write_frame_admitted(
         }
         if !snap.still_valid_sync() {
             snapshot = disk_probe.snapshot().await;
+            rev_rx.borrow_and_update();
             continue;
         }
         tokio::select! {
@@ -242,29 +388,27 @@ pub(super) async fn write_frame_admitted(
                     "hosted access ended",
                 ));
             }
-            _ = rev_rx.changed() => {
-                snapshot = disk_probe.snapshot().await;
-                continue;
-            }
             ready = stream.writable() => {
                 ready?;
-                // Hold non-blocking HOSTED_WRITE_FENCE read lock across BOTH the authority check
+                // Hold non-blocking write fence read lock across BOTH the authority check
                 // and `try_write` syscall so revocation/End cannot commit between them.
-                let write_res = with_revocation_read_fence(|| {
-                    if ended.has_changed().unwrap_or(false)
-                        || !still_granted_sync()
-                        || !snap.still_valid_sync()
-                    {
-                        return Err(io::Error::new(
+                let write_res = snap.with_read_fence(|| {
+                    if ended.has_changed().unwrap_or(false) || !still_granted_sync() {
+                        return Some(Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "hosted access ended",
-                        ));
+                        )));
                     }
-                    stream.try_write(&bytes[written..])
-                });
+                    if !snap.still_valid_sync() {
+                        return None;
+                    }
+                    Some(stream.try_write(&bytes[written..]))
+                })
+                .flatten();
                 match write_res {
                     None => {
                         snapshot = disk_probe.snapshot().await;
+                        rev_rx.borrow_and_update();
                         continue;
                     }
                     Some(Ok(0)) => {
@@ -278,6 +422,11 @@ pub(super) async fn write_frame_admitted(
                     Some(Err(err)) => return Err(err),
                 }
             }
+            _ = rev_rx.changed() => {
+                snapshot = disk_probe.snapshot().await;
+                rev_rx.borrow_and_update();
+                continue;
+            }
             _ = check.tick() => {
                 if !still_granted_sync() {
                     return Err(io::Error::new(
@@ -286,6 +435,7 @@ pub(super) async fn write_frame_admitted(
                     ));
                 }
                 snapshot = disk_probe.snapshot().await;
+                rev_rx.borrow_and_update();
             }
         }
     }
@@ -408,56 +558,65 @@ impl AdmittedHttpRelay {
         initial_snapshot: GrantSnapshot,
     ) -> Option<Result<reqwest::Response, reqwest::Error>> {
         let mut send_snapshot = initial_snapshot;
-        let mut rev_rx = subscribe_hosted_revocation();
+        let mut rev_rx = disk_probe.subscribe_revocations();
+        rev_rx.borrow_and_update();
         let send = outbound.send();
         tokio::pin!(send);
         let ended_probe = ended.clone();
         let mut check = tokio::time::interval(AUTHORITY_CHECK_INTERVAL);
         check.tick().await;
+        enum ObservedSendPoll {
+            Done(Result<reqwest::Response, reqwest::Error>),
+            Revoked,
+            Refresh,
+        }
         loop {
             if !send_snapshot.still_valid_sync() {
                 send_snapshot = match disk_probe.snapshot().await {
                     Some(snap) => snap,
                     None => return None,
                 };
+                rev_rx.borrow_and_update();
             }
             let mut observed_send = std::future::poll_fn(|cx| {
-                let fence_res = with_revocation_read_fence(|| {
+                let fence_res = send_snapshot.with_read_fence(|| {
                     if ended_probe.has_changed().unwrap_or(false)
                         || gate.ending.load(Ordering::Acquire) != 0
                         || !still_granted_sync()
-                        || !send_snapshot.still_valid_sync()
                     {
-                        return std::task::Poll::Ready(None);
+                        return std::task::Poll::Ready(ObservedSendPoll::Revoked);
                     }
-                    send.as_mut().poll(cx).map(Some)
+                    if !send_snapshot.still_valid_sync() {
+                        return std::task::Poll::Ready(ObservedSendPoll::Refresh);
+                    }
+                    send.as_mut().poll(cx).map(ObservedSendPoll::Done)
                 });
                 match fence_res {
                     Some(poll) => poll,
-                    None => {
-                        cx.waker().wake_by_ref();
-                        std::task::Poll::Pending
-                    }
+                    None => std::task::Poll::Ready(ObservedSendPoll::Refresh),
                 }
             });
             tokio::select! {
                 biased;
                 _ = ended.changed() => return None,
+                result = &mut observed_send => match result {
+                    ObservedSendPoll::Done(res) => return Some(res),
+                    ObservedSendPoll::Revoked => return None,
+                    ObservedSendPoll::Refresh => {
+                        send_snapshot = match disk_probe.snapshot().await {
+                            Some(snap) => snap,
+                            None => return None,
+                        };
+                        rev_rx.borrow_and_update();
+                    }
+                },
                 _ = rev_rx.changed() => {
                     send_snapshot = match disk_probe.snapshot().await {
                         Some(snap) => snap,
                         None => return None,
                     };
+                    rev_rx.borrow_and_update();
                 }
-                result = &mut observed_send => match result {
-                    Some(res) => return Some(res),
-                    None => {
-                        send_snapshot = match disk_probe.snapshot().await {
-                            Some(snap) => snap,
-                            None => return None,
-                        };
-                    }
-                },
                 _ = check.tick() => {
                     if !still_granted_sync() {
                         return None;
@@ -466,6 +625,7 @@ impl AdmittedHttpRelay {
                         Some(snap) => snap,
                         None => return None,
                     };
+                    rev_rx.borrow_and_update();
                 }
             }
         }
@@ -483,7 +643,7 @@ async fn run_admitted_relay(
     disk_probe: DiskGrantProbe,
     dispatched: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let mut rev_rx = subscribe_hosted_revocation();
+    let mut rev_rx = disk_probe.subscribe_revocations();
     let (mut client_stream, _) = tokio::select! {
         biased;
         _ = ended.changed() => return Ok(()),
@@ -493,16 +653,27 @@ async fn run_admitted_relay(
         .snapshot()
         .await
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended"))?;
-    let mut upstream = tokio::select! {
-        biased;
-        _ = ended.changed() => return Ok(()),
-        _ = rev_rx.changed() => {
-            if disk_probe.snapshot().await.is_none() {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended"));
-            }
-            TcpStream::connect(&addresses[..]).await?
+    rev_rx.borrow_and_update();
+    let connect = TcpStream::connect(&addresses[..]);
+    tokio::pin!(connect);
+    let mut upstream = loop {
+        if !snapshot.still_valid_sync() {
+            snapshot = disk_probe.snapshot().await.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended")
+            })?;
+            rev_rx.borrow_and_update();
         }
-        conn = TcpStream::connect(&addresses[..]) => conn?,
+        tokio::select! {
+            biased;
+            _ = ended.changed() => return Ok(()),
+            conn = &mut connect => break conn?,
+            _ = rev_rx.changed() => {
+                snapshot = disk_probe.snapshot().await.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended")
+                })?;
+                rev_rx.borrow_and_update();
+            }
+        }
     };
     let mut cbuf = vec![0u8; 16 * 1024];
     let mut ubuf = vec![0u8; 16 * 1024];
@@ -513,16 +684,12 @@ async fn run_admitted_relay(
             snapshot = disk_probe.snapshot().await.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended")
             })?;
+            rev_rx.borrow_and_update();
         }
         tokio::select! {
             biased;
             _ = ended.changed(), if !dispatched.load(Ordering::SeqCst) => {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended"));
-            }
-            _ = rev_rx.changed(), if !dispatched.load(Ordering::SeqCst) => {
-                snapshot = disk_probe.snapshot().await.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended")
-                })?;
             }
             read_res = client_stream.read(&mut cbuf), if !client_eof => {
                 let n = read_res?;
@@ -537,35 +704,32 @@ async fn run_admitted_relay(
                         snapshot = disk_probe.snapshot().await.ok_or_else(|| {
                             io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended")
                         })?;
+                        rev_rx.borrow_and_update();
                     }
                     tokio::select! {
                         biased;
                         _ = ended.changed() => {
                             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended"));
                         }
-                        _ = rev_rx.changed() => {
-                            snapshot = disk_probe.snapshot().await.ok_or_else(|| {
-                                io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended")
-                            })?;
-                            continue;
-                        }
                         ready = upstream.writable() => {
                             ready?;
-                            let write_res = with_revocation_read_fence(|| {
+                            let write_res = snapshot.with_read_fence(|| {
                                 if ended.has_changed().unwrap_or(false)
                                     || gate.ending.load(Ordering::Acquire) != 0
                                     || !still_granted_sync()
-                                    || !snapshot.still_valid_sync()
                                 {
-                                    return Err(io::Error::new(
+                                    return Some(Err(io::Error::new(
                                         io::ErrorKind::PermissionDenied,
                                         "hosted access ended",
-                                    ));
+                                    )));
+                                }
+                                if !snapshot.still_valid_sync() {
+                                    return None;
                                 }
                                 let is_http_payload = !is_tls
                                     || (seen_server_bytes
                                         && tls_buffer_contains_application_data(&cbuf[written..n]));
-                                match upstream.try_write(&cbuf[written..n]) {
+                                Some(match upstream.try_write(&cbuf[written..n]) {
                                     Ok(0) => Err(io::Error::new(io::ErrorKind::WriteZero, "upstream closed")),
                                     Ok(k) => {
                                         if is_http_payload && k > 0 {
@@ -574,18 +738,27 @@ async fn run_admitted_relay(
                                         Ok(k)
                                     }
                                     Err(e) => Err(e),
-                                }
-                            });
+                                })
+                            })
+                            .flatten();
                             match write_res {
                                 None => {
                                     snapshot = disk_probe.snapshot().await.ok_or_else(|| {
                                         io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended")
                                     })?;
+                                    rev_rx.borrow_and_update();
                                 }
                                 Some(Ok(k)) => written += k,
                                 Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => continue,
                                 Some(Err(e)) => return Err(e),
                             }
+                        }
+                        _ = rev_rx.changed() => {
+                            snapshot = disk_probe.snapshot().await.ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended")
+                            })?;
+                            rev_rx.borrow_and_update();
+                            continue;
                         }
                     }
                 }
@@ -598,6 +771,12 @@ async fn run_admitted_relay(
                 }
                 seen_server_bytes = true;
                 client_stream.write_all(&ubuf[..n]).await?;
+            }
+            _ = rev_rx.changed(), if !dispatched.load(Ordering::SeqCst) => {
+                snapshot = disk_probe.snapshot().await.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "hosted access ended")
+                })?;
+                rev_rx.borrow_and_update();
             }
         }
     }
@@ -684,13 +863,15 @@ mod tests {
 
     #[tokio::test]
     async fn seqlock_write_guard_invalidates_snapshot_even_across_drop_error() {
-        let probe = DiskGrantProbe::always_ok();
+        let dir = tempfile::tempdir().unwrap();
+        let probe = DiskGrantProbe::always_ok_for(dir.path());
         let snap = probe.snapshot().await.unwrap();
         assert!(snap.still_valid_sync());
 
         // Dropping write guard (simulating post-rename sync error unwind) must invalidate `snap`.
         let err_res: Result<(), &'static str> = {
-            let _guard = crate::api::hosted_egress_admission::begin_hosted_revocation_write();
+            let _guard =
+                crate::api::hosted_egress_admission::begin_hosted_revocation_write(dir.path());
             assert!(!snap.still_valid_sync());
             Err("simulated sync_all failure after rename")
         };
@@ -703,10 +884,44 @@ mod tests {
 
     #[tokio::test]
     async fn revocation_write_guard_blocks_concurrent_read_fence_write() {
-        let _guard = crate::api::hosted_egress_admission::begin_hosted_revocation_write();
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::api::hosted_egress_admission::begin_hosted_revocation_write(dir.path());
         assert!(
-            with_revocation_read_fence(|| ()).is_none(),
+            revocation_domain(dir.path())
+                .with_read_fence(|| ())
+                .is_none(),
             "try_write read fence must refuse entry while a revocation write guard is held"
         );
+    }
+
+    #[tokio::test]
+    async fn unrelated_revocation_epoch_bump_refreshes_snapshot_without_aborting_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let (_tx, mut ended) = tokio::sync::watch::channel(0u64);
+        let probe = DiskGrantProbe::always_ok_for(dir.path());
+        let payload = vec![b'x'; 512 * 1024];
+        let payload_copy = payload.clone();
+        let write_task = tokio::spawn(async move {
+            write_frame_admitted(&mut writer, &payload_copy, &mut ended, || true, &probe).await
+        });
+
+        // Simulate unrelated concurrent grant/decision mutations bumping this domain's epoch
+        // while the stream is still admitted and granted.
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            let guard =
+                crate::api::hosted_egress_admission::begin_hosted_revocation_write(dir.path());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drop(guard);
+        }
+
+        let mut received = Vec::with_capacity(payload.len());
+        tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        write_task.await.unwrap().unwrap();
+        assert_eq!(received.len(), payload.len());
     }
 }

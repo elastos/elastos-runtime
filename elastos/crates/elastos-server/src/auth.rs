@@ -4733,7 +4733,7 @@ where
         let value = mutation(&mut state)?;
         #[cfg(unix)]
         let _egress_revocation_guard =
-            crate::api::hosted_egress_admission::begin_hosted_revocation_write();
+            crate::api::hosted_egress_admission::begin_hosted_revocation_write(data_dir);
         if let Err(error) = save_auth_state_inner(data_dir, &state, Some(&baseline)) {
             let Some(probe) = commit_probe.as_ref() else {
                 return Err(error);
@@ -4775,7 +4775,7 @@ where
         }
         durable_commit = commit_probe.is_some();
         #[cfg(unix)]
-        crate::api::hosted_egress_admission::bump_hosted_revocation_epoch();
+        crate::api::hosted_egress_admission::bump_hosted_revocation_epoch(data_dir);
         if wallet_signin::observe_auth_commit(
             data_dir,
             &state,
@@ -5220,7 +5220,7 @@ pub(crate) fn save_auth_state(
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
     let _egress_revocation_guard =
-        crate::api::hosted_egress_admission::begin_hosted_revocation_write();
+        crate::api::hosted_egress_admission::begin_hosted_revocation_write(data_dir);
     save_auth_state_inner(data_dir, state, baseline)
 }
 
