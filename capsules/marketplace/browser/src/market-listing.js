@@ -1,3 +1,5 @@
+import { feeReplacementEffectFrom } from "./listing.js";
+
 // The market listing contract, as Runtime publishes it, and the buy_offer
 // answer contract, as Runtime answers it.
 //
@@ -95,6 +97,7 @@ const BUY_OFFER_COMPLETE_KEYS = ["schema", "item", "asset_uri", "adoption"];
 const BUY_OFFER_STAGES = [
   "allowance_approval",
   "purchase_approval",
+  "external_wallet_result",
   "chain_settlement",
   "access_evidence",
   "declined",
@@ -105,7 +108,15 @@ const BUY_OFFER_STAGES = [
 // recorded against, `null` when that purchase went through another path.
 const BUY_OFFER_OFFER_CODES = ["terms_changed", "attempt_in_progress"];
 // The typed refusals carrying nothing past their own name.
-const BUY_OFFER_BARE_CODES = ["own_offer", "already_owned", "asset_mismatch", "custody_elsewhere"];
+const BUY_OFFER_BARE_CODES = [
+  "own_offer",
+  "already_owned",
+  "asset_mismatch",
+  "custody_elsewhere",
+  "transaction_reverted",
+  "allowance_reverted",
+  "transaction_cannot_land",
+];
 // R48: a `buy_offer` refused because Runtime could not reach the market or
 // the chain. `provider_error_from` carries it under the generic
 // `library_error` code with this stable sentence
@@ -275,7 +286,7 @@ export function parseBuyOfferAnswer(value) {
   ) {
     const connectorId = typeof progress.connector_id === "string" ? progress.connector_id : "";
     if (progress.resumable) {
-      return { kind: "wait", stage: progress.stage, awaitsPerson: progress.awaits_person, connectorId };
+      return { kind: "wait", stage: progress.stage, awaitsPerson: progress.awaits_person, connectorId, ...feeReplacementEffectFrom(progress) };
     }
     return { kind: "failed", stage: progress.stage, awaitsPerson: false, connectorId };
   }
@@ -448,11 +459,19 @@ export function noWalletAccountCopy(chainNamespace) {
   return `Nothing was paid. Add a Wallet account${chain} in Wallet, then try again.`;
 }
 
+const BUY_OFFER_FAILURE_COPIES = {
+  custody_elsewhere: CUSTODY_ELSEWHERE_REFUSAL_COPY,
+  transaction_reverted: "The purchase transaction failed on chain. Nothing was bought — choose Buy to try again.",
+  allowance_reverted: "The token spending approval failed on chain. Choose Buy to try again.",
+  transaction_cannot_land: "The earlier purchase transaction can no longer land because its wallet nonce was already used. Choose Buy to make a new request.",
+};
+
 /**
  * The sentence for a buy request Runtime closed, read from the
  * answer -- either buy path -- or `null` when it is not one this page words
- * itself: the pool cannot be reached (`custody_elsewhere`), or this Home has
- * no Wallet account for the chain (`wallet_default`), or a handoff expired.
+ * itself: the pool cannot be reached (`custody_elsewhere`), a failed/unlandable
+ * chain transaction, this Home has no Wallet account for the chain
+ * (`wallet_default`), or a handoff expired.
  */
 export function buyRefusalCopy(answer) {
   if (!answer || typeof answer !== "object") {
@@ -467,15 +486,17 @@ export function buyRefusalCopy(answer) {
   if (walletDefault) {
     return noWalletAccountCopy(walletDefault.chainNamespace);
   }
-  return answer.code === "custody_elsewhere" ? CUSTODY_ELSEWHERE_REFUSAL_COPY : null;
+  return Object.hasOwn(BUY_OFFER_FAILURE_COPIES, answer.code)
+    ? BUY_OFFER_FAILURE_COPIES[answer.code]
+    : null;
 }
 
 /**
  * What a card says of an item the chain grants this account when every Home
  * this one can reach refused its document (`no_reachable_holder`): it cannot
- * be opened from its pool until a holder serves it again.
+ * be opened from its hosting pool until a holder serves it again.
  */
-export const NO_REACHABLE_HOLDER_COPY = "No copy is available from a reachable Home.";
+export const NO_REACHABLE_HOLDER_COPY = "No encrypted copy is available from a reachable custody Home.";
 
 /** What every other download refusal says. */
 export const DOWNLOAD_UNAVAILABLE_COPY = "That copy could not be downloaded.";

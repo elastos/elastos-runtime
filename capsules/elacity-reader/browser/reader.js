@@ -57,7 +57,7 @@ const MAX_SCAN_NODES = 10000;
 
 const FILE_UNAVAILABLE = "Could not open this item right now. Try again shortly.";
 const PART_UNAVAILABLE = "Part of this file is unavailable.";
-const HOST_RETRY_COPY = "Reconnecting to another host server...";
+const HOST_RETRY_COPY = "Reconnecting to another custody Home...";
 const BUYER_INTERNAL_MESSAGE = /\b(runtime|custody|pool|decrypt server|eligible storage|add the pool)\b/i;
 const SESSION_UNAVAILABLE = "This file could not be closed.";
 const WRONG_KIND = "This file plays in Elacity Player.";

@@ -231,6 +231,7 @@ product-ui-browser:
     node scripts/people-product-layout-smoke.mjs
     node scripts/inbox-product-layout-smoke.mjs
     node scripts/archive-product-layout-smoke.mjs
+    node scripts/creator-dialog-layout-smoke.mjs
     node scripts/marketplace-product-layout-smoke.mjs
     node scripts/marketplace-card-states-dom-smoke.mjs
     node scripts/isolation-ui-truth-browser-smoke.mjs

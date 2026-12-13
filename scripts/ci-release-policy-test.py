@@ -1516,6 +1516,39 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertNotEqual(check(None), 0)
             self.assertNotEqual(check({}), 0)
 
+    def test_linux_cache_probe_preserves_the_compilers_seen_by_rust_cache(self):
+        # Exercise the actual step. A rustup proxy may install stable when
+        # sccache checks whether the compiler accepts "+stable".
+        probe, = [step for step in steps("source-home-linux") if "ci-rust-cache-smoke.py" in step]
+        body = textwrap.dedent(probe.split("        run: ", 1)[1].removeprefix("|\n"))
+        fixture = """
+            rustup() {
+                case "$*" in
+                    "toolchain list --quiet") cat "$RUNNER_TEMP/list" ;;
+                    "which rustc") echo "$RUNNER_TEMP/pinned rustc" ;;
+                    *) return 2 ;;
+                esac
+            }
+            python3() {
+                printf '%s\\n' "$@" > "$RUNNER_TEMP/args"
+                if [[ "$MODE" == drift ]]; then echo stable >> "$RUNNER_TEMP/list"; fi
+                if [[ "$MODE" == failure ]]; then return 1; fi
+            }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pinned rustc").touch(mode=0o700)
+            for mode in ("normal", "drift", "failure"):
+                with self.subTest(mode=mode):
+                    (root / "list").write_text("pinned\n")
+                    (root / "args").unlink(missing_ok=True)
+                    result = subprocess.run(["bash", "-e", "-c", fixture + body], capture_output=True,
+                                            text=True, env=dict(os.environ, RUNNER_TEMP=tmp, MODE=mode))
+                    self.assertEqual(result.returncode == 0, mode == "normal", result.stderr)
+                    args = (root / "args").read_text().splitlines()
+                    self.assertIn("--rustc", args)
+                    self.assertEqual(args[args.index("--rustc") + 1], str(root / "pinned rustc"))
+
     def test_sccache_smoke_clients_discard_inherited_runtime(self):
         smoke = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-rust-cache-smoke.py"))
         inherited = {"ACTIONS_RUNTIME_TOKEN": "real-job-token-fixture",

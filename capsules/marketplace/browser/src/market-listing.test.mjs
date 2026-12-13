@@ -807,3 +807,15 @@ test("an expired external handoff stops both buy paths with the wallet check ins
   assert.equal(buyRefusalCopy(answer), answer.message);
   assert.equal(buyRefusalCopy({ ...answer, approval_closed: undefined }), null);
 });
+
+test("reverted and unlandable purchase transactions parse as typed refusals, never unavailable", () => {
+  for (const [code, match] of [
+    ["transaction_reverted", /purchase transaction failed on chain/i],
+    ["allowance_reverted", /spending approval failed on chain/i],
+    ["transaction_cannot_land", /wallet nonce was already used/i],
+  ]) {
+    const answer = { status: "error", code, message: "Runtime custody purchase was denied" };
+    assert.equal(parseBuyOfferAnswer(answer).kind, code);
+    assert.match(buyRefusalCopy(answer) || "", match);
+  }
+});

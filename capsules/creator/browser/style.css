@@ -630,3 +630,34 @@ textarea {
   flex: 1 1 auto;
   min-width: min(100%, 10rem);
 }
+
+#fee-replacement > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .unfinished-dialog .btn,
+  #fee-replacement > summary,
+  #fee-replacement .btn {
+    min-height: var(--el-touch-target, 44px);
+  }
+
+  #fee-replacement-hash {
+    min-height: var(--el-touch-target, 44px);
+    font-size: 16px;
+  }
+}
+
+:root[data-el-form-factor="phone"] .unfinished-dialog .btn,
+:root[data-el-form-factor="phone"] #fee-replacement > summary,
+:root[data-el-form-factor="phone"] #fee-replacement .btn {
+  min-height: var(--el-touch-target, 44px);
+}
+
+:root[data-el-form-factor="phone"] #fee-replacement-hash {
+  min-height: var(--el-touch-target, 44px);
+  font-size: 16px;
+}

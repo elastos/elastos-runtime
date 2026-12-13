@@ -25,8 +25,8 @@
     </header>
 
     <section id="recovery-bundle-nudge" class="card recovery-bundle-nudge hidden" aria-live="polite">
-      <p class="eyebrow">Before your first mint</p>
-      <p id="recovery-bundle-nudge-text" class="nudge-text">Save your Recovery Kit before your first sale. Creator protects your files on this Home. The Recovery Kit is how you get those files back if you lose access to Home.</p>
+      <p id="recovery-bundle-nudge-eyebrow" class="eyebrow">Before your first mint</p>
+      <p id="recovery-bundle-nudge-text" class="nudge-text">Save your Recovery Kit before your first sale. It backs up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.</p>
       <div class="success-actions nudge-actions">
         <button id="recovery-bundle-open-system" class="btn btn-primary" type="button">Open Recovery settings</button>
         <button id="recovery-bundle-dismiss" class="btn btn-secondary" type="button">Dismiss for now</button>
@@ -126,9 +126,9 @@
 
       <div id="pool-row" class="row hidden">
         <div class="field">
-          <label for="pool-select">Custody pool</label>
+          <label for="pool-select">Hosting pool</label>
           <select id="pool-select"></select>
-          <p class="hint">The pool whose nodes keep this item's keys. Add a pool under Pools this Home uses in Custody.</p>
+          <p class="hint">The hosting pool whose custody Homes keep this item's keys and encrypted copy. Add a hosting pool in Custody.</p>
         </div>
       </div>
 
@@ -222,6 +222,7 @@
 
     <section class="card">
       <button id="submit-button" class="btn btn-primary gated-hide" type="button" disabled>Protect and list</button>
+      <p id="mint-permanence-hint" class="hint gated-hide">Minting on Base is permanent and cannot be undone once confirmed.</p>
 
       <details class="tech-progress" open>
         <summary>Protection progress</summary>
@@ -243,6 +244,18 @@
       </details>
 
       <div id="recovery-actions" class="success-actions hidden"></div>
+      <details id="fee-replacement" hidden>
+        <summary>Use a replacement transaction hash</summary>
+        <form novalidate>
+          <div class="field">
+            <label for="fee-replacement-hash">Replacement transaction hash</label>
+            <input id="fee-replacement-hash" name="replacement_hash" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128">
+          </div>
+          <p class="hint">Use the new hash from your wallet if you sped up this transaction.</p>
+          <button class="btn" type="submit">Check transaction</button>
+          <p class="status" role="status"></p>
+        </form>
+      </details>
 
       <section id="success-panel" class="success-panel hidden">
         <p id="success-title" class="success-title">Listed for sale.</p>
