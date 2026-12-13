@@ -3734,6 +3734,21 @@ async function run() {
       await frame.evaluate(() => document.activeElement?.dataset?.action !== "buy-offer"),
       "The repaint must not move focus onto a control that spends money",
     );
+    // The final live offer disappears while this sheet is closed. The
+    // buyer still has one recorded purchase to finish on the same item.
+    await closeSheet();
+    const empty = marketGoneRecordedListingFixture();
+    empty.offers = [];
+    state[normalToken].refreshedListing = empty;
+    const beforeReopen = buyOfferCount();
+    await pasteLink(marketGoneRecordedLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    const resumeGone = offerRow(marketSellerRecorded).locator('[data-action="buy-offer"]');
+    assert(await resumeGone.count() === 1 && await resumeGone.textContent() === "Continue"
+      && await frame.locator('#detail-modal [data-action="buy-offer"]').count() === 1
+      && buyOfferCount() === beforeReopen,
+      "Reopening a sold-out listing must keep Continue without starting a purchase");
+    delete state[normalToken].refreshedListing;
     await pressBuy(marketSellerRecorded);
     const goneContinueRequest = requestLog.filter((entry) => entry.path === "/api/provider/object/buy_offer").at(-1);
     assert(

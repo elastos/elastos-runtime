@@ -189,7 +189,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   const pendingOfferBuys = new Map();
   // A purchase of an item Runtime answered is already in progress on terms
   // recorded earlier (`attempt_in_progress`), keyed like `pendingOfferBuys`:
-  // `{offer}`, the recorded offer, or `{offer: null}` when that purchase
+  // The recorded offer belongs to this buyer and asset. It is null if the purchase
   // runs through another path and names no seller here. It lasts for this
   // page's life, and clears on any other answer for the item.
   const recordedOfferAttempts = new Map();
@@ -2383,13 +2383,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return value.replace(/0+$/, "").replace(/\.$/, "");
   }
 
-  // The design's secondary icons and primary button, carrying this app's
-  // actions. A sold-out item keeps the design's disabled control rather than
-  // its "Notify me": this Home cannot tell anyone when a copy frees up.
+  // The last copy can sell while its purchase is still settling. Keep the
+  // controls for that purchase. A decline supersedes an older shelf read.
   function cardActions(listing, state, size = "", overflow = false) {
-    const mint = escapeAttr(listing.mintId);
-    if (!listing.catalogOnly && listing.accessState === "available" && pendingMediaBuys.get(listing.mintId)?.feeReplacementEffectId) {
-      return mediaActionButton(listing, size);
+    if (!listing.catalogOnly && listing.accessState === "available") {
+      const pending = pendingMediaBuys.get(listing.mintId);
+      if (pending ? pending.kind !== "declined" : listing.purchaseInFlight) {
+        return mediaActionButton(listing, size);
+      }
     }
     if (state === "soldout") {
       return `<button class="btn btn-ghost ${size}" type="button" disabled>Sold out</button>`;
@@ -3250,10 +3251,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function openOfferSheet(listing, { properties = false, returnFocus = null } = {}) {
-    // A fresh listing read re-asks Runtime rather than trusting an earlier
-    // `attempt_in_progress`: if that purchase is still live, the next Buy is
-    // answered the same way again and raises nothing.
-    recordedOfferAttempts.delete(marketItemKey(listing.item));
+    // A named purchase can outlive every live offer. Keep Continue for
+    // this buyer and asset. A hold with no seller ends on a fresh read.
+    const key = marketItemKey(listing.item);
+    const recorded = recordedOfferAttempts.get(key);
+    if (recorded && (!recorded.offer || recorded.assetUri !== listing.asset.uri
+        || recorded.subject !== listing.accessSubject || offerSheetOwnershipCopy(listing.accessState))) {
+      recordedOfferAttempts.delete(key);
+    }
     detailPreviousFocus = returnFocus || document.activeElement;
     currentOfferListing = listing;
     currentOfferSheetProperties = properties;
@@ -3645,7 +3650,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         // sheet now shows which seller that purchase is with, and holds
         // every other seller's Buy until it is done.
         pendingOfferBuys.delete(key);
-        recordedOfferAttempts.set(key, { offer: outcome.current });
+        recordedOfferAttempts.set(key, {
+          offer: outcome.current,
+          assetUri: listing.asset.uri,
+          subject: listing.accessSubject,
+        });
         renderOfferSheetIfShowing(listing.item);
         // The in-sheet note is rebuilt on every paint; the toast is the
         // persistent status region, so this is what gets announced.
