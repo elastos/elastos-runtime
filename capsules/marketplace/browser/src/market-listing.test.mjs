@@ -862,6 +862,15 @@ test("funds refusals are typed answers with their own words, never the unreachab
     }).kind,
     "insufficient_gas",
   );
+  assert.equal(
+    parseBuyOfferAnswer({
+      status: "error",
+      code: "library_error",
+      message: "Runtime custody purchase is unavailable",
+      detail: "EVM RPC request rejected: eth_sendRawTransaction: code -32000: insufficient funds for transfer",
+    }).kind,
+    "unavailable",
+  );
 
   assert.equal(
     fundsRefusalCopy("insufficient_balance", "USDC"),

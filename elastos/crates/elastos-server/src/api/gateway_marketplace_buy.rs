@@ -699,7 +699,7 @@ async fn verify_runtime_market_buy_item(
 /// so a second press never pays for what they own, here or through another
 /// Home. A chain that cannot answer fails closed: no purchase starts on an
 /// unknown.
-pub(super) async fn runtime_market_item_already_owned(
+async fn runtime_market_item_already_owned(
     state: &GatewayState,
     principal_id: &str,
     item: &crate::protected_content_market::RuntimeMarketItem,
@@ -1450,10 +1450,11 @@ async fn drive_runtime_market_purchase(
         let buy_completion = match buy_completion {
             RuntimeCustodyPurchaseStageOutcome::Confirmed(completion) => *completion,
             outcome => {
-                if matches!(outcome, RuntimeCustodyPurchaseStageOutcome::CannotLand) {
-                    retire_buy_cannot_land_or_already_owned(state, &purchase, &buyer_account)
-                        .await?;
-                } else if matches!(outcome, RuntimeCustodyPurchaseStageOutcome::Declined) {
+                if matches!(
+                    outcome,
+                    RuntimeCustodyPurchaseStageOutcome::Declined
+                        | RuntimeCustodyPurchaseStageOutcome::CannotLand
+                ) {
                     retire_runtime_market_attempt(state, &purchase)?;
                 } else {
                     persist(&mut purchase)?;

@@ -330,7 +330,7 @@ export function parseBuyOfferAnswer(value) {
   ) {
     if (
       typeof answer.detail === "string"
-      && /insufficient funds for (gas|transfer)/i.test(answer.detail)
+      && /insufficient funds for gas/i.test(answer.detail)
     ) {
       return { kind: "insufficient_gas" };
     }
