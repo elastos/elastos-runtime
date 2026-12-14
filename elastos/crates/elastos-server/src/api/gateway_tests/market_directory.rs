@@ -1265,6 +1265,31 @@ fn test_directory_timeouts_separate_connect_from_total() {
     );
 }
 
+#[test]
+fn a_balance_below_the_price_is_told_apart_from_one_that_covers_it() {
+    assert_eq!(market_balance_below_price("0x0", "0x186a0"), Some(true));
+    assert_eq!(
+        market_balance_below_price("0x186a0", "0x186a0"),
+        Some(false)
+    );
+    assert_eq!(
+        market_balance_below_price("0x000186a1", "0x186a0"),
+        Some(false)
+    );
+    assert_eq!(
+        market_balance_below_price("0x186A0", "0x0186a1"),
+        Some(true)
+    );
+    assert_eq!(
+        market_balance_below_price("0x1000000", "0xffffff"),
+        Some(false)
+    );
+    // Not a quantity: no verdict, so nothing is refused on it.
+    assert_eq!(market_balance_below_price("0x", "0x1"), None);
+    assert_eq!(market_balance_below_price("12", "0x1"), None);
+    assert_eq!(market_balance_below_price("0xzz", "0x1"), None);
+}
+
 /// The page keeps no finality lag of its own: it reads Runtime's from the
 /// catalog answer, whether the index answered or not.
 #[test]

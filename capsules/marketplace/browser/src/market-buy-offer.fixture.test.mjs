@@ -27,6 +27,9 @@ const EXPECTED_KINDS = {
   complete: "complete",
   complete_foreign: "complete",
   wallet_default: "wallet_default",
+  insufficient_balance: "insufficient_balance",
+  insufficient_allowance: "insufficient_allowance",
+  insufficient_gas: "insufficient_gas",
 };
 
 test("the producer wrote one answer of every kind, and nothing else", () => {

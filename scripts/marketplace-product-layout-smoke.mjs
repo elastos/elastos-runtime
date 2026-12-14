@@ -902,7 +902,8 @@ function startServer() {
       // `<ledger>|<token_id>` -> what Runtime answers for that item now:
       // `{readyAt}` while it waits, `{final: true}` once it is final.
       finality: new Map([
-        [finalityKey(finalityFreshItem), { readyAt: finalityNowSecs + 300, barrier: createBarrier() }],
+        // Settle before the other card reaches its five-minute access refresh.
+        [finalityKey(finalityFreshItem), { readyAt: finalityNowSecs + 180, barrier: createBarrier() }],
         [finalityKey(finalityPressedItem), { final: true }],
       ]),
     },
@@ -1117,6 +1118,12 @@ function startServer() {
         const body = await readJsonBody(request);
         requestLog.push({ path: url.pathname, token, method: request.method, body });
         const start = (body && body.start) || {};
+        const refreshed = state[token]?.refreshedListing;
+        if (refreshed && (start.token_uri === refreshed.asset.uri
+            || (start.item?.ledger === refreshed.item.ledger && start.item?.token_id === refreshed.item.token_id))) {
+          json(response, refreshed);
+          return;
+        }
         if (start.token_uri === importedListingUri) {
           json(response, { legacy_listing: true });
           return;
@@ -1319,6 +1326,10 @@ function startServer() {
           }));
           return;
         }
+        if (seller === marketSellerDeclined && scenario.fundsRefusal) {
+          json(response, buyOfferRefusal(scenario.fundsRefusal));
+          return;
+        }
         if (seller === marketSellerDeclined) {
           json(response, buyOfferRefusal("library_error", {
             buy_progress: {
@@ -1346,6 +1357,7 @@ function startServer() {
         if (seller === marketSellerRace
           || seller === marketSellerGoneOther
           || (seller === marketSellerRecorded && body?.agreed?.price !== marketRecordedOffer.price)) {
+          if (scenario.recordedBarrier) await scenario.recordedBarrier.promise;
           json(response, buyOfferRefusal("attempt_in_progress", { current: marketRecordedOffer }));
           return;
         }
@@ -1660,7 +1672,7 @@ function startServer() {
             status: "error",
             code: "library_error",
             message: "Runtime custody purchase is pending exact Wallet or Chain settlement",
-            buy_progress: {
+            buy_progress: state[token].buyProgress || {
               schema: "elastos.protected-content.buy-progress/v1",
               stage: "purchase_approval",
               resumable: true,
@@ -2081,7 +2093,7 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
       before,
     );
     scenario.finality.get(finalityKey(finalityFreshItem)).barrier.release();
-    await waitForNote(frame, finalityFreshItem, "Confirming on Base · ready in about 5 min");
+    await waitForNote(frame, finalityFreshItem, "Confirming on Base · ready in about 3 min");
     await card(frame, finalityPressedItem).locator('[data-action="buy-listing"]').waitFor();
     assert(
       (await frame.locator('[data-action="buy-listing"]').count()) === 1,
@@ -2090,12 +2102,12 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
 
     // The estimate counts down where it is shown, and nothing is read early.
     await page.clock.fastForward(60_000);
-    await waitForNote(frame, finalityFreshItem, "Confirming on Base · ready in about 4 min");
+    await waitForNote(frame, finalityFreshItem, "Confirming on Base · ready in about 2 min");
     assert(listingReads(finalityFreshItem) === 1, "A waiting card is not read before ready_at");
 
     // Final at ready_at: the one re-check there enables Buy.
     scenario.finality.set(finalityKey(finalityFreshItem), { final: true });
-    await page.clock.fastForward(245_000);
+    await page.clock.fastForward(125_000);
     await frame.waitForFunction(
       (id) => document.querySelector(`[data-id="${id}"] [data-action="buy-listing"]`) !== null,
       `${finalityFreshItem.ledger}:${finalityFreshItem.tokenId}`,
@@ -3701,6 +3713,49 @@ async function run() {
       (await offerRow(marketSellerRecorded).count()) === 0,
       "The recorded seller must start with no row on this sheet",
     );
+    // Another account opens the same item before Runtime answers the first.
+    // It sees only its own actions, even after the old response arrives.
+    const delayed = createBarrier();
+    state[normalToken].recordedBarrier = delayed;
+    const late = page.waitForResponse(r => r.url().endsWith("/api/provider/object/buy_offer"));
+    await pressBuy(marketSellerGoneOther);
+    await closeSheet();
+    const switched = marketGoneRecordedListingFixture();
+    switched.access_subject = "bc".repeat(16);
+    state[normalToken].refreshedListing = switched;
+    await pasteLink(marketGoneRecordedLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    const newBuyer = offerRow(marketSellerGoneOther).locator('[data-action="buy-offer"]');
+    const freshControls = await newBuyer.count() === 1 && await newBuyer.textContent() === "Buy";
+    delayed.release();
+    await (await late).finished();
+    delete state[normalToken].recordedBarrier;
+    await closeSheet();
+    await pasteLink(marketGoneRecordedLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    assert(freshControls && await newBuyer.count() === 1 && await newBuyer.textContent() === "Buy"
+      && await offerRow(marketSellerRecorded).count() === 0,
+      "An account change must isolate pending actions and the delayed answer");
+    await closeSheet();
+    // View can show the seller while ownership is uncertain. Only an
+    // explicit retry fetches the current offer and balance for this buyer.
+    switched.access_unknown = true;
+    await pasteLink(marketGoneRecordedLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    const retryAccess = frame.getByRole("button", { name: "Check access", exact: true });
+    assert(await newBuyer.count() === 0 && await retryAccess.count() === 1,
+      "An unresolved access check offers a retry before Buy");
+    delete switched.access_unknown;
+    switched.buyer_balances = [{ pay_token: switched.offers[0].pay_token, balance: "0x1e8480" }];
+    const accessBefore = buyOfferCount();
+    await retryAccess.click();
+    await newBuyer.waitFor();
+    assert((await offerRow(marketSellerGoneOther).innerText()).includes("You have $2")
+      && buyOfferCount() === accessBefore, "Checking access reads the balance without buying");
+    await closeSheet();
+    delete state[normalToken].refreshedListing;
+    await pasteLink(marketGoneRecordedLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
     await pressBuy(marketSellerGoneOther);
     await frame.locator(`#detail-modal .offer-row-in-progress[data-seller="${marketSellerRecorded}"]`).waitFor();
     await waitForToast("Another purchase of this item is in progress.");
@@ -3725,6 +3780,21 @@ async function run() {
       await frame.evaluate(() => document.activeElement?.dataset?.action !== "buy-offer"),
       "The repaint must not move focus onto a control that spends money",
     );
+    // The final live offer disappears while this sheet is closed. The
+    // buyer still has one recorded purchase to finish on the same item.
+    await closeSheet();
+    const empty = marketGoneRecordedListingFixture();
+    empty.offers = [];
+    state[normalToken].refreshedListing = empty;
+    const beforeReopen = buyOfferCount();
+    await pasteLink(marketGoneRecordedLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    const resumeGone = offerRow(marketSellerRecorded).locator('[data-action="buy-offer"]');
+    assert(await resumeGone.count() === 1 && await resumeGone.textContent() === "Continue"
+      && await frame.locator('#detail-modal [data-action="buy-offer"]').count() === 1
+      && buyOfferCount() === beforeReopen,
+      "Reopening a sold-out listing must keep Continue without starting a purchase");
+    delete state[normalToken].refreshedListing;
     await pressBuy(marketSellerRecorded);
     const goneContinueRequest = requestLog.filter((entry) => entry.path === "/api/provider/object/buy_offer").at(-1);
     assert(
@@ -4234,60 +4304,185 @@ async function run() {
     await page.setViewportSize({ width: 640, height: 900 });
     await waitForFrameWidth(frame, 640);
 
-    // A purchase waiting on the person is not a failed purchase. The row says
-    // whose turn it is, the control goes where the approval is, and nothing
-    // reports an error over a purchase that is proceeding normally.
-    await page.goto(`http://127.0.0.1:${port}/fixture-media-pending-buy`);
-    const pendingBuyFrame = await waitForMarketplaceFrame(page);
-    await pendingBuyFrame.locator('[data-destination="media"]').click();
-    // A card is read for access only near the viewport, so the person
-    // scrolls to it first, as they would to press it.
-    // The shelf may repaint meanwhile, so the card is found afresh.
-    await pendingBuyFrame.waitForFunction((mint) => {
-      const card = document.querySelector(`.store-row-media[data-mint="${mint}"]`);
-      card?.scrollIntoView({ block: "center" });
-      return Boolean(card);
-    }, mediaAvailableMint);
-    await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="buy-media"]`).click();
-    await pendingBuyFrame.locator('[data-action="confirm-buy"]').click();
-    await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="open-wallet"]`).waitFor();
-    const pendingRowText = await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"]`).textContent();
-    assert(
-      /Approve in wallet/.test(pendingRowText || "")
-        && /Approve this purchase in wallet-metamask/.test(pendingRowText || ""),
-      "A purchase waiting on the person must say whose turn it is and where",
-      { pendingRowText },
-    );
-    assert(
-      (await pendingBuyFrame.locator(".store-error-card").count()) === 0,
-      "A purchase in progress must not be reported as a failed surface",
-    );
-    // A purchase Runtime is still holding, from a visit this page does not
-    // remember. The row says so and offers to carry on rather than looking
-    // untouched, which is what it did before.
-    assert(
-      (await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="download-copy"]`).count()) === 0,
-      "An item on offer is not a copy to download",
-    );
-    const resumeRowText = await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaImportedMint}"]`).textContent();
-    assert(
-      /Continue/.test(resumeRowText || "")
-        && /A purchase of this is already under way/.test(resumeRowText || ""),
-      "A purchase already under way must survive the page that started it",
-      { resumeRowText },
-    );
+    // A purchase waiting on the person is not a failed purchase. Its own held-clock
+    // page checks resume/recovery timers without affecting the main page's clock
+    // or console counts.
+    const pendingPage = await browser.newPage({ viewport: { width: 640, height: 900 } });
+    const pendingPageErrors = [];
+    const pendingConsoleErrors = [];
+    const pendingNonOkResponses = [];
+    pendingPage.on("pageerror", (error) => {
+      pendingPageErrors.push(error?.stack || String(error));
+    });
+    pendingPage.on("console", (message) => {
+      if (message.type() === "error") {
+        pendingConsoleErrors.push(message.text());
+      }
+    });
+    pendingPage.on("response", (response) => {
+      if (response.status() >= 400) {
+        pendingNonOkResponses.push({ url: response.url(), status: response.status() });
+      }
+    });
+    try {
+      await pendingPage.clock.install();
+      await pendingPage.goto(`http://127.0.0.1:${port}/fixture-media-pending-buy`);
+      const pendingBuyFrame = await waitForMarketplaceFrame(pendingPage);
+      await pendingBuyFrame.locator('[data-destination="media"]').click();
+      // A card is read for access only near the viewport, so the person
+      // scrolls to it first, as they would to press it.
+      // The shelf may repaint meanwhile, so the card is found afresh.
+      await pendingBuyFrame.waitForFunction((mint) => {
+        const card = document.querySelector(`.store-row-media[data-mint="${mint}"]`);
+        card?.scrollIntoView({ block: "center" });
+        return Boolean(card);
+      }, mediaAvailableMint);
+      await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="buy-media"]`).click();
+      await pendingBuyFrame.locator('[data-action="confirm-buy"]').click();
+      await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="open-wallet"]`).waitFor();
+      const pendingRowText = await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"]`).textContent();
+      assert(
+        /Approve in wallet/.test(pendingRowText || "")
+          && /Approve this purchase in wallet-metamask/.test(pendingRowText || ""),
+        "A purchase waiting on the person must say whose turn it is and where",
+        { pendingRowText },
+      );
+      assert(
+        (await pendingBuyFrame.locator(".store-error-card").count()) === 0,
+        "A purchase in progress must not be reported as a failed surface",
+      );
+      // A purchase Runtime is still holding, from a visit this page does not
+      // remember. The row says so and offers to carry on rather than looking
+      // untouched, which is what it did before.
+      assert(
+        (await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="download-copy"]`).count()) === 0,
+        "An item on offer is not a copy to download",
+      );
+      const resumeRowText = await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaImportedMint}"]`).textContent();
+      assert(
+        /Continue/.test(resumeRowText || "")
+          && /A purchase of this is already under way/.test(resumeRowText || ""),
+        "A purchase already under way must survive the page that started it",
+        { resumeRowText },
+      );
 
-    const walletOpensBefore = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target").length;
-    await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="open-wallet"]`).click();
-    const walletMessages = await readHomeMessages(page);
-    const walletOpen = walletMessages.filter((entry) => entry.type === "home:open-target").at(-1);
-    assert(
-      walletMessages.filter((entry) => entry.type === "home:open-target").length === walletOpensBefore + 1
-        && walletOpen?.target === "wallet"
-        && walletOpen.homeToken === mediaPendingBuyToken,
-      "The approval control must take the person to the wallet holding the request",
-      walletOpen,
-    );
+      const walletOpensBefore = (await readHomeMessages(pendingPage)).filter((entry) => entry.type === "home:open-target").length;
+      await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"] [data-action="open-wallet"]`).click();
+      const walletMessages = await readHomeMessages(pendingPage);
+      const walletOpen = walletMessages.filter((entry) => entry.type === "home:open-target").at(-1);
+      assert(
+        walletMessages.filter((entry) => entry.type === "home:open-target").length === walletOpensBefore + 1
+          && walletOpen?.target === "wallet"
+          && walletOpen.homeToken === mediaPendingBuyToken,
+        "The approval control must take the person to the wallet holding the request",
+        walletOpen,
+      );
+
+      // A refusal ends the old attempt. Only the person can start a new one.
+      const scenario = state[mediaPendingBuyToken];
+      const progress = (stage) => ({
+        schema: "elastos.protected-content.buy-progress/v1",
+        stage, resumable: stage !== "declined", awaits_person: false,
+      });
+      const requests = (method) => requestLog.filter((r) =>
+        r.path === "/api/provider/object/" + method && r.token === mediaPendingBuyToken);
+      const card = pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaAvailableMint}"]`);
+      const again = card.getByRole("button", { name: "Buy again" });
+      const confirm = pendingBuyFrame.locator('#detail-modal.active [data-action="confirm-buy"]');
+      await pendingPage.clock.fastForward(16 * 60_000);
+      const check = card.getByRole("button", { name: "Check status" });
+      await check.waitFor({ timeout: 3_000 });
+      assert(await card.locator('[data-action="open-wallet"]').isVisible(), "Approval stays available");
+      scenario.buyProgress = progress("declined");
+      await check.click();
+      await again.waitFor();
+      const declinedCount = requests("buy").length;
+      await again.click();
+      await confirm.waitFor({ timeout: 3_000 });
+      await pendingBuyFrame.locator('#detail-content .modal-footer [data-action="close-detail"]').click();
+      await again.click();
+      await confirm.waitFor();
+      assert(requests("buy").length === declinedCount, "Reviewing or cancelling terms must leave payment alone");
+
+      // After the page stops polling, resume the same purchase, even on the offer sheet.
+      scenario.buyProgress = progress("chain_settlement");
+      await confirm.click();
+      await card.getByText("Confirming...", { exact: true }).waitFor();
+      await pendingPage.clock.fastForward(16 * 60_000);
+      await check.waitFor({ timeout: 3_000 });
+      assert(requests("buy").length === declinedCount + 2, "Confirm and one status poll were expected");
+      scenario.buyProgress = progress("declined");
+      await check.click();
+      await again.waitFor();
+      assert(requests("buy").length === declinedCount + 3 && !await confirm.isVisible(),
+        "Check status must continue once without offering a new purchase");
+
+      scenario.buyOfferWaitingSellers = new Set([marketSellerDeclined]);
+      await pendingBuyFrame.locator("#import-listing-uri").fill(marketScenarioLink);
+      await pendingBuyFrame.locator("#import-listing-submit").click();
+      const sellerRow = pendingBuyFrame.locator(`.offer-row[data-seller="${marketSellerDeclined}"]`);
+      const price = sellerRow.locator(".offer-row-price");
+      const agreedPrice = await price.getAttribute("title");
+      await sellerRow.locator('[data-action="buy-offer"]').click();
+      await sellerRow.getByText("Confirming...", { exact: true }).waitFor();
+      await pendingPage.clock.fastForward(16 * 60_000);
+      const resumeOffer = sellerRow.getByRole("button", { name: /Check status/ });
+      await resumeOffer.waitFor({ timeout: 3_000 });
+      await pendingBuyFrame.locator('#detail-modal .modal-footer [data-action="close-detail"]').click();
+      const refreshed = marketScenarioListingFixture();
+      // A different asset cannot continue the purchase, even on the same chain row.
+      const otherAsset = marketScenarioListingFixture();
+      otherAsset.asset.uri = `elastos://Qm${"X".repeat(44)}`;
+      scenario.refreshedListing = otherAsset;
+      await pendingBuyFrame.locator("#import-listing-uri").fill(otherAsset.asset.uri);
+      await pendingBuyFrame.locator("#import-listing-submit").click();
+      await pendingBuyFrame.locator("#detail-modal.active .offer-list").waitFor();
+      assert(await resumeOffer.count() === 0, "The previous asset's payment belongs only to that asset");
+      await pendingBuyFrame.locator('#detail-modal .modal-footer [data-action="close-detail"]').click();
+      const changedOffer = refreshed.offers.find((row) => row.seller === marketSellerDeclined);
+      changedOffer.price = "0x7a1200";
+      changedOffer.pay_token = mediaPayToken;
+      refreshed.offers.find((row) => row.seller === marketSellerRace).pay_token = marketUnknownPayToken;
+      refreshed.buyer_balances = [
+        { pay_token: marketUnknownPayToken, balance: "0x0" },
+        { pay_token: mediaPayToken, balance: "0x1e8480" },
+      ];
+      scenario.refreshedListing = refreshed;
+      await pendingBuyFrame.locator("#import-listing-uri").fill(refreshed.asset.uri);
+      await pendingBuyFrame.locator("#import-listing-submit").click();
+      await resumeOffer.waitFor();
+      assert(agreedPrice && await price.getAttribute("title") === agreedPrice,
+        "A new price must not replace the terms of the purchase in progress");
+      assert((await sellerRow.textContent()).includes("You have 0 units"),
+        "Check status must show the remaining balance of the agreed token");
+      scenario.buyOfferWaitingSellers.clear();
+      await resumeOffer.click();
+      await pendingBuyFrame.locator(".toast").filter({ hasText: "You declined this in your wallet." }).waitFor();
+      const offerRequests = requests("buy_offer");
+      assert(offerRequests.length === 3 && offerRequests.every((r) =>
+        JSON.stringify(r.body) === JSON.stringify(offerRequests[0].body)),
+        "The status check must send the original seller and terms once");
+
+      assert((await price.getAttribute("title")) === "8 USDC" && (await sellerRow.textContent()).includes("You have $2"),
+        "After decline the current offer must show its own price and balance");
+      for (const [code, text] of [
+        ["insufficient_balance", "enough USDC"],
+        ["insufficient_allowance", "USDC spending approval"],
+      ]) {
+        scenario.fundsRefusal = code;
+        const before = requests("buy_offer").length;
+        await sellerRow.locator('[data-action="buy-offer"]').click();
+        await pendingBuyFrame.locator(".toast").filter({ hasText: text }).waitFor();
+        await pendingPage.clock.fastForward(5_000);
+        assert(requests("buy_offer").length === before + 1 && await sellerRow.getByText("Buy", { exact: true }).isVisible(),
+          "A funds refusal must wait for a new buyer decision");
+      }
+      assert(pendingPageErrors.length === 0, "Pending buy scenario saw page errors", pendingPageErrors);
+      assert(pendingConsoleErrors.length === 0, "Pending buy scenario saw console errors", pendingConsoleErrors);
+      assert(pendingNonOkResponses.length === 0, "Pending buy scenario saw non-OK responses", pendingNonOkResponses);
+    } finally {
+      await pendingPage.close();
+    }
 
     await page.goto(`http://127.0.0.1:${port}/fixture-media-error`);
     const mediaErrorFrame = await waitForMarketplaceFrame(page);

@@ -10,6 +10,7 @@ import {
   CUSTODY_UNRESOLVED_LABEL,
   MARKET_CUSTODY_ROUTES,
   buyRefusalCopy,
+  fundsRefusalCopy,
   offerCompletionMessage,
   DOWNLOAD_CONFIRMING_COPY,
   DOWNLOAD_PROGRESS_COPY,
@@ -817,5 +818,85 @@ test("reverted and unlandable purchase transactions parse as typed refusals, nev
     const answer = { status: "error", code, message: "Runtime custody purchase was denied" };
     assert.equal(parseBuyOfferAnswer(answer).kind, code);
     assert.match(buyRefusalCopy(answer) || "", match);
+  }
+});
+
+test("buyer balances parse to a pay-token map, and only in their exact shape", () => {
+  const token = addr(9);
+  const listed = parseMarketListing(listingFixture({
+    buyer_balances: [{ pay_token: token, balance: "0x186a0" }, { pay_token: addr(0), balance: "0x0" }],
+  }));
+  assert.equal(listed.ok, true);
+  assert.deepEqual(listed.listing.buyerBalances, { [token]: "0x186a0", [addr(0)]: "0x0" });
+
+  const absent = parseMarketListing(listingFixture());
+  assert.equal(Object.prototype.hasOwnProperty.call(absent.listing, "buyerBalances"), false);
+
+  for (const bad of [
+    { pay_token: token, balance: "0x00186a0" },
+    { pay_token: token, balance: 100000 },
+    { pay_token: token, balance: ["0x1"] },
+    { pay_token: [token], balance: "0x1" },
+    { pay_token: "0xABC", balance: "0x1" },
+    { pay_token: token, balance: "0x1", account: addr(1) },
+    { pay_token: token },
+  ]) {
+    assert.equal(parseMarketListing(listingFixture({ buyer_balances: [bad] })).ok, false, JSON.stringify(bad));
+  }
+  assert.equal(parseMarketListing(listingFixture({ buyer_balances: {} })).ok, false);
+  assert.equal(parseMarketListing(listingFixture({
+    buyer_balances: [{ pay_token: token, balance: "0x1" }, { pay_token: token, balance: "0x0" }],
+  })).ok, false);
+});
+
+test("funds refusals are typed answers with their own words, never the unreachable market", () => {
+  assert.equal(parseBuyOfferAnswer({ status: "error", code: "insufficient_balance" }).kind, "insufficient_balance");
+  assert.equal(parseBuyOfferAnswer({ status: "error", code: "insufficient_allowance" }).kind, "insufficient_allowance");
+  assert.equal(parseBuyOfferAnswer({ status: "error", code: "insufficient_gas" }).kind, "insufficient_gas");
+  assert.equal(
+    parseBuyOfferAnswer({
+      status: "error",
+      code: "library_error",
+      message: "Runtime custody purchase is unavailable",
+      detail: "EVM RPC request rejected: eth_sendRawTransaction: code -32000: insufficient funds for gas * price + value",
+    }).kind,
+    "insufficient_gas",
+  );
+  assert.equal(
+    parseBuyOfferAnswer({
+      status: "error",
+      code: "library_error",
+      message: "Runtime custody purchase is unavailable",
+      detail: "EVM RPC request rejected: eth_sendRawTransaction: code -32000: insufficient funds for transfer",
+    }).kind,
+    "unavailable",
+  );
+
+  assert.equal(
+    fundsRefusalCopy("insufficient_balance", "USDC"),
+    "Your wallet doesn’t hold enough USDC for this purchase. Add USDC, then press Buy again.",
+  );
+  assert.equal(
+    fundsRefusalCopy("insufficient_balance", ""),
+    "Your wallet doesn’t hold enough funds for this purchase. Add funds, then press Buy again.",
+  );
+  assert.equal(
+    fundsRefusalCopy("insufficient_allowance", "USDC"),
+    "The network refused this purchase because the USDC spending approval is below the price.",
+  );
+  assert.equal(
+    buyRefusalCopy({ code: "insufficient_gas" }, "USDC"),
+    "Your wallet needs a little ETH for the network fee. Add a small amount, then press Buy again.",
+  );
+  assert.doesNotMatch(buyRefusalCopy({ code: "insufficient_gas" }, "USDC"), /couldn.t be reached/);
+  assert.equal(fundsRefusalCopy("library_error", "USDC"), null);
+  // The listing-package path words the same refusal from its answer.
+  assert.equal(
+    buyRefusalCopy({ code: "insufficient_balance" }),
+    fundsRefusalCopy("insufficient_balance", ""),
+  );
+  for (const code of ["insufficient_balance", "insufficient_allowance"]) {
+    assert.equal(buyRefusalCopy({ code }, "USDC"), fundsRefusalCopy(code, "USDC"));
+    assert.doesNotMatch(fundsRefusalCopy(code, "USDC"), /couldn.t be reached|Try again/);
   }
 });

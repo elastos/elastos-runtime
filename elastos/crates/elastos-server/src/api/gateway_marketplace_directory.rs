@@ -14,6 +14,8 @@
 //! draw.
 
 use super::*;
+use elastos_runtime::provider::dispatch::DispatchFence;
+use tokio::time::Instant;
 
 static MARKET_CHANNELS_CACHE: OnceLock<tokio::sync::Mutex<Option<MarketChannelsCache>>> =
     OnceLock::new();
@@ -284,6 +286,125 @@ pub(in crate::api::gateway) async fn marketplace_pay_tokens(
             Json(serde_json::json!({ "payTokens": [] })).into_response()
         }
     }
+}
+
+/// The purchase check gets its own fresh read, independent of the Buy sheet.
+pub(in crate::api::gateway) async fn read_market_pay_token_balance(
+    state: &GatewayState,
+    network: &str,
+    pay_token: &str,
+    address: &str,
+) -> Result<String, (StatusCode, String)> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    market_pay_token_balance_until(state, network, pay_token, address, deadline).await
+}
+
+/// Native coin for the zero address, otherwise ERC-20 `balanceOf`, in base
+/// units as a canonical hex quantity. The chain decides every payment.
+async fn market_pay_token_balance_until(
+    state: &GatewayState,
+    network: &str,
+    pay_token: &str,
+    address: &str,
+    deadline: Instant,
+) -> Result<String, (StatusCode, String)> {
+    let (request, field) = if pay_token.eq_ignore_ascii_case(RUNTIME_CUSTODY_NATIVE_PAY_TOKEN) {
+        let request = serde_json::json!({
+            "op": "balance", "network": network, "address": address, "block": "latest",
+        });
+        (request, "balance_hex")
+    } else {
+        let holder = address.trim_start_matches("0x").to_ascii_lowercase();
+        let request = serde_json::json!({
+            "op": "contract_call", "network": network, "to": pay_token,
+            "data": format!("0x70a08231{holder:0>64}"), "block": "latest",
+        });
+        (request, "result")
+    };
+    // Stop queued provider writes as well as the wait for a reply.
+    let fence = DispatchFence::current()
+        .unwrap_or_else(|| DispatchFence::new(|| Ok(())))
+        .with_deadline(deadline);
+    let read = fence.scope(wallet_chain_provider_data(state, request));
+    let data = tokio::time::timeout_at(deadline, read)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "balance read timed out".to_string(),
+            )
+        })??;
+    data.get(field)
+        .and_then(serde_json::Value::as_str)
+        .and_then(market_hex_quantity_digits)
+        .map(|digits| format!("0x{}", if digits.is_empty() { "0" } else { &digits }))
+        .ok_or_else(|| {
+            let message = format!("chain provider balance answer has no {field}");
+            (StatusCode::SERVICE_UNAVAILABLE, message)
+        })
+}
+
+/// The buyer's holding of each distinct pay token `pay_tokens` names, for the
+/// Buy sheet; the account itself never leaves Runtime. A token whose balance
+/// cannot be read is left out, and the sheet then shows nothing for it.
+pub(in crate::api::gateway) async fn market_buyer_pay_token_balances<'a>(
+    state: &GatewayState,
+    network: &str,
+    address: &str,
+    pay_tokens: impl Iterator<Item = &'a str>,
+    listing_deadline: Instant,
+) -> Vec<serde_json::Value> {
+    use futures_util::StreamExt;
+
+    // Leave room for the listing response even if every balance read stalls.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    if deadline + Duration::from_millis(100) > listing_deadline {
+        return Vec::new();
+    }
+    let mut tokens: Vec<String> = pay_tokens.map(str::to_ascii_lowercase).collect();
+    tokens.sort();
+    tokens.dedup();
+    let mut reads = futures_util::stream::iter(tokens)
+        .take_while(|_| std::future::ready(Instant::now() < deadline))
+        .map(|token| async move {
+            let read =
+                market_pay_token_balance_until(state, network, &token, address, deadline).await;
+            (token, read)
+        })
+        .buffer_unordered(4);
+    let mut balances = BTreeMap::new();
+    while let Some((token, read)) = reads.next().await {
+        match read {
+            Ok(balance) => {
+                balances.insert(token, balance);
+            }
+            Err(error) => {
+                tracing::debug!(?error, %token, "market listing: buyer balance unread");
+            }
+        }
+    }
+    balances
+        .into_iter()
+        .map(|(token, balance)| serde_json::json!({ "pay_token": token, "balance": balance }))
+        .collect()
+}
+
+/// `held < price`, both hex quantities; `None` when either is not one.
+pub(in crate::api::gateway) fn market_balance_below_price(held: &str, price: &str) -> Option<bool> {
+    let (held, price) = (
+        market_hex_quantity_digits(held)?,
+        market_hex_quantity_digits(price)?,
+    );
+    Some((held.len(), held.as_str()) < (price.len(), price.as_str()))
+}
+
+/// The significant hex digits of a `0x` quantity, lowercase ("" for zero).
+fn market_hex_quantity_digits(value: &str) -> Option<String> {
+    let digits = value.strip_prefix("0x")?;
+    if digits.is_empty() || digits.len() > 64 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(digits.trim_start_matches('0').to_ascii_lowercase())
 }
 
 /// `GET /api/apps/marketplace/items` -- what anyone has minted.
