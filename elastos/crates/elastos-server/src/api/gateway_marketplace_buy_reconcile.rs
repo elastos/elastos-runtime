@@ -2,7 +2,7 @@ use super::gateway_marketplace_buy::{
     retire_runtime_market_attempt, runtime_market_attempt_superseded,
     runtime_market_attempt_unraised, runtime_market_buy_custody_guard,
     runtime_market_buy_mined_reverted, runtime_market_buy_refused, runtime_market_current_offer,
-    runtime_market_terms_changed,
+    runtime_market_item_already_owned, runtime_market_terms_changed,
 };
 use super::*;
 
@@ -135,13 +135,8 @@ pub(super) async fn runtime_market_buy_funds_guard(
         .pay_token
         .eq_ignore_ascii_case(RUNTIME_CUSTODY_NATIVE_PAY_TOKEN)
     {
-        match read_market_pay_token_balance(
-            state,
-            network,
-            RUNTIME_CUSTODY_NATIVE_PAY_TOKEN,
-            buyer,
-        )
-        .await
+        match read_market_pay_token_balance(state, network, RUNTIME_CUSTODY_NATIVE_PAY_TOKEN, buyer)
+            .await
         {
             Ok(native) if market_balance_below_price(&native, "0x1") == Some(true) => {
                 return Err(runtime_market_buy_refused(
@@ -219,6 +214,31 @@ pub(super) async fn preflight_existing_market_attempt(
         }
     }
     Ok(false)
+}
+
+/// When a buy stage ends in `CannotLand`, confirm on chain whether a speed-up
+/// replacement already granted access before retiring the purchase attempt.
+pub(super) async fn retire_buy_cannot_land_or_already_owned(
+    state: &GatewayState,
+    purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
+    buyer_account: &RuntimeCustodyCreatorAccount,
+) -> anyhow::Result<()> {
+    if runtime_market_item_already_owned(
+        state,
+        &purchase.principal_id,
+        &purchase.item,
+        buyer_account,
+    )
+    .await?
+    {
+        retire_runtime_market_attempt(state, purchase)?;
+        return Err(runtime_market_buy_refused(
+            RuntimeMarketBuyRefusal::AlreadyOwned,
+            line!(),
+        ));
+    }
+    retire_runtime_market_attempt(state, purchase)?;
+    Ok(())
 }
 
 fn runtime_market_buy_denied_missing_for_reconcile() -> anyhow::Error {

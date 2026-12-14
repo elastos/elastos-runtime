@@ -1450,11 +1450,10 @@ async fn drive_runtime_market_purchase(
         let buy_completion = match buy_completion {
             RuntimeCustodyPurchaseStageOutcome::Confirmed(completion) => *completion,
             outcome => {
-                if matches!(
-                    outcome,
-                    RuntimeCustodyPurchaseStageOutcome::Declined
-                        | RuntimeCustodyPurchaseStageOutcome::CannotLand
-                ) {
+                if matches!(outcome, RuntimeCustodyPurchaseStageOutcome::CannotLand) {
+                    retire_buy_cannot_land_or_already_owned(state, &purchase, &buyer_account)
+                        .await?;
+                } else if matches!(outcome, RuntimeCustodyPurchaseStageOutcome::Declined) {
                     retire_runtime_market_attempt(state, &purchase)?;
                 } else {
                     persist(&mut purchase)?;

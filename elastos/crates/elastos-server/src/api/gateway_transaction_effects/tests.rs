@@ -3174,4 +3174,132 @@ mod approved_request_resume_tests {
         let effect: RuntimeTransactionEffect = serde_json::from_value(effect_val).unwrap();
         effect.validate("principal:test").unwrap();
     }
+
+    #[tokio::test]
+    async fn external_purchase_effect_retires_once_observed_nonce_is_spent() {
+        let authority = test_authority(
+            "principal:test",
+            "session:s",
+            CREATOR_CAPSULE_ID,
+            "launch:l",
+        );
+        let original_hash = format!("0x{}", "a1".repeat(32));
+
+        let external_fixture = |product_op: &str, with_original_nonce: bool| {
+            let mut effect = external_hash_fixture(&original_hash, None);
+            effect.request_binding["metadata"]["product_operation"] = json!(product_op);
+            if with_original_nonce {
+                effect.external_fee_recovery = Some(ExternalFeeRecovery {
+                    original: Some(json!({
+                        "schema": EXTERNAL_TRANSACTION_OBSERVATION_SCHEMA,
+                        "network": effect.network,
+                        "chain_id": 20,
+                        "hash": original_hash,
+                        "from": effect.address,
+                        "to": effect.intent["to"],
+                        "value": effect.intent["value"],
+                        "input": effect.intent["data"],
+                        "nonce": "0x7"
+                    })),
+                    replacement: None,
+                });
+            }
+            effect
+        };
+
+        let make_state = |dir_path: &std::path::Path,
+                          nonce_spent: bool,
+                          effect: RuntimeTransactionEffect| async move {
+            let chain = Arc::new(MockReconcileChainProvider {
+                expected_hash: original_hash.clone(),
+                broadcast_results: Mutex::new(Vec::new()),
+                receipt_answer: Mutex::new(Value::Null),
+                tx_answer: Mutex::new(Value::Null),
+                nonce_spent: Mutex::new(nonce_spent),
+                broadcast_calls: AtomicUsize::new(0),
+            });
+            let wallet = Arc::new(MockApprovedWalletProvider::new(Vec::new()));
+            let registry = Arc::new(ProviderRegistry::new());
+            registry.register(wallet).await;
+            registry.register(chain as Arc<dyn Provider>).await;
+            let state = test_gateway_state(dir_path, Some(registry));
+            save_transaction_effect_store(
+                &state,
+                &RuntimeTransactionEffectStore {
+                    schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
+                    principal_id: "principal:test".to_string(),
+                    effects: vec![effect],
+                },
+            )
+            .unwrap();
+            state
+        };
+
+        // 1. Observed original nonce + finalized nonce spent -> retires as CannotLand.
+        let dir1 = tempfile::tempdir().unwrap();
+        let state1 = make_state(
+            dir1.path(),
+            true,
+            external_fixture("protected_content_purchase_buy", true),
+        )
+        .await;
+        let mut store1 = load_transaction_effect_store(&state1, "principal:test").unwrap();
+        let err1 = reconcile_transaction_effect(&state1, &mut store1, 0, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err1.0, StatusCode::CONFLICT);
+        assert_eq!(err1.1, TRANSACTION_EFFECT_CANNOT_LAND);
+        let saved1 = load_transaction_effect_store(&state1, "principal:test").unwrap();
+        assert!(saved1.effects[0].stale_nonce_retired);
+        assert_eq!(
+            runtime_transaction_effect_progress(&state1, &authority, &saved1.effects[0].effect_id)
+                .await
+                .unwrap(),
+            RuntimeTransactionEffectProgress::StaleNonceRetired
+        );
+
+        // 2. Missing original observation (or unspent nonce) -> keeps connector pending message.
+        for (with_original, nonce_spent) in [(false, true), (true, false)] {
+            let dir2 = tempfile::tempdir().unwrap();
+            let state2 = make_state(
+                dir2.path(),
+                nonce_spent,
+                external_fixture("protected_content_purchase_approval", with_original),
+            )
+            .await;
+            let mut store2 = load_transaction_effect_store(&state2, "principal:test").unwrap();
+            let err2 = reconcile_transaction_effect(&state2, &mut store2, 0, true)
+                .await
+                .unwrap_err();
+            assert_eq!(err2.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(
+                err2.1
+                    .contains("Runtime never rebroadcasts connector transactions"),
+                "{}",
+                err2.1
+            );
+            assert!(!store2.effects[0].stale_nonce_retired);
+        }
+
+        // 3. Creator mint external effects are never retired by this purchase path.
+        let dir3 = tempfile::tempdir().unwrap();
+        let state3 = make_state(
+            dir3.path(),
+            true,
+            external_fixture("protected_content_creator_mint", true),
+        )
+        .await;
+        let mut store3 = load_transaction_effect_store(&state3, "principal:test").unwrap();
+        let err3 = reconcile_transaction_effect(&state3, &mut store3, 0, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err3.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            err3.1
+                .contains("Runtime never rebroadcasts connector transactions"),
+            "{}",
+            err3.1
+        );
+        assert!(!store3.effects[0].stale_nonce_retired);
+    }
 }

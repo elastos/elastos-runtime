@@ -339,18 +339,43 @@ pub(super) async fn reconcile_transaction_effect(
         }
     }
 
-    // Check stale nonce for ManagedSigned when absent from chain/mempool: if
-    // finalized account nonce > signed tx nonce and receipt is null, the
-    // transaction can never land — retire cleanly so Start over is unblocked.
-    if external_originating_address.is_none() && !seen_unmined && lookup_errors.is_empty() {
-        let from = store.effects[effect_index].address.clone();
-        let intent_nonce = store.effects[effect_index]
-            .intent
-            .get("nonce")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let authority_binding = store.effects[effect_index].authority.clone();
-        if let Some(nonce) = intent_nonce {
+    // Check stale nonce when absent from chain/mempool: if finalized account
+    // nonce > signed/observed tx nonce and receipt is null, the transaction
+    // can never land — retire cleanly so Buy / Start over is unblocked.
+    if !seen_unmined && lookup_errors.is_empty() {
+        let effect = &store.effects[effect_index];
+        let nonce_target = match external_originating_address.as_deref() {
+            None => {
+                let intent_nonce = effect
+                    .intent
+                    .get("nonce")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                intent_nonce.map(|nonce| (effect.address.clone(), nonce))
+            }
+            Some(from)
+                if !effect.is_creator_mint()
+                    && !effect.has_fee_replacement()
+                    && matches!(
+                        effect.protected_content_operation(),
+                        Some(
+                            "protected_content_purchase_approval"
+                                | "protected_content_purchase_buy"
+                        )
+                    ) =>
+            {
+                effect
+                    .external_fee_recovery
+                    .as_ref()
+                    .and_then(|recovery| recovery.original.as_ref())
+                    .and_then(|original| original.get("nonce"))
+                    .and_then(Value::as_str)
+                    .map(|nonce| (from.to_string(), nonce.to_string()))
+            }
+            Some(_) => None,
+        };
+        if let Some((from, nonce)) = nonce_target {
+            let authority_binding = effect.authority.clone();
             if check_managed_nonce_spent(
                 state,
                 &authority_binding,
