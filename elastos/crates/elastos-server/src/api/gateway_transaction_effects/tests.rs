@@ -3207,11 +3207,14 @@ mod approved_request_resume_tests {
             effect
         };
 
-        let make_state = |dir_path: &std::path::Path,
-                          nonce_spent: bool,
-                          effect: RuntimeTransactionEffect| async move {
+        async fn make_state(
+            dir_path: &std::path::Path,
+            expected_hash: &str,
+            nonce_spent: bool,
+            effect: RuntimeTransactionEffect,
+        ) -> GatewayState {
             let chain = Arc::new(MockReconcileChainProvider {
-                expected_hash: original_hash.clone(),
+                expected_hash: expected_hash.to_string(),
                 broadcast_results: Mutex::new(Vec::new()),
                 receipt_answer: Mutex::new(Value::Null),
                 tx_answer: Mutex::new(Value::Null),
@@ -3233,12 +3236,13 @@ mod approved_request_resume_tests {
             )
             .unwrap();
             state
-        };
+        }
 
         // 1. Observed original nonce + finalized nonce spent -> retires as CannotLand.
         let dir1 = tempfile::tempdir().unwrap();
         let state1 = make_state(
             dir1.path(),
+            &original_hash,
             true,
             external_fixture("protected_content_purchase_buy", true),
         )
@@ -3263,6 +3267,7 @@ mod approved_request_resume_tests {
             let dir2 = tempfile::tempdir().unwrap();
             let state2 = make_state(
                 dir2.path(),
+                &original_hash,
                 nonce_spent,
                 external_fixture("protected_content_purchase_approval", with_original),
             )
@@ -3285,6 +3290,7 @@ mod approved_request_resume_tests {
         let dir3 = tempfile::tempdir().unwrap();
         let state3 = make_state(
             dir3.path(),
+            &original_hash,
             true,
             external_fixture("protected_content_creator_mint", true),
         )
