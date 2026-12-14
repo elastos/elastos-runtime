@@ -32,6 +32,13 @@ limit_req_zone  $public_viewer_request_key zone=public_viewer_ip:10m rate=120r/m
 limit_req_zone  $public_viewer_close_key zone=public_viewer_close_ip:1m rate=30r/m;
 limit_conn_zone $public_viewer_playback_key zone=public_viewer_conn:10m;
 
+# Only edge-level 429 rejections need a synthetic Retry-After. Runtime sets its
+# own Retry-After on upstream 429 responses and nginx passes it through.
+map "$limit_req_status:$limit_conn_status" $public_viewer_retry_after {
+    default "";
+    ~(^|:)REJECTED(:|$) 1;
+}
+
 # Each gateway process holds its own sign-in nonces, session key and viewer
 # sessions, so one viewer stays on one gateway from challenge to close. The
 # client address is the only key every request carries (no cookies, and the
@@ -92,6 +99,7 @@ server {
         proxy_hide_header Access-Control-Allow-Origin;
         proxy_hide_header Access-Control-Allow-Methods;
         proxy_hide_header Access-Control-Allow-Headers;
+        proxy_hide_header Access-Control-Expose-Headers;
         proxy_hide_header Access-Control-Allow-Credentials;
         proxy_hide_header Vary;
         proxy_hide_header Cache-Control;
@@ -100,6 +108,8 @@ server {
         add_header Access-Control-Allow-Origin $public_viewer_origin always;
         add_header Access-Control-Allow-Methods "GET, POST, OPTIONS" always;
         add_header Access-Control-Allow-Headers "Authorization, Content-Type" always;
+        add_header Access-Control-Expose-Headers "Retry-After" always;
+        add_header Retry-After $public_viewer_retry_after always;
         add_header Access-Control-Allow-Credentials "false" always;
         add_header Vary "Origin" always;
         add_header Cache-Control "no-store" always;

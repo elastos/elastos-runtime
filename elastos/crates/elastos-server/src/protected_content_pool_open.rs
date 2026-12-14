@@ -453,6 +453,9 @@ pub(crate) fn pool_content_ref(cid: &str, draft: &RuntimeMintDraft) -> PoolSessi
 /// is refused before any action (OPEN-LOOP F4: a node of this Home's own).
 /// `content_unavailable`: the server staged the item at prepare and has no
 /// readable copy, before any Wallet request (J4-F1).
+/// `session_bound_exceeded`: the server is at its per-endpoint or per-wallet
+/// viewer session bound and refused before allocating a session or issuing a
+/// Wallet request (`prepare` only, never `open` or reads).
 pub(crate) fn prepare_fails_over(error: &PoolTransportError) -> bool {
     match error {
         PoolTransportError::Unreachable => true,
@@ -463,6 +466,7 @@ pub(crate) fn prepare_fails_over(error: &PoolTransportError) -> bool {
                 | "decrypt_unavailable"
                 | "not_eligible_server"
                 | "content_unavailable"
+                | "session_bound_exceeded"
         ),
         PoolTransportError::NoExactResult => false,
     }

@@ -15566,16 +15566,25 @@ async fn keep_market_asset_pool(
     elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
     String,
 ) {
+    let minter = ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32]);
+    keep_market_pool_with_minter(asset, buyer, now, minter.verifying_key()).await
+}
+
+#[cfg(unix)]
+async fn keep_market_pool_with_minter(
+    asset: &TwoRuntimeMarketAsset,
+    buyer: &AdoptionBuyer,
+    now: u64,
+    minter: ed25519_dalek::VerifyingKey,
+) -> (
+    elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+    String,
+) {
     use elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1;
     let descriptor =
         crate::protected_content_runtime::tests::process_fixture_pool_descriptor_for_test(
             &asset.process_fixture,
-            RuntimeOperationIssuerKeyV1::new(
-                ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32])
-                    .verifying_key()
-                    .to_bytes(),
-            )
-            .unwrap(),
+            RuntimeOperationIssuerKeyV1::new(minter.to_bytes()).unwrap(),
             now,
         );
     let verified = descriptor.verify(now).unwrap();
@@ -21351,6 +21360,9 @@ async fn creator_listing_is_served_to_peers_when_its_members_are_asked_to_copy_i
          serves the folder they read back, and they are asked once"
     );
 }
+
+#[cfg(unix)]
+mod first_visit;
 
 #[cfg(unix)]
 mod public_metadata;
