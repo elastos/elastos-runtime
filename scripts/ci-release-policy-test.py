@@ -1329,6 +1329,15 @@ class ReleasePolicyTests(unittest.TestCase):
             else:
                 self.assertEqual(field(job_steps[registry], "cache-directories"), "${{ env.SCCACHE_DIR }}", job)
 
+    def test_linux_update_cache_has_local_room_for_misses(self):
+        # The larger directory belongs only to the job that cannot save it.
+        for job, limit in (("source-home-linux", "1050M"), ("update-hop-linux", "3G")):
+            setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
+            self.assertEqual(field(setup, "cache-size"), limit, job)
+        consumer, = [step for step in steps("update-hop-linux") if "Swatinem/rust-cache@" in step]
+        self.assertEqual(field(consumer, "shared-key"), "linux-x64-source-home")
+        self.assertEqual(field(consumer, "save-if"), "false")
+
     def test_repository_cache_inventory_fits_github_10gb_cap(self):
         """Every cache writer is allowlisted; hard sccache caps plus measured baselines total 8178 MiB <= 8200 MiB.
 
