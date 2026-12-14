@@ -77,10 +77,18 @@ def evaluate(expression, context):
     expression = expression.removeprefix("${{").removesuffix("}}").strip()
     expression = expression.replace("&&", " and ").replace("||", " or ")
     expression = re.sub(r"!(?!=)", " not ", expression)
-    expression = re.sub(r"(?:github|inputs|env|steps|matrix|needs)\.[\w.-]+",
+    expression = re.sub(r"(?:github|inputs|env|steps|matrix|needs|runner)\.[\w.-]+",
                         lambda match: repr(context[match[0]]), expression)
     return eval(expression, {"__builtins__": {}},
                 {"startsWith": str.startswith, "always": lambda: True, "true": True, "false": False})
+
+
+def compile_cache_size(job, arch, save):
+    setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
+    limit = field(setup, "cache-size")
+    if limit.startswith("${{"):
+        return evaluate(limit, {"runner.arch": arch, "env.CI_SAVE_CACHE": str(save).lower()})
+    return limit
 
 
 def job_needs(job, workflow_jobs=JOBS):
@@ -1329,11 +1337,7 @@ class ReleasePolicyTests(unittest.TestCase):
             else:
                 self.assertEqual(field(job_steps[registry], "cache-directories"), "${{ env.SCCACHE_DIR }}", job)
 
-    def test_linux_update_cache_has_local_room_for_misses(self):
-        # The larger directory belongs only to the job that cannot save it.
-        for job, limit in (("source-home-linux", "1050M"), ("update-hop-linux", "3G")):
-            setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
-            self.assertEqual(field(setup, "cache-size"), limit, job)
+    def test_linux_update_cache_is_read_only(self):
         consumer, = [step for step in steps("update-hop-linux") if "Swatinem/rust-cache@" in step]
         self.assertEqual(field(consumer, "shared-key"), "linux-x64-source-home")
         self.assertEqual(field(consumer, "save-if"), "false")
@@ -1424,8 +1428,9 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertIsNotNone(match, f"invalid cache-size: {text}")
             return int(match[1]) * (1024 if match[2] == "G" else 1)
 
+        # Count the directory that a develop push can upload, not a reader's temporary limit.
         persisted_sccache = sum(
-            size_mib(field([step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step][0], "cache-size"))
+            size_mib(compile_cache_size(job, "ARM64" if job == "source-home-macos" else "X64", save=True))
             for job in SCCACHE_SAVED_JOBS)
         self.assertEqual(persisted_sccache, 6098)
         rust_baselines = sum(baseline for _, _, baseline in expected_rust_cache_writers.values())
@@ -1803,6 +1808,11 @@ class ReleasePolicyTests(unittest.TestCase):
                 context["env.CI_USE_CACHE"] = str(use_cache).lower()
                 save = evaluate(field(SOURCE, "CI_SAVE_CACHE"), context)
                 self.assertEqual(save, event == "push" and ref == CACHE_SAVING_REF)
+                if cached:
+                    self.assertEqual(compile_cache_size("source-home-linux", "X64", save),
+                                     "1050M" if save else "3G")
+                    self.assertEqual(compile_cache_size("source-home-linux-arm64", "ARM64", save), "1050M")
+                    self.assertEqual(compile_cache_size("update-hop-linux", "X64", save), "3G")
                 context["env.CI_SAVE_CACHE"] = str(save).lower()
                 context.update(NO_CACHE_HIT)
                 for paths in ("true", "false"):
