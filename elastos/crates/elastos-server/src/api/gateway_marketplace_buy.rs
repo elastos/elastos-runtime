@@ -46,6 +46,8 @@ pub(crate) enum RuntimeMarketBuyRefusal {
     InsufficientBalance,
     /// The pay token's allowance to the payment processor is below the price.
     InsufficientAllowance,
+    /// The buyer's wallet holds no native coin to pay network fees.
+    InsufficientGas,
 }
 
 impl RuntimeMarketBuyRefusal {
@@ -64,6 +66,7 @@ impl RuntimeMarketBuyRefusal {
             Self::TransactionCannotLand => "transaction_cannot_land",
             Self::InsufficientBalance => "insufficient_balance",
             Self::InsufficientAllowance => "insufficient_allowance",
+            Self::InsufficientGas => "insufficient_gas",
         }
     }
 
@@ -696,7 +699,7 @@ async fn verify_runtime_market_buy_item(
 /// so a second press never pays for what they own, here or through another
 /// Home. A chain that cannot answer fails closed: no purchase starts on an
 /// unknown.
-async fn runtime_market_item_already_owned(
+pub(super) async fn runtime_market_item_already_owned(
     state: &GatewayState,
     principal_id: &str,
     item: &crate::protected_content_market::RuntimeMarketItem,

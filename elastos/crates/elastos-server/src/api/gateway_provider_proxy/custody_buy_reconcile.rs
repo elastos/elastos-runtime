@@ -116,6 +116,9 @@ pub(super) fn runtime_custody_stage_funds_refusal(
     error: &(StatusCode, String),
 ) -> Option<RuntimeMarketBuyRefusal> {
     let message = error.1.to_ascii_lowercase();
+    if message.contains("eth_estimategas") && message.contains("insufficient funds") {
+        return Some(RuntimeMarketBuyRefusal::InsufficientGas);
+    }
     if !message.contains("eth_estimategas") || !message.contains("execution reverted") {
         return None;
     }
@@ -168,6 +171,15 @@ mod funds_refusal_tests {
     }
 
     #[test]
+    fn an_estimate_refused_for_gas_is_insufficient_gas() {
+        let error = (
+            StatusCode::BAD_REQUEST,
+            "upstream_rpc_error: EVM RPC request rejected: eth_estimateGas: code -32000: insufficient funds for gas * price + value".to_string(),
+        );
+        assert_eq!(code(&error), Some("insufficient_gas"));
+    }
+
+    #[test]
     fn any_other_refusal_stays_the_plain_failure() {
         assert_eq!(code(&rpc_refusal("Marketplace: listing closed")), None);
         // The words alone, outside an estimate revert, are not the chain's verdict.
@@ -182,6 +194,14 @@ mod funds_refusal_tests {
             code(&(
                 StatusCode::BAD_REQUEST,
                 "eth_sendRawTransaction: execution reverted: ERC20: transfer amount exceeds balance"
+                    .to_string()
+            )),
+            None
+        );
+        assert_eq!(
+            code(&(
+                StatusCode::BAD_REQUEST,
+                "eth_sendRawTransaction: code -32000: insufficient funds for gas * price + value"
                     .to_string()
             )),
             None

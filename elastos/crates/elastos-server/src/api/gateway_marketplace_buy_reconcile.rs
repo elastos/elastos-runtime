@@ -116,18 +116,49 @@ pub(super) async fn runtime_market_buy_funds_guard(
     buyer: &str,
 ) -> anyhow::Result<()> {
     match read_market_pay_token_balance(state, network, &offer.pay_token, buyer).await {
-        Ok(held) if market_balance_below_price(&held, &offer.price) == Some(true) => Err(
-            runtime_market_buy_refused(RuntimeMarketBuyRefusal::InsufficientBalance, line!()),
-        ),
-        Ok(_) => Ok(()),
+        Ok(held) if market_balance_below_price(&held, &offer.price) == Some(true) => {
+            return Err(runtime_market_buy_refused(
+                RuntimeMarketBuyRefusal::InsufficientBalance,
+                line!(),
+            ));
+        }
+        Ok(_) => {}
         Err(error) => {
             tracing::debug!(
                 ?error,
                 "market purchase: buyer balance unread; the chain decides"
             );
-            Ok(())
+            return Ok(());
         }
     }
+    if !offer
+        .pay_token
+        .eq_ignore_ascii_case(RUNTIME_CUSTODY_NATIVE_PAY_TOKEN)
+    {
+        match read_market_pay_token_balance(
+            state,
+            network,
+            RUNTIME_CUSTODY_NATIVE_PAY_TOKEN,
+            buyer,
+        )
+        .await
+        {
+            Ok(native) if market_balance_below_price(&native, "0x1") == Some(true) => {
+                return Err(runtime_market_buy_refused(
+                    RuntimeMarketBuyRefusal::InsufficientGas,
+                    line!(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::debug!(
+                    ?error,
+                    "market purchase: buyer native gas balance unread; the chain decides"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Inspect a recorded attempt under `runtime_market_purchase_driver_lock`.

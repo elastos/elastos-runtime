@@ -1022,6 +1022,16 @@ async fn buy_offer_writes_the_capsule_parser_fixture() {
     assert_refused(&answer, "insufficient_balance");
     answers.insert("insufficient_balance".into(), answer);
 
+    // Refused before any Wallet request: the buyer holds enough pay token
+    // but zero native coin to pay gas fees.
+    let env = buy_env().await;
+    env.chain.lock().unwrap().native_balance = Some("0x0".into());
+    let (_, answer) = env
+        .buy_offer(buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN))
+        .await;
+    assert_refused(&answer, "insufficient_gas");
+    answers.insert("insufficient_gas".into(), answer);
+
     // The chain refuses the buy's estimate for its allowance.
     let env = buy_env().await;
     let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
@@ -2357,4 +2367,29 @@ async fn buy_offer_answers_plain_failure_on_any_other_estimate_revert() {
         crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE
     );
     assert!(env.market_purchase().is_some());
+}
+
+/// An ERC-20 buyer holding enough pay token but zero native ETH for fees is
+/// refused with `insufficient_gas` before any Wallet approval is requested.
+#[tokio::test]
+async fn buy_offer_refuses_zero_gas_erc20_buyer_before_any_wallet_request() {
+    let env = buy_env().await;
+    {
+        let mut chain = env.chain.lock().unwrap();
+        chain.token_balance = Some("0xf4240".into());
+        chain.native_balance = Some("0x0".into());
+    }
+    let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
+    let (_, answer) = env.buy_offer(body.clone()).await;
+    assert_refused(&answer, "insufficient_gas");
+    assert_eq!(env.wallet_transaction_requests().await, 0);
+    assert!(env.market_purchase().is_none());
+
+    // Funded with ETH for gas, the same press raises the allowance approval.
+    env.chain.lock().unwrap().native_balance = Some("0x38d7ea4c68000".into());
+    let (_, answer) = env.buy_offer(body).await;
+    assert_eq!(
+        answer["buy_progress"]["stage"], "allowance_approval",
+        "{answer}"
+    );
 }

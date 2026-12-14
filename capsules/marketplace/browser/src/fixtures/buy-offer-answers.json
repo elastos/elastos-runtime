@@ -75,6 +75,11 @@
     "message": "Runtime custody purchase is denied before buy",
     "status": "error"
   },
+  "insufficient_gas": {
+    "code": "insufficient_gas",
+    "message": "Runtime custody purchase is denied before buy",
+    "status": "error"
+  },
   "own_offer": {
     "code": "own_offer",
     "message": "Runtime custody purchase is denied before buy",

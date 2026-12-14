@@ -3739,6 +3739,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         || outcome.kind === "transaction_cannot_land"
         || outcome.kind === "insufficient_balance"
         || outcome.kind === "insufficient_allowance"
+        || outcome.kind === "insufficient_gas"
       ) {
         pendingOfferBuys.delete(key);
         showToast(offerBareOutcomeMessage(outcome.kind, offer.payToken), true);

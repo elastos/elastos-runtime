@@ -128,6 +128,9 @@ pub(super) struct ListingChainFixture {
     /// What `balanceOf` answers for any holder; `None` is more than any
     /// fixture price, so no buy is refused for funds.
     pub(super) token_balance: Option<String>,
+    /// What native `balance` answers for any holder; `None` delegates to
+    /// `MockChainProvider`.
+    pub(super) native_balance: Option<String>,
     /// The node refuses every `prepare_transaction` (its gas estimate) with
     /// this sentence of its own.
     pub(super) prepare_error: Option<String>,
@@ -403,6 +406,15 @@ impl ListingChainStub {
                 "status": "error",
                 "code": "upstream_rpc_error",
                 "message": fixture.prepare_error.clone().unwrap_or_default(),
+            }),
+            Some("balance") if fixture.native_balance.is_some() => json!({
+                "status": "ok",
+                "data": {
+                    "schema": "elastos.chain.balance/v1",
+                    "network": text("network"),
+                    "address": text("address"),
+                    "balance_hex": fixture.native_balance.clone().unwrap_or_default(),
+                }
             }),
             Some("contract_call") if text("data").starts_with("0x70a08231") => json!({
                 "status": "ok",

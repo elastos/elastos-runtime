@@ -852,6 +852,16 @@ test("buyer balances parse to a pay-token map, and only in their exact shape", (
 test("funds refusals are typed answers with their own words, never the unreachable market", () => {
   assert.equal(parseBuyOfferAnswer({ status: "error", code: "insufficient_balance" }).kind, "insufficient_balance");
   assert.equal(parseBuyOfferAnswer({ status: "error", code: "insufficient_allowance" }).kind, "insufficient_allowance");
+  assert.equal(parseBuyOfferAnswer({ status: "error", code: "insufficient_gas" }).kind, "insufficient_gas");
+  assert.equal(
+    parseBuyOfferAnswer({
+      status: "error",
+      code: "library_error",
+      message: "Runtime custody purchase is unavailable",
+      detail: "EVM RPC request rejected: eth_sendRawTransaction: code -32000: insufficient funds for gas * price + value",
+    }).kind,
+    "insufficient_gas",
+  );
 
   assert.equal(
     fundsRefusalCopy("insufficient_balance", "USDC"),
@@ -865,6 +875,11 @@ test("funds refusals are typed answers with their own words, never the unreachab
     fundsRefusalCopy("insufficient_allowance", "USDC"),
     "The network refused this purchase because the USDC spending approval is below the price.",
   );
+  assert.equal(
+    buyRefusalCopy({ code: "insufficient_gas" }, "USDC"),
+    "Your wallet needs a little ETH for the network fee. Add a small amount, then press Buy again.",
+  );
+  assert.doesNotMatch(buyRefusalCopy({ code: "insufficient_gas" }, "USDC"), /couldn.t be reached/);
   assert.equal(fundsRefusalCopy("library_error", "USDC"), null);
   // The listing-package path words the same refusal from its answer.
   assert.equal(

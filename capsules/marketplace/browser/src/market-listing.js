@@ -120,6 +120,7 @@ const BUY_OFFER_BARE_CODES = [
   "transaction_cannot_land",
   "insufficient_balance",
   "insufficient_allowance",
+  "insufficient_gas",
 ];
 // R48: a `buy_offer` refused because Runtime could not reach the market or
 // the chain. `provider_error_from` carries it under the generic
@@ -279,7 +280,7 @@ export function parseMarketCardAccess(value) {
  * the failure `error.answer` `postObjectProvider` throws (see
  * `marketplace.js`'s `postObjectProvider` / `providerFailure`).
  *
- * @returns {{kind: "complete"|"wait"|"terms_changed"|"attempt_in_progress"|"own_offer"|"already_owned"|"asset_mismatch"|"custody_elsewhere"|"transaction_reverted"|"allowance_reverted"|"transaction_cannot_land"|"insufficient_balance"|"insufficient_allowance"|"wallet_default"|"unavailable"|"failed", ...}}
+ * @returns {{kind: "complete"|"wait"|"terms_changed"|"attempt_in_progress"|"own_offer"|"already_owned"|"asset_mismatch"|"custody_elsewhere"|"transaction_reverted"|"allowance_reverted"|"transaction_cannot_land"|"insufficient_balance"|"insufficient_allowance"|"insufficient_gas"|"wallet_default"|"unavailable"|"failed", ...}}
  */
 export function parseBuyOfferAnswer(value) {
   const answer = value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -327,6 +328,12 @@ export function parseBuyOfferAnswer(value) {
     code === "unavailable"
     || (code === BUY_OFFER_UNAVAILABLE_CODE && answer.message === BUY_OFFER_UNAVAILABLE_MESSAGE)
   ) {
+    if (
+      typeof answer.detail === "string"
+      && /insufficient funds for (gas|transfer)/i.test(answer.detail)
+    ) {
+      return { kind: "insufficient_gas" };
+    }
     return { kind: "unavailable" };
   }
 
@@ -496,6 +503,7 @@ const BUY_OFFER_FAILURE_COPIES = {
   transaction_reverted: "The purchase transaction failed on chain. Nothing was bought — choose Buy to try again.",
   allowance_reverted: "The token spending approval failed on chain. Choose Buy to try again.",
   transaction_cannot_land: "The earlier purchase transaction can no longer land because its wallet nonce was already used. Choose Buy to make a new request.",
+  insufficient_gas: "Your wallet needs a little ETH for the network fee. Add a small amount, then press Buy again.",
 };
 
 /**
