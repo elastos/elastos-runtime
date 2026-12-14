@@ -1519,13 +1519,18 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_linux_cache_probe_preserves_the_compilers_seen_by_rust_cache(self):
         # Exercise the actual step. A rustup proxy may install stable when
         # sccache checks whether the compiler accepts "+stable".
-        probe, = [step for step in steps("source-home-linux") if "ci-rust-cache-smoke.py" in step]
+        linux = steps("source-home-linux")
+        probe, = [step for step in linux if "ci-rust-cache-smoke.py" in step]
+        restore, = [step for step in linux if "Swatinem/rust-cache@" in step]
+        self.assertLess(linux.index(probe), linux.index(restore))
         body = textwrap.dedent(probe.split("        run: ", 1)[1].removeprefix("|\n"))
         fixture = """
             rustup() {
                 case "$*" in
                     "toolchain list --quiet") cat "$RUNNER_TEMP/list" ;;
-                    "which rustc") echo "$RUNNER_TEMP/pinned rustc" ;;
+                    "which rustc")
+                        echo "$RUNNER_TEMP/pinned rustc"
+                        if [[ "$MODE" == lookup_error ]]; then return 1; fi ;;
                     *) return 2 ;;
                 esac
             }
@@ -1537,17 +1542,22 @@ class ReleasePolicyTests(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "pinned rustc").touch(mode=0o700)
-            for mode in ("normal", "drift", "failure"):
+            compiler = root / "pinned rustc"
+            compiler.touch()
+            for mode in ("lookup_error", "not_executable", "normal", "drift", "failure"):
                 with self.subTest(mode=mode):
+                    compiler.chmod(0o600 if mode == "not_executable" else 0o700)
                     (root / "list").write_text("pinned\n")
                     (root / "args").unlink(missing_ok=True)
                     result = subprocess.run(["bash", "-e", "-c", fixture + body], capture_output=True,
                                             text=True, env=dict(os.environ, RUNNER_TEMP=tmp, MODE=mode))
                     self.assertEqual(result.returncode == 0, mode == "normal", result.stderr)
+                    if mode in ("lookup_error", "not_executable"):
+                        self.assertFalse((root / "args").exists(), "probe ran without a valid compiler")
+                        continue
                     args = (root / "args").read_text().splitlines()
                     self.assertIn("--rustc", args)
-                    self.assertEqual(args[args.index("--rustc") + 1], str(root / "pinned rustc"))
+                    self.assertEqual(args[args.index("--rustc") + 1], str(compiler))
 
     def test_sccache_smoke_clients_discard_inherited_runtime(self):
         smoke = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-rust-cache-smoke.py"))
