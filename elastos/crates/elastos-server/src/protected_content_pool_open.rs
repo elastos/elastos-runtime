@@ -55,7 +55,7 @@ use serde::{Deserialize, Serialize};
 use crate::custody_pool_resolver::KeptCardTickets;
 use crate::protected_content_runtime::{
     runtime_custody_open_denied, runtime_custody_open_unavailable, RuntimeCustodyAccessAt,
-    RuntimeCustodyOpenProgress, RuntimeCustodyPoolContentUnavailable,
+    RuntimeCustodyOpenProgress, RuntimeCustodyPoolContentUnavailable, OPEN_ISSUED_AT_BACKDATE_SECS,
     RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE, RUNTIME_CUSTODY_NO_ELIGIBLE_SERVER_MESSAGE,
     RUNTIME_CUSTODY_OPEN_FINALIZING_MESSAGE, RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE,
     RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE, RUNTIME_CUSTODY_UNRESOLVED_MESSAGE,
@@ -520,7 +520,7 @@ pub(crate) fn pool_rights_request(
             .map(|server| server.recipient_identity().clone())
             .collect(),
         delivery_public_key.identity(),
-        now.saturating_sub(5),
+        now.saturating_sub(OPEN_ISSUED_AT_BACKDATE_SECS),
         expires_at,
         ReplayNonce16::new(nonce),
         chain_id,

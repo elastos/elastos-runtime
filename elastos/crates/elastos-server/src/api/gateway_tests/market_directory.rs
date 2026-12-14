@@ -1206,6 +1206,7 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
             "needsApproval": false,
             "items": [],
             "note": note,
+            "finalityLagSecs": crate::protected_content_runtime::RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS,
         })
     );
 
@@ -1287,4 +1288,25 @@ fn a_balance_below_the_price_is_told_apart_from_one_that_covers_it() {
     assert_eq!(market_balance_below_price("0x", "0x1"), None);
     assert_eq!(market_balance_below_price("12", "0x1"), None);
     assert_eq!(market_balance_below_price("0xzz", "0x1"), None);
+}
+
+/// The page keeps no finality lag of its own: it reads Runtime's from the
+/// catalog answer, whether the index answered or not.
+#[test]
+fn test_catalog_answer_carries_runtime_finality_lag() {
+    let lag = crate::protected_content_runtime::RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS;
+    assert_eq!(
+        market_catalog_items_answer(9, &[]),
+        json!({
+            "asOf": 9,
+            "unavailable": false,
+            "needsApproval": false,
+            "items": [],
+            "finalityLagSecs": lag,
+        })
+    );
+    assert_eq!(
+        market_catalog_unavailable_answer(9, true, "x")["finalityLagSecs"],
+        json!(lag)
+    );
 }

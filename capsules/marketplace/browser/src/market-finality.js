@@ -26,9 +26,6 @@ export const FINALITY_FIRST_RECHECK_FLOOR_MS = 15 * 1000;
 export const FINALITY_RECHECK_LIMIT = 30;
 // How often the copy's "about N min" is redrawn while an item waits.
 export const FINALITY_COPY_TICK_MS = 30 * 1000;
-// Runtime's RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS: how long finality
-// usually trails a confirmed mint on Base.
-export const FINALITY_EXPECTED_LAG_SECS = 20 * 60;
 // An item the index says was published this recently may not be final yet,
 // so its card starts disabled until a read says otherwise.
 export const FINALITY_RECENT_WINDOW_SECS = 30 * 60;
@@ -88,17 +85,22 @@ export function finalityCheckResult(error) {
 
 /**
  * When an item the index lists may become final, from the index's own
- * publish time, or null when it was published long enough ago (or the index
- * gave no usable time). Only a guess to start from: a read replaces it.
+ * publish time and the lag Runtime sends with the catalog
+ * (`finalityLagSecs`: how long finality usually trails a mint), or null when
+ * it was published long enough ago, or the index gave no usable time, or
+ * Runtime sent no usable lag. Only a guess to start from: a read replaces it.
  */
-export function estimatedReadyAt(publishedAt, nowSecs) {
+export function estimatedReadyAt(publishedAt, nowSecs, lagSecs) {
   if (!Number.isSafeInteger(publishedAt) || publishedAt <= 0) {
+    return null;
+  }
+  if (!Number.isSafeInteger(lagSecs) || lagSecs <= 0) {
     return null;
   }
   if (publishedAt <= nowSecs - FINALITY_RECENT_WINDOW_SECS || publishedAt > nowSecs + FINALITY_RECENT_WINDOW_SECS) {
     return null;
   }
-  return publishedAt + FINALITY_EXPECTED_LAG_SECS;
+  return publishedAt + lagSecs;
 }
 
 /**

@@ -141,6 +141,7 @@ mod plan_b_custody_route {
         include_str!("../../protected_content_runtime/library_publish.rs"),
         include_str!("../../protected_content_runtime/listing.rs"),
         include_str!("../../protected_content_runtime/viewer.rs"),
+        include_str!("../../protected_content_runtime/viewer_wallet.rs"),
     );
 
     fn xwing(seed: u8) -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {

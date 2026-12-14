@@ -644,6 +644,9 @@ pub(crate) enum RuntimeCustodyAttemptConflictReason {
     TransactionReverted,
     /// The transaction can no longer land because its nonce was already spent.
     TransactionCannotLand,
+    /// The attempt's media preparation failed and stays failed for it. Nothing
+    /// went on chain, so a new attempt prepares the file again.
+    MediaPreparationFailed,
 }
 
 /// A refusal of the kind above, carried as data so Creator can offer Start
@@ -657,6 +660,8 @@ pub(crate) struct RuntimeCustodyAttemptConflict {
     can_start_over: bool,
     /// For an approval that could not be confirmed closed: why.
     approval: Option<RuntimeCustodyApprovalConflict>,
+    /// For a failed media preparation: the provider's reason, when it gave one.
+    media_failure: Option<super::RuntimeMediaPreparationFailure>,
 }
 
 /// Why an earlier attempt's Wallet approval could not be confirmed closed.
@@ -679,6 +684,7 @@ impl RuntimeCustodyAttemptConflict {
             reason,
             can_start_over: false,
             approval: None,
+            media_failure: None,
         })
     }
 
@@ -691,6 +697,7 @@ impl RuntimeCustodyAttemptConflict {
             reason: RuntimeCustodyAttemptConflictReason::TransactionReverted,
             can_start_over: true,
             approval: None,
+            media_failure: None,
         })
     }
 
@@ -699,7 +706,26 @@ impl RuntimeCustodyAttemptConflict {
             reason: RuntimeCustodyAttemptConflictReason::TransactionCannotLand,
             can_start_over: true,
             approval: None,
+            media_failure: None,
         })
+    }
+
+    /// The refusal of an attempt whose media preparation failed, with the
+    /// provider's reason when it gave one.
+    pub(crate) fn media_preparation_failed(
+        failure: Option<super::RuntimeMediaPreparationFailure>,
+    ) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            reason: RuntimeCustodyAttemptConflictReason::MediaPreparationFailed,
+            can_start_over: false,
+            approval: None,
+            media_failure: failure,
+        })
+    }
+
+    /// The media provider's reason, for a failed media preparation.
+    pub(crate) const fn media_failure(&self) -> Option<super::RuntimeMediaPreparationFailure> {
+        self.media_failure
     }
 
     /// The refusal of an attempt whose approval could not be confirmed
@@ -715,6 +741,7 @@ impl RuntimeCustodyAttemptConflict {
             reason,
             can_start_over: false,
             approval: Some(approval),
+            media_failure: None,
         })
     }
 
@@ -742,6 +769,7 @@ impl RuntimeCustodyAttemptConflict {
                 | RuntimeCustodyAttemptConflictReason::CustodyTermEnded
                 | RuntimeCustodyAttemptConflictReason::TransactionReverted
                 | RuntimeCustodyAttemptConflictReason::TransactionCannotLand
+                | RuntimeCustodyAttemptConflictReason::MediaPreparationFailed
         )
     }
 
@@ -771,6 +799,9 @@ impl RuntimeCustodyAttemptConflict {
                 RuntimeCustodyAttemptConflictReason::ListingUnreadable => "listing_unreadable",
                 RuntimeCustodyAttemptConflictReason::TransactionReverted => "transaction_reverted",
                 RuntimeCustodyAttemptConflictReason::TransactionCannotLand => "transaction_cannot_land",
+                RuntimeCustodyAttemptConflictReason::MediaPreparationFailed => {
+                    "media_preparation_failed"
+                }
             },
             "can_start_over": self.can_start_over,
             "can_resume": self.can_resume(),
@@ -815,6 +846,9 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             }
             Some(RuntimeCustodyApprovalConflict::StillOpen) | None => {}
         }
+        if let Some(failure) = self.media_failure {
+            return formatter.write_str(failure.sentence());
+        }
         formatter.write_str(match self.reason {
             RuntimeCustodyAttemptConflictReason::SourceChanged => {
                 "Runtime custody media preparation conflicts with existing authority"
@@ -854,6 +888,9 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             }
             RuntimeCustodyAttemptConflictReason::CustodyTermEnded => {
                 "The custody term for this attempt ended. Choose Start over to mint this file with a current pool."
+            }
+            RuntimeCustodyAttemptConflictReason::MediaPreparationFailed => {
+                "Runtime custody media preparation failed"
             }
         })
     }
