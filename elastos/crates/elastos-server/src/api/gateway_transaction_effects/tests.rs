@@ -2064,7 +2064,7 @@ mod approved_request_resume_tests {
                 })),
                 "check_protected_content_nonce_spent" => Ok(json!({
                     "schema": NONCE_SPENT_RESPONSE_SCHEMA,
-                    "network": "esc-mainnet",
+                    "network": request["network"],
                     "from": request["from"],
                     "nonce": request["nonce"],
                     "hash": self.expected_hash,
@@ -3193,7 +3193,7 @@ mod approved_request_resume_tests {
                     original: Some(json!({
                         "schema": EXTERNAL_TRANSACTION_OBSERVATION_SCHEMA,
                         "network": effect.network,
-                        "chain_id": 20,
+                        "chain_id": 8453,
                         "hash": original_hash,
                         "from": effect.address,
                         "to": effect.intent["to"],
