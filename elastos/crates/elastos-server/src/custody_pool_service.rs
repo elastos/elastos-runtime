@@ -1286,4 +1286,9 @@ fn read_request(value: &Value) -> Result<PoolSessionReadV1, &'static str> {
 }
 
 #[cfg(all(test, unix))]
+mod first_visit;
+#[cfg(all(test, unix))]
+pub(crate) use first_visit::register_viewer_test_server;
+
+#[cfg(all(test, unix))]
 mod tests;

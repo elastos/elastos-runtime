@@ -22,7 +22,7 @@ pub enum PublicWebViewerError {
         ready_at: u64,
         minutes: u64,
     },
-    TooManyRequests,
+    TooManyRequests(u64),
     Capacity,
     RangeNotSatisfiable(u64),
     Backend,
@@ -42,7 +42,7 @@ impl fmt::Display for PublicWebViewerError {
                 "still finalizing on the network, ready in about {minutes} minute{}",
                 if *minutes == 1 { "" } else { "s" }
             ),
-            Self::TooManyRequests => formatter.write_str("request rate exceeded"),
+            Self::TooManyRequests(_) => formatter.write_str("request rate exceeded"),
             Self::Capacity => formatter.write_str("viewer capacity reached"),
             Self::RangeNotSatisfiable(_) => formatter.write_str("requested range is unavailable"),
             Self::Backend => formatter.write_str("viewer backend unavailable"),
@@ -89,7 +89,7 @@ impl PublicWebViewerError {
             Self::Forbidden | Self::AccessEnded => (StatusCode::FORBIDDEN, self.to_string()),
             Self::NotFound | Self::NotListedHere => (StatusCode::NOT_FOUND, self.to_string()),
             Self::PendingFinality { .. } => (StatusCode::CONFLICT, self.to_string()),
-            Self::TooManyRequests | Self::Capacity => {
+            Self::TooManyRequests(_) | Self::Capacity => {
                 (StatusCode::TOO_MANY_REQUESTS, self.to_string())
             }
             Self::RangeNotSatisfiable(_) => (StatusCode::RANGE_NOT_SATISFIABLE, self.to_string()),
@@ -114,6 +114,16 @@ impl PublicWebViewerError {
             _ => json!({ "error": message }),
         };
         let mut response = (status, Json(body)).into_response();
+        let retry_after = match self {
+            Self::TooManyRequests(seconds) => Some((*seconds).max(1)),
+            Self::Capacity => Some(1),
+            _ => None,
+        };
+        if let Some(seconds) = retry_after {
+            response
+                .headers_mut()
+                .insert("retry-after", HeaderValue::from(seconds));
+        }
         if matches!(self, Self::Unauthorized) {
             response.headers_mut().insert(
                 WWW_AUTHENTICATE,

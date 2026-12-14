@@ -901,6 +901,8 @@ async fn prepare_fails_over_to_next_server() {
         PoolTransportError::Refused("decrypt_unavailable".into()),
         // J4-F1: a server with no readable copy refuses at prepare.
         PoolTransportError::Refused("content_unavailable".into()),
+        // A node at its active session cap refuses before issuing a Wallet request.
+        PoolTransportError::Refused("session_bound_exceeded".into()),
     ] {
         assert!(prepare_fails_over(&refusal), "{refusal:?}");
         let pool = pool(1);

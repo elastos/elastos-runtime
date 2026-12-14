@@ -444,10 +444,11 @@ fn charge_minute<Key: Eq + std::hash::Hash + Clone>(
     key: &Key,
     limit: u32,
     max_keys: usize,
+    now: u64,
 ) -> Result<(), PublicWebViewerError> {
     let count = counts.get(key).copied().unwrap_or(0);
     if count >= limit || (!counts.contains_key(key) && counts.len() >= max_keys) {
-        return Err(PublicWebViewerError::TooManyRequests);
+        return Err(PublicWebViewerError::TooManyRequests(60 - now % 60));
     }
     counts.insert(key.clone(), count + 1);
     Ok(())
@@ -503,72 +504,68 @@ impl ViewerState {
     }
 
     fn check_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
-        let minute = self.now() / 60;
+        let now = self.now();
         let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
-        rates.roll(minute);
-        let ip_count = rates.ips.get(&ip).copied().unwrap_or(0);
-        if ip_count >= self.config.per_ip_requests_per_min {
-            return Err(PublicWebViewerError::TooManyRequests);
-        }
-        if !rates.ips.contains_key(&ip) && rates.ips.len() >= self.config.max_pending_nonces {
-            return Err(PublicWebViewerError::TooManyRequests);
-        }
-        rates.ips.insert(ip, ip_count + 1);
-        Ok(())
+        rates.roll(now / 60);
+        charge_minute(
+            &mut rates.ips,
+            &ip,
+            self.config.per_ip_requests_per_min,
+            self.config.max_pending_nonces,
+            now,
+        )
     }
 
     fn check_preauth_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
-        let minute = self.now() / 60;
+        let now = self.now();
         let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
-        rates.roll(minute);
-        let ip_count = rates.preauth_ips.get(&ip).copied().unwrap_or(0);
-        if ip_count >= self.config.per_ip_requests_per_min
-            || (!rates.preauth_ips.contains_key(&ip)
-                && rates.preauth_ips.len() >= self.config.max_pending_nonces)
-        {
-            return Err(PublicWebViewerError::TooManyRequests);
-        }
-        rates.preauth_ips.insert(ip, ip_count + 1);
-        Ok(())
+        rates.roll(now / 60);
+        charge_minute(
+            &mut rates.preauth_ips,
+            &ip,
+            self.config.per_ip_requests_per_min,
+            self.config.max_pending_nonces,
+            now,
+        )
     }
 
     fn check_close_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
+        let now = self.now();
         let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
-        rates.roll(self.now() / 60);
+        rates.roll(now / 60);
         charge_minute(
             &mut rates.close_ips,
             &ip,
             self.config.per_ip_requests_per_min,
             self.config.max_pending_nonces,
+            now,
         )
     }
 
     fn check_close_wallet_rate(&self, wallet: &str) -> Result<(), PublicWebViewerError> {
+        let now = self.now();
         let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
-        rates.roll(self.now() / 60);
+        rates.roll(now / 60);
         charge_minute(
             &mut rates.close_wallets,
             &wallet.to_string(),
             self.config.per_wallet_requests_per_min,
             self.config.max_pending_nonces,
+            now,
         )
     }
 
     fn check_wallet_rate(&self, wallet: &str) -> Result<(), PublicWebViewerError> {
-        let minute = self.now() / 60;
+        let now = self.now();
         let mut rates = self.rates.lock().map_err(backend_step("rate limiter"))?;
-        rates.roll(minute);
-        let wallet_count = rates.wallets.get(wallet).copied().unwrap_or(0);
-        if wallet_count >= self.config.per_wallet_requests_per_min {
-            return Err(PublicWebViewerError::TooManyRequests);
-        }
-        if !rates.wallets.contains_key(wallet)
-            && rates.wallets.len() >= self.config.max_pending_nonces
-        {
-            return Err(PublicWebViewerError::TooManyRequests);
-        }
-        rates.wallets.insert(wallet.to_string(), wallet_count + 1);
-        Ok(())
+        rates.roll(now / 60);
+        charge_minute(
+            &mut rates.wallets,
+            &wallet.to_string(),
+            self.config.per_wallet_requests_per_min,
+            self.config.max_pending_nonces,
+            now,
+        )
     }
 
     fn acquire_stream(
@@ -668,7 +665,7 @@ impl ViewerState {
             .per_ip_max_pending_nonces
             .min(self.config.max_pending_nonces);
         if nonces.per_ip.get(&ip).copied().unwrap_or(0) >= per_ip_cap {
-            return Err(PublicWebViewerError::TooManyRequests);
+            return Err(PublicWebViewerError::TooManyRequests(1));
         }
         if nonces.entries.len() >= self.config.max_pending_nonces {
             return Err(PublicWebViewerError::Capacity);
@@ -1098,6 +1095,10 @@ fn attach_security(mut response: Response, origin: Option<&str>) -> Response {
         headers.insert(
             "access-control-allow-headers",
             HeaderValue::from_static("Authorization, Content-Type"),
+        );
+        headers.insert(
+            "access-control-expose-headers",
+            HeaderValue::from_static("Retry-After"),
         );
     }
     response
@@ -1561,7 +1562,7 @@ async fn stream_part_inner(
             let part = custody_part.ok_or(PublicWebViewerError::BadRequest(
                 "custody media part is required",
             ))?;
-            let mut chunk = state
+            let chunk = match state
                 .backend
                 .read_custody_viewer(
                     &claims.wallet,
@@ -1571,11 +1572,26 @@ async fn stream_part_inner(
                     reservation,
                     state.now(),
                 )
-                .await?;
+                .await
+            {
+                Ok(chunk) => chunk,
+                Err(
+                    error @ (PublicWebViewerError::Unauthorized
+                    | PublicWebViewerError::Forbidden
+                    | PublicWebViewerError::AccessEnded),
+                ) => {
+                    // Closed or revoked custody tokens cannot spin free of the
+                    // per-minute IP budget while briefly holding a stream slot.
+                    state.check_ip_rate(ip)?;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
             if let MediaRequest::Media { range, .. } = &request {
-                chunk = slice_staged_chunk(chunk, range.as_ref())?;
+                slice_staged_chunk(chunk, range.as_ref())?
+            } else {
+                chunk
             }
-            chunk
         }
         None => {
             state
@@ -4242,5 +4258,194 @@ pub(in crate::api) mod tests {
             let encoded = format_rfc3339(timestamp);
             assert_eq!(parse_rfc3339(&encoded).unwrap(), timestamp);
         }
+    }
+
+    #[tokio::test]
+    async fn throttled_responses_expose_retry_after_and_revoked_reads_spend_ip_budget() {
+        let now = Arc::new(AtomicU64::new(1_800_000_042)); // 18s until next minute
+        let mut config = enabled_config();
+        config.per_ip_requests_per_min = 3;
+        config.per_wallet_requests_per_min = 10;
+        let (app, state) = app_and_state(config, MockBackend::new(true), Arc::clone(&now));
+        let (_, wallet) = wallet_key(25);
+        let session = state.issue_token(&wallet, None).unwrap();
+
+        let prepare = || {
+            app.clone().oneshot(authed_json_request(
+                "/custody/prepare",
+                &session,
+                json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+        };
+        for _ in 0..3 {
+            assert_eq!(prepare().await.unwrap().status(), StatusCode::OK);
+        }
+        let throttled = prepare().await.unwrap();
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(throttled.headers()["retry-after"], "18");
+        assert_eq!(
+            throttled.headers()["access-control-expose-headers"],
+            "Retry-After"
+        );
+
+        let capacity = PublicWebViewerError::Capacity.response();
+        assert_eq!(capacity.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(capacity.headers()["retry-after"], "1");
+
+        // Closed/revoked custody tokens still spend IP rate budget and hit 429.
+        now.store(1_800_000_060, Ordering::Release);
+        let custody_token = state
+            .issue_custody_token(&CustodyOpenResult {
+                wallet: wallet.clone(),
+                mint_id: CUSTODY_MINT.to_string(),
+                viewer_handle: "00".repeat(32),
+                expires_at: 1_800_001_000,
+                content_kind: "object".to_string(),
+                part_count: 1,
+                content: ViewerContentDescription {
+                    mime_type: "application/pdf".to_string(),
+                    codecs: None,
+                    total_bytes: Some(12),
+                    renditions: Vec::new(),
+                },
+            })
+            .unwrap();
+        for _ in 0..3 {
+            let denied = app
+                .clone()
+                .oneshot(stream_request(
+                    &format!("/object/{CUSTODY_MINT}/0"),
+                    &custody_token,
+                    peer(4),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        }
+        let limited = app
+            .oneshot(stream_request(
+                &format!("/object/{CUSTODY_MINT}/0"),
+                &custody_token,
+                peer(4),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()["retry-after"], "60");
+    }
+
+    /// Exercise the public `/public/viewer/...` wire contract against the
+    /// supplied Runtime and compare every returned part with clear bytes.
+    #[cfg(unix)]
+    pub(in crate::api) async fn read_public_viewer_visit(
+        app: Router,
+        asset: &ViewerChainAsset,
+        expected: &[(CustodyPartRequest, Vec<u8>)],
+    ) {
+        let (key, wallet) = wallet_key(29);
+        let address = peer(1);
+        let send = |mut req: Request<Body>| {
+            *req.uri_mut() = format!("/public/viewer{}", req.uri()).parse().unwrap();
+            req.headers_mut()
+                .insert("host", HeaderValue::from_static("localhost:61180"));
+            app.clone().oneshot(req)
+        };
+        let challenge = send(json_request(
+            "/siwe/challenge",
+            json!({ "wallet": wallet }),
+            ORIGIN_VALUE,
+            address,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(challenge.status(), StatusCode::OK);
+        let challenge: ChallengeResponse = response_json(challenge).await;
+        let verified = send(json_request(
+            "/siwe/verify",
+            json!({
+                "message": challenge.message,
+                "signature": sign(&key, &challenge.message),
+            }),
+            ORIGIN_VALUE,
+            address,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(verified.status(), StatusCode::OK);
+        let session: VerifyResponse = response_json(verified).await;
+        let post = |path: &str, body| {
+            send(authed_json_request(
+                path,
+                &session.token,
+                body,
+                ORIGIN_VALUE,
+                address,
+            ))
+        };
+        let token = u64::from_str_radix(asset.token_id.trim_start_matches("0x"), 16).unwrap();
+        let response = post(
+            "/custody/prepare",
+            json!({
+                "wallet": wallet,
+                "ledger": asset.ledger,
+                "token_id": token.to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "public viewer prepare");
+        let prepared: CustodyPrepareResponse = response_json(response).await;
+        let response = post(
+            "/custody/open",
+            json!({
+                "prepare_id": prepared.prepare_id,
+                "signature": sign(&key, &prepared.signing_message),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "public viewer open");
+        let opened: CustodyOpenResponse = response_json(response).await;
+        let id = &opened.mint_id;
+        assert_eq!(*id, prepared.mint_id);
+        assert_eq!(opened.part_count as usize, expected.len());
+        for (part, clear) in expected {
+            let path = match part {
+                CustodyPartRequest::ObjectChunk { chunk_index } => {
+                    format!("/object/{id}/{chunk_index}")
+                }
+                CustodyPartRequest::MediaInit {
+                    rendition: Some(track),
+                } => format!("/media/{id}?part=init&rendition={track}"),
+                CustodyPartRequest::MediaSegment {
+                    rendition: Some(track),
+                    index,
+                } => format!("/media/{id}?part={index}&rendition={track}"),
+                _ => panic!("fixture uses split audio and video tracks"),
+            };
+            let response = send(stream_request(&path, &opened.token, address, None))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let bytes = to_bytes(response.into_body(), clear.len()).await.unwrap();
+            assert_eq!(bytes.as_ref(), clear.as_slice(), "{part:?}");
+        }
+        let close = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/custody/close")
+                .header(ORIGIN, ORIGIN_VALUE)
+                .header(AUTHORIZATION, format!("Bearer {}", opened.token))
+                .extension(ConnectInfo(address))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(close.status(), StatusCode::NO_CONTENT);
     }
 }

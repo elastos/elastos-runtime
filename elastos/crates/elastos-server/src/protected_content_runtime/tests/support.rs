@@ -2478,7 +2478,13 @@ pub(super) fn chain_evidence_for_request_at(
             operation.statement().evidence_request(),
         ),
     };
-    let evidence_issued_at = evidence_now.saturating_sub(1);
+    // A pool can prepare and release in the same second. Its evidence window
+    // starts at or after the release, even when the clock has yet to tick.
+    let evidence_issued_at = evidence_now.saturating_sub(1).max(
+        authenticated
+            .as_v2()
+            .map_or(0, |operation| operation.statement().issued_at()),
+    );
     let evidence = RightsEvaluationEvidenceV1::new(
         authenticated.operation_hash(),
         authenticated.release_request_hash(),
@@ -5091,7 +5097,9 @@ impl ProviderCarrierInvoker for LoopbackCustodyCarrierInvoker {
     }
 }
 
-pub(super) struct AllowingProcessChainEvidenceProvider;
+pub(super) struct AllowingProcessChainEvidenceProvider {
+    node: NodePublicKey,
+}
 
 #[async_trait::async_trait]
 impl Provider for AllowingProcessChainEvidenceProvider {
@@ -5141,19 +5149,12 @@ impl Provider for AllowingProcessChainEvidenceProvider {
             })?;
         let signed_bytes = hex::decode(signed_hex.strip_prefix("0x").unwrap_or(signed_hex))
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
-        let operation = SignedRuntimeReleaseOperationV1::from_canonical_bytes(&signed_bytes)
+        let operation =
+            elastos_protected_content_contracts::RuntimeReleaseOperationAnyV1::from_canonical_bytes(
+                &signed_bytes,
+            )
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
-        let selected = operation
-            .statement()
-            .custody_epoch()
-            .statement()
-            .nodes()
-            .first()
-            .ok_or_else(|| {
-                ProviderError::Provider("signed release operation has no custody nodes".to_string())
-            })?
-            .node_public_key();
-        let expected = RightsProviderRequestV1::new_evaluate(selected, &operation)
+        let expected = RightsProviderRequestV1::new_evaluate_any(self.node, &operation)
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
         let evidence_now = crate::auth::now_ts();
         Ok(ok_provider_response(chain_evidence_for_request_at(
@@ -5590,6 +5591,86 @@ pub(crate) struct RuntimeCustodyProcessProviderFixture {
     pub(super) composition: RuntimeCustodyCompositionConfigFile,
 }
 
+/// Route a separate reader through each fixture node's Carrier receiver.
+/// The reader gets the descriptor routes and keeps its own provider registry.
+#[cfg(unix)]
+pub(crate) async fn connect_viewer_test_pool(
+    fixture: &RuntimeCustodyProcessProviderFixture,
+    descriptor: &elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+    buyer: &Arc<ProviderRegistry>,
+    content: Arc<dyn Provider>,
+) {
+    use crate::custody_pool_resolver::tests::DescriptorDispatchCarrier;
+
+    struct ViewerPoolCarrier(BTreeMap<String, DescriptorDispatchCarrier>);
+
+    #[async_trait::async_trait]
+    impl ProviderCarrierInvoker for ViewerPoolCarrier {
+        async fn invoke_carrier_provider(
+            &self,
+            route: &ProviderCarrierRoute,
+            invocation: &ProviderInvocation,
+            request: Value,
+        ) -> Result<Value, ProviderError> {
+            let ProviderCarrierRoute::PeerDid { peer_did, .. } = route else {
+                return Err(ProviderError::Provider("expected a pool peer DID".into()));
+            };
+            self.0
+                .get(peer_did)
+                .ok_or_else(|| ProviderError::Unavailable("unknown fixture node".into()))?
+                .invoke_carrier_provider(route, invocation, request)
+                .await
+        }
+    }
+
+    let verified = descriptor.verify(crate::auth::now_ts()).unwrap();
+    let [issuer] = verified.mint_policy().admitted_minters.as_slice() else {
+        panic!("fixture pool needs exactly one creator");
+    };
+    let source = iroh::SecretKey::from_bytes(&[0x79; 32]).public();
+    let mut routes = BTreeMap::new();
+    for (index, (node, registry)) in fixture.nodes.iter().enumerate() {
+        let member = verified
+            .member(*node)
+            .expect("fixture node belongs to pool");
+        let data_dir = fixture._nodes_temp.path().join(format!("viewer-{index}"));
+        owner_only_dir(&data_dir);
+        fs::write(data_dir.join("config.toml"), "protected_content = true\n").unwrap();
+        if !registry
+            .sub_provider_schemes()
+            .await
+            .iter()
+            .any(|id| id == "content")
+        {
+            registry
+                .register_sub_provider("content", content.clone())
+                .await
+                .unwrap();
+        }
+        if !registry
+            .has_ready_runtime_provider_target(PROTECTED_CONTENT_DECRYPT_PROVIDER_ID)
+            .await
+        {
+            register_test_decrypt_provider(registry, *issuer).await;
+        }
+        crate::custody_pool_service::register_viewer_test_server(
+            registry, &data_dir, descriptor, *node,
+        )
+        .await;
+        let target = DescriptorDispatchCarrier {
+            remote: registry.clone(),
+            remote_home: data_dir,
+            source,
+        };
+        assert!(routes
+            .insert(member.route().peer_did().to_owned(), target)
+            .is_none());
+    }
+    buyer
+        .set_carrier_invoker(Arc::new(ViewerPoolCarrier(routes)))
+        .await;
+}
+
 #[cfg(unix)]
 pub(crate) fn process_fixture_pool_descriptor_for_test(
     fixture: &RuntimeCustodyProcessProviderFixture,
@@ -5743,7 +5824,9 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
             .registry
             .register_sub_provider(
                 CHAIN_PROVIDER_ID,
-                Arc::new(AllowingProcessChainEvidenceProvider),
+                Arc::new(AllowingProcessChainEvidenceProvider {
+                    node: fixture.provisioned.node_public_key,
+                }),
             )
             .await
             .unwrap();

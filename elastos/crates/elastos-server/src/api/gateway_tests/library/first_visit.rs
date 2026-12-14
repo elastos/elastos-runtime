@@ -1,0 +1,170 @@
+//! Public web viewer E2E proof through disposable custody and decrypt
+//! processes after the creator Home goes offline.
+
+use super::*;
+use crate::api::gateway::gateway_public_web_viewer_backend::GatewayPublicWebViewerBackend;
+use crate::api::gateway_public_web_viewer::{
+    tests::read_public_viewer_visit, CustodyPartRequest, PublicWebViewerConfig, ViewerChainAsset,
+};
+use crate::protected_content_runtime::tests::{
+    connect_viewer_test_pool, runtime_custody_gateway_media_parts_for_test,
+};
+
+fn assert_no_buyer_purchase_records(buyer: &AdoptionBuyer) {
+    let root = buyer.runtime.path().join("protected-content");
+    for directory in ["runtime-purchases", "market-purchases"] {
+        assert!(
+            !root.join(directory).try_exists().unwrap(),
+            "public viewer gateway wrote {directory}"
+        );
+    }
+}
+
+fn gateway_state_for_buyer(buyer: &AdoptionBuyer) -> GatewayState {
+    GatewayState {
+        provider_registry: Some(buyer.registry.clone()),
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+        cache_dir: buyer.runtime.path().to_path_buf(),
+        data_dir: buyer.runtime.path().to_path_buf(),
+    }
+}
+
+#[tokio::test]
+async fn public_viewer_reads_every_part_through_disposable_pool_nodes() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let pdf = b"%PDF-1.4\nfirst visit\n%%EOF\n".as_slice();
+    for (name, source) in [("paid.pdf", pdf), ("paid.mp4", b"media".as_slice())] {
+        reset_mock_chain_raw_requests();
+        reset_mock_protected_content_chain_mode();
+        reset_mock_protected_content_purchase_fixture();
+        set_mock_protected_content_purchase_native();
+
+        let asset = publish_two_runtime_market_file(name, source).await;
+        let owner_id = elastos_protected_content_contracts::Digest32::new(
+            hex::decode(&asset.package.mint_id)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        let record = crate::protected_content_runtime::load_runtime_custody_listing(
+            asset._runtime_a.path(),
+            owner_id,
+        )
+        .unwrap()
+        .unwrap();
+        let crate::protected_content_runtime::RuntimeCustodyListingOrigin::LocalCreator {
+            listing_uri,
+            ..
+        } = record.origin
+        else {
+            panic!("fixture must publish a local creator listing");
+        };
+
+        let buyer = adoption_buyer_on(&asset, BuyerPool::None).await;
+        let creator = elastos_identity::load_existing_did(asset._runtime_a.path())
+            .unwrap()
+            .0;
+        let (descriptor, _) = keep_market_pool_with_minter(
+            &asset,
+            &buyer,
+            crate::auth::now_ts(),
+            creator.verifying_key(),
+        )
+        .await;
+
+        // Import the verified listing onto the independent gateway Home
+        // (2.1.0 Add listing flow, without buying or saving purchase records).
+        let lookup = buyer
+            .app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri("/api/apps/marketplace/listing")
+                    .header("x-elastos-home-token", &buyer.market_token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({"start":{"token_uri":listing_uri}})).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lookup.status(), StatusCode::OK);
+        let (status, imported) = post_library(
+            buyer.app.clone(),
+            &buyer.market_token,
+            "import_runtime_custody",
+            json!({"listing_uri": listing_uri}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{imported}");
+        assert_eq!(imported["status"], "ok", "{imported}");
+        assert_no_buyer_purchase_records(&buyer);
+
+        connect_viewer_test_pool(
+            &asset.process_fixture,
+            &descriptor,
+            &buyer.registry,
+            buyer.content.clone(),
+        )
+        .await;
+        let item = ViewerChainAsset {
+            ledger: asset.package.ledger.clone(),
+            token_id: asset.package.token_id.clone(),
+            metadata_uri: None,
+        };
+        let parts = if name.ends_with(".pdf") {
+            vec![(
+                CustodyPartRequest::ObjectChunk { chunk_index: 0 },
+                source.to_vec(),
+            )]
+        } else {
+            runtime_custody_gateway_media_parts_for_test()
+                .into_iter()
+                .map(|(track, index, bytes)| {
+                    let rendition = Some(track);
+                    let part = match index {
+                        None => CustodyPartRequest::MediaInit { rendition },
+                        Some(index) => CustodyPartRequest::MediaSegment { rendition, index },
+                    };
+                    (part, bytes)
+                })
+                .collect()
+        };
+
+        // Take the creator Home offline before the public viewer opens the item.
+        drop(creator);
+        drop(asset.registry_a);
+        asset._runtime_a.close().unwrap();
+
+        // Recreate the stateless public viewer across two independent visits.
+        for _ in 0..2 {
+            let backend = GatewayPublicWebViewerBackend::new(
+                buyer.runtime.path().to_path_buf(),
+                Some(buyer.registry.clone()),
+            );
+            let config = PublicWebViewerConfig {
+                enabled: true,
+                allowed_web_origins: vec!["https://base.ela.city".into()],
+                ..Default::default()
+            };
+            let viewer =
+                crate::api::gateway_public_web_viewer::router(config, std::sync::Arc::new(backend))
+                    .unwrap();
+            let app = crate::api::gateway::gateway_router_with_public_viewer(
+                gateway_state_for_buyer(&buyer),
+                "http://localhost:61180".to_owned(),
+                viewer,
+            );
+            read_public_viewer_visit(app, &item, &parts).await;
+            assert_no_buyer_purchase_records(&buyer);
+        }
+    }
+}

@@ -58,13 +58,23 @@ calls return `401` until the wallet completes the prepare/open chain and uses
 the custody bearer from `POST /custody/open`.
 
 The gateway applies wallet, IP, request-rate, concurrent-stream, and
-temporary-staging limits on every path above, in separate budgets:
+temporary-staging limits across these paths in separate budgets:
 
 - Sign-in (`/siwe/challenge`, `/siwe/verify`) has its own per-IP budget. A
   wallet's budget is charged only after its signature is checked, so sign-in
   traffic cannot spend a wallet's playback budget.
-- Prepare, open and reads share the playback budgets (per IP, per wallet, and
-  concurrent streams).
+- Prepare and open share the playback control budgets (per IP, per wallet, and
+  concurrent streams) and emit `Retry-After` (exposed via
+  `Access-Control-Expose-Headers: Retry-After`) on `429` refusals.
+- Authorized custody reads (`/media/<mint_id>`, `/object/<mint_id>/<chunk_index>`)
+  are not charged against the per-minute request counters; they are bounded by
+  concurrent-stream caps (`4` per wallet, `8` per IP, `64` global), `4 MiB` /
+  `64 MiB` temporary staging limits, `300s` on-chain rights re-checks, and
+  each custody pool node's session byte cap. (Closed or revoked custody tokens
+  spend the IP per-minute budget.)
+- Unsigned `POST /custody/prepare` handles expire on the gateway after `120s`
+  (or earlier if the Wallet request expires sooner) so abandoned prepares free
+  their pending slots rapidly during launch bursts.
 - `POST /custody/close` has its own small per-IP and per-wallet allowance and
   takes no stream slot, so a session can always be released while playback
   limits are saturated.
@@ -133,7 +143,10 @@ interface and restrict it with the host firewall.
 
 1. Prepare a dedicated gateway Home. Give it a stable data path and a receipt
    that binds the installed Runtime and component hashes. Keep custody shares
-   on the private holder Homes.
+   on the private holder Homes. For high-concurrency launch pools, operators
+   can set node-local `ELASTOS_CUSTODY_RELEASES_PER_ENDPOINT_PER_MINUTE`
+   (default `30`, clamped `30..=600`, e.g. `240` for busy launch gateways) on
+   holder nodes without modifying pool descriptors or provisioning records.
 2. Configure the viewer with `enabled = true`, the exact
    `https://base.ela.city` origin, SIWE domain `base.ela.city`, Base chain ID
    `8453`, short nonce and session TTLs, and limits sized for the node. Keep

@@ -63,7 +63,14 @@ use parts::{
 };
 
 const MAX_PUBLIC_VIEWER_SESSIONS: usize = 4096;
+/// Gateway-local bound on how long an unsigned prepared handle holds a slot
+/// before purging (Launch burst protection; Wallet signing request is unchanged).
+const UNSIGNED_PREPARE_TIMEOUT_SECS: u64 = 120;
 const CHAIN_ACCESS_OP: &str = "resolve_protected_content_purchase_access";
+
+fn effective_pending_prepare_expires_at(wallet_request_expires_at: u64, now: u64) -> u64 {
+    wallet_request_expires_at.min(now.saturating_add(UNSIGNED_PREPARE_TIMEOUT_SECS))
+}
 
 pub(crate) struct GatewayPublicWebViewerBackend {
     data_dir: PathBuf,
@@ -473,9 +480,10 @@ impl GatewayPublicWebViewerBackend {
                 return Err(backend_failure("rights signing message", &error));
             }
         };
-        // A prepare lapses with its Wallet request: past it, the signature
-        // can no longer be used to open.
-        let expires_at = wallet_request.expires_at;
+        // A prepare lapses with its Wallet request or after the gateway's
+        // unsigned-prepare timeout, whichever comes first, freeing unconsumed
+        // pending slots quickly during launch bursts.
+        let expires_at = effective_pending_prepare_expires_at(wallet_request.expires_at, now);
         let pending = PendingCustodyOpen {
             wallet: wallet.to_string(),
             mint_id,
@@ -2055,5 +2063,46 @@ mod tests {
         assert!(inserted.is_ok());
         assert_eq!(expired.len(), 2);
         assert_eq!(store.entries.len(), 1);
+    }
+
+    #[test]
+    fn unsigned_prepare_timeout_clamps_long_wallet_window_and_frees_slot() {
+        let now = 1_800_000_000;
+        let clamped = effective_pending_prepare_expires_at(now + 300, now);
+        assert_eq!(clamped, now + UNSIGNED_PREPARE_TIMEOUT_SECS);
+        assert_eq!(
+            effective_pending_prepare_expires_at(now + 60, now),
+            now + 60
+        );
+
+        let limits = PendingLimits {
+            total: 1,
+            per_wallet: 1,
+        };
+        let mut store = PendingStore::default();
+        assert!(store
+            .insert("p1".into(), fake(WALLET, clamped, 1), limits, now)
+            .0
+            .is_ok());
+        // Still blocked 1 second before the unsigned prepare timeout.
+        assert!(store
+            .insert(
+                "p2".into(),
+                fake(OTHER_WALLET, clamped + 100, 2),
+                limits,
+                now + UNSIGNED_PREPARE_TIMEOUT_SECS - 1
+            )
+            .0
+            .is_err());
+        // At 120s the unsigned prepare expires, yields its handle for close,
+        // and admits the newcomer cleanly.
+        let (inserted, expired) = store.insert(
+            "p2".into(),
+            fake(OTHER_WALLET, clamped + 100, 2),
+            limits,
+            now + UNSIGNED_PREPARE_TIMEOUT_SECS,
+        );
+        assert!(inserted.is_ok());
+        assert_eq!(expired, vec![[1; 32]]);
     }
 }

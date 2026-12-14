@@ -143,3 +143,27 @@ fn provider_root_cap_equals_max_pools() {
         .unwrap();
     assert_eq!(cap, CUSTODY_NODE_SETTINGS.max_pools);
 }
+
+#[test]
+fn endpoint_limit_override_parses_clamps_and_applies_to_limiter() {
+    assert_eq!(parse_releases_per_endpoint_per_minute(None), 30);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("   ")), 30);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("abc")), 30);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("-5")), 30);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("5")), 30);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("240")), 240);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("9999")), 600);
+
+    let custom = CustodyNodeSettingsV1 {
+        releases_per_endpoint_per_minute: parse_releases_per_endpoint_per_minute(Some("45")),
+        ..CUSTODY_NODE_SETTINGS
+    };
+    let limiter = CustodyReleaseLimiter::new(custom);
+    for _ in 0..45 {
+        limiter.admit_endpoint("did:key:busy-gateway", NOW).unwrap();
+    }
+    assert_eq!(
+        limiter.admit_endpoint("did:key:busy-gateway", NOW + 59),
+        Err(RateLimited)
+    );
+}

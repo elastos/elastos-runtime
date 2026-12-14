@@ -318,7 +318,9 @@ impl InactiveCustodyProvider {
         Self {
             bridge,
             registry,
-            limiter: CustodyReleaseLimiter::new(CUSTODY_NODE_SETTINGS),
+            limiter: CustodyReleaseLimiter::new(
+                crate::custody_release_limits::custody_node_settings_from_env(),
+            ),
             host_trusted,
             data_dir,
         }
