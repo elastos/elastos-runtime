@@ -1586,6 +1586,7 @@ async fn check_pool_mint_availability(fixture: PoolMintFixture) {
         )
         .unwrap();
         let path = super::super::runtime_pool_mint_path(home.path(), draft.mint_id());
+        let registry = Arc::new(ProviderRegistry::new());
         let request_id = digest(91);
         let attempt_path = super::super::runtime_pool_mint_attempt_path(home.path(), request_id);
         let attempt_schema = if resume_v1 {
@@ -1652,6 +1653,7 @@ async fn check_pool_mint_availability(fixture: PoolMintFixture) {
                     .unwrap();
                 assert!(PreparedPoolMint::prepare(
                     home.path(),
+                    &registry,
                     &draft,
                     Some(&descriptor),
                     &policy,
@@ -1671,6 +1673,7 @@ async fn check_pool_mint_availability(fixture: PoolMintFixture) {
         let prepare = || {
             PreparedPoolMint::prepare(
                 home.path(),
+                &registry,
                 &draft,
                 Some(&descriptor),
                 &policy,
@@ -1687,6 +1690,7 @@ async fn check_pool_mint_availability(fixture: PoolMintFixture) {
         let other_key = elastos_identity::derive_did(&[99; 32]).0;
         assert!(PreparedPoolMint::prepare(
             home.path(),
+            &registry,
             &draft,
             Some(&descriptor),
             &policy,
@@ -1701,7 +1705,6 @@ async fn check_pool_mint_availability(fixture: PoolMintFixture) {
                 ..ContentAvailabilityTestConfig::accepted()
             },
         );
-        let registry = ProviderRegistry::new();
         registry
             .register_sub_provider("content", provider.clone())
             .await

@@ -396,6 +396,74 @@ pub(super) fn drop_member_copies_for_cid(data_dir: &Path, cid: &str) -> anyhow::
     })
 }
 
+/// A confirmed listing can promote an existing local charge. After prelisting
+/// GC, a fresh admission needs current WCI membership and the exact local pin.
+pub(crate) async fn local_mint_copy_awaits_listing(
+    registry: &ProviderRegistry,
+    data_dir: &Path,
+    share: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
+    content_cid: &str,
+    listing_cid: &str,
+) -> anyhow::Result<bool> {
+    let Some(owner) = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
+    else {
+        return Ok(false);
+    };
+    let Some(pool) =
+        super::minter_copy_pool(data_dir, &owner, share.key_envelope().custody_pool(), share)
+    else {
+        return Ok(false);
+    };
+    let rows = read_member_copies_snapshot(data_dir)?;
+    let bound = |row: &&MemberCopyV1| {
+        row.owner_did == owner && row.pool_fingerprint == pool && row.bytes > 0
+    };
+    if let Some(content) = rows.iter().filter(bound).find(|row| row.cid == content_cid) {
+        return Ok(content.prelisting
+            || !rows
+                .iter()
+                .filter(bound)
+                .any(|row| row.cid == listing_cid && !row.prelisting));
+    }
+    let default = crate::protected_content_config::configured_or_default_custody_pool_address()
+        .and_then(|address| crate::custody_pool_descriptor::parse_pool_address(&address).ok());
+    if share.origin().is_none()
+        || default.as_ref().map(|address| address.pool()) != Some(share.pool())
+    {
+        return Ok(false);
+    }
+    let now = crate::auth::now_ts();
+    let trusted = crate::custody_pool_descriptor::trusted_pool_root(data_dir, share.pool())?
+        .ok_or_else(|| anyhow::anyhow!("local listing has no trusted custody root"))?;
+    let signed = trusted
+        .kept
+        .ok_or_else(|| anyhow::anyhow!("local listing has no current custody descriptor"))?;
+    let descriptor = signed.verify(now)?;
+    descriptor.admits_new_release()?;
+    let epoch = descriptor.epoch_for_provisioning(share.key_envelope(), now)?;
+    let root = crate::protected_content_runtime::custody_root_dir(data_dir, &trusted.root_path);
+    let node = custody_provider::load_node_public_key(&root)
+        .map_err(|_| anyhow::anyhow!("local custody node is unavailable"))?;
+    anyhow::ensure!(
+        crate::host_trust::host_trusted(data_dir)
+            && epoch
+                .signed_epoch()
+                .statement()
+                .nodes()
+                .iter()
+                .any(|member| member.node_public_key() == node)
+            && descriptor
+                .member(node)
+                .is_some_and(|member| member.roles().hold && member.route().peer_did() == owner),
+        "current pool does not authorize the local listing copy"
+    );
+    anyhow::ensure!(
+        crate::carrier::local_cid_pinned(registry, content_cid).await == Some(true),
+        "local custody content pin is unavailable"
+    );
+    Ok(true)
+}
+
 /// Returns `true` when `copy` is an unpromoted prelisting copy whose sidecar TTL elapsed by `now`.
 pub(crate) fn is_expired_prelisting_copy(
     copy: &MemberCopyV1,
@@ -449,8 +517,12 @@ pub(crate) fn prelisting_minter_quota_exceeded_for_dir(
     new_bytes: u64,
     now: u64,
 ) -> bool {
-    let Ok((copies, expiries)) = read_member_copy_state_snapshot(data_dir) else {
-        return false;
+    let (copies, expiries) = match read_member_copy_state_snapshot(data_dir) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::warn!(%error, "prelisting copy quota could not be verified");
+            return true;
+        }
     };
     prelisting_minter_quota_exceeded(
         &copies,
@@ -463,14 +535,17 @@ pub(crate) fn prelisting_minter_quota_exceeded_for_dir(
     )
 }
 
-/// Returns `true` if `data_dir` currently holds at least one expired `prelisting` entry.
-pub(crate) fn has_expired_prelisting_copies(data_dir: &Path, now: u64) -> bool {
-    let Ok((copies, expiries)) = read_member_copy_state_snapshot(data_dir) else {
-        return false;
-    };
-    copies
-        .iter()
-        .any(|copy| is_expired_prelisting_copy(copy, &expiries, now))
+/// A legacy prelisting row with no deadline needs its first grace period.
+fn has_due_or_missing_deadline(
+    copies: &[MemberCopyV1],
+    expiries: &PrelistingExpiries,
+    now: u64,
+) -> bool {
+    copies.iter().any(|copy| {
+        copy.prelisting
+            && expiry_for(expiries, &copy.pool_fingerprint, &copy.cid)
+                .is_none_or(|expires_at| expires_at <= now)
+    })
 }
 
 /// Synchronously reclaims expired prelisting copies before admitting or committing
@@ -481,7 +556,10 @@ pub(crate) async fn reclaim_expired_prelisting_copies_if_needed(
     registry: &ProviderRegistry,
     now: u64,
 ) -> usize {
-    if !has_expired_prelisting_copies(data_dir, now) {
+    let Ok((copies, expiries)) = read_member_copy_state_snapshot(data_dir) else {
+        return 0;
+    };
+    if !has_due_or_missing_deadline(&copies, &expiries, now) {
         return 0;
     }
     sweep_expired_prelisting_copies(data_dir, registry, now).await
@@ -517,12 +595,6 @@ pub(crate) async fn sweep_expired_prelisting_copies(
     let Ok((snapshot, expiries)) = read_member_copy_state_snapshot(data_dir) else {
         return 0;
     };
-    let needs_backfill = snapshot.iter().any(|copy| {
-        copy.prelisting && expiry_for(&expiries, &copy.pool_fingerprint, &copy.cid).is_none()
-    });
-    let has_expired = snapshot
-        .iter()
-        .any(|copy| is_expired_prelisting_copy(copy, &expiries, now));
     let has_stale_expiry = expiries.iter().any(|(pool, cids)| {
         cids.keys().any(|cid| {
             !snapshot
@@ -530,7 +602,7 @@ pub(crate) async fn sweep_expired_prelisting_copies(
                 .any(|copy| copy.prelisting && copy.pool_fingerprint == *pool && copy.cid == *cid)
         })
     });
-    if !needs_backfill && !has_expired && !has_stale_expiry {
+    if !has_due_or_missing_deadline(&snapshot, &expiries, now) && !has_stale_expiry {
         return 0;
     }
 
@@ -822,6 +894,90 @@ mod tests {
     }
 
     #[test]
+    fn quota_admits_first_use_and_refuses_unreadable_accounting() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let owner = "did:elastos:m1";
+        let pool = "sha256:p1";
+        let check = || prelisting_minter_quota_exceeded_for_dir(home, owner, pool, "bafynew", 1, 1);
+        assert!(!check());
+        record_member_copy(home, copy("bafyold", owner, pool, 1, true)).unwrap();
+        for path in [member_copies_path(home), prelisting_expiries_path(home)] {
+            let original = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"{").unwrap();
+            assert!(check());
+            std::fs::write(&path, original).unwrap();
+            assert!(!check());
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_admission_backfills_missing_deadlines_once_and_retains_listed_copies() {
+        let now = 1_700_000_000;
+        let pool = "sha256:p1";
+        for partial_sidecar in [false, true] {
+            let dir = tempdir().unwrap();
+            let home = dir.path();
+            for (cid, prelisting) in [("bafyold", true), ("bafylisted", false)] {
+                record_member_copy(home, copy(cid, "did:elastos:m1", pool, 100, prelisting))
+                    .unwrap();
+            }
+            let grace_end = now + PRELISTING_ORPHAN_TTL_SECS;
+            if partial_sidecar {
+                record_member_copy(home, copy("bafylive", "did:elastos:m1", pool, 100, true))
+                    .unwrap();
+                update_member_copy_state(home, |_, expiries| {
+                    remove_expiry_entry(expiries, pool, "bafyold");
+                    expiries
+                        .get_mut(pool)
+                        .unwrap()
+                        .insert("bafylive".to_string(), grace_end + 1);
+                    Ok(())
+                })
+                .unwrap();
+            } else {
+                std::fs::remove_file(prelisting_expiries_path(home)).unwrap();
+            }
+            let ipfs = Arc::new(MockIpfsProvider::with_pins(&[
+                "bafyold",
+                "bafylisted",
+                "bafylive",
+            ]));
+            let registry = ProviderRegistry::new();
+            registry
+                .register_sub_provider("ipfs", ipfs.clone())
+                .await
+                .unwrap();
+            for at in [now, grace_end - 1] {
+                assert_eq!(
+                    reclaim_expired_prelisting_copies_if_needed(home, &registry, at).await,
+                    0
+                );
+                let deadlines = load_prelisting_expiries(home).unwrap();
+                assert_eq!(expiry_for(&deadlines, pool, "bafyold"), Some(grace_end));
+                assert_eq!(expiry_for(&deadlines, pool, "bafylisted"), None);
+                if partial_sidecar {
+                    assert_eq!(
+                        expiry_for(&deadlines, pool, "bafylive"),
+                        Some(grace_end + 1)
+                    );
+                }
+                assert!(ipfs.unpin_calls.lock().unwrap().is_empty());
+            }
+            assert_eq!(
+                reclaim_expired_prelisting_copies_if_needed(home, &registry, grace_end).await,
+                1
+            );
+            assert_eq!(
+                ipfs.unpin_calls.lock().unwrap().as_slice(),
+                &["bafyold".to_owned()]
+            );
+            assert!(member_copy(home, "bafyold").unwrap().is_none());
+            assert!(member_copy(home, "bafylisted").unwrap().is_some());
+        }
+    }
+
+    #[test]
     fn listing_promotion_clears_prelisting_and_expiry() {
         let dir = tempdir().unwrap();
         record_member_copy(
@@ -999,7 +1155,8 @@ mod tests {
             "bafyretried",
             now.saturating_sub(10),
         );
-        assert!(has_expired_prelisting_copies(dir.path(), now));
+        let (copies, expiries) = read_member_copy_state_snapshot(dir.path()).unwrap();
+        assert!(has_due_or_missing_deadline(&copies, &expiries, now));
 
         // Re-acknowledging the same prelisting copy refreshes its sidecar TTL.
         assert!(!record_member_copy(
@@ -1013,7 +1170,7 @@ mod tests {
             deadline >= now.saturating_add(PRELISTING_ORPHAN_TTL_SECS),
             "retry must refresh expired deadline rather than keeping elapsed TTL: {deadline} vs {now}"
         );
-        assert!(!has_expired_prelisting_copies(dir.path(), now));
+        assert!(!has_due_or_missing_deadline(&copies, &refreshed, now));
 
         let mock_ipfs = Arc::new(MockIpfsProvider::with_pins(&["bafyretried"]));
         let registry = Arc::new(ProviderRegistry::new());

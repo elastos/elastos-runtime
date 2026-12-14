@@ -292,7 +292,13 @@ impl RemoteObjectSealService {
             staging
                 .deliver_shares(&operation_data, &operation_registry, object)
                 .await
-                .map_err(|_| "publication_unavailable")?;
+                .map_err(|error| {
+                    if error.is::<super::RemoteSealShareReceiptsPending>() {
+                        super::SEAL_SHARE_RECEIPTS_PENDING
+                    } else {
+                        "publication_unavailable"
+                    }
+                })?;
             staging
                 .complete(&operation_data, &operation_registry, object)
                 .await

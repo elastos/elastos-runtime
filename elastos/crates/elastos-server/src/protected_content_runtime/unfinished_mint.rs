@@ -198,7 +198,10 @@ pub(crate) fn classify_runtime_custody_unfinished_mint(
         // the object; nothing of it can be continued.
         Some(RuntimeCustodyTerminalKind::AbortedPartialProvision) => return None,
         None => return Some(Stage::EscrowIncomplete),
-        Some(RuntimeCustodyTerminalKind::CustodyProvisioned) => {}
+        Some(
+            RuntimeCustodyTerminalKind::CustodyProvisioned
+            | RuntimeCustodyTerminalKind::QuorumProvisioned,
+        ) => {}
     }
     if mint.content_availability().is_none() {
         return Some(Stage::PublishIncomplete);
@@ -562,6 +565,7 @@ pub(crate) fn archive_runtime_custody_attempt(
     if let Some(mint) = mint {
         super::clear_creator_finality_watch(data_dir, mint.draft().mint_id())?;
     }
+    super::mint_staging::remove_retained_mint_staging(data_dir, attempt.request_id());
     super::pending_terms::clear(data_dir, principal_id, object_uri, source_storage);
     tracing::debug!(
         mint_id = ?mint.map(|mint| hex::encode(mint.draft().mint_id().as_bytes())),
@@ -619,6 +623,14 @@ pub(crate) enum RuntimeCustodyAttemptConflictReason {
     DispatchUncertain,
     /// The same local mint can continue when its custody Homes are ready.
     CustodySaved,
+    /// The remote sealer still needs verified receipts from its full committee.
+    RemoteSealSharesPending,
+    /// A reachable holder signed an admission using an older copy protocol.
+    HolderUpdateRequired,
+    /// The journal is intact but its saved encrypted output is missing.
+    CustodyStagingUnavailable,
+    /// The original custody term ended before this mint could finish.
+    CustodyTermEnded,
     /// The attempt's Wallet approval is still open, or could not be confirmed
     /// closed: setting it aside could leave it free to mint later.
     ApprovalOpen,
@@ -712,6 +724,8 @@ impl RuntimeCustodyAttemptConflict {
         matches!(
             self.reason,
             RuntimeCustodyAttemptConflictReason::CustodySaved
+                | RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending
+                | RuntimeCustodyAttemptConflictReason::HolderUpdateRequired
                 | RuntimeCustodyAttemptConflictReason::ApprovalOpen
                 | RuntimeCustodyAttemptConflictReason::ApprovalInConnector
         )
@@ -725,6 +739,7 @@ impl RuntimeCustodyAttemptConflict {
             RuntimeCustodyAttemptConflictReason::SourceChanged
                 | RuntimeCustodyAttemptConflictReason::AuthorityChanged
                 | RuntimeCustodyAttemptConflictReason::DispatchUncertain
+                | RuntimeCustodyAttemptConflictReason::CustodyTermEnded
                 | RuntimeCustodyAttemptConflictReason::TransactionReverted
                 | RuntimeCustodyAttemptConflictReason::TransactionCannotLand
         )
@@ -747,6 +762,10 @@ impl RuntimeCustodyAttemptConflict {
                 RuntimeCustodyAttemptConflictReason::AuthorityChanged => "authority_changed",
                 RuntimeCustodyAttemptConflictReason::DispatchUncertain => "dispatch_uncertain",
                 RuntimeCustodyAttemptConflictReason::CustodySaved => "custody_saved",
+                RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending => "remote_seal_shares_pending",
+                RuntimeCustodyAttemptConflictReason::HolderUpdateRequired => "custody_holder_update_required",
+                RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable => "custody_staging_unavailable",
+                RuntimeCustodyAttemptConflictReason::CustodyTermEnded => "custody_term_ended",
                 RuntimeCustodyAttemptConflictReason::ApprovalOpen => "approval_open",
                 RuntimeCustodyAttemptConflictReason::ApprovalInConnector => "approval_in_connector",
                 RuntimeCustodyAttemptConflictReason::ListingUnreadable => "listing_unreadable",
@@ -812,9 +831,6 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             RuntimeCustodyAttemptConflictReason::ApprovalInConnector => {
                 "The earlier approval for this file went to an external wallet. Runtime cannot tell whether it was signed there, so that attempt is kept. Resume it to finish."
             }
-            RuntimeCustodyAttemptConflictReason::CustodySaved => {
-                "This attempt is saved. Choose Resume to continue when your custody Homes are ready."
-            }
             RuntimeCustodyAttemptConflictReason::TransactionReverted => {
                 "The chain finalized the failed transaction. Start over to mint this file again."
             }
@@ -823,6 +839,21 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             }
             RuntimeCustodyAttemptConflictReason::ListingUnreadable => {
                 "This file's listing could not be read, so its earlier attempt is kept as it is"
+            }
+            RuntimeCustodyAttemptConflictReason::HolderUpdateRequired => {
+                "This attempt is saved. Ask the pool operator to update the custody Home software for share handoff. Then choose Resume."
+            }
+            RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending => {
+                "Remote sealing requires a key share receipt from every custody Home in this pool before Wallet approval. Ask the pool operator to check the missing confirmations, then choose Resume."
+            }
+            RuntimeCustodyAttemptConflictReason::CustodySaved => {
+                "This attempt is saved. Choose Resume to continue when your custody Homes are ready."
+            }
+            RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable => {
+                "This attempt is saved. Its encrypted files are unavailable on this Home. Restore the files before you choose Resume."
+            }
+            RuntimeCustodyAttemptConflictReason::CustodyTermEnded => {
+                "The custody term for this attempt ended. Choose Start over to mint this file with a current pool."
             }
         })
     }

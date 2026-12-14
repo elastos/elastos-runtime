@@ -102,8 +102,8 @@ use elastos_protected_content_runtime::{
     close_viewer_session_with_result, open_viewer_session, prepare_recipient,
     read_viewer_media_part, read_viewer_object_chunk, resolve_runtime_mint_selected_nodes,
     ExclusiveFileLock, PersistedRuntimeMint, PersistedRuntimeReleaseOperation,
-    RuntimeContentAvailabilityRequirement, RuntimeContentIdentityV1, RuntimeCustodyTerminalKind,
-    RuntimeDecryptProvider, RuntimeMediaPreparationRecord, RuntimeMediaPreparationState,
+    RuntimeContentAvailabilityRequirement, RuntimeContentIdentityV1, RuntimeDecryptProvider,
+    RuntimeMediaPreparationRecord, RuntimeMediaPreparationState,
     RuntimeMintConfiguredCustodyProvider, RuntimeMintCoordinatorError, RuntimeMintCreatorStage,
     RuntimeMintCreatorState, RuntimeMintCreatorTerminalEvidence, RuntimeMintDraft,
     RuntimeMintIntent, RuntimeMintIntentRenditionV2, RuntimeMintJournal,
@@ -244,6 +244,7 @@ mod creator_progress;
 mod custody;
 mod library_publish;
 mod listing;
+mod mint_staging;
 mod publish_engine;
 mod viewer;
 mod viewer_lifecycle;
@@ -255,6 +256,7 @@ pub use self::library_publish::*;
 pub(crate) use self::listing::*;
 pub(crate) use self::viewer::*;
 pub use self::viewer_lifecycle::*;
+pub(crate) use custody::provision_handoff_share_child;
 
 const PROTECTED_CONTENT_ROOT: &str = "protected-content";
 const CUSTODY_COMPOSITION_CONFIG_FILE: &str = "protected-content/custody-composition.json";
@@ -1700,6 +1702,7 @@ async fn finish_runtime_custody_remote_mint<
 ) -> anyhow::Result<PersistedRuntimeMint> {
     use elastos_protected_content_runtime::{
         upload_remote_seal, verify_recorded_remote_seal_attestation, PoolRemoteSealTransport,
+        PoolTransportError, RemoteSealUploadError,
     };
 
     let remote = intent
@@ -1748,7 +1751,17 @@ async fn finish_runtime_custody_remote_mint<
         issuer,
         &crate::auth::now_ts,
     )
-    .await?;
+    .await
+    .map_err(|error| match &error {
+        RemoteSealUploadError::Transport(PoolTransportError::Refused(code))
+            if code == crate::custody_pool_seal::SEAL_SHARE_RECEIPTS_PENDING =>
+        {
+            RuntimeCustodyAttemptConflict::error(
+                RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending,
+            )
+        }
+        _ => anyhow::Error::new(error),
+    })?;
     let output = verify_recorded_remote_seal_attestation(
         &completion,
         remote.descriptor(),

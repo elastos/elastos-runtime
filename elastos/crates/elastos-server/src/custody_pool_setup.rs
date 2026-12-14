@@ -2014,6 +2014,9 @@ pub(crate) struct ServedPoolItem {
     pub(crate) term_end: Option<u64>,
     /// The shares this pool's root holds, from the running provider.
     pub(crate) shares_held: Option<u64>,
+    pub(crate) pending_mint_handoffs: Option<usize>,
+    pub(crate) recovery_mint_handoffs: Option<Vec<crate::carrier::MintHandoffRecovery>>,
+    pub(crate) delivered_mint_handoffs: Option<usize>,
     /// An admin profile is kept for this pool's sealed publication (S2-A3).
     pub(crate) publisher_confirmed: bool,
     /// Filled by later tasks (S2-Q7).
@@ -2049,6 +2052,9 @@ pub(crate) async fn served_pool_items(
     now: u64,
 ) -> anyhow::Result<Vec<ServedPoolItem>> {
     let pools = crate::custody_consent::served_pools(data_dir)?;
+    let handoffs = crate::carrier::mint_handoff_counts_by_pool(data_dir, now)
+        .inspect_err(|error| tracing::warn!(%error, "custody handoff status is unavailable"))
+        .ok();
     let running = custody_provider_ready(registry).await;
     let roots = crate::protected_content_runtime::custody_provider_root_statuses(data_dir)
         .await
@@ -2067,6 +2073,7 @@ pub(crate) async fn served_pool_items(
             .flatten()
             .map(|card| card.provides)
             .unwrap_or_default();
+        let counts = handoffs.as_ref().map(|pools| pools.get(&pool_key));
         items.push(ServedPoolItem {
             pool_fingerprint: pool_key.trim_start_matches("sha256:").to_string(),
             owner_name: name_of(&entry.owner_home).unwrap_or_else(|| entry.owner_home.clone()),
@@ -2074,6 +2081,10 @@ pub(crate) async fn served_pool_items(
             status,
             term_end,
             shares_held: root.and_then(|root| root.shares_held),
+            pending_mint_handoffs: counts.map(|item| item.map_or(0, |item| item.pending)),
+            recovery_mint_handoffs: counts
+                .map(|item| item.map(|item| item.recovery.clone()).unwrap_or_default()),
+            delivered_mint_handoffs: counts.map(|item| item.map_or(0, |item| item.delivered)),
             publisher_confirmed: entry.admin_profile_did.is_some(),
             sessions_24h: None,
             seals_24h: None,
@@ -2250,6 +2261,9 @@ pub(crate) async fn stop_serving_pool(
     // last root. Before the entry goes, so a refused withdrawal is retried
     // by asking again.
     crate::custody_consent::withdraw_member_copies(write, data_dir, registry, &pool_key)
+        .await
+        .map_err(failed)?;
+    crate::carrier::withdraw_mint_handoffs(write, data_dir, &pool_key)
         .await
         .map_err(failed)?;
     crate::custody_consent::withdraw_minter_copy_admissions(write, data_dir, &pool_key)

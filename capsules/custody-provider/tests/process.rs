@@ -2045,9 +2045,11 @@ mod pool_release {
         use super::*;
         use elastos_protected_content_contracts::test_fixtures::{
             pool_descriptor_signed_by, pool_did, pool_mint_share, runtime_custody_provisioning,
-            POOL_AUTHORITY_SEED,
+            signing_key, POOL_AUTHORITY_SEED,
         };
-        use elastos_protected_content_contracts::ContentAccessIdV1;
+        use elastos_protected_content_contracts::{
+            ContentAccessIdV1, PoolMintShareStatementV2, SignedPoolMintShareV2,
+        };
 
         const MINTER: u8 = 0x44;
         const OTHER_HOME: u8 = 0x45;
@@ -2092,21 +2094,25 @@ mod pool_release {
             let issued_at = now_unix_seconds() - 1;
             let statement =
                 runtime_custody_provisioning(&record, provision.minter, 0xf1, issued_at);
-            let mut share = pool_mint_share(
+            let policy = policy_body();
+            let share_statement = PoolMintShareStatementV2::new(
                 pool_did(),
-                &node.key_envelope,
+                runtime_issuer(provision.minter),
+                node.key_envelope.clone(),
                 provision.kid,
-                provision.minter,
-            );
-            if provision.wrong_signature {
-                let other =
-                    pool_mint_share(pool_did(), &node.key_envelope, provision.kid, OTHER_HOME);
-                share = elastos_protected_content_contracts::SignedPoolMintShareV1::new(
-                    share.statement().clone(),
-                    other.runtime_signature().to_vec(),
-                )
-                .unwrap();
-            }
+                policy.chain_id(),
+                *policy.contract_address().as_bytes(),
+            )
+            .unwrap();
+            let signer = if provision.wrong_signature {
+                OTHER_HOME
+            } else {
+                provision.minter
+            };
+            let signature = signing_key(signer)
+                .sign(&share_statement.canonical_bytes().unwrap())
+                .to_bytes();
+            let share = SignedPoolMintShareV2::new(share_statement, signature.to_vec()).unwrap();
             let descriptor = pool_descriptor_signed_by(
                 &node.bundle,
                 provision.sequence,
@@ -2318,6 +2324,144 @@ mod pool_release {
             provisioned(&mut node, &Provision::default());
             assert!(releases(&mut node, 0x65));
             node.provider.stop();
+        }
+
+        #[test]
+        fn renewed_v2_pool_provision_after_restart_answers_the_current_request() {
+            use elastos_protected_content_contracts::{
+                PoolMintShareStatementV2, SignedPoolMintShareV2,
+            };
+            use elastos_protected_content_custody::NodeLocalShareStoreV1;
+
+            let temp = tempfile::tempdir().unwrap();
+            let init = prepare_config_with_seeds(
+                temp.path(),
+                CUSTODY_KEY_SEED_BASE + POOL_NODE,
+                POOL_NODE,
+            );
+            let root = Path::new(init["config"]["base_path"].as_str().unwrap());
+            let mut node = PoolNode::start(temp.path(), None, None, false);
+            let (record, _, _) = pool_request(&node, &Provision::default())
+                .provision_contents()
+                .unwrap();
+            let key = SigningKey::from_bytes(&[MINTER; 32]);
+            let issuer = RuntimeOperationIssuerKeyV1::new(key.verifying_key().to_bytes()).unwrap();
+            let policy = policy_body();
+            let share = PoolMintShareStatementV2::new(
+                pool_did(),
+                issuer,
+                node.key_envelope.clone(),
+                policy.content_access_id(),
+                policy.chain_id(),
+                *policy.contract_address().as_bytes(),
+            )
+            .unwrap();
+            let signature = key.sign(&share.canonical_bytes().unwrap()).to_bytes();
+            let mint_share = SignedPoolMintShareV2::new(share, signature.to_vec()).unwrap();
+            let share = mint_share.clone().into();
+            let descriptor =
+                pool_descriptor_signed_by(&node.bundle, 2, node.now, POOL_AUTHORITY_SEED).into();
+            let request = |statement| {
+                PoolCustodyRequestV1::new_provision_pool_node_share(
+                    &record,
+                    statement,
+                    &share,
+                    &descriptor,
+                )
+                .unwrap()
+            };
+            let start = now_unix_seconds();
+            let first_statement = runtime_custody_provisioning(&record, MINTER, 0xf1, start - 20);
+            let first = request(&first_statement);
+            let first_reply = node
+                .provider
+                .request(serde_json::from_slice(&first.to_json_vec().unwrap()).unwrap());
+            assert_eq!(first_reply["status"], "ok", "{first_reply}");
+            node.provider.stop();
+
+            let mut restarted = ProviderProcess::start();
+            assert_eq!(restarted.request(init.clone())["status"], "ok");
+            let renewed_statement = runtime_custody_provisioning(&record, MINTER, 0xf1, start - 1);
+            let renewed = request(&renewed_statement);
+            let response =
+                restarted.request(serde_json::from_slice(&renewed.to_json_vec().unwrap()).unwrap());
+            assert_eq!(response["status"], "ok", "{response}");
+            let answer: PoolCustodyResponseV1 =
+                serde_json::from_value(response["data"].clone()).unwrap();
+            answer
+                .validate_provisioned_against(&renewed_statement, &record)
+                .unwrap();
+            assert_ne!(
+                response["data"]["provisioning_operation_hash"],
+                first_reply["data"]["provisioning_operation_hash"],
+            );
+            // A holder may recover the same effect after that first reply was
+            // lost. Acknowledge its exact request while retaining the original
+            // provider receipt, including after a process restart.
+            use base64::Engine as _;
+            use elastos_protected_content_contracts::{
+                PoolMintHandoffStatementV1, SignedPoolMintHandoffV1,
+            };
+            let delivery = PoolMintHandoffStatementV1::new(
+                mint_share,
+                record.clone(),
+                renewed_statement.clone(),
+                node_public_key(1),
+                start,
+                start + 3600,
+            )
+            .unwrap();
+            let signature = key
+                .sign(&delivery.canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec();
+            let signed = SignedPoolMintHandoffV1::new(delivery, signature).unwrap();
+            let mut command = serde_json::json!({
+                "op":"provision_handoff_share",
+                "pool_authority":pool_did().issuer().as_bytes(),
+                "descriptor":descriptor.canonical_bytes().unwrap(),
+                "mint_handoff":base64::engine::general_purpose::STANDARD.encode(signed.canonical_bytes().unwrap()),
+            });
+            let handoff = restarted.request(command.clone());
+            assert_eq!(handoff["status"], "ok", "{handoff}");
+            assert_eq!(handoff["data"]["already_stored"], true);
+            assert_eq!(
+                handoff["data"]["acknowledged_operation_hash"],
+                response["data"]["provisioning_operation_hash"]
+            );
+            assert_eq!(
+                handoff["data"]["provisioning_operation_hash"],
+                first_reply["data"]["provisioning_operation_hash"]
+            );
+            let stale = pool_descriptor_signed_by(&node.bundle, 1, node.now, POOL_AUTHORITY_SEED);
+            command["descriptor"] = serde_json::json!(stale.canonical_bytes().unwrap());
+            assert_eq!(
+                error_code(&restarted.request(command)),
+                "provisioning_refused"
+            );
+            restarted.stop();
+
+            let loaded = load_state_from_root(root).unwrap();
+            let store = NodeLocalShareStoreV1::new(
+                node_public_key(POOL_NODE),
+                custody_provider::node_share_store_dir(root),
+            );
+            let stored = store
+                .load_node_share(
+                    &node.key_envelope,
+                    loaded.expected_runtime_issuer,
+                    &loaded.node_custody_secret,
+                )
+                .unwrap();
+            assert_eq!(
+                stored.receipt().provisioning_operation_hash(),
+                first_statement.statement().canonical_hash().unwrap()
+            );
+            assert_eq!(
+                handoff["data"]["receipt_hash"],
+                serde_json::json!(stored.receipt().receipt_hash().as_bytes())
+            );
+            assert_eq!(store.count().unwrap(), 1);
         }
 
         #[test]

@@ -470,8 +470,8 @@ fn eligible_open_creator_mints(data_dir: &Path) -> anyhow::Result<BTreeSet<Diges
         let needs_finality = match creator.stage() {
             elastos_protected_content_runtime::RuntimeMintCreatorStage::EffectRaised => true,
             elastos_protected_content_runtime::RuntimeMintCreatorStage::Settled => {
-                match creator_finality_publication_recorded(data_dir, mint_id, None) {
-                    Ok(recorded) => !recorded,
+                match creator_finality_publication_state(data_dir, mint_id, None) {
+                    Ok(state) => state == CreatorFinalityAdvance::Pending,
                     Err(error) => {
                         // One damaged historical listing stays on disk for
                         // operator recovery, but cannot stop unrelated watch
@@ -498,18 +498,19 @@ fn eligible_open_creator_mints(data_dir: &Path) -> anyhow::Result<BTreeSet<Diges
     Ok(eligible)
 }
 
-/// Whether the Library has durably recorded this local creator listing.
+/// The Library record tells the watcher whether to continue publishing, stop
+/// for operator recovery, or retire a completed listing.
 ///
 /// A settled journal entry remains for the lifetime of the mint, so its stage
 /// alone cannot distinguish an unfinished listing from normal history. The
 /// listing origin supplies the owner and URI needed for that distinction.
-pub(crate) fn creator_finality_publication_recorded(
+pub(crate) fn creator_finality_publication_state(
     data_dir: &Path,
     mint_id: Digest32,
     expected_principal_id: Option<&str>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<CreatorFinalityAdvance> {
     let Some(listing) = super::load_runtime_custody_listing(data_dir, mint_id)? else {
-        return Ok(false);
+        return Ok(CreatorFinalityAdvance::Pending);
     };
     let super::RuntimeCustodyListingOrigin::LocalCreator {
         principal_id,
@@ -521,7 +522,7 @@ pub(crate) fn creator_finality_publication_recorded(
             expected_principal_id.is_none(),
             "creator finality listing has a non-creator origin"
         );
-        return Ok(false);
+        return Ok(CreatorFinalityAdvance::Pending);
     };
     if let Some(expected) = expected_principal_id {
         anyhow::ensure!(
@@ -529,11 +530,37 @@ pub(crate) fn creator_finality_publication_recorded(
             "creator finality listing belongs to a different principal"
         );
     }
-    Ok(crate::library::listing_publication_recorded(
-        data_dir,
-        principal_id,
-        listing_uri,
-    ))
+    let mint = super::runtime_mint_journal(data_dir).load(mint_id)?;
+    let complete = if mint.custody_terminal()
+        == Some(elastos_protected_content_runtime::RuntimeCustodyTerminalKind::QuorumProvisioned)
+    {
+        let proof = mint
+            .quorum_evidence()
+            .ok_or_else(|| anyhow::anyhow!("quorum publication has no retained evidence"))?;
+        if crate::library::quorum_listing_recovery_recorded(
+            data_dir,
+            principal_id,
+            mint_id,
+            listing_uri,
+            proof.provisioning_id().digest(),
+        ) {
+            return Ok(CreatorFinalityAdvance::Deactivated);
+        }
+        crate::library::quorum_listing_publication_recorded(
+            data_dir,
+            principal_id,
+            mint_id,
+            listing_uri,
+            proof.provisioning_id().digest(),
+        )
+    } else {
+        crate::library::listing_publication_recorded(data_dir, principal_id, listing_uri)
+    };
+    Ok(if complete {
+        CreatorFinalityAdvance::Completed
+    } else {
+        CreatorFinalityAdvance::Pending
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

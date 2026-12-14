@@ -774,6 +774,21 @@ pub(crate) fn creator_listing_awaiting_seal_finality(
     ))
 }
 
+pub(crate) fn creator_listing_awaiting_handoff(
+    mint: &PersistedRuntimeMint,
+) -> RuntimeCustodyEffectPending {
+    let mut progress = creator_progress(mint, Some(RuntimeCustodyPublicMetadataStage::Done), true);
+    if let Some(stages) = progress.get_mut("stages").and_then(Value::as_array_mut) {
+        for stage in stages {
+            if stage["id"] == "listing" {
+                stage["state"] = json!("active");
+            }
+        }
+    }
+    progress["waiting_for"] = json!("custody_listing");
+    RuntimeCustodyEffectPending::awaiting_handoff_listing().with_progress(progress)
+}
+
 fn creator_progress(
     mint: &elastos_protected_content_runtime::PersistedRuntimeMint,
     public_metadata: Option<RuntimeCustodyPublicMetadataStage>,
@@ -785,7 +800,10 @@ fn creator_progress(
     // partial provision too, and reporting that as "done" told a creator their
     // escrow had settled at the exact moment the mint became unrecoverable.
     let escrow = match mint.custody_terminal() {
-        Some(RuntimeCustodyTerminalKind::CustodyProvisioned) => "done",
+        Some(
+            RuntimeCustodyTerminalKind::CustodyProvisioned
+            | RuntimeCustodyTerminalKind::QuorumProvisioned,
+        ) => "done",
         Some(RuntimeCustodyTerminalKind::AbortedPartialProvision) => "failed",
         None => "active",
     };
@@ -804,7 +822,9 @@ fn creator_progress(
     {
         None => "pending",
         Some(elastos_protected_content_runtime::RuntimeMintCreatorStage::Settled)
-            if !listing_awaiting_seal =>
+            if !listing_awaiting_seal
+                && mint.custody_terminal()
+                    != Some(RuntimeCustodyTerminalKind::QuorumProvisioned) =>
         {
             "done"
         }
@@ -829,7 +849,7 @@ fn creator_progress(
             ) => "done",
         },
     };
-    json!({
+    let mut progress = json!({
         "schema": RUNTIME_CUSTODY_CREATOR_PROGRESS_SCHEMA_V1,
         "stages": [
             { "id": "escrow", "state": escrow },
@@ -837,7 +857,15 @@ fn creator_progress(
             { "id": "public_metadata", "state": public_metadata },
             { "id": "listing", "state": listing },
         ],
-    })
+    });
+    if mint.custody_terminal() == Some(RuntimeCustodyTerminalKind::QuorumProvisioned)
+        && mint.custody_ready_for_publish()
+        && mint.quorum_evidence().is_some()
+    {
+        progress["custody_redundancy"] = json!({"acknowledged": 2, "total": 3,
+            "state": "reduced", "observed_at": "mint"});
+    }
+    progress
 }
 
 /// How far the publish of this object has actually got, read from the journal.
@@ -1225,6 +1253,12 @@ pub(super) fn load_completed_runtime_mint_object_facts(
     ))
 }
 
+pub(super) enum SettledMint {
+    Complete(Digest32),
+    Resume(Digest32),
+    NoRecord,
+}
+
 /// A crash between the protect session's close settlement and
 /// `mark_intent_completed` leaves the intent at `SettledBeforeDraft(Closed)`
 /// while every durable mint step may already have finished; the deterministic
@@ -1237,7 +1271,8 @@ pub(super) fn load_completed_runtime_mint_object_facts(
 pub(super) fn adopt_settled_runtime_mint_record(
     journal: &RuntimeMintJournal,
     mint_intent: &RuntimeMintIntent,
-) -> anyhow::Result<Option<Digest32>> {
+    retained_staging: bool,
+) -> anyhow::Result<SettledMint> {
     let scan = journal
         .find_mint_record_for_intent(mint_intent.request_id())
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
@@ -1254,20 +1289,32 @@ pub(super) fn adopt_settled_runtime_mint_record(
         );
     }
     let Some(record) = scan.open() else {
+        if mint_intent.protect_requires_retained_package() && !retained_staging {
+            return Err(RuntimeCustodyAttemptConflict::error(
+                RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable,
+            ));
+        }
         // Every attempt for this intent is closed, so a fresh one is the only
         // way forward and is safe: new shares seal against a new envelope and
         // cannot combine with what any earlier attempt left behind.
-        return Ok(None);
+        return Ok(SettledMint::NoRecord);
     };
-    let fully_terminal = record.custody_terminal()
-        == Some(RuntimeCustodyTerminalKind::CustodyProvisioned)
-        && record.content_availability().is_some();
+    let fully_terminal =
+        record.custody_ready_for_publish() && record.content_availability().is_some();
     if fully_terminal {
         let mint_id = record.draft().mint_id();
         journal
             .mark_intent_completed(mint_intent.request_id(), mint_id)
             .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
-        return Ok(Some(mint_id));
+        return Ok(SettledMint::Complete(mint_id));
+    }
+    if retained_staging {
+        return Ok(SettledMint::Resume(record.draft().mint_id()));
+    }
+    if mint_intent.protect_requires_retained_package() {
+        return Err(RuntimeCustodyAttemptConflict::error(
+            RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable,
+        ));
     }
     // This attempt can never finish -- its content key material did not outlive
     // the request that made it -- so keeping the record only wedges the object
@@ -1295,7 +1342,7 @@ pub(super) fn adopt_settled_runtime_mint_record(
     journal
         .discard_unfinishable_mint(mint_id)
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
-    Ok(None)
+    Ok(SettledMint::NoRecord)
 }
 
 fn validate_owner_only_directory_with_error(
@@ -4018,6 +4065,7 @@ impl std::fmt::Debug for RuntimeCustodyLibraryPublishObjectInput {
 /// caller (`runtime_custody_publish_object_via_gateway`) runs the same shared
 /// `runtime_custody_publish_creator_tail_from_facts` the media path runs, now
 /// that the portable listing package carries either content kind.
+/// Object twin of [`publish_engine::publish_runtime_custody_protected_artifact`].
 pub(crate) async fn publish_runtime_custody_library_object_content(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
@@ -4031,18 +4079,27 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
     .await
 }
 
-/// The result of a v2 protect: the protected package already laid out in a
-/// private staging directory (the segments were written as they were produced,
-/// never held together), the head that commits to it, and the key envelope.
-/// Dropping it removes the staging directory.
 pub(super) struct ProtectedRuntimeCustodyMediaDash {
-    pub(super) staging: tempfile::TempDir,
+    pub(super) staging: super::mint_staging::MintStaging,
     pub(super) media_identity: CencDashMediaIdentityV2,
     pub(super) envelope: CustodyEnvelopeV1,
     creator_recovery_wrap: Option<ValidatedCreatorRecoveryWrap>,
 }
 
 impl ProtectedRuntimeCustodyMediaDash {
+    pub(super) fn reopen(data_dir: &Path, request_id: Digest32) -> anyhow::Result<Option<Self>> {
+        Ok(
+            super::mint_staging::MintStaging::open::<CencDashMediaIdentityV2>(
+                data_dir, request_id,
+            )?
+            .map(|(staging, media_identity, envelope)| Self {
+                staging,
+                media_identity,
+                envelope,
+                creator_recovery_wrap: None,
+            }),
+        )
+    }
     pub(super) fn persist_creator_recovery_wrap(
         &self,
         data_dir: &Path,
@@ -4218,13 +4275,26 @@ pub(super) async fn protect_runtime_custody_media(
 /// never held together), the identity that commits to it, and the key
 /// envelope. Dropping it removes the staging directory.
 pub(super) struct ProtectedRuntimeCustodyObject {
-    pub(super) staging: tempfile::TempDir,
+    pub(super) staging: super::mint_staging::MintStaging,
     pub(super) object_identity: ChunkedPayloadObjectIdentityV1,
     pub(super) envelope: CustodyEnvelopeV1,
     creator_recovery_wrap: Option<ValidatedCreatorRecoveryWrap>,
 }
 
 impl ProtectedRuntimeCustodyObject {
+    pub(super) fn reopen(data_dir: &Path, request_id: Digest32) -> anyhow::Result<Option<Self>> {
+        Ok(
+            super::mint_staging::MintStaging::open::<ChunkedPayloadObjectIdentityV1>(
+                data_dir, request_id,
+            )?
+            .map(|(staging, object_identity, envelope)| Self {
+                staging,
+                object_identity,
+                envelope,
+                creator_recovery_wrap: None,
+            }),
+        )
+    }
     pub(super) fn persist_creator_recovery_wrap(
         &self,
         data_dir: &Path,
@@ -4588,7 +4658,7 @@ async fn protect_opened_runtime_custody_object_session(
         .mark_intent_protect_finalized(request_id, handle)
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
     Ok(ProtectedRuntimeCustodyObject {
-        staging,
+        staging: super::mint_staging::MintStaging::Temporary(staging),
         object_identity,
         envelope,
         creator_recovery_wrap,
@@ -4987,7 +5057,7 @@ async fn protect_opened_runtime_custody_session(
         .mark_intent_protect_finalized(request_id, handle)
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
     Ok(ProtectedRuntimeCustodyMediaDash {
-        staging,
+        staging: super::mint_staging::MintStaging::Temporary(staging),
         media_identity,
         envelope,
         creator_recovery_wrap,
@@ -5157,4 +5227,18 @@ pub(crate) fn retire_runtime_custody_purchase_attempt(
         ) && current.acquisition_stage.effect_id == attempt.acquisition_stage.effect_id
             && current.created_at == attempt.created_at
     })
+}
+
+#[cfg(test)]
+mod handoff_pending_tests {
+    use super::*;
+    #[test]
+    fn handoff_listing_wait_is_typed_and_requires_no_person() {
+        let pending = RuntimeCustodyEffectPending::awaiting_handoff_listing();
+        assert_eq!(pending.reason_label(), "handoff_listing");
+        assert!(!pending.awaits_person());
+        assert_eq!(pending.as_json()["awaits_person"], false);
+        assert!(pending.as_json().get("connector_id").is_none());
+        assert!(pending.to_string().contains("listing for recovery"));
+    }
 }

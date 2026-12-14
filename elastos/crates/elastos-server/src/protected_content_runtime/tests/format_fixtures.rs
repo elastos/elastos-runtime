@@ -129,6 +129,53 @@ fn listing_record_v1_loads_from_its_runtime_path() {
     assert_eq!(loaded, decoded);
 }
 
+/// Both maintainer-signed release envelopes identify the source of this fixture:
+/// 2.1.0-rc.1 at b6bf44fa5e44f565c2002db02c4cefa9839bdde4 and 2.1.0-rc.2
+/// at a5a115a1dfe513f6fd9f07fe749ec47af4a3b5a9. SHA-256 of the bytes
+/// from `git show <commit>:elastos/crates/elastos-server/src/protected_content_runtime/testdata/runtime-custody-listing-local-v1.json`
+/// is identical for both. The released creator wrote the package digest into
+/// its origin. The importing Home keeps that digest in its own origin.
+#[cfg(unix)]
+#[test]
+fn rc1_and_rc2_published_package_keeps_its_rights_after_import() {
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(
+        hex::encode(Sha256::digest(LISTING_LOCAL_V1)),
+        "c05032719debf54d8241e97bee3b4b8fce3534403483e0639b09a74a689037e4",
+    );
+    let released: RuntimeCustodyListingRecord = decode_exact(LISTING_LOCAL_V1);
+    let RuntimeCustodyListingOrigin::LocalCreator {
+        listing_uri,
+        package_sha256,
+        ..
+    } = &released.origin
+    else {
+        panic!("release fixture is the creator's published package");
+    };
+    let wire_package = serde_json::to_vec(&released.package).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(&wire_package)), *package_sha256);
+    let mut imported = released.clone();
+    imported.origin = RuntimeCustodyListingOrigin::Imported {
+        listing_uri: listing_uri.clone(),
+        package_sha256: package_sha256.clone(),
+    };
+    let (_temp, data) = owner_only_data_dir();
+    let mint_id = super::super::parse_mint_id_hex(&released.package.mint_id).unwrap();
+    let path = super::super::runtime_listing_path(&data, mint_id);
+    super::super::write_owner_only_bytes(&path, &serde_json::to_vec(&imported).unwrap()).unwrap();
+    let loaded = super::super::load_runtime_custody_listing(&data, mint_id)
+        .unwrap()
+        .expect("imported release listing is present");
+    assert_eq!(loaded, imported);
+    assert_eq!(serde_json::to_vec(&loaded.package).unwrap(), wire_package);
+
+    imported.package.quantity = "0x3".to_string();
+    assert_ne!(imported.package.quantity, released.package.quantity);
+    super::super::write_owner_only_bytes(&path, &serde_json::to_vec(&imported).unwrap()).unwrap();
+    assert!(super::super::load_runtime_custody_listing(&data, mint_id).is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn purchase_record_v1_loads_from_its_runtime_path() {

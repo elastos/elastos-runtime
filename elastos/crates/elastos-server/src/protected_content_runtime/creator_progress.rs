@@ -202,6 +202,7 @@ pub(crate) const RUNTIME_CUSTODY_EFFECT_PENDING_SCHEMA_V1: &str =
 pub(crate) enum RuntimeCustodyEffectPendingReason {
     WalletApproval,
     ChainSettlement,
+    HandoffListing,
 }
 
 impl RuntimeCustodyEffectPendingReason {
@@ -209,6 +210,7 @@ impl RuntimeCustodyEffectPendingReason {
         match self {
             Self::WalletApproval => "wallet_approval",
             Self::ChainSettlement => "chain_settlement",
+            Self::HandoffListing => "handoff_listing",
         }
     }
 }
@@ -249,6 +251,15 @@ impl RuntimeCustodyEffectPending {
     pub(crate) const fn awaiting_chain_settlement() -> Self {
         Self {
             reason: RuntimeCustodyEffectPendingReason::ChainSettlement,
+            signer: None,
+            progress: None,
+            fee_replacement_effect_id: None,
+        }
+    }
+
+    pub(crate) const fn awaiting_handoff_listing() -> Self {
+        Self {
+            reason: RuntimeCustodyEffectPendingReason::HandoffListing,
             signer: None,
             progress: None,
             fee_replacement_effect_id: None,
@@ -311,6 +322,9 @@ impl RuntimeCustodyEffectPending {
 impl std::fmt::Display for RuntimeCustodyEffectPending {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.reason {
+            RuntimeCustodyEffectPendingReason::HandoffListing => formatter.write_str(
+                "Custody Homes are retaining the listing for recovery. Runtime will check again.",
+            ),
             RuntimeCustodyEffectPendingReason::ChainSettlement => write!(
                 formatter,
                 "The transaction is approved and waiting for the network to confirm it; nothing \

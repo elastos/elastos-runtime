@@ -3975,7 +3975,11 @@ impl ListedItem {
         pool: elastos_protected_content_contracts::PoolDidV1,
         kid: Option<elastos_protected_content_contracts::ContentAccessIdV1>,
     ) -> Self {
-        use elastos_protected_content_contracts::CanonicalContract as _;
+        use elastos_protected_content_contracts::{
+            CanonicalContract as _, EvmContractAddressV1, EvmFunctionSelectorV1,
+            EvmRightsMethodAbiV1, RightsActionV1, RightsObservationFinalityV1, RightsPolicyBodyV1,
+            RightsSubjectSourceV1,
+        };
         let mut item = Self::new(label);
         let mut package: crate::protected_content_runtime::RuntimePortableListingPackage =
             serde_json::from_slice(&item.listing.files[0].1).unwrap();
@@ -4024,8 +4028,40 @@ impl ListedItem {
                 .unwrap(),
         )
         .unwrap();
+        // A V2 share binds its origin to the listing's sealed policy. Keep
+        // the listing's own KID even when a test signs a different one.
+        let minted = elastos_protected_content_runtime::RuntimeMintedItemV1::from_parts(
+            &package.chain_namespace,
+            &package.ledger,
+            &package.token_id,
+            &package.seller_address,
+        )
+        .unwrap();
+        let operative = hex::decode(package.operative.trim_start_matches("0x"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let policy = RightsPolicyBodyV1::new(
+            envelope.encrypted_content().clone(),
+            own_kid,
+            RightsActionV1::View,
+            RightsSubjectSourceV1::WalletAddress,
+            minted.chain_id(),
+            EvmContractAddressV1::new(operative).unwrap(),
+            EvmFunctionSelectorV1::new([0x12, 0x34, 0x56, 0x78]).unwrap(),
+            EvmRightsMethodAbiV1::HasAccessByContentIdAddressBytes16,
+            RightsObservationFinalityV1::finalized(),
+        )
+        .unwrap();
+        let sealed = policy.sealed_for_item(minted.expected_item()).unwrap();
+        package.schema = "elastos.protected-content.portable-listing/v2".to_owned();
+        package.rights_policy_identity_base64 = base64::engine::general_purpose::STANDARD
+            .encode(policy.policy_identity().unwrap().canonical_bytes().unwrap());
+        package.sealed_rights_policy_base64 = Some(
+            base64::engine::general_purpose::STANDARD.encode(sealed.canonical_bytes().unwrap()),
+        );
         let (minter_key, _) = elastos_identity::derive_did(&[minter_seed; 32]);
-        let statement = elastos_protected_content_contracts::PoolMintShareStatementV1::new(
+        let statement = elastos_protected_content_contracts::PoolMintShareStatementV2::new(
             pool,
             elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1::new(
                 minter_key.verifying_key().to_bytes(),
@@ -4033,6 +4069,8 @@ impl ListedItem {
             .unwrap(),
             envelope,
             kid.unwrap_or(own_kid),
+            minted.chain_id(),
+            operative,
         )
         .unwrap();
         use ed25519_dalek::Signer as _;
@@ -4042,7 +4080,7 @@ impl ListedItem {
             .to_vec();
         package.pool_mint_share_b64 = Some(
             base64::engine::general_purpose::STANDARD.encode(
-                elastos_protected_content_contracts::SignedPoolMintShareV1::new(
+                elastos_protected_content_contracts::SignedPoolMintShareV2::new(
                     statement, signature,
                 )
                 .unwrap()

@@ -2150,13 +2150,17 @@ pub(crate) fn remove_stale_member_copy_staging(data_dir: &Path) {
     }
 }
 
-/// Whether `pool` already records a copy of `cid`.
+/// The recorded duty for this exact pool, including an admitted prelisting copy.
+pub(crate) fn member_copy_for_pool(data_dir: &Path, cid: &str, pool: &str) -> Option<MemberCopyV1> {
+    member_copies(data_dir)
+        .ok()?
+        .into_iter()
+        .find(|copy| copy.cid == cid && copy.pool_fingerprint == pool)
+}
+
+/// Whether the pool serves a completed copy of this CID.
 pub(crate) fn member_copy_kept_for(data_dir: &Path, cid: &str, pool: &str) -> bool {
-    member_copies(data_dir).is_ok_and(|copies| {
-        copies
-            .iter()
-            .any(|copy| !copy.prelisting && copy.cid == cid && copy.pool_fingerprint == pool)
-    })
+    member_copy_for_pool(data_dir, cid, pool).is_some_and(|copy| !copy.prelisting)
 }
 
 /// The bytes the kept copies take, for the one host storage account. A copy

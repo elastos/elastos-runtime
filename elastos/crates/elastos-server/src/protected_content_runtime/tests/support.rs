@@ -6238,22 +6238,8 @@ pub(super) fn shared_metadata_from_producer(identities: &SharedIdentities) -> Va
         access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce,
         reseller_cut: None,
     };
-    let listing = crate::library::RuntimeCustodyListingTerms {
-        title: "Shared proof".to_string(),
-        description: String::new(),
-        category: String::new(),
-        tags: Vec::new(),
-        thumbnail: None,
-        royalties: Vec::new(),
-        access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce,
-        reseller_cut: None,
-        adult: false,
-        licensing: None,
-        legal_attestation: None,
-    };
     let files =
-        crate::protected_content_elacity_metadata::elacity_metadata_files(Some(&listing), &inputs)
-            .unwrap();
+        crate::protected_content_elacity_metadata::elacity_metadata_files(None, &inputs).unwrap();
     assert_eq!(files[0].0, "metadata.json");
     serde_json::from_slice(&files[0].1).unwrap()
 }

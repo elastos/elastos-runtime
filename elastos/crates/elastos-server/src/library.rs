@@ -1,3 +1,12 @@
+mod quorum_listing;
+#[cfg(test)]
+pub(crate) use quorum_listing::record_runtime_custody_publication_for_test;
+use quorum_listing::{listing_confirmation_pending, record_listing};
+pub(crate) use quorum_listing::{
+    listing_publication_recorded, quorum_listing_publication_recorded,
+    quorum_listing_recovery_recorded,
+};
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Cursor, Read as _, Write as _};
@@ -113,6 +122,13 @@ struct LibraryRoot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuorumListingConfirmationV1 {
+    mint_id: String,
+    listing_uri: String,
+    provisioning_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct LibraryPublishRecord {
     schema: String,
     object_uri: String,
@@ -132,6 +148,8 @@ struct LibraryPublishRecord {
     availability: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     listing_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quorum_listing_confirmation: Option<QuorumListingConfirmationV1>,
     /// The file revision this publication shares (plain publications).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
@@ -356,6 +374,8 @@ enum ObjectProviderRequest {
     PublishProgress {
         principal_id: String,
         uri: String,
+        #[serde(default)]
+        custody_mint_id: Option<String>,
     },
     Unpublish {
         principal_id: String,
@@ -698,6 +718,24 @@ impl Provider for ObjectProvider {
         let data_dir = self.data_dir.clone();
         let marketplace_buy = request.is_marketplace_buy();
         let result = match request {
+            ObjectProviderRequest::PublishProgress {
+                principal_id,
+                uri,
+                custody_mint_id,
+            } => {
+                if let Some(registry) = self.registry.upgrade() {
+                    quorum_listing::publish_progress_with_holder_status(
+                        &data_dir,
+                        &registry,
+                        &principal_id,
+                        &uri,
+                        custody_mint_id.as_deref(),
+                    )
+                    .await
+                } else {
+                    library_publish_progress(&data_dir, &principal_id, &uri)
+                }
+            }
             ObjectProviderRequest::Publish {
                 principal_id,
                 uri,
@@ -1037,8 +1075,19 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             )
             .await
         }
-        ObjectProviderRequest::PublishProgress { principal_id, uri } => {
-            library_publish_progress(&data_dir, &principal_id, &uri)
+        ObjectProviderRequest::PublishProgress {
+            principal_id,
+            uri,
+            custody_mint_id,
+        } => {
+            quorum_listing::publish_progress_with_holder_status(
+                &data_dir,
+                &registry,
+                &principal_id,
+                &uri,
+                custody_mint_id.as_deref(),
+            )
+            .await
         }
         ObjectProviderRequest::Unpublish {
             principal_id,
@@ -1303,9 +1352,9 @@ fn handle_library_request(
         ObjectProviderRequest::Roots { principal_id } => {
             Ok(json!({ "roots": library_roots(data_dir, &principal_id) }))
         }
-        ObjectProviderRequest::PublishProgress { principal_id, uri } => {
-            library_publish_progress(data_dir, &principal_id, &uri)
-        }
+        ObjectProviderRequest::PublishProgress {
+            principal_id, uri, ..
+        } => library_publish_progress(data_dir, &principal_id, &uri),
         ObjectProviderRequest::List { principal_id, uri } => {
             let root = crate::auth::principal_localhost_root(&principal_id);
             let uri = uri.unwrap_or_else(|| root.clone());
@@ -2244,9 +2293,9 @@ async fn library_unfinished_protections(
             let object_uri = format!("{}/{}", folder.uri.trim_end_matches('/'), name);
             // A finished publish is answered from the Library's own record,
             // without reading the mint journal at all.
-            if read_publish_record(data_dir, principal_id, &object_uri)
-                .is_ok_and(|record| record.listing_uri.is_some())
-            {
+            if read_publish_record(data_dir, principal_id, &object_uri).is_ok_and(|record| {
+                record.listing_uri.is_some() && !listing_confirmation_pending(&record)
+            }) {
                 continue;
             }
             let outcome = match library_target(data_dir, principal_id, &object_uri)
@@ -2375,6 +2424,12 @@ async fn run_runtime_custody_publish(
         )
         .await
     } else {
+        let clear_plaintext = crate::protected_content_runtime::read_runtime_object_source(
+            data_dir,
+            principal_id,
+            &target.uri,
+            &target.path,
+        )?;
         let runtime_input =
             crate::protected_content_runtime::RuntimeCustodyLibraryPublishObjectInput {
                 object_uri: target.uri.clone(),
@@ -2388,12 +2443,7 @@ async fn run_runtime_custody_publish(
                 channel: loaded.channel.clone(),
                 pay_token: loaded.pay_token.clone(),
                 listing: loaded.listing.clone(),
-                clear_plaintext: crate::protected_content_runtime::read_runtime_object_source(
-                    data_dir,
-                    principal_id,
-                    &target.uri,
-                    &target.path,
-                )?,
+                clear_plaintext,
                 source_storage: source_storage.to_string(),
                 pool_did: loaded.pool_did.clone(),
             };
@@ -2568,23 +2618,13 @@ async fn library_publish(
                 return Err(error);
             }
         };
-        let record = runtime_custody_publish_record(&target.uri, &facts);
-        write_publish_record(data_dir, principal_id, &record)?;
-        // MC-F1: the listing is persisted and its publication recorded, so
-        // the members of its pool can now read it back to keep a copy.
-        // STAB-18: the publish answers without waiting for them; each member
-        // still pulls its copy before it answers the placement.
-        if record.listing_uri.is_some() {
-            let registry = Arc::clone(&registry);
-            let data_dir = data_dir.to_path_buf();
-            let mint_id = facts.mint_id;
-            tokio::spawn(async move {
-                crate::api::gateway::place_runtime_custody_listing_copies(
-                    &registry, &data_dir, mint_id,
-                )
-                .await;
-            });
-        }
+        let record = record_listing(
+            data_dir,
+            &registry,
+            (principal_id, &target.uri, &source_storage),
+            &facts,
+        )
+        .await?;
         // The capsule the tail filed for this mint is the openable item, so it
         // is what the publish answers with. The source keeps its own record --
         // which is what stops the Library offering to mint the same bytes a
@@ -2817,6 +2857,7 @@ async fn publish_plain_locked(
         receipt,
         availability,
         listing_uri: None,
+        quorum_listing_confirmation: None,
         revision: Some(revision),
         publication_id: Some(publication_id.clone()),
         size_bytes: Some(size_bytes),
@@ -3017,59 +3058,6 @@ fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRec
         principal_id,
         &format!("{root}/{LIBRARY_RUNTIME_DIR}/Published"),
     )
-}
-
-/// The publish record a creator's protected publish writes for `object_uri`
-/// once its tail answered with `facts`: the Library's publication of the mint.
-fn runtime_custody_publish_record(
-    object_uri: &str,
-    facts: &crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
-) -> LibraryPublishRecord {
-    LibraryPublishRecord {
-        schema: "elastos.library.publish-record/v1".to_string(),
-        object_uri: object_uri.to_string(),
-        cid: facts.content_cid.clone(),
-        published_at: now_ts(),
-        unpublished_at: None,
-        shared_at: None,
-        share_policy: None,
-        share_grants: Vec::new(),
-        content_security: facts.content_security.clone(),
-        receipt: facts.receipt.clone(),
-        availability: facts.availability.clone(),
-        listing_uri: facts.listing_uri.clone(),
-        revision: None,
-        publication_id: None,
-        size_bytes: None,
-    }
-}
-
-/// Test twin of the publish's last step: record the publication the way the
-/// production publish does after its creator tail answered with `facts`.
-#[cfg(test)]
-pub(crate) fn record_runtime_custody_publication_for_test(
-    data_dir: &Path,
-    principal_id: &str,
-    object_uri: &str,
-    facts: &crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
-) -> anyhow::Result<()> {
-    write_publish_record(
-        data_dir,
-        principal_id,
-        &runtime_custody_publish_record(object_uri, facts),
-    )
-}
-
-/// Whether this person's Library recorded the publication of the protected
-/// listing at `listing_uri`: the last step of a creator's mint (STAB-13).
-pub(crate) fn listing_publication_recorded(
-    data_dir: &Path,
-    principal_id: &str,
-    listing_uri: &str,
-) -> bool {
-    publish_records(data_dir, principal_id)
-        .iter()
-        .any(|record| record.listing_uri.as_deref() == Some(listing_uri))
 }
 
 /// Every plain (not protected) publish record of this person, active or not.
@@ -9859,7 +9847,7 @@ pub(crate) fn provider_error_from_for_test(error: &anyhow::Error) -> Value {
 fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
     // The typed error's own sentence. It is product text for the caller.
     // A generic cause chain stays in the Runtime log.
-    let mut typed_sentence = None;
+    let mut typed_sentence = quorum_listing::attach_handoff_recovery(response, error);
     if let Some(blocked) =
         error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorMintBlocked>()
     {
@@ -12450,6 +12438,7 @@ mod publish_tests {
                 receipt: json!({}),
                 availability: json!({ "status": "local_pinned" }),
                 listing_uri: Some("elastos://bafylisting".to_string()),
+                quorum_listing_confirmation: None,
                 revision: None,
                 publication_id: None,
                 size_bytes: None,
@@ -12520,6 +12509,7 @@ mod publish_tests {
                 receipt: json!({}),
                 availability: json!({ "status": "local_pinned" }),
                 listing_uri: Some(format!("elastos://{LISTING_CID}")),
+                quorum_listing_confirmation: None,
                 revision: None,
                 publication_id: None,
                 size_bytes: None,
@@ -12527,6 +12517,74 @@ mod publish_tests {
         )
         .unwrap();
         uri
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quorum_listing_confirmation_reopens_and_binds_exact_mint_listing_and_operation() {
+        use elastos_protected_content_contracts::Digest32;
+        let home = home("did:key:z6MkQuorumListingConfirmed").await;
+        let uri = minted_film(&home).await;
+        let mint = Digest32::new([0x4d; 32]);
+        let operation = Digest32::new([0x81; 32]);
+        let listing = format!("elastos://{LISTING_CID}");
+        assert!(listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            &listing
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
+        let mut record = read_publish_record(home.dir.path(), home.principal, &uri).unwrap();
+        record.quorum_listing_confirmation = Some(QuorumListingConfirmationV1 {
+            mint_id: hex::encode(mint.as_bytes()),
+            listing_uri: listing.clone(),
+            provisioning_id: hex::encode(operation.as_bytes()),
+        });
+        write_publish_record(home.dir.path(), home.principal, &record).unwrap();
+        // Each query reopens the saved Library record, rather than a live cache.
+        assert!(quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            Digest32::new([0x4e; 32]),
+            &listing,
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            "elastos://another-listing",
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            Digest32::new([0x82; 32])
+        ));
+        record.content_security["mint_id"] = json!(hex::encode([0x4e; 32]));
+        write_publish_record(home.dir.path(), home.principal, &record).unwrap();
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
     }
 
     /// Whether a peer that is no contact of anyone here may read `cid`.

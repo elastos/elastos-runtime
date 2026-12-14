@@ -596,6 +596,19 @@ export function createLibraryActions({
   async function showStatusObject(object) {
     setStatus(`Checking availability for ${object.name}...`);
     const status = await providerApi("status", { uri: object.uri });
+    const security = status?.published?.content_security;
+    const identity = status?.object?.metadata?.protected_content;
+    const mintId = security?.custody_redundancy ? security.mint_id :
+      identity?.acquisition === "minted" ? identity.mint_id : null;
+    if (mintId) {
+      try {
+        const answer = await providerApi("publish_progress", { uri: object.uri, custody_mint_id: mintId });
+        status.custody_redundancy = answer?.custody_redundancy;
+      } catch { /* Availability remains readable when the custody holders cannot answer. */ }
+      if (!status.custody_redundancy && security?.custody_redundancy) {
+        status.custody_redundancy = { ...security.custody_redundancy, catch_up: "unknown" };
+      }
+    }
     showObjectStatus(status);
     setStatus(`Availability ready for ${object.name}.`);
   }

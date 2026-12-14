@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -28,8 +28,9 @@ use elastos_protected_content_custody::{
 use elastos_protected_content_provider_contracts::RightsProviderRequestV1;
 use elastos_protected_content_rights::CHAIN_PROVIDER_ID;
 use elastos_protected_content_runtime::{
-    RuntimeReleaseCoordinator, RuntimeReleaseCoordinatorOutcome, RuntimeReleaseJournal,
-    RuntimeReleaseTerminalResult, RuntimeSelectedProvider,
+    RuntimeCustodyTerminalKind, RuntimeMintNodeReceipt, RuntimeReleaseCoordinator,
+    RuntimeReleaseCoordinatorOutcome, RuntimeReleaseJournal, RuntimeReleaseTerminalResult,
+    RuntimeSelectedProvider,
 };
 use elastos_runtime::provider::{
     Provider, ProviderCarrierInvoker, ProviderCarrierRoute, ProviderError, ProviderInvocation,
@@ -70,7 +71,8 @@ struct PeerContentProvider {
     did: String,
     signing_key: SigningKey,
     store: Arc<Mutex<HashMap<String, StoredObject>>>,
-    peers: Arc<HashMap<String, Arc<PeerReplicaTarget>>>,
+    registry: Weak<ProviderRegistry>,
+    pinned: Mutex<HashSet<String>>,
 }
 
 impl PeerContentProvider {
@@ -78,14 +80,15 @@ impl PeerContentProvider {
         home_dir: &Path,
         did: String,
         signing_key: SigningKey,
-        peers: Arc<HashMap<String, Arc<PeerReplicaTarget>>>,
+        registry: &Arc<ProviderRegistry>,
     ) -> Arc<Self> {
         Arc::new(Self {
             home_dir: home_dir.to_path_buf(),
             did,
             signing_key,
             store: Arc::new(Mutex::new(HashMap::new())),
-            peers,
+            registry: Arc::downgrade(registry),
+            pinned: Mutex::new(HashSet::new()),
         })
     }
 
@@ -180,7 +183,13 @@ impl PeerContentProvider {
                 .to_string(),
             content_digest: super::super::content_object_digest(&manifest_files),
             files: manifest_files,
-            links: Vec::new(),
+            links: request
+                .get("links")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| ProviderError::Provider(format!("invalid links: {e}")))?
+                .unwrap_or_default(),
             object_did: request
                 .get("object_did")
                 .and_then(Value::as_str)
@@ -190,33 +199,55 @@ impl PeerContentProvider {
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
-        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
-        let digest = Sha256::digest(&manifest_bytes);
-        let cid = ContentAvailabilityTestProvider::CID.to_string();
-        let cid_key = request
-            .get("cid")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if self.peers.is_empty() {
-                    cid
-                } else {
-                    // Use valid base32 CIDv1 shape derived cleanly or ContentAvailabilityTestProvider::CID.
-                    let _ = digest;
-                    ContentAvailabilityTestProvider::CID.to_string()
-                }
-            });
-        files.insert(
-            crate::content::CONTENT_OBJECT_MANIFEST_PATH.to_string(),
-            manifest_bytes,
-        );
+        let manifest_path = crate::content::CONTENT_OBJECT_MANIFEST_PATH;
+        let manifest = match files.get(manifest_path) {
+            Some(encoded) => serde_json::from_slice(encoded)
+                .map_err(|e| ProviderError::Provider(format!("invalid test manifest: {e}")))?,
+            None => manifest,
+        };
+        files
+            .entry(manifest_path.to_string())
+            .or_insert_with(|| serde_json::to_vec(&manifest).unwrap());
+        let entries = files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+            .collect();
+        let cid_key = fixture_directory(&entries).0.to_string();
         self.store
             .lock()
             .await
             .insert(cid_key.clone(), StoredObject { manifest, files });
         Ok(cid_key)
     }
+}
+
+/// Import the fixture's small files as raw leaves beneath UnixFS directories.
+/// Content expects the wrapped directory CID for both publication and reimport.
+fn fixture_directory(files: &BTreeMap<&str, &[u8]>) -> (cid::Cid, u64) {
+    use crate::public_metadata_car::test_car_builder::{dag_pb_block_v1, raw_block, unixfs, Link};
+    const UNIXFS_DIRECTORY: u64 = 1;
+    let mut children = BTreeMap::new();
+    let mut folders: BTreeMap<&str, BTreeMap<&str, &[u8]>> = BTreeMap::new();
+    for (&path, &bytes) in files {
+        if let Some((folder, relative)) = path.split_once('/') {
+            folders.entry(folder).or_default().insert(relative, bytes);
+        } else {
+            children.insert(path, (raw_block(bytes).0, bytes.len() as u64));
+        }
+    }
+    for (name, files) in folders {
+        children.insert(name, fixture_directory(&files));
+    }
+    let mut size = 0;
+    let links = children
+        .into_iter()
+        .map(|(name, (cid, bytes))| {
+            size += bytes;
+            Link::named(cid, name, bytes)
+        })
+        .collect::<Vec<_>>();
+    let (cid, block) = dag_pb_block_v1(&links, Some(&unixfs(UNIXFS_DIRECTORY, None)));
+    (cid, size + block.len() as u64)
 }
 
 #[async_trait]
@@ -237,6 +268,7 @@ impl Provider for PeerContentProvider {
         match request.get("op").and_then(Value::as_str) {
             Some("publish") | Some(elastos_runtime::provider::STAGED_CONTENT_PUBLISH_OP) => {
                 let cid = self.ingest_directory(request).await?;
+                self.pinned.lock().await.insert(cid.clone());
                 Ok(ok_provider_response(json!({
                     "cid": cid,
                     "uri": format!("elastos://{cid}"),
@@ -266,6 +298,22 @@ impl Provider for PeerContentProvider {
                     "data": base64::engine::general_purpose::STANDARD.encode(bytes),
                 })))
             }
+            Some("admission") => {
+                let mut payload =
+                    json!({"cid": request["cid"], "accepted": true, "status": "accepted"});
+                if request["mint_handoff_protocol"] == crate::content::MINT_HANDOFF_PROTOCOL {
+                    payload["mint_handoff_protocol"] = request["mint_handoff_protocol"].clone();
+                }
+                let (signature, signer_did) = crate::crypto::domain_separated_sign(
+                    &self.signing_key,
+                    "elastos.content.admission.v1",
+                    &serde_json::to_vec(&payload).unwrap(),
+                );
+                Ok(ok_provider_response(json!({
+                    "admission": payload,
+                    "receipt": { "payload": payload, "signature": signature, "signer_did": signer_did }
+                })))
+            }
             Some("status") => {
                 let cid = request["cid"].as_str().unwrap_or_default();
                 let obj = self.store.lock().await.get(cid).cloned();
@@ -282,6 +330,7 @@ impl Provider for PeerContentProvider {
                     crate::auth::now_ts(),
                 );
                 Ok(ok_provider_response(json!({
+                    "cid": cid,
                     "availability": {
                         "status": if pinned { "available" } else { "local_unpinned" },
                         "replicas": u32::from(pinned),
@@ -337,75 +386,18 @@ impl Provider for PeerContentProvider {
                             .collect()
                     })
                     .unwrap_or_default();
-                let scope_id = reqs[crate::content::MINT_REPLICA_SCOPE]
-                    .as_str()
-                    .unwrap_or_default();
-                let owner_pubkey =
-                    iroh::PublicKey::from_bytes(&self.signing_key.verifying_key().to_bytes())
-                        .unwrap();
-
+                let registry = self.registry.upgrade().expect("test registry is live");
                 let mut replica_count = 1u32;
                 for target_did in targets {
-                    let target = self.peers.get(&target_did).ok_or_else(|| {
-                        ProviderError::Provider(format!("unknown target peer {target_did}"))
-                    })?;
-                    let grant = crate::carrier::active_mint_replica_grant(
-                        &self.home_dir,
-                        &cid,
+                    crate::carrier::place_mint_copy_for_test(
+                        &registry,
                         &target_did,
-                        scope_id,
-                    )
-                    .ok_or_else(|| ProviderError::Provider("missing mint_replica grant".into()))?;
-                    let mut ensure_req = json!({
-                        "op": "ensure",
-                        "cid": cid,
-                        "availability_policy": "carrier_replica",
-                        "availability_requirements": {
-                            "min_replicas": 1,
-                            "max_replicas": 1,
-                            "require_live_multi_peer_proof": false
-                        },
-                        "mint_replica": grant,
-                        "_runtime_invocation": {
-                            "schema": "elastos.provider.invocation/v1",
-                            "source": "carrier-availability",
-                            "target": "content",
-                            "op": "ensure",
-                            "capability": "provider:carrier-availability->content:ensure",
-                            "transport": "carrier-provider-plane",
-                            "carrier": null,
-                            "transfer": "json",
-                            "range": null,
-                            "progress": null
-                        }
-                    });
-                    if let Some(d) = obj_did.as_deref() {
-                        ensure_req["object_did"] = json!(d);
-                    }
-                    ensure_req["publisher_did"] = json!(pub_did);
-                    let invocation = json!({
-                        "source": "carrier-availability",
-                        "target": "content",
-                        "operation": "ensure",
-                        "transfer": "json",
-                        "request": ensure_req,
-                    });
-                    let answer = crate::carrier::carrier_provider_invoke_registry(
-                        &target.registry,
-                        &invocation,
-                        &owner_pubkey,
-                        crate::carrier::CarrierProviderCaller::Peer {
-                            data_dir: &target.data_dir,
-                            network: None,
-                        },
+                        &cid,
+                        request,
+                        &self.home_dir,
                     )
                     .await
-                    .map_err(|e| ProviderError::Provider(format!("peer ensure refused: {e}")))?;
-                    assert_eq!(
-                        answer.get("ok").and_then(Value::as_bool),
-                        Some(true),
-                        "remote member mint_replica::ensure failed: {answer}"
-                    );
+                    .map_err(|error| ProviderError::Provider(format!("{error:#}")))?;
                     replica_count += 1;
                 }
 
@@ -449,7 +441,6 @@ fn collect_dir_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>
 struct PeerIpfsProvider {
     content: Arc<PeerContentProvider>,
     imported: Mutex<HashSet<String>>,
-    pinned: Mutex<HashSet<String>>,
 }
 
 impl PeerIpfsProvider {
@@ -457,7 +448,6 @@ impl PeerIpfsProvider {
         Arc::new(Self {
             content,
             imported: Mutex::new(HashSet::new()),
-            pinned: Mutex::new(HashSet::new()),
         })
     }
 }
@@ -493,15 +483,15 @@ impl Provider for PeerIpfsProvider {
                 json!({ "status": "ok", "data": { "cid": cid } })
             }
             Some("pin_status") => {
-                let pinned = self.pinned.lock().await.contains(&cid);
+                let pinned = self.content.pinned.lock().await.contains(&cid);
                 json!({ "status": "ok", "data": { "pinned": pinned } })
             }
             Some("pin") => {
-                self.pinned.lock().await.insert(cid);
+                self.content.pinned.lock().await.insert(cid);
                 json!({ "status": "ok", "data": {} })
             }
             Some("unpin") => {
-                self.pinned.lock().await.remove(&cid);
+                self.content.pinned.lock().await.remove(&cid);
                 json!({ "status": "ok", "data": {} })
             }
             _ => json!({ "status": "error", "code": "unsupported" }),
@@ -509,7 +499,43 @@ impl Provider for PeerIpfsProvider {
     }
 }
 
+struct DisconnectAtPlacement {
+    peer_did: String,
+    source_home: PathBuf,
+    request_id: Digest32,
+    before_disconnect: std::sync::Mutex<Option<(Digest32, Vec<RuntimeMintNodeReceipt>)>>,
+}
+
+impl DisconnectAtPlacement {
+    fn disconnected(&self, peer_did: &str, invocation: &ProviderInvocation) -> bool {
+        if peer_did != self.peer_did {
+            return false;
+        }
+        let mut observed = self.before_disconnect.lock().unwrap();
+        if observed.is_none() && invocation.target == "content" && invocation.op == "admission" {
+            let journal = runtime_mint_journal(&self.source_home);
+            let scan = journal
+                .find_mint_record_for_intent(self.request_id)
+                .unwrap();
+            let mint = scan.open().unwrap();
+            assert_eq!(
+                mint.custody_terminal(),
+                Some(RuntimeCustodyTerminalKind::CustodyProvisioned)
+            );
+            assert!(mint.content_availability().is_none());
+            let receipts = mint.accepted_orphans();
+            assert_eq!(receipts.len(), 3);
+            *observed = Some((
+                mint.draft().mint_id(),
+                receipts.into_iter().cloned().collect(),
+            ));
+        }
+        observed.is_some()
+    }
+}
+
 struct MultiHomeCarrierInvoker {
+    disconnect: Option<Arc<DisconnectAtPlacement>>,
     caller_pubkey: iroh::PublicKey,
     routes: HashMap<String, Arc<PeerReplicaTarget>>,
 }
@@ -525,6 +551,15 @@ impl ProviderCarrierInvoker for MultiHomeCarrierInvoker {
         let ProviderCarrierRoute::PeerDid { peer_did, .. } = route else {
             return Err(ProviderError::Provider("expected PeerDid route".into()));
         };
+        if self
+            .disconnect
+            .as_ref()
+            .is_some_and(|cutoff| cutoff.disconnected(peer_did, invocation))
+        {
+            return Err(ProviderError::Unavailable(format!(
+                "peer {peer_did} went offline"
+            )));
+        }
         let target = self
             .routes
             .get(peer_did)
@@ -552,12 +587,8 @@ impl ProviderCarrierInvoker for MultiHomeCarrierInvoker {
         )
         .await
         .map_err(|err| ProviderError::Provider(format!("carrier invoke refused: {err}")))?;
-        if raw.get("ok").and_then(Value::as_bool) == Some(true) {
-            if let Some(result) = raw.get("result") {
-                return Ok(result.clone());
-            }
-        }
-        Ok(raw)
+        crate::carrier::carrier_provider_result_for_test(raw)
+            .map_err(|error| ProviderError::Provider(format!("{error:#}")))
     }
 }
 
@@ -647,6 +678,55 @@ fn local_only_three_node_composition_stays_on_local_path() {
 #[cfg(unix)]
 #[tokio::test]
 async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_creator_is_offline() {
+    isolated_owner_member_mint_fixture(OwnerPoolScenario::AllOnline).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn enrolled_owner_and_one_remote_home_hold_the_missing_members_delivery() {
+    isolated_owner_member_mint_fixture(OwnerPoolScenario::OneThenTwoHomes).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn enrolled_owner_completes_when_third_member_leaves_after_accepting_its_share() {
+    isolated_owner_member_mint_fixture(OwnerPoolScenario::ThirdLeavesAtPlacement).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerPoolScenario {
+    AllOnline,
+    OneThenTwoHomes,
+    ThirdLeavesAtPlacement,
+}
+
+#[cfg(unix)]
+async fn isolated_owner_member_mint_fixture(scenario: OwnerPoolScenario) {
+    // This test configures its own pool as the default WCI pool. Keep that
+    // process-wide environment isolated from concurrent tests.
+    const CHILD: &str = "ELASTOS_TEST_OWNER_QUORUM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    owner_member_mint_fixture(scenario).await;
+}
+
+#[cfg(unix)]
+async fn owner_member_mint_fixture(scenario: OwnerPoolScenario) {
+    let initially_offline = scenario == OwnerPoolScenario::OneThenTwoHomes;
+    let needs_handoff = scenario != OwnerPoolScenario::AllOnline;
     let protect_binary = required_test_binary_path(TEST_PROTECT_PROVIDER_BIN_ENV);
     let custody_binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
     let now = crate::auth::now_ts();
@@ -736,27 +816,8 @@ async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_cr
     let reg_b = Arc::new(ProviderRegistry::new());
     let reg_c = Arc::new(ProviderRegistry::new());
 
-    let mut peers_map = HashMap::new();
-    peers_map.insert(
-        member_b_did.clone(),
-        Arc::new(PeerReplicaTarget {
-            data_dir: member_b_dir.clone(),
-            registry: reg_b.clone(),
-        }),
-    );
-    peers_map.insert(
-        member_c_did.clone(),
-        Arc::new(PeerReplicaTarget {
-            data_dir: member_c_dir.clone(),
-            registry: reg_c.clone(),
-        }),
-    );
-    let owner_content = PeerContentProvider::new(
-        &owner_dir,
-        owner_did.clone(),
-        owner_key.clone(),
-        Arc::new(peers_map),
-    );
+    let owner_content =
+        PeerContentProvider::new(&owner_dir, owner_did.clone(), owner_key.clone(), &owner_reg);
 
     let mut owner_routes = HashMap::new();
     owner_routes.insert(
@@ -773,10 +834,22 @@ async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_cr
             registry: reg_c.clone(),
         }),
     );
+    if initially_offline {
+        owner_routes.remove(&member_c_did);
+    }
+    std::env::set_var(
+        crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV,
+        crate::custody_pool_descriptor::owner_pool_address(&owner_dir).unwrap(),
+    );
     owner_reg
         .set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
+            disconnect: None,
             caller_pubkey: owner_pubkey,
-            routes: owner_routes,
+            routes: if initially_offline {
+                HashMap::new()
+            } else {
+                owner_routes.clone()
+            },
         }))
         .await;
     register_protect_provider(&owner_reg, &protect_binary)
@@ -788,6 +861,10 @@ async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_cr
         .unwrap();
     owner_reg
         .register_sub_provider("content", owner_content.clone())
+        .await
+        .unwrap();
+    owner_reg
+        .register_sub_provider("ipfs", PeerIpfsProvider::new(owner_content.clone()))
         .await
         .unwrap();
     start_custody_provider_at_boot(&owner_reg, Some(&custody_binary), &owner_dir)
@@ -861,11 +938,12 @@ async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_cr
             }),
         );
         reg.set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
+            disconnect: None,
             caller_pubkey: pubkey,
             routes: back_route,
         }))
         .await;
-        let content = PeerContentProvider::new(&dir, did.clone(), key, Arc::new(HashMap::new()));
+        let content = PeerContentProvider::new(&dir, did.clone(), key, &reg);
         let ipfs = PeerIpfsProvider::new(content.clone());
         reg.register_sub_provider("content", content.clone())
             .await
@@ -912,11 +990,100 @@ async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_cr
         listing: None,
         pool_did: None,
     };
-    let facts =
+    let cutoff = if scenario == OwnerPoolScenario::ThirdLeavesAtPlacement {
+        let request_id = runtime_mint_journal(&owner_dir)
+            .current_attempt(
+                &input.principal_id,
+                &input.object_uri,
+                &input.source_storage,
+            )
+            .unwrap()
+            .request_id();
+        let cutoff = Arc::new(DisconnectAtPlacement {
+            peer_did: member_c_did.clone(),
+            source_home: owner_dir.clone(),
+            request_id,
+            before_disconnect: std::sync::Mutex::new(None),
+        });
+        owner_reg
+            .set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
+                disconnect: Some(cutoff.clone()),
+                caller_pubkey: owner_pubkey,
+                routes: owner_routes.clone(),
+            }))
+            .await;
+        Some(cutoff)
+    } else {
+        None
+    };
+    let saved = if initially_offline {
+        publish_runtime_custody_library_object_content(
+            &owner_dir,
+            owner_reg.clone(),
+            input.clone(),
+        )
+        .await
+        .expect_err("one custody Home cannot complete this mint");
+        let journal = runtime_mint_journal(&owner_dir);
+        let attempt = journal
+            .current_attempt(
+                &input.principal_id,
+                &input.object_uri,
+                &input.source_storage,
+            )
+            .unwrap();
+        let intent = journal.load_intent(attempt.request_id()).unwrap();
+        assert!(intent.protect_requires_retained_package());
+        let scan = journal
+            .find_mint_record_for_intent(intent.request_id())
+            .unwrap();
+        let partial = scan.open().unwrap();
+        assert_eq!(partial.accepted_orphans().len(), 1);
+        assert_eq!(partial.accepted_orphans()[0].node_public_key(), npk_a);
+        assert!(partial.content_availability().is_none());
+        let (_, identity, envelope) =
+            crate::protected_content_runtime::mint_staging::MintStaging::open::<
+                ChunkedPayloadObjectIdentityV1,
+            >(&owner_dir, intent.request_id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            envelope.key_envelope_identity().unwrap(),
+            *partial.draft().key_envelope()
+        );
+        assert_eq!(
+            identity.encrypted_content(),
+            partial.draft().encrypted_content()
+        );
+        // With Protect removed, only the saved ciphertext can finish this attempt.
+        owner_reg
+            .unregister_runtime_provider_target(PROTECT_PROVIDER_ID)
+            .await
+            .unwrap();
+        owner_reg
+            .set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
+                disconnect: None,
+                caller_pubkey: owner_pubkey,
+                routes: owner_routes,
+            }))
+            .await;
+        Some(partial.draft().mint_id())
+    } else {
+        None
+    };
+    let source_uri = input.object_uri.clone();
+    let mut facts =
         publish_runtime_custody_library_object_content(&owner_dir, owner_reg.clone(), input)
             .await
             .expect("owner-member pool mint must succeed across local + 2 remote members");
-    assert_eq!(facts.availability["replicas"], 3);
+    if let Some(id) = saved {
+        assert_eq!(
+            facts.mint_id, id,
+            "Resume must finish the original partial mint"
+        );
+    }
+    let expected_replicas = if needs_handoff { 2 } else { 3 };
+    assert_eq!(facts.availability["replicas"], expected_replicas);
 
     // Owner recorded a canonical pool mint share.
     assert!(runtime_pool_mint_record(&owner_dir, facts.mint_id)
@@ -929,6 +1096,68 @@ async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_cr
     let persisted = runtime_mint_journal(&owner_dir)
         .load(facts.mint_id)
         .unwrap();
+    if let Some(cutoff) = cutoff {
+        let (initial_id, original_receipts) = cutoff
+            .before_disconnect
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the third member disconnected at its first content admission");
+        assert_eq!(facts.mint_id, initial_id);
+        assert_eq!(
+            persisted.accepted_orphans(),
+            original_receipts.iter().collect::<Vec<_>>()
+        );
+    }
+    let local_copy = crate::custody_consent::member_copy(&owner_dir, &facts.content_cid)
+        .unwrap()
+        .expect("enrolled owner must have its own charged custody duty");
+    assert!(local_copy.borrowed && local_copy.prelisting);
+    assert_eq!(local_copy.pool_fingerprint, pool_fp);
+    assert_eq!(local_copy.owner_did, owner_did);
+    assert!(local_copy.bytes >= plaintext.len() as u64);
+    assert_eq!(
+        crate::carrier::local_cid_pinned(&owner_reg, &facts.content_cid).await,
+        Some(true)
+    );
+    if needs_handoff {
+        let evidence = persisted
+            .quorum_evidence()
+            .expect("journal has two holder receipts");
+        assert_eq!(evidence.missing_recipient(), npk_c);
+        let mut holders = evidence
+            .copies()
+            .each_ref()
+            .map(|copy| copy.holder_receipt().node_public_key());
+        holders.sort();
+        let mut expected = [npk_a, npk_b];
+        expected.sort();
+        assert_eq!(holders, expected);
+        for dir in [&owner_dir, &member_b_dir] {
+            assert!(crate::carrier::mint_handoff_storage_bytes(dir).unwrap() > 0);
+        }
+        assert_eq!(
+            crate::carrier::mint_handoff_storage_bytes(&member_c_dir).unwrap(),
+            0
+        );
+        assert!(
+            crate::custody_consent::member_copy(&member_c_dir, &facts.content_cid)
+                .unwrap()
+                .is_none()
+        );
+        let remote_copy = crate::custody_consent::member_copy(&member_b_dir, &facts.content_cid)
+            .unwrap()
+            .expect("second holder must have a charged custody copy");
+        assert!(remote_copy.prelisting);
+        assert_eq!(remote_copy.pool_fingerprint, pool_fp);
+        assert_eq!(remote_copy.bytes, local_copy.bytes);
+        return;
+    }
+    assert!(persisted.quorum_evidence().is_none());
+    assert_eq!(
+        crate::carrier::mint_handoff_storage_bytes(&owner_dir).unwrap(),
+        0
+    );
     for (dir, did, npk, secret, _, content) in &member_fixtures {
         let copy = crate::custody_consent::member_copy(dir, &facts.content_cid)
             .unwrap()
@@ -965,6 +1194,138 @@ async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_cr
         );
     }
 
+    let record = runtime_pool_mint_record(&owner_dir, facts.mint_id)
+        .unwrap()
+        .unwrap();
+    let share_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&record.mint_share_base64)
+        .unwrap();
+    let share = SignedPoolMintShareAnyV1::from_canonical_bytes(&share_bytes).unwrap();
+    assert!(
+        share.origin().is_some(),
+        "mint share must be V2 with origin"
+    );
+
+    let awaits_listing = async |dir: &Path, content_cid: &str| {
+        crate::custody_consent::prelisting_gc::local_mint_copy_awaits_listing(
+            &owner_reg,
+            dir,
+            &share,
+            content_cid,
+            "listing-cid",
+        )
+        .await
+    };
+    assert!(awaits_listing(&owner_dir, &facts.content_cid)
+        .await
+        .unwrap());
+    assert!(!awaits_listing(&member_b_dir, &facts.content_cid)
+        .await
+        .unwrap());
+    crate::custody_consent::forget_member_copy(&owner_dir, &facts.content_cid, &pool_fp).unwrap();
+    assert!(awaits_listing(&owner_dir, &facts.content_cid)
+        .await
+        .unwrap());
+    assert!(awaits_listing(&owner_dir, "different-content-cid")
+        .await
+        .is_err());
+    let default_var = crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV;
+    let default_address = std::env::var(default_var).unwrap();
+    std::env::remove_var(default_var);
+    assert!(!awaits_listing(&owner_dir, &facts.content_cid)
+        .await
+        .unwrap());
+    std::env::set_var(default_var, default_address);
+    // Restore the genuine prelisting charge, then place the ordinary listing
+    // through the same entry point as the finalized Library publication.
+    crate::custody_consent::record_member_copy(&owner_dir, local_copy).unwrap();
+    let publish = async |request: Value| {
+        owner_content.send_raw(&request).await.unwrap()["data"]["cid"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let metadata_cid = publish(json!({
+        "op": "publish", "object_kind": "metadata",
+        "files": [{"path": "metadata.json", "data": base64::engine::general_purpose::STANDARD.encode(b"{}")}],
+    })).await;
+    let terminal = elastos_protected_content_runtime::RuntimeMintCreatorTerminalEvidence::new(
+        &metadata_cid,
+        format!("ipfs://{metadata_cid}"),
+        format!("0x{}", "42".repeat(20)),
+        "eip155:11155111",
+        "sepolia",
+        format!("0x{}", "22".repeat(20)),
+        "0x7",
+        format!("0x{}", "22".repeat(20)),
+        "0x5",
+        "0xa",
+        format!("0x{}", "00".repeat(20)),
+        None,
+        format!("0x{}", "33".repeat(32)),
+        now,
+    )
+    .unwrap();
+    let mut package = super::super::runtime_custody_creator_listing_package(
+        &owner_dir,
+        &persisted,
+        &facts,
+        owner_principal,
+        &terminal,
+        None,
+    )
+    .unwrap();
+    let item =
+        elastos_protected_content_runtime::RuntimeMintedItemV1::from_creator_terminal(&terminal)
+            .unwrap();
+    let policy = policy_body_for(
+        persisted.draft().encrypted_content().clone(),
+        persisted.draft().content_access_id(),
+        RightsActionV1::View,
+    )
+    .with_expected_item(item.expected_item());
+    package.schema = "elastos.protected-content.portable-listing/v2".to_owned();
+    package.sealed_rights_policy_base64 =
+        Some(base64::engine::general_purpose::STANDARD.encode(policy.canonical_bytes().unwrap()));
+    let listing_cid = publish(json!({
+        "op": "publish", "object_kind": "protected-content-listing",
+        "publisher_did": package.publisher_profile_did, "object_did": package.content_id,
+        "links": [{"rel": "encrypted-content", "cid": facts.content_cid}, {"rel": "metadata", "cid": metadata_cid}],
+        "files": [{"path": "listing.json", "data": base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&package).unwrap())}],
+    })).await;
+    let listing_uri = format!("elastos://{listing_cid}");
+    facts.listing_uri = Some(listing_uri.clone());
+    super::super::persist_runtime_custody_creator_listing(
+        &owner_dir,
+        &persisted,
+        package,
+        owner_principal,
+        listing_uri,
+    )
+    .unwrap();
+    crate::library::record_runtime_custody_publication_for_test(
+        &owner_dir,
+        owner_principal,
+        &source_uri,
+        &facts,
+    )
+    .unwrap();
+    crate::api::gateway::place_runtime_custody_listing_copies(
+        &owner_reg,
+        &owner_dir,
+        facts.mint_id,
+    )
+    .await;
+    for cid in [&facts.content_cid, &listing_cid, &metadata_cid] {
+        let duty = crate::custody_consent::member_copy_for_pool(&owner_dir, cid, &pool_fp).unwrap();
+        assert!(!duty.prelisting && duty.bytes > 0);
+        assert_eq!(duty.owner_did, owner_did);
+        assert_eq!(
+            crate::carrier::local_cid_pinned(&owner_reg, cid).await,
+            Some(true)
+        );
+    }
+
     // 4. Take Creator (Owner) OFFLINE and verify 2-of-3 buyer release & decryption from Member B + Member C!
     owner_reg
         .unregister_runtime_provider_target(PROTECT_PROVIDER_ID)
@@ -981,18 +1342,6 @@ async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_cr
     else {
         panic!("expected object identity");
     };
-    let record = runtime_pool_mint_record(&owner_dir, facts.mint_id)
-        .unwrap()
-        .unwrap();
-    let share_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&record.mint_share_base64)
-        .unwrap();
-    let share = SignedPoolMintShareAnyV1::from_canonical_bytes(&share_bytes).unwrap();
-    assert!(
-        share.origin().is_some(),
-        "mint share must be V2 with origin"
-    );
-
     // Buyer Home uses `owner_descriptor` with Owner unreachable, reaching Member B + Member C over Carrier.
     let buyer_tmp = crate::protected_content_config::tests::safe_ancestor_tempdir();
     let buyer_dir = buyer_tmp.path().join("buyer");
@@ -1017,6 +1366,7 @@ async fn owner_member_pool_mint_promotes_descriptor_replicates_and_reads_when_cr
     );
     buyer_reg
         .set_carrier_invoker(Arc::new(MultiHomeCarrierInvoker {
+            disconnect: None,
             caller_pubkey: buyer_pubkey,
             routes: buyer_routes,
         }))

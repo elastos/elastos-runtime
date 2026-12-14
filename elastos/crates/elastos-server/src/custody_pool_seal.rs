@@ -58,6 +58,17 @@ use crate::protected_content_runtime::{
     PROTECTED_CONTENT_OBJECT_EPC1_PATH, PROTECTED_CONTENT_REPLICATION_POLICY, PROTECT_PROVIDER_ID,
 };
 
+pub(crate) const SEAL_SHARE_RECEIPTS_PENDING: &str = "seal_share_receipts_pending";
+
+#[derive(Debug)]
+struct RemoteSealShareReceiptsPending;
+
+impl std::fmt::Display for RemoteSealShareReceiptsPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(SEAL_SHARE_RECEIPTS_PENDING)
+    }
+}
+
 /// Authorities captured at Open and carried unchanged to publication.
 pub struct RemoteSealOpenAuthority {
     pub descriptor: SignedPoolDescriptorAnyV1,
@@ -247,7 +258,7 @@ impl RemoteObjectUploadStaging {
             }
         }
         if let Some(error) = failure {
-            return Err(error);
+            return Err(error.context(RemoteSealShareReceiptsPending));
         }
         Ok(&self.delivered_shares)
     }
@@ -1007,6 +1018,8 @@ pub async fn prepare_remote_seal_open(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use base64::Engine as _;
     use ed25519_dalek::Signer as _;
     use elastos_protected_content_contracts::test_fixtures::{
@@ -1024,6 +1037,7 @@ mod tests {
     #[derive(Default)]
     struct ShareDeliveryFixture {
         requests: std::sync::Mutex<BTreeMap<NodePublicKey, usize>>,
+        third_offline: AtomicBool,
     }
 
     struct SealIngressFixture<'a> {
@@ -1145,6 +1159,11 @@ mod tests {
             let mut requests = self.requests.lock().unwrap();
             let count = requests.entry(node).or_default();
             *count += 1;
+            if node == node_public_key(3) && self.third_offline.load(Ordering::Relaxed) {
+                return Err(elastos_runtime::provider::ProviderError::Unavailable(
+                    "fixture member offline".into(),
+                ));
+            }
             let reply = RemoteShareProvisionReplyV1 {
                 selected_node_public_key: *node.as_bytes(),
                 record_sha256: *record.record_sha256().as_bytes(),
@@ -1524,7 +1543,11 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-            assert_eq!(refused.to_string(), "seal_share_receipt_mismatch");
+            assert!(refused.is::<RemoteSealShareReceiptsPending>());
+            assert_eq!(
+                refused.root_cause().to_string(),
+                "seal_share_receipt_mismatch"
+            );
             assert_eq!(staged.delivered_shares.len(), 2);
             assert!(store.is_dir());
             assert!(matches!(
@@ -1744,7 +1767,7 @@ mod tests {
 
             check_remote_dash_publication(&registry, &source.endpoint_did, &descriptor, &request)
                 .await;
-            check_library_remote_mint(&data_dir, &registry, &descriptor, content).await;
+            check_library_remote_mint(&data_dir, &registry, &descriptor, content, &carrier).await;
 
             registry
                 .unregister_runtime_provider_target(PROTECT_PROVIDER_ID)
@@ -1861,6 +1884,7 @@ mod tests {
         sealer: &Arc<ProviderRegistry>,
         initial: &SignedPoolDescriptorAnyV1,
         content: Arc<crate::protected_content_runtime::tests::ContentAvailabilityTestProvider>,
+        shares: &ShareDeliveryFixture,
     ) {
         use crate::protected_content_runtime::{
             publish_runtime_custody_library_object, publish_runtime_custody_library_object_content,
@@ -1938,7 +1962,7 @@ mod tests {
         .unwrap();
         let registry = Arc::new(ProviderRegistry::new());
         registry
-            .register_sub_provider("content", content)
+            .register_sub_provider("content", content.clone())
             .await
             .unwrap();
         crate::protected_content_runtime::tests::register_remote_seal_provisional_policy_fixture(
@@ -1978,6 +2002,22 @@ mod tests {
         let mint = || {
             publish_runtime_custody_library_object_content(&home, registry.clone(), input.clone())
         };
+        let imports_before = content.requests().await.len();
+        shares.third_offline.store(true, Ordering::Relaxed);
+        let blocked = mint().await.unwrap_err();
+        let response = crate::library::provider_error_from_for_test(&blocked);
+        assert_eq!(
+            response["attempt_conflict"]["reason"],
+            "remote_seal_shares_pending"
+        );
+        assert_eq!(response["attempt_conflict"]["can_resume"], true);
+        assert_eq!(response["attempt_conflict"]["can_start_over"], false);
+        assert!(response["message"]
+            .as_str()
+            .unwrap()
+            .contains("every custody Home"));
+        assert_eq!(content.requests().await.len(), imports_before);
+        shares.third_offline.store(false, Ordering::Relaxed);
         let facts = mint().await.unwrap();
         let journal = runtime_mint_journal(&home);
         let (recorded_descriptor, request, completion) = journal
@@ -2002,12 +2042,12 @@ mod tests {
         assert!(!record.all_receipts_present());
         assert_eq!(
             *transport.calls.lock().unwrap(),
-            ["seal.open", "seal.part", "seal.finalize"]
+            ["seal.open", "seal.part", "seal.finalize", "seal.finalize"]
         );
         let replay = mint().await.unwrap();
         assert_eq!(replay.mint_id, facts.mint_id);
         assert_eq!(replay.content_cid, facts.content_cid);
-        assert_eq!(transport.calls.lock().unwrap().len(), 3);
+        assert_eq!(transport.calls.lock().unwrap().len(), 4);
         let mut changed_object = input.clone();
         changed_object.wallet_account_id = "different-wallet".into();
         let object_err =
@@ -2022,7 +2062,7 @@ mod tests {
                 crate::protected_content_runtime::RuntimeCustodyAttemptConflictReason::AuthorityChanged
             )
         );
-        assert_eq!(transport.calls.lock().unwrap().len(), 3);
+        assert_eq!(transport.calls.lock().unwrap().len(), 4);
 
         std::fs::write(
             home.join("config.toml"),

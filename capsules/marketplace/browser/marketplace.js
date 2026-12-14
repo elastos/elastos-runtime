@@ -9,7 +9,6 @@ import {
   parseRuntimeCustodyListings,
   uint256Decimal,
   viewerForListing,
-  marketListingLinkFromInput,
   marketListingStartFromInput,
   runtimeListingStateCopy,
   feeReplacementStatusCopy,
@@ -1485,8 +1484,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ? document.activeElement.dataset.action : null;
     drawSections();
     if (menu && !menu.isConnected) {
-      const trigger = Array.from(els.storeSections.querySelectorAll('[data-action="card-menu"]'))
-        .find(button => button.dataset.mint === menu.dataset.mint);
+      const trigger = cardMenuTrigger(menu.dataset.mint);
       if (trigger) {
         if (menu.getAttribute("aria-expanded") === "true") openCardMenu(trigger);
         if (focusedAction) {
@@ -1816,10 +1814,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return (meta && meta.title) || listing.displayName;
   }
 
-  // While the remote market needs approval, this Home's own mints and purchases
-  // stay on Explore in a section of their own, apart from the index catalog.
+  // Keep Home listings in their own section while the catalog is unavailable
+  // or still needs approval.
   function exploreSplitListings(listings) {
-    if (state.mediaTab !== "explore" || !state.catalogNeedsApproval) {
+    if (state.mediaTab !== "explore" || (state.catalogReady && !state.catalogNeedsApproval)) {
       return { local: [], market: listings };
     }
     return {
@@ -1835,7 +1833,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return `
       <section class="section explore-local-section">
         <div class="section-head">
-          <h2>Your items <span class="n">${localListings.length}</span></h2>
+          <h2>${state.catalogReady ? "Your items" : "Listings on this Home"} <span class="n">${localListings.length}</span></h2>
         </div>
         <div class="grid videos">
           ${localListings.map(renderMediaCard).join("")}
@@ -1845,12 +1843,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function renderExploreSections() {
-    if (state.mediaTab === "explore" && !state.catalogReady) {
-      renderMarketPending();
+    const marketPending = state.mediaTab === "explore" && !state.catalogReady;
+    const listings = marketPending
+      ? filteredMediaListings(state.mediaListings.filter((listing) => listing.accessState !== "creator"))
+      : filteredMediaListings();
+    const notice = shelfNotice() + (marketPending ? marketPendingMarkup(listings.length > 0) : "");
+    if (marketPending && !listings.length) {
+      renderExploreChips(new Map(), 0);
+      els.storeSections.innerHTML = notice;
+      bindAppActions(els.storeSections);
       return;
     }
-    const listings = filteredMediaListings();
-    const notice = shelfNotice();
     if (!listings.length) {
       // The notes ride with the empty shelf too. A person whose only item was
       // refused, or whose market still needs approval, is looking at an empty
@@ -1962,18 +1965,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     `;
   }
 
-  // Explore before the market has answered: loading while a read is in
-  // flight (the automatic retry included), and a plain statement with a way
-  // to ask again once it could not be reached. This Home's own items stay in
-  // My listings meanwhile; standing alone here they would read as the market.
-  function renderMarketPending() {
-    renderExploreChips(new Map(), 0);
+  // Keep catalog status separate from listings already verified by this Home.
+  function marketPendingMarkup(hasLocalListings) {
     if (state.catalogFailed && !state.catalogLoading) {
-      els.storeSections.innerHTML = `
+      return `
         <div class="market-unreachable" role="status">
           ${emptyState(
             "Couldn’t reach the market.",
-            "Other people’s items could not be read just now. Your own items are in My listings.",
+            "Try again to load the public catalog.",
             icons.media,
           )}
         </div>
@@ -1981,11 +1980,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           <button type="button" class="store-pill" data-action="retry-market">Try again</button>
         </div>
       `;
-      bindAppActions(els.storeSections);
-      return;
     }
-    els.storeSections.innerHTML = `
-      <p class="sr-only" role="status">Loading the market…</p>
+    const loading = '<p class="sr-only" role="status">Loading the market…</p>';
+    if (hasLocalListings) {
+      return loading;
+    }
+    return `
+      ${loading}
       <section class="section" aria-hidden="true">
         <div class="grid videos">${skeletonCards("video", EXPLORE_ROW_LIMIT)}</div>
       </section>
@@ -2519,8 +2520,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     );
   }
 
-  function filteredMediaListings() {
-    return exploreSourceItems().filter((listing) => {
+  function filteredMediaListings(source = exploreSourceItems()) {
+    return source.filter((listing) => {
       if (!state.search) {
         return true;
       }
@@ -3094,7 +3095,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (!listing || listing.accessState !== "creator") {
       return;
     }
-    detailPreviousFocus = document.activeElement;
+    // Share replaces the card menu. A single Escape returns to the card.
+    detailPreviousFocus = cardMenuTrigger(mintId) || document.activeElement;
+    closeCardMenus();
     els.detailContent.innerHTML = `
       <header class="modal-header">
         <div class="modal-title-section">
@@ -3164,9 +3167,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     const isCardAnswer = cardAccess && answer?.schema === MARKET_CARD_ACCESS_SCHEMA_V1;
     const parsed = isCardAnswer ? parseMarketCardAccess(answer) : parseMarketListing(answer);
-    if (!parsed.ok || (isCardAnswer && catalogLedgerKey(parsed.listing.item)
-      !== catalogLedgerKey({ ledger: start.item.ledger, tokenId: start.item.token_id }))) {
+    if (!parsed.ok) {
       throw Object.assign(new Error("That listing could not be read."), { code: "malformed" });
+    }
+    if (start.item && catalogLedgerKey(parsed.listing.item) !== catalogLedgerKey(start.item)) {
+      throw Object.assign(new Error(marketListingErrorMessage("asset_mismatch")), { code: "asset_mismatch" });
     }
     return { legacy: false, listing: parsed.listing };
   }
@@ -3890,7 +3895,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     els.detailModal.classList.remove("active");
     currentOfferListing = null;
     currentOfferSheetProperties = false;
-    const restore = detailPreviousFocus;
+    const restore = detailPreviousFocus?.dataset?.action === "card-menu"
+      ? cardMenuTrigger(detailPreviousFocus.dataset.mint) : detailPreviousFocus;
     detailPreviousFocus = null;
     if (restore && typeof restore.focus === "function" && document.contains(restore)) {
       restore.focus();
@@ -4069,12 +4075,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // `ListingObject`, which opens the offer sheet instead -- nothing here
   // decides that an item is genuine either way.
   async function importListing(value) {
-    const start = typeof marketStartFromInput === "function"
-      ? marketStartFromInput(value)
-      : (() => {
-        const link = marketLinkFromInput(value);
-        return link ? { token_uri: link } : null;
-      })();
+    const start = marketListingStartFromInput(value);
     if (!start) {
       showToast("That does not look like a listing link.", true);
       return;
@@ -4094,8 +4095,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ? crypto.randomUUID()
         : `listing-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
       const result = await readMarketListing(start, actionId);
-      const link = start.token_uri || "";
-      if (result.legacy && link) {
+      if (result.legacy) {
+        const link = start.token_uri;
+        if (!link) {
+          showToast("That item could not be loaded.", true);
+          return;
+        }
         await postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId);
         els.importInput.value = "";
         showToast("Listing added.", false);
@@ -4114,19 +4119,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       marketReadSlots.resume();
       render();
     }
-  }
-
-  // Only `elastos://` or `ipfs://` plus exactly a folder CID -- a shared link
-  // names the asset alone (shared-context.md D3), never a seller. The one
-  // path Runtime also accepts, `ipfs://<cid>/<file>` (a token URI names the
-  // file inside the folder), is cut back to its folder first. Checked before
-  // Runtime is asked anything.
-  function marketLinkFromInput(value) {
-    return marketListingLinkFromInput(value);
-  }
-
-  function marketStartFromInput(value) {
-    return marketListingStartFromInput(value);
   }
 
   function openInboxFromMarketplace() {
@@ -4666,6 +4658,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A menu stays open only while it is being used. Anywhere else, Escape and
   // the next click close it -- including a click on the control that opened
   // it, which is what makes it a toggle.
+  function cardMenuTrigger(mintId) {
+    return Array.from(els.storeSections.querySelectorAll('[data-action="card-menu"]'))
+      .find(button => button.dataset.mint === mintId);
+  }
+
   function openCardMenu(trigger) {
     const menu = trigger.parentElement.querySelector(".menu-list");
     menu.hidden = false;

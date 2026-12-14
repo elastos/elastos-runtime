@@ -1,5 +1,8 @@
 use super::*;
 
+mod pool;
+pub(crate) use pool::{provision_prepared_pool_mint, PreparedPoolMint};
+
 /// One snapshot of this Home's `config.toml`, or `None` when it is missing
 /// or unreadable. Flags that must agree are read from one snapshot.
 pub(crate) fn read_home_config(data_dir: &Path) -> Option<toml::Table> {
@@ -214,50 +217,6 @@ pub(super) async fn restore_completed_pool_mint(
     Ok(())
 }
 
-/// One immutable signed statement for custody dispatch, listing and availability.
-pub(super) struct PreparedPoolMint<'a> {
-    data_dir: &'a Path,
-    descriptor: &'a SignedPoolDescriptorAnyV1,
-    statement: elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
-}
-
-impl<'a> PreparedPoolMint<'a> {
-    pub(super) fn prepare(
-        data_dir: &'a Path,
-        draft: &RuntimeMintDraft,
-        descriptor: Option<&'a SignedPoolDescriptorAnyV1>,
-        policy: &RightsPolicyBodyV1,
-        device_key: &elastos_runtime::signature::SigningKey,
-        request_id: Digest32,
-    ) -> anyhow::Result<Option<Self>> {
-        let Some(descriptor) = descriptor else {
-            return Ok(None);
-        };
-        let statement = record_runtime_pool_mint(
-            data_dir,
-            draft,
-            descriptor,
-            policy,
-            device_key,
-            Some(request_id),
-        )?;
-        Ok(Some(Self {
-            data_dir,
-            descriptor,
-            statement,
-        }))
-    }
-
-    pub(super) fn provisioning(
-        &self,
-    ) -> elastos_protected_content_runtime::RuntimeMintPoolProvisioning {
-        elastos_protected_content_runtime::RuntimeMintPoolProvisioning::new(
-            self.descriptor.clone(),
-            self.statement.clone(),
-        )
-    }
-}
-
 pub(super) async fn publish_protected_mint_directory(
     registry: &ProviderRegistry,
     directory: &Path,
@@ -306,9 +265,15 @@ pub(super) async fn publish_protected_mint_directory(
     let scope = crate::carrier::MintReplicaScope::open(
         source.data_dir,
         &cid,
-        source.descriptor,
+        source.dispatch_descriptor(),
         &source.statement,
+        source.deferred_deadline(crate::auth::now_ts()).is_some(),
+        source
+            .pending
+            .as_ref()
+            .map_or(&[], |pair| pair.tickets().as_slice()),
     )?;
+    scope.admit_local_holder(source.registry).await?;
     let response = crate::content::ensure_placement_via_provider(
         registry,
         &cid,
@@ -320,11 +285,19 @@ pub(super) async fn publish_protected_mint_directory(
             .with_placement_targets(scope.placement_targets().to_vec())
             .with_mint_replica_scope(scope.id()),
     )
-    .await?;
+    .await;
+    scope.check_holder_versions()?;
+    let response = response?;
     phase.ok();
     // A later ensure for the same CID may replace its latest status. Verify
     // the receipt produced by this particular scoped placement.
     let receipt = protected_content_availability_receipt(&response)?;
+    if source.pending.is_some() {
+        *source
+            .scope
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mint copy scope unavailable"))? = Some(scope);
+    }
     Ok((cid, receipt))
 }
 

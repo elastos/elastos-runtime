@@ -798,6 +798,28 @@ test("hosting_lists_one_card_per_pool", () => {
   assert.equal(sharesHeldLine(1), "Holds 1 share.");
 });
 
+test("Hosting reports this holder’s delivery receipts and expired operations", () => {
+  const pool = "a".repeat(64);
+  const operation = "f".repeat(64);
+  const state = hostingState(null, NODE_ADDRESS);
+  state.summary.serving = [servingSummary({ pool_fingerprint: pool })];
+  const render = (counts) => {
+    state.servedPools = { items: readServedPools([{ pool_fingerprint: pool, status: "serving", ...counts }]) };
+    return createView(state).hostingMarkup();
+  };
+  const html = render({ pending_mint_handoffs: 2, delivered_mint_handoffs: 1,
+    recovery_mint_handoffs: [{ operation, listing_cid: "listing" }] });
+  assert.match(html, /retrying 2 custody deliveries/);
+  assert.match(html, /recorded 1 completed custody delivery/);
+  assert.match(html, /Deliveries that need operator recovery \(1\)/);
+  assert.ok(html.includes(`data-value="${operation}"`));
+  assert.match(html, /data-value="listing"/);
+  assert.match(render({ pending_mint_handoffs: null }), /delivery status is unavailable/);
+  for (const counts of [{}, { pending_mint_handoffs: 0, delivered_mint_handoffs: 0 }]) {
+    assert.doesNotMatch(render(counts), /completed custody|Reduced redundancy|third Home/);
+  }
+});
+
 test("Pools on a Home that serves other pools still forms its own pool", () => {
   // Plan B T2.2 (removal approved 2026-11-12 10:35): a Home may own a pool
   // and serve others.

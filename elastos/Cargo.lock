@@ -1291,6 +1291,7 @@ dependencies = [
 name = "custody-provider"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "elastos-protected-content-contracts",
  "elastos-protected-content-custody",

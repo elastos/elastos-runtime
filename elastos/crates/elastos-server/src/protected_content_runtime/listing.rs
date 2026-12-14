@@ -1,3 +1,8 @@
+mod handoff;
+pub(crate) use handoff::{
+    listing_pool_mint_share, quorum_listing_holders, verify_mint_handoff_listing,
+};
+
 use super::*;
 use elastos_protected_content_provider_contracts::PROTECTION;
 use elastos_protected_content_runtime::RuntimeContentIdentityV1;
@@ -1048,24 +1053,6 @@ pub(crate) fn protected_listing_package(
         .map(|(package, decoded)| (package, decoded.key_envelope.custody_pool()))
 }
 
-/// MC-F6: the minting Home's signed share statement a pool-minted listing
-/// carries, verified for the listing's own key envelope and KID; `None` for
-/// a listing minted any other way.
-pub(crate) fn listing_pool_mint_share(
-    package: &RuntimePortableListingPackage,
-) -> anyhow::Result<Option<elastos_protected_content_contracts::SignedPoolMintShareAnyV1>> {
-    let decoded = package.decode_and_validate()?;
-    let Some(encoded) = package.pool_mint_share_b64.as_deref() else {
-        return Ok(None);
-    };
-    let mint_share: elastos_protected_content_contracts::SignedPoolMintShareAnyV1 =
-        decode_runtime_portable_contract(encoded, MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize)?;
-    mint_share
-        .verify_for_item(&decoded.key_envelope, decoded.content_access_id)
-        .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-    Ok(Some(mint_share))
-}
-
 /// MEMBER-COPIES: the custody pool a listing package's key envelope names.
 pub(crate) fn listing_custody_pool(
     package: &RuntimePortableListingPackage,
@@ -1162,18 +1149,11 @@ async fn verify_runtime_portable_metadata(
     // refuses an asset whose metadata disagrees. Checking it here turns a
     // listing that would fail silently on chain into one that fails where the
     // cause is legible. Only a listing folder has the document to check.
-    let mut public_metadata_name = None;
-    if is_listing_folder {
+    let public_name = if is_listing_folder {
         let (_, listing_bytes) =
             fetch_runtime_portable_file(registry, &package.metadata_cid, "metadata.json").await?;
         let listing: serde_json::Value = serde_json::from_slice(&listing_bytes)
             .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-        public_metadata_name = listing
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
         let expected_kid = format!("0x{}", package.content_access_id.trim_start_matches("0x"));
         if listing.get("kid").and_then(serde_json::Value::as_str) != Some(expected_kid.as_str()) {
             anyhow::bail!("Runtime custody portable listing is invalid");
@@ -1185,7 +1165,11 @@ async fn verify_runtime_portable_metadata(
                 "the mint metadata disagrees on whether a seal is required",
             );
         }
-    }
+        // Older folders can lack a public name. Current shared datasets require it.
+        shared_text(&listing, "/name").ok()
+    } else {
+        None
+    };
     if metadata.rights_policy_seal_required.is_some() {
         anyhow::ensure!(
             metadata.rights_policy_seal_required == Some(true)
@@ -1193,24 +1177,26 @@ async fn verify_runtime_portable_metadata(
             "the minted listing requires a sealed policy",
         );
     }
+    // New public manifests omit both fields. Legacy manifest and metadata
+    // documents still bind the original fields to their portable listing.
+    let matches_listing_identity = match (&metadata.name, &metadata.publisher_profile_did) {
+        (Some(name), Some(publisher)) => {
+            name == &package.display_name && publisher == &package.publisher_profile_did
+        }
+        (None, None) => is_listing_folder && metadata.rights_policy_seal_required == Some(true),
+        _ => false,
+    };
     if serde_json::to_vec(&metadata)? != bytes
         || manifest.schema != "elastos.content.object.manifest/v1"
         || manifest.kind != "directory"
         || metadata.schema != "elastos.protected-content.metadata/v1"
-        || metadata
-            .name
-            .as_deref()
-            .is_some_and(|name| name != package.display_name)
+        || !matches_listing_identity
         || metadata.mime_type != decoded.content_identity.content_type()
         || metadata.codecs != runtime_portable_content_codecs(&decoded.content_identity)
         || metadata.encrypted_content_cid != package.content_cid
         || metadata.content_access_id != package.content_access_id
         || metadata.protected_content_identity != package.content_id
         || metadata.mint_id != package.mint_id
-        || metadata
-            .publisher_profile_did
-            .as_deref()
-            .is_some_and(|did| did != package.publisher_profile_did)
         || metadata.media_identity_base64 != package.media_identity_base64
         || metadata.content_identity_base64 != package.content_identity_base64
         || metadata.key_envelope_identity_base64 != package.key_envelope_identity_base64
@@ -1219,7 +1205,7 @@ async fn verify_runtime_portable_metadata(
     {
         anyhow::bail!("Runtime custody portable listing is invalid");
     }
-    Ok(public_metadata_name)
+    Ok(public_name)
 }
 
 async fn verify_runtime_portable_chain(
@@ -1991,7 +1977,7 @@ pub(crate) async fn import_runtime_custody_listing(
     )
     .await;
     stage.result(&result);
-    let public_metadata_name = result?;
+    let public_name = result?;
     let mut stage = crate::action_trace::Stage::new("chain_verification", "chain");
     let result = tracing::Instrument::instrument(
         verify_runtime_portable_chain(&registry, &package),
@@ -2015,13 +2001,15 @@ pub(crate) async fn import_runtime_custody_listing(
         listing_uri: listing_uri.to_string(),
         package_sha256,
     };
+    let source_name = package.display_name.clone();
     let (origin, package) = if matches!(
         &verified_availability,
         elastos_protected_content_runtime::RuntimeAvailabilityEvidenceV1::VerifiedFetch(_)
     ) {
         let mut local = package;
-        if let Some(public_name) = public_metadata_name {
-            local.display_name = public_name;
+        // Use the same public title as a paid adoption of this verified item.
+        if let Some(name) = public_name {
+            local.display_name = name;
         }
         local.mint_id = hex::encode(draft.mint_id().as_bytes());
         // The original creator and token URI were chain-verified above.
@@ -2086,6 +2074,13 @@ pub(crate) async fn import_runtime_custody_listing(
                 .is_some_and(|cid| Some(cid) == runtime_adopted_asset_cid(expected_asset)) =>
             {
                 *expected_asset = asset_uri.clone();
+                // Earlier imports kept the verified source title, even if
+                // the optional source write was interrupted. Preserve the
+                // package digest. The full origin comparison below still
+                // rejects any conflicting source.
+                if existing.package.display_name == source_name {
+                    expected.package.display_name = source_name;
+                }
                 if source_listing.is_none() {
                     *source_listing = Some(source.clone());
                     true

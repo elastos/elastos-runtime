@@ -1609,6 +1609,10 @@ async fn setup_server_infrastructure_impl(
             provider_registry.clone(),
         )
         .await;
+        elastos_server::carrier::spawn_catchup_worker(
+            data_dir.clone(),
+            Arc::downgrade(&provider_registry),
+        );
 
         if let Some(path) =
             crate::find_installed_provider_binary("protected-content-decrypt-provider")

@@ -160,6 +160,9 @@ pub(crate) async fn pool_health(
         .filter(|member| member.state == MemberState::Online)
         .count();
     let online = u8::try_from(online).context("custody pool has too many members")?;
+    if online > 0 {
+        crate::carrier::wake_catchup_worker(data_dir);
+    }
     Ok(Some(PoolHealthView {
         status: pool_status(online, pool.threshold),
         online,

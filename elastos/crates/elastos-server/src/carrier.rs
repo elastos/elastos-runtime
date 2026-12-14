@@ -71,9 +71,16 @@ use gossip_state::*;
 #[cfg(test)]
 pub(crate) use gossip_state::{CursorState, GossipLifecycle, TopicAttachment, TopicEntry};
 mod mint_replica;
-#[cfg(test)]
-pub(crate) use mint_replica::active_grant as active_mint_replica_grant;
+pub(crate) use mint_replica::handoff::{
+    check_listing_recovery as check_mint_handoff_recovery,
+    confirm_listing as confirm_mint_handoff_listing, counts_by_pool as mint_handoff_counts_by_pool,
+    listing_status as mint_handoff_listing_status, query_listing as query_mint_handoff_listing,
+    storage_bytes as mint_handoff_storage_bytes, withdraw_pool as withdraw_mint_handoffs,
+    MintHandoffRecovery, MintHandoffRecoveryRequired, MintHandoffState,
+};
+pub(crate) use mint_replica::handoff_receive::receive_wire as receive_mint_handoff;
 pub(crate) use mint_replica::MintReplicaScope;
+pub use mint_replica::{spawn_catchup_worker, wake_catchup_worker};
 mod peer_cache;
 use peer_cache::PeerClientCache;
 #[path = "carrier_relay.rs"]
@@ -2764,6 +2771,7 @@ struct MemberCopyAsk {
     /// The minting Home's verified share statement, for a pool-minted item.
     statement: Option<elastos_protected_content_contracts::SignedPoolMintShareAnyV1>,
     mint_expires_at: Option<u64>,
+    require_mint_share: bool,
 }
 
 impl MemberCopyAsk {
@@ -2771,10 +2779,13 @@ impl MemberCopyAsk {
     /// it (and holds its grant), or minted this item into it and this member
     /// accepted that share (MC-F6).
     fn pool(&self, data_dir: &Path) -> Option<String> {
-        if let Some(expires_at) = self.mint_expires_at {
-            if now_secs() >= expires_at {
-                return None;
-            }
+        if self
+            .mint_expires_at
+            .is_some_and(|expires| now_secs() >= expires)
+        {
+            return None;
+        }
+        if self.require_mint_share {
             return crate::custody_consent::minter_copy_pool(
                 data_dir,
                 &self.requester,
@@ -2819,10 +2830,40 @@ pub(crate) async fn keep_member_copies(
     requester: &str,
     cid: &str,
 ) -> std::result::Result<MemberCopyOutcome, serde_json::Value> {
+    keep_listing_copies(registry, data_dir, requester, cid, false).await
+}
+
+/// Keep a minting Home's listing under its enrolled member duty. Each commit
+/// rechecks the exact signed mint share in the local custody root.
+pub(crate) async fn keep_local_mint_listing(
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &Path,
+    cid: &str,
+) -> Result<()> {
+    let member = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
+        .context("local custody Home identity is absent")?;
+    let outcome = keep_listing_copies(registry, data_dir, &member, cid, true)
+        .await
+        .map_err(|error| anyhow::anyhow!("local custody listing was refused: {error}"))?;
+    match outcome {
+        MemberCopyOutcome::Kept => Ok(()),
+        MemberCopyOutcome::Failed(reason) | MemberCopyOutcome::NotKept(reason) => {
+            anyhow::bail!("local custody listing was refused: {reason}")
+        }
+    }
+}
+
+async fn keep_listing_copies(
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &Path,
+    requester: &str,
+    cid: &str,
+    local_minter: bool,
+) -> std::result::Result<MemberCopyOutcome, serde_json::Value> {
     if validate_content_cid(cid).is_err() {
         return Ok(MemberCopyOutcome::NotKept("invalid CID"));
     }
-    if !crate::custody_consent::may_ask_for_copies(data_dir, requester) {
+    if !local_minter && !crate::custody_consent::may_ask_for_copies(data_dir, requester) {
         return Ok(MemberCopyOutcome::NotKept(
             "the requester may not ask this Home for copies",
         ));
@@ -2860,6 +2901,7 @@ pub(crate) async fn keep_member_copies(
         listing_pool,
         statement,
         mint_expires_at: None,
+        require_mint_share: local_minter,
     };
     let Some(pool) = ask.pool(data_dir) else {
         return Ok(MemberCopyOutcome::NotKept(
@@ -2900,7 +2942,15 @@ pub(crate) async fn keep_member_copies(
         Ok(None) => {}
         Err(reason) => return Ok(MemberCopyOutcome::Failed(reason)),
     }
-    keep_member_copy(registry, data_dir, &ask, &pool, cid, Some(listing)).await?;
+    if !keep_member_copy(registry, data_dir, &ask, &pool, cid, Some(listing)).await? {
+        return Ok(MemberCopyOutcome::Failed("the listing could not be kept"));
+    }
+    if let Err(error) = mint_replica::handoff::note_listing(data_dir, &package, cid).await {
+        tracing::warn!(%error, "custody handoff listing could not be kept");
+        return Ok(MemberCopyOutcome::Failed(
+            "the handoff listing could not be kept",
+        ));
+    }
     info!("carrier: this Home keeps a copy of its pool's listing");
     // STAB-09 (J4-F3(b), D3): the copies are announced as this Home's own
     // holdings, over Carrier holder records alone (never the public DHT):
@@ -2909,6 +2959,53 @@ pub(crate) async fn keep_member_copies(
         announce_member_copy(registry, data_dir, &cid).await;
     }
     Ok(MemberCopyOutcome::Kept)
+}
+
+/// Keep both handoff objects for the pool under the minter's accepted share,
+/// using the authenticated holder only as the source of staged bytes.
+async fn keep_handoff_member_copies(
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &Path,
+    minter: &str,
+    share: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
+    copies: [(&str, StagedMemberCopy); 2],
+) -> std::result::Result<(), serde_json::Value> {
+    let ask = MemberCopyAsk {
+        requester: minter.to_owned(),
+        listing_pool: share.key_envelope().custody_pool(),
+        statement: Some(share.clone()),
+        mint_expires_at: None,
+        require_mint_share: true,
+    };
+    let pool = ask
+        .pool(data_dir)
+        .ok_or_else(|| serde_json::json!({"ok": false, "code": "pool_withdrawn"}))?;
+    let cids = copies.each_ref().map(|(cid, _)| *cid);
+    for (cid, staged) in copies {
+        let bytes = staged.bytes;
+        if !commit_member_copy(registry, data_dir, &ask, &pool, cid, bytes, Some(staged)).await? {
+            return Err(serde_json::json!({
+                "ok": false,
+                "code": "copy_not_kept",
+                "error": "this Home could not keep the copy",
+            }));
+        }
+    }
+    for cid in cids {
+        if local_cid_pinned(registry, cid).await != Some(true)
+            || !crate::custody_consent::member_copy_kept_for(data_dir, cid, &pool)
+        {
+            return Err(serde_json::json!({
+                "ok": false,
+                "code": "copy_not_kept",
+                "error": "this Home could not confirm the copy",
+            }));
+        }
+    }
+    for cid in cids {
+        announce_member_copy(registry, data_dir, cid).await;
+    }
+    Ok(())
 }
 
 /// STAB-21 (D4): the cover `metadata_cid`'s document names, read from the
@@ -3099,14 +3196,32 @@ async fn stage_member_copy(
     listing: bool,
     mint_grant: Option<&serde_json::Value>,
 ) -> std::result::Result<Option<StagedMemberCopy>, serde_json::Value> {
-    let fetch = |path: String| async move {
+    let local = crate::collaboration_profile_authority::load_existing_device_did(data_dir)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(owner);
+    let fetch = |path: String, max_bytes: u64| async move {
+        if local {
+            return crate::content::fetch_verified_local_bytes_via_provider(
+                registry,
+                cid,
+                Some(&path),
+                usize::try_from(max_bytes.max(1))?,
+            )
+            .await;
+        }
         fetch_content_via_carrier_provider_invocation(
             registry, owner, "", cid, &path, None, mint_grant,
         )
         .await
         .map(|(bytes, _)| bytes)
     };
-    let manifest_bytes = match fetch(crate::content::CONTENT_OBJECT_MANIFEST_PATH.to_string()).await
+    let manifest_bytes = match fetch(
+        crate::content::CONTENT_OBJECT_MANIFEST_PATH.to_string(),
+        crate::content::MAX_LOCAL_OBJECT_MANIFEST_BYTES,
+    )
+    .await
     {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -3181,7 +3296,7 @@ async fn stage_member_copy(
         return Ok(None);
     }
     for file in &manifest.files {
-        let bytes = match fetch(file.path.clone()).await {
+        let bytes = match fetch(file.path.clone(), file.size).await {
             Ok(bytes) => bytes,
             Err(error) => {
                 warn!(error = %format!("{error:#}"), "carrier: a pool owner did not serve a copy's file");
@@ -5796,6 +5911,27 @@ async fn fetch_content_via_carrier_provider_invocation(
     Ok((bytes, remote_transfer))
 }
 
+#[cfg(test)]
+pub(crate) fn carrier_provider_result_for_test(
+    response: serde_json::Value,
+) -> Result<serde_json::Value> {
+    carrier_provider_invoke_result(response)
+}
+
+#[cfg(test)]
+pub(crate) async fn place_mint_copy_for_test(
+    registry: &ProviderRegistry,
+    peer: &str,
+    cid: &str,
+    request: &serde_json::Value,
+    data_dir: &Path,
+) -> Result<()> {
+    let target = placement_target_candidate(peer, now_secs());
+    ensure_content_via_carrier_provider_invocation(registry, &target, cid, request, Some(data_dir))
+        .await?;
+    Ok(())
+}
+
 async fn ensure_content_via_carrier_provider_invocation(
     registry: &ProviderRegistry,
     replica: &CarrierAvailabilityReplica,
@@ -5808,15 +5944,22 @@ async fn ensure_content_via_carrier_provider_invocation(
         .get("requirements")
         .or_else(|| source_request.get("availability_requirements"))
         .and_then(|requirements| requirements.get(crate::content::MINT_REPLICA_SCOPE));
-    let mint_grant = match scope {
+    let scoped_grant = match scope {
         Some(scope) => Some(
             scope
                 .as_str()
-                .and_then(|id| mint_replica::active_grant(data_dir?, cid, &replica.node_did, id))
+                .and_then(|id| mint_replica::scoped_grant(data_dir?, cid, &replica.node_did, id))
                 .context("Creator must reopen the mint transfer before placing this copy")?,
         ),
         None => None,
     };
+    let mint_grant = scoped_grant.as_ref().map(|(grant, _)| grant);
+    let handoff_scope = scoped_grant.as_ref().and_then(|(grant, scope)| {
+        grant
+            .pointer("/payload/handoff")
+            .and_then(serde_json::Value::as_str)
+            .map(|_| scope)
+    });
     // A placement target with no ticket here is reached by its peer DID
     // through Carrier discovery, the route a known pool member's read takes.
     let route = if replica.connect_ticket.trim().is_empty() {
@@ -5832,9 +5975,17 @@ async fn ensure_content_via_carrier_provider_invocation(
             Some(5_000),
         )
     };
-    let admission =
-        content_admission_via_carrier_provider_invocation(registry, &route, cid, source_request)
-            .await?;
+    let admission = content_admission_via_carrier_provider_invocation(
+        registry,
+        &route,
+        cid,
+        source_request,
+        handoff_scope.is_some(),
+    )
+    .await?;
+    if let Some(scope) = handoff_scope {
+        scope.check_handoff_admission(&replica.node_did, &admission)?;
+    }
     let mut ensure_request = serde_json::json!({
         "op": "ensure",
         "cid": cid,
@@ -5845,7 +5996,7 @@ async fn ensure_content_via_carrier_provider_invocation(
             "require_live_multi_peer_proof": false,
         },
     });
-    if let Some(grant) = &mint_grant {
+    if let Some(grant) = mint_grant {
         ensure_request["mint_replica"] = grant.clone();
     }
     if let Some(object_did) = source_request
@@ -5904,7 +6055,13 @@ async fn ensure_content_via_carrier_provider_invocation(
             "mint member did not sign its copy"
         );
         receipt["mint_replica_ack"] =
-            mint_replica::verify_ack(&grant, &replica.node_did, &ensure_response)?;
+            mint_replica::verify_ack(grant, &replica.node_did, &ensure_response).inspect_err(
+                |error| {
+                    if let Some(scope) = handoff_scope {
+                        scope.record_version_error(error);
+                    }
+                },
+            )?;
     }
 
     let status_response = registry
@@ -5955,6 +6112,18 @@ async fn ensure_content_via_carrier_provider_invocation(
         anyhow::bail!("remote content status did not prove a live replica: {status}");
     }
 
+    if let Some(grant) = mint_grant {
+        mint_replica::confirm_handoff(
+            data_dir.context("mint transfer has no Home")?,
+            cid,
+            &replica.node_did,
+            grant,
+            &remote_receipt
+                .as_ref()
+                .context("mint replica acknowledgment missing")?["mint_replica_ack"],
+        )?;
+    }
+
     Ok(CarrierReplicationProof {
         node_did: replica.node_did.clone(),
         endpoint_id: replica.endpoint_id.clone(),
@@ -5977,6 +6146,7 @@ async fn content_admission_via_carrier_provider_invocation(
     route: &ProviderCarrierRoute,
     cid: &str,
     source_request: &serde_json::Value,
+    needs_handoff: bool,
 ) -> Result<serde_json::Value> {
     let mut admission_request = serde_json::json!({
         "op": "admission",
@@ -5984,6 +6154,10 @@ async fn content_admission_via_carrier_provider_invocation(
         "availability_policy": "carrier_replica",
         "availability_requirements": carrier_source_requirements_json(source_request),
     });
+    if needs_handoff {
+        admission_request["mint_handoff_protocol"] =
+            serde_json::json!(crate::content::MINT_HANDOFF_PROTOCOL);
+    }
     if let Some(estimated_content_bytes) = carrier_admission_estimated_content_bytes(source_request)
     {
         admission_request["estimated_content_bytes"] =
@@ -10800,8 +10974,8 @@ pub(crate) mod tests {
     }
 
     #[derive(Default)]
-    struct MockCarrierProviderPlaneInvoker {
-        requests: Mutex<Vec<serde_json::Value>>,
+    pub(super) struct MockCarrierProviderPlaneInvoker {
+        pub(super) requests: Mutex<Vec<serde_json::Value>>,
         fail_ensure: bool,
         /// Connect tickets whose `ensure` always fails (a dead peer).
         fail_tickets: Vec<String>,

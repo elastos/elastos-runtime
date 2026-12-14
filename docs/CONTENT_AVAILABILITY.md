@@ -713,6 +713,12 @@ public CID can expose encrypted bytes
 
 ### Remote sealer publication
 
+For remote sealing of a PDF or DASH video, the sealer verifies a key share
+receipt from every member of the item's custody committee before publishing
+the package. With two receipts in a three-member pool, Wallet approval waits.
+Choosing Resume retries the outstanding share delivery in the active seal
+session and keeps the receipts the sealer already verified.
+
 Content builds the manifest from the sealer's staged ciphertext, streams the
 package to private IPFS and checks every returned file CID before pinning.
 The upload spool is counted against the same host limit as custody shares and

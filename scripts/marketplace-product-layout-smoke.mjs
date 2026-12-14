@@ -1164,6 +1164,11 @@ function startServer() {
           json(response, marketExplorePaperListingFixture());
           return;
         }
+        if (start.item?.ledger === firstLoadMarketItem.ledger && start.item.token_id === "0x2a") {
+          // A valid listing for a different item must leave the buyer on Open link.
+          json(response, marketListingFixture());
+          return;
+        }
         if (start.item?.ledger === firstLoadMarketItem.ledger
             && start.item?.token_id === firstLoadMarketItem.tokenId) {
           const retry = state[token]?.accessRetry;
@@ -2503,10 +2508,18 @@ async function run() {
     const downNotice = await frame.locator('#store-sections [role="status"]').first().textContent();
     assert(
       /Couldn’t reach the market\./.test(downNotice || "")
-        && (await frame.locator(".store-row-media").count()) === 0,
-      "An unreachable market must say so on Explore and offer Try again, not pass this Home's own items off as the market",
+        && (await frame.locator(`.explore-local-section .store-row-media[data-mint="${mediaAvailableMint}"]`).count()) === 1
+        && (await frame.locator(`.store-row-media[data-mint="${mediaCreatorMint}"]`).count()) === 0
+        && (await frame.locator("#store-sections .section:not(.explore-local-section) .store-row-media").count()) === 0,
+      "An unreachable market offers Try again and keeps the buyer’s saved listings in their local section",
       { downNotice },
     );
+    const offlineCard = frame.locator(`.explore-local-section article[data-mint="${mediaAvailableMint}"]`);
+    // Let click locate and scroll the current card in one action. A metadata
+    // response can replace the original card while it scrolls.
+    await offlineCard.locator('[data-action="buy-media"]').click({ timeout: 10000 });
+    await frame.locator(`#detail-modal.active [data-action="confirm-buy"][data-mint="${mediaAvailableMint}"]`).waitFor();
+    await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
     state[normalToken].catalogUnavailable = false;
 
     // Asking again is a control, and it says what it found rather than just
@@ -2757,6 +2770,20 @@ async function run() {
       !(await paperCard.locator('[data-action="download-copy"]').isVisible())
         && (await paperCard.locator('[data-action="card-menu"]').getAttribute("aria-expanded")) === "false",
       "A click elsewhere closes the menu",
+    );
+    await menuToggle.press("Enter");
+    await paperCard.locator('[data-action="share-listing"]').press("Enter");
+    await frame.locator("#share-listing-uri:focus").waitFor();
+    await repaintShelf();
+    assert(
+      !(await download.isVisible()) && await frame.locator("#share-listing-uri:focus").isVisible(),
+      "Sharing closes the document menu and keeps the link focused through a refresh",
+    );
+    await page.keyboard.press("Escape");
+    assert(
+      !(await frame.locator("#detail-modal.active").isVisible())
+        && await paperCard.locator('[data-action="card-menu"]:focus').isVisible(),
+      "One Escape closes Share and returns to the same document after a refresh",
     );
     // A video shows them plainly, in the room it has.
     const videoCard = frame.locator(`.card[data-mint="${mediaCreatorMint}"]`);
@@ -3473,6 +3500,28 @@ async function run() {
       ipfsListingRequest,
     );
     await closeSheet();
+
+    // A site link names an item. Home resolves it and the buyer chooses an offer.
+    const siteLink = `https://base.ela.city/cinema/view/${firstLoadMarketItem.ledger}`;
+    const beforeLink = requestLog.length;
+    await pasteLink(`${siteLink}/4`);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    const lookup = requestLog.slice(beforeLink).filter(entry =>
+      entry.path === "/api/apps/marketplace/listing" && !entry.body.card_access);
+    assert(
+      lookup.length === 1 && lookup[0].body.start.item?.ledger === firstLoadMarketItem.ledger
+        && lookup[0].body.start.item.token_id === firstLoadMarketItem.tokenId,
+      "Open link asks Home for the ledger and token from the site link", lookup,
+    );
+    await closeSheet();
+    await pasteLink(`${siteLink}/42`);
+    await frame.locator("#import-listing-submit:enabled").waitFor();
+    assert(
+      !(await frame.locator("#detail-modal.active").isVisible())
+        && await frame.locator("#import-listing-uri").inputValue() === `${siteLink}/42`
+        && await frame.locator("#toast").textContent() === "That link doesn’t match this item.",
+      "A different item cannot replace the one the buyer asked for. Keep the link for correction.",
+    );
 
     // Each `/listing` refusal is worded for a person (UI-M8, UI-M15).
     for (const [link, toast] of [

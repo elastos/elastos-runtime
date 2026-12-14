@@ -40,6 +40,10 @@ import {
   listingShareLink,
   protectSubmitDisabled,
   dismissRecoveryBundleNudge,
+  publicIpfsPortNotice,
+  resolveOfferedPayToken,
+  nextCurrencyAfterReset,
+  displayedCurrencyMatchesTerms,
   recoveryBundleNudgeVisible,
   RECOVERY_BUNDLE_NUDGE_STORAGE_KEY,
   RECOVERY_COVERAGE_NUDGE_STORAGE_KEY,
@@ -59,10 +63,6 @@ import {
   summarizeRoyaltyRows,
   targetUriFor,
   uploadPlan,
-  publicIpfsPortNotice,
-  resolveOfferedPayToken,
-  nextCurrencyAfterReset,
-  displayedCurrencyMatchesTerms,
 } from "./creator.js";
 import * as creator from "./creator.js";
 
@@ -195,6 +195,58 @@ test("effectPendingFrom treats a managed approval as needing nobody", () => {
   });
   assert.equal(pending.awaitsPerson, false);
   assert.equal(pending.connectorId, "");
+});
+
+test("feeReplacementStatusCopy renders typed fee-replacement results without upstream text", () => {
+  const pendingMessage =
+    "Home is still waiting to confirm this replacement. Check again shortly.";
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "awaiting_confirmation",
+      message: pendingMessage,
+    }),
+    pendingMessage,
+  );
+  const rejectedMessage =
+    "This transaction does not match a valid fees-only replacement for the original payment.";
+  assert.equal(
+    feeReplacementStatusCopy({ status: "rejected_candidate", message: rejectedMessage }),
+    rejectedMessage,
+  );
+  const unavailableMessage =
+    "Runtime could not verify this replacement right now. Try again in a moment.";
+  assert.equal(
+    feeReplacementStatusCopy({ status: "unavailable", message: unavailableMessage }),
+    unavailableMessage,
+  );
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "awaiting_confirmation",
+      message: pendingMessage,
+      detail: "fewer than two sources could establish the exact transaction evidence",
+    }),
+    pendingMessage,
+  );
+  assert.equal(
+    feeReplacementStatusCopy({
+      status: "mystery",
+      message: "Enter a valid replacement transaction hash.",
+    }),
+    FEE_REPLACEMENT_GENERIC_COPY,
+  );
+  assert.equal(feeReplacementStatusCopy({ message: "Enter a valid replacement transaction hash." }),
+    FEE_REPLACEMENT_GENERIC_COPY);
+  assert.equal(feeReplacementStatusCopy(null), FEE_REPLACEMENT_GENERIC_COPY);
+});
+
+test("only a Runtime transaction effect ID enables replacement for the pending mint", () => {
+  const effectId = `transaction-effect:sha256:${"ab".repeat(32)}`;
+  const progress = { reason: "chain_settlement", awaits_person: false };
+  const pending = (fee_replacement) => effectPendingFrom({ effect_pending: { ...progress, fee_replacement } });
+  assert.equal(pending({ effect_id: effectId }).feeReplacementEffectId, effectId);
+  for (const invalid of [null, effectId, {}, { effect_id: "other-effect" }, { effect_id: 3 }]) {
+    assert.equal(pending(invalid).feeReplacementEffectId, undefined);
+  }
 });
 
 test("effectPendingFrom treats an unrelated failure, and any older server, as not pending", () => {
@@ -1085,6 +1137,22 @@ test("renderUnfinishedDialog writes names as text and Resume posts the recorded 
   assert.equal(resumed[0].resume, "recorded_terms");
 });
 
+test("a finalized failed mint offers Start over without Resume", () => {
+  const model = unfinishedDialogModel(
+    { unfinished: [unfinishedEntry({ stage: "transaction_reverted" })] },
+    PAY_TOKENS,
+  );
+  const root = renderUnfinishedDialog(fakeDocument(), model, {
+    onResume() {},
+    onStartOver() {},
+  });
+  const actions = root.all().filter((node) => node.tag === "button").map((button) => button.textContent);
+  assert.deepEqual(actions, ["Start over"]);
+  assert.deepEqual(recoveryActionsFor({ attemptConflict: attemptConflictFrom({
+    attempt_conflict: { reason: "transaction_reverted", can_start_over: true },
+  }) }), ["start_over"]);
+});
+
 test("renderUnfinishedDialog offers Start over beside Resume, and only when the server allows it", () => {
   const startedOver = [];
   const offered = renderUnfinishedDialog(
@@ -1175,6 +1243,17 @@ test("each fail-closed refusal of an earlier attempt offers Start over, never a 
     assert.ok(rows.some((row) => row.label === "Earlier attempt"), reason);
   }
   assert.equal(attemptConflictFrom({ status: "error" }), null);
+});
+
+test("a saved custody attempt uses the same publish request on Resume", () => {
+  for (const reason of ["custody_saved", "custody_holder_update_required", "remote_seal_shares_pending"]) {
+    const conflict = attemptConflictFrom({
+      attempt_conflict: { reason, can_resume: true, can_start_over: false },
+    });
+    assert.deepEqual(recoveryActionsFor({ attemptConflict: conflict }), ["retry"]);
+  }
+  const dialog = unfinishedDialogModel({ unfinished: [unfinishedEntry({ stage: "escrow_incomplete" })] }, PAY_TOKENS);
+  assert.match(dialog.items[0].line, /This attempt is saved\. Choose Resume to continue\./);
 });
 
 test("Start over is offered only where the server says the attempt can be set aside", () => {
@@ -1359,6 +1438,27 @@ test("publicIpfsGate shows stopping while withdrawing, even with consent false",
   assert.equal(publicIpfsGate(ipfsStatus({ withdrawing: true, admin: false })), "stopping");
 });
 
+test("publicIpfsStoreUnavailableDetail maps typed store reasons", () => {
+  const { publicIpfsStoreUnavailableDetail, PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT } = creator;
+  assert.equal(publicIpfsStoreUnavailableDetail({}), "");
+  assert.equal(
+    publicIpfsStoreUnavailableDetail({ unavailable_reason: "waiting_for_peers" }),
+    PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT.waiting_for_peers,
+  );
+});
+
+test("the starting gate shows store unavailable detail", async (t) => {
+  const blocked = ipfsStatus({
+    consent_enabled: true,
+    store: { liveness: "running", ready: false, unavailable_reason: "swarm_port_in_use" },
+  });
+  const h = gateHarness(t, [blocked, blocked], { wait: { intervalMs: 1, timeoutMs: 2000 } });
+  await h.flow.start();
+  const starting = h.views.find((view) => view.gate === "starting");
+  assert.ok(starting, "expected a starting gate view");
+  assert.match(starting.detail, /configured public IPFS swarm port/);
+});
+
 test("unknown liveness stays starting", () => {
   const { publicIpfsGate } = creator;
   const unknown = ipfsStatus({ consent_enabled: true, store: { liveness: "unknown", ready: true } });
@@ -1439,7 +1539,31 @@ test("Creator reads its scoped Recovery Kit status without using the auth route"
   assert.doesNotMatch(source, /\/api\/auth\/recovery\/status/);
   assert.match(source, /\/api\/apps\/creator\/recovery/);
   assert.match(html, /Save your Recovery Kit/);
+  assert.match(html, /id="recovery-bundle-nudge-heading"/);
+  assert.match(html, /Save your Recovery Kit before your first mint/);
   assert.match(html, />Dismiss for now</);
+  assert.match(html, /id="success-panel"[\s\S]*?Save a new Recovery Kit after each mint\.[\s\S]*?id="recovery-bundle-open-system-after-mint"/);
+  assert.match(source, /recoveryBundleOpenSystemAfterMint\?\.addEventListener\("click", \(\) => \{\s+openRecoverySettingsFromHome\(\)/);
+});
+
+test("the next mint keeps the selected currency and does not price against an unseen token", () => {
+  const source = readCreatorSource();
+  const reset = source.slice(source.indexOf("  function resetForAnotherFile()"), source.indexOf("  function openLibrary()"));
+  assert.ok(reset.includes("els.currency.value = nextCurrencyAfterReset(offeredPayTokens, els.currency.value)"));
+  const selected = source.slice(source.indexOf("  function selectedPayToken()"), source.indexOf("  function resellerCutDeciPercent()"));
+  assert.ok(selected.includes("return resolveOfferedPayToken(offeredPayTokens, selected)"));
+});
+
+test("Creator uses a public title independent of the source filename", () => {
+  const source = readCreatorSource();
+  assert.doesNotMatch(source, /els\.title\.value\s*=\s*(file|entry)\.name/);
+  assert.match(source, /title: els\.title\.value\.trim\(\) \|\| "Protected content"/);
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(
+    html,
+    /Shown as the listing name\. Leave blank to use Protected content\./,
+  );
+  assert.doesNotMatch(html, /file name/i);
 });
 
 test("Set aside recovery warns about a possible Wallet confirmation before Start over", () => {
@@ -2018,6 +2142,16 @@ test("recoveryBundleNudgeVisible respects dismiss state and hides after a mint",
   assert.equal(recoveryBundleNudgeVisible(api, { listed: true }), false);
 });
 
+test("Creator reports coverage for one item, multiple items and unknown kit status", () => {
+  const notice = (coverage) => creatorRecoveryCoverageNotice(coverage)?.text || "";
+  assert.match(notice({ status: "outdated", finalized_count: 3, missing_count: 1 }), /1 minted item .*Save a new Recovery Kit/);
+  assert.match(notice({ status: "outdated", finalized_count: 3, missing_count: 2 }), /2 minted items/);
+  assert.match(notice({ status: "unknown", finalized_count: 3 }), /cannot verify/);
+  assert.match(notice({ status: "unavailable", finalized_count: 3 }), /could not check/);
+  assert.equal(notice({ status: "current", finalized_count: 3 }), "");
+  assert.equal(notice({ status: "unknown", finalized_count: 0 }), "");
+});
+
 test("safeLocalStorage handles sandboxed iframes whose localStorage getter throws SecurityError", () => {
   const sandboxedWin = {};
   Object.defineProperty(sandboxedWin, "localStorage", {
@@ -2029,6 +2163,22 @@ test("safeLocalStorage handles sandboxed iframes whose localStorage getter throw
   assert.equal(storage, null);
   assert.equal(recoveryBundleNudgeVisible(storage), true);
   assert.doesNotThrow(() => dismissRecoveryBundleNudge(storage));
+});
+
+test("Creator keeps the mint observation separate from the third Home’s delivery", () => {
+  const mint = { state: "reduced", observed_at: "mint", acknowledged: 2, total: 3 };
+  assert.match(creator.custodyMintReadinessText(mint), /2 of 3.*at mint/);
+  assert.match(creator.custodyMintReadinessText({ ...mint, catch_up: "delivered" }), /third Home confirmed delivery/);
+  assert.match(creator.custodyMintReadinessText({ ...mint, catch_up: "unknown" }), /unavailable/);
+  assert.match(creator.custodyMintReadinessText({ ...mint, catch_up: "recovery_required" }), /pool operator/);
+  for (const value of [null, {}, { ...mint, observed_at: "now" }, { ...mint, acknowledged: 3 }]) {
+    assert.equal(creator.custodyMintReadinessText(value), "");
+  }
+});
+
+test("Creator can reset the fee replacement form when a listing completes", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /id="fee-replacement"[^>]*hidden>[\s\S]*?<form[^>]*>[\s\S]*?name="replacement_hash"[\s\S]*?<button[^>]*type="submit"[\s\S]*?role="status"[\s\S]*?<\/form>/);
 });
 
 test("creator feeReplacementStatusCopy and effectPendingFrom validate replacement effects", () => {
@@ -2209,4 +2359,11 @@ test("multi-mint session preserves selected currencies across reset and refuses 
   );
   assert.equal(resolveOfferedPayToken(basePayTokens, "ELA"), null);
   assert.equal(nextCurrencyAfterReset(basePayTokens, "ELA"), "ETH");
+});
+
+test("a settled mint with an expired delivery gives the operator its original operation", () => {
+  const operation = "a1".repeat(32);
+  const failure = { handoffRecovery: operation };
+  assert.match(creatorPublicErrorMessage("", failure), new RegExp("custody pool operator.*" + operation));
+  assert.deepEqual(recoveryActionsFor(failure), []);
 });

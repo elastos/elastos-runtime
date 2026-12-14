@@ -25,8 +25,8 @@
     </header>
 
     <section id="recovery-bundle-nudge" class="card recovery-bundle-nudge hidden" aria-live="polite">
-      <p id="recovery-bundle-nudge-eyebrow" class="eyebrow">Before your first mint</p>
-      <p id="recovery-bundle-nudge-text" class="nudge-text">Save your Recovery Kit before your first sale. It backs up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.</p>
+      <p id="recovery-bundle-nudge-heading" class="eyebrow">Before your first mint</p>
+      <p id="recovery-bundle-nudge-text" class="nudge-text">Save your Recovery Kit before your first mint. It backs up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.</p>
       <div class="success-actions nudge-actions">
         <button id="recovery-bundle-open-system" class="btn btn-primary" type="button">Open Recovery settings</button>
         <button id="recovery-bundle-dismiss" class="btn btn-secondary" type="button">Dismiss for now</button>
@@ -54,8 +54,8 @@
     <section id="creator-form" class="card form-card gated-hide">
       <div class="field">
         <label for="title">Title</label>
-        <input id="title" type="text" placeholder="My asset" autocomplete="off">
-        <p class="hint">Shown as the listing name. Defaults to the file name.</p>
+        <input id="title" type="text" placeholder="Protected content" autocomplete="off">
+        <p class="hint">Shown as the listing name. Leave blank to use Protected content.</p>
       </div>
 
       <div class="field">
@@ -118,7 +118,7 @@
         <div class="field">
           <label for="currency">Currency</label>
           <select id="currency">
-            <option value="ELA">ELA</option>
+            <option value="">Loading…</option>
           </select>
           <p class="hint">What a buyer pays in. Offered by this Home's configuration.</p>
         </div>
@@ -260,6 +260,8 @@
       <section id="success-panel" class="success-panel hidden">
         <p id="success-title" class="success-title">Listed for sale.</p>
         <p id="success-detail" class="hint" hidden></p>
+        <p id="custody-delivery-status" class="hint" aria-live="polite" hidden></p>
+        <button id="check-custody-delivery" class="btn" type="button" hidden>Check custody delivery</button>
         <p id="mint-id-text" class="mint-id"></p>
         <p id="listing-uri-text" class="hint listing-uri hidden" hidden></p>
         <div class="success-actions">
@@ -267,6 +269,10 @@
           <button id="open-marketplace-button" class="btn hidden" type="button" disabled>View in Marketplace</button>
           <button id="open-library-button" class="btn" type="button">Open in Library</button>
           <button id="reset-button" class="btn btn-secondary" type="button">Protect another file</button>
+        </div>
+        <p class="hint">Save a new Recovery Kit after each mint. If your kit was saved before this file was protected, save a new kit to include its recovery keys.</p>
+        <div class="success-actions">
+          <button id="recovery-bundle-open-system-after-mint" class="btn" type="button">Open Recovery settings</button>
         </div>
       </section>
     </section>
@@ -280,6 +286,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="creator.js?v=creator-20261204a"></script>
+  <script type="module" src="creator.js?v=creator-20261211a"></script>
 </body>
 </html>
