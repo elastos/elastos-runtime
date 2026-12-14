@@ -72,9 +72,10 @@ temporary-staging limits across these paths in separate budgets:
   `64 MiB` temporary staging limits, `300s` on-chain rights re-checks, and
   each custody pool node's session byte cap. (Closed or revoked custody tokens
   spend the IP per-minute budget.)
-- Unsigned `POST /custody/prepare` handles expire on the gateway after `120s`
-  (or earlier if the Wallet request expires sooner) so abandoned prepares free
-  their pending slots rapidly during launch bursts.
+- Unsigned `POST /custody/prepare` handles expire on the gateway within
+  `120s` of the prepare request (or earlier if the Wallet request expires
+  sooner) so abandoned prepares free their pending slots rapidly during launch
+  bursts.
 - `POST /custody/close` has its own small per-IP and per-wallet allowance and
   takes no stream slot, so a session can always be released while playback
   limits are saturated.

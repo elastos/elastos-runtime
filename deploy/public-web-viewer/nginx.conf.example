@@ -36,7 +36,7 @@ limit_conn_zone $public_viewer_playback_key zone=public_viewer_conn:10m;
 # own Retry-After on upstream 429 responses and nginx passes it through.
 map "$limit_req_status:$limit_conn_status" $public_viewer_retry_after {
     default "";
-    ~REJECTED 1;
+    ~(^|:)REJECTED(:|$) 1;
 }
 
 # Each gateway process holds its own sign-in nonces, session key and viewer

@@ -1525,19 +1525,27 @@ async fn stream_part_inner(
         state.check_ip_rate(ip)?;
         state.check_wallet_rate(&claims.wallet)?;
     }
+    let charge_custody_refusal = |error: PublicWebViewerError| match state.check_ip_rate(ip) {
+        Err(rate) => rate,
+        Ok(()) => error,
+    };
     if claims
         .mint_id
         .as_deref()
         .is_some_and(|bound| bound != mint_id)
     {
-        return Err(PublicWebViewerError::Forbidden);
+        return Err(if claims.viewer_handle.is_some() {
+            charge_custody_refusal(PublicWebViewerError::Forbidden)
+        } else {
+            PublicWebViewerError::Forbidden
+        });
     }
     let stream_guard = state.acquire_stream(ip, &claims.wallet)?;
     let custody_handle = claims.viewer_handle.as_deref();
     if custody_handle.is_some() {
-        validate_custody_mint_id(mint_id)?;
+        validate_custody_mint_id(mint_id).map_err(charge_custody_refusal)?;
         if claims.mint_id.as_deref() != Some(mint_id) {
-            return Err(PublicWebViewerError::Forbidden);
+            return Err(charge_custody_refusal(PublicWebViewerError::Forbidden));
         }
     } else if claims.mint_id.is_none()
         && !state
@@ -1559,9 +1567,11 @@ async fn stream_part_inner(
     let mut staging_guard = state.reserve_staging(reservation)?;
     let mut chunk = match custody_handle {
         Some(viewer_handle) => {
-            let part = custody_part.ok_or(PublicWebViewerError::BadRequest(
-                "custody media part is required",
-            ))?;
+            let part = custody_part.ok_or_else(|| {
+                charge_custody_refusal(PublicWebViewerError::BadRequest(
+                    "custody media part is required",
+                ))
+            })?;
             let chunk = match state
                 .backend
                 .read_custody_viewer(
@@ -1579,12 +1589,7 @@ async fn stream_part_inner(
                     error @ (PublicWebViewerError::Unauthorized
                     | PublicWebViewerError::Forbidden
                     | PublicWebViewerError::AccessEnded),
-                ) => {
-                    // Closed or revoked custody tokens cannot spin free of the
-                    // per-minute IP budget while briefly holding a stream slot.
-                    state.check_ip_rate(ip)?;
-                    return Err(error);
-                }
+                ) => return Err(charge_custody_refusal(error)),
                 Err(error) => return Err(error),
             };
             if let MediaRequest::Media { range, .. } = &request {

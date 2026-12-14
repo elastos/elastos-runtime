@@ -4137,7 +4137,8 @@ pub(super) fn assert_rate_limited(response: &Value) {
 
 #[cfg(unix)]
 pub(super) fn endpoint_budget() -> usize {
-    crate::custody_release_limits::CUSTODY_NODE_SETTINGS.releases_per_endpoint_per_minute as usize
+    crate::custody_release_limits::custody_node_settings_from_env().releases_per_endpoint_per_minute
+        as usize
 }
 
 #[cfg(unix)]

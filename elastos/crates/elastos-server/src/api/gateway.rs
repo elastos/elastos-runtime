@@ -809,7 +809,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
     gateway_router_with_public_viewer(state, gateway_api_url, public_viewer)
 }
 
-pub(super) fn gateway_router_with_public_viewer(
+fn gateway_router_with_public_viewer(
     state: GatewayState,
     gateway_api_url: String,
     public_viewer: Router,
