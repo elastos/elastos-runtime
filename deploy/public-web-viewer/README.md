@@ -41,7 +41,8 @@ backend verifies before it asks quorum holders for clear bytes:
 1. `POST /custody/prepare` — start a bounded read session for a mint the wallet
    owns. The caller sends the SIWE bearer token in the `Authorization` header.
 2. `POST /custody/open` — complete the session open after the rights signature
-   is validated. The JSON response includes a short-lived custody bearer token
+   is validated. The caller sends the same SIWE bearer token, for the same
+   wallet, in the `Authorization` header. The JSON response includes a short-lived custody bearer token
    (`elastos.public-web-viewer.custody-session.v1`) and a viewer session handle.
 3. `GET /media/<mint_id>` and `GET /object/<mint_id>/<chunk_index>` — stream one
    bounded part. Send the custody bearer from step 2 in the `Authorization:
@@ -56,8 +57,29 @@ backend those `GET /media/<mint_id>` and `GET /object/<mint_id>/<chunk_index>`
 calls return `401` until the wallet completes the prepare/open chain and uses
 the custody bearer from `POST /custody/open`.
 
-The gateway applies the same wallet, IP, request-rate, concurrent-stream, and
-temporary-staging limits on every path above.
+The gateway applies wallet, IP, request-rate, concurrent-stream, and
+temporary-staging limits on every path above, in separate budgets:
+
+- Sign-in (`/siwe/challenge`, `/siwe/verify`) has its own per-IP budget. A
+  wallet's budget is charged only after its signature is checked, so sign-in
+  traffic cannot spend a wallet's playback budget.
+- Prepare, open and reads share the playback budgets (per IP, per wallet, and
+  concurrent streams).
+- `POST /custody/close` has its own small per-IP and per-wallet allowance and
+  takes no stream slot, so a session can always be released while playback
+  limits are saturated.
+
+Pending sign-in challenges and pending prepares are never evicted to make room.
+When the global challenge store is full, or one IP holds
+`per_ip_max_pending_nonces` live challenges (default 8), a new challenge is
+refused with `429` until one is used or expires. Callers behind one shared NAT
+address share that per-IP allowance, so many buyers on one address can see
+refusals at busy times. Size `per_ip_max_pending_nonces` and the global
+`max_pending_nonces` for the expected NAT population, and rate-limit at the
+edge. Pending prepares are likewise refused, not evicted, at the global cap
+and at the per-wallet cap (`per_wallet_max_concurrent_streams`). The cap check
+made before the pool work starts is not a reservation: two prepares can both
+pass it, and the second is then refused when it is stored (fail closed).
 
 The injected backend performs the WCI ownership and 2-of-3 retrieval work. It
 returns one bounded staged part. The public module does not hold a custody
@@ -83,9 +105,24 @@ verifies Cloudflare Authenticated Origin Pulls, restores the client address
 only from Cloudflare networks, enforces the exact browser origin, and proxies
 streaming responses without buffering. The example upstream lists multiple
 gateway/WCI ingress nodes with passive failover. Each node uses the same
-policy, but each process has its own session key and rate counters. A client
-repeats SIWE after failover unless the load balancer keeps it on the node that
-issued its token.
+policy, but each process has its own sign-in nonces, session key, viewer
+sessions and rate counters, so the example hashes the client address to keep
+one viewer on one gateway from challenge to close. Clients behind one shared
+address land on the same gateway. Nginx retries only on connection errors or
+timeouts and passes gateway HTTP 502, 503 and 504 responses directly to the
+client. A client repeats SIWE after failover.
+
+The proxy keeps the `/public/viewer` path: the gateway serves the viewer under
+that prefix, so `proxy_pass` names the upstream without a URI part. Upstream
+connections are reused (`keepalive`, HTTP/1.1 and an empty `Connection`
+header) instead of opening one connection per media part.
+
+The example limits each client address at the edge. Sign-in, prepare and open
+share a per-minute request limit. Media and Reader reads have no per-minute
+limit, because playback needs a steady read rate; the cap of eight concurrent
+connections bounds them instead. `POST /custody/close` is kept out of both and
+has its own small allowance, so a player with reads in flight can still close
+its session. A refused request receives `429`.
 
 Set `trust_forwarded_for = true` only when the Runtime port accepts traffic
 from this hardened Nginx layer. Keep it `false` when a client can reach the
@@ -127,7 +164,9 @@ interface and restrict it with the host firewall.
    bytes=0-1023` read, and one Reader chunk. Confirm `200` or `206`, `no-store`,
    `nosniff`, and the expected content type. Then check a non-owner, a replayed
    nonce, and an expired token; each request stays closed.
-8. Exercise failover by taking one upstream node out of service. Confirm that
+8. Confirm that one viewer's requests, from challenge to close, reach a
+   single gateway, and that close returns `204` while reads are in flight.
+9. Exercise failover by taking one upstream node out of service. Confirm that
    Nginx selects another healthy node and that a fresh SIWE session can read
    the same mint through the WCI quorum.
 

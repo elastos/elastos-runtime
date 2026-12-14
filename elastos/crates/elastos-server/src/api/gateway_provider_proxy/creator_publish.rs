@@ -1688,7 +1688,7 @@ async fn publish_runtime_custody_creator_listing(
                 if error.is::<crate::protected_content_runtime::RuntimeMintSealAwaitingFinality>() {
                     return runtime_custody_creator_effect_pending(
                         crate::protected_content_runtime::creator_listing_awaiting_seal_finality(
-                            mint,
+                            mint, data_dir,
                         ),
                         line!(),
                     );

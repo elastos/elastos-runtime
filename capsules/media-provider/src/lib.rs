@@ -11,6 +11,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod probe;
+mod segments;
+
+use probe::*;
+use segments::*;
+
 const PROVIDER_ID: &str = "media-provider";
 const PROTOCOL_VERSION: &str = "elastos.media-provider/v1";
 const PROVIDER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -95,6 +101,16 @@ impl ProviderResponse {
             data: Some(json!({"operation_settled": settled})),
         }
     }
+
+    /// A settled failure with its fixed reason code, so the Runtime can say
+    /// what went wrong without parsing a sentence.
+    fn settled_failure(reason: &'static str, message: &'static str) -> Self {
+        Self::Error {
+            code: INTERNAL_ERROR_CODE,
+            message,
+            data: Some(json!({"operation_settled": true, "reason": reason})),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,6 +137,10 @@ struct MediaInitExtraConfig {
     output_profile: String,
     timeout_ms: u64,
     max_stdio_bytes: usize,
+    /// How long a tool gets to answer `-version`, and how much of its output
+    /// the check reads. The Runtime writes both from its own setting.
+    tool_check_timeout_ms: u64,
+    tool_check_max_output_bytes: usize,
     // The limit fields below are no longer enforced: mint has no size caps.
     // Installed config files still carry them, so they load with any value of
     // their type; a config that omits them loads too.
@@ -175,6 +195,9 @@ struct ConfiguredMediaProvider {
     /// on the growth of the prepared output.
     timeout: Duration,
     max_stdio_bytes: usize,
+    /// The bound on a tool's `-version` start check.
+    tool_check_timeout: Duration,
+    tool_check_max_output_bytes: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -318,15 +341,58 @@ enum AudioPlan {
     },
 }
 
-/// Why a prepare failed. Every failure reads the same to the caller except an
-/// oversized part, which the creator can act on.
-#[derive(Debug, PartialEq, Eq)]
+/// Why a prepare failed. Each kind but `Failed` reaches the caller as a fixed
+/// reason code, so a broken tool never reads as a fault in the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrepareError {
+    /// No reason the caller can act on: an operation root or file system fault.
     Failed,
     PartTooLarge,
+    /// ffmpeg or ffprobe cannot run at all, for any source.
+    ToolsUnavailable,
+    /// ffprobe ran but could not read the source as media.
+    ProbeFailed,
+    /// ffmpeg ran but could not convert the source.
+    TranscodeFailed,
+    /// A tool stopped making progress and was ended.
+    Stalled,
 }
 
 impl From<()> for PrepareError {
+    fn from((): ()) -> Self {
+        Self::Failed
+    }
+}
+
+impl PrepareError {
+    /// The fixed reason code and sentence a settled failure carries. Never a
+    /// tool's own output or a local path.
+    fn reason(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Failed => None,
+            Self::PartTooLarge => Some(("part_too_large", PART_TOO_LARGE_MESSAGE)),
+            Self::ToolsUnavailable => Some(("tools_unavailable", "media tools are unavailable")),
+            Self::ProbeFailed => Some(("probe_failed", "the source could not be read as media")),
+            Self::TranscodeFailed => {
+                Some(("transcode_failed", "the source could not be converted"))
+            }
+            Self::Stalled => Some(("stalled", "media preparation stopped making progress")),
+        }
+    }
+}
+
+/// Why a bounded tool run failed, before the step that ran it gives it meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandFailure {
+    /// The tool could not be started.
+    CannotStart,
+    /// The timeout passed without progress, and the tool was ended.
+    Stalled,
+    /// Any other failure: a non-zero exit, a signal, or oversized output.
+    Failed,
+}
+
+impl From<()> for CommandFailure {
     fn from((): ()) -> Self {
         Self::Failed
     }
@@ -340,6 +406,8 @@ struct MonitoredOutputUsage {
 
 pub struct MediaProvider {
     state: Option<ConfiguredMediaProvider>,
+    /// Whether both configured tools answered `-version` at init.
+    tools_available: bool,
 }
 
 impl Default for MediaProvider {
@@ -350,7 +418,10 @@ impl Default for MediaProvider {
 
 impl MediaProvider {
     pub fn new() -> Self {
-        Self { state: None }
+        Self {
+            state: None,
+            tools_available: false,
+        }
     }
 
     fn handle_frame(&mut self, frame: &[u8]) -> (ProviderResponse, bool) {
@@ -394,8 +465,10 @@ impl MediaProvider {
 
     fn init(&mut self, config: Value) -> ProviderResponse {
         self.state = None;
+        self.tools_available = false;
         match load_provider_state(config) {
             Ok(state) => {
+                self.tools_available = media_tools_run(&state, &mut |_| {});
                 self.state = Some(state);
                 self.status()
             }
@@ -411,6 +484,7 @@ impl MediaProvider {
             "protocol_version": PROTOCOL_VERSION,
             "version": PROVIDER_VERSION,
             "configured": self.state.is_some(),
+            "tools_available": self.state.is_some() && self.tools_available,
             "supported_operations": ["status", "prepare"],
         }))
     }
@@ -433,17 +507,18 @@ impl MediaProvider {
             Ok(output) if operation_settled => {
                 ProviderResponse::ok(serde_json::to_value(output).unwrap_or(Value::Null))
             }
-            Err(PrepareError::PartTooLarge) if operation_settled => {
-                ProviderResponse::settled_error(INTERNAL_ERROR_CODE, PART_TOO_LARGE_MESSAGE, true)
-            }
+            Err(error) if operation_settled => match error.reason() {
+                Some((reason, message)) => ProviderResponse::settled_failure(reason, message),
+                None => ProviderResponse::settled_error(
+                    INTERNAL_ERROR_CODE,
+                    "media preparation failed",
+                    true,
+                ),
+            },
             Ok(_) | Err(_) => ProviderResponse::settled_error(
                 INTERNAL_ERROR_CODE,
-                if operation_settled {
-                    "media preparation failed"
-                } else {
-                    "media preparation settlement is unknown"
-                },
-                operation_settled,
+                "media preparation settlement is unknown",
+                false,
             ),
         }
     }
@@ -465,6 +540,10 @@ fn load_provider_state(config: Value) -> Result<ConfiguredMediaProvider, ()> {
         || extra.timeout_ms > MAX_TIMEOUT_MS
         || extra.max_stdio_bytes > MAX_STDIO_BYTES
         || extra.output_profile != OUTPUT_PROFILE_BROWSER_FMP4_H264_V1
+        || extra.tool_check_timeout_ms == 0
+        || extra.tool_check_timeout_ms > MAX_TIMEOUT_MS
+        || extra.tool_check_max_output_bytes == 0
+        || extra.tool_check_max_output_bytes > MAX_STDIO_BYTES
     {
         return Err(());
     }
@@ -483,6 +562,8 @@ fn load_provider_state(config: Value) -> Result<ConfiguredMediaProvider, ()> {
         ffprobe_path,
         timeout: Duration::from_millis(extra.timeout_ms),
         max_stdio_bytes: extra.max_stdio_bytes,
+        tool_check_timeout: Duration::from_millis(extra.tool_check_timeout_ms),
+        tool_check_max_output_bytes: extra.tool_check_max_output_bytes,
     })
 }
 
@@ -491,6 +572,11 @@ fn run_prepare_observed(
     operation_id: &str,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
 ) -> Result<PreparedMediaOutput, PrepareError> {
+    // A tool that stopped starting since init (an upgrade removed a library
+    // it loads) is named before any work, not read as a fault in the source.
+    if !media_tools_run(state, observe_lifecycle) {
+        return Err(PrepareError::ToolsUnavailable);
+    }
     let operation_root = state.staging_root.join(operation_id);
     validate_operation_root(&state.staging_root, &operation_root)?;
     let input_path = operation_root.join("input.bin");
@@ -547,7 +633,7 @@ fn run_ffprobe_observed(
     state: &ConfiguredMediaProvider,
     input_path: &Path,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
-) -> Result<ValidatedProbeOutput, ()> {
+) -> Result<ValidatedProbeOutput, PrepareError> {
     let mut cmd = Command::new(&state.ffprobe_path);
     cmd.arg("-v")
         .arg("error")
@@ -566,15 +652,73 @@ fn run_ffprobe_observed(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = run_bounded_command_observed(
+    let output = match run_bounded_command_observed(
         cmd,
         state.timeout,
         state.max_stdio_bytes,
         None,
         observe_lifecycle,
-    )?;
-    let probe = serde_json::from_slice::<ProbeOutput>(&output.stdout).map_err(|_| ())?;
-    validate_probe_output(&probe)
+    ) {
+        Ok(output) => output,
+        Err(failure) => {
+            return Err(tool_failure(
+                state,
+                &state.ffprobe_path,
+                failure,
+                PrepareError::ProbeFailed,
+                observe_lifecycle,
+            ))
+        }
+    };
+    let probe = serde_json::from_slice::<ProbeOutput>(&output.stdout)
+        .map_err(|_| PrepareError::ProbeFailed)?;
+    validate_probe_output(&probe).map_err(|()| PrepareError::ProbeFailed)
+}
+
+/// What a failed tool run means. A tool that fails `-version` too is broken
+/// for every source, which is a different fault from this source's.
+fn tool_failure(
+    state: &ConfiguredMediaProvider,
+    tool: &Path,
+    failure: CommandFailure,
+    source_fault: PrepareError,
+    observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
+) -> PrepareError {
+    match failure {
+        CommandFailure::CannotStart => PrepareError::ToolsUnavailable,
+        CommandFailure::Stalled => PrepareError::Stalled,
+        CommandFailure::Failed if !media_tool_runs(state, tool, observe_lifecycle) => {
+            PrepareError::ToolsUnavailable
+        }
+        CommandFailure::Failed => source_fault,
+    }
+}
+
+fn media_tools_run(
+    state: &ConfiguredMediaProvider,
+    observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
+) -> bool {
+    media_tool_runs(state, &state.ffprobe_path, observe_lifecycle)
+        && media_tool_runs(state, &state.ffmpeg_path, observe_lifecycle)
+}
+
+/// Whether `tool -version` starts and exits successfully, within the
+/// configured start-check bound.
+fn media_tool_runs(
+    state: &ConfiguredMediaProvider,
+    tool: &Path,
+    observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
+) -> bool {
+    let mut cmd = Command::new(tool);
+    cmd.arg("-version").stdin(Stdio::null());
+    run_bounded_command_observed(
+        cmd,
+        state.tool_check_timeout,
+        state.tool_check_max_output_bytes,
+        None,
+        observe_lifecycle,
+    )
+    .is_ok()
 }
 
 fn run_ffmpeg_observed(
@@ -583,7 +727,7 @@ fn run_ffmpeg_observed(
     prepared_dir: &Path,
     probe: &ValidatedProbeOutput,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
-) -> Result<(), ()> {
+) -> Result<(), PrepareError> {
     let manifest_path = prepared_dir.join("manifest.mpd");
     let mut cmd = Command::new(&state.ffmpeg_path);
     cmd.arg("-nostdin")
@@ -683,14 +827,21 @@ fn run_ffmpeg_observed(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    run_bounded_command_observed(
+    if let Err(failure) = run_bounded_command_observed(
         cmd,
         state.timeout,
         state.max_stdio_bytes,
         Some(PreparedOutputMonitor { root: prepared_dir }),
         observe_lifecycle,
-    )
-    .map(|_| ())?;
+    ) {
+        return Err(tool_failure(
+            state,
+            &state.ffmpeg_path,
+            failure,
+            PrepareError::TranscodeFailed,
+            observe_lifecycle,
+        ));
+    }
     if manifest_path.exists() {
         fs::remove_file(&manifest_path).map_err(|_| ())?;
     }
@@ -703,9 +854,9 @@ fn run_bounded_command_observed(
     max_stdio_bytes: usize,
     monitor: Option<PreparedOutputMonitor<'_>>,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
-) -> Result<BoundedCommandOutput, ()> {
+) -> Result<BoundedCommandOutput, CommandFailure> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|_| ())?;
+    let mut child = cmd.spawn().map_err(|_| CommandFailure::CannotStart)?;
     observe_lifecycle(CommandLifecycleEvent::Spawned {
         child_id: child.id(),
     });
@@ -713,14 +864,14 @@ fn run_bounded_command_observed(
         Some(stdout) => stdout,
         None => {
             terminate_child(&mut child, observe_lifecycle)?;
-            return Err(());
+            return Err(CommandFailure::Failed);
         }
     };
     let stderr = match child.stderr.take() {
         Some(stderr) => stderr,
         None => {
             terminate_child(&mut child, observe_lifecycle)?;
-            return Err(());
+            return Err(CommandFailure::Failed);
         }
     };
     let stdout_thread = spawn_stdio_reader(stdout, max_stdio_bytes);
@@ -742,7 +893,7 @@ fn wait_for_child(
     stderr_thread: thread::JoinHandle<Result<Vec<u8>, ()>>,
     monitor: Option<PreparedOutputMonitor<'_>>,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
-) -> Result<BoundedCommandOutput, ()> {
+) -> Result<BoundedCommandOutput, CommandFailure> {
     // Without a monitor the timeout bounds the whole run. With one it is a
     // stall timeout: any change in the monitored output counts as progress
     // and restarts the clock, so the media's length is never capped.
@@ -760,7 +911,7 @@ fn wait_for_child(
                     Ok(stdout) => stdout_output = Some(stdout),
                     Err(()) => {
                         terminate_and_join(child, None, stderr_thread.take(), observe_lifecycle)?;
-                        return Err(());
+                        return Err(CommandFailure::Failed);
                     }
                 }
             }
@@ -771,7 +922,7 @@ fn wait_for_child(
                     Ok(stderr) => stderr_output = Some(stderr),
                     Err(()) => {
                         terminate_and_join(child, stdout_thread.take(), None, observe_lifecycle)?;
-                        return Err(());
+                        return Err(CommandFailure::Failed);
                     }
                 }
             }
@@ -796,7 +947,7 @@ fn wait_for_child(
                             stderr_thread.take(),
                             observe_lifecycle,
                         )?;
-                        return Err(());
+                        return Err(CommandFailure::Failed);
                     }
                 }
             }
@@ -810,7 +961,7 @@ fn wait_for_child(
                     stderr_thread.take(),
                     observe_lifecycle,
                 )?;
-                return Err(());
+                return Err(CommandFailure::Failed);
             }
         };
         match status {
@@ -827,7 +978,7 @@ fn wait_for_child(
                 return if status.success() {
                     Ok(BoundedCommandOutput { stdout })
                 } else {
-                    Err(())
+                    Err(CommandFailure::Failed)
                 };
             }
             None if last_progress.elapsed() >= timeout => {
@@ -837,7 +988,7 @@ fn wait_for_child(
                     stderr_thread.take(),
                     observe_lifecycle,
                 )?;
-                return Err(());
+                return Err(CommandFailure::Stalled);
             }
             None => std::thread::sleep(Duration::from_millis(10)),
         }
@@ -932,147 +1083,6 @@ fn terminate_and_join(
     Ok(())
 }
 
-/// The ffmpeg DASH muxer has no `start_number` option and always numbers media
-/// segments from 1 (`startNumber="1"`), while the Runtime's prepared-media
-/// contract is 0-based and contiguous. Shift a contiguous 1-based run down by
-/// one so the output matches the contract; a 0-based run is left untouched and
-/// any other numbering is rejected. Renaming ascending never collides because
-/// index `n - 1` is always free once `n - 1` itself has been moved.
-fn normalize_segment_indexes(segments_dir: &Path) -> Result<(), ()> {
-    let mut indexes = Vec::new();
-    for entry in fs::read_dir(segments_dir).map_err(|_| ())? {
-        let entry = entry.map_err(|_| ())?;
-        let name = entry.file_name();
-        indexes.push(parse_segment_index(&name.to_string_lossy())?);
-    }
-    indexes.sort_unstable();
-    let Some(&first) = indexes.first() else {
-        return Err(());
-    };
-    if indexes
-        .iter()
-        .enumerate()
-        .any(|(offset, actual)| *actual != first.saturating_add(offset))
-    {
-        return Err(());
-    }
-    match first {
-        0 => Ok(()),
-        1 => {
-            for index in indexes {
-                fs::rename(
-                    segments_dir.join(format!("{index:08}.m4s")),
-                    segments_dir.join(format!("{:08}.m4s", index - 1)),
-                )
-                .map_err(|_| ())?;
-            }
-            Ok(())
-        }
-        _ => Err(()),
-    }
-}
-
-/// The Runtime's prepared-media contract wants each media segment to be exactly
-/// one `moof` + `mdat` pair. ffmpeg's DASH muxer prefixes every segment with a
-/// `styp` brand box and a `sidx` index box; both are optional in ISOBMFF/MSE
-/// and the `sidx` byte ranges become stale once the segment is re-packaged
-/// for protection anyway, so they are stripped here. Anything else (a
-/// multi-fragment segment, a trailing box) is rejected rather than repaired.
-///
-/// The part rule is checked on the muxer's bytes, before anything is read:
-/// the stripped prefix is a few dozen bytes, well inside the rule's margin.
-fn normalize_segment_containers(segments_dir: &Path) -> Result<(), PrepareError> {
-    for entry in fs::read_dir(segments_dir).map_err(|_| ())? {
-        let path = entry.map_err(|_| ())?.path();
-        if validate_regular_file_len(&path, true, u64::MAX)? > MAX_PREPARED_PART_BYTES {
-            return Err(PrepareError::PartTooLarge);
-        }
-        let bytes = fs::read(&path).map_err(|_| ())?;
-        let stripped = strip_dash_segment_prefix(&bytes)?;
-        if stripped.len() != bytes.len() {
-            fs::write(&path, stripped).map_err(|_| ())?;
-        }
-    }
-    Ok(())
-}
-
-/// Drop leading `styp` / `sidx` boxes and require the remainder to be exactly
-/// `moof` followed by `mdat`, spanning the whole segment.
-fn strip_dash_segment_prefix(bytes: &[u8]) -> Result<&[u8], ()> {
-    let mut offset = 0usize;
-    let mut kinds = Vec::new();
-    while offset < bytes.len() {
-        let (kind, size) = read_box_header(bytes, offset)?;
-        kinds.push((offset, kind));
-        offset = offset.checked_add(size).ok_or(())?;
-    }
-    if offset != bytes.len() {
-        return Err(());
-    }
-    let body_start = kinds
-        .iter()
-        .take_while(|(_, kind)| kind == b"styp" || kind == b"sidx")
-        .count();
-    let body: Vec<&[u8; 4]> = kinds[body_start..].iter().map(|(_, kind)| kind).collect();
-    if body != [b"moof", b"mdat"] {
-        return Err(());
-    }
-    Ok(&bytes[kinds[body_start].0..])
-}
-
-/// Minimal ISOBMFF box header reader: returns (type, total size) for the box
-/// at `offset`, accepting 32-bit and 64-bit (`size == 1`) sizes and rejecting
-/// zero-size ("to end of file") and out-of-range boxes.
-fn read_box_header(bytes: &[u8], offset: usize) -> Result<([u8; 4], usize), ()> {
-    let header = bytes
-        .get(offset..offset.checked_add(8).ok_or(())?)
-        .ok_or(())?;
-    let size32 = u32::from_be_bytes(header[..4].try_into().map_err(|_| ())?);
-    let kind: [u8; 4] = header[4..8].try_into().map_err(|_| ())?;
-    let (size, header_len) = match size32 {
-        0 => return Err(()),
-        1 => {
-            let large = bytes
-                .get(offset + 8..offset.checked_add(16).ok_or(())?)
-                .ok_or(())?;
-            (
-                usize::try_from(u64::from_be_bytes(large.try_into().map_err(|_| ())?))
-                    .map_err(|_| ())?,
-                16usize,
-            )
-        }
-        size => (size as usize, 8usize),
-    };
-    if size < header_len || offset.checked_add(size).ok_or(())? > bytes.len() {
-        return Err(());
-    }
-    Ok((kind, size))
-}
-
-/// Returns the segment count of a contiguous, 0-based run of parts that each
-/// meet the part rule.
-fn validate_segments_output(segments_dir: &Path) -> Result<u32, ()> {
-    let mut indexes = Vec::new();
-    for entry in fs::read_dir(segments_dir).map_err(|_| ())? {
-        let entry = entry.map_err(|_| ())?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        indexes.push(parse_segment_index(&name)?);
-        validate_regular_file_len(&path, true, MAX_PREPARED_PART_BYTES)?;
-    }
-    indexes.sort_unstable();
-    if indexes.is_empty() {
-        return Err(());
-    }
-    for (expected, actual) in indexes.iter().enumerate() {
-        if *actual != expected {
-            return Err(());
-        }
-    }
-    u32::try_from(indexes.len()).map_err(|_| ())
-}
-
 fn validate_operation_root(staging_root: &Path, operation_root: &Path) -> Result<(), ()> {
     let canonical = staging_root.canonicalize().map_err(|_| ())?;
     let metadata = fs::symlink_metadata(operation_root).map_err(|_| ())?;
@@ -1149,137 +1159,6 @@ fn set_owner_only_dir_permissions(path: &Path) -> io::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
-}
-
-fn validate_probe_output(probe: &ProbeOutput) -> Result<ValidatedProbeOutput, ()> {
-    // A sanity check on the probe, not a cap: mint has no duration limit. A
-    // container may state no duration at all; one that does must state a sane one.
-    if let Some(duration) = probe.format.duration.as_deref() {
-        if parse_finite_decimal(duration)? <= 0.0 {
-            return Err(());
-        }
-    }
-    // Cover art is skipped, not treated as the video track: a tagged mp3 or m4a is
-    // an AUDIO source with a still picture attached, and routing it down the video
-    // branch would re-encode the still. The ordinal counts cover art, as ffmpeg's
-    // `v` stream specifier does.
-    let video = probe
-        .streams
-        .iter()
-        .filter(|stream| stream.codec_type.as_deref() == Some("video"))
-        .enumerate()
-        .find(|(_, stream)| !stream.is_attached_picture());
-    let video_ordinal = match video {
-        Some((ordinal, stream)) => {
-            // Any geometry and rate are accepted: the output is always scaled
-            // to at most 1080p30. These only refuse a malformed probe.
-            let width = stream.width.ok_or(())?;
-            let height = stream.height.ok_or(())?;
-            if width == 0 || height == 0 {
-                return Err(());
-            }
-            let fps = parse_frame_rate(
-                stream.avg_frame_rate.as_deref(),
-                stream.r_frame_rate.as_deref(),
-            )?;
-            if fps <= 0.0 {
-                return Err(());
-            }
-            Some(ordinal)
-        }
-        None => None,
-    };
-    let audio = probe
-        .streams
-        .iter()
-        .find(|stream| stream.codec_type.as_deref() == Some("audio"))
-        .map(audio_plan);
-    if video_ordinal.is_none() && audio.is_none() {
-        return Err(());
-    }
-    Ok(ValidatedProbeOutput {
-        video_ordinal,
-        audio,
-    })
-}
-
-/// Copy when the source is AAC-LC that MSE plays: one or two channels, or 5.1,
-/// at 44.1 or 48 kHz. Otherwise encode AAC-LC, keeping the layout up to 5.1
-/// (more channels are downmixed to 5.1) and a 44.1 or 48 kHz rate (any other
-/// rate becomes 48 kHz). Any doubt about the source means encode.
-fn audio_plan(stream: &ProbeStream) -> AudioPlan {
-    let source_rate = stream
-        .sample_rate
-        .as_deref()
-        .and_then(|rate| rate.parse::<u32>().ok())
-        .filter(|rate| matches!(rate, 44_100 | 48_000));
-    let mse_layout = match stream.channels {
-        Some(1 | 2) => true,
-        Some(6) => matches!(stream.channel_layout.as_deref(), Some("5.1" | "5.1(side)")),
-        _ => false,
-    };
-    if stream.codec_name.as_deref() == Some("aac")
-        && stream.profile.as_deref() == Some("LC")
-        && mse_layout
-        && source_rate.is_some()
-    {
-        return AudioPlan::Copy;
-    }
-    let (bitrate, channels) = match stream.channels {
-        // Mono stays mono: 192k is above the 128k per channel of 256k stereo
-        // and clear of the AAC-LC per-channel ceiling (~264k at 44.1 kHz).
-        Some(1) => ("192k", None),
-        Some(2) => ("256k", None),
-        Some(3..=6) => ("384k", None),
-        Some(7..) => ("384k", Some(6)),
-        Some(0) | None => ("256k", Some(2)),
-    };
-    AudioPlan::Encode {
-        bitrate,
-        sample_rate: source_rate.unwrap_or(48_000),
-        channels,
-    }
-}
-
-fn parse_finite_decimal(value: &str) -> Result<f64, ()> {
-    let parsed = value.parse::<f64>().map_err(|_| ())?;
-    if parsed.is_finite() {
-        Ok(parsed)
-    } else {
-        Err(())
-    }
-}
-
-fn parse_frame_rate(avg_frame_rate: Option<&str>, r_frame_rate: Option<&str>) -> Result<f64, ()> {
-    for candidate in [avg_frame_rate, r_frame_rate] {
-        let Some(candidate) = candidate else {
-            continue;
-        };
-        if let Ok(parsed) = parse_rate(candidate) {
-            if parsed > 0.0 {
-                return Ok(parsed);
-            }
-        }
-    }
-    Err(())
-}
-
-fn parse_rate(value: &str) -> Result<f64, ()> {
-    let (numerator, denominator) = value.split_once('/').ok_or(())?;
-    let numerator = numerator.parse::<f64>().map_err(|_| ())?;
-    let denominator = denominator.parse::<f64>().map_err(|_| ())?;
-    if !numerator.is_finite() || !denominator.is_finite() || denominator <= 0.0 {
-        return Err(());
-    }
-    Ok(numerator / denominator)
-}
-
-fn parse_segment_index(name: &str) -> Result<usize, ()> {
-    let stem = name.strip_suffix(".m4s").ok_or(())?;
-    if stem.len() != 8 || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(());
-    }
-    stem.parse::<usize>().map_err(|_| ())
 }
 
 /// Sums the prepared output for the stall monitor. ffmpeg renames and
@@ -1561,6 +1440,8 @@ mod tests {
             ffprobe_path: root.path().join("unused-ffprobe"),
             timeout: Duration::ZERO,
             max_stdio_bytes: 1024,
+            tool_check_timeout: Duration::from_secs(1),
+            tool_check_max_output_bytes: 1024,
         };
         let probe = ValidatedProbeOutput {
             video_ordinal: Some(0),

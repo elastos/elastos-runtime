@@ -10,7 +10,8 @@ use crate::custody_envelope::{
 use crate::rights::{validate_active, validate_time_window, RightsActionV1, RightsError};
 use crate::{CanonicalContract, Digest32, ProtectedContentBindingV1, RecipientKeyIdentityV1};
 
-pub const MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS: u64 = 5 * 60;
+/// A recipient key authorization lives at most one viewing session.
+pub const MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS: u64 = crate::VIEWING_SESSION_MAX_SECS;
 const ED25519_SIGNATURE_BYTES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

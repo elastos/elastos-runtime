@@ -122,8 +122,13 @@ async fn receive(
         bytes.len() as u64
             <= crate::protected_content_runtime::MAX_RUNTIME_REMOTE_PORTABLE_LISTING_BYTES
     );
-    let (package, _) =
-        crate::protected_content_runtime::protected_listing_package(&staged.manifest, &bytes)?;
+    let (package, _) = crate::protected_content_runtime::protected_listing_package(
+        staged
+            .manifest
+            .as_ref()
+            .context("missing handoff listing manifest")?,
+        &bytes,
+    )?;
     ensure!(
         package.content_cid == ciphertext_cid,
         "listing names different ciphertext"
@@ -150,7 +155,10 @@ async fn receive(
     .context("holder did not serve the exact ciphertext")?;
     crate::protected_content_runtime::verify_mint_replica_directory(
         ciphertext.staging.path(),
-        &ciphertext.manifest,
+        ciphertext
+            .manifest
+            .as_ref()
+            .context("missing handoff ciphertext manifest")?,
         &share,
     )?;
     // The manifest verifies each file. Derive both directory CIDs before the
