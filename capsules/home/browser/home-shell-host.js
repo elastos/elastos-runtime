@@ -132,8 +132,8 @@ const SHELL_MESSAGE_DELIVER_TARGET_SOURCES = Object.freeze({
   library: new Set(["archive-manager", "browser", "chat-room"]),
 });
 const launchedAppContexts = new Map();
-// Archive is launchable but not in the Home summary, so the GUI may launch it
-// only for the exact open its owner app (Library) just asked for.
+// For hidden targets such as Archive and the viewers, the GUI may launch
+// only the exact target and query its owner app just requested.
 const ownerLaunchGrants = [];
 const OWNER_LAUNCH_GRANT_MS = 15000;
 const OWNER_LAUNCH_GRANT_LIMIT = 8;
@@ -2380,6 +2380,17 @@ window.addEventListener("message", (event) => {
     refuseOpenTarget("Open Library without a query.");
     return;
   }
+  const marketplaceViewer = context.kind === "app-frame" && context.targetId === "marketplace"
+    && (target === "elacity-player" || target === "elacity-reader");
+  if (marketplaceViewer && (
+    !hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
+    || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
+    || !hasExactMessageKeys(data.query, ["mint_id"])
+    || typeof data.query.mint_id !== "string" || !/^[0-9a-f]{64}$/.test(data.query.mint_id)
+  )) {
+    refuseOpenTarget("Home refused this Marketplace viewer open.");
+    return;
+  }
   // Marketplace selects a connection window; Wallet remains its launch owner.
   // Home constructs the payload, so app queries cannot become Wallet commands.
   if (context.kind === "app-frame" && context.targetId === "marketplace" && target === "wallet"
@@ -2517,8 +2528,9 @@ window.addEventListener("message", (event) => {
     }
     return;
   }
-  if (context.kind === "app-frame" && SHELL_MESSAGE_OPEN_TARGET_SOURCES[context.targetId] instanceof Set &&
-      !targetById(shellState.currentSummary, target)) {
+  if (context.kind === "app-frame"
+    && (marketplaceViewer || SHELL_MESSAGE_OPEN_TARGET_SOURCES[context.targetId] instanceof Set)
+    && !targetById(shellState.currentSummary, target)) {
     grantOwnerLaunch(target, query);
   }
   openTargetFromHomeGui(target, { query })
