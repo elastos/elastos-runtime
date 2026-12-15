@@ -81,6 +81,11 @@ impl ComponentProvider {
         let mut config = Config::new();
         config.wasm_component_model(true);
         config.consume_fuel(true);
+        // Use POSIX signal trap handling on macOS instead of Wasmtime's Mach
+        // exception port thread. tokio::process installs a SIGCHLD handler, and
+        // SIGCHLD delivered to Wasmtime's mach_msg(MACH_RCV_INTERRUPT) thread
+        // aborts the host process with MACH_RCV_INTERRUPTED (0x10004005).
+        config.macos_use_mach_ports(false);
         Engine::new(&config).map_err(|err| {
             ElastosError::Compute(format!("Failed to configure component engine: {err}"))
         })
@@ -578,5 +583,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(json_line(&line), json_line(&expected));
+    }
+
+    #[tokio::test]
+    async fn engine_traps_cleanly_and_survives_tokio_child_exits() {
+        let engine = ComponentProvider::engine().unwrap();
+        let module = wasmtime::Module::new(
+            &engine,
+            r#"(module
+                (memory 1)
+                (func (export "boom") unreachable)
+                (func (export "oob") (result i32) (i32.load (i32.const 65536)))
+                (func (export "ok") (result i32) (i32.const 42))
+            )"#,
+        )
+        .unwrap();
+
+        let mut store = Store::new(&engine, ());
+        store.set_fuel(COMPONENT_FUEL).unwrap();
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let err = instance
+            .get_typed_func::<(), ()>(&mut store, "boom")
+            .unwrap()
+            .call(&mut store, ())
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::UnreachableCodeReached)
+        );
+
+        #[cfg(unix)]
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            for _ in 0..40 {
+                let status = tokio::process::Command::new("sh")
+                    .args(["-c", "exit 0"])
+                    .status()
+                    .await
+                    .unwrap();
+                assert!(status.success());
+            }
+        })
+        .await
+        .expect("child exits timed out");
+
+        let mut after_store = Store::new(&engine, ());
+        after_store.set_fuel(COMPONENT_FUEL).unwrap();
+        let after_instance = wasmtime::Instance::new(&mut after_store, &module, &[]).unwrap();
+        let oob_err = after_instance
+            .get_typed_func::<(), i32>(&mut after_store, "oob")
+            .unwrap()
+            .call(&mut after_store, ())
+            .unwrap_err();
+        assert_eq!(
+            oob_err.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::MemoryOutOfBounds)
+        );
+        let value = after_instance
+            .get_typed_func::<(), i32>(&mut after_store, "ok")
+            .unwrap()
+            .call(&mut after_store, ())
+            .unwrap();
+        assert_eq!(value, 42);
     }
 }
