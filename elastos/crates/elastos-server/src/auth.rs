@@ -31,7 +31,16 @@ use sha2::{Digest, Sha256};
 
 use crate::host_lock::FileLock;
 
+#[path = "auth_creator_kit_coverage.rs"]
+mod creator_kit_coverage;
 pub(crate) mod wallet_signin;
+#[cfg(test)]
+pub(crate) use creator_kit_coverage::mark_recovery_kit_handed_to_person;
+pub(crate) use creator_kit_coverage::{
+    creator_kit_coverage_mint_ids, load_creator_kit_export_coverage,
+    profile_coverage_from_people_identity, record_full_recovery_kit_export,
+    CreatorKitExportCoverage,
+};
 #[cfg(test)]
 #[allow(dead_code, unused_imports)]
 #[rustfmt::skip]
@@ -4722,7 +4731,10 @@ where
             .collect::<std::collections::BTreeSet<_>>();
         ensure_audit_chain_state(data_dir, &mut state)?;
         let value = mutation(&mut state)?;
-        if let Err(error) = save_auth_state(data_dir, &state, Some(&baseline)) {
+        #[cfg(unix)]
+        let _egress_revocation_guard =
+            crate::api::hosted_egress_admission::begin_hosted_revocation_write(data_dir);
+        if let Err(error) = save_auth_state_inner(data_dir, &state, Some(&baseline)) {
             let Some(probe) = commit_probe.as_ref() else {
                 return Err(error);
             };
@@ -4762,6 +4774,8 @@ where
             }
         }
         durable_commit = commit_probe.is_some();
+        #[cfg(unix)]
+        crate::api::hosted_egress_admission::bump_hosted_revocation_epoch(data_dir);
         if wallet_signin::observe_auth_commit(
             data_dir,
             &state,
@@ -5200,6 +5214,17 @@ pub fn verify_auth_audit_chain_ready(data_dir: &Path) -> anyhow::Result<()> {
 }
 
 pub(crate) fn save_auth_state(
+    data_dir: &Path,
+    state: &AuthState,
+    baseline: Option<&AuditBaseline>,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let _egress_revocation_guard =
+        crate::api::hosted_egress_admission::begin_hosted_revocation_write(data_dir);
+    save_auth_state_inner(data_dir, state, baseline)
+}
+
+fn save_auth_state_inner(
     data_dir: &Path,
     state: &AuthState,
     baseline: Option<&AuditBaseline>,
@@ -5665,54 +5690,6 @@ pub fn load_principal_root_protection(
     };
     validate_principal_root_protection(&protection).map_err(anyhow::Error::msg)?;
     Ok(Some(protection))
-}
-
-pub(crate) fn mark_recovery_kit_handed_to_person(
-    data_dir: &Path,
-    kit: &RecoveryKitV1,
-    coverage: Option<elastos_runtime::auth::RecoveryProfileCoverageV1>,
-    now: u64,
-) -> anyhow::Result<()> {
-    verify_recovery_kit_material(kit)?;
-    mutate_auth_state(data_dir, |state| {
-        let protection = state
-            .principal_root_protections
-            .iter_mut()
-            .find(|stored| {
-                stored.principal_id == kit.principal_id
-                    && stored.localhost_root == kit.localhost_root
-            })
-            .ok_or_else(|| anyhow!("principal root protection is missing"))?;
-        validate_principal_root_protection(protection).map_err(anyhow::Error::msg)?;
-        if protection.data_key_id != kit.data_key_id || protection.crypto != kit.crypto {
-            anyhow::bail!("recovery kit protection binding mismatch");
-        }
-        let protector = protection
-            .protectors
-            .iter_mut()
-            .find(|protector| protector.protector_id == kit.protector_id)
-            .ok_or_else(|| anyhow!("recovery kit protector is missing"))?;
-        if protector.kind != PrincipalRootProtectorKind::RecoveryKit {
-            anyhow::bail!("recovery kit protector kind mismatch");
-        }
-        let archived = recovery_kit_from_archive(
-            data_dir,
-            protector
-                .archive
-                .as_ref()
-                .ok_or_else(|| anyhow!("recovery kit archive is missing"))?,
-        )?;
-        verify_recovery_kit_material(&archived)?;
-        if archived != *kit {
-            anyhow::bail!("recovery kit archive binding mismatch");
-        }
-        protector.verified_at.get_or_insert(now);
-        if let Some(coverage) = coverage {
-            protector.profile_coverage = Some(coverage);
-        }
-        protection.updated_at = now.max(protection.updated_at);
-        validate_principal_root_protection(protection).map_err(anyhow::Error::msg)
-    })
 }
 
 #[derive(Debug)]

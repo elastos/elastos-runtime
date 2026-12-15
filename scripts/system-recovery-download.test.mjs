@@ -146,3 +146,107 @@ for (const summaryFails of [false, true]) {
 }
 test('System saves a local archive, explains offline collection and imports its private reference',
   { timeout: 30000 }, () => exerciseRecoverySave({ localArchive: true }));
+
+test('plain-text local Recovery Kit discloses unencrypted status and can be removed from System', { timeout: 30000 }, async () => {
+  const account = { principal_id: 'person:fixture', localhost_root: 'localhost://fixture' };
+  const plainRef = {
+    schema: LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA,
+    has_profile: true,
+    kind: 'bundle',
+    ...account,
+    sha256: 'd'.repeat(64),
+    filename: 'd'.repeat(64) + '.json',
+    capability: 'f'.repeat(64),
+    bytes: 4096,
+  };
+  let savedArchives = [];
+  let lastRemoval = null;
+  const server = await startSystemFixtureServer({
+    title: 'Plain-text local kit removal regression',
+    hostScript: `addEventListener('message', event => {
+      if (event.data?.type === 'elastos.home.passkey-step-up.request/v1') {
+        window.lastStepUp = event.data;
+        event.source.postMessage({
+          type: 'elastos.home.passkey-step-up.result/v1',
+          requestId: event.data.requestId,
+          stepUpToken: 'remove-step-up',
+        }, '*');
+      }
+    });`,
+    onApiRequest: async ({ request, response, url }) => {
+      if (url.pathname === '/api/apps/system/summary') {
+        const summary = makeSystemSummary(makeAppearanceRecord());
+        summary.identity.profile_readiness.status = 'ready';
+        jsonResponse(response, summary);
+        return true;
+      }
+      if (url.pathname === '/api/auth/recovery/status') {
+        jsonResponse(response, {
+          ...account,
+          recovery_configured: true,
+          recovery_download_available: true,
+          protection_configured: true,
+          ...(url.searchParams.get('include_local_archive') === 'true'
+            ? { local_archive_export_available: true, local_saved_archives: savedArchives }
+            : {}),
+        });
+        return true;
+      }
+      if (url.pathname === '/api/auth/recovery/full-export') {
+        savedArchives = [{
+          folder: 'recovery-kit-transfer',
+          sha256: plainRef.sha256,
+          filename: plainRef.filename,
+          bytes: plainRef.bytes,
+          kind: 'bundle',
+          encrypted: false,
+          has_profile: true,
+        }];
+        jsonResponse(response, plainRef);
+        return true;
+      }
+      if (url.pathname === '/api/auth/recovery/local-archives/remove') {
+        let body = '';
+        for await (const part of request) body += part;
+        lastRemoval = JSON.parse(body);
+        savedArchives = [];
+        jsonResponse(response, { schema: 'elastos.recovery-kit.local-remove.response/v1', removed: 1 });
+        return true;
+      }
+      return false;
+    },
+  });
+  const browser = await chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    await page.goto(`${server.baseUrl}/fixture?settings=security`);
+    const frame = page.frameLocator('#system-frame');
+    const saveLocal = frame.getByRole('button', { name: 'Save kit on Home computer', exact: true });
+    await saveLocal.waitFor();
+    await saveLocal.click();
+
+    const note = frame.locator('[data-field="recovery-note"]');
+    await note.filter({ hasText: `recovery-kit-transfer/${plainRef.filename}` }).waitFor();
+    const receipt = await note.textContent();
+    assert.match(receipt, /plain text/i);
+    assert.match(receipt, new RegExp(`recovery-kit remove --sha256 ${plainRef.sha256}`));
+
+    const list = frame.locator('#recovery-local-archives');
+    await list.waitFor({ state: 'visible' });
+    assert.match(await list.textContent(), /Plain text \(not encrypted; no password was set\)/);
+    const removeBtn = list.getByRole('button', { name: 'Remove from Home computer', exact: true });
+    const box = await removeBtn.boundingBox();
+    assert(box && box.height >= 44, `Remove button must meet 44px touch target, got ${box?.height}`);
+
+    await removeBtn.click();
+    await note.filter({ hasText: 'Saved Recovery Kit removed from this Home computer.' }).waitFor();
+    await list.waitFor({ state: 'hidden' });
+    assert.equal(lastRemoval.sha256, plainRef.sha256);
+    assert.equal(lastRemoval.step_up_token, 'remove-step-up');
+    const stepUp = await page.evaluate(() => window.lastStepUp);
+    assert.equal(stepUp.operation, 'auth.full-recovery-bundle.local-remove');
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});

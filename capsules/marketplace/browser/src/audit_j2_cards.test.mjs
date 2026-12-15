@@ -13,6 +13,7 @@ import {
   ACCESS_STATES,
   RUNTIME_CUSTODY_MINT_ID,
   parseRuntimeCustodyListings,
+  uint256Decimal,
   viewerForListing,
 } from "./listing.js";
 import { createAccessWatch, createReadSlots, listingReadOutcome } from "./market-access.js";
@@ -60,6 +61,28 @@ function cardPage({ mediaListings = [], catalog = [] } = {}) {
   );
   return { api, state, posted, toasts };
 }
+
+test("a sold-out mint keeps the controls for an active purchase only", () => {
+  const pending = new Map();
+  const functions = ["isSoldOut", "cardStateName", "cardActions", "mediaActionButton"].map(pageFunction).join("\n");
+  const actions = new Function("pendingMediaBuys", "uint256Decimal", "escapeAttr",
+    `${functions}\nreturn (listing) => cardActions(listing, cardStateName(listing));`,
+  )(pending, uint256Decimal, escapeAttr);
+  const row = { mintId: MINT, accessState: "available", quantity: "0x0", price: "0x1" };
+  assert.match(actions(row), /disabled>Sold out</);
+  const resumed = { ...row, purchaseInFlight: true };
+  assert.match(actions(resumed), /data-action="resume-buy"[^>]*>Continue</);
+  pending.set(MINT, { kind: "waiting", paused: true, stage: "external_wallet_result" });
+  assert.match(actions(row), /data-action="resume-buy"[^>]*>Check status</);
+  pending.set(MINT, { kind: "waiting", awaitsPerson: true });
+  assert.match(actions(row), /data-action="open-wallet"/);
+  pending.set(MINT, { kind: "waiting", feeReplacementEffectId: "effect" });
+  assert.match(actions(row), /data-action="replace-buy-hash"/);
+  pending.set(MINT, { kind: "declined" });
+  assert.match(actions(resumed), /disabled>Sold out</, "a decline supersedes the earlier in-flight flag");
+  assert.doesNotMatch(actions(resumed), /data-action=/);
+  assert.match(actions({ ...row, quantity: "0x1" }), /data-action="buy-media"[^>]*>Buy again</);
+});
 
 // J2-F1. A channel-granted (or market-bought) item: Runtime holds a Granted
 // (or Asset) listing for it. `list_runtime_custody` leaves those out

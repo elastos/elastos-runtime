@@ -554,16 +554,23 @@ test("recovery import binds a fresh passkey approval to the exact request", asyn
     schema: "elastos.auth.passkey-step-up.complete.result/v1",
     step_up_token: "approved-import",
   } });
-  routes["/api/auth/recovery/full-import"] = () => ({ body: {
-    schema: "elastos.full-recovery-bundle.import.response/v2",
-    wallet_restore: { status: "complete" },
-    people_identity_restore: { status: "restored" },
-    runtime_audit: { status: "incomplete" },
-  } });
+  const importReceived = new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error("Timed out waiting for the recovery import request")), 5_000);
+    routes["/api/auth/recovery/full-import"] = () => {
+      clearTimeout(timeout);
+      resolve();
+      return { body: {
+        schema: "elastos.full-recovery-bundle.import.response/v2",
+        wallet_restore: { status: "complete" },
+        people_identity_restore: { status: "restored" },
+        runtime_audit: { status: "incomplete" },
+      } };
+    };
+  });
   credentials = { create: async () => fakeCredential(), get: async () => fakeCredential() };
   requests.length = 0;
   element("#home-unlock-primary").click();
-  await settle();
+  await importReceived;
 
   const approval = requests.find(({ url }) => url === "/api/auth/passkey-step-up/begin")?.body;
   assert.deepEqual(approval, {

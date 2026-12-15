@@ -28,6 +28,8 @@ fn custody_node_settings_are_the_d5_values() {
             releases_per_endpoint_per_minute: 30,
             releases_per_wallet_per_minute: 20,
             releases_per_kid_per_minute: 60,
+            prepares_per_endpoint_per_minute: 30,
+            prepares_per_node_per_minute: 240,
             pool_sessions_per_node: 64,
         }
     );
@@ -142,4 +144,73 @@ fn provider_root_cap_equals_max_pools() {
         .parse()
         .unwrap();
     assert_eq!(cap, CUSTODY_NODE_SETTINGS.max_pools);
+}
+
+#[test]
+fn prepare_limiter_bounds_endpoint_and_node_and_recovers() {
+    let settings = CustodyNodeSettingsV1 {
+        prepares_per_endpoint_per_minute: 2,
+        prepares_per_node_per_minute: 3,
+        ..CUSTODY_NODE_SETTINGS
+    };
+    let limiter = PoolPrepareLimiter::new(settings);
+    limiter.admit("did:key:a", NOW).unwrap();
+    limiter.admit("did:key:a", NOW + 1).unwrap();
+    assert_eq!(limiter.admit("did:key:a", NOW + 2), Err(RateLimited));
+    // Refusal above did not spend the shared node budget, so endpoint b can still use slot 3.
+    limiter.admit("did:key:b", NOW + 3).unwrap();
+    assert_eq!(limiter.admit("did:key:b", NOW + 4), Err(RateLimited));
+    assert_eq!(limiter.admit("did:key:c", NOW + 5), Err(RateLimited));
+    // Next minute window resets both endpoint and node budgets.
+    limiter
+        .admit("did:key:a", NOW + CUSTODY_RELEASE_WINDOW_SECS)
+        .unwrap();
+}
+
+#[test]
+fn endpoint_limit_override_parses_clamps_and_applies_to_limiter() {
+    assert_eq!(parse_releases_per_endpoint_per_minute(None), 30);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("   ")), 30);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("abc")), 30);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("-5")), 30);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("5")), 30);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("240")), 240);
+    assert_eq!(parse_releases_per_endpoint_per_minute(Some("9999")), 600);
+
+    let defaults = custody_node_settings_with_endpoint_override(None);
+    assert_eq!(defaults.releases_per_endpoint_per_minute, 30);
+    assert_eq!(defaults.prepares_per_endpoint_per_minute, 30);
+    assert_eq!(defaults.prepares_per_node_per_minute, 240);
+
+    let scaled = custody_node_settings_with_endpoint_override(Some("600"));
+    assert_eq!(scaled.releases_per_endpoint_per_minute, 600);
+    assert_eq!(scaled.prepares_per_endpoint_per_minute, 600);
+    assert_eq!(scaled.prepares_per_node_per_minute, 1200);
+
+    let launch_burst = custody_node_settings_with_endpoint_override(Some("240"));
+    assert_eq!(launch_burst.releases_per_endpoint_per_minute, 240);
+    assert_eq!(launch_burst.prepares_per_endpoint_per_minute, 240);
+    assert_eq!(launch_burst.prepares_per_node_per_minute, 480);
+
+    let custom = custody_node_settings_with_endpoint_override(Some("45"));
+    assert_eq!(custom.prepares_per_endpoint_per_minute, 45);
+    assert_eq!(custom.prepares_per_node_per_minute, 240);
+
+    let limiter = CustodyReleaseLimiter::new(custom);
+    for _ in 0..45 {
+        limiter.admit_endpoint("did:key:busy-gateway", NOW).unwrap();
+    }
+    assert_eq!(
+        limiter.admit_endpoint("did:key:busy-gateway", NOW + 59),
+        Err(RateLimited)
+    );
+
+    let prepare_limiter = PoolPrepareLimiter::new(custom);
+    for _ in 0..45 {
+        prepare_limiter.admit("did:key:busy-gateway", NOW).unwrap();
+    }
+    assert_eq!(
+        prepare_limiter.admit("did:key:busy-gateway", NOW + 59),
+        Err(RateLimited)
+    );
 }

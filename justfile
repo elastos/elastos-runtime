@@ -190,6 +190,7 @@ verify:
     node scripts/run-node-tests.mjs scripts/chat-room-enter.test.mjs
     node scripts/run-node-tests.mjs capsules/library/browser/src/*.test.mjs
     node scripts/run-node-tests.mjs capsules/creator/browser/*.test.mjs
+    node scripts/run-node-tests.mjs capsules/system/browser/*.test.mjs
     node scripts/run-node-tests.mjs capsules/custody/browser/*.test.mjs
     node scripts/run-node-tests.mjs capsules/elacity-reader/browser/*.test.mjs
     node scripts/run-node-tests.mjs capsules/elacity-player/browser/*.test.mjs
@@ -225,9 +226,12 @@ product-ui-source:
 
 product-ui-browser:
     node scripts/assistant-reply-layout-browser-smoke.mjs
+    node scripts/model-selection-browser-smoke.mjs
+    node scripts/assistant-convergence-browser-smoke.mjs
     node scripts/people-product-layout-smoke.mjs
     node scripts/inbox-product-layout-smoke.mjs
     node scripts/archive-product-layout-smoke.mjs
+    node scripts/creator-dialog-layout-smoke.mjs
     node scripts/marketplace-product-layout-smoke.mjs
     node scripts/marketplace-card-states-dom-smoke.mjs
     node scripts/isolation-ui-truth-browser-smoke.mjs

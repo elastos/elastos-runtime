@@ -153,10 +153,10 @@ test("checkLine words passed rules and storage advice from the threshold", () =>
   assert.equal(pass("location"), "3 different places");
   assert.equal(pass("this_home"), "At most one slot is this Home");
   assert.equal(pass("roles"), "Every node provides custody and chain");
-  assert.equal(pass("copies", ["McKaya", "Ter"]), "Your Home serves the protected copy. Nodes keep key shares only.");
+  assert.equal(pass("copies", ["McKaya", "Ter"]), "Custody Homes keep encrypted copies and key shares for your protected items.");
   assert.equal(
     checkLine({ id: "copies", result: "advice", names: ["McKaya"], detail: null }, THRESHOLD),
-    "Your Home serves the protected copy. Nodes keep key shares only.",
+    "Custody Homes keep encrypted copies and key shares for your protected items.",
   );
 });
 
@@ -796,6 +796,28 @@ test("hosting_lists_one_card_per_pool", () => {
   assert.deepEqual(servedPoolStatusChip("serving"), { tone: "ok", word: "Serving" });
   assert.equal(servedPoolStatusChip("other"), null);
   assert.equal(sharesHeldLine(1), "Holds 1 share.");
+});
+
+test("Hosting reports this holder’s delivery receipts and expired operations", () => {
+  const pool = "a".repeat(64);
+  const operation = "f".repeat(64);
+  const state = hostingState(null, NODE_ADDRESS);
+  state.summary.serving = [servingSummary({ pool_fingerprint: pool })];
+  const render = (counts) => {
+    state.servedPools = { items: readServedPools([{ pool_fingerprint: pool, status: "serving", ...counts }]) };
+    return createView(state).hostingMarkup();
+  };
+  const html = render({ pending_mint_handoffs: 2, delivered_mint_handoffs: 1,
+    recovery_mint_handoffs: [{ operation, listing_cid: "listing" }] });
+  assert.match(html, /retrying 2 custody deliveries/);
+  assert.match(html, /recorded 1 completed custody delivery/);
+  assert.match(html, /Deliveries that need operator recovery \(1\)/);
+  assert.ok(html.includes(`data-value="${operation}"`));
+  assert.match(html, /data-value="listing"/);
+  assert.match(render({ pending_mint_handoffs: null }), /delivery status is unavailable/);
+  for (const counts of [{}, { pending_mint_handoffs: 0, delivered_mint_handoffs: 0 }]) {
+    assert.doesNotMatch(render(counts), /completed custody|Reduced redundancy|third Home/);
+  }
 });
 
 test("Pools on a Home that serves other pools still forms its own pool", () => {
@@ -2492,7 +2514,7 @@ test("renders_known_pools_and_add_form", () => {
   assert.ok(card.length > 0, "the Pools screen ends with the pools this Home uses");
   assert.match(card, />Pools this Home uses for content</);
   assert.ok(card.includes(KNOWN_POOLS_LINE));
-  assert.equal(KNOWN_POOLS_LINE, "Add a pool to mint into it, and to buy and play items that its nodes keep.");
+  assert.equal(KNOWN_POOLS_LINE, "Add a hosting pool to mint into it, and to buy and play items that its custody Homes keep.");
   // Two readable pools; the row without a pool is left out.
   assert.equal((card.match(/class="cp-row" role="listitem"/g) || []).length, 2);
   assert.match(card, />2 servers</);

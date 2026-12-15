@@ -42,6 +42,10 @@ pub(crate) enum RuntimeCustodyCreatorEffectProgress {
     Sent,
     /// The transaction has a receipt.
     Mined,
+    /// The exact creator mint reverted in a finalized block.
+    FinalizedRevert,
+    /// The transaction nonce was consumed before it landed.
+    CannotLand,
     /// The approval went to an external connector that signs and broadcasts
     /// outside the Wallet, so nothing the Wallet says proves nothing was sent.
     InConnector { connector: String },
@@ -74,6 +78,10 @@ pub(crate) enum RuntimeCustodyUnfinishedMintStage {
     TransactionSent,
     /// The transaction has a receipt; the mint has not settled here yet.
     TransactionMined,
+    /// The exact creator mint finalized without minting an item.
+    TransactionReverted,
+    /// The transaction can no longer land because its wallet nonce was consumed.
+    TransactionCannotLand,
     /// A transaction was raised and its state could not be confirmed.
     TransactionUnconfirmed,
     /// Settled on chain, and the listing was never finished.
@@ -92,6 +100,8 @@ impl RuntimeCustodyUnfinishedMintStage {
             Self::ApprovalHandoffExpired => "approval_handoff_expired",
             Self::TransactionSent => "transaction_sent",
             Self::TransactionMined => "transaction_mined",
+            Self::TransactionReverted => "transaction_reverted",
+            Self::TransactionCannotLand => "transaction_cannot_land",
             Self::TransactionUnconfirmed => "transaction_unconfirmed",
             Self::ListingNotAssembled => "listing_not_assembled",
         }
@@ -126,7 +136,9 @@ impl RuntimeCustodyUnfinishedMintStage {
             | Self::PublishIncomplete
             | Self::RecordedOnly
             | Self::ApprovalClosed
-            | Self::ApprovalHandoffExpired => RuntimeCustodyAttemptDisposition::SetAside,
+            | Self::ApprovalHandoffExpired
+            | Self::TransactionReverted
+            | Self::TransactionCannotLand => RuntimeCustodyAttemptDisposition::SetAside,
             Self::ApprovalPending => RuntimeCustodyAttemptDisposition::SetAsideOnceDeclined,
             Self::TransactionSent | Self::TransactionMined | Self::ListingNotAssembled => {
                 RuntimeCustodyAttemptDisposition::Keep
@@ -186,7 +198,10 @@ pub(crate) fn classify_runtime_custody_unfinished_mint(
         // the object; nothing of it can be continued.
         Some(RuntimeCustodyTerminalKind::AbortedPartialProvision) => return None,
         None => return Some(Stage::EscrowIncomplete),
-        Some(RuntimeCustodyTerminalKind::CustodyProvisioned) => {}
+        Some(
+            RuntimeCustodyTerminalKind::CustodyProvisioned
+            | RuntimeCustodyTerminalKind::QuorumProvisioned,
+        ) => {}
     }
     if mint.content_availability().is_none() {
         return Some(Stage::PublishIncomplete);
@@ -209,6 +224,10 @@ pub(crate) fn classify_runtime_custody_unfinished_mint(
             }
             Some(RuntimeCustodyCreatorEffectProgress::Sent) => Stage::TransactionSent,
             Some(RuntimeCustodyCreatorEffectProgress::Mined) => Stage::TransactionMined,
+            Some(RuntimeCustodyCreatorEffectProgress::FinalizedRevert) => {
+                Stage::TransactionReverted
+            }
+            Some(RuntimeCustodyCreatorEffectProgress::CannotLand) => Stage::TransactionCannotLand,
             Some(RuntimeCustodyCreatorEffectProgress::InConnector { .. }) => {
                 Stage::ApprovalInConnector
             }
@@ -240,18 +259,30 @@ pub(crate) fn runtime_custody_open_mint_for_source(
     }
 }
 
-/// The terms a resume runs from: the ones recorded for this object's mint.
+/// The terms a resume runs from: the ones recorded for this object's mint,
+/// or pre-escrow terms saved before custody failed.
 pub(crate) fn runtime_custody_recorded_creator_terms(
     data_dir: &Path,
     principal_id: &str,
     object_uri: &str,
     source_storage: &str,
 ) -> anyhow::Result<RuntimeMintCreatorDesiredTerms> {
-    runtime_custody_open_mint_for_source(data_dir, principal_id, object_uri, source_storage)?
-        .as_ref()
-        .and_then(PersistedRuntimeMint::creator_state)
-        .map(|state| state.desired_terms().clone())
-        .ok_or_else(|| anyhow::anyhow!(RUNTIME_CUSTODY_CREATOR_NOTHING_TO_RESUME_MESSAGE))
+    if let Some(terms) =
+        runtime_custody_open_mint_for_source(data_dir, principal_id, object_uri, source_storage)?
+            .as_ref()
+            .and_then(PersistedRuntimeMint::creator_state)
+            .map(|state| state.desired_terms().clone())
+    {
+        return Ok(terms);
+    }
+    if let Some(pending) =
+        super::pending_terms::load(data_dir, principal_id, object_uri, source_storage)?
+    {
+        return Ok(pending.desired_terms);
+    }
+    Err(anyhow::anyhow!(
+        RUNTIME_CUSTODY_CREATOR_NOTHING_TO_RESUME_MESSAGE
+    ))
 }
 
 /// The recorded terms, as the creator who entered them reads them back. They
@@ -302,20 +333,29 @@ pub(crate) fn runtime_custody_creator_differing_terms(
     .collect()
 }
 
-/// One unfinished mint as Creator lists it.
-pub(crate) fn runtime_custody_unfinished_mint_json(
+/// One unfinished mint as Creator lists it, enriched with saved pre-escrow
+/// terms when `stage` stopped before creator terms entered the journal.
+pub(crate) fn runtime_custody_unfinished_mint_with_pending_json(
     mint: &PersistedRuntimeMint,
     stage: RuntimeCustodyUnfinishedMintStage,
+    pending_terms: Option<&RuntimeMintCreatorDesiredTerms>,
 ) -> Value {
+    let recorded_or_pending = mint
+        .creator_state()
+        .map(|state| state.desired_terms())
+        .or(pending_terms);
+    let resume = if stage.has_recorded_terms() || recorded_or_pending.is_some() {
+        "recorded_terms"
+    } else {
+        "enter_terms"
+    };
     json!({
         "mint_id": hex::encode(mint.draft().mint_id().as_bytes()),
         "stage": stage.wire_value(),
         "recoverable": stage.recoverable(),
-        "resume": if stage.has_recorded_terms() { "recorded_terms" } else { "enter_terms" },
+        "resume": resume,
         "can_start_over": stage.may_start_over(),
-        "terms": mint
-            .creator_state()
-            .map(|state| runtime_custody_creator_terms_json(state.desired_terms())),
+        "terms": recorded_or_pending.map(runtime_custody_creator_terms_json),
         "progress": super::runtime_custody_creator_progress(mint),
     })
 }
@@ -492,7 +532,12 @@ pub(crate) fn archive_runtime_custody_attempt(
         "terms": creator_state.map(|state| runtime_custody_creator_terms_json(state.desired_terms())),
         // Keep the expired handoff's uncertainty with its archived approval.
         "chain": {
-            "transaction": if stage == Some(RuntimeCustodyUnfinishedMintStage::ApprovalHandoffExpired) { "unknown" } else { "none" },
+            "transaction": match stage {
+                Some(RuntimeCustodyUnfinishedMintStage::ApprovalHandoffExpired) => "unknown",
+                Some(RuntimeCustodyUnfinishedMintStage::TransactionReverted) => "reverted",
+                Some(RuntimeCustodyUnfinishedMintStage::TransactionCannotLand) => "cannot_land",
+                _ => "none",
+            },
             "effect_id": creator_state.and_then(|state| state.effect()).map(|effect| effect.effect_id()),
             "approval_request_id": creator_state
                 .and_then(|state| state.effect())
@@ -511,12 +556,17 @@ pub(crate) fn archive_runtime_custody_attempt(
         &serde_json::to_vec_pretty(&note)?,
     ) {
         Ok(archived) => archived,
-        Err(RuntimeMintJournalError::NotFound) => return Ok(None),
+        Err(RuntimeMintJournalError::NotFound) => {
+            super::pending_terms::clear(data_dir, principal_id, object_uri, source_storage);
+            return Ok(None);
+        }
         Err(_) => anyhow::bail!("Runtime custody mint intent is unavailable"),
     };
     if let Some(mint) = mint {
         super::clear_creator_finality_watch(data_dir, mint.draft().mint_id())?;
     }
+    super::mint_staging::remove_retained_mint_staging(data_dir, attempt.request_id());
+    super::pending_terms::clear(data_dir, principal_id, object_uri, source_storage);
     tracing::debug!(
         mint_id = ?mint.map(|mint| hex::encode(mint.draft().mint_id().as_bytes())),
         attempt = archived.attempt(),
@@ -571,6 +621,16 @@ pub(crate) enum RuntimeCustodyAttemptConflictReason {
     /// The attempt's protect request was sent and its outcome is unknown, so
     /// it cannot be replayed or dropped here.
     DispatchUncertain,
+    /// The same local mint can continue when its custody Homes are ready.
+    CustodySaved,
+    /// The remote sealer still needs verified receipts from its full committee.
+    RemoteSealSharesPending,
+    /// A reachable holder signed an admission using an older copy protocol.
+    HolderUpdateRequired,
+    /// The journal is intact but its saved encrypted output is missing.
+    CustodyStagingUnavailable,
+    /// The original custody term ended before this mint could finish.
+    CustodyTermEnded,
     /// The attempt's Wallet approval is still open, or could not be confirmed
     /// closed: setting it aside could leave it free to mint later.
     ApprovalOpen,
@@ -580,6 +640,13 @@ pub(crate) enum RuntimeCustodyAttemptConflictReason {
     /// The attempt settled and its listing file cannot be read, so whether it
     /// is a live listing cannot be told; it is kept as it is.
     ListingUnreadable,
+    /// The exact creator mint failed in a finalized block.
+    TransactionReverted,
+    /// The transaction can no longer land because its nonce was already spent.
+    TransactionCannotLand,
+    /// The attempt's media preparation failed and stays failed for it. Nothing
+    /// went on chain, so a new attempt prepares the file again.
+    MediaPreparationFailed,
 }
 
 /// A refusal of the kind above, carried as data so Creator can offer Start
@@ -593,6 +660,8 @@ pub(crate) struct RuntimeCustodyAttemptConflict {
     can_start_over: bool,
     /// For an approval that could not be confirmed closed: why.
     approval: Option<RuntimeCustodyApprovalConflict>,
+    /// For a failed media preparation: the provider's reason, when it gave one.
+    media_failure: Option<super::RuntimeMediaPreparationFailure>,
 }
 
 /// Why an earlier attempt's Wallet approval could not be confirmed closed.
@@ -615,7 +684,48 @@ impl RuntimeCustodyAttemptConflict {
             reason,
             can_start_over: false,
             approval: None,
+            media_failure: None,
         })
+    }
+
+    pub(crate) fn custody_saved() -> anyhow::Error {
+        Self::error(RuntimeCustodyAttemptConflictReason::CustodySaved)
+    }
+
+    pub(crate) fn transaction_reverted() -> anyhow::Error {
+        anyhow::Error::new(Self {
+            reason: RuntimeCustodyAttemptConflictReason::TransactionReverted,
+            can_start_over: true,
+            approval: None,
+            media_failure: None,
+        })
+    }
+
+    pub(crate) fn transaction_cannot_land() -> anyhow::Error {
+        anyhow::Error::new(Self {
+            reason: RuntimeCustodyAttemptConflictReason::TransactionCannotLand,
+            can_start_over: true,
+            approval: None,
+            media_failure: None,
+        })
+    }
+
+    /// The refusal of an attempt whose media preparation failed, with the
+    /// provider's reason when it gave one.
+    pub(crate) fn media_preparation_failed(
+        failure: Option<super::RuntimeMediaPreparationFailure>,
+    ) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            reason: RuntimeCustodyAttemptConflictReason::MediaPreparationFailed,
+            can_start_over: false,
+            approval: None,
+            media_failure: failure,
+        })
+    }
+
+    /// The media provider's reason, for a failed media preparation.
+    pub(crate) const fn media_failure(&self) -> Option<super::RuntimeMediaPreparationFailure> {
+        self.media_failure
     }
 
     /// The refusal of an attempt whose approval could not be confirmed
@@ -631,26 +741,35 @@ impl RuntimeCustodyAttemptConflict {
             reason,
             can_start_over: false,
             approval: Some(approval),
+            media_failure: None,
         })
     }
 
-    /// Resume is the way on wherever the earlier attempt holds an approval.
+    /// Resume is the way on wherever the earlier attempt holds an approval
+    /// or saved custody terms.
     const fn can_resume(&self) -> bool {
         matches!(
             self.reason,
-            RuntimeCustodyAttemptConflictReason::ApprovalOpen
+            RuntimeCustodyAttemptConflictReason::CustodySaved
+                | RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending
+                | RuntimeCustodyAttemptConflictReason::HolderUpdateRequired
+                | RuntimeCustodyAttemptConflictReason::ApprovalOpen
                 | RuntimeCustodyAttemptConflictReason::ApprovalInConnector
         )
     }
 
-    /// Only the three refusals that stand in the way of a fresh attempt are
-    /// answered by Start over; the other two need the Wallet or an operator.
+    /// Only the refusals that stand in the way of a fresh attempt are
+    /// answered by Start over; the others need the Wallet or an operator.
     pub(crate) const fn answered_by_start_over(&self) -> bool {
         matches!(
             self.reason,
             RuntimeCustodyAttemptConflictReason::SourceChanged
                 | RuntimeCustodyAttemptConflictReason::AuthorityChanged
                 | RuntimeCustodyAttemptConflictReason::DispatchUncertain
+                | RuntimeCustodyAttemptConflictReason::CustodyTermEnded
+                | RuntimeCustodyAttemptConflictReason::TransactionReverted
+                | RuntimeCustodyAttemptConflictReason::TransactionCannotLand
+                | RuntimeCustodyAttemptConflictReason::MediaPreparationFailed
         )
     }
 
@@ -670,9 +789,19 @@ impl RuntimeCustodyAttemptConflict {
                 RuntimeCustodyAttemptConflictReason::SourceChanged => "source_changed",
                 RuntimeCustodyAttemptConflictReason::AuthorityChanged => "authority_changed",
                 RuntimeCustodyAttemptConflictReason::DispatchUncertain => "dispatch_uncertain",
+                RuntimeCustodyAttemptConflictReason::CustodySaved => "custody_saved",
+                RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending => "remote_seal_shares_pending",
+                RuntimeCustodyAttemptConflictReason::HolderUpdateRequired => "custody_holder_update_required",
+                RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable => "custody_staging_unavailable",
+                RuntimeCustodyAttemptConflictReason::CustodyTermEnded => "custody_term_ended",
                 RuntimeCustodyAttemptConflictReason::ApprovalOpen => "approval_open",
                 RuntimeCustodyAttemptConflictReason::ApprovalInConnector => "approval_in_connector",
                 RuntimeCustodyAttemptConflictReason::ListingUnreadable => "listing_unreadable",
+                RuntimeCustodyAttemptConflictReason::TransactionReverted => "transaction_reverted",
+                RuntimeCustodyAttemptConflictReason::TransactionCannotLand => "transaction_cannot_land",
+                RuntimeCustodyAttemptConflictReason::MediaPreparationFailed => {
+                    "media_preparation_failed"
+                }
             },
             "can_start_over": self.can_start_over,
             "can_resume": self.can_resume(),
@@ -717,6 +846,9 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             }
             Some(RuntimeCustodyApprovalConflict::StillOpen) | None => {}
         }
+        if let Some(failure) = self.media_failure {
+            return formatter.write_str(failure.sentence());
+        }
         formatter.write_str(match self.reason {
             RuntimeCustodyAttemptConflictReason::SourceChanged => {
                 "Runtime custody media preparation conflicts with existing authority"
@@ -733,8 +865,32 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             RuntimeCustodyAttemptConflictReason::ApprovalInConnector => {
                 "The earlier approval for this file went to an external wallet. Runtime cannot tell whether it was signed there, so that attempt is kept. Resume it to finish."
             }
+            RuntimeCustodyAttemptConflictReason::TransactionReverted => {
+                "The chain finalized the failed transaction. Start over to mint this file again."
+            }
+            RuntimeCustodyAttemptConflictReason::TransactionCannotLand => {
+                "The earlier transaction can no longer land because its wallet nonce was already used. Start over to mint this file again."
+            }
             RuntimeCustodyAttemptConflictReason::ListingUnreadable => {
                 "This file's listing could not be read, so its earlier attempt is kept as it is"
+            }
+            RuntimeCustodyAttemptConflictReason::HolderUpdateRequired => {
+                "This attempt is saved. Ask the pool operator to update the custody Home software for share handoff. Then choose Resume."
+            }
+            RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending => {
+                "Remote sealing requires a key share receipt from every custody Home in this pool before Wallet approval. Ask the pool operator to check the missing confirmations, then choose Resume."
+            }
+            RuntimeCustodyAttemptConflictReason::CustodySaved => {
+                "This attempt is saved. Choose Resume to continue when your custody Homes are ready."
+            }
+            RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable => {
+                "This attempt is saved. Its encrypted files are unavailable on this Home. Restore the files before you choose Resume."
+            }
+            RuntimeCustodyAttemptConflictReason::CustodyTermEnded => {
+                "The custody term for this attempt ended. Choose Start over to mint this file with a current pool."
+            }
+            RuntimeCustodyAttemptConflictReason::MediaPreparationFailed => {
+                "Runtime custody media preparation failed"
             }
         })
     }

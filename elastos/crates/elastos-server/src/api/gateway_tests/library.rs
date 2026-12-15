@@ -4,7 +4,7 @@ fn provider_body(value: serde_json::Value) -> Body {
     Body::from(serde_json::to_vec(&value).unwrap())
 }
 
-async fn set_mock_wallet_transaction_default(
+pub(super) async fn set_mock_wallet_transaction_default(
     wallet_provider: &MockWalletProvider,
     principal_id: &str,
     chain_namespace: &str,
@@ -22,7 +22,7 @@ async fn set_mock_wallet_transaction_default(
     }));
 }
 
-fn protected_content_gateway_mock_test_guard() -> &'static tokio::sync::Mutex<()> {
+pub(super) fn protected_content_gateway_mock_test_guard() -> &'static tokio::sync::Mutex<()> {
     static GUARD: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     GUARD.get_or_init(|| tokio::sync::Mutex::new(()))
 }
@@ -32,7 +32,7 @@ const ELACITY_READER_CAPSULE_ID_FOR_TEST: &str = "elacity-reader";
 const RUNTIME_PORTABLE_LISTING_TEST_CID: &str =
     "bafybeibwzif2r5tn7z7cq4f5a2mmepmab4s4m5a2hqu5v4f4uzkd3t2u7m";
 
-async fn post_library(
+pub(super) async fn post_library(
     app: axum::Router,
     token: &str,
     op: &str,
@@ -755,7 +755,7 @@ async fn assert_runtime_custody_dash_media_reads(
     }
 }
 
-fn enable_protected_content(data_dir: &std::path::Path) {
+pub(super) fn enable_protected_content(data_dir: &std::path::Path) {
     std::fs::write(data_dir.join("config.toml"), "protected_content = true\n").unwrap();
 }
 
@@ -850,7 +850,7 @@ async fn assert_runtime_custody_publish_error(
     payload
 }
 
-async fn put_library_upload(
+pub(super) async fn put_library_upload(
     app: axum::Router,
     token: &str,
     uri: &str,
@@ -9683,7 +9683,7 @@ async fn test_runtime_custody_creator_connector_approval_is_never_declined_or_se
 async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect() {
     struct ExternalMintChain {
         hash: String,
-        from: String,
+        payload: Value,
     }
 
     #[async_trait::async_trait]
@@ -9706,7 +9706,15 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
         async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
             let mut answer = MockChainProvider.send_raw(request).await?;
             if request["op"] == "transaction" && request["hash"] == self.hash {
-                answer["data"]["transaction"]["from"] = json!(self.from);
+                // The external broadcast must match the original approved mint on chain.
+                let tx = &mut answer["data"]["transaction"];
+                let chain_id = self.payload["chain_id"].as_u64().unwrap();
+                tx["chainId"] = json!(format!("0x{chain_id:x}"));
+                tx["from"] = self.payload["from"].clone();
+                tx["to"] = self.payload["to"].clone();
+                tx["value"] = self.payload["value"].clone();
+                tx["input"] = self.payload["data"].clone();
+                tx["nonce"] = self.payload["nonce"].clone();
             }
             Ok(answer)
         }
@@ -9785,7 +9793,7 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
             assert_eq!(fx.current_attempt(&input).attempt(), 0);
             // The Wallet provider's own suite proves late connector receipt acceptance;
             // here its completed answer must still finish the original mint.
-            {
+            let payload = {
                 let mut approvals = fx.wallet_provider.provider.approvals.lock().await;
                 let index = approvals
                     .iter()
@@ -9793,7 +9801,9 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
                     .unwrap();
                 let last = approvals.len() - 1;
                 approvals.swap(index, last);
-            }
+                approvals[last]["payload"].clone()
+            };
+            assert_eq!(payload["from"], input.wallet_account_address);
             let external_hash = fx
                 .wallet_provider
                 .provider
@@ -9805,7 +9815,7 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
                     "chain",
                     Arc::new(ExternalMintChain {
                         hash: external_hash,
-                        from: input.wallet_account_address.clone(),
+                        payload,
                     }),
                 )
                 .await
@@ -10102,6 +10112,10 @@ async fn test_runtime_custody_creator_resume_assembles_the_listing_of_a_settled_
         .expect("a mint whose seal is waiting on finality must remain pending");
     assert_eq!(pending.reason_label(), "chain_settlement");
     assert!(!pending.awaits_person());
+    // The finality wait is typed, with an expected time that is never past.
+    let wire = pending.as_json();
+    assert_eq!(wire["wait"], "finality");
+    assert!(wire["ready_at"].as_u64().unwrap() > crate::auth::now_ts());
     assert!(fx
         .mint(facts.mint_id)
         .creator_state()
@@ -15052,6 +15066,13 @@ impl Provider for AdoptionMarketChain {
                     }
                 }))
             }
+            // The adoption buyer can pay for one copy. The shared chain
+            // fixture holds only one native token against a 5.5-token price.
+            Some("balance") => {
+                let mut answer = MockChainProvider.send_raw(request).await?;
+                answer["data"]["balance_hex"] = json!(MOCK_PROTECTED_CONTENT_LISTING_PRICE);
+                Ok(answer)
+            }
             Some("receipt")
                 if self
                     .revert_receipts
@@ -15545,16 +15566,25 @@ async fn keep_market_asset_pool(
     elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
     String,
 ) {
+    let minter = ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32]);
+    keep_market_pool_with_minter(asset, buyer, now, minter.verifying_key()).await
+}
+
+#[cfg(unix)]
+async fn keep_market_pool_with_minter(
+    asset: &TwoRuntimeMarketAsset,
+    buyer: &AdoptionBuyer,
+    now: u64,
+    minter: ed25519_dalek::VerifyingKey,
+) -> (
+    elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+    String,
+) {
     use elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1;
     let descriptor =
         crate::protected_content_runtime::tests::process_fixture_pool_descriptor_for_test(
             &asset.process_fixture,
-            RuntimeOperationIssuerKeyV1::new(
-                ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32])
-                    .verifying_key()
-                    .to_bytes(),
-            )
-            .unwrap(),
+            RuntimeOperationIssuerKeyV1::new(minter.to_bytes()).unwrap(),
             now,
         );
     let verified = descriptor.verify(now).unwrap();
@@ -15924,10 +15954,9 @@ async fn declined_library_buy_does_not_block_a_market_purchase() {
     assert_market_buy_starts(&buyer, &package).await;
 }
 
-/// The listing-package buy also retires an expired handoff before the same
-/// item is bought again, with a new attempt and a new Wallet approval.
+/// Both entry points respect the pending external result for the imported listing.
 #[tokio::test]
-async fn expired_handoff_library_buy_restarts_same_item() {
+async fn expired_handoff_library_buy_keeps_original_purchase() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
@@ -15944,7 +15973,7 @@ async fn expired_handoff_library_buy_restarts_same_item() {
             account["signing_status"] = json!("external_connector_available");
         }
     }
-    let dead = start_library_buy(&buyer, mint_id).await;
+    let original = start_library_buy(&buyer, mint_id).await;
     let old_id = buyer
         .wallet
         .provider
@@ -15960,63 +15989,48 @@ async fn expired_handoff_library_buy_restarts_same_item() {
         approval["status"] = json!("expired");
         approval["approved_at"] = json!(crate::auth::now_ts() - 2);
     }
-    let (_, stopped) = post_library(
+    let check = || {
+        post_library(
+            buyer.app.clone(),
+            &buyer.library_token,
+            "buy",
+            json!({"mint_id": asset.package.mint_id}),
+        )
+    };
+    let ((_, first), (_, second)) = tokio::join!(check(), check());
+    for waiting in [first, second] {
+        assert_eq!(
+            waiting["buy_progress"]["stage"], "external_wallet_result",
+            "{waiting}"
+        );
+        assert_eq!(waiting["buy_progress"]["resumable"], true);
+    }
+    let (_, market) = post_library(
         buyer.app.clone(),
-        &buyer.library_token,
-        "buy",
-        json!({"mint_id": asset.package.mint_id}),
+        &buyer.market_token,
+        "buy_offer",
+        adoption_buy_offer_body(&asset.package),
     )
     .await;
+    assert_eq!(market["code"], "attempt_in_progress", "{market}");
+    let kept = crate::protected_content_runtime::load_runtime_custody_purchase(
+        buyer.runtime.path(),
+        &buyer.buyer.principal_id,
+        mint_id,
+    )
+    .unwrap()
+    .expect("the external wallet result is unknown");
     assert_eq!(
-        stopped["approval_closed"]["reason"], "handoff_expired",
-        "{stopped}"
+        kept.acquisition_stage.effect_id,
+        original.acquisition_stage.effect_id
     );
-    assert_eq!(
-        stopped["message"],
-        crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE
-    );
-    let (next, concurrent) = tokio::join!(
-        start_library_buy(&buyer, mint_id),
-        start_library_buy(&buyer, mint_id),
-    );
-    assert_eq!(
-        next.acquisition_stage.effect_id,
-        concurrent.acquisition_stage.effect_id
-    );
-    assert_ne!(
-        next.acquisition_stage.effect_id,
-        dead.acquisition_stage.effect_id
-    );
-    let new_id = buyer
-        .wallet
-        .provider
-        .latest_transaction_approval_request_id()
-        .await
-        .unwrap();
-    assert_ne!(new_id, old_id);
     let approvals = buyer.wallet.provider.approvals.lock().await;
-    let transaction_requests = approvals
+    let requests: Vec<_> = approvals
         .iter()
-        .filter(|approval| approval["intent"] == "transaction_intent")
-        .count();
-    assert_eq!(
-        transaction_requests, 2,
-        "concurrent presses must raise just one fresh approval"
-    );
-    assert_eq!(
-        approvals
-            .iter()
-            .find(|a| a["request_id"] == old_id)
-            .unwrap()["status"],
-        "expired"
-    );
-    assert_eq!(
-        approvals
-            .iter()
-            .find(|a| a["request_id"] == new_id)
-            .unwrap()["status"],
-        "pending"
-    );
+        .filter(|a| a["intent"] == "transaction_intent")
+        .collect();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["request_id"], old_id);
 }
 
 /// R41: a Library `buy` the chain mined and reverted is a spent effect that
@@ -16051,7 +16065,7 @@ async fn reverted_library_buy_does_not_block_a_market_purchase() {
     )
     .await;
     assert_eq!(reverted["status"], "error", "{reverted}");
-    assert_eq!(reverted["code"], "library_error", "{reverted}");
+    assert_eq!(reverted["code"], "transaction_reverted", "{reverted}");
     assert!(
         crate::protected_content_runtime::load_runtime_custody_purchase(
             buyer.runtime.path(),
@@ -18734,38 +18748,84 @@ async fn add_listing_imports_a_composition_mint_on_an_independent_known_pool_hom
     .unwrap();
     assert_eq!(after.package, local.package);
     assert_eq!(after.origin, local.origin);
-    let mut conflicting = after.clone();
-    let crate::protected_content_runtime::RuntimeCustodyListingOrigin::Asset {
-        source_listing: Some(source),
-        ..
-    } = &mut conflicting.origin
-    else {
-        unreachable!()
-    };
-    source.package_sha256 = "cd".repeat(32);
-    crate::protected_content_runtime::persist_runtime_custody_listing(
-        buyer.runtime.path(),
-        &conflicting,
-    )
-    .unwrap();
-    let (_, refused) = post_library(
-        buyer.app.clone(),
-        &buyer.market_token,
-        "import_runtime_custody",
-        json!({"listing_uri":listing_uri}),
-    )
-    .await;
-    assert_eq!(
-        refused["status"], "error",
-        "conflicting source provenance must not be overwritten: {refused}"
-    );
-    let unchanged = crate::protected_content_runtime::load_runtime_custody_listing(
-        buyer.runtime.path(),
-        local_id,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(unchanged.origin, conflicting.origin);
+    // An earlier import could store the source filename in place of the
+    // public title. Only that verified alternative may survive a retry.
+    assert_ne!(asset.package.display_name, local.package.display_name);
+    let extension_path = buyer
+        .runtime
+        .path()
+        .join("protected-content/runtime-listing-sources")
+        .join(format!("{local_hex}.json"));
+    #[derive(Debug)]
+    enum SavedSource {
+        Present,
+        Missing,
+        Conflicting,
+    }
+    let original = asset.package.display_name.as_str();
+    let public = local.package.display_name.as_str();
+    for (title, source_state, status) in [
+        (original, SavedSource::Present, "ok"),
+        (original, SavedSource::Missing, "ok"),
+        ("Unrelated title", SavedSource::Present, "error"),
+        ("Unrelated title", SavedSource::Missing, "error"),
+        (public, SavedSource::Conflicting, "error"),
+        (original, SavedSource::Conflicting, "error"),
+    ] {
+        let mut stored = after.clone();
+        stored.package.display_name = title.to_owned();
+        if matches!(source_state, SavedSource::Conflicting) {
+            let crate::protected_content_runtime::RuntimeCustodyListingOrigin::Asset {
+                source_listing: Some(source),
+                ..
+            } = &mut stored.origin
+            else {
+                unreachable!()
+            };
+            source.package_sha256 = "cd".repeat(32);
+        }
+        crate::protected_content_runtime::persist_runtime_custody_listing(
+            buyer.runtime.path(),
+            &stored,
+        )
+        .unwrap();
+        if matches!(source_state, SavedSource::Missing) {
+            // Older Homes wrote the base first. Interrupting the second
+            // write must leave the package usable on a verified retry.
+            std::fs::remove_file(&extension_path).unwrap();
+        }
+        let (_, retry) = post_library(
+            buyer.app.clone(),
+            &buyer.market_token,
+            "import_runtime_custody",
+            json!({"listing_uri":listing_uri}),
+        )
+        .await;
+        assert_eq!(
+            retry["status"], status,
+            "title={title} source={source_state:?}: {retry}"
+        );
+        let retained = crate::protected_content_runtime::load_runtime_custody_listing(
+            buyer.runtime.path(),
+            local_id,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(retained.package, stored.package);
+        if matches!(source_state, SavedSource::Missing) && status == "error" {
+            // The original asset URI remains usable without a listing source.
+            let crate::protected_content_runtime::RuntimeCustodyListingOrigin::Asset {
+                source_listing,
+                ..
+            } = &mut stored.origin
+            else {
+                unreachable!()
+            };
+            *source_listing = None;
+            assert!(!extension_path.exists());
+        }
+        assert_eq!(retained.origin, stored.origin);
+    }
     crate::protected_content_runtime::persist_runtime_custody_listing(buyer.runtime.path(), &after)
         .unwrap();
     // Existing acquisition records remain authoritative. Exercise the real
@@ -21300,6 +21360,9 @@ async fn creator_listing_is_served_to_peers_when_its_members_are_asked_to_copy_i
          serves the folder they read back, and they are asked once"
     );
 }
+
+#[cfg(unix)]
+mod first_visit;
 
 #[cfg(unix)]
 mod public_metadata;

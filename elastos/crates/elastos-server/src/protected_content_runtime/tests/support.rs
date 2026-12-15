@@ -69,6 +69,8 @@ pub(super) const TEST_PREPARED_AUDIO: TestPreparedRendition = TestPreparedRendit
 pub(super) enum TestMediaPreparationResponse {
     Prepared(&'static [TestPreparedRendition]),
     SettledFailure,
+    /// A settled failure carrying the provider's reason code.
+    SettledFailureWithReason(&'static str),
     UnknownSettlement,
 }
 
@@ -420,75 +422,6 @@ impl ContentAvailabilityTestProvider {
 
     pub(crate) async fn requests(&self) -> Vec<Value> {
         self.requests.lock().await.clone()
-    }
-}
-
-pub(crate) async fn register_remote_seal_content_fixture(
-    registry: &ProviderRegistry,
-    signing_key: SigningKey,
-) -> Arc<ContentAvailabilityTestProvider> {
-    let content = ContentAvailabilityTestProvider::with_signing_key(
-        signing_key,
-        ContentAvailabilityTestConfig::accepted_now(),
-    );
-    registry
-        .register_sub_provider("content", content.clone())
-        .await
-        .unwrap();
-    content
-}
-
-pub(crate) async fn register_remote_seal_provisional_policy_fixture(registry: &ProviderRegistry) {
-    registry
-        .register_sub_provider(
-            CHAIN_PROVIDER_ID,
-            Arc::new(RemoteSealProvisionalPolicyFixture),
-        )
-        .await
-        .unwrap();
-}
-
-pub(super) struct RemoteSealProvisionalPolicyFixture;
-
-#[async_trait::async_trait]
-impl Provider for RemoteSealProvisionalPolicyFixture {
-    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
-        Err(ProviderError::Provider(
-            "policy fixture is invoke-only".into(),
-        ))
-    }
-
-    fn schemes(&self) -> Vec<&'static str> {
-        vec![CHAIN_PROVIDER_ID]
-    }
-
-    fn name(&self) -> &'static str {
-        "remote-seal-provisional-policy-fixture"
-    }
-
-    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-        assert_eq!(
-            request["op"],
-            super::super::CHAIN_PROTECTED_CONTENT_POLICY_OP
-        );
-        assert_eq!(request["action"], "view");
-        assert!(request.get("expected_item").is_none());
-        let content = EncryptedContentIdentityV1::from_canonical_bytes(
-            &super::super::decode_0x_hex(request["encrypted_content"].as_str().unwrap()).unwrap(),
-        )
-        .unwrap();
-        let kid = ContentAccessIdV1::new(
-            super::super::decode_0x_hex(request["content_access_id"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        )
-        .unwrap();
-        let policy = policy_body_for(content, kid, RightsActionV1::View);
-        Ok(ok_provider_response(json!({
-            "schema": CHAIN_PROTECTED_CONTENT_POLICY_SCHEMA_V1,
-            "policy_body": format!("0x{}", hex::encode(policy.canonical_bytes().unwrap())),
-        })))
     }
 }
 
@@ -1032,6 +965,13 @@ pub(super) fn make_clear_segment(track_id: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn media_components(seed: u8) -> (Vec<u8>, Vec<Vec<u8>>) {
+    media_components_with_segment_count(seed, 2)
+}
+
+pub(crate) fn media_components_with_segment_count(
+    seed: u8,
+    segment_count: usize,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
     let ftyp = make_box(b"ftyp", b"isom\0\0\0\0isomiso6");
     let trak_video = make_track(1, b"vide");
     let trak_audio = make_track(2, b"soun");
@@ -1056,8 +996,7 @@ pub(crate) fn media_components(seed: u8) -> (Vec<u8>, Vec<Vec<u8>>) {
     moov_content.extend_from_slice(&trak_audio);
     moov_content.extend_from_slice(&mvex);
     let moov = make_box(b"moov", &moov_content);
-    let encrypted_segments = [0usize, 1]
-        .into_iter()
+    let encrypted_segments = (0..segment_count)
         .map(|index| {
             let track_id = if index % 2 == 0 { 1 } else { 2 };
             let payload = vec![
@@ -2476,7 +2415,13 @@ pub(super) fn chain_evidence_for_request_at(
             operation.statement().evidence_request(),
         ),
     };
-    let evidence_issued_at = evidence_now.saturating_sub(1);
+    // A pool can prepare and release in the same second. Its evidence window
+    // starts at or after the release, even when the clock has yet to tick.
+    let evidence_issued_at = evidence_now.saturating_sub(1).max(
+        authenticated
+            .as_v2()
+            .map_or(0, |operation| operation.statement().issued_at()),
+    );
     let evidence = RightsEvaluationEvidenceV1::new(
         authenticated.operation_hash(),
         authenticated.release_request_hash(),
@@ -3077,6 +3022,12 @@ impl Provider for TestMediaPreparationProvider {
                 "message": "media preparation failed",
                 "data": {"operation_settled": true},
             })),
+            TestMediaPreparationResponse::SettledFailureWithReason(reason) => Ok(json!({
+                "status": "error",
+                "code": "internal_error",
+                "message": "media tools are unavailable",
+                "data": {"operation_settled": true, "reason": reason},
+            })),
             TestMediaPreparationResponse::UnknownSettlement => Err(ProviderError::Provider(
                 "media preparation transport failed".to_string(),
             )),
@@ -3177,6 +3128,12 @@ pub(super) fn safe_ancestor_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(&base).unwrap()
 }
 
+/// A media tool stand-in that answers `-version`, tagged so fixtures differ.
+#[cfg(unix)]
+pub(super) fn runnable_tool(tag: &[u8]) -> Vec<u8> {
+    super::super::runnable_media_tool_for_test(tag)
+}
+
 #[cfg(unix)]
 pub(super) fn write_media_prerequisite(path: &Path, bytes: &[u8], mode: u32) {
     fs::write(path, bytes).unwrap();
@@ -3191,8 +3148,16 @@ pub(super) fn media_config_path(data_dir: &Path) -> PathBuf {
 #[cfg(unix)]
 pub(super) fn prepare_test_media_prerequisite(data_dir: &Path, root: &Path) {
     owner_only_dir(root);
-    write_media_prerequisite(&root.join("ffmpeg"), b"ffmpeg-private-test", 0o700);
-    write_media_prerequisite(&root.join("ffprobe"), b"ffprobe-private-test", 0o700);
+    write_media_prerequisite(
+        &root.join("ffmpeg"),
+        &runnable_tool(b"ffmpeg-private-test"),
+        0o700,
+    );
+    write_media_prerequisite(
+        &root.join("ffprobe"),
+        &runnable_tool(b"ffprobe-private-test"),
+        0o700,
+    );
     prepare_runtime_media_provider_prerequisite(data_dir, root, MediaToolsTrust::MustMatch)
         .unwrap();
 }
@@ -4109,7 +4074,8 @@ pub(super) fn assert_rate_limited(response: &Value) {
 
 #[cfg(unix)]
 pub(super) fn endpoint_budget() -> usize {
-    crate::custody_release_limits::CUSTODY_NODE_SETTINGS.releases_per_endpoint_per_minute as usize
+    crate::custody_release_limits::custody_node_settings_from_env().releases_per_endpoint_per_minute
+        as usize
 }
 
 #[cfg(unix)]
@@ -5069,7 +5035,9 @@ impl ProviderCarrierInvoker for LoopbackCustodyCarrierInvoker {
     }
 }
 
-pub(super) struct AllowingProcessChainEvidenceProvider;
+pub(super) struct AllowingProcessChainEvidenceProvider {
+    node: NodePublicKey,
+}
 
 #[async_trait::async_trait]
 impl Provider for AllowingProcessChainEvidenceProvider {
@@ -5119,19 +5087,12 @@ impl Provider for AllowingProcessChainEvidenceProvider {
             })?;
         let signed_bytes = hex::decode(signed_hex.strip_prefix("0x").unwrap_or(signed_hex))
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
-        let operation = SignedRuntimeReleaseOperationV1::from_canonical_bytes(&signed_bytes)
+        let operation =
+            elastos_protected_content_contracts::RuntimeReleaseOperationAnyV1::from_canonical_bytes(
+                &signed_bytes,
+            )
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
-        let selected = operation
-            .statement()
-            .custody_epoch()
-            .statement()
-            .nodes()
-            .first()
-            .ok_or_else(|| {
-                ProviderError::Provider("signed release operation has no custody nodes".to_string())
-            })?
-            .node_public_key();
-        let expected = RightsProviderRequestV1::new_evaluate(selected, &operation)
+        let expected = RightsProviderRequestV1::new_evaluate_any(self.node, &operation)
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
         let evidence_now = crate::auth::now_ts();
         Ok(ok_provider_response(chain_evidence_for_request_at(
@@ -5568,6 +5529,86 @@ pub(crate) struct RuntimeCustodyProcessProviderFixture {
     pub(super) composition: RuntimeCustodyCompositionConfigFile,
 }
 
+/// Route a separate reader through each fixture node's Carrier receiver.
+/// The reader gets the descriptor routes and keeps its own provider registry.
+#[cfg(unix)]
+pub(crate) async fn connect_viewer_test_pool(
+    fixture: &RuntimeCustodyProcessProviderFixture,
+    descriptor: &elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+    buyer: &Arc<ProviderRegistry>,
+    content: Arc<dyn Provider>,
+) {
+    use crate::custody_pool_resolver::tests::DescriptorDispatchCarrier;
+
+    struct ViewerPoolCarrier(BTreeMap<String, DescriptorDispatchCarrier>);
+
+    #[async_trait::async_trait]
+    impl ProviderCarrierInvoker for ViewerPoolCarrier {
+        async fn invoke_carrier_provider(
+            &self,
+            route: &ProviderCarrierRoute,
+            invocation: &ProviderInvocation,
+            request: Value,
+        ) -> Result<Value, ProviderError> {
+            let ProviderCarrierRoute::PeerDid { peer_did, .. } = route else {
+                return Err(ProviderError::Provider("expected a pool peer DID".into()));
+            };
+            self.0
+                .get(peer_did)
+                .ok_or_else(|| ProviderError::Unavailable("unknown fixture node".into()))?
+                .invoke_carrier_provider(route, invocation, request)
+                .await
+        }
+    }
+
+    let verified = descriptor.verify(crate::auth::now_ts()).unwrap();
+    let [issuer] = verified.mint_policy().admitted_minters.as_slice() else {
+        panic!("fixture pool needs exactly one creator");
+    };
+    let source = iroh::SecretKey::from_bytes(&[0x79; 32]).public();
+    let mut routes = BTreeMap::new();
+    for (index, (node, registry)) in fixture.nodes.iter().enumerate() {
+        let member = verified
+            .member(*node)
+            .expect("fixture node belongs to pool");
+        let data_dir = fixture._nodes_temp.path().join(format!("viewer-{index}"));
+        owner_only_dir(&data_dir);
+        fs::write(data_dir.join("config.toml"), "protected_content = true\n").unwrap();
+        if !registry
+            .sub_provider_schemes()
+            .await
+            .iter()
+            .any(|id| id == "content")
+        {
+            registry
+                .register_sub_provider("content", content.clone())
+                .await
+                .unwrap();
+        }
+        if !registry
+            .has_ready_runtime_provider_target(PROTECTED_CONTENT_DECRYPT_PROVIDER_ID)
+            .await
+        {
+            register_test_decrypt_provider(registry, *issuer).await;
+        }
+        crate::custody_pool_service::register_viewer_test_server(
+            registry, &data_dir, descriptor, *node,
+        )
+        .await;
+        let target = DescriptorDispatchCarrier {
+            remote: registry.clone(),
+            remote_home: data_dir,
+            source,
+        };
+        assert!(routes
+            .insert(member.route().peer_did().to_owned(), target)
+            .is_none());
+    }
+    buyer
+        .set_carrier_invoker(Arc::new(ViewerPoolCarrier(routes)))
+        .await;
+}
+
 #[cfg(unix)]
 pub(crate) fn process_fixture_pool_descriptor_for_test(
     fixture: &RuntimeCustodyProcessProviderFixture,
@@ -5721,7 +5762,9 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
             .registry
             .register_sub_provider(
                 CHAIN_PROVIDER_ID,
-                Arc::new(AllowingProcessChainEvidenceProvider),
+                Arc::new(AllowingProcessChainEvidenceProvider {
+                    node: fixture.provisioned.node_public_key,
+                }),
             )
             .await
             .unwrap();
@@ -6220,6 +6263,8 @@ pub(super) fn shared_metadata_from_producer(identities: &SharedIdentities) -> Va
         authority: "",
         copies: 2,
         price: "5",
+        payment_token: "0x0000000000000000000000000000000000000000",
+        payment_decimals: 18,
         image: "",
         protection: crate::protected_content_elacity_metadata::runtime_custody_protection(
             2,
@@ -6232,7 +6277,6 @@ pub(super) fn shared_metadata_from_producer(identities: &SharedIdentities) -> Va
                 pool_mint_share: None,
             },
         ),
-        fallback_name: "shared-proof.mp4",
         created_at: "2026-09-25T00:00:00Z",
         access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce,
         reseller_cut: None,
@@ -8152,4 +8196,154 @@ async fn availability_test_receipts_stamp_fixed_or_at_issue() {
         stamped >= before && stamped <= crate::auth::now_ts(),
         "{stamped} is not the issue time"
     );
+}
+
+#[cfg(unix)]
+struct ToggleableMintCustodyProvider {
+    expected_issuer: RuntimeOperationIssuerKeyV1,
+    nodes: Vec<NodePublicKey>,
+    second_home_online: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl Provider for ToggleableMintCustodyProvider {
+    async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider(
+            "toggleable custody is invoke-only".to_string(),
+        ))
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec![CUSTODY_PROVIDER_ID]
+    }
+
+    fn name(&self) -> &'static str {
+        CUSTODY_PROVIDER_ID
+    }
+
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        let mut inner = request.clone();
+        if let Some(object) = inner.as_object_mut() {
+            object.remove("_runtime_invocation");
+        }
+        if inner.get("op").and_then(Value::as_str) != Some("provision_node_share") {
+            return Err(ProviderError::Provider(
+                "expected provision_node_share".to_string(),
+            ));
+        }
+        let bytes =
+            serde_json::to_vec(&inner).map_err(|e| ProviderError::Provider(e.to_string()))?;
+        let now = crate::auth::now_ts();
+        for (index, node) in self.nodes.iter().enumerate() {
+            let Ok(validated) = ValidatedCustodyProviderRequestV1::decode_and_validate_at(
+                &bytes,
+                self.expected_issuer,
+                *node,
+                now,
+            ) else {
+                continue;
+            };
+            if index > 0 && !self.second_home_online.load(Ordering::SeqCst) {
+                return Err(ProviderError::Provider("custody home offline".to_string()));
+            }
+            let provision = validated
+                .provision_node_share()
+                .map_err(|_| ProviderError::Provider("provision request invalid".to_string()))?;
+            let response = CustodyProviderResponseV1::new_provisioned(provision)
+                .map_err(|_| ProviderError::Provider("provision response invalid".to_string()))?;
+            let value = serde_json::from_slice(
+                &response
+                    .to_json_vec()
+                    .map_err(|e| ProviderError::Provider(e.to_string()))?,
+            )
+            .map_err(|e| ProviderError::Provider(e.to_string()))?;
+            return Ok(ok_provider_response(value));
+        }
+        Err(ProviderError::Provider(
+            "provision did not match selected node".to_string(),
+        ))
+    }
+}
+
+/// Install an in-process pool composition and scripted object-protect +
+/// custody providers so a gateway publish test can simulate `< 2` custody Homes
+/// reachable and then recover without external provider binaries.
+#[cfg(unix)]
+pub(crate) async fn install_toggleable_object_escrow_for_test(
+    data_dir: &Path,
+    registry: &Arc<ProviderRegistry>,
+    plaintext: &[u8],
+    second_home_online: Arc<AtomicBool>,
+) {
+    owner_only_dir(data_dir);
+    write_device_key(data_dir, 0x21);
+    let (epoch, composition_now) = write_library_publish_test_composition(data_dir);
+    let committee = validated_custody_committee_for_epoch(&epoch, composition_now);
+    let mut script = Vec::new();
+    for _ in 0..2 {
+        let (mut sealer, header) =
+            PayloadSealerV1::open("application/pdf", plaintext.len() as u64).unwrap();
+        script.push(Ok(ok_typed_protect_provider_response(
+            ProtectProviderResponseV1::new_object_opened(&header).unwrap(),
+        )));
+        for (index, chunk) in plaintext.chunks(1_048_576).enumerate() {
+            let framed = sealer.seal_chunk(index as u32, chunk).unwrap();
+            script.push(Ok(ok_typed_protect_provider_response(
+                ProtectProviderResponseV1::new_object_chunk_protected(&framed).unwrap(),
+            )));
+        }
+        let sealed = sealer.finish_unprovisioned().unwrap();
+        let envelope = provision_custody_envelope(
+            sealed.encrypted_content_identity().clone(),
+            sealed.content_key(),
+            &committee,
+        )
+        .unwrap();
+        let identity = ChunkedPayloadObjectIdentityV1::new(
+            sealed.encrypted_content_identity().clone(),
+            "application/pdf",
+            plaintext.len() as u64,
+            u32::try_from(header.len()).unwrap(),
+        )
+        .unwrap();
+        script.push(Ok(ok_typed_protect_provider_response(
+            ProtectProviderResponseV1::new_object_finalized(
+                &identity,
+                envelope.manifest().content_key_commitment(),
+                &envelope,
+            )
+            .unwrap(),
+        )));
+        script.push(closed_protect_response());
+    }
+    let protect = Arc::new(ObjectProtectTestProvider {
+        responses: Mutex::new(script.into()),
+        ops: Mutex::new(Vec::new()),
+    });
+    registry
+        .register_runtime_provider_target(PROTECT_PROVIDER_ID, protect)
+        .await
+        .unwrap();
+    registry
+        .register_runtime_provider_target(
+            CUSTODY_PROVIDER_ID,
+            Arc::new(ToggleableMintCustodyProvider {
+                expected_issuer: derived_device_runtime_issuer(0x21),
+                nodes: epoch
+                    .statement()
+                    .nodes()
+                    .iter()
+                    .map(|n| n.node_public_key())
+                    .collect(),
+                second_home_online,
+            }),
+        )
+        .await
+        .unwrap();
+    registry
+        .set_carrier_invoker(Arc::new(LoopbackCustodyCarrierInvoker {
+            registry: Arc::downgrade(registry),
+        }))
+        .await;
 }

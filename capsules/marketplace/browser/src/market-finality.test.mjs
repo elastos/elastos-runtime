@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import * as finality from "./market-finality.js";
 import {
   FINALITY_CHECK_CONCURRENCY,
   FINALITY_COPY_TICK_MS,
-  FINALITY_EXPECTED_LAG_SECS,
   FINALITY_FIRST_RECHECK_FLOOR_MS,
   FINALITY_RECENT_WINDOW_SECS,
   FINALITY_RECHECK_LIMIT,
@@ -17,6 +17,9 @@ import {
 } from "./market-finality.js";
 
 const NOW_SECS = 1_800_000_000;
+// The lag Runtime sends with the catalog (`finalityLagSecs`); the page keeps
+// no copy of its own.
+const LAG_SECS = 1_200;
 
 // One clock and one timer queue the watch is given instead of the page's, so
 // a test can say exactly which timers exist and run them.
@@ -116,12 +119,21 @@ test("a listing read's failure says whether to keep waiting", () => {
 });
 
 test("only an item the index published within the window is presumed not final", () => {
-  assert.equal(estimatedReadyAt(NOW_SECS - 60, NOW_SECS), NOW_SECS - 60 + FINALITY_EXPECTED_LAG_SECS);
-  assert.equal(estimatedReadyAt(NOW_SECS + 30, NOW_SECS), NOW_SECS + 30 + FINALITY_EXPECTED_LAG_SECS);
-  assert.equal(estimatedReadyAt(NOW_SECS - FINALITY_RECENT_WINDOW_SECS, NOW_SECS), null);
-  assert.equal(estimatedReadyAt(0, NOW_SECS), null);
-  assert.equal(estimatedReadyAt(Number.NaN, NOW_SECS), null);
-  assert.equal(estimatedReadyAt(NOW_SECS + FINALITY_RECENT_WINDOW_SECS + 1, NOW_SECS), null);
+  assert.equal(estimatedReadyAt(NOW_SECS - 60, NOW_SECS, LAG_SECS), NOW_SECS - 60 + LAG_SECS);
+  assert.equal(estimatedReadyAt(NOW_SECS + 30, NOW_SECS, LAG_SECS), NOW_SECS + 30 + LAG_SECS);
+  assert.equal(estimatedReadyAt(NOW_SECS - FINALITY_RECENT_WINDOW_SECS, NOW_SECS, LAG_SECS), null);
+  assert.equal(estimatedReadyAt(0, NOW_SECS, LAG_SECS), null);
+  assert.equal(estimatedReadyAt(Number.NaN, NOW_SECS, LAG_SECS), null);
+  assert.equal(estimatedReadyAt(NOW_SECS + FINALITY_RECENT_WINDOW_SECS + 1, NOW_SECS, LAG_SECS), null);
+});
+
+test("the estimate uses the lag Runtime sent, and makes no guess without one", () => {
+  assert.equal(estimatedReadyAt(NOW_SECS - 60, NOW_SECS, 900), NOW_SECS - 60 + 900);
+  for (const lag of [undefined, null, 0, -1, 1.5, "1200", Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(estimatedReadyAt(NOW_SECS - 60, NOW_SECS, lag), null, String(lag));
+  }
+  // The page holds no lag of its own.
+  assert.equal("FINALITY_EXPECTED_LAG_SECS" in finality, false);
 });
 
 test("a pending item is re-checked once at ready_at and enabled when its listing loads", async () => {
@@ -192,7 +204,7 @@ test("after the first re-check, a still-pending item is read every minute", asyn
 test("a card first viewed late waits for the index's estimate, not one lag past the head", async () => {
   const clock = fakeClock();
   // Published ten minutes ago: final in about ten more.
-  const indexReadyAt = estimatedReadyAt(NOW_SECS - 600, NOW_SECS);
+  const indexReadyAt = estimatedReadyAt(NOW_SECS - 600, NOW_SECS, LAG_SECS);
   assert.equal(indexReadyAt, NOW_SECS + 600);
   // Runtime counts from the head it read now: twenty more.
   const { watch, asked } = watchWith(clock, [

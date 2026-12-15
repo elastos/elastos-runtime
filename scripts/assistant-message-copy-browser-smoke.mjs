@@ -116,10 +116,11 @@ const server = createServer(async (req, res) => {
           });
           const app = { targetId: "assistant", homeToken: ${JSON.stringify(homeToken)}, origin: "null",
             parentOrigin: location.origin, source: null, clipboardState: createHomeClipboardFrameState() };
-          window.__home = { written, writes, allowClicks: 0 };
-          // Counts the Continue clicks the top document received, so a prompt
+          window.__home = { written, writes, allowClicks: 0, cancelClicks: 0 };
+          // Counts the prompt clicks the top document received, so a prompt
           // left open after the driver's click says whether the click landed.
           document.querySelector("#home-clipboard-allow").addEventListener("click", () => { window.__home.allowClicks += 1; }, true);
+          document.querySelector("#home-clipboard-cancel").addEventListener("click", () => { window.__home.cancelClicks += 1; }, true);
           addEventListener("message", event => {
             const data = event.data;
             if (!data || typeof data !== "object" || data.homeToken !== app.homeToken || event.origin !== app.origin) return;
@@ -213,6 +214,27 @@ try {
   const promptRoot = () => page.locator("#home-clipboard-prompt");
   const status = button => button.locator("xpath=following-sibling::*[contains(@class,'agent-copy-status')]");
 
+  async function clickPromptButton(selector, counter) {
+    // Wait two top-document paint frames after the fixed sheet becomes visible
+    // so headless Chromium's compositor updates hit-test geometry above the
+    // nested sandboxed OOPIF iframes. Retry only if the top document received
+    // zero clicks while the prompt is still open; settle() in
+    // home-clipboard-host.js is synchronous and idempotent, so a landed click
+    // closes the prompt immediately.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const before = await page.evaluate(key => window.__home[key], counter);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await page.locator(selector).click();
+      const landed = await page.waitForFunction(
+        ({ key, prev }) => window.__home[key] > prev,
+        { key: counter, prev: before },
+        { timeout: 1000 },
+      ).then(() => true, () => false);
+      if (landed) return;
+      if (!(await promptRoot().isVisible().catch(() => false))) return;
+    }
+  }
+
   async function copyThroughHome(button, expected, label, hover = null) {
     stage = label;
     // A previous copy's feedback cannot satisfy this attempt's observation.
@@ -256,7 +278,7 @@ try {
         const said = await status(button).textContent({ timeout: 500 }).catch(() => "");
         throw new Error(`${label}: Copy did not ask Home to write the clipboard${said ? ` (it said "${said}")` : ""}`);
       });
-      await page.locator("#home-clipboard-allow").click();
+      await clickPromptButton("#home-clipboard-allow", "allowClicks");
       // Continue settles the request and closes the prompt synchronously
       // (home-clipboard-host.js settle). A prompt still open here is a failure
       // of the confirmation step, not of the later Copied label.
@@ -351,7 +373,7 @@ try {
   await sent.hover();
   await sent.locator("[data-copy-message]").click();
   await promptRoot().waitFor({ state: "visible", timeout: 3000 });
-  await page.locator("#home-clipboard-cancel").click();
+  await clickPromptButton("#home-clipboard-cancel", "cancelClicks");
   await status(sent.locator("[data-copy-message]")).filter({ hasText: "Copy cancelled." }).waitFor({ timeout: 3000 });
   assert.equal(await clipboard(), "clipboard before cancel", "a cancelled copy leaves the clipboard alone");
 

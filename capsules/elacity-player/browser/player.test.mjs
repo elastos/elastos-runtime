@@ -26,10 +26,13 @@ import {
   parseViewerPartData,
   presentationFor,
   readLaunchContext,
+  POOL_READ_UNAVAILABLE,
   POOL_SESSION_RENEWAL_REQUIRED,
+  buyerFacingPlayerMessage,
   readOpenProgress,
   renditionHasImageTrack,
   singleFlight,
+  terminalOpenDetail,
   waitingMessage,
 } from "./player.js";
 
@@ -146,6 +149,15 @@ test("the typed open state is read from the answer, never from its sentence", ()
     false,
     "an unknown stage carries no resume policy, so it is not resumable here",
   );
+  const poolUpgrade = readOpenProgress(
+    progressPayload({
+      stage: "pool_home_update_required",
+      resumable: false,
+      awaits_person: false,
+    }),
+  );
+  assert.equal(poolUpgrade.resumable, false);
+  assert.equal(terminalOpenDetail(poolUpgrade), "This pool's Home needs an update.");
 });
 
 test("the waiting sentence names where to go, and is this player's own wording", () => {
@@ -1497,7 +1509,7 @@ function serverLost() {
       status: "error",
       // J3-F10 (D6): Runtime's typed answer for a pool read with no part.
       code: "pool_read_unavailable",
-      message: "This file isn't available from the pool right now. Try again later.",
+      message: "This file isn't available from its hosting pool right now. Try again later.",
     },
   };
 }
@@ -1771,12 +1783,47 @@ test("read_ahead_segments outside 1..65535 or not a whole number is refused, and
   assert.throws(() => parseViewerOpenDataV2(openDataV2({ read_ahead_segments: 6, extra: 1 }), MINT));
 });
 
+test("a pool home upgrade ends playback with terminal copy and no auto-resume", async () => {
+  const world = harness({
+    replies: [
+      {
+        ok: false,
+        payload: {
+          status: "error",
+          code: "library_error",
+          message: "This is not ready yet. Trying again...",
+          detail: "This pool's Home needs an update.",
+          open_progress: {
+            schema: OPEN_PROGRESS_SCHEMA,
+            stage: "pool_home_update_required",
+            resumable: false,
+            awaits_person: false,
+          },
+        },
+      },
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      partReply("init"),
+    ],
+  });
+
+  await world.controller.startPlayback();
+
+  const state = world.controller.getState();
+  assert.equal(state.failed, true);
+  assert.equal(state.retryOffered, false);
+  assert.match(world.overlayText(), /needs an update/i);
+  assert.doesNotMatch(world.overlayText(), /Trying again/i);
+  assert.equal(world.pendingTimers(), 0);
+  await world.tick();
+  assert.equal(world.requests.length, 1, "no second open_viewer without Retry");
+});
+
 // OPEN-LOOP F2: once the Wallet signed, a pool refusal ends the open. The
 // Runtime answers its typed `content_unavailable` code with no resumable
 // stage; the player shows the words with Try again and asks for nothing on
 // its own, so no second Wallet request starts until the person presses it.
 test("a pool refusal after the approval shows Try again and opens nothing on its own", async () => {
-  const message = "This file isn't available from the pool right now. Try again later.";
+  const message = "This file isn't available from its hosting pool right now. Try again later.";
   const world = harness({
     replies: [
       { ok: false, payload: { status: "error", code: "content_unavailable", message } },
@@ -1804,6 +1851,24 @@ test("a pool refusal after the approval shows Try again and opens nothing on its
   await world.tick();
   assert.deepEqual(world.requests[1].body, { mint_id: MINT });
   assert.equal(world.controller.getState().failed, false);
+});
+
+test("buyerFacingPlayerMessage shows custody Home retry copy during active retry and strips internal jargon", () => {
+  const poolMsg = "This file isn't available from its hosting pool right now. Try again later.";
+  assert.equal(
+    buyerFacingPlayerMessage(poolMsg, "Protected media is unavailable.", {
+      code: POOL_READ_UNAVAILABLE,
+      hostRetryActive: true,
+    }),
+    "Reconnecting to another custody Home...",
+  );
+  assert.equal(
+    buyerFacingPlayerMessage("Runtime custody decrypt server failed", "Protected media is unavailable.", {
+      code: POOL_READ_UNAVAILABLE,
+      hostRetryActive: false,
+    }),
+    "Protected media is unavailable.",
+  );
 });
 
 // OPEN-LOOP F3: the Runtime's viewer contract, the one fixture its builders

@@ -1,62 +1,95 @@
 //! Runtime authority for admitting an upload at the selected custody root.
 //! The custody service obtains the source from the Carrier connection.
 
+#[cfg(test)]
 mod service;
 pub(crate) mod storage;
-pub(crate) use service::RemoteObjectSealService;
+#[cfg(test)]
 use storage::RemoteSealStorage;
 
+#[cfg(test)]
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs::{self, File};
+#[cfg(test)]
 use std::io::Write as _;
 use std::path::Path;
+#[cfg(test)]
 use std::sync::Arc;
 
+#[cfg(test)]
 use base64::Engine as _;
+#[cfg(test)]
 use ed25519_dalek::Signer as _;
 use elastos_protected_content_contracts::{
-    CanonicalContract, ClearLayoutV1, ClearPartIndexV1, CustodyEnvelopeV1,
-    CustodyNodeProvisioningRecordIdentityV1, EncryptedContentIdentityV1, KeyEnvelopeIdentityV1,
-    NodePublicKey, PoolMemberRouteV2, RemoteShareAdmissionV1, RuntimeOperationIssuerKeyV1,
-    SealCompletedV1, SealSessionAttestationV1, SignedMintRequestV1, SignedPoolDescriptorAnyV1,
-    SignedPoolProvisioningAuthorizationV1, SignedSealCompletedV1, SignedSealSessionAttestationV1,
+    CanonicalContract, NodePublicKey, RuntimeOperationIssuerKeyV1, SealSessionAttestationV1,
+    SignedMintRequestV1, SignedPoolDescriptorAnyV1, SignedSealSessionAttestationV1,
+};
+#[cfg(test)]
+use elastos_protected_content_contracts::{
+    ClearLayoutV1, ClearPartIndexV1, CustodyEnvelopeV1, CustodyNodeProvisioningRecordIdentityV1,
+    EncryptedContentIdentityV1, KeyEnvelopeIdentityV1, PoolMemberRouteV2, RemoteShareAdmissionV1,
+    SealCompletedV1, SignedPoolProvisioningAuthorizationV1, SignedSealCompletedV1,
     MAX_KEY_ENVELOPE_BYTES,
 };
+#[cfg(test)]
 use elastos_protected_content_provider_contracts::{
     AuthorizeRemoteSealShareReplyV1, AuthorizeRemoteSealShareRequestV1, CencDashRenditionKindV2,
     CencMediaSuite, ChunkedPayloadObjectIdentityV1, CustodyProtectionHeader,
     FinalizeRemoteDashSealRequestV1, FinalizeRemoteObjectSealReplyV1,
     FinalizeRemoteObjectSealRequestV1, OpenRemoteDashSealReplyV1, OpenRemoteDashSealRequestV1,
-    OpenRemoteObjectSealReplyV1, OpenRemoteObjectSealRequestV1, RemoteObjectSealTransferV1,
-    RemoteSealAttestationReplyV1, RemoteSealAttestationRequestV1, RemoteShareDeliveryV1,
-    RemoteShareProvisionReplyV1, RemoteShareProvisionRequestV1, SignRemoteSealCompletionReplyV1,
+    RemoteObjectSealTransferV1, RemoteShareDeliveryV1, RemoteShareProvisionReplyV1,
+    RemoteShareProvisionRequestV1, SignRemoteSealCompletionReplyV1,
     SignRemoteSealCompletionRequestV1, TransferRemoteDashSealRequestV1,
     TransferRemoteObjectSealReplyV1, TransferRemoteObjectSealRequestV1,
-    ATTEST_REMOTE_SEAL_UPLOAD_OP, AUTHORIZE_REMOTE_SEAL_SHARE_OP, FINALIZE_REMOTE_DASH_SEAL_OP,
-    FINALIZE_REMOTE_OBJECT_SEAL_OP, MAX_OBJECT_FRAMED_CHUNK_BYTES_V1,
-    MAX_OBJECT_FRAMED_HEADER_BYTES_V1, MAX_PROTECT_MEDIA_PART_BYTES_V1,
-    MAX_REMOTE_SEAL_COMPLETION_BYTES_V1, OPEN_REMOTE_DASH_SEAL_OP, OPEN_REMOTE_OBJECT_SEAL_OP,
-    SIGN_REMOTE_SEAL_COMPLETION_OP, TRANSFER_REMOTE_DASH_SEAL_OP, TRANSFER_REMOTE_OBJECT_SEAL_OP,
+    AUTHORIZE_REMOTE_SEAL_SHARE_OP, FINALIZE_REMOTE_DASH_SEAL_OP, FINALIZE_REMOTE_OBJECT_SEAL_OP,
+    MAX_OBJECT_FRAMED_CHUNK_BYTES_V1, MAX_PROTECT_MEDIA_PART_BYTES_V1,
+    MAX_REMOTE_SEAL_COMPLETION_BYTES_V1, OPEN_REMOTE_DASH_SEAL_OP, SIGN_REMOTE_SEAL_COMPLETION_OP,
+    TRANSFER_REMOTE_DASH_SEAL_OP, TRANSFER_REMOTE_OBJECT_SEAL_OP,
 };
+use elastos_protected_content_provider_contracts::{
+    OpenRemoteObjectSealReplyV1, OpenRemoteObjectSealRequestV1, RemoteSealAttestationReplyV1,
+    RemoteSealAttestationRequestV1, ATTEST_REMOTE_SEAL_UPLOAD_OP,
+    MAX_OBJECT_FRAMED_HEADER_BYTES_V1, OPEN_REMOTE_OBJECT_SEAL_OP,
+};
+use elastos_protected_content_runtime::PoolSessionSource;
+#[cfg(test)]
 use elastos_protected_content_runtime::{
-    prepare_remote_share_provision_request, PoolCallClass, PoolSessionSource,
-    RuntimeContentAvailabilityRequirement, RuntimeContentIdentityV1,
+    prepare_remote_share_provision_request, PoolCallClass, RuntimeContentAvailabilityRequirement,
+    RuntimeContentIdentityV1,
 };
 use elastos_runtime::provider::{ProviderInvocationTransport, ProviderRegistry};
 
 use crate::custody_consent::{self, RootTrust};
 use crate::custody_pool_descriptor;
+#[cfg(test)]
 use crate::custody_seal_completion::SealerCompletionStore;
-use crate::custody_surface::{OP_CUSTODY_PROVISION_POOL_NODE_SHARE, TARGET_CUSTODY};
+#[cfg(test)]
+use crate::custody_surface::OP_CUSTODY_PROVISION_POOL_NODE_SHARE;
+use crate::custody_surface::TARGET_CUSTODY;
+#[cfg(test)]
 use crate::protected_content_runtime::{
-    invoke_json_provider_classified, invoke_json_provider_with_transport,
-    publish_remote_sealed_content, rebuild_staged_remote_dash, runtime_media_dash_init_path,
-    runtime_media_dash_segment_path, runtime_protected_content_id, sha256_file,
-    write_protected_content_object_manifest, ProviderInvocationFailure,
+    invoke_json_provider_classified, publish_remote_sealed_content, rebuild_staged_remote_dash,
+    runtime_media_dash_init_path, runtime_media_dash_segment_path, runtime_protected_content_id,
+    sha256_file, write_protected_content_object_manifest, ProviderInvocationFailure,
     MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2, PROTECTED_CONTENT_AVAILABILITY_MAX_AGE_SECS,
     PROTECTED_CONTENT_AVAILABILITY_MAX_FUTURE_SKEW_SECS, PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET,
-    PROTECTED_CONTENT_OBJECT_EPC1_PATH, PROTECTED_CONTENT_REPLICATION_POLICY, PROTECT_PROVIDER_ID,
+    PROTECTED_CONTENT_OBJECT_EPC1_PATH, PROTECTED_CONTENT_REPLICATION_POLICY,
 };
+use crate::protected_content_runtime::{invoke_json_provider_with_transport, PROTECT_PROVIDER_ID};
+
+pub(crate) const SEAL_SHARE_RECEIPTS_PENDING: &str = "seal_share_receipts_pending";
+
+#[cfg(test)]
+#[derive(Debug)]
+struct RemoteSealShareReceiptsPending;
+
+#[cfg(test)]
+impl std::fmt::Display for RemoteSealShareReceiptsPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(SEAL_SHARE_RECEIPTS_PENDING)
+    }
+}
 
 /// Authorities captured at Open and carried unchanged to publication.
 pub struct RemoteSealOpenAuthority {
@@ -75,6 +108,7 @@ pub struct OpenedRemoteObjectUpload {
 
 /// Runtime's side of a single upload. An unanswered private provider call
 /// keeps the exact command and sequence until Runtime can settle it.
+#[cfg(test)]
 pub struct RemoteObjectUploadStaging {
     pub attestation: SignedSealSessionAttestationV1,
     source: PoolSessionSource,
@@ -93,6 +127,7 @@ pub struct RemoteObjectUploadStaging {
     published_statement: Option<SealCompletedV1>,
 }
 
+#[cfg(test)]
 enum StagedUpload {
     Object {
         file: File,
@@ -101,12 +136,14 @@ enum StagedUpload {
     Dash,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub struct VerifiedRemoteShareReceipt {
     node: NodePublicKey,
     record: CustodyNodeProvisioningRecordIdentityV1,
 }
 
+#[cfg(test)]
 impl VerifiedRemoteShareReceipt {
     pub(crate) fn matches(
         &self,
@@ -116,25 +153,23 @@ impl VerifiedRemoteShareReceipt {
         self.node == node && self.record == record
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_local_store(
-        receipt: &elastos_protected_content_custody::NodeLocalShareReceiptV1,
+    pub(crate) fn for_test(
+        node: NodePublicKey,
+        record: CustodyNodeProvisioningRecordIdentityV1,
     ) -> Self {
-        Self {
-            node: receipt.selected_node_public_key(),
-            record: receipt.record_identity(),
-        }
+        Self { node, record }
     }
 }
 
+#[cfg(test)]
 pub struct FinalizedRemoteObjectUpload {
     identity: RuntimeContentIdentityV1,
     envelope: CustodyEnvelopeV1,
     session_id: [u8; 16],
 }
 
+#[cfg(test)]
 impl FinalizedRemoteObjectUpload {
-    #[cfg(test)]
     pub fn object(&self) -> &ChunkedPayloadObjectIdentityV1 {
         let RuntimeContentIdentityV1::Object(object) = &self.identity else {
             panic!("expected object fixture")
@@ -143,6 +178,7 @@ impl FinalizedRemoteObjectUpload {
     }
 }
 
+#[cfg(test)]
 impl RemoteObjectUploadStaging {
     pub fn directory(&self) -> &Path {
         self.storage.directory()
@@ -247,7 +283,7 @@ impl RemoteObjectUploadStaging {
             }
         }
         if let Some(error) = failure {
-            return Err(error);
+            return Err(error.context(RemoteSealShareReceiptsPending));
         }
         Ok(&self.delivered_shares)
     }
@@ -679,6 +715,7 @@ impl RemoteObjectUploadStaging {
     }
 }
 
+#[cfg(test)]
 fn stage_dash_part(directory: &Path, part: ClearPartIndexV1, bytes: &[u8]) -> anyhow::Result<()> {
     let kind = |code| {
         CencDashRenditionKindV2::from_code(code)
@@ -708,6 +745,7 @@ fn stage_dash_part(directory: &Path, part: ClearPartIndexV1, bytes: &[u8]) -> an
     Ok(())
 }
 
+#[cfg(test)]
 async fn deliver_remote_share(
     registry: &ProviderRegistry,
     request: &RemoteShareProvisionRequestV1,
@@ -747,6 +785,7 @@ async fn deliver_remote_share(
 }
 
 impl RemoteSealOpenAuthority {
+    #[cfg(test)]
     async fn open_staged_upload(
         &self,
         storage: Arc<RemoteSealStorage>,
@@ -784,6 +823,7 @@ impl RemoteSealOpenAuthority {
         Ok(self.staged_upload(attestation, storage, StagedUpload::Dash, 0, request))
     }
 
+    #[cfg(test)]
     async fn open_staged_object_upload(
         &self,
         storage: Arc<RemoteSealStorage>,
@@ -809,6 +849,7 @@ impl RemoteSealOpenAuthority {
         ))
     }
 
+    #[cfg(test)]
     fn staged_upload(
         &self,
         attestation: SignedSealSessionAttestationV1,
@@ -1007,7 +1048,6 @@ pub async fn prepare_remote_seal_open(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use base64::Engine as _;
     use ed25519_dalek::Signer as _;
     use elastos_protected_content_contracts::test_fixtures::{
         node_public_key, pool_bundle, pool_descriptor_routed, pool_did, runtime_issuer,
@@ -1020,11 +1060,6 @@ mod tests {
     use super::*;
     use crate::protected_content_config::tests::{owner_only_dir, safe_ancestor_tempdir};
     use crate::protected_content_runtime::write_owner_only_bytes;
-
-    #[derive(Default)]
-    struct ShareDeliveryFixture {
-        requests: std::sync::Mutex<BTreeMap<NodePublicKey, usize>>,
-    }
 
     struct SealIngressFixture<'a> {
         registry: &'a ProviderRegistry,
@@ -1082,86 +1117,6 @@ mod tests {
                 elastos_protected_content_runtime::PoolTransportError::NoExactResult
             })?;
             elastos_protected_content_runtime::pool_wire_answer(&reply)
-        }
-    }
-
-    struct LibrarySealCarrierFixture {
-        sealer: Arc<ProviderRegistry>,
-        sealer_did: String,
-        minter_did: String,
-        calls: std::sync::Mutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl elastos_runtime::provider::ProviderCarrierInvoker for LibrarySealCarrierFixture {
-        async fn invoke_carrier_provider(
-            &self,
-            route: &elastos_runtime::provider::ProviderCarrierRoute,
-            invocation: &elastos_runtime::provider::ProviderInvocation,
-            request: serde_json::Value,
-        ) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
-            use elastos_runtime::provider::ProviderCarrierRoute;
-            assert!(
-                matches!(route, ProviderCarrierRoute::PeerDid { peer_did, .. } if peer_did == &self.sealer_did)
-            );
-            assert_eq!(
-                invocation.target,
-                crate::custody_surface::TARGET_CUSTODY_POOL
-            );
-            self.calls.lock().unwrap().push(invocation.op.clone());
-            SealIngressFixture {
-                registry: &self.sealer,
-                endpoint: &self.minter_did,
-            }
-            .call_raw(&invocation.op, request)
-            .await
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl elastos_runtime::provider::ProviderCarrierInvoker for ShareDeliveryFixture {
-        async fn invoke_carrier_provider(
-            &self,
-            route: &elastos_runtime::provider::ProviderCarrierRoute,
-            invocation: &elastos_runtime::provider::ProviderInvocation,
-            value: serde_json::Value,
-        ) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
-            assert_eq!(invocation.target, TARGET_CUSTODY);
-            assert_eq!(invocation.op, OP_CUSTODY_PROVISION_POOL_NODE_SHARE);
-            let request = RemoteShareProvisionRequestV1::from_json_slice(
-                &serde_json::to_vec(&value["remote_seal_request"]).unwrap(),
-            )
-            .unwrap();
-            let node = request.record.selected_node_public_key();
-            let elastos_runtime::provider::ProviderCarrierRoute::PeerDid { peer_did, .. } = route
-            else {
-                panic!("this fixture has no saved tickets");
-            };
-            assert_eq!(
-                request.admission.descriptor.member_peer_did(node),
-                Some(peer_did.as_str())
-            );
-            let record = request.record.record_identity().unwrap();
-            let mut requests = self.requests.lock().unwrap();
-            let count = requests.entry(node).or_default();
-            *count += 1;
-            let reply = RemoteShareProvisionReplyV1 {
-                selected_node_public_key: *node.as_bytes(),
-                record_sha256: *record.record_sha256().as_bytes(),
-                record_bytes: if node == node_public_key(3) && *count == 1 {
-                    record.record_bytes() + 1
-                } else {
-                    record.record_bytes()
-                },
-                provisioning_id: *request
-                    .signed_provisioning
-                    .statement()
-                    .provisioning_id()
-                    .digest()
-                    .as_bytes(),
-                already_stored: *count > 1,
-            };
-            Ok(serde_json::json!({"status": "ok", "data": reply}))
         }
     }
 
@@ -1511,93 +1466,31 @@ mod tests {
                 .contains(crate::host_trust::HOST_STORAGE_MAX_UNSET));
             assert!(!store.exists());
             crate::host_trust::seed_wci_host_for_test(&data_dir);
-            let carrier = Arc::new(ShareDeliveryFixture::default());
-            registry.set_carrier_invoker(carrier.clone()).await;
-            let content =
-                crate::protected_content_runtime::tests::register_remote_seal_content_fixture(
-                    &registry,
-                    device_key.clone(),
-                )
-                .await;
-            let refused = staged
+            assert!(staged
                 .deliver_shares(&data_dir, &registry, &finalized)
                 .await
-                .err()
-                .unwrap();
-            assert_eq!(refused.to_string(), "seal_share_receipt_mismatch");
-            assert_eq!(staged.delivered_shares.len(), 2);
-            assert!(store.is_dir());
+                .is_err());
+            assert!(staged.delivered_shares.is_empty());
+            assert_eq!(
+                elastos_protected_content_custody::NodeLocalShareStoreV1::new(admitted.node, store)
+                    .count()
+                    .unwrap(),
+                0
+            );
             assert!(matches!(
                 staged.publish(&data_dir, &registry, &finalized).await,
                 Err(error) if error.to_string() == "remote sealed object has incomplete custody receipts"
             ));
-            assert!(content.requests().await.is_empty());
-            let receipts = staged
-                .deliver_shares(&data_dir, &registry, &finalized)
-                .await
-                .unwrap();
-            assert_eq!(receipts.len(), 3);
-            {
-                let counted = carrier.requests.lock().unwrap();
-                assert_eq!(counted.get(&node_public_key(2)), Some(&1));
-                assert_eq!(counted.get(&node_public_key(3)), Some(&2));
-            }
-            let completed = staged
-                .complete(&data_dir, &registry, &finalized)
-                .await
-                .unwrap();
-            let (statement, _) = completed
-                .verify_for_request_at(&descriptor, &request, admitted.node, crate::auth::now_ts())
-                .unwrap();
-            assert_eq!(statement.content_publisher_did, publisher);
-            assert_eq!(
-                statement.mint_request_hash,
-                request.canonical_hash().unwrap()
-            );
-            assert_eq!(
-                statement.content_access_id,
-                request.statement().content_access_id
-            );
-            assert_eq!(
-                statement.key_envelope,
-                finalized.envelope.key_envelope_identity().unwrap()
-            );
-            assert_eq!(statement.file_cids.len(), 2);
-            let calls = content.requests().await.len();
-            let replay = staged
-                .complete(&data_dir, &registry, &finalized)
-                .await
-                .unwrap();
-            assert_eq!(replay, completed);
-            assert_eq!(content.requests().await.len(), calls);
-
-            let session = staged.attestation.session_id();
-            drop(staged);
-            let completion_store = SealerCompletionStore::new(&data_dir);
-            let stored = completion_store
-                .replay(&source, session, crate::auth::now_ts())
-                .unwrap();
-            assert_eq!(stored, Some(completed));
-            assert!(completion_store
-                .replay(&different_home, session, crate::auth::now_ts())
-                .unwrap()
-                .is_none());
-            assert!(completion_store
-                .replay(&source, session, request.statement().expires_at)
-                .unwrap()
-                .is_none());
 
             use elastos_protected_content_runtime::{
                 PoolRemoteSealTransport, PoolTransportError, RemoteSealTransport,
-                RemoteSealUploadPieceV1,
             };
+            crate::custody_pool_service::register_custody_pool_service(&registry, &data_dir)
+                .await
+                .unwrap();
             let transport = PoolRemoteSealTransport(SealIngressFixture {
                 registry: &registry,
                 endpoint: &source.endpoint_did,
-            });
-            let foreign = PoolRemoteSealTransport(SealIngressFixture {
-                registry: &registry,
-                endpoint: &different_home.endpoint_did,
             });
             let mut statement = request.statement().clone();
             statement.request_nonce = [3; 16];
@@ -1607,121 +1500,10 @@ mod tests {
                 .to_bytes();
             let routed_request = SignedMintRequestV1::new(statement, signature).unwrap();
             let peer = descriptor.member_peer_did(admitted.node).unwrap();
-            let stored_before =
-                crate::protected_content_runtime::host_custody_storage_bytes(&data_dir).unwrap();
-            let reserved =
-                storage::staging_reservation(&routed_request.statement().clear_layout).unwrap();
-            crate::host_trust::write_host_trust(
-                &data_dir,
-                crate::host_trust::HostTrustModeV1::WciOperated,
-                Some(stored_before + reserved),
-            )
-            .unwrap();
-            let opened = transport
-                .open(peer, &routed_request, &descriptor)
-                .await
-                .unwrap();
-            let repeat = transport
-                .open(peer, &routed_request, &descriptor)
-                .await
-                .unwrap();
-            assert_eq!(opened.attestation, repeat.attestation);
-            assert_eq!(
-                crate::protected_content_runtime::host_custody_storage_bytes(&data_dir).unwrap(),
-                stored_before + reserved,
-            );
-            let denied = crate::protected_content_runtime::guarded_host_share_write(
-                data_dir.clone(),
-                1,
-                || false,
-                || async { panic!("remote upload reservation must block another host write") },
-            )
-            .await
-            .unwrap();
-            assert_eq!(denied["code"], crate::host_trust::HOST_STORAGE_FULL);
             assert!(matches!(
-                foreign.resume(peer, opened.session_id).await,
-                Err(PoolTransportError::Refused(code)) if code == "seal_session_lost"
+                transport.open(peer, &routed_request, &descriptor).await,
+                Err(PoolTransportError::Refused(code)) if code == "not_eligible_sealer"
             ));
-            assert_eq!(
-                transport
-                    .resume(peer, opened.session_id)
-                    .await
-                    .unwrap()
-                    .last_acked,
-                None
-            );
-            let aad = elastos_protected_content_contracts::MintPieceAadV1 {
-                mint_request_hash: routed_request.canonical_hash().unwrap(),
-                part,
-                piece: 0,
-                piece_count: 1,
-            };
-            let sealed = elastos_protected_content_custody::seal_mint_piece_v1(
-                &opened.attestation.statement().seal_session_public_key,
-                &aad,
-                &clear,
-            )
-            .unwrap();
-            for _ in 0..2 {
-                let ack = transport
-                    .upload(
-                        peer,
-                        opened.session_id,
-                        RemoteSealUploadPieceV1 {
-                            aad,
-                            part_clear_sha256: elastos_protected_content_contracts::Digest32::new(
-                                Sha256::digest(clear).into(),
-                            ),
-                            sealed: sealed.clone(),
-                        },
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(ack.last_acked, Some(part));
-            }
-            assert_eq!(
-                crate::protected_content_runtime::host_custody_storage_bytes(&data_dir).unwrap(),
-                stored_before + reserved,
-            );
-            crate::host_trust::write_host_trust(
-                &data_dir,
-                crate::host_trust::HostTrustModeV1::WciOperated,
-                Some(1 << 40),
-            )
-            .unwrap();
-            let completed = transport.finalize(peer, opened.session_id).await.unwrap();
-            let (receipt, _) = completed
-                .verify_for_request_at(
-                    &descriptor,
-                    &routed_request,
-                    admitted.node,
-                    crate::auth::now_ts(),
-                )
-                .unwrap();
-            assert_eq!(
-                receipt.content_access_id,
-                routed_request.statement().content_access_id
-            );
-            assert_eq!(
-                transport.finalize(peer, opened.session_id).await.unwrap(),
-                completed
-            );
-            assert!(matches!(
-                foreign.finalize(peer, opened.session_id).await,
-                Err(PoolTransportError::Refused(code)) if code == "seal_session_lost"
-            ));
-            registry
-                .unregister_runtime_provider_target(crate::custody_surface::TARGET_CUSTODY_POOL)
-                .await
-                .unwrap();
-            crate::custody_pool_service::register_custody_pool_service(&registry, &data_dir)
-                .await
-                .unwrap();
-            assert_eq!(
-                transport.finalize(peer, opened.session_id).await.unwrap(),
-                completed
-            );
 
             let mut expiring = request.statement().clone();
             expiring.request_nonce = [0x28; 16];
@@ -1742,10 +1524,6 @@ mod tests {
             )
             .await;
 
-            check_remote_dash_publication(&registry, &source.endpoint_did, &descriptor, &request)
-                .await;
-            check_library_remote_mint(&data_dir, &registry, &descriptor, content).await;
-
             registry
                 .unregister_runtime_provider_target(PROTECT_PROVIDER_ID)
                 .await
@@ -1755,318 +1533,5 @@ mod tests {
                 .await
                 .unwrap();
         }
-    }
-
-    async fn check_remote_dash_publication(
-        registry: &ProviderRegistry,
-        minter: &str,
-        descriptor: &SignedPoolDescriptorAnyV1,
-        original: &SignedMintRequestV1,
-    ) {
-        use crate::protected_content_runtime::tests::media_dash_fixture;
-        use elastos_protected_content_contracts::{ClearRenditionV1, Digest32, MintPieceAadV1};
-        use elastos_protected_content_provider_contracts::CencDashMediaIdentityV2;
-        use elastos_protected_content_runtime::{
-            PoolRemoteSealTransport, RemoteSealTransport, RemoteSealUploadPieceV1,
-        };
-        use sha2::{Digest as _, Sha256};
-
-        let now = crate::auth::now_ts();
-        let kinds = [
-            CencDashRenditionKindV2::Video,
-            CencDashRenditionKindV2::Audio,
-        ];
-        let inits = kinds.map(|kind| media_dash_fixture::init(kind, 1));
-        let segments = kinds.map(|kind| media_dash_fixture::clear_segments(kind, 1));
-        let mut request = original.statement().clone();
-        request.clear_layout = ClearLayoutV1::DashV2 {
-            renditions: kinds
-                .iter()
-                .enumerate()
-                .map(|(index, kind)| ClearRenditionV1 {
-                    kind: kind.code(),
-                    init_len: inits[index].len() as u32,
-                    segment_lengths: segments[index]
-                        .iter()
-                        .map(|segment| segment.len() as u32)
-                        .collect(),
-                })
-                .collect(),
-        };
-        request.content_access_id = ContentAccessIdV1::new([0x26; 16]).unwrap();
-        request.request_nonce = [0x26; 16];
-        request.issued_at = now;
-        request.expires_at = now + 60;
-        let signature = signing_key(POOL_AUTHORITY_SEED).sign(&request.canonical_bytes().unwrap());
-        let request = SignedMintRequestV1::new(request, signature.to_bytes()).unwrap();
-        let node = node_public_key(1);
-        let peer = descriptor.member_peer_did(node).unwrap();
-        let transport = PoolRemoteSealTransport(SealIngressFixture {
-            registry,
-            endpoint: minter,
-        });
-        let opened = transport.open(peer, &request, descriptor).await.unwrap();
-        let request_hash = request.canonical_hash().unwrap();
-        let key = &opened.attestation.statement().seal_session_public_key;
-        let parts = request.statement().clear_layout.parts().unwrap();
-        for ((part, _), clear) in parts
-            .into_iter()
-            .zip(inits.iter().chain(segments.iter().flatten()))
-        {
-            let aad = MintPieceAadV1 {
-                mint_request_hash: request_hash,
-                part,
-                piece: 0,
-                piece_count: 1,
-            };
-            let sealed =
-                elastos_protected_content_custody::seal_mint_piece_v1(key, &aad, clear).unwrap();
-            let reply = transport
-                .upload(
-                    peer,
-                    opened.session_id,
-                    RemoteSealUploadPieceV1 {
-                        aad,
-                        part_clear_sha256: Digest32::new(Sha256::digest(clear).into()),
-                        sealed,
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(reply.last_acked, Some(part));
-        }
-        let completed = transport.finalize(peer, opened.session_id).await.unwrap();
-        let (statement, _) = completed
-            .verify_for_request_at(descriptor, &request, node, crate::auth::now_ts())
-            .unwrap();
-        let head =
-            CencDashMediaIdentityV2::from_canonical_bytes(&statement.content_identity).unwrap();
-        assert_eq!(head.default_kid(), request.statement().content_access_id);
-        assert_eq!(head.renditions().len(), 2);
-        let manifest =
-            crate::content::fetch_content_object_manifest(registry, &statement.package_cid)
-                .await
-                .unwrap();
-        crate::protected_content_runtime::verify_protected_content_dash_manifest(&manifest, &head)
-            .unwrap();
-        assert_eq!(statement.file_cids.len(), 6);
-        assert_eq!(
-            transport.finalize(peer, opened.session_id).await.unwrap(),
-            completed
-        );
-    }
-
-    async fn check_library_remote_mint(
-        sealer_dir: &Path,
-        sealer: &Arc<ProviderRegistry>,
-        initial: &SignedPoolDescriptorAnyV1,
-        content: Arc<crate::protected_content_runtime::tests::ContentAvailabilityTestProvider>,
-    ) {
-        use crate::protected_content_runtime::{
-            publish_runtime_custody_library_object, publish_runtime_custody_library_object_content,
-            runtime_mint_journal, tests::library_publish_test_input_with_renditions,
-            RuntimeCustodyLibraryPublishObjectInput,
-        };
-        use elastos_protected_content_contracts::{
-            Digest32, MintPolicyV1, PoolDescriptorStatementV3, PoolMemberV2, PoolMemberV3,
-            SignedPoolDescriptorV3,
-        };
-
-        let temp = safe_ancestor_tempdir();
-        let home = temp.path().join("minter");
-        owner_only_dir(&home);
-        let (key, minter_did) = elastos_identity::load_or_create_did(&home).unwrap();
-        let issuer = RuntimeOperationIssuerKeyV1::new(key.verifying_key().to_bytes()).unwrap();
-        let SignedPoolDescriptorAnyV1::V3(previous) = initial else {
-            panic!("test pool must have v3 trust")
-        };
-        let previous = previous.statement();
-        let members = previous
-            .members()
-            .iter()
-            .map(|member| {
-                let mut roles = member.roles();
-                roles.seal = member.member().node_public_key() == node_public_key(1);
-                let route = PoolMemberV2::new(
-                    member.member().node_public_key(),
-                    roles,
-                    member.route().clone(),
-                )
-                .unwrap();
-                PoolMemberV3::new(route, member.attestation().to_vec()).unwrap()
-            })
-            .collect();
-        let descriptor = PoolDescriptorStatementV3::new(
-            *previous.pool(),
-            previous.sequence() + 1,
-            previous.epochs().to_vec(),
-            members,
-            *previous.serve_policy(),
-            MintPolicyV1::owner_default(issuer),
-            previous.issued_at(),
-            previous.expires_at(),
-            previous.trust_mode(),
-        )
-        .unwrap();
-        let signature =
-            signing_key(POOL_AUTHORITY_SEED).sign(&descriptor.canonical_bytes().unwrap());
-        let descriptor: SignedPoolDescriptorAnyV1 =
-            SignedPoolDescriptorV3::new(descriptor, signature.to_bytes().to_vec())
-                .unwrap()
-                .into();
-        let encode = |bytes: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(bytes);
-        custody_consent::update_served_pools(sealer_dir, |pools| {
-            let entry = pools.entries.values_mut().next().unwrap();
-            entry.descriptor = Some(encode(descriptor.canonical_bytes().unwrap()));
-            Ok(())
-        })
-        .unwrap();
-        let write = custody_consent::lock_custody_writes().await;
-        crate::custody_pool_resolver::keep_known_pool_for_test(
-            &write,
-            &home,
-            "elastos-pool:remote-object",
-            &descriptor,
-            crate::auth::now_ts(),
-        )
-        .unwrap();
-        drop(write);
-        std::fs::write(
-            home.join("config.toml"),
-            "protected_content_remote_object_sealing = true\n",
-        )
-        .unwrap();
-        let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_sub_provider("content", content)
-            .await
-            .unwrap();
-        crate::protected_content_runtime::tests::register_remote_seal_provisional_policy_fixture(
-            &registry,
-        )
-        .await;
-        let transport = Arc::new(LibrarySealCarrierFixture {
-            sealer: sealer.clone(),
-            sealer_did: descriptor
-                .member_peer_did(node_public_key(1))
-                .unwrap()
-                .into(),
-            minter_did,
-            calls: std::sync::Mutex::new(Vec::new()),
-        });
-        registry.set_carrier_invoker(transport.clone()).await;
-        let principal = "person:local:remote-library-mint";
-        let input = RuntimeCustodyLibraryPublishObjectInput {
-            principal_id: principal.into(),
-            object_uri: format!(
-                "{}/Documents/remote.pdf",
-                crate::auth::principal_localhost_root(principal)
-            ),
-            source_storage: "plain_localhost_root".into(),
-            content_type: "application/pdf".into(),
-            wallet_account_id: "wallet-fixture".into(),
-            wallet_account_address: format!("0x{}", "11".repeat(20)),
-            creator_mint_source_digest: Digest32::new([0x51; 32]),
-            copies: "0x1".into(),
-            price: "5".into(),
-            channel: format!("0x{}", "22".repeat(20)),
-            pay_token: String::new(),
-            clear_plaintext: b"remote PDF fixture".to_vec(),
-            listing: None,
-            pool_did: None,
-        };
-        let mint = || {
-            publish_runtime_custody_library_object_content(&home, registry.clone(), input.clone())
-        };
-        let facts = mint().await.unwrap();
-        let journal = runtime_mint_journal(&home);
-        let (recorded_descriptor, request, completion) = journal
-            .load_remote_mint_proof(facts.mint_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(recorded_descriptor, descriptor);
-        let output = elastos_protected_content_runtime::verify_recorded_remote_seal_attestation(
-            &completion,
-            &descriptor,
-            &request,
-            node_public_key(1),
-        )
-        .unwrap();
-        assert_eq!(output.statement().package_cid, facts.content_cid);
-        let record = journal.load(facts.mint_id).unwrap();
-        assert_eq!(
-            record.draft().content_access_id(),
-            request.statement().content_access_id
-        );
-        assert_eq!(record.draft().content_identity(), output.identity());
-        assert!(!record.all_receipts_present());
-        assert_eq!(
-            *transport.calls.lock().unwrap(),
-            ["seal.open", "seal.part", "seal.finalize"]
-        );
-        let replay = mint().await.unwrap();
-        assert_eq!(replay.mint_id, facts.mint_id);
-        assert_eq!(replay.content_cid, facts.content_cid);
-        assert_eq!(transport.calls.lock().unwrap().len(), 3);
-
-        std::fs::write(
-            home.join("config.toml"),
-            "protected_content_remote_dash_sealing = true\n",
-        )
-        .unwrap();
-        transport.calls.lock().unwrap().clear();
-        let media = library_publish_test_input_with_renditions(
-            &home,
-            principal,
-            &[
-                (CencDashRenditionKindV2::Video, 1),
-                (CencDashRenditionKindV2::Audio, 1),
-            ],
-        );
-        let facts = publish_runtime_custody_library_object(&home, registry.clone(), media.clone())
-            .await
-            .unwrap();
-        let (recorded_descriptor, request, completion) = journal
-            .load_remote_mint_proof(facts.mint_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(recorded_descriptor, descriptor);
-        let verified = elastos_protected_content_runtime::verify_recorded_remote_seal_attestation(
-            &completion,
-            &descriptor,
-            &request,
-            node_public_key(1),
-        )
-        .unwrap();
-        assert_eq!(verified.statement().package_cid, facts.content_cid);
-        let record = journal.load(facts.mint_id).unwrap();
-        let dash = record.draft().media_dash_identity().unwrap();
-        assert_eq!(dash.default_kid(), request.statement().content_access_id);
-        assert_eq!(dash.renditions().len(), 2);
-        assert_eq!(record.draft().content_identity(), verified.identity());
-        assert_eq!(
-            *transport.calls.lock().unwrap(),
-            [
-                "seal.open",
-                "seal.part",
-                "seal.part",
-                "seal.part",
-                "seal.part",
-                "seal.finalize"
-            ]
-        );
-        std::fs::write(home.join("config.toml"), "").unwrap();
-        let replay = publish_runtime_custody_library_object(&home, registry.clone(), media.clone())
-            .await
-            .unwrap();
-        assert_eq!(replay.mint_id, facts.mint_id);
-        let mut changed = media;
-        changed.wallet_account_id = "different-wallet".into();
-        assert!(
-            publish_runtime_custody_library_object(&home, registry, changed)
-                .await
-                .is_err()
-        );
-        assert_eq!(transport.calls.lock().unwrap().len(), 6);
     }
 }

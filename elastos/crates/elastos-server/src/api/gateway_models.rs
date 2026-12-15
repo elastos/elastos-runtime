@@ -521,6 +521,31 @@ struct SystemSummaryResponse {
     wallet_accounts: SystemWalletAccountsSummary,
     wallet_approvals: SystemWalletApprovalsSummary,
     runtime_log: SystemRuntimeLogSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_ipfs: Option<SystemPublicIpfsSummary>,
+}
+
+#[derive(Serialize)]
+pub(super) struct PublicIpfsStoreView {
+    pub(super) liveness: &'static str,
+    pub(super) ready: bool,
+    pub(super) peers: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) swarm_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) preferred_swarm_port: Option<u16>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) preferred_port_busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) detail: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SystemPublicIpfsSummary {
+    offered: bool,
+    consent_enabled: bool,
+    #[serde(flatten)]
+    store: PublicIpfsStoreView,
 }
 
 #[derive(Serialize)]

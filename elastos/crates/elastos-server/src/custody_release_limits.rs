@@ -30,6 +30,8 @@ pub(crate) struct CustodyNodeSettingsV1 {
     pub releases_per_endpoint_per_minute: u32,
     pub releases_per_wallet_per_minute: u32,
     pub releases_per_kid_per_minute: u32,
+    pub prepares_per_endpoint_per_minute: u32,
+    pub prepares_per_node_per_minute: u32,
     /// Pool viewer sessions this node holds at most, within the decrypt
     /// capsule's own session bound (L11).
     pub pool_sessions_per_node: usize,
@@ -40,8 +42,77 @@ pub(crate) const CUSTODY_NODE_SETTINGS: CustodyNodeSettingsV1 = CustodyNodeSetti
     releases_per_endpoint_per_minute: 30,
     releases_per_wallet_per_minute: 20,
     releases_per_kid_per_minute: 60,
+    prepares_per_endpoint_per_minute: 30,
+    prepares_per_node_per_minute: 240,
     pool_sessions_per_node: 64,
 };
+
+/// Optional node-local override for per-endpoint custody release and pool
+/// prepare budgets per minute (preserving at least 2x node-wide prepare
+/// headroom). Stored only in local process configuration (never in immutable
+/// pool descriptors or provisioning records).
+pub(crate) const CUSTODY_RELEASES_PER_ENDPOINT_ENV: &str =
+    "ELASTOS_CUSTODY_RELEASES_PER_ENDPOINT_PER_MINUTE";
+pub(crate) const MIN_RELEASES_PER_ENDPOINT_PER_MINUTE: u32 = 30;
+pub(crate) const MAX_RELEASES_PER_ENDPOINT_PER_MINUTE: u32 = 600;
+
+/// Parse and bound the optional node-local per-endpoint release limit.
+pub(crate) fn parse_releases_per_endpoint_per_minute(raw: Option<&str>) -> u32 {
+    let default = CUSTODY_NODE_SETTINGS.releases_per_endpoint_per_minute;
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default;
+    };
+    let Ok(parsed) = trimmed.parse::<u32>() else {
+        tracing::warn!(
+            env = CUSTODY_RELEASES_PER_ENDPOINT_ENV,
+            value = trimmed,
+            default,
+            "invalid node-local custody endpoint limit; falling back to default"
+        );
+        return default;
+    };
+    let bounded = parsed.clamp(
+        MIN_RELEASES_PER_ENDPOINT_PER_MINUTE,
+        MAX_RELEASES_PER_ENDPOINT_PER_MINUTE,
+    );
+    if bounded != parsed {
+        tracing::warn!(
+            env = CUSTODY_RELEASES_PER_ENDPOINT_ENV,
+            requested = parsed,
+            bounded,
+            "clamped node-local custody endpoint limit to safe bounds"
+        );
+    } else if bounded != default {
+        tracing::info!(
+            env = CUSTODY_RELEASES_PER_ENDPOINT_ENV,
+            releases_per_endpoint_per_minute = bounded,
+            "applied node-local custody endpoint limit override"
+        );
+    }
+    bounded
+}
+
+/// Build custody node settings from an explicit endpoint-limit override value,
+/// scaling stateless pool prepare budgets in lockstep with release budgets.
+pub(crate) fn custody_node_settings_with_endpoint_override(
+    raw: Option<&str>,
+) -> CustodyNodeSettingsV1 {
+    let endpoint_limit = parse_releases_per_endpoint_per_minute(raw);
+    CustodyNodeSettingsV1 {
+        releases_per_endpoint_per_minute: endpoint_limit,
+        prepares_per_endpoint_per_minute: endpoint_limit,
+        prepares_per_node_per_minute: CUSTODY_NODE_SETTINGS
+            .prepares_per_node_per_minute
+            .max(endpoint_limit.saturating_mul(2)),
+        ..CUSTODY_NODE_SETTINGS
+    }
+}
+
+/// Resolve runtime custody node settings with node-local overrides applied.
+pub(crate) fn custody_node_settings_from_env() -> CustodyNodeSettingsV1 {
+    let raw = std::env::var(CUSTODY_RELEASES_PER_ENDPOINT_ENV).ok();
+    custody_node_settings_with_endpoint_override(raw.as_deref())
+}
 
 const _: () = assert!(CUSTODY_NODE_SETTINGS.pool_sessions_per_node <= MAX_VIEWER_SESSIONS_V1);
 
@@ -133,6 +204,45 @@ impl CustodyReleaseLimiter {
         self.kids.check(&kid_key, now).map_err(|_| RateLimited)?;
         self.wallets.record(&wallet_key, now);
         self.kids.record(&kid_key, now);
+        Ok(())
+    }
+}
+
+const POOL_PREPARE_NODE_KEY: &str = "pool-prepare-node";
+
+/// Admission budgets for `session.prepare.v2`: per-caller endpoint limit and
+/// a node-wide ceiling checked together so a refused call consumes neither.
+pub(crate) struct PoolPrepareLimiter {
+    admission: Mutex<()>,
+    endpoints: ProfileRateLimiter,
+    node: ProfileRateLimiter,
+}
+
+impl PoolPrepareLimiter {
+    pub(crate) fn new(settings: CustodyNodeSettingsV1) -> Self {
+        let limiter = |per_minute: u32| {
+            ProfileRateLimiter::new(per_minute as usize, CUSTODY_RELEASE_WINDOW_SECS)
+        };
+        Self {
+            admission: Mutex::new(()),
+            endpoints: limiter(settings.prepares_per_endpoint_per_minute),
+            node: limiter(settings.prepares_per_node_per_minute),
+        }
+    }
+
+    pub(crate) fn admit(&self, endpoint_key: &str, now: u64) -> Result<(), RateLimited> {
+        let _admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.endpoints
+            .check(endpoint_key, now)
+            .map_err(|_| RateLimited)?;
+        self.node
+            .check(POOL_PREPARE_NODE_KEY, now)
+            .map_err(|_| RateLimited)?;
+        self.endpoints.record(endpoint_key, now);
+        self.node.record(POOL_PREPARE_NODE_KEY, now);
         Ok(())
     }
 }

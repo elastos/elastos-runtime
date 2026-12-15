@@ -6,7 +6,9 @@ Licences and packaged sources are preserved.
 
 The standalone lock file uses `url` 2.5.9 and `form_urlencoded` 1.2.3 to address
 RUSTSEC-2026-0592. Its `data-encoding-macro-internal` dependency now resolves to
-`syn` 2.0.119. The vendor provenance records these dependency changes.
+`syn` 2.0.119. It also uses `serde_json` 1.0.157 to address
+RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659. The vendor
+provenance records these dependency changes.
 
 The library emits only an `rlib`. Runtime and capsule workspaces share a build
 directory with different profiles; Cargo's combined `rlib` and `cdylib` outputs
@@ -25,3 +27,5 @@ The standalone workspace keeps intermediates in its own target directory. Its
 independent lock graph cannot replace Home dependencies in the shared cache.
 
 The added [workspace] table gives the packaged crate an independent test workspace.
+
+`GossipApi::wait_topic_left` (`Request::WaitTopicLeft`), `RegisteredGossipAddressLookup` adoption, replacement stop `no_disconnect` suppression, `Dialer::shutdown`, and bounded `Actor::run` task teardown ensure deterministic topic leave completion and actor shutdown without dangling background tasks.

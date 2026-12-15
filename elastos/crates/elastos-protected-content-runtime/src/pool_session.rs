@@ -7,24 +7,28 @@
 //! own Home (D2) unless the pool allows it, and it bounds every session and the
 //! node as a whole.
 //!
-//! State lives behind one `std::sync::Mutex` that is never held across an
-//! `.await`. A call checks its bounds and reserves its slot in one lock
-//! section, before its first port call. A reservation is an RAII guard: a port
-//! error rolls it back, and a dropped future marks the entry abandoned so the
-//! next sweep cleans it. The call that started a port call owns its result: a
-//! result that comes back after a close, an expiry or a sweep is cleaned up by
-//! that call. Every call first sweeps expired and abandoned entries; their
+//! `prepare_stateless` derives and attests an ephemeral recipient without
+//! reserving a session slot or staging content. Active session state lives
+//! behind one `std::sync::Mutex` that is never held across an `.await`.
+//! `open_stateless` verifies the signed operation, receipt, and contributions,
+//! then checks its bounds and reserves its slot in one lock section before its
+//! first port call. A reservation is an RAII guard: a port error rolls it
+//! back, and a dropped future marks the entry abandoned so the next sweep
+//! cleans it. The call that started a port call owns its result: a result that
+//! comes back after a close, an expiry or a sweep is cleaned up by that call.
+//! Every stateful call first sweeps expired and abandoned entries; their
 //! cleanup runs outside the lock, and their slots are freed after it.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use elastos_protected_content_contracts::{
-    ContentAccessIdV1, CustodyEpochIdentityV1, Digest32, NodePublicKey, PoolDidV1,
+    ContentAccessIdV1, Digest32, KeyReleaseOutcomeV1, NodePublicKey, PoolDidV1,
     PoolRecipientAttestationStatementV2, PoolTrustModeV1, ProtectedContentBindingV1,
-    RecipientKeyIdentityV1, RecipientPublicKeyBytesV1, RightsActionV1, RuntimeIssuerPolicyV1,
-    RuntimeOperationIssuerKeyV1, RuntimeReleaseAuditIdV1, SessionBoundsV1,
-    SignedPoolRecipientAttestationV2, VerifiedPoolDescriptorV1, ViewerPartIndexV1, WalletAddress,
+    RecipientPublicKeyBytesV1, RuntimeIssuerPolicyV1, RuntimeOperationIssuerKeyV1,
+    RuntimeReleaseAuditIdV1, SessionBoundsV1, SignedPoolRecipientAttestationV2,
+    TerminalReceiptIssuerKey, VerifiedPoolDescriptorV1, ViewerPartIndexV1, WalletAddress,
+    CUSTODY_X_WING_AES256GCM_SUITE_ID_V1, MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS,
 };
 use elastos_protected_content_provider_contracts::{
     DecryptProviderRequestV1, DecryptProviderResponseStatusV1, DecryptProviderResponseV1,
@@ -37,7 +41,19 @@ use crate::RuntimeProviderCallError;
 
 pub use crate::pool_session_values::*;
 
-type DecryptHandle = [u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1];
+pub(crate) type DecryptHandle = [u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1];
+#[cfg(test)]
+pub(crate) const MAX_STATELESS_OPEN_CLAIMS: usize = 4096;
+#[cfg(not(test))]
+const MAX_STATELESS_OPEN_CLAIMS: usize = 4096;
+#[cfg(test)]
+pub(crate) const MAX_STATELESS_OPEN_CLAIMS_PER_WALLET: usize = 16;
+#[cfg(not(test))]
+const MAX_STATELESS_OPEN_CLAIMS_PER_WALLET: usize = 16;
+#[cfg(test)]
+pub(crate) const MAX_STATELESS_OPEN_CLAIMS_PER_ENDPOINT: usize = 32;
+#[cfg(not(test))]
+const MAX_STATELESS_OPEN_CLAIMS_PER_ENDPOINT: usize = 32;
 const PREPARE_AUDIT_DOMAIN_V1: &[u8] = b"elastos.protected-content.pool-session.prepare/v1";
 
 // ---------------------------------------------------------------------------
@@ -48,15 +64,19 @@ const PREPARE_AUDIT_DOMAIN_V1: &[u8] = b"elastos.protected-content.pool-session.
 /// `RuntimeDecryptProvider`.
 #[async_trait::async_trait]
 pub trait PoolSessionDecryptPort: Send + Sync {
-    async fn prepare_recipient_v2(
+    async fn prepare_stateless_recipient_v2(
         &self,
-        request: &DecryptProviderRequestV1,
-    ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError>;
+        _request: &DecryptProviderRequestV1,
+    ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
+        Err(RuntimeProviderCallError::NotDispatched)
+    }
 
-    async fn open_viewer_session_v2(
+    async fn open_stateless_viewer_session_v2(
         &self,
-        request: &DecryptProviderRequestV1,
-    ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError>;
+        _request: &DecryptProviderRequestV1,
+    ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
+        Err(RuntimeProviderCallError::NotDispatched)
+    }
 
     async fn read_viewer_media_part_sealed(
         &self,
@@ -64,11 +84,6 @@ pub trait PoolSessionDecryptPort: Send + Sync {
     ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError>;
 
     async fn read_viewer_object_chunk_sealed(
-        &self,
-        request: &DecryptProviderRequestV1,
-    ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError>;
-
-    async fn cancel_prepared_recipient(
         &self,
         request: &DecryptProviderRequestV1,
     ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError>;
@@ -126,22 +141,6 @@ pub trait PoolSessionPolicyPort: Send + Sync {
 // State
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct PreparedSession {
-    pool: PoolDidV1,
-    binding: ProtectedContentBindingV1,
-    action: RightsActionV1,
-    runtime_operation_issuer: RuntimeOperationIssuerKeyV1,
-    content: PoolSessionContentRefV1,
-    prepared_handle: DecryptHandle,
-    prepare_audit: RuntimeReleaseAuditIdV1,
-    recipient_public_key: RecipientPublicKeyBytesV1,
-    recipient_identity: RecipientKeyIdentityV1,
-    /// J4-F1: staged and checked at prepare, so a server that cannot read
-    /// the item refuses before the Wallet is asked; the open serves it.
-    staged: PoolStagedContentV1,
-}
-
 struct OpenSession {
     viewer_handle: DecryptHandle,
     audit: RuntimeReleaseAuditIdV1,
@@ -152,47 +151,74 @@ struct OpenSession {
     highest_read: [Option<u32>; 2],
     /// DASH segments whose read is in flight.
     in_flight: Vec<(u8, u32)>,
+    /// Active `read()` calls that still hold staged content references.
+    active_reads: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InFlightDisposition {
+    Active,
+    Closing,
+    Abandoned,
 }
 
 enum EntryState {
-    /// The prepare port calls are in flight; the handle is known once the
-    /// decrypt provider made it.
-    Preparing {
-        prepared: Option<(DecryptHandle, RuntimeReleaseAuditIdV1)>,
+    OpeningStateless {
+        handle: DecryptHandle,
+        audit: RuntimeReleaseAuditIdV1,
+        disposition: InFlightDisposition,
     },
-    Prepared(Box<PreparedSession>),
-    /// The open port calls are in flight.
-    Opening(Box<PreparedSession>),
     Open(Box<OpenSession>),
+    /// Closed or swept while `read()` calls were in flight; the last active
+    /// `ReadGuard::drop` frees the entry and calls `discard`.
+    ClosingReads {
+        active_reads: usize,
+    },
     /// Swept; the slot is freed once its cleanup has run.
     Cleaning,
+}
+
+impl EntryState {
+    fn is_in_flight(&self) -> bool {
+        matches!(self, Self::OpeningStateless { .. })
+    }
+
+    fn is_abandoned(&self) -> bool {
+        matches!(
+            self,
+            Self::OpeningStateless {
+                disposition: InFlightDisposition::Abandoned,
+                ..
+            }
+        )
+    }
 }
 
 struct Entry {
     owner: String,
     wallet: WalletAddress,
-    /// Set from the release at open (`Opening` and `Open`).
+    /// Set from the release at open (`OpeningStateless` and `Open`).
     kid: Option<ContentAccessIdV1>,
     bounds: SessionBoundsV1,
     expires_at: u64,
-    /// A close came while a port call was in flight; that call cleans up.
-    closing: bool,
-    /// The call that owned the entry was dropped; the sweep cleans it.
-    abandoned: bool,
     state: EntryState,
+}
+
+#[derive(Clone)]
+struct StatelessOpenClaim {
+    wallet: WalletAddress,
+    endpoint_did: String,
+    expires_at: u64,
 }
 
 #[derive(Default)]
 struct State {
     entries: BTreeMap<PoolSessionIdV1, Entry>,
+    stateless_open_claims: BTreeMap<PoolSessionIdV1, StatelessOpenClaim>,
 }
 
 /// Work that runs outside the lock.
 enum Cleanup {
-    CancelPrepared {
-        handle: DecryptHandle,
-        audit: RuntimeReleaseAuditIdV1,
-    },
     CloseViewer {
         handle: DecryptHandle,
         audit: RuntimeReleaseAuditIdV1,
@@ -202,36 +228,11 @@ enum Cleanup {
 
 fn cleanup_for(session_id: PoolSessionIdV1, state: &EntryState) -> Vec<Cleanup> {
     match state {
-        // A prepare stages first (J4-F1); discarding a stage never made is
-        // quiet.
-        EntryState::Preparing {
-            prepared: Some((handle, audit)),
-        } => vec![
-            Cleanup::CancelPrepared {
+        EntryState::ClosingReads { .. } | EntryState::Cleaning => Vec::new(),
+        EntryState::OpeningStateless { handle, audit, .. } => vec![
+            Cleanup::CloseViewer {
                 handle: *handle,
                 audit: *audit,
-            },
-            Cleanup::Discard(session_id),
-        ],
-        EntryState::Preparing { prepared: None } => vec![Cleanup::Discard(session_id)],
-        EntryState::Cleaning => Vec::new(),
-        EntryState::Prepared(prepared) => vec![
-            Cleanup::CancelPrepared {
-                handle: prepared.prepared_handle,
-                audit: prepared.prepare_audit,
-            },
-            Cleanup::Discard(session_id),
-        ],
-        // An abandoned open may have opened the decrypt session under the
-        // prepared handle; both answers are idempotent.
-        EntryState::Opening(prepared) => vec![
-            Cleanup::CancelPrepared {
-                handle: prepared.prepared_handle,
-                audit: prepared.prepare_audit,
-            },
-            Cleanup::CloseViewer {
-                handle: prepared.prepared_handle,
-                audit: prepared.prepare_audit,
             },
             Cleanup::Discard(session_id),
         ],
@@ -263,36 +264,60 @@ impl Drop for ReservationGuard<'_> {
         if self.armed {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = state.entries.get_mut(&self.session_id) {
-                entry.abandoned = true;
+                if let EntryState::OpeningStateless { disposition, .. } = &mut entry.state {
+                    *disposition = InFlightDisposition::Abandoned;
+                }
             }
         }
     }
 }
 
-/// Releases a read's in-flight index and reserved bytes unless committed.
-struct ReadGuard<'a> {
+/// Releases a read's in-flight index, reserved bytes, and active read count
+/// unless committed; runs deferred `discard` when the last read on a closing
+/// session drops.
+struct ReadGuard<'a, C: PoolSessionContentPort> {
     state: &'a Mutex<State>,
+    content: &'a C,
     session_id: PoolSessionIdV1,
     in_flight: Option<(u8, u32)>,
     reserved: u64,
     armed: bool,
 }
 
-impl Drop for ReadGuard<'_> {
+impl<C: PoolSessionContentPort> Drop for ReadGuard<'_, C> {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(Entry {
-            state: EntryState::Open(open),
-            ..
-        }) = state.entries.get_mut(&self.session_id)
+        let mut discard = false;
         {
-            open.reserved_bytes = open.reserved_bytes.saturating_sub(self.reserved);
-            if let Some(key) = self.in_flight {
-                open.in_flight.retain(|item| *item != key);
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match state.entries.get_mut(&self.session_id) {
+                Some(Entry {
+                    state: EntryState::Open(open),
+                    ..
+                }) => {
+                    open.active_reads = open.active_reads.saturating_sub(1);
+                    open.reserved_bytes = open.reserved_bytes.saturating_sub(self.reserved);
+                    if let Some(key) = self.in_flight {
+                        open.in_flight.retain(|item| *item != key);
+                    }
+                }
+                Some(Entry {
+                    state: EntryState::ClosingReads { active_reads },
+                    ..
+                }) => {
+                    *active_reads = active_reads.saturating_sub(1);
+                    if *active_reads == 0 {
+                        state.entries.remove(&self.session_id);
+                        discard = true;
+                    }
+                }
+                _ => {}
             }
+        }
+        if discard {
+            self.content.discard(self.session_id);
         }
     }
 }
@@ -442,6 +467,12 @@ where
 
     // -- sweep and cleanup -------------------------------------------------
 
+    /// Cleans expired and abandoned entries, returning how many slots/reads were
+    /// transitioned for cleanup. Called by incoming ops and periodic sweep.
+    pub async fn sweep_stale(&self, now: u64) -> usize {
+        self.sweep(now).await.len()
+    }
+
     /// Cleans expired and abandoned entries. Returns the expired ones with
     /// their owners, so a call can answer `Expired` for its own session.
     async fn sweep(&self, now: u64) -> Vec<(PoolSessionIdV1, String)> {
@@ -451,18 +482,31 @@ where
             let mut expired = Vec::new();
             let mut jobs = Vec::new();
             for (session_id, entry) in state.entries.iter_mut() {
-                let in_flight = matches!(
-                    entry.state,
-                    EntryState::Preparing { .. } | EntryState::Opening(_)
-                );
+                let in_flight = entry.state.is_in_flight();
                 let is_expired = now >= entry.expires_at;
-                if matches!(entry.state, EntryState::Cleaning)
-                    || !(entry.abandoned || (is_expired && !in_flight))
+                if matches!(
+                    entry.state,
+                    EntryState::ClosingReads { .. } | EntryState::Cleaning
+                ) || !(entry.state.is_abandoned() || (is_expired && !in_flight))
                 {
                     continue;
                 }
                 if is_expired {
                     expired.push((*session_id, entry.owner.clone()));
+                }
+                if let EntryState::Open(open) = &entry.state {
+                    if open.active_reads > 0 {
+                        // Active reads still use staged content; defer `Discard`
+                        // and entry removal until the last `ReadGuard::drop`.
+                        jobs.push(Cleanup::CloseViewer {
+                            handle: open.viewer_handle,
+                            audit: open.audit,
+                        });
+                        entry.state = EntryState::ClosingReads {
+                            active_reads: open.active_reads,
+                        };
+                        continue;
+                    }
                 }
                 jobs.extend(cleanup_for(*session_id, &entry.state));
                 entry.state = EntryState::Cleaning;
@@ -470,12 +514,12 @@ where
             }
             (swept, expired, jobs)
         };
-        if !swept.is_empty() {
+        if !swept.is_empty() || !jobs.is_empty() {
             tracing::debug!(count = swept.len(), "pool sessions swept");
-            let _slots = CleaningGuard {
+            let _slots = (!swept.is_empty()).then(|| CleaningGuard {
                 state: &self.state,
                 session_ids: swept,
-            };
+            });
             self.run_cleanup(jobs).await;
         }
         expired
@@ -500,15 +544,14 @@ where
     }
 
     async fn run_cleanup(&self, jobs: Vec<Cleanup>) {
+        // Remove staged content even when a provider call is interrupted.
+        for job in &jobs {
+            if let Cleanup::Discard(session_id) = job {
+                self.content.discard(*session_id);
+            }
+        }
         for job in jobs {
             match job {
-                Cleanup::CancelPrepared { handle, audit } => {
-                    if let Ok(request) =
-                        DecryptProviderRequestV1::new_cancel_prepared_recipient(audit, handle)
-                    {
-                        let _ = self.decrypt.cancel_prepared_recipient(&request).await;
-                    }
-                }
                 Cleanup::CloseViewer { handle, audit } => {
                     if let Ok(request) =
                         DecryptProviderRequestV1::new_close_viewer_session(audit, handle)
@@ -516,34 +559,23 @@ where
                         let _ = self.decrypt.close_viewer_session(&request).await;
                     }
                 }
-                Cleanup::Discard(session_id) => self.content.discard(session_id),
+                Cleanup::Discard(_) => {}
             }
         }
     }
 
-    fn reserve_session_id(&self, state: &State) -> Option<PoolSessionIdV1> {
-        let mut ids = self
-            .session_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let generate: &mut SessionIdSource = &mut ids;
-        (0..8)
-            .map(|_| generate())
-            .find(|id| *id != [0u8; 16] && !state.entries.contains_key(id))
-    }
-
     // -- prepare -----------------------------------------------------------
 
-    pub async fn prepare(
+    fn validate_prepare(
         &self,
-        prepare: PoolSessionPrepareV1,
+        prepare: &PoolSessionPrepareV1,
         source: &PoolSessionSource,
         now: u64,
-    ) -> Result<PoolSessionPreparedV1, PoolSessionRefusal> {
+    ) -> Result<(VerifiedPoolDescriptorV1, NodePublicKey, PoolTrustModeV1), PoolSessionRefusal>
+    {
         if !self.policy.host_trusted() {
             return Err(PoolSessionRefusal::NotEligible);
         }
-        self.sweep(now).await;
         let descriptor = self
             .policy
             .descriptor(&prepare.pool)
@@ -581,415 +613,383 @@ where
         {
             return Err(PoolSessionRefusal::BindingMismatch);
         }
-        let epoch = descriptor
-            .epoch_for(prepare.binding.key_envelope())
-            .and_then(|bundle| bundle.epoch_identity().ok())
-            .ok_or(PoolSessionRefusal::BindingMismatch)?;
         if prepare.expires_at <= now {
             return Err(PoolSessionRefusal::Expired);
         }
 
-        let bounds = serve_policy.bounds;
-        let session_id = {
-            let mut state = self.lock();
-            if state.entries.len() >= self.node_budget {
-                return Err(PoolSessionRefusal::PoolBusy);
-            }
-            if state
-                .entries
-                .values()
-                .filter(|entry| entry.owner == source.endpoint_did)
-                .count()
-                >= usize::from(bounds.max_sessions_per_endpoint)
-            {
-                tracing::debug!(bound = "sessions_per_endpoint", "pool session bound");
-                return Err(PoolSessionRefusal::Bound("sessions_per_endpoint"));
-            }
-            let wallet = prepare.binding.wallet();
-            if state
-                .entries
-                .values()
-                .filter(|entry| entry.wallet == wallet)
-                .count()
-                >= usize::from(bounds.max_sessions_per_wallet)
-            {
-                tracing::debug!(bound = "sessions_per_wallet", "pool session bound");
-                return Err(PoolSessionRefusal::Bound("sessions_per_wallet"));
-            }
-            let session_id = self
-                .reserve_session_id(&state)
-                .ok_or(PoolSessionRefusal::NotReady)?;
-            state.entries.insert(
-                session_id,
-                Entry {
-                    owner: source.endpoint_did.clone(),
-                    wallet,
-                    kid: None,
-                    bounds,
-                    expires_at: prepare.expires_at,
-                    closing: false,
-                    abandoned: false,
-                    state: EntryState::Preparing { prepared: None },
-                },
-            );
-            session_id
-        };
-        let mut guard = ReservationGuard {
-            state: &self.state,
-            session_id,
-            armed: true,
-        };
-
-        let result = self
-            .prepare_in_flight(&prepare, session_id, own_node, epoch, trust_mode, now)
-            .await;
-        let (outcome, jobs) = {
-            let mut state = self.lock();
-            match result {
-                Err((refusal, mut jobs)) => {
-                    state.entries.remove(&session_id);
-                    // The stage, if the prepare got that far (J4-F1).
-                    jobs.push(Cleanup::Discard(session_id));
-                    (Err(refusal), jobs)
-                }
-                Ok((prepared, attestation)) => {
-                    let committable = state.entries.get(&session_id).is_some_and(|entry| {
-                        matches!(entry.state, EntryState::Preparing { .. })
-                            && !entry.closing
-                            && !entry.abandoned
-                    });
-                    if committable {
-                        let answer = PoolSessionPreparedV1 {
-                            session_id,
-                            recipient_public_key: prepared.recipient_public_key,
-                            attestation,
-                        };
-                        if let Some(entry) = state.entries.get_mut(&session_id) {
-                            entry.state = EntryState::Prepared(Box::new(prepared));
-                        }
-                        (Ok(answer), Vec::new())
-                    } else {
-                        // Closed or swept while in flight: this call cleans up.
-                        state.entries.remove(&session_id);
-                        (
-                            Err(PoolSessionRefusal::UnknownSession),
-                            vec![
-                                Cleanup::CancelPrepared {
-                                    handle: prepared.prepared_handle,
-                                    audit: prepared.prepare_audit,
-                                },
-                                Cleanup::Discard(session_id),
-                            ],
-                        )
-                    }
-                }
-            }
-        };
-        guard.disarm();
-        self.run_cleanup(jobs).await;
-        outcome
+        Ok((descriptor, own_node, trust_mode))
     }
 
-    /// The prepare's port calls. An error carries the cleanup it needs.
-    async fn prepare_in_flight(
+    pub async fn prepare_stateless(
         &self,
-        prepare: &PoolSessionPrepareV1,
-        session_id: PoolSessionIdV1,
-        own_node: NodePublicKey,
-        epoch: CustodyEpochIdentityV1,
-        trust_mode: PoolTrustModeV1,
+        prepare: PoolSessionPrepareV1,
+        source: &PoolSessionSource,
         now: u64,
     ) -> Result<
-        (PreparedSession, SignedPoolRecipientAttestationV2),
-        (PoolSessionRefusal, Vec<Cleanup>),
+        (
+            PoolSessionPreparedV1,
+            [u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1],
+        ),
+        PoolSessionRefusal,
     > {
-        let audit =
-            prepare_audit_id(session_id).ok_or((PoolSessionRefusal::NotReady, Vec::new()))?;
-        // J4-F1: stage before the decrypt prepare, so a server that cannot
-        // read the item answers `content_unavailable` here, before the
-        // Wallet is asked, and the reader tries the next server. The caller
-        // discards the stage on any failure.
-        let staged = self
-            .content
-            .stage(session_id, &prepare.content, &prepare.binding)
-            .await
-            .map_err(|refusal| (refusal, Vec::new()))?;
-        if !staged_matches_identity(&staged, &prepare.content.identity)
-            || viewer_content(&prepare.content.identity, &staged.open).is_none()
-        {
-            return Err((PoolSessionRefusal::ContentUnavailable, Vec::new()));
+        let (descriptor, own_node, trust_mode) = self.validate_prepare(&prepare, source, now)?;
+        let epoch = descriptor
+            .epoch_for(prepare.binding.key_envelope())
+            .filter(|bundle| {
+                bundle
+                    .signed_epoch()
+                    .statement()
+                    .nodes()
+                    .iter()
+                    .any(|node| node.node_public_key() == own_node)
+            })
+            .and_then(|bundle| bundle.epoch_identity().ok())
+            .ok_or(PoolSessionRefusal::BindingMismatch)?;
+        let session_id = (self
+            .session_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))();
+        if session_id == [0; 16] {
+            return Err(PoolSessionRefusal::NotReady);
         }
-        let request = DecryptProviderRequestV1::new_prepare_recipient_v2(
+        let audit = prepare_audit_id(session_id).ok_or(PoolSessionRefusal::NotReady)?;
+        let request = DecryptProviderRequestV1::new_prepare_stateless_recipient_v2(
             &prepare.binding,
             audit,
             prepare.action,
             prepare.runtime_operation_issuer,
             prepare.expires_at,
         )
-        .map_err(|_| (PoolSessionRefusal::BindingMismatch, Vec::new()))?;
+        .map_err(|_| PoolSessionRefusal::BindingMismatch)?;
         let response = self
             .decrypt
-            .prepare_recipient_v2(&request)
+            .prepare_stateless_recipient_v2(&request)
             .await
-            .map_err(|_| (PoolSessionRefusal::DecryptUnavailable, Vec::new()))?;
+            .map_err(|_| PoolSessionRefusal::DecryptUnavailable)?;
         if response.status() != DecryptProviderResponseStatusV1::PreparedRecipient
             || response.audit_request_id().ok() != Some(audit)
         {
-            return Err((decrypt_refusal(&response), Vec::new()));
+            return Err(decrypt_refusal(&response));
         }
         let (Ok(handle), Ok(recipient_public_key), Ok(recipient_identity)) = (
             response.prepared_recipient_handle().copied(),
             response.recipient_public_key(),
             response.recipient_identity(),
         ) else {
-            return Err((PoolSessionRefusal::DecryptUnavailable, Vec::new()));
+            return Err(PoolSessionRefusal::DecryptUnavailable);
         };
-        let cancel = || vec![Cleanup::CancelPrepared { handle, audit }];
-        // From here a dropped call leaves a handle the sweep can cancel.
-        if let Some(Entry {
-            state: EntryState::Preparing { prepared },
-            ..
-        }) = self.lock().entries.get_mut(&session_id)
-        {
-            *prepared = Some((handle, audit));
-        }
         let statement = PoolRecipientAttestationStatementV2::new(
             prepare.pool,
             epoch,
             own_node,
-            prepare.binding.clone(),
+            prepare.binding,
             prepare.action,
             recipient_public_key,
-            recipient_identity.clone(),
+            recipient_identity,
             prepare.runtime_operation_issuer,
             now,
             prepare.expires_at,
-            // #388-2: the pool's own mode; WCI evidence is empty.
             trust_mode,
             Vec::new(),
         )
-        .map_err(|_| (PoolSessionRefusal::BindingMismatch, cancel()))?;
-        let attestation = self
-            .attest
-            .attest_recipient(&statement)
-            .await
-            .map_err(|refusal| (refusal, cancel()))?;
+        .map_err(|_| PoolSessionRefusal::BindingMismatch)?;
+        let attestation = self.attest.attest_recipient(&statement).await?;
         Ok((
-            PreparedSession {
-                pool: prepare.pool,
-                binding: prepare.binding.clone(),
-                action: prepare.action,
-                runtime_operation_issuer: prepare.runtime_operation_issuer,
-                content: prepare.content.clone(),
-                prepared_handle: handle,
-                prepare_audit: audit,
+            PoolSessionPreparedV1 {
+                session_id,
                 recipient_public_key,
-                recipient_identity,
-                staged,
+                attestation,
             },
-            attestation,
+            handle,
         ))
     }
 
     // -- open --------------------------------------------------------------
 
-    pub async fn open(
+    /// Open using the claims recovered from the authenticated continuation.
+    /// The gateway authenticates the continuation against this source.
+    pub async fn open_stateless(
         &self,
         open: PoolSessionOpenV1,
         source: &PoolSessionSource,
         now: u64,
+        prepare: PoolSessionPrepareV1,
+        recipient_handle: [u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1],
+        recipient_public_key: RecipientPublicKeyBytesV1,
     ) -> Result<PoolSessionOpenedV1, PoolSessionRefusal> {
-        if !self.policy.host_trusted() {
-            return Err(PoolSessionRefusal::NotEligible);
-        }
-        let session_id = open.session_id;
-        self.sweep_for(session_id, source, now).await?;
-        // 1. No lock: the release under its declared issuer (the descriptor
-        // by the release rule), and the delivery key the wallet signed (F3).
+        let (descriptor, own_node, _) = self.validate_prepare(&prepare, source, now)?;
         let operation = open
             .operation
             .verify(RuntimeIssuerPolicyV1::Declared, now)
             .map_err(|_| PoolSessionRefusal::BindingMismatch)?;
-        if open.delivery_public_key.identity() != operation.delivery_key() {
+        if operation.binding() != &prepare.binding
+            || operation.action() != prepare.action
+            || operation.runtime_operation_issuer() != prepare.runtime_operation_issuer
+            || operation.pool() != &prepare.pool
+            || operation.descriptor_sequence() < descriptor.sequence()
+            || descriptor.epoch_for(prepare.binding.key_envelope())
+                != Some(operation.epoch_bundle())
+            || open.delivery_public_key.identity() != operation.delivery_key()
+            || !operation.recipients().iter().any(|recipient| {
+                recipient.public_key() == recipient_public_key
+                    && recipient.attestation().server_node_public_key() == own_node
+                    && recipient.attestation().expires_at() <= prepare.expires_at
+            })
+            || open.contributions.len()
+                != usize::from(operation.binding().key_envelope().threshold().required())
+            || open.terminal_receipt.statement().outcome() != KeyReleaseOutcomeV1::Released
+        {
             return Err(PoolSessionRefusal::BindingMismatch);
         }
-        let kid = operation.statement().policy_body().content_access_id();
+        let recipient = recipient_public_key
+            .key_identity(CUSTODY_X_WING_AES256GCM_SUITE_ID_V1)
+            .map_err(|_| PoolSessionRefusal::BindingMismatch)?;
+        let node_set = operation
+            .epoch_bundle()
+            .signed_epoch()
+            .statement()
+            .node_set()
+            .map_err(|_| PoolSessionRefusal::BindingMismatch)?;
+        let contributions = open
+            .contributions
+            .iter()
+            .map(|contribution| {
+                operation.verify_node_contribution(contribution, &node_set, &recipient, now)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| PoolSessionRefusal::BindingMismatch)?;
+        let terminal_issuer =
+            TerminalReceiptIssuerKey::new(*operation.runtime_operation_issuer().as_bytes())
+                .map_err(|_| PoolSessionRefusal::BindingMismatch)?;
+        operation
+            .verify_terminal_receipt(&open.terminal_receipt, &contributions, terminal_issuer, now)
+            .map_err(|_| PoolSessionRefusal::BindingMismatch)?;
 
-        // 2. Lock: this source's prepared, unexpired entry, and the release it
-        // was prepared for; reserve the wallet+KID count and move to Opening.
-        let prepared = {
-            let mut state = self.lock();
-            let entry = state
-                .entries
-                .get(&session_id)
-                .filter(|entry| entry.owner == source.endpoint_did)
-                .ok_or(PoolSessionRefusal::UnknownSession)?;
-            let EntryState::Prepared(prepared) = &entry.state else {
-                return Err(PoolSessionRefusal::UnknownSession);
-            };
-            if now >= entry.expires_at {
-                return Err(PoolSessionRefusal::Expired);
-            }
-            if operation.binding() != &prepared.binding
-                || operation.action() != prepared.action
-                || operation.runtime_operation_issuer() != prepared.runtime_operation_issuer
-                || operation.pool() != &prepared.pool
-                || !operation
-                    .recipients()
-                    .iter()
-                    .any(|recipient| recipient.public_key() == prepared.recipient_public_key)
-            {
-                return Err(PoolSessionRefusal::BindingMismatch);
-            }
-            let wallet = entry.wallet;
-            let bound = usize::from(entry.bounds.max_sessions_per_wallet_kid);
-            let prepared = prepared.clone();
-            let open_for_wallet_kid = state
-                .entries
-                .values()
-                .filter(|other| {
-                    other.wallet == wallet
-                        && other.kid == Some(kid)
-                        && matches!(other.state, EntryState::Opening(_) | EntryState::Open(_))
-                })
-                .count();
-            if open_for_wallet_kid >= bound {
-                tracing::debug!(bound = "sessions_per_wallet_kid", "pool session bound");
-                return Err(PoolSessionRefusal::Bound("sessions_per_wallet_kid"));
-            }
-            let entry = state
-                .entries
-                .get_mut(&session_id)
-                .ok_or(PoolSessionRefusal::UnknownSession)?;
-            entry.kid = Some(kid);
-            entry.state = EntryState::Opening(prepared.clone());
-            prepared
-        };
+        let session_id = open.session_id;
+        let kid = operation.statement().policy_body().content_access_id();
+        let audit = operation.statement().audit_request_id();
+        self.sweep_for(session_id, source, now).await?;
+        self.reserve_stateless_open(
+            session_id,
+            Entry {
+                owner: source.endpoint_did.clone(),
+                wallet: operation.binding().wallet(),
+                kid: Some(kid),
+                bounds: descriptor.serve_policy().bounds,
+                expires_at: operation.session_expires_at(),
+                state: EntryState::OpeningStateless {
+                    handle: recipient_handle,
+                    audit,
+                    disposition: InFlightDisposition::Active,
+                },
+            },
+            prepare.expires_at,
+            now,
+        )?;
         let mut guard = ReservationGuard {
             state: &self.state,
             session_id,
             armed: true,
         };
-
-        // 3. The decrypt open over the content staged at prepare.
-        let result = self.open_in_flight(&open, &prepared).await;
+        let result = self
+            .open_stateless_in_flight(&open, &prepare, recipient_handle, audit)
+            .await;
         let (outcome, jobs) = {
             let mut state = self.lock();
-            let opening = state.entries.get(&session_id).map(|entry| {
-                (
-                    matches!(entry.state, EntryState::Opening(_)),
-                    entry.closing,
-                    entry.abandoned,
-                )
+            let opening_disposition = state.entries.get(&session_id).and_then(|entry| match &entry
+                .state
+            {
+                EntryState::OpeningStateless { disposition, .. } => Some(*disposition),
+                _ => None,
             });
-            match (result, opening) {
-                // 4. Commit, if nobody closed or swept the entry meanwhile.
-                (Ok(viewer_handle), Some((true, false, false))) => {
-                    // The open needed a fresh release; the open session
-                    // keeps its key to the rights expiry, capped by the
-                    // attestations (user 2026-11-13 04:45).
+            match (result, opening_disposition) {
+                (Ok(staged), Some(InFlightDisposition::Active)) => {
                     let expires_at = operation.session_expires_at();
                     if let Some(entry) = state.entries.get_mut(&session_id) {
                         entry.expires_at = expires_at;
                         entry.state = EntryState::Open(Box::new(OpenSession {
-                            viewer_handle,
-                            audit: operation.statement().audit_request_id(),
-                            staged: prepared.staged.clone(),
+                            viewer_handle: recipient_handle,
+                            audit,
+                            staged,
                             served_bytes: 0,
                             reserved_bytes: 0,
-                            highest_read: [None, None],
+                            highest_read: [None; 2],
                             in_flight: Vec::new(),
+                            active_reads: 0,
                         }));
                     }
                     (Ok(PoolSessionOpenedV1 { expires_at }), Vec::new())
                 }
-                // A late result: this call closes what it opened.
-                (Ok(viewer_handle), _) => {
-                    state.entries.remove(&session_id);
+                (other, _) => {
+                    let jobs = state
+                        .entries
+                        .get_mut(&session_id)
+                        .map_or_else(Vec::new, |entry| {
+                            let jobs = cleanup_for(session_id, &entry.state);
+                            entry.state = EntryState::Cleaning;
+                            jobs
+                        });
                     (
-                        Err(PoolSessionRefusal::UnknownSession),
-                        vec![
-                            Cleanup::CloseViewer {
-                                handle: viewer_handle,
-                                audit: operation.statement().audit_request_id(),
-                            },
-                            Cleanup::Discard(session_id),
-                        ],
-                    )
-                }
-                // Roll back to Prepared, which keeps its stage; the decrypt
-                // refusal consumed nothing.
-                (Err(refusal), Some((true, false, _))) => {
-                    if let Some(entry) = state.entries.get_mut(&session_id) {
-                        entry.kid = None;
-                        entry.abandoned = false;
-                        entry.state = EntryState::Prepared(prepared.clone());
-                    }
-                    (Err(refusal), Vec::new())
-                }
-                // Closed or swept meanwhile: this call releases the recipient.
-                (Err(refusal), _) => {
-                    state.entries.remove(&session_id);
-                    (
-                        Err(refusal),
-                        vec![
-                            Cleanup::CancelPrepared {
-                                handle: prepared.prepared_handle,
-                                audit: prepared.prepare_audit,
-                            },
-                            Cleanup::Discard(session_id),
-                        ],
+                        Err(other.err().unwrap_or(PoolSessionRefusal::UnknownSession)),
+                        jobs,
                     )
                 }
             }
         };
         guard.disarm();
-        self.run_cleanup(jobs).await;
+        if !jobs.is_empty() {
+            let _slot = CleaningGuard {
+                state: &self.state,
+                session_ids: vec![session_id],
+            };
+            self.run_cleanup(jobs).await;
+        }
         outcome
     }
 
-    async fn open_in_flight(
+    fn reserve_stateless_open(
+        &self,
+        session_id: PoolSessionIdV1,
+        admitted: Entry,
+        continuation_expires_at: u64,
+        now: u64,
+    ) -> Result<(), PoolSessionRefusal> {
+        let mut state = self.lock();
+        state
+            .stateless_open_claims
+            .retain(|_, claim| claim.expires_at > now);
+        if state.entries.contains_key(&session_id)
+            || state.stateless_open_claims.contains_key(&session_id)
+        {
+            return Err(PoolSessionRefusal::UnknownSession);
+        }
+        if state.entries.len() >= self.node_budget
+            || state.stateless_open_claims.len() >= MAX_STATELESS_OPEN_CLAIMS
+        {
+            return Err(PoolSessionRefusal::PoolBusy);
+        }
+        let recent_wallet_claims = state
+            .stateless_open_claims
+            .values()
+            .filter(|claim| claim.wallet == admitted.wallet)
+            .count();
+        if recent_wallet_claims >= MAX_STATELESS_OPEN_CLAIMS_PER_WALLET {
+            tracing::debug!(bound = "recent_opens_per_wallet", "pool session bound");
+            return Err(PoolSessionRefusal::Bound("recent_opens_per_wallet"));
+        }
+        let recent_endpoint_claims = state
+            .stateless_open_claims
+            .values()
+            .filter(|claim| claim.endpoint_did == admitted.owner)
+            .count();
+        if recent_endpoint_claims >= MAX_STATELESS_OPEN_CLAIMS_PER_ENDPOINT {
+            tracing::debug!(bound = "recent_opens_per_endpoint", "pool session bound");
+            return Err(PoolSessionRefusal::Bound("recent_opens_per_endpoint"));
+        }
+        let mut endpoint_count = 0;
+        let mut wallet_count = 0;
+        let mut wallet_kid_count = 0;
+        for entry in state.entries.values() {
+            endpoint_count += usize::from(entry.owner == admitted.owner);
+            if entry.wallet == admitted.wallet {
+                wallet_count += 1;
+                wallet_kid_count += usize::from(entry.kid == admitted.kid);
+            }
+        }
+        let bounds = admitted.bounds;
+        for (count, limit, name) in [
+            (
+                endpoint_count,
+                bounds.max_sessions_per_endpoint,
+                "sessions_per_endpoint",
+            ),
+            (
+                wallet_count,
+                bounds.max_sessions_per_wallet,
+                "sessions_per_wallet",
+            ),
+            (
+                wallet_kid_count,
+                bounds.max_sessions_per_wallet_kid,
+                "sessions_per_wallet_kid",
+            ),
+        ] {
+            if count >= usize::from(limit) {
+                return Err(PoolSessionRefusal::Bound(name));
+            }
+        }
+        let claim_expires_at = continuation_expires_at
+            .min(now.saturating_add(MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS));
+        let claim = StatelessOpenClaim {
+            wallet: admitted.wallet,
+            endpoint_did: admitted.owner.clone(),
+            expires_at: claim_expires_at,
+        };
+        state.stateless_open_claims.insert(session_id, claim);
+        state.entries.insert(session_id, admitted);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_stateless_open_claims_for_test(&self, count: usize, expires_at: u64) {
+        let mut state = self.lock();
+        for idx in 0..count {
+            let mut session_id = [0u8; 16];
+            session_id[..8].copy_from_slice(&(idx as u64 + 1).to_be_bytes());
+            session_id[15] = 0xfe;
+            let mut wallet_bytes = [0u8; 20];
+            wallet_bytes[..8].copy_from_slice(&(idx as u64 + 1).to_be_bytes());
+            state.stateless_open_claims.insert(
+                session_id,
+                StatelessOpenClaim {
+                    wallet: WalletAddress::new(wallet_bytes),
+                    endpoint_did: format!("did:key:seeded-endpoint-{idx}"),
+                    expires_at,
+                },
+            );
+        }
+    }
+
+    async fn open_stateless_in_flight(
         &self,
         open: &PoolSessionOpenV1,
-        prepared: &PreparedSession,
-    ) -> Result<DecryptHandle, PoolSessionRefusal> {
-        let content = viewer_content(&prepared.content.identity, &prepared.staged.open)
+        prepare: &PoolSessionPrepareV1,
+        handle: DecryptHandle,
+        audit: RuntimeReleaseAuditIdV1,
+    ) -> Result<PoolStagedContentV1, PoolSessionRefusal> {
+        let staged = self
+            .content
+            .stage(open.session_id, &prepare.content, &prepare.binding)
+            .await?;
+        let content = viewer_content(&prepare.content.identity, &staged.open)
             .ok_or(PoolSessionRefusal::ContentUnavailable)?;
-        // This server's contributions: the ones sealed to its recipient.
-        let contributions = open
-            .contributions
-            .iter()
-            .filter(|contribution| {
-                contribution
-                    .statement()
-                    .recipient_sealed_contribution()
-                    .recipient()
-                    == &prepared.recipient_identity
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let request = DecryptProviderRequestV1::new_open_pool_viewer_session(
-            prepared.prepared_handle,
+        if !staged_matches_identity(&staged, &prepare.content.identity) {
+            return Err(PoolSessionRefusal::ContentUnavailable);
+        }
+        let request = DecryptProviderRequestV1::new_open_stateless_pool_viewer_session(
+            handle,
             &open.operation,
             &open.delivery_public_key,
-            prepared.content.content_key_commitment,
+            prepare.content.content_key_commitment,
             content,
-            &contributions,
+            &open.contributions,
             &open.terminal_receipt,
         )
         .map_err(|_| PoolSessionRefusal::BindingMismatch)?;
         let response = self
             .decrypt
-            .open_viewer_session_v2(&request)
+            .open_stateless_viewer_session_v2(&request)
             .await
             .map_err(|_| PoolSessionRefusal::DecryptUnavailable)?;
         if response.status() != DecryptProviderResponseStatusV1::ViewerSessionOpened {
             return Err(decrypt_refusal(&response));
         }
-        let viewer_handle = *response
-            .viewer_session_handle()
-            .map_err(|_| PoolSessionRefusal::DecryptUnavailable)?;
-        Ok(viewer_handle)
+        if response.audit_request_id().ok() != Some(audit)
+            || response.viewer_session_handle().ok() != Some(&handle)
+        {
+            return Err(PoolSessionRefusal::BindingMismatch);
+        }
+        Ok(staged)
     }
 
     // -- read --------------------------------------------------------------
@@ -1048,10 +1048,12 @@ where
                 }
                 open.in_flight.push((rendition, index));
             }
+            open.active_reads = open.active_reads.saturating_add(1);
             (open.staged.clone(), open.viewer_handle, open.audit)
         };
         let mut guard = ReadGuard {
             state: &self.state,
+            content: &self.content,
             session_id,
             in_flight: dash_segment,
             reserved: 0,
@@ -1107,6 +1109,7 @@ where
         else {
             return Err(PoolSessionRefusal::UnknownSession);
         };
+        open.active_reads = open.active_reads.saturating_sub(1);
         open.reserved_bytes = open.reserved_bytes.saturating_sub(bytes);
         open.served_bytes += bytes;
         if let Some((rendition, index)) = dash_segment {
@@ -1132,17 +1135,39 @@ where
                 .get_mut(&session_id)
                 .filter(|entry| entry.owner == source.endpoint_did)
                 .ok_or(PoolSessionRefusal::UnknownSession)?;
-            match &entry.state {
-                // The call in flight finishes the cleanup.
-                EntryState::Preparing { .. } | EntryState::Opening(_) => {
-                    entry.closing = true;
-                    Vec::new()
-                }
-                EntryState::Cleaning => return Err(PoolSessionRefusal::UnknownSession),
-                EntryState::Prepared(_) | EntryState::Open(_) => {
+            match &mut entry.state {
+                // An abandoned in-flight call will never wake up, so clean it now.
+                EntryState::OpeningStateless {
+                    disposition: InFlightDisposition::Abandoned,
+                    ..
+                } => {
                     let jobs = cleanup_for(session_id, &entry.state);
                     state.entries.remove(&session_id);
                     jobs
+                }
+                // The live call in flight finishes the cleanup.
+                EntryState::OpeningStateless { disposition, .. } => {
+                    *disposition = InFlightDisposition::Closing;
+                    Vec::new()
+                }
+                EntryState::ClosingReads { .. } | EntryState::Cleaning => {
+                    return Err(PoolSessionRefusal::UnknownSession);
+                }
+                EntryState::Open(open) => {
+                    if open.active_reads > 0 {
+                        let jobs = vec![Cleanup::CloseViewer {
+                            handle: open.viewer_handle,
+                            audit: open.audit,
+                        }];
+                        entry.state = EntryState::ClosingReads {
+                            active_reads: open.active_reads,
+                        };
+                        jobs
+                    } else {
+                        let jobs = cleanup_for(session_id, &entry.state);
+                        state.entries.remove(&session_id);
+                        jobs
+                    }
                 }
             }
         };

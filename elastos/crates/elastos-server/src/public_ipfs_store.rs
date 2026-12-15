@@ -199,24 +199,126 @@ pub(crate) enum StoreLiveness {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PublicStoreStatus {
-    pub liveness: StoreLiveness,
-    pub ready: bool,
-    pub peers: u32,
+/// Typed status of the public IPFS store. Only [`PublicStoreStatus::Running`]
+/// carries `ready`, so `Unknown + ready: true` is unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PublicStoreStatus {
+    Running {
+        ready: bool,
+        peers: u32,
+        swarm_port: Option<u16>,
+        preferred_swarm_port: Option<u16>,
+        preferred_port_busy: bool,
+        detail: Option<String>,
+    },
+    Down {
+        swarm_port: Option<u16>,
+        preferred_swarm_port: Option<u16>,
+        preferred_port_busy: bool,
+        detail: Option<String>,
+    },
+    Unknown {
+        peers: u32,
+        swarm_port: Option<u16>,
+        preferred_swarm_port: Option<u16>,
+        preferred_port_busy: bool,
+        detail: Option<String>,
+    },
 }
 
 impl PublicStoreStatus {
-    const UNKNOWN: Self = Self {
-        liveness: StoreLiveness::Unknown,
-        ready: false,
+    pub(crate) const UNKNOWN: Self = Self::Unknown {
         peers: 0,
+        swarm_port: None,
+        preferred_swarm_port: None,
+        preferred_port_busy: false,
+        detail: None,
     };
-    const DOWN: Self = Self {
-        liveness: StoreLiveness::Down,
-        ready: false,
-        peers: 0,
+    pub(crate) const DOWN: Self = Self::Down {
+        swarm_port: None,
+        preferred_swarm_port: None,
+        preferred_port_busy: false,
+        detail: None,
     };
+
+    pub(crate) fn liveness(&self) -> StoreLiveness {
+        match self {
+            Self::Running { .. } => StoreLiveness::Running,
+            Self::Down { .. } => StoreLiveness::Down,
+            Self::Unknown { .. } => StoreLiveness::Unknown,
+        }
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(self, Self::Running { ready: true, .. })
+    }
+
+    pub(crate) fn peers(&self) -> u32 {
+        match self {
+            Self::Running { peers, .. } | Self::Unknown { peers, .. } => *peers,
+            Self::Down { .. } => 0,
+        }
+    }
+
+    pub(crate) fn swarm_port(&self) -> Option<u16> {
+        match self {
+            Self::Running { swarm_port, .. }
+            | Self::Down { swarm_port, .. }
+            | Self::Unknown { swarm_port, .. } => *swarm_port,
+        }
+    }
+
+    pub(crate) fn preferred_swarm_port(&self) -> Option<u16> {
+        match self {
+            Self::Running {
+                preferred_swarm_port,
+                ..
+            }
+            | Self::Down {
+                preferred_swarm_port,
+                ..
+            }
+            | Self::Unknown {
+                preferred_swarm_port,
+                ..
+            } => *preferred_swarm_port,
+        }
+    }
+
+    pub(crate) fn preferred_port_busy(&self) -> bool {
+        match self {
+            Self::Running {
+                preferred_port_busy,
+                ..
+            }
+            | Self::Down {
+                preferred_port_busy,
+                ..
+            }
+            | Self::Unknown {
+                preferred_port_busy,
+                ..
+            } => *preferred_port_busy,
+        }
+    }
+
+    pub(crate) fn detail(&self) -> Option<String> {
+        match self {
+            Self::Running { detail, .. }
+            | Self::Down { detail, .. }
+            | Self::Unknown { detail, .. } => detail.clone(),
+        }
+    }
+
+    fn to_unknown(&self) -> Self {
+        Self::Unknown {
+            peers: self.peers(),
+            swarm_port: self.swarm_port(),
+            preferred_swarm_port: self.preferred_swarm_port(),
+            preferred_port_busy: self.preferred_port_busy(),
+            detail: self.detail(),
+        }
+    }
 }
 
 /// The single status slot of one registry: at most one status read is ever
@@ -226,6 +328,7 @@ struct StatusSlot {
     registry: Weak<ProviderRegistry>,
     permit: Arc<Semaphore>,
     last: StdMutex<Option<PublicStoreStatus>>,
+    start_error: StdMutex<Option<String>>,
 }
 
 impl StatusSlot {
@@ -234,12 +337,8 @@ impl StatusSlot {
         self.last
             .lock()
             .ok()
-            .and_then(|last| *last)
-            .map(|last| PublicStoreStatus {
-                liveness: StoreLiveness::Unknown,
-                ..last
-            })
-            .unwrap_or(PublicStoreStatus::UNKNOWN)
+            .and_then(|last| last.as_ref().map(PublicStoreStatus::to_unknown))
+            .unwrap_or_else(|| PublicStoreStatus::UNKNOWN.clone())
     }
 
     fn remember(&self, status: PublicStoreStatus) {
@@ -247,50 +346,112 @@ impl StatusSlot {
             *last = Some(status);
         }
     }
+
+    fn record_start_error(&self, error: Option<String>) {
+        if let Ok(mut guard) = self.start_error.lock() {
+            *guard = error;
+        }
+    }
+
+    fn last_start_error(&self) -> Option<String> {
+        self.start_error.lock().ok().and_then(|guard| guard.clone())
+    }
 }
 
 fn status_slot(registry: &Arc<ProviderRegistry>) -> Arc<StatusSlot> {
+    let ptr = Arc::as_ptr(registry) as usize;
     static SLOTS: OnceLock<StdMutex<HashMap<usize, Arc<StatusSlot>>>> = OnceLock::new();
     let mut slots = SLOTS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // A registry that is gone frees its slot; a new one at its address gets
-    // a fresh slot.
     slots.retain(|_, slot| slot.registry.strong_count() > 0);
+    if let Some(existing) = slots.get(&ptr) {
+        return existing.clone();
+    }
     slots
-        .entry(Arc::as_ptr(registry) as usize)
+        .entry(ptr)
         .or_insert_with(|| {
             Arc::new(StatusSlot {
                 registry: Arc::downgrade(registry),
                 permit: Arc::new(Semaphore::new(1)),
                 last: StdMutex::new(None),
+                start_error: StdMutex::new(None),
             })
         })
         .clone()
 }
 
+fn record_start_outcome(
+    registry: &Arc<ProviderRegistry>,
+    result: &Result<(), PublicMetadataError>,
+) {
+    let error = result.as_ref().err().map(|e| e.detail().to_string());
+    status_slot(registry).record_start_error(error);
+}
+
+struct LiveStatusDetails {
+    liveness: StoreLiveness,
+    swarm_port: Option<u16>,
+    preferred_swarm_port: Option<u16>,
+    preferred_port_busy: bool,
+    detail: Option<String>,
+}
+
 /// Running: the provider answers Status with its owned Kubo ready. Down: no
 /// Ready registration, or a provider whose Kubo is not running.
-async fn read_liveness(registry: &ProviderRegistry) -> StoreLiveness {
+async fn read_liveness(registry: &ProviderRegistry) -> LiveStatusDetails {
     if !registry
         .has_ready_runtime_provider_target(PUBLIC_IPFS_TARGET)
         .await
     {
-        return StoreLiveness::Down;
+        return LiveStatusDetails {
+            liveness: StoreLiveness::Down,
+            swarm_port: None,
+            preferred_swarm_port: None,
+            preferred_port_busy: false,
+            detail: None,
+        };
     }
     match registry.send_public_ipfs(PublicIpfsOp::Status).await {
-        Ok(answer)
-            if answer["status"] == "ok"
-                && answer["data"]["state"] == "ready"
-                && answer["data"]["api_endpoint"].is_string() =>
-        {
-            StoreLiveness::Running
+        Ok(answer) => {
+            let data = &answer["data"];
+            let running = answer["status"] == "ok"
+                && data["state"] == "ready"
+                && data["api_endpoint"].is_string();
+            let swarm_port = data["swarm_port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok());
+            let preferred_swarm_port = data["preferred_swarm_port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok());
+            let preferred_port_busy = data["preferred_port_busy"].as_bool().unwrap_or(false);
+            let last_error = data["last_error"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            LiveStatusDetails {
+                liveness: if running {
+                    StoreLiveness::Running
+                } else {
+                    StoreLiveness::Down
+                },
+                swarm_port,
+                preferred_swarm_port,
+                preferred_port_busy,
+                detail: last_error,
+            }
         }
-        Ok(_) => StoreLiveness::Down,
         Err(error) => {
             tracing::debug!(%error, "public IPFS status read failed");
-            StoreLiveness::Down
+            LiveStatusDetails {
+                liveness: StoreLiveness::Down,
+                swarm_port: None,
+                preferred_swarm_port: None,
+                preferred_port_busy: false,
+                detail: Some(error.to_string()),
+            }
         }
     }
 }
@@ -328,9 +489,9 @@ pub(crate) struct PublicIpfsStore;
 impl PublicIpfsStore {
     /// Ready registration: EnsureStarted only. Settling: the Stop table's
     /// unregister retry, and `not_ready` while it stays Settling. Absent: the
-    /// cleanup rule, then a new provider registered and EnsureStarted.
+    /// cleanup rule, launch, EnsureStarted, then register Ready (or rollback).
     pub(crate) async fn start(
-        registry: &ProviderRegistry,
+        registry: &Arc<ProviderRegistry>,
         data_dir: &Path,
         _guard: &PublicStateGuard,
     ) -> Result<(), PublicMetadataError> {
@@ -352,24 +513,54 @@ impl PublicIpfsStore {
                 Err(error) if provider::is_bridge_transport_failure(&error) => {
                     tracing::warn!(%error, "public IPFS provider is gone; restarting it");
                 }
-                answer => return ensure_started_answer(answer),
+                answer => {
+                    let result = ensure_started_answer(answer);
+                    record_start_outcome(registry, &result);
+                    return result;
+                }
             }
         }
         // Settling is never a new-start opportunity; an absent entry passes.
         if let Err(reason) = settle_registration(registry).await {
-            return Err(PublicMetadataError::not_ready(format!(
+            let err = PublicMetadataError::not_ready(format!(
                 "the previous public IPFS store is still stopping: {reason}"
-            )));
+            ));
+            record_start_outcome(registry, &Err(err.clone()));
+            return Err(err);
         }
         let signal = kubo_signal(data_dir);
         clear_public_kubo(data_dir, &*signal)
             .await
-            .map_err(PublicMetadataError::not_ready)?;
-        let settings = public_ipfs_settings(data_dir)
-            .map_err(|error| PublicMetadataError::not_ready(format!("{error:#}")))?;
+            .map_err(|reason| {
+                let err = PublicMetadataError::not_ready(reason);
+                record_start_outcome(registry, &Err(err.clone()));
+                err
+            })?;
+        let settings = public_ipfs_settings(data_dir).map_err(|error| {
+            let err = PublicMetadataError::not_ready(format!("{error:#}"));
+            record_start_outcome(registry, &Err(err.clone()));
+            err
+        })?;
         let provider = launch_public_provider(data_dir, &settings)
             .await
-            .map_err(PublicMetadataError::not_ready)?;
+            .map_err(|reason| {
+                let err = PublicMetadataError::not_ready(reason);
+                record_start_outcome(registry, &Err(err.clone()));
+                err
+            })?;
+        // EnsureStarted completes on the launched provider BEFORE registering Ready
+        // in ProviderRegistry; failures shut down and clean up instead of exposing
+        // a non-ready registration.
+        if let Err(err) = ensure_started_provider(&provider).await {
+            if let Err(shutdown) = provider.shutdown().await {
+                tracing::warn!(%shutdown, "unready public IPFS provider did not stop");
+            }
+            if let Err(cleanup) = clear_public_kubo(data_dir, &*signal).await {
+                tracing::warn!(%cleanup, "unready public Kubo cleanup did not settle");
+            }
+            record_start_outcome(registry, &Err(err.clone()));
+            return Err(err);
+        }
         if let Err(error) = registry
             .register_runtime_provider_target(PUBLIC_IPFS_TARGET, provider.clone())
             .await
@@ -377,9 +568,12 @@ impl PublicIpfsStore {
             if let Err(shutdown) = provider.shutdown().await {
                 tracing::warn!(%shutdown, "unregistered public IPFS provider did not stop");
             }
-            return Err(PublicMetadataError::not_ready(format!(
+            let _ = clear_public_kubo(data_dir, &*signal).await;
+            let err = PublicMetadataError::not_ready(format!(
                 "the public IPFS store could not be registered: {error}"
-            )));
+            ));
+            record_start_outcome(registry, &Err(err.clone()));
+            return Err(err);
         }
         tracing::info!(
             swarm_port = settings.swarm_port,
@@ -387,7 +581,8 @@ impl PublicIpfsStore {
             bootstrap = settings.bootstrap.len(),
             "public IPFS store provider registered"
         );
-        ensure_started(registry).await
+        record_start_outcome(registry, &Ok(()));
+        Ok(())
     }
 
     /// The Stop transition table: unregister (retried at most twice), then
@@ -415,7 +610,7 @@ impl PublicIpfsStore {
             .last
             .lock()
             .ok()
-            .and_then(|last| *last)
+            .and_then(|last| last.clone())
     }
 
     /// Read-only and without the guard, through the registry's single status
@@ -430,38 +625,54 @@ impl PublicIpfsStore {
         let reader = registry.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let liveness = read_liveness(&reader).await;
-            let running = liveness == StoreLiveness::Running;
-            let _ = liveness_tx.send(liveness);
+            let live = read_liveness(&reader).await;
+            let running = live.liveness == StoreLiveness::Running;
+            let _ = liveness_tx.send(live);
             if running {
                 let _ = peers_tx.send(read_peers(&reader).await);
             }
         });
         let deadline = tokio::time::Instant::now() + STATUS_TIMEOUT;
         let status = match tokio::time::timeout_at(deadline, liveness_rx).await {
-            Ok(Ok(StoreLiveness::Running)) => {
+            Ok(Ok(live)) if live.liveness == StoreLiveness::Running => {
                 match tokio::time::timeout_at(deadline, peers_rx).await {
-                    Ok(Ok(Some(peers))) => PublicStoreStatus {
-                        liveness: StoreLiveness::Running,
+                    Ok(Ok(Some(peers))) => PublicStoreStatus::Running {
                         ready: peers >= 1,
                         peers,
+                        swarm_port: live.swarm_port,
+                        preferred_swarm_port: live.preferred_swarm_port,
+                        preferred_port_busy: live.preferred_port_busy,
+                        detail: (peers == 0).then(|| {
+                            "Waiting for at least 1 connected IPFS peer before publishing metadata."
+                                .to_string()
+                        }),
                     },
-                    _ => PublicStoreStatus {
-                        liveness: StoreLiveness::Running,
+                    _ => PublicStoreStatus::Running {
                         ready: false,
                         peers: 0,
+                        swarm_port: live.swarm_port,
+                        preferred_swarm_port: live.preferred_swarm_port,
+                        preferred_port_busy: live.preferred_port_busy,
+                        detail: Some(
+                            "Could not read connected peers from public IPFS.".to_string(),
+                        ),
                     },
                 }
             }
-            Ok(Ok(StoreLiveness::Down)) => PublicStoreStatus::DOWN,
-            Ok(Ok(StoreLiveness::Unknown)) | Ok(Err(_)) => PublicStoreStatus::UNKNOWN,
+            Ok(Ok(live)) if live.liveness == StoreLiveness::Down => PublicStoreStatus::Down {
+                swarm_port: live.swarm_port,
+                preferred_swarm_port: live.preferred_swarm_port,
+                preferred_port_busy: live.preferred_port_busy,
+                detail: live.detail.or_else(|| slot.last_start_error()),
+            },
+            Ok(Ok(_)) | Ok(Err(_)) => PublicStoreStatus::UNKNOWN.clone(),
             Err(_) => {
                 tracing::debug!("public IPFS status read is still pending");
                 return slot.busy();
             }
         };
-        if status.liveness != StoreLiveness::Unknown {
-            slot.remember(status);
+        if status.liveness() != StoreLiveness::Unknown {
+            slot.remember(status.clone());
         }
         status
     }
@@ -518,8 +729,12 @@ impl PublicIpfsStore {
     }
 }
 
-async fn ensure_started(registry: &ProviderRegistry) -> Result<(), PublicMetadataError> {
-    ensure_started_answer(registry.send_public_ipfs(PublicIpfsOp::EnsureStarted).await)
+async fn ensure_started_provider(provider: &Arc<dyn Provider>) -> Result<(), PublicMetadataError> {
+    ensure_started_answer(
+        provider
+            .send_raw(&serde_json::json!({ "op": "ensure_started" }))
+            .await,
+    )
 }
 
 fn ensure_started_answer(
@@ -726,7 +941,9 @@ impl PublicIpfsSupervisor {
         if let Err(error) = self.task.await {
             tracing::warn!(%error, "public IPFS supervisor ended abnormally");
         }
-        if !store_may_run(registry, data_dir).await {
+        if !store_may_run(registry, data_dir).await
+            && !public_state_exists(registry, data_dir).await
+        {
             return;
         }
         let guard = match consent::acquire_public_state_lock(data_dir, WITHDRAWAL_LOCK_BUDGET).await
@@ -740,6 +957,9 @@ impl PublicIpfsSupervisor {
                 return;
             }
         };
+        if !public_state_exists(registry, data_dir).await {
+            return;
+        }
         match PublicIpfsStore::stop(registry, data_dir, &guard).await {
             StopOutcome::Stopped => tracing::info!("public IPFS store stopped at shutdown"),
             StopOutcome::Pending(reason) => {
@@ -755,7 +975,7 @@ async fn store_may_run(registry: &ProviderRegistry, data_dir: &Path) -> bool {
     !matches!(consent::read_consent(data_dir), Ok(None))
         || !matches!(consent::read_withdrawal_marker(data_dir), Ok(None))
         || registry
-            .has_ready_runtime_provider_target(PUBLIC_IPFS_TARGET)
+            .has_runtime_provider_target_registration(PUBLIC_IPFS_TARGET)
             .await
 }
 
@@ -833,9 +1053,8 @@ async fn supervise_once(registry: &Arc<ProviderRegistry>, data_dir: &Path) {
         tracing::warn!(error = %format!("{error:#}"), "public IPFS consent is unreadable");
         false
     });
-    let status = PublicIpfsStore::status(registry).await;
-    match (enabled, status.liveness) {
-        (false, StoreLiveness::Running) => {
+    if !enabled {
+        if public_state_exists(registry, data_dir).await {
             match PublicIpfsStore::stop(registry, data_dir, &guard).await {
                 StopOutcome::Stopped => tracing::info!("public IPFS store stopped: consent is off"),
                 StopOutcome::Pending(reason) => {
@@ -843,16 +1062,17 @@ async fn supervise_once(registry: &Arc<ProviderRegistry>, data_dir: &Path) {
                 }
             }
         }
-        (true, StoreLiveness::Down) => {
-            if let Err(error) = PublicIpfsStore::start(registry, data_dir, &guard).await {
-                tracing::warn!(
-                    code = error.code().as_str(),
-                    detail = error.detail(),
-                    "public IPFS store did not start"
-                );
-            }
+        return;
+    }
+    let status = PublicIpfsStore::status(registry).await;
+    if status.liveness() == StoreLiveness::Down {
+        if let Err(error) = PublicIpfsStore::start(registry, data_dir, &guard).await {
+            tracing::warn!(
+                code = error.code().as_str(),
+                detail = error.detail(),
+                "public IPFS store did not start"
+            );
         }
-        _ => {}
     }
 }
 

@@ -23,10 +23,10 @@ mod tests;
 
 pub(crate) use crate::protected_content_runtime::normalize_runtime_market_kid;
 pub(crate) use crate::protected_content_runtime::{shared_read_dataset, SharedReadDataset};
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use elastos_protected_content_runtime::ExclusiveFileLock;
 use serde::{Deserialize, Serialize};
@@ -461,6 +461,30 @@ fn validate_runtime_market_purchase_for_write(
         anyhow::bail!("Runtime market purchase is invalid");
     }
     Ok(())
+}
+
+type RuntimeMarketDriverLocks = StdMutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>;
+static RUNTIME_MARKET_DRIVER_LOCKS: OnceLock<RuntimeMarketDriverLocks> = OnceLock::new();
+
+/// One driver can check, retire, or raise a Wallet effect for a market item
+/// at a time. The file lock still serializes writes with the listing path.
+pub(crate) fn runtime_market_purchase_driver_lock(
+    data_dir: &Path,
+    principal_id: &str,
+    item: &RuntimeMarketItem,
+) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {
+    let path = runtime_market_purchase_path(data_dir, principal_id, item)?;
+    let mut locks = RUNTIME_MARKET_DRIVER_LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&path).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(path, Arc::downgrade(&lock));
+    Ok(lock)
 }
 
 /// Run `critical` holding the principal's exclusive market-purchase lock.

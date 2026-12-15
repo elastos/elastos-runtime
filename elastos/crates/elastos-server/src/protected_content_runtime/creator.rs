@@ -312,7 +312,7 @@ impl std::error::Error for RuntimeCustodyElsewhere {}
 
 /// Plan B T4.7: the code stays `custody_elsewhere`; its words say what to do.
 pub(crate) const RUNTIME_CUSTODY_ELSEWHERE_MESSAGE: &str =
-    "This item's pool cannot be reached from this Home yet. Add the pool in Custody.";
+    "This item's hosting pool cannot be reached from this Home yet. Add the hosting pool in Custody.";
 
 /// OPEN-LOOP F2: a pool open that failed after the Wallet signed. The signed
 /// rights were spent on its one release (rev14), so asking again would mean a
@@ -515,212 +515,6 @@ impl std::fmt::Display for RuntimeCustodyCreatorMintBlocked {
 }
 
 impl std::error::Error for RuntimeCustodyCreatorMintBlocked {}
-
-/// Wire identity of the state an app renders while a purchase settles.
-pub(crate) const RUNTIME_CUSTODY_BUY_PROGRESS_SCHEMA_V1: &str =
-    "elastos.protected-content.buy-progress/v1";
-
-/// Where one purchase has got to.
-///
-/// A purchase is a sequence of waits, not a request: the wallet holds an
-/// approval the person answers, the chain takes its own time to confirm what
-/// they approved, and the right they bought becomes readable a block later
-/// still. Each of those used to arrive as the same sentence, and Marketplace
-/// dropped the sentence and showed "Media action could not be completed", so a
-/// purchase that was proceeding normally read as one that had failed.
-///
-/// The stages are the buy twin of [`RuntimeCustodyOpenStage`] and carry the
-/// same two facts an app decides from: whether asking again can answer
-/// differently, and whether a person has to do something first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuntimeCustodyBuyStage {
-    /// The seller's payment token needs an allowance before the purchase can
-    /// move it. Only an ERC-20 listing reaches this stage; a listing priced in
-    /// the chain's own coin never does.
-    AllowanceApproval,
-    /// The Wallet holds the purchase itself. This is the approval that spends.
-    PurchaseApproval,
-    /// Approved, and the chain has not yet produced the evidence the purchase
-    /// needs. Nobody can hurry it and nobody need act.
-    ChainSettlement,
-    /// The purchase is on the chain and the right it bought is not yet
-    /// readable at the block Runtime trusts. The same purchase completes as
-    /// soon as it is.
-    AccessEvidence,
-    /// The person answered the Wallet by declining. Asking again re-raises the
-    /// same request rather than changing this answer, so an app offers a fresh
-    /// purchase instead of a retry.
-    Declined,
-}
-
-impl RuntimeCustodyBuyStage {
-    const fn wire_value(self) -> &'static str {
-        match self {
-            Self::AllowanceApproval => "allowance_approval",
-            Self::PurchaseApproval => "purchase_approval",
-            Self::ChainSettlement => "chain_settlement",
-            Self::AccessEvidence => "access_evidence",
-            Self::Declined => "declined",
-        }
-    }
-
-    /// Whether re-issuing the identical buy can produce a different answer.
-    const fn resumable(self) -> bool {
-        match self {
-            Self::AllowanceApproval
-            | Self::PurchaseApproval
-            | Self::ChainSettlement
-            | Self::AccessEvidence => true,
-            Self::Declined => false,
-        }
-    }
-
-    /// Whether the person has to act before this stage can move.
-    const fn needs_an_answer(self) -> bool {
-        matches!(self, Self::AllowanceApproval | Self::PurchaseApproval)
-    }
-}
-
-/// How far a purchase has got, carried as data beside the stable message.
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeCustodyBuyProgress {
-    stage: RuntimeCustodyBuyStage,
-    /// Who is being waited on, and only while that is a fact worth stating. A
-    /// chain wait names nobody: the signer has already done everything asked
-    /// of them.
-    approval: Option<RuntimeCustodyBuyApproval>,
-}
-
-/// Who answers the Wallet for a purchase, and where they answer it.
-#[derive(Debug, Clone)]
-struct RuntimeCustodyBuyApproval {
-    /// True when the account is an external wallet reached through a
-    /// connector, so the outstanding approval needs the person to act there.
-    external_signer: bool,
-    /// Names the connector when there is one, so an app can say "MetaMask"
-    /// rather than "your wallet".
-    connector_id: Option<String>,
-}
-
-impl RuntimeCustodyBuyProgress {
-    /// The Wallet holds an approval for this purchase.
-    pub(crate) fn awaiting_approval(
-        stage: RuntimeCustodyBuyStage,
-        external_signer: bool,
-        connector_id: Option<&str>,
-    ) -> Self {
-        Self {
-            stage,
-            approval: Some(RuntimeCustodyBuyApproval {
-                external_signer,
-                connector_id: connector_id.map(ToString::to_string),
-            }),
-        }
-    }
-
-    /// A wait that asks nothing of anyone: the chain, or the right becoming
-    /// readable.
-    pub(crate) const fn waiting(stage: RuntimeCustodyBuyStage) -> Self {
-        Self {
-            stage,
-            approval: None,
-        }
-    }
-
-    /// The person declined the Wallet request.
-    pub(crate) const fn declined() -> Self {
-        Self {
-            stage: RuntimeCustodyBuyStage::Declined,
-            approval: None,
-        }
-    }
-
-    /// Stage name for the operator log. Carries no account and no address.
-    pub(crate) const fn stage_label(&self) -> &'static str {
-        self.stage.wire_value()
-    }
-
-    /// Whether the person has to do something, or the purchase is simply
-    /// waiting. An app polls in both cases; only one of them asks anything of
-    /// the buyer.
-    pub(crate) const fn awaits_person(&self) -> bool {
-        match self.approval {
-            Some(ref approval) => self.stage.needs_an_answer() && approval.external_signer,
-            None => false,
-        }
-    }
-
-    pub(crate) fn as_json(&self) -> Value {
-        let mut answer = json!({
-            "schema": RUNTIME_CUSTODY_BUY_PROGRESS_SCHEMA_V1,
-            "stage": self.stage.wire_value(),
-            "resumable": self.stage.resumable(),
-            "awaits_person": self.awaits_person(),
-        });
-        if let Some(approval) = self.approval.as_ref() {
-            answer["external_signer"] = Value::Bool(approval.external_signer);
-            answer["connector_id"] = approval
-                .connector_id
-                .as_ref()
-                .map_or(Value::Null, |id| Value::String(id.clone()));
-        }
-        answer
-    }
-}
-
-impl std::fmt::Display for RuntimeCustodyBuyProgress {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.stage {
-            RuntimeCustodyBuyStage::AllowanceApproval
-            | RuntimeCustodyBuyStage::PurchaseApproval
-                if self.awaits_person() =>
-            {
-                let what = if matches!(self.stage, RuntimeCustodyBuyStage::AllowanceApproval) {
-                    "Allow the payment"
-                } else {
-                    "Approve this purchase"
-                };
-                match self
-                    .approval
-                    .as_ref()
-                    .and_then(|approval| approval.connector_id.as_deref())
-                {
-                    Some(connector) => write!(
-                        formatter,
-                        "{what} in {connector}; the purchase continues on its own once you do"
-                    ),
-                    None => write!(
-                        formatter,
-                        "{what} in your wallet; the purchase continues on its own once you do"
-                    ),
-                }
-            }
-            RuntimeCustodyBuyStage::AllowanceApproval
-            | RuntimeCustodyBuyStage::PurchaseApproval => {
-                write!(
-                    formatter,
-                    "The wallet approval is still completing; nothing else is needed"
-                )
-            }
-            RuntimeCustodyBuyStage::ChainSettlement => write!(
-                formatter,
-                "The purchase is approved and waiting for the network to confirm it; nothing \
-                 else is needed"
-            ),
-            RuntimeCustodyBuyStage::AccessEvidence => write!(
-                formatter,
-                "The purchase is on the network and the copy is being confirmed as yours; \
-                 nothing else is needed"
-            ),
-            RuntimeCustodyBuyStage::Declined => write!(
-                formatter,
-                "This purchase was declined in the wallet, so it did not go ahead"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RuntimeCustodyBuyProgress {}
 
 /// Wire identity of the typed answer an app gets when the wallet's transaction
 /// default for a chain cannot carry a protected-content transaction.
@@ -970,14 +764,46 @@ pub(crate) fn runtime_custody_creator_progress_with_public_metadata(
     creator_progress(mint, Some(stage), false)
 }
 
+/// When a creator's listing is expected to complete: the expected finality
+/// lag after its finality watch was recorded (the wallet transaction), or
+/// after `now` when no watch is readable or it names a later time. A lag
+/// longer than usual reads as "any moment now", never a time gone by.
+pub(crate) fn creator_finality_ready_at(watch_recorded_at: Option<u64>, now: u64) -> u64 {
+    watch_recorded_at
+        .unwrap_or(now)
+        .min(now)
+        .saturating_add(RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS)
+        .max(now.saturating_add(60))
+}
+
 pub(crate) fn creator_listing_awaiting_seal_finality(
     mint: &PersistedRuntimeMint,
+    data_dir: &Path,
 ) -> RuntimeCustodyEffectPending {
-    RuntimeCustodyEffectPending::awaiting_chain_settlement().with_progress(creator_progress(
+    let ready_at = creator_finality_ready_at(
+        creator_finality_watch_recorded_at(data_dir, mint.draft().mint_id()),
+        crate::auth::now_ts(),
+    );
+    RuntimeCustodyEffectPending::awaiting_finality(ready_at).with_progress(creator_progress(
         mint,
         Some(RuntimeCustodyPublicMetadataStage::Done),
         true,
     ))
+}
+
+pub(crate) fn creator_listing_awaiting_handoff(
+    mint: &PersistedRuntimeMint,
+) -> RuntimeCustodyEffectPending {
+    let mut progress = creator_progress(mint, Some(RuntimeCustodyPublicMetadataStage::Done), true);
+    if let Some(stages) = progress.get_mut("stages").and_then(Value::as_array_mut) {
+        for stage in stages {
+            if stage["id"] == "listing" {
+                stage["state"] = json!("active");
+            }
+        }
+    }
+    progress["waiting_for"] = json!("custody_listing");
+    RuntimeCustodyEffectPending::awaiting_handoff_listing().with_progress(progress)
 }
 
 fn creator_progress(
@@ -991,7 +817,10 @@ fn creator_progress(
     // partial provision too, and reporting that as "done" told a creator their
     // escrow had settled at the exact moment the mint became unrecoverable.
     let escrow = match mint.custody_terminal() {
-        Some(RuntimeCustodyTerminalKind::CustodyProvisioned) => "done",
+        Some(
+            RuntimeCustodyTerminalKind::CustodyProvisioned
+            | RuntimeCustodyTerminalKind::QuorumProvisioned,
+        ) => "done",
         Some(RuntimeCustodyTerminalKind::AbortedPartialProvision) => "failed",
         None => "active",
     };
@@ -1010,7 +839,9 @@ fn creator_progress(
     {
         None => "pending",
         Some(elastos_protected_content_runtime::RuntimeMintCreatorStage::Settled)
-            if !listing_awaiting_seal =>
+            if !listing_awaiting_seal
+                && mint.custody_terminal()
+                    != Some(RuntimeCustodyTerminalKind::QuorumProvisioned) =>
         {
             "done"
         }
@@ -1035,7 +866,7 @@ fn creator_progress(
             ) => "done",
         },
     };
-    json!({
+    let mut progress = json!({
         "schema": RUNTIME_CUSTODY_CREATOR_PROGRESS_SCHEMA_V1,
         "stages": [
             { "id": "escrow", "state": escrow },
@@ -1043,186 +874,16 @@ fn creator_progress(
             { "id": "public_metadata", "state": public_metadata },
             { "id": "listing", "state": listing },
         ],
-    })
+    });
+    if mint.custody_terminal() == Some(RuntimeCustodyTerminalKind::QuorumProvisioned)
+        && mint.custody_ready_for_publish()
+        && mint.quorum_evidence().is_some()
+    {
+        progress["custody_redundancy"] = json!({"acknowledged": 2, "total": 3,
+            "state": "reduced", "observed_at": "mint"});
+    }
+    progress
 }
-
-/// Wire identity of the typed answer an app gets while a protected-content
-/// effect is still outstanding.
-pub(crate) const RUNTIME_CUSTODY_EFFECT_PENDING_SCHEMA_V1: &str =
-    "elastos.protected-content.effect-pending/v1";
-
-/// What an outstanding effect is actually waiting for.
-///
-/// The distinction is the whole point: one of these needs the person to do
-/// something and the other needs them to do nothing at all. Collapsing both
-/// into "pending" is why the Creator told a creator to approve a transaction
-/// they had already approved, while the real wait was chain evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuntimeCustodyEffectPendingReason {
-    /// The wallet approval has not completed. A managed account completes this
-    /// in place; an external one is waiting on its connector, which means it is
-    /// waiting on the person.
-    WalletApproval,
-    /// The approval is done and the chain has not yet produced the evidence the
-    /// operation needs. Nobody can hurry it and nobody need act.
-    ChainSettlement,
-}
-
-impl RuntimeCustodyEffectPendingReason {
-    const fn wire_value(self) -> &'static str {
-        match self {
-            Self::WalletApproval => "wallet_approval",
-            Self::ChainSettlement => "chain_settlement",
-        }
-    }
-}
-
-/// A non-terminal waiting state, carried as data rather than prose.
-///
-/// Apps used to detect this by matching the English word "pending" in the
-/// message. That is the same defect class as the opaque refusal it sits next
-/// to: control flow decided by a sentence that exists to be read by a person,
-/// and that no test pins. This carries the reason instead, plus enough about
-/// the signer for an app to say whose turn it is -- and, when the answer is
-/// "nobody's", to stop asking the creator to click anything.
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeCustodyEffectPending {
-    reason: RuntimeCustodyEffectPendingReason,
-    /// Who is being waited on, and only where that is a fact worth stating.
-    ///
-    /// `None` for a chain wait: the signer has already done everything asked of
-    /// them, so naming them would answer a question nobody is asking — and the
-    /// site that raises a chain wait genuinely does not have the account in
-    /// hand, so a default here would be an invention rather than a fact.
-    signer: Option<RuntimeCustodyEffectPendingSigner>,
-    /// How far the operation has got, when the raising site knows. This rides
-    /// the pending answer rather than a channel of its own because the pending
-    /// answer IS the poll response: an app waiting on a publish has exactly one
-    /// thing arriving, and a second transport for progress would be a second
-    /// thing to keep in step with it.
-    progress: Option<Value>,
-}
-
-#[derive(Debug, Clone)]
-struct RuntimeCustodyEffectPendingSigner {
-    /// True when the signer is an external wallet reached through a connector,
-    /// so the outstanding approval needs the person to act in that connector.
-    external: bool,
-    /// Names the connector when there is one, so an app can say "MetaMask"
-    /// rather than "your wallet". A connector id is a local wallet-surface
-    /// identifier, not a secret and not an account.
-    connector_id: Option<String>,
-}
-
-impl RuntimeCustodyEffectPending {
-    /// Waiting on the wallet approval, which is the only wait that can need a
-    /// person.
-    pub(crate) fn awaiting_wallet_approval(
-        external_signer: bool,
-        connector_id: Option<&str>,
-    ) -> Self {
-        Self {
-            reason: RuntimeCustodyEffectPendingReason::WalletApproval,
-            signer: Some(RuntimeCustodyEffectPendingSigner {
-                external: external_signer,
-                connector_id: connector_id.map(ToString::to_string),
-            }),
-            progress: None,
-        }
-    }
-
-    /// Approved already; waiting on the chain. Never needs a person.
-    pub(crate) const fn awaiting_chain_settlement() -> Self {
-        Self {
-            reason: RuntimeCustodyEffectPendingReason::ChainSettlement,
-            signer: None,
-            progress: None,
-        }
-    }
-
-    /// Reason code for the operator log. Carries no account and no address.
-    pub(crate) const fn reason_label(&self) -> &'static str {
-        self.reason.wire_value()
-    }
-
-    /// Whether the person has to do something, or the operation is simply
-    /// waiting. An app polls in both cases; only one of them asks anything of
-    /// the creator.
-    pub(crate) const fn awaits_person(&self) -> bool {
-        match self.signer {
-            Some(ref signer) => {
-                matches!(
-                    self.reason,
-                    RuntimeCustodyEffectPendingReason::WalletApproval
-                ) && signer.external
-            }
-            None => false,
-        }
-    }
-
-    pub(crate) fn as_json(&self) -> Value {
-        let mut answer = json!({
-            "schema": RUNTIME_CUSTODY_EFFECT_PENDING_SCHEMA_V1,
-            "reason": self.reason.wire_value(),
-            "awaits_person": self.awaits_person(),
-        });
-        if let Some(signer) = self.signer.as_ref() {
-            answer["external_signer"] = Value::Bool(signer.external);
-            answer["connector_id"] = signer
-                .connector_id
-                .as_ref()
-                .map_or(Value::Null, |id| Value::String(id.clone()));
-        }
-        if let Some(progress) = self.progress.as_ref() {
-            answer["progress"] = progress.clone();
-        }
-        answer
-    }
-
-    /// Attach how far the publish has got. Only the sites that have the mint
-    /// record in hand can say, and one of them (the chain-provider answer)
-    /// cannot -- so this is opt-in rather than a constructor argument that
-    /// would have to be filled with a guess.
-    #[must_use]
-    pub(crate) fn with_progress(mut self, progress: Value) -> Self {
-        self.progress = Some(progress);
-        self
-    }
-}
-
-impl std::fmt::Display for RuntimeCustodyEffectPending {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.reason {
-            RuntimeCustodyEffectPendingReason::ChainSettlement => write!(
-                formatter,
-                "The transaction is approved and waiting for the network to confirm it; nothing \
-                 else is needed"
-            ),
-            RuntimeCustodyEffectPendingReason::WalletApproval if self.awaits_person() => match self
-                .signer
-                .as_ref()
-                .and_then(|signer| signer.connector_id.as_deref())
-            {
-                Some(connector) => write!(
-                    formatter,
-                    "Approve this transaction in {connector}; the listing continues on its own \
-                         once you do"
-                ),
-                None => write!(
-                    formatter,
-                    "Approve this transaction in your wallet; the listing continues on its own \
-                         once you do"
-                ),
-            },
-            RuntimeCustodyEffectPendingReason::WalletApproval => write!(
-                formatter,
-                "The wallet approval is still completing; nothing else is needed"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RuntimeCustodyEffectPending {}
 
 /// How far the publish of this object has actually got, read from the journal.
 ///
@@ -1510,7 +1171,7 @@ fn runtime_mint_intent_with_access_id_object(
     .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is invalid"))
 }
 
-fn load_or_persist_runtime_mint_intent_object(
+pub(super) fn load_or_persist_runtime_mint_intent_object(
     journal: &RuntimeMintJournal,
     composition: &RuntimeCustodyComposition,
     input: &RuntimeCustodyLibraryPublishObjectInput,
@@ -1588,7 +1249,7 @@ pub(super) fn load_completed_runtime_mint_facts(
     ))
 }
 
-fn load_completed_runtime_mint_object_facts(
+pub(super) fn load_completed_runtime_mint_object_facts(
     journal: &RuntimeMintJournal,
     input: &RuntimeCustodyLibraryPublishObjectInput,
     mint_id: Digest32,
@@ -1609,6 +1270,12 @@ fn load_completed_runtime_mint_object_facts(
     ))
 }
 
+pub(super) enum SettledMint {
+    Complete(Digest32),
+    Resume(Digest32),
+    NoRecord,
+}
+
 /// A crash between the protect session's close settlement and
 /// `mark_intent_completed` leaves the intent at `SettledBeforeDraft(Closed)`
 /// while every durable mint step may already have finished; the deterministic
@@ -1621,7 +1288,8 @@ fn load_completed_runtime_mint_object_facts(
 pub(super) fn adopt_settled_runtime_mint_record(
     journal: &RuntimeMintJournal,
     mint_intent: &RuntimeMintIntent,
-) -> anyhow::Result<Option<Digest32>> {
+    retained_staging: bool,
+) -> anyhow::Result<SettledMint> {
     let scan = journal
         .find_mint_record_for_intent(mint_intent.request_id())
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
@@ -1638,20 +1306,32 @@ pub(super) fn adopt_settled_runtime_mint_record(
         );
     }
     let Some(record) = scan.open() else {
+        if mint_intent.protect_requires_retained_package() && !retained_staging {
+            return Err(RuntimeCustodyAttemptConflict::error(
+                RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable,
+            ));
+        }
         // Every attempt for this intent is closed, so a fresh one is the only
         // way forward and is safe: new shares seal against a new envelope and
         // cannot combine with what any earlier attempt left behind.
-        return Ok(None);
+        return Ok(SettledMint::NoRecord);
     };
-    let fully_terminal = record.custody_terminal()
-        == Some(RuntimeCustodyTerminalKind::CustodyProvisioned)
-        && record.content_availability().is_some();
+    let fully_terminal =
+        record.custody_ready_for_publish() && record.content_availability().is_some();
     if fully_terminal {
         let mint_id = record.draft().mint_id();
         journal
             .mark_intent_completed(mint_intent.request_id(), mint_id)
             .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
-        return Ok(Some(mint_id));
+        return Ok(SettledMint::Complete(mint_id));
+    }
+    if retained_staging {
+        return Ok(SettledMint::Resume(record.draft().mint_id()));
+    }
+    if mint_intent.protect_requires_retained_package() {
+        return Err(RuntimeCustodyAttemptConflict::error(
+            RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable,
+        ));
     }
     // This attempt can never finish -- its content key material did not outlive
     // the request that made it -- so keeping the record only wedges the object
@@ -1679,7 +1359,7 @@ pub(super) fn adopt_settled_runtime_mint_record(
     journal
         .discard_unfinishable_mint(mint_id)
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
-    Ok(None)
+    Ok(SettledMint::NoRecord)
 }
 
 fn validate_owner_only_directory_with_error(
@@ -1845,6 +1525,8 @@ pub fn load_runtime_media_provider_bridge_config(
             "max_source_fps": raw.max_source_fps,
             "max_segment_count": raw.max_segment_count,
             "max_total_output_bytes": raw.max_total_output_bytes,
+            "tool_check_timeout_ms": super::MEDIA_TOOL_CHECK_TIMEOUT_MS,
+            "tool_check_max_output_bytes": super::MEDIA_TOOL_CHECK_MAX_OUTPUT_BYTES,
         }),
         ..Default::default()
     }))
@@ -1866,6 +1548,17 @@ pub(crate) enum MediaToolsTrust {
     /// A differing private import is replaced, but only with bytes that hash to
     /// the signed release's digests.
     SignedRelease(SignedMediaToolDigests),
+}
+
+/// Refuse a private tool copy that does not start, naming the library its
+/// loader could not find when it said which one. A tool linked to a package
+/// manager's libraries is accepted while they are installed; one that stops
+/// starting after an upgrade is refused at the next import.
+fn require_media_tool_starts(path: &Path, name: &str) -> anyhow::Result<()> {
+    match super::media_tool_start::media_tool_start_refusal(path, name) {
+        Some(reason) => Err(invalid_media_provider_config(reason)),
+        None => Ok(()),
+    }
 }
 
 /// Whether a private import exists and either tool differs from the supplied pair.
@@ -1902,6 +1595,11 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
             if runtime_media_tool_matches(&mut ffmpeg, &tools.join("ffmpeg"), "ffmpeg")?
                 && runtime_media_tool_matches(&mut ffprobe, &tools.join("ffprobe"), "ffprobe")?
             {
+                // The same bytes may stop starting when a library they load
+                // is upgraded away, so the private pair is run again.
+                for name in ["ffmpeg", "ffprobe"] {
+                    require_media_tool_starts(&tools.join(name), name)?;
+                }
                 return Ok(());
             }
             let MediaToolsTrust::SignedRelease(digests) = trust else {
@@ -1976,6 +1674,8 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
             if ffprobe_import.created {
                 created_tools.push(ffprobe_import.path.clone());
             }
+            require_media_tool_starts(&ffmpeg_import.path, "ffmpeg")?;
+            require_media_tool_starts(&ffprobe_import.path, "ffprobe")?;
             let config = RuntimeMediaProviderConfigFile {
                 schema: MEDIA_PROVIDER_CONFIG_SCHEMA_V1.to_string(),
                 ffmpeg_path: media_path_string(&ffmpeg_import.path, "ffmpeg")?,
@@ -2349,6 +2049,7 @@ fn replace_runtime_media_pair(
             let destination = tools_root.join(name);
             validate_runtime_media_import(&destination, tools_root, name)?;
             if runtime_media_file_sha256(&destination, name)? == *expected {
+                require_media_tool_starts(&destination, name)?;
                 continue;
             }
             let temp_path = stage_runtime_media_tool(tools_root, name, source)?;
@@ -2358,6 +2059,9 @@ fn replace_runtime_media_pair(
                     "{name} does not match the signed release media tools"
                 )));
             }
+            // Run from the tools root it will be published in, before the
+            // rename, so a copy that cannot start publishes nothing.
+            require_media_tool_starts(&temp_path, name)?;
         }
         Ok(())
     })();
@@ -2840,6 +2544,7 @@ fn verify_staged_dash_parts(
 /// Rebuild the signed media identity and playable MPD from encrypted staging.
 /// The signed upload fixes rendition kind and segment count. The staged
 /// inits supply timescales and the proven segments supply the MPD timelines.
+#[cfg(test)]
 pub(crate) fn rebuild_staged_remote_dash(
     directory: &Path,
     renditions: &[elastos_protected_content_contracts::ClearRenditionV1],
@@ -3538,6 +3243,7 @@ pub(super) async fn publish_and_verify_mint_object_availability(
 
 /// Evidence for building a remote sealer's signed completion. This retains
 /// the receipt verified at publication time for later archival.
+#[cfg(test)]
 pub struct RemoteSealedPublication {
     availability: RuntimeVerifiedContentAvailability,
     file_cids: Vec<(String, String)>,
@@ -3547,6 +3253,7 @@ pub struct RemoteSealedPublication {
     commitment: Digest32,
 }
 
+#[cfg(test)]
 impl RemoteSealedPublication {
     pub fn prepare_completion(
         &self,
@@ -3615,6 +3322,7 @@ impl RemoteSealedPublication {
 /// has been matched to the exact envelope and recipient. The caller obtains
 /// those receipts through its private custody provisioning path and supplies
 /// the independently resolved publisher and Content signer.
+#[cfg(test)]
 pub(crate) async fn publish_remote_sealed_content(
     registry: &ProviderRegistry,
     directory: &Path,
@@ -3981,8 +3689,65 @@ pub(super) enum RuntimeLibraryMediaPreparation {
 }
 
 pub(super) enum RuntimeMediaProviderPrepareError {
-    Settled,
+    /// The provider settled the operation as failed, with its reason when it
+    /// gave a known one.
+    Settled(Option<RuntimeMediaPreparationFailure>),
     Unknown,
+}
+
+/// Why the media provider could not prepare a source: the fixed reason codes
+/// it reports. Each has a plain sentence for the creator; tool output and
+/// local paths never reach it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeMediaPreparationFailure {
+    ToolsUnavailable,
+    ProbeFailed,
+    TranscodeFailed,
+    Stalled,
+    PartTooLarge,
+}
+
+impl RuntimeMediaPreparationFailure {
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "tools_unavailable" => Some(Self::ToolsUnavailable),
+            "probe_failed" => Some(Self::ProbeFailed),
+            "transcode_failed" => Some(Self::TranscodeFailed),
+            "stalled" => Some(Self::Stalled),
+            "part_too_large" => Some(Self::PartTooLarge),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ToolsUnavailable => "tools_unavailable",
+            Self::ProbeFailed => "probe_failed",
+            Self::TranscodeFailed => "transcode_failed",
+            Self::Stalled => "stalled",
+            Self::PartTooLarge => "part_too_large",
+        }
+    }
+
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::ToolsUnavailable => {
+                "This Home's media tools are not working, so it cannot prepare video or audio. The Home's operator needs to reinstall them."
+            }
+            Self::ProbeFailed => {
+                "This Home could not read this file as video or audio. Check that the file plays."
+            }
+            Self::TranscodeFailed => {
+                "This Home could not convert this file for streaming. Check that the file plays to the end."
+            }
+            Self::Stalled => {
+                "Converting this file stopped making progress, so this Home ended it."
+            }
+            Self::PartTooLarge => {
+                "A converted part of this file is over the 2 MiB part limit, so this Home cannot protect it."
+            }
+        }
+    }
 }
 
 pub(super) fn runtime_media_staging_root(data_dir: &Path) -> PathBuf {
@@ -4211,9 +3976,10 @@ pub(super) async fn invoke_runtime_media_provider_prepare(
         Some("ok") => response
             .get("data")
             .cloned()
-            .ok_or(RuntimeMediaProviderPrepareError::Settled)
+            .ok_or(RuntimeMediaProviderPrepareError::Settled(None))
             .and_then(|data| {
-                serde_json::from_value(data).map_err(|_| RuntimeMediaProviderPrepareError::Settled)
+                serde_json::from_value(data)
+                    .map_err(|_| RuntimeMediaProviderPrepareError::Settled(None))
             }),
         Some("error")
             if response
@@ -4222,7 +3988,17 @@ pub(super) async fn invoke_runtime_media_provider_prepare(
                 .and_then(Value::as_bool)
                 == Some(true) =>
         {
-            Err(RuntimeMediaProviderPrepareError::Settled)
+            let reason = response
+                .get("data")
+                .and_then(|data| data.get("reason"))
+                .and_then(Value::as_str);
+            tracing::debug!(
+                reason = reason.unwrap_or("none"),
+                "media provider settled the preparation as failed"
+            );
+            Err(RuntimeMediaProviderPrepareError::Settled(
+                reason.and_then(RuntimeMediaPreparationFailure::from_code),
+            ))
         }
         _ => Err(RuntimeMediaProviderPrepareError::Unknown),
     }
@@ -4402,310 +4178,41 @@ impl std::fmt::Debug for RuntimeCustodyLibraryPublishObjectInput {
 /// caller (`runtime_custody_publish_object_via_gateway`) runs the same shared
 /// `runtime_custody_publish_creator_tail_from_facts` the media path runs, now
 /// that the portable listing package carries either content kind.
+/// Object twin of [`publish_engine::publish_runtime_custody_protected_artifact`].
 pub(crate) async fn publish_runtime_custody_library_object_content(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
     input: RuntimeCustodyLibraryPublishObjectInput,
 ) -> anyhow::Result<RuntimeCustodyLibraryPublishFacts> {
-    let source = (
-        input.principal_id.as_str(),
-        input.object_uri.as_str(),
-        input.source_storage.as_str(),
-    );
-    let existing = runtime_mint_attempt_state(data_dir, source.0, source.1, source.2)?
-        .and_then(|(_, intent)| intent);
-    if let Some(intent) = &existing {
-        if intent.remote_seal_request().is_some() {
-            return resume_runtime_custody_remote_object(data_dir, registry, &input, intent).await;
-        }
-    }
-    let mut mint_pool = load_runtime_custody_mint_pool(
+    super::publish_engine::publish_runtime_custody_protected_artifact(
         data_dir,
-        registry.clone(),
-        input.pool_did.as_deref(),
-        Some(source),
-    )?;
-    let (device_key, device_did) =
-        crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
-            .ok_or_else(|| anyhow::anyhow!("local Runtime device signing key is missing"))?;
-    let runtime_issuer = RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes())
-        .map_err(|_| anyhow::anyhow!("local Runtime device signing key is invalid"))?;
-    let now = crate::auth::now_ts();
-    let remote_enabled = remote_sealing_enabled(
-        data_dir,
-        existing.as_ref(),
-        "protected_content_remote_object_sealing",
-    );
-    if remote_enabled {
-        bind_remote_sealing_pool(data_dir, &registry, source, &mut mint_pool, now)?;
-    }
-    let composition = &mint_pool.composition;
-    let used_pool = mint_pool.used.clone();
-    let configured = composition
-        .configured_nodes()
-        .map_err(|_| anyhow::anyhow!("Runtime custody mint selection is invalid"))?;
-    let selected = mint_pool.selected_nodes(&configured, now)?;
-    let mint_nodes = selected
-        .iter()
-        .map(|node| node.binding().clone())
-        .collect::<Vec<_>>();
-    let mint_journal = runtime_mint_journal(data_dir);
-    let mint_intent = load_or_persist_runtime_mint_intent_object(
-        &mint_journal,
-        composition,
-        &input,
-        mint_nodes.clone(),
-        mint_pool.completed_local_mint,
-    )?;
-    if let Some(mint_id) = mint_intent.completed_mint_id() {
-        restore_completed_pool_mint(
-            data_dir,
-            &registry,
-            mint_id,
-            mint_intent.request_id(),
-            used_pool.as_ref(),
-            &device_key,
-        )
-        .await?;
-        return load_completed_runtime_mint_object_facts(&mint_journal, &input, mint_id);
-    }
-    if remote_enabled {
-        let descriptor = used_pool
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!(RUNTIME_CUSTODY_MINT_NO_POOL_MESSAGE))?;
-        let local_nodes = own_custody_node_keys(data_dir)?;
-        let intent = crate::remote_seal_source::prepare_remote_object_mint(
-            &mint_journal,
-            mint_intent.request_id(),
-            &input.content_type,
-            descriptor,
-            &device_key,
-            elastos_protected_content_runtime::RemoteSealLocalIdentity {
-                endpoint_did: &device_did,
-                node_keys: &local_nodes,
-            },
-            now,
-        )?;
-        return resume_runtime_custody_remote_object(data_dir, registry, &input, &intent).await;
-    }
-    if mint_intent.protect_settled_closed_before_draft() {
-        if let Some(mint_id) = adopt_settled_runtime_mint_record(&mint_journal, &mint_intent)? {
-            restore_completed_pool_mint(
-                data_dir,
-                &registry,
-                mint_id,
-                mint_intent.request_id(),
-                used_pool.as_ref(),
-                &device_key,
-            )
-            .await?;
-            return load_completed_runtime_mint_object_facts(&mint_journal, &input, mint_id);
-        }
-    }
-    let request_id = hex::encode(mint_intent.request_id().as_bytes());
-    let step = RuntimeMintStep::begin("protect", &request_id);
-    let protected = protect_runtime_custody_object(
-        data_dir,
-        &registry,
-        &mint_journal,
-        composition,
-        &input.principal_id,
-        &input.content_type,
-        &input.clear_plaintext,
-        &mint_intent,
-    )
-    .await?;
-    step.ok();
-    // DEBUG, like its media twin: at INFO an operator wants the mint's outcome,
-    // not each phase of it.
-    tracing::debug!(
-        request_id = %request_id,
-        content_kind = "object",
-        framed_bytes = protected.object_identity.encrypted_content().ciphertext_bytes(),
-        "runtime custody publish: object protected"
-    );
-    let step = RuntimeMintStep::begin("rights_policy", &request_id);
-    let policy = resolve_runtime_rights_policy(
-        registry.as_ref(),
-        protected.object_identity.encrypted_content(),
-        mint_intent.content_access_id(),
-        RightsActionV1::View,
+        registry,
+        super::publish_engine::ProtectedArtifactPublish::Object(&input),
     )
     .await
-    .map_err(|error| {
-        tracing::warn!(%error, "Runtime custody rights policy resolution failed");
-        error.context("Runtime custody rights policy is unavailable")
-    })?;
-    step.ok();
-    let mint_draft = RuntimeMintDraft::new_from_identity(
-        RuntimeContentIdentityV1::Object(protected.object_identity.clone()),
-        mint_intent.content_access_id(),
-        protected
-            .envelope
-            .key_envelope_identity()
-            .map_err(|_| anyhow::anyhow!("Runtime custody protect output is invalid"))?,
-        policy.identity().clone(),
-        protected.envelope.manifest().content_key_commitment(),
-        protected.envelope.manifest().threshold(),
-        mint_nodes,
-    )
-    .map_err(|_| anyhow::anyhow!("Runtime custody mint draft is invalid"))?;
-    protected.persist_creator_recovery_wrap(data_dir, &mint_draft)?;
-    let sign_key = device_key.clone();
-    let mut coordinator = RuntimeMintCoordinator::new(
-        runtime_mint_journal(data_dir),
-        runtime_issuer,
-        move |bytes| sign_key.sign(bytes).to_bytes(),
-        selected,
-    )
-    .map_err(|_| anyhow::anyhow!("Runtime custody mint coordinator is invalid"))?
-    .with_dispatch_clock(crate::auth::now_ts);
-    let replicas = PreparedPoolMint::prepare(
-        data_dir,
-        &mint_draft,
-        used_pool.as_ref(),
-        policy.body(),
-        &device_key,
-        mint_intent.request_id(),
-    )?;
-    if let Some(mint) = &replicas {
-        coordinator = coordinator.with_pool_provisioning(mint.provisioning());
-    }
-    let step = RuntimeMintStep::begin("custody_provision", &request_id);
-    match coordinator
-        .provision(&mint_draft, &protected.envelope, crate::auth::now_ts())
-        .await
-        .map_err(|_| anyhow::anyhow!("Runtime custody mint failed"))?
-    {
-        RuntimeMintCoordinatorOutcome::CustodyProvisioned { mint_id }
-            if mint_id == mint_draft.mint_id() => {}
-        RuntimeMintCoordinatorOutcome::ContentAvailable { mint_id }
-            if mint_id == mint_draft.mint_id() => {}
-        _ => {
-            return Err(runtime_custody_mint_failed(
-                &composition.diagnostics,
-                runtime_custody_composition_pool_did(composition),
-            ))
-        }
-    }
-    step.ok();
-    tracing::debug!(
-        mint_id = %hex::encode(mint_draft.mint_id().as_bytes()),
-        "runtime custody publish: object custody provisioned"
-    );
-    let content_id = runtime_protected_content_id(mint_draft.encrypted_content())?;
-    let publisher_profile_did = load_runtime_custody_profile_did(data_dir, &input.principal_id)?;
-    let requirement = RuntimeContentAvailabilityRequirement::new(
-        device_did,
-        content_id.clone(),
-        publisher_profile_did,
-        PROTECTED_CONTENT_REPLICATION_POLICY,
-        PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET,
-        PROTECTED_CONTENT_AVAILABILITY_MAX_AGE_SECS,
-        PROTECTED_CONTENT_AVAILABILITY_MAX_FUTURE_SKEW_SECS,
-    )
-    .map_err(|_| anyhow::anyhow!("Runtime custody availability requirement is invalid"))?;
-    let step = RuntimeMintStep::begin("staging", &request_id);
-    write_protected_content_object_manifest(protected.staging.path(), &protected.object_identity)?;
-    step.ok();
-    // The long one. Publishing the ciphertext and proving it replicated is what
-    // a creator sees as a stalled "Encrypt & escrow", because the whole server
-    // round trip is one request from the browser's side.
-    let step = RuntimeMintStep::begin("availability_publish", &request_id);
-    let evidence = publish_and_verify_mint_object_availability(
-        registry.as_ref(),
-        protected.staging.path(),
-        &protected.object_identity,
-        &requirement,
-        replicas.as_ref(),
-        crate::auth::now_ts,
-    )
-    .await
-    .map_err(|error| {
-        tracing::warn!(
-            mint_id = %hex::encode(mint_draft.mint_id().as_bytes()),
-            %error,
-            "Runtime custody content availability verification failed"
-        );
-        error.context(RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE)
-    })?;
-    step.ok();
-    match coordinator
-        .record_content_availability(&mint_draft, &requirement, evidence.clone())
-        .map_err(|_| anyhow::anyhow!("Runtime custody availability record failed"))?
-    {
-        RuntimeMintCoordinatorOutcome::ContentAvailable { mint_id }
-            if mint_id == mint_draft.mint_id() => {}
-        _ => anyhow::bail!("Runtime custody availability record failed"),
-    }
-    let facts = runtime_custody_library_publish_facts(
-        &input.object_uri,
-        &input.source_storage,
-        &mint_draft,
-        &content_id,
-        &evidence,
-    );
-    mint_journal
-        .mark_intent_completed(mint_intent.request_id(), mint_draft.mint_id())
-        .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
-    Ok(facts)
 }
 
-async fn resume_runtime_custody_remote_object(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-    input: &RuntimeCustodyLibraryPublishObjectInput,
-    intent: &RuntimeMintIntent,
-) -> anyhow::Result<RuntimeCustodyLibraryPublishFacts> {
-    let journal = runtime_mint_journal(data_dir);
-    let attempt = journal.current_attempt(
-        &input.principal_id,
-        &input.object_uri,
-        &input.source_storage,
-    )?;
-    let expected = RuntimeMintIntent::new_object(
-        input.principal_id.clone(),
-        &input.object_uri,
-        &input.source_storage,
-        input.wallet_account_id.clone(),
-        input.wallet_account_address.clone(),
-        input.creator_mint_source_digest,
-        input.content_type.clone(),
-        &input.clear_plaintext,
-        intent.content_access_id(),
-        intent.custody_pool(),
-        intent.custody_epoch(),
-        intent.custody_committee_authorization(),
-        intent.nodes().to_vec(),
-    )?
-    .for_attempt(attempt.attempt())?;
-    if !intent.same_authority_as(&expected) {
-        return Err(RuntimeCustodyAttemptConflict::error(
-            RuntimeCustodyAttemptConflictReason::AuthorityChanged,
-        ));
-    }
-    let record = finish_runtime_custody_remote_mint(data_dir, registry, &journal, intent, || {
-        crate::remote_seal_source::RemoteSealObjectBytes::from_authorized_bytes(
-            &input.clear_plaintext,
-            intent,
-        )
-    })
-    .await?;
-    load_completed_runtime_mint_object_facts(&journal, input, record.draft().mint_id())
-}
-
-/// The result of a v2 protect: the protected package already laid out in a
-/// private staging directory (the segments were written as they were produced,
-/// never held together), the head that commits to it, and the key envelope.
-/// Dropping it removes the staging directory.
 pub(super) struct ProtectedRuntimeCustodyMediaDash {
-    pub(super) staging: tempfile::TempDir,
+    pub(super) staging: super::mint_staging::MintStaging,
     pub(super) media_identity: CencDashMediaIdentityV2,
     pub(super) envelope: CustodyEnvelopeV1,
     creator_recovery_wrap: Option<ValidatedCreatorRecoveryWrap>,
 }
 
 impl ProtectedRuntimeCustodyMediaDash {
+    pub(super) fn reopen(data_dir: &Path, request_id: Digest32) -> anyhow::Result<Option<Self>> {
+        Ok(
+            super::mint_staging::MintStaging::open::<CencDashMediaIdentityV2>(
+                data_dir, request_id,
+            )?
+            .map(|(staging, media_identity, envelope)| Self {
+                staging,
+                media_identity,
+                envelope,
+                creator_recovery_wrap: None,
+            }),
+        )
+    }
     pub(super) fn persist_creator_recovery_wrap(
         &self,
         data_dir: &Path,
@@ -4880,15 +4387,28 @@ pub(super) async fn protect_runtime_custody_media(
 /// private staging file (each chunk was written as the provider returned it,
 /// never held together), the identity that commits to it, and the key
 /// envelope. Dropping it removes the staging directory.
-struct ProtectedRuntimeCustodyObject {
-    staging: tempfile::TempDir,
-    object_identity: ChunkedPayloadObjectIdentityV1,
-    envelope: CustodyEnvelopeV1,
+pub(super) struct ProtectedRuntimeCustodyObject {
+    pub(super) staging: super::mint_staging::MintStaging,
+    pub(super) object_identity: ChunkedPayloadObjectIdentityV1,
+    pub(super) envelope: CustodyEnvelopeV1,
     creator_recovery_wrap: Option<ValidatedCreatorRecoveryWrap>,
 }
 
 impl ProtectedRuntimeCustodyObject {
-    fn persist_creator_recovery_wrap(
+    pub(super) fn reopen(data_dir: &Path, request_id: Digest32) -> anyhow::Result<Option<Self>> {
+        Ok(
+            super::mint_staging::MintStaging::open::<ChunkedPayloadObjectIdentityV1>(
+                data_dir, request_id,
+            )?
+            .map(|(staging, object_identity, envelope)| Self {
+                staging,
+                object_identity,
+                envelope,
+                creator_recovery_wrap: None,
+            }),
+        )
+    }
+    pub(super) fn persist_creator_recovery_wrap(
         &self,
         data_dir: &Path,
         draft: &RuntimeMintDraft,
@@ -4930,7 +4450,7 @@ fn persist_creator_recovery_wrap_for_draft(
     clippy::too_many_arguments,
     reason = "object protection binds the source, creator, composition, content declaration, and durable mint intent"
 )]
-async fn protect_runtime_custody_object(
+pub(super) async fn protect_runtime_custody_object(
     data_dir: &Path,
     registry: &ProviderRegistry,
     journal: &RuntimeMintJournal,
@@ -5251,7 +4771,7 @@ async fn protect_opened_runtime_custody_object_session(
         .mark_intent_protect_finalized(request_id, handle)
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
     Ok(ProtectedRuntimeCustodyObject {
-        staging,
+        staging: super::mint_staging::MintStaging::Temporary(staging),
         object_identity,
         envelope,
         creator_recovery_wrap,
@@ -5650,7 +5170,7 @@ async fn protect_opened_runtime_custody_session(
         .mark_intent_protect_finalized(request_id, handle)
         .map_err(|_| anyhow::anyhow!("Runtime custody mint intent is unavailable"))?;
     Ok(ProtectedRuntimeCustodyMediaDash {
-        staging,
+        staging: super::mint_staging::MintStaging::Temporary(staging),
         media_identity,
         envelope,
         creator_recovery_wrap,
@@ -5820,4 +5340,18 @@ pub(crate) fn retire_runtime_custody_purchase_attempt(
         ) && current.acquisition_stage.effect_id == attempt.acquisition_stage.effect_id
             && current.created_at == attempt.created_at
     })
+}
+
+#[cfg(test)]
+mod handoff_pending_tests {
+    use super::*;
+    #[test]
+    fn handoff_listing_wait_is_typed_and_requires_no_person() {
+        let pending = RuntimeCustodyEffectPending::awaiting_handoff_listing();
+        assert_eq!(pending.reason_label(), "handoff_listing");
+        assert!(!pending.awaits_person());
+        assert_eq!(pending.as_json()["awaits_person"], false);
+        assert!(pending.as_json().get("connector_id").is_none());
+        assert!(pending.to_string().contains("listing for recovery"));
+    }
 }

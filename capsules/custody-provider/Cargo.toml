@@ -10,6 +10,7 @@ name = "custody-provider"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 ed25519-dalek = "2.1"
 elastos-protected-content-contracts = { path = "../../elastos/crates/elastos-protected-content-contracts" }
 elastos-protected-content-custody = { path = "../../elastos/crates/elastos-protected-content-custody" }

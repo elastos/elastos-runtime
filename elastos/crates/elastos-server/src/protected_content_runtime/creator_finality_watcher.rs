@@ -226,6 +226,26 @@ fn read_creator_finality_watch_path(path: &Path) -> anyhow::Result<CreatorFinali
     Ok(watch)
 }
 
+/// When the mint's finality watch was recorded, if it is readable.
+pub(crate) fn creator_finality_watch_recorded_at(
+    data_dir: &Path,
+    mint_id: Digest32,
+) -> Option<u64> {
+    read_creator_finality_watch_path(&creator_finality_watch_path(data_dir, mint_id))
+        .ok()
+        .map(|watch| watch.recorded_at)
+}
+
+pub(super) fn creator_finality_watch_principal(
+    data_dir: &Path,
+    mint_id: Digest32,
+) -> anyhow::Result<String> {
+    Ok(
+        read_creator_finality_watch_path(&creator_finality_watch_path(data_dir, mint_id))?
+            .principal_id,
+    )
+}
+
 /// Persist before binding the effect in the mint journal. `replace_existing`
 /// is true only while no journal effect exists, so a retry can replace a watch
 /// left before effect creation with its current launch authority.
@@ -423,6 +443,67 @@ fn load_creator_finality_watches(
     Ok(watches)
 }
 
+/// How the chain names a settled mint: what the listing index will name it
+/// once it is published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingFinalityChainName {
+    pub(crate) chain_namespace: String,
+    pub(crate) ledger: String,
+    pub(crate) token_id: String,
+}
+
+/// When this Home's own mint at (`chain_namespace`, `ledger`, `token_id`) is
+/// expected to be final, if it is one still waiting for finality: a watch is
+/// on record and its mint's transaction settled with that chain name.
+pub(crate) fn creator_pending_finality_ready_at(
+    data_dir: &Path,
+    chain_namespace: &str,
+    ledger: &str,
+    token_id: &str,
+    now: u64,
+) -> anyhow::Result<Option<u64>> {
+    let watches = load_creator_finality_watches(data_dir)?;
+    if watches.is_empty() {
+        return Ok(None);
+    }
+    let journal = super::runtime_mint_journal(data_dir);
+    let terminal_of = |mint_id: Digest32| {
+        let mint = journal.load(mint_id).ok()?;
+        let terminal = mint.creator_state()?.terminal()?;
+        Some(PendingFinalityChainName {
+            chain_namespace: terminal.chain_namespace().to_string(),
+            ledger: terminal.ledger().to_string(),
+            token_id: terminal.token_id().to_string(),
+        })
+    };
+    Ok(pending_finality_ready_at(
+        &watches,
+        terminal_of,
+        chain_namespace,
+        ledger,
+        token_id,
+        now,
+    ))
+}
+
+/// The matching itself, compared the way the listing index compares.
+fn pending_finality_ready_at(
+    watches: &BTreeMap<Digest32, CreatorFinalityWatchV1>,
+    terminal_of: impl Fn(Digest32) -> Option<PendingFinalityChainName>,
+    chain_namespace: &str,
+    ledger: &str,
+    token_id: &str,
+    now: u64,
+) -> Option<u64> {
+    watches.iter().find_map(|(mint_id, watch)| {
+        let name = terminal_of(*mint_id)?;
+        (name.chain_namespace == chain_namespace
+            && name.ledger.eq_ignore_ascii_case(ledger)
+            && name.token_id.eq_ignore_ascii_case(token_id))
+        .then(|| super::creator_finality_ready_at(Some(watch.recorded_at), now))
+    })
+}
+
 /// Scan journal records independently of the watch directory. A normal
 /// EffectRaised record always has a watch because the watch is fsynced first;
 /// a missing watch is retained and reported rather than reconstructed from
@@ -460,8 +541,8 @@ fn eligible_open_creator_mints(data_dir: &Path) -> anyhow::Result<BTreeSet<Diges
         let needs_finality = match creator.stage() {
             elastos_protected_content_runtime::RuntimeMintCreatorStage::EffectRaised => true,
             elastos_protected_content_runtime::RuntimeMintCreatorStage::Settled => {
-                match creator_finality_publication_recorded(data_dir, mint_id, None) {
-                    Ok(recorded) => !recorded,
+                match creator_finality_publication_state(data_dir, mint_id, None) {
+                    Ok(state) => state == CreatorFinalityAdvance::Pending,
                     Err(error) => {
                         // One damaged historical listing stays on disk for
                         // operator recovery, but cannot stop unrelated watch
@@ -488,18 +569,19 @@ fn eligible_open_creator_mints(data_dir: &Path) -> anyhow::Result<BTreeSet<Diges
     Ok(eligible)
 }
 
-/// Whether the Library has durably recorded this local creator listing.
+/// The Library record tells the watcher whether to continue publishing, stop
+/// for operator recovery, or retire a completed listing.
 ///
 /// A settled journal entry remains for the lifetime of the mint, so its stage
 /// alone cannot distinguish an unfinished listing from normal history. The
 /// listing origin supplies the owner and URI needed for that distinction.
-pub(crate) fn creator_finality_publication_recorded(
+pub(crate) fn creator_finality_publication_state(
     data_dir: &Path,
     mint_id: Digest32,
     expected_principal_id: Option<&str>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<CreatorFinalityAdvance> {
     let Some(listing) = super::load_runtime_custody_listing(data_dir, mint_id)? else {
-        return Ok(false);
+        return Ok(CreatorFinalityAdvance::Pending);
     };
     let super::RuntimeCustodyListingOrigin::LocalCreator {
         principal_id,
@@ -511,7 +593,7 @@ pub(crate) fn creator_finality_publication_recorded(
             expected_principal_id.is_none(),
             "creator finality listing has a non-creator origin"
         );
-        return Ok(false);
+        return Ok(CreatorFinalityAdvance::Pending);
     };
     if let Some(expected) = expected_principal_id {
         anyhow::ensure!(
@@ -519,17 +601,45 @@ pub(crate) fn creator_finality_publication_recorded(
             "creator finality listing belongs to a different principal"
         );
     }
-    Ok(crate::library::listing_publication_recorded(
-        data_dir,
-        principal_id,
-        listing_uri,
-    ))
+    let mint = super::runtime_mint_journal(data_dir).load(mint_id)?;
+    let complete = if mint.custody_terminal()
+        == Some(elastos_protected_content_runtime::RuntimeCustodyTerminalKind::QuorumProvisioned)
+    {
+        let proof = mint
+            .quorum_evidence()
+            .ok_or_else(|| anyhow::anyhow!("quorum publication has no retained evidence"))?;
+        if crate::library::quorum_listing_recovery_recorded(
+            data_dir,
+            principal_id,
+            mint_id,
+            listing_uri,
+            proof.provisioning_id().digest(),
+        ) {
+            return Ok(CreatorFinalityAdvance::Deactivated);
+        }
+        crate::library::quorum_listing_publication_recorded(
+            data_dir,
+            principal_id,
+            mint_id,
+            listing_uri,
+            proof.provisioning_id().digest(),
+        )
+    } else {
+        crate::library::listing_publication_recorded(data_dir, principal_id, listing_uri)
+    };
+    Ok(if complete {
+        CreatorFinalityAdvance::Completed
+    } else {
+        CreatorFinalityAdvance::Pending
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CreatorFinalityObservedState {
     Awaiting,
     ClosedWithoutSignature,
+    FinalizedRevert,
+    CannotLand,
     Signed,
     Mined,
     Settled,
@@ -549,7 +659,9 @@ pub(crate) const fn creator_finality_action(
 ) -> CreatorFinalityAction {
     match observed {
         CreatorFinalityObservedState::Awaiting => CreatorFinalityAction::Wait,
-        CreatorFinalityObservedState::ClosedWithoutSignature => CreatorFinalityAction::Deactivate,
+        CreatorFinalityObservedState::ClosedWithoutSignature
+        | CreatorFinalityObservedState::FinalizedRevert
+        | CreatorFinalityObservedState::CannotLand => CreatorFinalityAction::Deactivate,
         CreatorFinalityObservedState::Signed
         | CreatorFinalityObservedState::Mined
         | CreatorFinalityObservedState::Settled => CreatorFinalityAction::Advance,
@@ -616,6 +728,10 @@ where
                 clear_creator_finality_watch_if_current(&state.data_dir, &watch)?;
             }
             Ok(CreatorFinalityAdvance::Pending) => {}
+            Err(error) if super::is_expected_wait(&error) => tracing::debug!(
+                mint_id = %hex::encode(mint_id.as_bytes()),
+                "creator finality watcher: still waiting for finality"
+            ),
             Err(error) => tracing::warn!(
                 mint_id = %hex::encode(mint_id.as_bytes()),
                 error = %error,
@@ -768,6 +884,100 @@ mod tests {
                 capsule_uri: None,
             },
         }
+    }
+
+    /// A pending mint is found by the chain name its terminal evidence gives
+    /// it; any other ledger, token or chain, or a mint with no terminal yet,
+    /// is not this Home's pending item.
+    #[test]
+    fn a_pending_mint_is_matched_only_by_its_own_chain_name() {
+        let now = 10_000;
+        let mut watches = BTreeMap::new();
+        let mut recorded = watch();
+        recorded.recorded_at = now - 300;
+        watches.insert(digest(0x31), recorded);
+        let ledger = "0x00000000000000000000000000000000000000aa";
+        let terminal_of = |mint_id: Digest32| {
+            (mint_id == digest(0x31)).then(|| PendingFinalityChainName {
+                chain_namespace: "eip155:8453".to_string(),
+                ledger: ledger.to_string(),
+                token_id: "0x2c".to_string(),
+            })
+        };
+        let expected =
+            crate::protected_content_runtime::creator_finality_ready_at(Some(now - 300), now);
+        assert_eq!(
+            pending_finality_ready_at(&watches, terminal_of, "eip155:8453", ledger, "0x2c", now),
+            Some(expected)
+        );
+        // The ledger is compared the way the listing index compares it.
+        assert_eq!(
+            pending_finality_ready_at(
+                &watches,
+                terminal_of,
+                "eip155:8453",
+                &ledger.to_ascii_uppercase().replace("0X", "0x"),
+                "0x2c",
+                now
+            ),
+            Some(expected)
+        );
+        for (namespace, other_ledger, token_id) in [
+            (
+                "eip155:8453",
+                "0x00000000000000000000000000000000000000bb",
+                "0x2c",
+            ),
+            ("eip155:8453", ledger, "0x2d"),
+            ("eip155:1", ledger, "0x2c"),
+        ] {
+            assert_eq!(
+                pending_finality_ready_at(
+                    &watches,
+                    terminal_of,
+                    namespace,
+                    other_ledger,
+                    token_id,
+                    now
+                ),
+                None,
+                "{namespace} {other_ledger} {token_id}"
+            );
+        }
+        // A watch whose transaction has not settled names no token yet.
+        assert_eq!(
+            pending_finality_ready_at(&watches, |_| None, "eip155:8453", ledger, "0x2c", now),
+            None
+        );
+    }
+
+    /// On disk: a watch whose mint the journal does not hold matches nothing.
+    #[test]
+    fn a_watch_without_a_settled_mint_is_not_pending_finality() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            creator_pending_finality_ready_at(
+                home.path(),
+                "eip155:84532",
+                "0x1111111111111111111111111111111111111111",
+                "0x1",
+                100
+            )
+            .unwrap(),
+            None
+        );
+        persist_creator_finality_watch(home.path(), &watch(), false, false).unwrap();
+        assert_eq!(
+            creator_pending_finality_ready_at(
+                home.path(),
+                "eip155:84532",
+                "0x1111111111111111111111111111111111111111",
+                "0x1",
+                100
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

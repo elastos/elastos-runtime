@@ -353,7 +353,7 @@ test("audit_j3_f10 one dropped read is asked again within seconds, not at the ri
         payload: {
           status: "error",
           code: "pool_read_unavailable",
-          message: "This file isn't available from the pool right now. Try again later.",
+          message: "This file isn't available from its hosting pool right now. Try again later.",
         },
       },
       partReply("seg1"),

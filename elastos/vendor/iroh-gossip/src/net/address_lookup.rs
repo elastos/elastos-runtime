@@ -43,6 +43,24 @@ impl Default for RetentionOpts {
 /// then adds endpoint addresses as received with Join or ForwardJoin messages.
 #[derive(Debug, Clone)]
 pub(crate) struct GossipAddressLookup {
+    target: Arc<RwLock<Arc<RwLock<Arc<GossipAddressLookupCore>>>>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RegisteredGossipAddressLookup(Arc<RwLock<Arc<GossipAddressLookupCore>>>);
+
+impl AddressLookup for RegisteredGossipAddressLookup {
+    fn resolve(
+        &self,
+        endpoint_id: EndpointId,
+    ) -> Option<BoxStream<Result<address_lookup::Item, address_lookup::Error>>> {
+        let core = Arc::clone(&*self.0.read().expect("poisoned"));
+        core.resolve(endpoint_id)
+    }
+}
+
+#[derive(Debug)]
+struct GossipAddressLookupCore {
     endpoints: NodeMap,
     received_addr_filter: iroh::address_lookup::AddrFilter,
     _task_handle: Arc<AbortOnDropHandle<()>>,
@@ -71,12 +89,61 @@ impl GossipAddressLookup {
     }
 
     pub(crate) fn with_filter(filter: iroh::address_lookup::AddrFilter) -> Self {
-        let mut lookup = Self::new();
-        lookup.received_addr_filter = filter;
-        lookup
+        let core = GossipAddressLookupCore::with_opts(Default::default(), filter);
+        Self::from_core(core)
     }
 
     pub(crate) fn with_opts(opts: RetentionOpts) -> Self {
+        let core = GossipAddressLookupCore::with_opts(opts, Default::default());
+        Self::from_core(core)
+    }
+
+    fn from_core(core: GossipAddressLookupCore) -> Self {
+        let slot = Arc::new(RwLock::new(Arc::new(core)));
+        Self {
+            target: Arc::new(RwLock::new(slot)),
+        }
+    }
+
+    #[allow(clippy::let_and_return)]
+    fn core(&self) -> Arc<GossipAddressLookupCore> {
+        let target = self.target.read().expect("poisoned");
+        let core = Arc::clone(&*target.read().expect("poisoned"));
+        drop(target);
+        core
+    }
+
+    pub(crate) fn registered(&self) -> RegisteredGossipAddressLookup {
+        RegisteredGossipAddressLookup(Arc::clone(&*self.target.read().expect("poisoned")))
+    }
+
+    pub(crate) fn adopt_from(&self, staged: &Self) {
+        // Redirect the retired actor to an isolated discarded slot while
+        // holding `self.target.write()` BEFORE publishing `staged_core` into
+        // `live_slot`, so no concurrent reader on `self` can ever observe `staged_core`.
+        let retired_slot = Arc::new(RwLock::new(Arc::new(GossipAddressLookupCore::with_opts(
+            Default::default(),
+            Default::default(),
+        ))));
+        let live_slot = {
+            let mut old_target = self.target.write().expect("poisoned");
+            std::mem::replace(&mut *old_target, retired_slot)
+        };
+        let staged_core = staged.core();
+        *live_slot.write().expect("poisoned") = staged_core;
+        *staged.target.write().expect("poisoned") = live_slot;
+    }
+
+    pub(crate) fn add(&self, endpoint_info: impl Into<EndpointInfo>) {
+        self.core().add(endpoint_info);
+    }
+}
+
+impl GossipAddressLookupCore {
+    fn with_opts(
+        opts: RetentionOpts,
+        received_addr_filter: iroh::address_lookup::AddrFilter,
+    ) -> Self {
         let endpoints: NodeMap = Default::default();
         let task = {
             let endpoints = Arc::downgrade(&endpoints);
@@ -97,7 +164,7 @@ impl GossipAddressLookup {
         };
         Self {
             endpoints,
-            received_addr_filter: Default::default(),
+            received_addr_filter,
             _task_handle: Arc::new(AbortOnDropHandle::new(task)),
         }
     }
@@ -106,7 +173,7 @@ impl GossipAddressLookup {
     ///
     /// The provided addresses come first, then the ones already stored, up to
     /// [`MAX_ADDRS`]. The user data is overwritten.
-    pub(crate) fn add(&self, endpoint_info: impl Into<EndpointInfo>) {
+    fn add(&self, endpoint_info: impl Into<EndpointInfo>) {
         let last_updated = SystemTime::now();
         let EndpointInfo { endpoint_id, data } = endpoint_info.into();
         let data = data.apply_filter(&self.received_addr_filter);
@@ -123,9 +190,7 @@ impl GossipAddressLookup {
         stored.data.set_user_data(data.user_data().cloned());
         stored.last_updated = last_updated;
     }
-}
 
-impl AddressLookup for GossipAddressLookup {
     fn resolve(
         &self,
         endpoint_id: EndpointId,
@@ -139,10 +204,19 @@ impl AddressLookup for GossipAddressLookup {
             .as_micros() as u64;
         let item = address_lookup::Item::new(
             EndpointInfo::from_parts(endpoint_id, info.data.clone()),
-            Self::PROVENANCE,
+            GossipAddressLookup::PROVENANCE,
             Some(last_updated),
         );
         Some(stream::iter(Some(Ok(item))).boxed())
+    }
+}
+
+impl AddressLookup for GossipAddressLookup {
+    fn resolve(
+        &self,
+        endpoint_id: EndpointId,
+    ) -> Option<BoxStream<Result<address_lookup::Item, address_lookup::Error>>> {
+        self.core().resolve(endpoint_id)
     }
 }
 
@@ -246,7 +320,8 @@ mod tests {
             disco.add(EndpointAddr::new(id).with_ip_addr(addr(port)));
         }
 
-        let endpoints = disco.endpoints.read().expect("poisoned");
+        let core = disco.core();
+        let endpoints = core.endpoints.read().expect("poisoned");
         let ip_addrs: Vec<_> = endpoints[&id].data.ip_addrs().copied().collect();
         assert_eq!(ip_addrs.len(), MAX_ADDRS);
         assert_eq!(ip_addrs[0], addr(999), "the newest address comes first");

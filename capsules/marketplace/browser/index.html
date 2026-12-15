@@ -92,6 +92,7 @@
           </span>
           <span class="store-nav-label-text">Media</span>
         </button>
+        <p id="media-off-note" class="store-nav-policy-note" hidden>Media is hidden because protected content is turned off in Home configuration.</p>
       </nav>
 
       <div class="store-nav-section-label">Categories</div>
@@ -162,9 +163,25 @@
   <div id="detail-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-label="App details">
     <article id="detail-content" class="app-detail-modal" tabindex="-1"></article>
   </div>
+  <dialog id="fee-replacement-dialog" class="app-detail-modal" aria-labelledby="fee-replacement-title">
+    <form novalidate>
+      <div class="modal-body">
+        <label id="fee-replacement-title" class="modal-section-title" for="fee-replacement-hash">Replacement transaction hash</label>
+        <p class="store-inline-note">Use the new hash from your wallet if you sped up this purchase.</p>
+        <input id="fee-replacement-hash" name="replacement_hash" class="store-import-input" type="text" maxlength="128" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <p class="store-inline-note" role="status"></p>
+      </div>
+      <footer class="modal-footer">
+        <div class="modal-footer-actions">
+          <button class="modal-btn secondary" type="button" data-close-replacement>Cancel</button>
+          <button class="modal-btn primary" type="submit">Check transaction</button>
+        </div>
+      </footer>
+    </form>
+  </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="marketplace.js?v=marketplace-20261203a"></script>
+  <script type="module" src="marketplace.js?v=marketplace-20261206a"></script>
 </body>
 </html>

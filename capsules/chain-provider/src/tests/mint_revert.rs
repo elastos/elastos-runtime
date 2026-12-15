@@ -78,6 +78,22 @@ fn reverted_mint_source_at(
     transaction: Value,
     replay: RpcReply,
 ) -> String {
+    reverted_mint_source_with_finality(
+        head,
+        canonical_block,
+        transaction,
+        replay,
+        RpcReply::Result(Value::Null),
+    )
+}
+
+fn reverted_mint_source_with_finality(
+    head: &str,
+    canonical_block: Value,
+    transaction: Value,
+    replay: RpcReply,
+    finalized: RpcReply,
+) -> String {
     let call = json!({
         "from": CREATOR,
         "to": LEDGER,
@@ -111,6 +127,11 @@ fn reverted_mint_source_at(
             RpcReply::Result(transaction),
         ),
         ("eth_call", json!([call, BLOCK]), replay),
+        (
+            "eth_getBlockByNumber",
+            json!(["finalized", false]),
+            finalized,
+        ),
     ])
 }
 
@@ -234,6 +255,57 @@ fn other_revert_stays_failed() {
             "protected_content_mint_receipt_failed"
         );
     }
+}
+
+#[test]
+fn finalized_ordinary_mint_revert_requires_two_matching_sources() {
+    let source = |finalized: Value| {
+        reverted_mint_source_with_finality(
+            DEEP_HEAD,
+            canonical_block_json(BLOCK, BLOCK_HASH, vec![HASH]),
+            attempted_transaction(),
+            ordinary_revert(),
+            RpcReply::Result(finalized),
+        )
+    };
+    let finalized = finalized_block_json_at(BLOCK, BLOCK_HASH, 5);
+    assert_eq!(
+        mint_receipt_code(vec![source(finalized.clone()), source(Value::Null)]),
+        "protected_content_mint_receipt_failed"
+    );
+    assert_eq!(
+        mint_receipt_code(vec![
+            source(finalized.clone()),
+            source(finalized_block_json_at("0x29", BLOCK_HASH, 5)),
+        ]),
+        "protected_content_mint_revert_pending"
+    );
+    assert_eq!(
+        mint_receipt_code(vec![source(finalized.clone()), source(finalized)]),
+        "protected_content_mint_receipt_finalized_revert"
+    );
+}
+
+#[test]
+fn finalized_revert_succeeds_even_when_non_archive_rpc_cannot_replay_old_state() {
+    let pruned_state_error = RpcReply::Error(json!({
+        "code": -32000,
+        "message": "missing trie node for historical state",
+    }));
+    let finalized = finalized_block_json_at(BLOCK, BLOCK_HASH, 5);
+    let source = || {
+        reverted_mint_source_with_finality(
+            DEEP_HEAD,
+            canonical_block_json(BLOCK, BLOCK_HASH, vec![HASH]),
+            attempted_transaction(),
+            pruned_state_error.clone(),
+            RpcReply::Result(finalized.clone()),
+        )
+    };
+    assert_eq!(
+        mint_receipt_code(vec![source(), source()]),
+        "protected_content_mint_receipt_finalized_revert"
+    );
 }
 
 #[test]

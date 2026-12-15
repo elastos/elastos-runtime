@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { parseRuntimeCustodyListings, runtimeListingStateCopy, uint256Decimal } from "./listing.js";
+import { marketListingStartFromInput, parseRuntimeCustodyListings, runtimeListingStateCopy, uint256Decimal } from "./listing.js";
+import { catalogCardControl } from "./market-card.js";
 import { createReadSlots } from "./market-access.js";
 
 const PAGE = process.env.MARKETPLACE_PAGE_UNDER_TEST || new URL("../marketplace.js", import.meta.url);
@@ -49,13 +50,12 @@ function importActionHarness({ withoutUuid = false, failImport = false } = {}) {
   const slotAdmissions = [];
   const marketReadSlots = createReadSlots(2);
   let ids = 0;
-  const page = new Function("fetch", "crypto", "marketReadSlots", `
+  const page = new Function("fetch", "crypto", "marketReadSlots", "marketListingStartFromInput", `
     const homeToken = "fixture-home-token";
     let importInFlight = false;
     const els = { importInput: { value: "" }, importSubmit: {
       disabled: false, setAttribute() {}, removeAttribute() {}
     } };
-    const marketLinkFromInput = (value) => value;
     const legacyListingUriFromLink = (value) => value;
     const showToast = () => {};
     const publicError = (value) => value;
@@ -71,7 +71,7 @@ function importActionHarness({ withoutUuid = false, failImport = false } = {}) {
     if (failImport && route.endsWith("/import_runtime_custody")) throw new Error("unavailable");
     return { ok: true, json: async () => route === "/api/apps/marketplace/listing"
       ? { legacy_listing: true } : { status: "ok", data: {} } };
-  }, withoutUuid ? {} : { randomUUID: () => `00000000-0000-4000-8000-${String(++ids).padStart(12, "0")}` }, marketReadSlots);
+  }, withoutUuid ? {} : { randomUUID: () => `00000000-0000-4000-8000-${String(++ids).padStart(12, "0")}` }, marketReadSlots, marketListingStartFromInput);
   return { ...page, calls, slotAdmissions, marketReadSlots };
 }
 
@@ -95,6 +95,15 @@ test("one Add listing action joins lookup and legacy import, and the next click 
   }
   assert.deepEqual(JSON.parse(page.calls[0].init.body), { start: { token_uri: link } });
   assert.deepEqual(JSON.parse(page.calls[1].init.body), { listing_uri: link });
+});
+
+test("a site link identifies a single item and cannot start a legacy folder import", async () => {
+  const page = importActionHarness();
+  const ledger = `0x${"ab".repeat(20)}`;
+  await page.importListing(`https://base.ela.city/cinema/view/${ledger}/42`);
+  assert.deepEqual(page.calls.map(({ route, init }) => [route, JSON.parse(init.body)]), [
+    ["/api/apps/marketplace/listing", { start: { item: { ledger, token_id: "0x2a" } } }],
+  ]);
 });
 
 test("unrelated listing reads and object operations omit the optional action header", async () => {
@@ -134,7 +143,7 @@ test("Add listing still carries a trace ID when randomUUID is unavailable", asyn
   assert.equal(ids[0], ids[1]);
 });
 
-test("successful Add reloads the real parser and Explore cards without hiding fetched or granted rows", async () => {
+test("Add shows verified local cards with the catalog online, loading or unreachable", async () => {
   const cid = `bafy${"a".repeat(55)}`;
   const row = {
     schema: "elastos.library.runtime-custody-listing/v1", mint_id: "ab".repeat(32),
@@ -153,6 +162,7 @@ test("successful Add reloads the real parser and Explore cards without hiding fe
   const names = ["importListing", "readMarketListing", "requestMarketListing", "postObjectProvider",
     "loadMediaData", "showToast", "renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup",
     "exploreSourceItems", "filteredMediaListings",
+    "marketPendingMarkup", "catalogActionButton", "catalogLedgerKey", "isSoldOut",
     "sortExploreListings", "groupExploreListings", "exploreGroupFor", "exploreGroupId", "shelfNotice",
     "renderMediaCard", "cardStateName", "statusTag", "priceBlock", "mediaCardSubtitle",
     "cardActions", "cardSecondaryActions", "mediaActionButton", "buyStateNoteMarkup", "availabilitySummary"];
@@ -164,10 +174,9 @@ test("successful Add reloads the real parser and Explore cards without hiding fe
     return source.slice(start, end + 4);
   }).join("\n");
   const calls = [];
-  // Only DOM plumbing, decoration and optional cover fetching are doubles.
-  // Add, local reload, parsing, dedup, grouping, cards and action buttons run
-  // the shipping functions. This is not a browser/remote playback test.
-  const page = new Function("fetch", "parseRuntimeCustodyListings", "uint256Decimal", "marketReadSlots", `
+  // Use the page’s Add, reload, filters, cards and action buttons. The fixture
+  // supplies Runtime responses, chain access states, and DOM plumbing.
+  const page = new Function("fetch", "parseRuntimeCustodyListings", "uint256Decimal", "marketReadSlots", "catalogCardControl", "marketListingStartFromInput", `
     const homeToken = "fixture-home-token";
     const crypto = { randomUUID: () => "fixture-add-action" };
     const window = { setTimeout() { return 1; }, clearTimeout() {} };
@@ -186,7 +195,13 @@ test("successful Add reloads the real parser and Explore cards without hiding fe
     const EXPLORE_ROW_LIMIT = 8, MAX_RUNTIME_CUSTODY_LISTINGS = 128;
     const listingMetadata = new Map(), pendingDownloads = new Set(), pendingMediaBuys = new Map();
     const itemKey = (item) => item.mintId || item.catalogId || "";
-    const marketLinkFromInput = (value) => value, legacyListingUriFromLink = (value) => value;
+    const accessWatch = { state: () => state.cardAccess, listing: () => null };
+    const finalityWatch = { pendingReadyAt: () => null };
+    const marketAssetReadability = new Map(), marketAssetItems = new Map();
+    const pendingMarketDownloads = new Set(), catalogListingLoading = new Set();
+    const formatMoney = (item) => ({ value: item.price, title: "" });
+    const skeletonCards = () => "", addCardTile = () => "";
+    const legacyListingUriFromLink = (value) => value;
     const publicError = (value) => value, escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
     const icons = { media: "" }, spriteIcon = () => "", formatBadge = () => "MP4";
     const ownedLabel = () => "Purchased", sellerByline = () => "Seller";
@@ -200,7 +215,7 @@ test("successful Add reloads the real parser and Explore cards without hiding fe
     const data = route.endsWith("/listing") ? { legacy_listing: true }
       : { status: "ok", data: route.endsWith("list_runtime_custody") ? payload : { status: "verified" } };
     return { ok: true, json: async () => data };
-  }, parseRuntimeCustodyListings, uint256Decimal, createReadSlots(2));
+  }, parseRuntimeCustodyListings, uint256Decimal, createReadSlots(2), catalogCardControl, marketListingStartFromInput);
   await page.importListing(`elastos://${cid}`);
   assert.deepEqual(calls, ["/api/apps/marketplace/listing", "/api/provider/object/import_runtime_custody",
     "/api/provider/object/list_runtime_custody"]);
@@ -215,4 +230,33 @@ test("successful Add reloads the real parser and Explore cards without hiding fe
   page.state.mediaTab = "mine";
   page.renderExploreSections();
   assert.equal(page.els.storeSections.innerHTML, "No protected items yet", "My listings remains creator-only");
+  page.state.mediaTab = "explore";
+  page.state.catalogReady = false;
+  page.state.catalogFailed = true;
+  page.state.cardAccess = "available";
+  payload.listings = [
+    { ...row, access_state: "available" },
+    { ...row, mint_id: "ef".repeat(32), display_name: "Creator-only film", access_state: "creator" },
+    { ...row, mint_id: "bad", display_name: "Malformed listing" },
+  ];
+  await page.importListing(`elastos://${cid}`);
+  const offline = page.els.storeSections.innerHTML;
+  assert.match(offline, /Couldn’t reach the market/);
+  assert.match(offline, /data-action="retry-market"/);
+  assert.match(offline, /Listings on this Home/);
+  assert.match(offline, /Added clip\.mp4/);
+  assert.match(offline, new RegExp(`data-action="buy-media" data-mint="${row.mint_id}"`));
+  assert.doesNotMatch(offline, /open-media|share-listing|Creator-only film|Malformed listing/);
+  assert.equal((offline.match(/<article /g) || []).length, 1);
+  assert.equal(page.state.mediaRejected, 1);
+  page.state.catalogLoading = true;
+  page.state.cardAccess = "no_account";
+  page.renderExploreSections();
+  assert.match(page.els.storeSections.innerHTML, /Loading the market/);
+  assert.match(page.els.storeSections.innerHTML, /data-action="open-wallet"/);
+  assert.doesNotMatch(page.els.storeSections.innerHTML, /data-action="buy-media"/);
+  page.state.mediaTab = "mine";
+  page.renderExploreSections();
+  assert.match(page.els.storeSections.innerHTML, /Creator-only film/);
+  assert.doesNotMatch(page.els.storeSections.innerHTML, /Added clip|Loading the market/);
 });

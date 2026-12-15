@@ -26,6 +26,8 @@ use sha2::Digest;
 const AVAILABILITY_RECEIPT_SCHEMA: &str = "elastos.content.availability.receipt/v1";
 const AVAILABILITY_RECEIPT_DOMAIN: &str = "elastos.content.availability.receipt.v1";
 const AVAILABILITY_DASHBOARD_SCHEMA: &str = "elastos.content.availability.dashboard/v1";
+mod admission_receipt;
+pub(crate) use admission_receipt::MINT_HANDOFF_PROTOCOL;
 const CONTENT_ADMISSION_DOMAIN: &str = "elastos.content.admission.v1";
 /// The policies a publisher sends when it asks one admitted peer to hold one
 /// copy on itself. `carrier_replica` asks for the copy; `carrier_block_graph_import`
@@ -2640,6 +2642,7 @@ pub(crate) async fn publish_directory_via_provider_with_kind_and_requirements(
 }
 
 /// Stream a verified, Runtime-owned protected package through Content.
+#[cfg(test)]
 pub(crate) async fn publish_staged_protected_content(
     registry: &ProviderRegistry,
     dir: &Path,
@@ -2685,6 +2688,7 @@ async fn publish_directory_with_file_cids(
     published_directory_cids(&response)
 }
 
+#[cfg(test)]
 fn published_directory_cids(
     response: &Value,
 ) -> anyhow::Result<(String, BTreeMap<String, String>)> {
@@ -4375,7 +4379,7 @@ impl ContentProvider {
                 admission["storage_market_admission"] = market_decision;
             }
         }
-        let receipt = self.sign_admission_receipt(&admission)?;
+        let receipt = self.sign_admission_receipt(request, &mut admission)?;
 
         Ok(provider_ok(json!({
             "cid": cid,
@@ -6172,28 +6176,6 @@ impl ContentProvider {
         });
         append_jsonl(&self.operator_alert_receipts_path(), &receipt)?;
         Ok(receipt)
-    }
-
-    fn sign_admission_receipt(&self, admission: &Value) -> Result<Value, ProviderError> {
-        let (signing_key, _) =
-            elastos_identity::load_or_create_did(&self.data_dir).map_err(|err| {
-                ProviderError::Provider(format!(
-                    "content admission receipt signer unavailable: {err}"
-                ))
-            })?;
-        let payload = serde_json::to_string(admission).map_err(|err| {
-            ProviderError::Provider(format!("content admission receipt encode failed: {err}"))
-        })?;
-        let (signature, signer_did) = crate::crypto::domain_separated_sign(
-            &signing_key,
-            CONTENT_ADMISSION_DOMAIN,
-            payload.as_bytes(),
-        );
-        Ok(json!({
-            "payload": admission,
-            "signature": signature,
-            "signer_did": signer_did,
-        }))
     }
 
     fn sign_federated_quota_ledger_exchange_request(

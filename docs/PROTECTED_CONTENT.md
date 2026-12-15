@@ -422,6 +422,13 @@ resolve again; this is not a 20-second budget for the whole Open journey.
 Active viewer reads and the cached listing projection do not perform this
 network refresh.
 
+The viewer and custody Home use the same pool session protocol. Preparation
+returns an encrypted continuation for that viewer endpoint. The custody Home
+verifies the Wallet-approved release before it reserves a session or stages
+content. For version 2 pool session ops (`session.prepare.v2`, `session.open.v2`),
+update every custody pool member Home before viewer Homes. Mixed-version pools
+surface an upgrade instruction instead of a retry loop when no member can answer.
+
 A signed v3 descriptor can carry more than one epoch. The owner signer keeps
 the exact prior epoch bundles and member routes when signing for a different
 installed composition of the same pool. Existing assets still require an

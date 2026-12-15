@@ -120,8 +120,8 @@ export function createWalletCreateAccountFlow({
       closeModal();
       showStatus(
         accountType === "bitcoin"
-          ? `${label} created.`
-          : `${label} EVM address created.`,
+          ? `${label} created. Save a new Recovery Kit in System to include this address.`
+          : `${label} EVM address created. Save a new Recovery Kit in System to include this address.`,
         "success",
       );
       notifyHomeSummaryChanged();
@@ -201,7 +201,10 @@ export function createWalletCreateAccountFlow({
         }),
       });
       closeModal();
-      showStatus("Wallet recovery key imported.", "success");
+      showStatus(
+        "Wallet recovery key imported. Save a new Recovery Kit in System to include this address.",
+        "success",
+      );
       notifyHomeSummaryChanged();
       await refreshWalletState();
     } catch (error) {

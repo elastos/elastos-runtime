@@ -217,8 +217,10 @@ test("behaviour gate bails only when ELASTOS_TEST_BAIL is set", t => {
   assert.ifError(bailed.error);
   assert.notEqual(bailed.status, 0);
   assert.match(bailed.stderr, /--bail: .*scripts\/fixture\.test\.mjs failed/);
-  const full = suite(t, "fail.mjs");
-  assert.ifError(full.error);
-  assert.notEqual(full.status, 0);
-  assert.doesNotMatch(full.stderr, /--bail/);
+  for (const extraEnv of [{}, { ELASTOS_TEST_BAIL: "0" }]) {
+    const full = suite(t, "fail.mjs", 10_000, {}, extraEnv);
+    assert.ifError(full.error);
+    assert.notEqual(full.status, 0);
+    assert.doesNotMatch(full.stderr, /--bail/);
+  }
 });

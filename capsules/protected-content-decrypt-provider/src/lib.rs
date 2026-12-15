@@ -6,17 +6,17 @@ use elastos_protected_content_contracts::{
     AuthenticatedRuntimeReleaseOperationV1, AuthenticatedRuntimeReleaseOperationV2,
     ContentAccessIdV1, DeliveryPublicKeyBytesV1, Digest32, ProtectedContentBindingV1,
     RuntimeOperationIssuerKeyV1, RuntimeReleaseAuditIdV1, ViewerPartAadV1, ViewerPartIndexV1,
+    WalletAddress, MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS,
 };
 use elastos_protected_content_custody::{
     decrypt_validated_cenc_dash_segment_to_clear_v2,
     decrypt_validated_cenc_fmp4_segment_to_clear_v1, possession_transcript_v1,
-    reconstruct_content_key_for_object_session, reconstruct_content_key_for_object_session_v2,
-    reconstruct_content_key_into_decrypt_session, reconstruct_content_key_into_decrypt_session_v2,
-    require_common_cenc_dash_protection_header_v2, rewrite_validated_cenc_dash_init_to_clear_v2,
-    rewrite_validated_cenc_fmp4_init_to_clear_v1, seal_viewer_part_v1, ContentEncryptionKeyV1,
-    DecryptSessionReconstructionInputsV1, DecryptSessionReconstructionInputsV2,
-    DecryptSessionSecretKeyV1, DecryptSessionWrappedContentKeyV1, PayloadChunkDecrypterV1,
-    RecipientSecretKeyV1,
+    reconstruct_content_key_for_object_session, reconstruct_content_key_into_decrypt_session,
+    reconstruct_content_key_into_decrypt_session_v2, require_common_cenc_dash_protection_header_v2,
+    rewrite_validated_cenc_dash_init_to_clear_v2, rewrite_validated_cenc_fmp4_init_to_clear_v1,
+    seal_viewer_part_v1, ContentEncryptionKeyV1, DecryptSessionReconstructionInputsV1,
+    DecryptSessionReconstructionInputsV2, DecryptSessionSecretKeyV1,
+    DecryptSessionWrappedContentKeyV1, PayloadChunkDecrypterV1, RecipientSecretKeyV1,
 };
 use elastos_protected_content_provider_contracts::{
     require_protection_header_matches_release, DecryptProviderRequestOpV1,
@@ -30,6 +30,7 @@ use rand::{rngs::StdRng, SeedableRng as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
 
 #[cfg(test)]
 #[path = "../tests/support.rs"]
@@ -37,6 +38,9 @@ mod support;
 
 #[cfg(test)]
 mod pool_session_tests;
+
+mod stateless;
+use stateless::{open_pool_session, STATELESS_KEY_EPOCH_SECS};
 
 pub const PROTECTED_CONTENT_DECRYPT_PROVIDER_TARGET: &str = "protected-content-decrypt";
 const PROVIDER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,6 +50,9 @@ const BACKEND_ERROR_CODE: &str = "backend_unavailable";
 
 type HandleBytes = [u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1];
 type AuditDigest = [u8; 32];
+const MAX_OPEN_REPLAYS_V1: usize = 4096;
+const MAX_OPEN_REPLAYS_PER_WALLET_V1: usize = 16;
+const MAX_CLOSED_VIEWERS_V1: usize = 4096;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -111,11 +118,14 @@ struct PrepareReplayEntry {
 
 #[derive(Clone)]
 struct OpenReplayEntry {
+    wallet: WalletAddress,
     request_digest: AuditDigest,
     response: DecryptProviderResponseV1,
     expires_at: u64,
 }
 
+// Kept only for local prepare flows. A stateless pool open reconstructs
+// this value on the stack for the existing release checks.
 struct PreparedRecipientEntry {
     protected_content_binding: elastos_protected_content_contracts::ProtectedContentBindingV1,
     action: elastos_protected_content_contracts::RightsActionV1,
@@ -192,6 +202,7 @@ struct HandleTombstone {
 }
 
 struct ConfiguredDecryptProvider {
+    stateless_recipient_keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
     expected_runtime_issuer: RuntimeOperationIssuerKeyV1,
     prepared_replays: BTreeMap<AuditDigest, PrepareReplayEntry>,
     prepared_by_handle: BTreeMap<HandleBytes, PreparedRecipientEntry>,
@@ -381,6 +392,18 @@ impl DecryptProvider {
         match request.op() {
             DecryptProviderRequestOpV1::PrepareRecipient
             | DecryptProviderRequestOpV1::PrepareRecipientV2 => {
+                if request.is_stateless() {
+                    return match state.prepare_stateless_recipient(&request, now_unix_seconds) {
+                        Ok(response) => typed_ok(response),
+                        Err(Refusal::Typed(code)) => {
+                            typed_response(DecryptProviderResponseV1::new_failure(
+                                request.audit_request_id(),
+                                code,
+                            ))
+                        }
+                        Err(Refusal::Invalid) => invalid_request(),
+                    };
+                }
                 let audit_key = audit_digest(request.audit_request_id());
                 if let Some(replay) = state.prepared_replays.get(&audit_key) {
                     return if replay.request_digest == request_digest {
@@ -519,27 +542,54 @@ impl DecryptProvider {
                     };
                 }
                 if state.viewer_by_handle.len() >= MAX_VIEWER_SESSIONS_V1
-                    || state.open_replays.len() >= MAX_VIEWER_SESSIONS_V1
+                    || state.open_replays.len() >= MAX_OPEN_REPLAYS_V1
                 {
                     return typed_response(DecryptProviderResponseV1::new_failure(
                         request.audit_request_id(),
                         ProviderFailureCodeV1::BackendUnavailable,
                     ));
                 }
-                let Some(prepared) = state.prepared_by_handle.get(
+                let wallet = if request.op() == DecryptProviderRequestOpV1::OpenViewerSessionV2 {
                     request
-                        .prepared_recipient_handle()
-                        .expect("validated handle"),
-                ) else {
+                        .authenticated_runtime_release_operation_v2()
+                        .map(|op| op.binding().wallet())
+                } else {
+                    request
+                        .authenticated_runtime_release_operation()
+                        .map(|op| op.binding().wallet())
+                };
+                let Ok(wallet) = wallet else {
+                    return invalid_request();
+                };
+                if state
+                    .open_replays
+                    .values()
+                    .filter(|entry| entry.wallet == wallet)
+                    .count()
+                    >= MAX_OPEN_REPLAYS_PER_WALLET_V1
+                {
                     return typed_response(DecryptProviderResponseV1::new_failure(
                         request.audit_request_id(),
-                        ProviderFailureCodeV1::HandleAbsent,
+                        ProviderFailureCodeV1::BackendUnavailable,
                     ));
-                };
-                let opened = if request.op() == DecryptProviderRequestOpV1::OpenViewerSessionV2 {
-                    open_pool_session(&request, prepared, now_unix_seconds)
+                }
+                let viewer_handle = *request
+                    .prepared_recipient_handle()
+                    .expect("validated handle");
+                let opened = if request.is_stateless() {
+                    state.open_stateless_pool_session(&request, &viewer_handle, now_unix_seconds)
                 } else {
-                    open_v1_session(&request, prepared, now_unix_seconds)
+                    let Some(prepared) = state.prepared_by_handle.get(&viewer_handle) else {
+                        return typed_response(DecryptProviderResponseV1::new_failure(
+                            request.audit_request_id(),
+                            ProviderFailureCodeV1::HandleAbsent,
+                        ));
+                    };
+                    if request.op() == DecryptProviderRequestOpV1::OpenViewerSessionV2 {
+                        open_pool_session(&request, prepared, now_unix_seconds)
+                    } else {
+                        open_v1_session(&request, prepared, now_unix_seconds)
+                    }
                 };
                 // A refusal consumes nothing: the prepared recipient stays.
                 let (content, expires_at, sealed) = match opened {
@@ -552,10 +602,6 @@ impl DecryptProvider {
                     }
                     Err(Refusal::Invalid) => return invalid_request(),
                 };
-                // The viewer handle is the prepared handle.
-                let viewer_handle = *request
-                    .prepared_recipient_handle()
-                    .expect("validated handle");
                 let response = match DecryptProviderResponseV1::new_viewer_session_opened(
                     request.audit_request_id(),
                     viewer_handle,
@@ -574,12 +620,16 @@ impl DecryptProvider {
                     expires_at,
                     sealed,
                 };
+                let replay_expires_at = entry.expires_at.min(
+                    now_unix_seconds.saturating_add(MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS),
+                );
                 state.open_replays.insert(
                     audit_key,
                     OpenReplayEntry {
+                        wallet,
                         request_digest,
                         response: response.clone(),
-                        expires_at: entry.expires_at,
+                        expires_at: replay_expires_at,
                     },
                 );
                 state.viewer_by_handle.insert(viewer_handle, entry);
@@ -756,13 +806,26 @@ impl DecryptProvider {
                         ));
                     }
                 };
+                if state.closed_viewers.len() >= MAX_CLOSED_VIEWERS_V1 {
+                    if let Some(evict_handle) = state
+                        .closed_viewers
+                        .iter()
+                        .min_by_key(|(_, tombstone)| tombstone.expires_at)
+                        .map(|(evict_handle, _)| *evict_handle)
+                    {
+                        state.closed_viewers.remove(&evict_handle);
+                    }
+                }
+                let tombstone_expires_at = session.expires_at.min(
+                    now_unix_seconds.saturating_add(MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS),
+                );
                 state.closed_viewers.insert(
                     handle,
                     HandleTombstone {
                         audit_request_id: request.audit_request_id(),
                         request_digest,
                         response: response.clone(),
-                        expires_at: session.expires_at,
+                        expires_at: tombstone_expires_at,
                     },
                 );
                 typed_ok(response)
@@ -845,6 +908,10 @@ impl Default for DecryptProvider {
 
 impl ConfiguredDecryptProvider {
     fn purge_expired(&mut self, now_unix_seconds: u64) {
+        let active_epoch = now_unix_seconds / STATELESS_KEY_EPOCH_SECS;
+        let max_epoch = active_epoch.saturating_add(1);
+        self.stateless_recipient_keys
+            .retain(|epoch, _| *epoch >= active_epoch && *epoch <= max_epoch);
         self.prepared_replays
             .retain(|_, entry| entry.expires_at > now_unix_seconds);
         self.prepared_by_handle
@@ -871,6 +938,7 @@ fn load_provider_state(config: Value) -> Result<ConfiguredDecryptProvider, ()> {
     }
     let expected_runtime_issuer = parse_runtime_issuer_hex(&init.extra.trusted_runtime_issuer)?;
     Ok(ConfiguredDecryptProvider {
+        stateless_recipient_keys: BTreeMap::new(),
         expected_runtime_issuer,
         prepared_replays: BTreeMap::new(),
         prepared_by_handle: BTreeMap::new(),
@@ -950,92 +1018,6 @@ fn open_v1_session(
         || reconstruct_media_decrypt_session(request, operation, prepared, now_unix_seconds),
     )?;
     Ok((content, operation.statement().expires_at(), None))
-}
-
-/// Plan B T3.1: a V2 open. The validated request has verified the operation
-/// under its declared issuer (the descriptor by the release rule, F1), bound
-/// the content identity to the release (F4), and verified every contribution
-/// and the receipt under that issuer. Before any key work, this prepared
-/// recipient must be the one the release names, under the issuer, binding and
-/// action it was prepared for, and the delivery key must be the one the
-/// wallet signed (F3). The session lives to the signed rights expiry, capped
-/// by the attestations (user 2026-11-13 04:45), and seals every part to
-/// that delivery key.
-fn open_pool_session(
-    request: &ValidatedDecryptProviderRequestV1,
-    prepared: &PreparedRecipientEntry,
-    now_unix_seconds: u64,
-) -> Result<OpenedSession, Refusal> {
-    let operation = request
-        .authenticated_runtime_release_operation_v2()
-        .map_err(|_| Refusal::Invalid)?;
-    // A V1 prepared recipient opens only a V1 release.
-    let Some(declared_runtime_issuer) = prepared.declared_runtime_issuer else {
-        return Err(Refusal::Typed(ProviderFailureCodeV1::InvalidRequest));
-    };
-    let names_this_recipient = operation
-        .recipients()
-        .iter()
-        .any(|recipient| recipient.public_key() == prepared.recipient_public_key)
-        && operation
-            .statement()
-            .rights_request()
-            .request()
-            .recipients()
-            .contains(&prepared.recipient_identity);
-    let contribution_recipient = request
-        .contribution_recipient()
-        .map_err(|_| Refusal::Invalid)?;
-    if declared_runtime_issuer != operation.runtime_operation_issuer()
-        || &prepared.protected_content_binding != operation.binding()
-        || prepared.action != operation.action()
-        || !names_this_recipient
-        || contribution_recipient != &prepared.recipient_identity
-    {
-        return Err(Refusal::Typed(ProviderFailureCodeV1::BindingMismatch));
-    }
-    let delivery_public_key = *request
-        .delivery_public_key()
-        .map_err(|_| Refusal::Invalid)?;
-    if delivery_public_key.identity() != operation.delivery_key() {
-        return Err(Refusal::Typed(ProviderFailureCodeV1::BindingMismatch));
-    }
-    let content = open_session_content(
-        request,
-        operation.binding(),
-        operation.statement().policy_body().content_access_id(),
-        || {
-            reconstruct_content_key_for_object_session_v2(
-                operation,
-                request
-                    .content_key_commitment()
-                    .expect("validated content key commitment"),
-                request
-                    .signed_node_contributions()
-                    .expect("validated contributions"),
-                request
-                    .signed_terminal_receipt()
-                    .expect("validated terminal receipt"),
-                request
-                    .expected_terminal_issuer()
-                    .expect("validated terminal issuer"),
-                &prepared.recipient_secret,
-                now_unix_seconds,
-            )
-            .map_err(|_| ProviderFailureCodeV1::BindingMismatch)
-        },
-        || reconstruct_media_decrypt_session_v2(request, operation, prepared, now_unix_seconds),
-    )?;
-    Ok((
-        content,
-        // The open needed fresh proofs; the session keeps its key to the
-        // rights expiry, capped by the attestations (user 2026-11-13 04:45).
-        operation.session_expires_at(),
-        Some(SealedViewerSessionV2 {
-            delivery_public_key,
-            operation_hash: operation.operation_hash(),
-        }),
-    ))
 }
 
 /// The session content of an open after its release checks. `object_key` and

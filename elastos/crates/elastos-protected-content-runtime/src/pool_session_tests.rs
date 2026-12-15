@@ -140,15 +140,13 @@ impl FakeDecrypt {
         self.0.gates.pass(op).await;
         json
     }
-}
 
-#[async_trait::async_trait]
-impl PoolSessionDecryptPort for FakeDecrypt {
-    async fn prepare_recipient_v2(
+    async fn prepare_reply(
         &self,
+        op: &'static str,
         request: &DecryptProviderRequestV1,
     ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
-        let json = self.record("prepare_recipient_v2", request).await;
+        let json = self.record(op, request).await;
         let n = self.0.next.fetch_add(1, Ordering::SeqCst) + 1;
         let key = RecipientPublicKeyBytesV1::new(xwing(0x10 + n)).unwrap();
         Ok(DecryptProviderResponseV1::new_prepared_recipient(
@@ -161,11 +159,12 @@ impl PoolSessionDecryptPort for FakeDecrypt {
         .unwrap())
     }
 
-    async fn open_viewer_session_v2(
+    async fn open_reply(
         &self,
+        op: &'static str,
         request: &DecryptProviderRequestV1,
     ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
-        let json = self.record("open_viewer_session_v2", request).await;
+        let json = self.record(op, request).await;
         let audit = RuntimeReleaseAuditIdV1::new(Digest32::new([0x91; 32])).unwrap();
         if self.0.open_unreachable.load(Ordering::SeqCst) {
             return Err(RuntimeProviderCallError::NotDispatched);
@@ -178,6 +177,25 @@ impl PoolSessionDecryptPort for FakeDecrypt {
             handle_of(&json, "prepared_recipient_handle"),
         )
         .unwrap())
+    }
+}
+
+#[async_trait::async_trait]
+impl PoolSessionDecryptPort for FakeDecrypt {
+    async fn prepare_stateless_recipient_v2(
+        &self,
+        request: &DecryptProviderRequestV1,
+    ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
+        self.prepare_reply("prepare_stateless_recipient_v2", request)
+            .await
+    }
+
+    async fn open_stateless_viewer_session_v2(
+        &self,
+        request: &DecryptProviderRequestV1,
+    ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
+        self.open_reply("open_stateless_viewer_session_v2", request)
+            .await
     }
 
     async fn read_viewer_media_part_sealed(
@@ -196,18 +214,6 @@ impl PoolSessionDecryptPort for FakeDecrypt {
             .record("read_viewer_object_chunk_sealed", request)
             .await;
         Ok(sealed_answer(&json))
-    }
-
-    async fn cancel_prepared_recipient(
-        &self,
-        request: &DecryptProviderRequestV1,
-    ) -> Result<DecryptProviderResponseV1, RuntimeProviderCallError> {
-        let json = self.record("cancel_prepared_recipient", request).await;
-        Ok(DecryptProviderResponseV1::new_cancelled_prepared_recipient(
-            audit_of(&json),
-            handle_of(&json, "prepared_recipient_handle"),
-        )
-        .unwrap())
     }
 
     async fn close_viewer_session(
@@ -469,6 +475,7 @@ fn harness() -> Harness {
 struct Item {
     identity: PoolContentIdentityV1,
     wallet_seed: u8,
+    kid_seed: u8,
 }
 
 fn item(kind: PoolSessionContentKindV1, seed: u8) -> Item {
@@ -492,13 +499,14 @@ fn item(kind: PoolSessionContentKindV1, seed: u8) -> Item {
     Item {
         identity,
         wallet_seed: 7,
+        kid_seed: 0x44,
     }
 }
 
-fn policy_body(encrypted_content: &EncryptedContentIdentityV1) -> RightsPolicyBodyV1 {
+fn policy_body(encrypted_content: &EncryptedContentIdentityV1, kid_seed: u8) -> RightsPolicyBodyV1 {
     RightsPolicyBodyV1::new(
         encrypted_content.clone(),
-        ContentAccessIdV1::new([0x44; 16]).unwrap(),
+        ContentAccessIdV1::new([kid_seed; 16]).unwrap(),
         RightsActionV1::View,
         RightsSubjectSourceV1::WalletAddress,
         11155111,
@@ -513,8 +521,11 @@ fn policy_body(encrypted_content: &EncryptedContentIdentityV1) -> RightsPolicyBo
 impl Item {
     /// The release spec, built at `now`, naming `recipient` when given.
     fn spec(&self, recipient: Option<RecipientPublicKeyBytesV1>, now: u64) -> PoolReleaseSpecV1 {
-        let mut spec =
-            PoolReleaseSpecV1::new(xwing, policy_body(self.identity.encrypted_content()), now);
+        let mut spec = PoolReleaseSpecV1::new(
+            xwing,
+            policy_body(self.identity.encrypted_content(), self.kid_seed),
+            now,
+        );
         spec.recipients = vec![(0x09, SERVER_NODE)];
         spec.recipient_public_keys = recipient.map(|key| vec![key]);
         spec.delivery_key = Some(delivery_public_key(DELIVERY_SEED).identity());
@@ -560,7 +571,11 @@ fn open_request_at(
     prepared: &PoolSessionPreparedV1,
     now: u64,
 ) -> (PoolSessionOpenV1, PoolReleaseFixtureV1) {
-    let fixture = pool_release_fixture(&item.spec(Some(prepared.recipient_public_key), now));
+    let mut spec = item.spec(Some(prepared.recipient_public_key), now);
+    if prepared.attestation.statement().binding() == &item.binding() {
+        spec.recipient_attestations = Some(vec![prepared.attestation.clone()]);
+    }
+    let fixture = pool_release_fixture(&spec);
     let (contributions, receipt) = release_for(&fixture);
     (
         PoolSessionOpenV1 {
@@ -578,21 +593,55 @@ fn open_request(item: &Item, prepared: &PoolSessionPreparedV1) -> PoolSessionOpe
     open_request_at(item, prepared, NOW).0
 }
 
+#[derive(Clone)]
+struct PreparedTuple {
+    prepare: PoolSessionPrepareV1,
+    prepared: PoolSessionPreparedV1,
+    handle: DecryptHandle,
+}
+
 impl Harness {
-    async fn prepared(&self, item: &Item, from: &PoolSessionSource) -> PoolSessionPreparedV1 {
-        self.server
-            .prepare(item.prepare(BUYER_RUNTIME_SEED), from, PREPARE_AT)
+    async fn prepare_tuple(&self, item: &Item, from: &PoolSessionSource) -> PreparedTuple {
+        let prepare = item.prepare(BUYER_RUNTIME_SEED);
+        let (prepared, handle) = self
+            .server
+            .prepare_stateless(prepare.clone(), from, PREPARE_AT)
             .await
-            .unwrap()
+            .unwrap();
+        PreparedTuple {
+            prepare,
+            prepared,
+            handle,
+        }
+    }
+
+    async fn open_tuple(
+        &self,
+        item: &Item,
+        tuple: &PreparedTuple,
+        from: &PoolSessionSource,
+        now: u64,
+    ) -> Result<PoolSessionOpenedV1, PoolSessionRefusal> {
+        self.server
+            .open_stateless(
+                open_request(item, &tuple.prepared),
+                from,
+                now,
+                tuple.prepare.clone(),
+                tuple.handle,
+                tuple.prepared.recipient_public_key,
+            )
+            .await
+    }
+
+    async fn prepared(&self, item: &Item, from: &PoolSessionSource) -> PreparedTuple {
+        self.prepare_tuple(item, from).await
     }
 
     async fn opened(&self, item: &Item, from: &PoolSessionSource) -> PoolSessionPreparedV1 {
-        let prepared = self.prepared(item, from).await;
-        self.server
-            .open(open_request(item, &prepared), from, OPEN_AT)
-            .await
-            .unwrap();
-        prepared
+        let tuple = self.prepare_tuple(item, from).await;
+        self.open_tuple(item, &tuple, from, OPEN_AT).await.unwrap();
+        tuple.prepared
     }
 
     async fn read(
@@ -613,12 +662,149 @@ impl Harness {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn stateless_prepare_reserves_no_session_and_signed_open_stages_once() {
+    let h = harness_with(ServePolicyV1::DEFAULT, None, 1);
+    let item = item(PoolSessionContentKindV1::Object, 0x21);
+    let from = source(1);
+    let request = item.prepare(BUYER_RUNTIME_SEED);
+    let (prepared, handle) = h
+        .server
+        .prepare_stateless(request.clone(), &from, PREPARE_AT)
+        .await
+        .unwrap();
+    h.server
+        .prepare_stateless(request.clone(), &from, PREPARE_AT)
+        .await
+        .unwrap();
+    assert_eq!(h.content.staged(), 0);
+    assert_eq!(h.decrypt.calls("prepare_stateless_recipient_v2").len(), 2);
+    let open = open_request(&item, &prepared);
+
+    let opened = h
+        .server
+        .open_stateless(
+            open.clone(),
+            &from,
+            OPEN_AT,
+            request.clone(),
+            handle,
+            prepared.recipient_public_key,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        opened.expires_at,
+        open.operation.statement().session_expires_at()
+    );
+    assert_eq!(h.content.staged(), 1);
+    assert_eq!(h.decrypt.calls("open_stateless_viewer_session_v2").len(), 1);
+    h.server.close(prepared.session_id, &from).await.unwrap();
+    assert_eq!(
+        h.server
+            .open_stateless(
+                open,
+                &from,
+                OPEN_AT,
+                request,
+                handle,
+                prepared.recipient_public_key
+            )
+            .await,
+        Err(PoolSessionRefusal::UnknownSession),
+    );
+    assert_eq!(h.content.staged(), 1);
+}
+
+#[tokio::test]
+async fn stateless_close_discards_the_stage_if_provider_cleanup_is_interrupted() {
+    let h = harness();
+    let item = item(PoolSessionContentKindV1::Object, 0x21);
+    let from = source(1);
+    let request = item.prepare(BUYER_RUNTIME_SEED);
+    let (prepared, handle) = h
+        .server
+        .prepare_stateless(request.clone(), &from, PREPARE_AT)
+        .await
+        .unwrap();
+    h.server
+        .open_stateless(
+            open_request(&item, &prepared),
+            &from,
+            OPEN_AT,
+            request,
+            handle,
+            prepared.recipient_public_key,
+        )
+        .await
+        .unwrap();
+    let _gate = h.decrypt.0.gates.close("close_viewer_session");
+    let close = tokio::time::timeout(
+        Duration::from_millis(50),
+        h.server.close(prepared.session_id, &from),
+    )
+    .await;
+    assert!(close.is_err());
+    assert_eq!(h.content.discarded(), vec![prepared.session_id]);
+}
+
+#[tokio::test]
+async fn a_receipt_for_another_release_refuses_before_stateless_admission() {
+    let h = harness_with(ServePolicyV1::DEFAULT, None, 1);
+    let item = item(PoolSessionContentKindV1::Object, 0x21);
+    let from = source(1);
+    let request = item.prepare(BUYER_RUNTIME_SEED);
+    let (prepared, handle) = h
+        .server
+        .prepare_stateless(request.clone(), &from, PREPARE_AT)
+        .await
+        .unwrap();
+
+    let valid = open_request(&item, &prepared);
+    let mut mismatch = valid.clone();
+    mismatch.terminal_receipt = open_request_at(&item, &prepared, NOW + 1)
+        .0
+        .terminal_receipt;
+    assert_eq!(
+        h.server
+            .open_stateless(
+                mismatch,
+                &from,
+                OPEN_AT,
+                request.clone(),
+                handle,
+                prepared.recipient_public_key,
+            )
+            .await,
+        Err(PoolSessionRefusal::BindingMismatch),
+    );
+    assert_eq!(h.content.staged(), 0);
+    assert!(h
+        .decrypt
+        .calls("open_stateless_viewer_session_v2")
+        .is_empty());
+
+    assert!(h
+        .server
+        .open_stateless(
+            valid,
+            &from,
+            OPEN_AT,
+            request,
+            handle,
+            prepared.recipient_public_key,
+        )
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
 async fn prepare_attests_recipient_made_in_the_decrypt_port() {
     let h = harness();
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let prepared = h.prepared(&item, &source(1)).await;
+    let tuple = h.prepared(&item, &source(1)).await;
+    let prepared = tuple.prepared;
     // The recipient is the decrypt port's, and the attestation names it.
-    assert_eq!(h.decrypt.calls("prepare_recipient_v2").len(), 1);
+    assert_eq!(h.decrypt.calls("prepare_stateless_recipient_v2").len(), 1);
     assert_eq!(
         prepared.recipient_public_key,
         RecipientPublicKeyBytesV1::new(xwing(0x11)).unwrap()
@@ -658,7 +844,7 @@ async fn guard_prepare_from_own_endpoint_is_refused_self_serve() {
     for from in [own, local] {
         assert_eq!(
             h.server
-                .prepare(item.prepare(BUYER_RUNTIME_SEED), &from, PREPARE_AT)
+                .prepare_stateless(item.prepare(BUYER_RUNTIME_SEED), &from, PREPARE_AT)
                 .await,
             Err(PoolSessionRefusal::SelfServe)
         );
@@ -672,7 +858,7 @@ async fn guard_prepare_with_own_runtime_issuer_is_refused_self_serve() {
     let item = item(PoolSessionContentKindV1::Object, 0x21);
     assert_eq!(
         h.server
-            .prepare(item.prepare(OWN_ISSUER_SEED), &source(1), PREPARE_AT)
+            .prepare_stateless(item.prepare(OWN_ISSUER_SEED), &source(1), PREPARE_AT)
             .await,
         Err(PoolSessionRefusal::SelfServe)
     );
@@ -695,7 +881,7 @@ async fn development_pool_allows_self_serve() {
         local: false,
     };
     h.server
-        .prepare(item.prepare(OWN_ISSUER_SEED), &own, PREPARE_AT)
+        .prepare_stateless(item.prepare(OWN_ISSUER_SEED), &own, PREPARE_AT)
         .await
         .unwrap();
 }
@@ -706,7 +892,7 @@ async fn guard_prepare_refuses_non_serve_member() {
     let item = item(PoolSessionContentKindV1::Object, 0x21);
     assert_eq!(
         h.server
-            .prepare(item.prepare(BUYER_RUNTIME_SEED), &source(1), PREPARE_AT)
+            .prepare_stateless(item.prepare(BUYER_RUNTIME_SEED), &source(1), PREPARE_AT)
             .await,
         Err(PoolSessionRefusal::NotEligible)
     );
@@ -720,7 +906,7 @@ async fn guard_prepare_without_a_ready_decrypt_provider_is_not_ready() {
     let item = item(PoolSessionContentKindV1::Object, 0x21);
     assert_eq!(
         h.server
-            .prepare(item.prepare(BUYER_RUNTIME_SEED), &source(1), PREPARE_AT)
+            .prepare_stateless(item.prepare(BUYER_RUNTIME_SEED), &source(1), PREPARE_AT)
             .await,
         Err(PoolSessionRefusal::NotReady)
     );
@@ -730,17 +916,36 @@ async fn guard_prepare_without_a_ready_decrypt_provider_is_not_ready() {
 async fn prepared_recipient_lives_through_approval_window() {
     let h = harness();
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let prepared = h.prepared(&item, &source(1)).await;
+    let tuple = h.prepared(&item, &source(1)).await;
     // The buyer's wallet approval takes minutes; the release is made then.
     let late = NOW + 160;
-    let (open, _) = open_request_at(&item, &prepared, late);
-    h.server.open(open, &source(1), late + 5).await.unwrap();
+    let (open, _) = open_request_at(&item, &tuple.prepared, late);
+    h.server
+        .open_stateless(
+            open,
+            &source(1),
+            late + 5,
+            tuple.prepare.clone(),
+            tuple.handle,
+            tuple.prepared.recipient_public_key,
+        )
+        .await
+        .unwrap();
 
     // A prepared recipient past its own expiry answers `Expired`.
     let other = h.prepared(&item, &source(2)).await;
-    let (open, _) = open_request_at(&item, &other, PREPARE_EXPIRES_AT - 5);
+    let (open, _) = open_request_at(&item, &other.prepared, PREPARE_EXPIRES_AT - 50);
     assert_eq!(
-        h.server.open(open, &source(2), PREPARE_EXPIRES_AT).await,
+        h.server
+            .open_stateless(
+                open,
+                &source(2),
+                PREPARE_EXPIRES_AT,
+                other.prepare,
+                other.handle,
+                other.prepared.recipient_public_key,
+            )
+            .await,
         Err(PoolSessionRefusal::Expired)
     );
 }
@@ -868,8 +1073,7 @@ async fn guard_third_session_same_wallet_kid_is_refused() {
     }
     let third = h.prepared(&item, &source(bound + 1)).await;
     assert_eq!(
-        h.server
-            .open(open_request(&item, &third), &source(bound + 1), OPEN_AT)
+        h.open_tuple(&item, &third, &source(bound + 1), OPEN_AT)
             .await,
         Err(PoolSessionRefusal::Bound("sessions_per_wallet_kid"))
     );
@@ -879,12 +1083,10 @@ async fn guard_third_session_same_wallet_kid_is_refused() {
 async fn full_node_budget_answers_pool_busy() {
     let h = harness_with(ServePolicyV1::DEFAULT, None, 2);
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    h.prepared(&item, &source(1)).await;
-    h.prepared(&item, &source(2)).await;
-    let refused = h
-        .server
-        .prepare(item.prepare(BUYER_RUNTIME_SEED), &source(3), PREPARE_AT)
-        .await;
+    h.opened(&item, &source(1)).await;
+    h.opened(&item, &source(2)).await;
+    let third = h.prepared(&item, &source(3)).await;
+    let refused = h.open_tuple(&item, &third, &source(3), OPEN_AT).await;
     assert_eq!(refused, Err(PoolSessionRefusal::PoolBusy));
     assert_eq!(refused.unwrap_err().code(), "pool_busy");
 }
@@ -893,21 +1095,23 @@ async fn full_node_budget_answers_pool_busy() {
 async fn decrypt_refusal_answers_decrypt_unavailable() {
     let h = harness();
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let prepared = h.prepared(&item, &source(1)).await;
+    let first = h.prepared(&item, &source(1)).await;
     // L11: the decrypt provider's capacity refusal, and an unreachable one.
+    // Stateless open failure cleans up immediately and consumes the replay claim,
+    // so each retry requires a fresh prepared session.
     *h.decrypt.0.open_failure.lock().unwrap() = Some(ProviderFailureCodeV1::BackendUnavailable);
     assert_eq!(
-        h.server
-            .open(open_request(&item, &prepared), &source(1), OPEN_AT)
-            .await,
+        h.open_tuple(&item, &first, &source(1), OPEN_AT).await,
         Err(PoolSessionRefusal::DecryptUnavailable)
     );
+    assert_eq!(
+        h.open_tuple(&item, &first, &source(1), OPEN_AT).await,
+        Err(PoolSessionRefusal::UnknownSession)
+    );
     *h.decrypt.0.open_failure.lock().unwrap() = None;
+    let prepared2 = h.prepared(&item, &source(1)).await;
     h.decrypt.0.open_unreachable.store(true, Ordering::SeqCst);
-    let refused = h
-        .server
-        .open(open_request(&item, &prepared), &source(1), OPEN_AT)
-        .await;
+    let refused = h.open_tuple(&item, &prepared2, &source(1), OPEN_AT).await;
     assert_eq!(refused, Err(PoolSessionRefusal::DecryptUnavailable));
     assert_eq!(refused.unwrap_err().code(), "decrypt_unavailable");
 }
@@ -933,15 +1137,6 @@ async fn close_discards_staged_content_and_decrypt_session() {
         .await,
         Err(PoolSessionRefusal::UnknownSession)
     );
-    // A prepared, unopened session cancels its recipient and discards the
-    // stage its prepare made (J4-F1).
-    let other = h.prepared(&item, &source(1)).await;
-    h.server.close(other.session_id, &source(1)).await.unwrap();
-    assert_eq!(h.decrypt.calls("cancel_prepared_recipient").len(), 1);
-    assert_eq!(
-        h.content.discarded(),
-        vec![prepared.session_id, other.session_id]
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -953,21 +1148,28 @@ async fn guard_open_with_a_delivery_key_not_named_by_the_operation_is_refused_be
 {
     let h = harness();
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let prepared = h.prepared(&item, &source(1)).await;
+    let tuple = h.prepared(&item, &source(1)).await;
     let calls = h.decrypt.total_calls();
-    // The prepare staged the content (J4-F1); the refused open stages nothing.
     let staged = h.content.staged();
-    let mut open = open_request(&item, &prepared);
+    let mut open = open_request(&item, &tuple.prepared);
     open.delivery_public_key = delivery_public_key(DELIVERY_SEED + 1);
     assert_eq!(
-        h.server.open(open, &source(1), OPEN_AT).await,
+        h.server
+            .open_stateless(
+                open,
+                &source(1),
+                OPEN_AT,
+                tuple.prepare.clone(),
+                tuple.handle,
+                tuple.prepared.recipient_public_key,
+            )
+            .await,
         Err(PoolSessionRefusal::BindingMismatch)
     );
     assert_eq!(h.decrypt.total_calls(), calls);
     assert_eq!(h.content.staged(), staged);
     // Nothing was stored: the right key still opens.
-    h.server
-        .open(open_request(&item, &prepared), &source(1), OPEN_AT)
+    h.open_tuple(&item, &tuple, &source(1), OPEN_AT)
         .await
         .unwrap();
 }
@@ -977,7 +1179,7 @@ async fn open_passes_the_delivery_public_key_to_the_decrypt_open() {
     let h = harness();
     let item = item(PoolSessionContentKindV1::Object, 0x21);
     h.opened(&item, &source(1)).await;
-    let opens = h.decrypt.calls("open_viewer_session_v2");
+    let opens = h.decrypt.calls("open_stateless_viewer_session_v2");
     assert_eq!(opens.len(), 1);
     assert_eq!(
         serde_json::from_value::<Vec<u8>>(opens[0]["delivery_public_key"].clone()).unwrap(),
@@ -996,7 +1198,9 @@ async fn guard_prepare_with_an_identity_of_other_content_is_refused_before_any_p
     let mut prepare = bought.prepare(BUYER_RUNTIME_SEED);
     prepare.content = item(PoolSessionContentKindV1::Object, 0x22).content_ref();
     assert_eq!(
-        h.server.prepare(prepare, &source(1), PREPARE_AT).await,
+        h.server
+            .prepare_stateless(prepare, &source(1), PREPARE_AT)
+            .await,
         Err(PoolSessionRefusal::BindingMismatch)
     );
     assert_eq!(h.decrypt.total_calls(), 0);
@@ -1010,7 +1214,9 @@ async fn guard_prepare_with_an_identity_of_another_kind_is_refused() {
     let mut prepare = item.prepare(BUYER_RUNTIME_SEED);
     prepare.content.kind = PoolSessionContentKindV1::DashV2;
     assert_eq!(
-        h.server.prepare(prepare, &source(1), PREPARE_AT).await,
+        h.server
+            .prepare_stateless(prepare, &source(1), PREPARE_AT)
+            .await,
         Err(PoolSessionRefusal::BindingMismatch)
     );
     assert_eq!(h.decrypt.total_calls(), 0);
@@ -1023,31 +1229,40 @@ async fn guard_open_with_a_binding_other_than_the_prepared_one_is_refused() {
     let mut item_b = item_a.clone();
     // Another wallet's release of the same item.
     item_b.wallet_seed = 8;
-    let prepared = h.prepared(&item_a, &source(1)).await;
+    let tuple = h.prepared(&item_a, &source(1)).await;
     let staged = h.content.staged();
     assert_eq!(
         h.server
-            .open(open_request(&item_b, &prepared), &source(1), OPEN_AT)
+            .open_stateless(
+                open_request(&item_b, &tuple.prepared),
+                &source(1),
+                OPEN_AT,
+                tuple.prepare,
+                tuple.handle,
+                tuple.prepared.recipient_public_key,
+            )
             .await,
         Err(PoolSessionRefusal::BindingMismatch)
     );
     assert_eq!(h.content.staged(), staged);
 }
 
-/// J4-F1: the content is staged at prepare, so staged material of another
-/// kind is refused there, before any decrypt call and before the Wallet.
+/// Content is staged during verified open; staged material of another kind is
+/// refused before the decrypt open and immediately discarded.
 #[tokio::test]
 async fn guard_staged_material_of_another_kind_is_refused_before_the_decrypt_open() {
     let h = harness();
-    h.content.0.wrong_kind.store(true, Ordering::SeqCst);
     let item = item(PoolSessionContentKindV1::DashV2, 0x31);
+    let tuple = h.prepared(&item, &source(1)).await;
+    h.content.0.wrong_kind.store(true, Ordering::SeqCst);
     assert_eq!(
-        h.server
-            .prepare(item.prepare(BUYER_RUNTIME_SEED), &source(1), PREPARE_AT)
-            .await,
+        h.open_tuple(&item, &tuple, &source(1), OPEN_AT).await,
         Err(PoolSessionRefusal::ContentUnavailable)
     );
-    assert_eq!(h.decrypt.total_calls(), 0);
+    assert!(h
+        .decrypt
+        .calls("open_stateless_viewer_session_v2")
+        .is_empty());
     assert_eq!(h.content.staged(), 1);
     assert_eq!(
         h.content.discarded().len(),
@@ -1097,8 +1312,8 @@ async fn dash_read_passes_the_staged_proof_to_the_decrypt_read() {
 async fn session_lives_to_rights_expiry_capped_by_attestation() {
     let h = harness();
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let prepared = h.prepared(&item, &source(1)).await;
-    let (open, fixture) = open_request_at(&item, &prepared, NOW);
+    let tuple = h.prepared(&item, &source(1)).await;
+    let (open, fixture) = open_request_at(&item, &tuple.prepared, NOW);
     let operation_expires_at = fixture.operation.statement().expires_at();
     let session_end = fixture.authenticated().session_expires_at();
     assert_eq!(
@@ -1111,11 +1326,22 @@ async fn session_lives_to_rights_expiry_capped_by_attestation() {
             .expires_at()
     );
     assert!(session_end > operation_expires_at);
-    let opened = h.server.open(open, &source(1), OPEN_AT).await.unwrap();
+    let opened = h
+        .server
+        .open_stateless(
+            open,
+            &source(1),
+            OPEN_AT,
+            tuple.prepare.clone(),
+            tuple.handle,
+            tuple.prepared.recipient_public_key,
+        )
+        .await
+        .unwrap();
     assert_eq!(opened.expires_at, session_end);
     // A read after the operation expired, while the rights are valid.
     h.read(
-        prepared.session_id,
+        tuple.prepared.session_id,
         ViewerPartIndexV1::ObjectChunk(0),
         &source(1),
         operation_expires_at + 1,
@@ -1123,7 +1349,7 @@ async fn session_lives_to_rights_expiry_capped_by_attestation() {
     .await
     .unwrap();
     h.read(
-        prepared.session_id,
+        tuple.prepared.session_id,
         ViewerPartIndexV1::ObjectChunk(1),
         &source(1),
         session_end - 1,
@@ -1134,7 +1360,7 @@ async fn session_lives_to_rights_expiry_capped_by_attestation() {
     // Exactly at its end: expired, and purged with its decrypt session.
     let late = h
         .read(
-            prepared.session_id,
+            tuple.prepared.session_id,
             ViewerPartIndexV1::ObjectChunk(2),
             &source(1),
             session_end,
@@ -1143,7 +1369,7 @@ async fn session_lives_to_rights_expiry_capped_by_attestation() {
     assert_eq!(late, Err(PoolSessionRefusal::Expired));
     assert_eq!(late.unwrap_err().code(), "session_expired");
     assert_eq!(h.decrypt.calls("close_viewer_session").len(), 1);
-    assert_eq!(h.content.discarded(), vec![prepared.session_id]);
+    assert_eq!(h.content.discarded(), vec![tuple.prepared.session_id]);
 }
 
 /// Rights that outlive the attestations end with the earliest attestation.
@@ -1151,8 +1377,8 @@ async fn session_lives_to_rights_expiry_capped_by_attestation() {
 async fn session_end_is_capped_by_the_attestation_expiry() {
     let h = harness();
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let prepared = h.prepared(&item, &source(1)).await;
-    let mut spec = item.spec(Some(prepared.recipient_public_key), NOW);
+    let tuple = h.prepared(&item, &source(1)).await;
+    let mut spec = item.spec(Some(tuple.prepared.recipient_public_key), NOW);
     spec.rights_expires_at = Some(NOW + 250);
     let fixture = pool_release_fixture(&spec);
     let (contributions, receipt) = release_for(&fixture);
@@ -1160,9 +1386,9 @@ async fn session_end_is_capped_by_the_attestation_expiry() {
     assert_eq!(session_end, NOW + 200);
     let opened = h
         .server
-        .open(
+        .open_stateless(
             PoolSessionOpenV1 {
-                session_id: prepared.session_id,
+                session_id: tuple.prepared.session_id,
                 operation: fixture.operation.clone(),
                 delivery_public_key: delivery_public_key(DELIVERY_SEED),
                 contributions,
@@ -1170,6 +1396,9 @@ async fn session_end_is_capped_by_the_attestation_expiry() {
             },
             &source(1),
             OPEN_AT,
+            tuple.prepare,
+            tuple.handle,
+            tuple.prepared.recipient_public_key,
         )
         .await
         .unwrap();
@@ -1182,15 +1411,27 @@ async fn session_end_is_capped_by_the_attestation_expiry() {
 async fn open_with_expired_proofs_is_refused() {
     let h = harness();
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let prepared = h.prepared(&item, &source(1)).await;
-    let (open, fixture) = open_request_at(&item, &prepared, NOW);
+    let tuple = h.prepared(&item, &source(1)).await;
+    let (open, fixture) = open_request_at(&item, &tuple.prepared, NOW);
     let operation_expires_at = fixture.operation.statement().expires_at();
     assert!(fixture.authenticated().session_expires_at() > operation_expires_at);
     assert_eq!(
-        h.server.open(open, &source(1), operation_expires_at).await,
+        h.server
+            .open_stateless(
+                open,
+                &source(1),
+                operation_expires_at,
+                tuple.prepare,
+                tuple.handle,
+                tuple.prepared.recipient_public_key,
+            )
+            .await,
         Err(PoolSessionRefusal::BindingMismatch)
     );
-    assert!(h.decrypt.calls("open_viewer_session_v2").is_empty());
+    assert!(h
+        .decrypt
+        .calls("open_stateless_viewer_session_v2")
+        .is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1198,15 +1439,34 @@ async fn open_with_expired_proofs_is_refused() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn parallel_prepares_admit_exactly_the_node_budget() {
+async fn parallel_opens_admit_exactly_the_node_budget() {
     let h = harness_with(ServePolicyV1::DEFAULT, None, 3);
-    let gate = h.decrypt.0.gates.close("prepare_recipient_v2");
-    let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let tasks = (1..=5u8)
-        .map(|n| {
+    let item_base = item(PoolSessionContentKindV1::Object, 0x21);
+    let mut prepared = Vec::new();
+    for n in 1..=5u8 {
+        let mut w_item = item_base.clone();
+        w_item.wallet_seed = 0x20 + n;
+        let tuple = h.prepared(&w_item, &source(n)).await;
+        prepared.push((n, w_item, tuple));
+    }
+    let gate = h.decrypt.0.gates.close("open_stateless_viewer_session_v2");
+    let tasks = prepared
+        .into_iter()
+        .map(|(n, w_item, tuple)| {
             let server = h.server.clone();
-            let prepare = item.prepare(BUYER_RUNTIME_SEED);
-            tokio::spawn(async move { server.prepare(prepare, &source(n), PREPARE_AT).await })
+            let open = open_request(&w_item, &tuple.prepared);
+            tokio::spawn(async move {
+                server
+                    .open_stateless(
+                        open,
+                        &source(n),
+                        OPEN_AT,
+                        tuple.prepare,
+                        tuple.handle,
+                        tuple.prepared.recipient_public_key,
+                    )
+                    .await
+            })
         })
         .collect::<Vec<_>>();
     settle().await;
@@ -1221,7 +1481,7 @@ async fn parallel_prepares_admit_exactly_the_node_budget() {
         }
     }
     assert_eq!((admitted, busy), (3, 2));
-    assert_eq!(h.decrypt.calls("prepare_recipient_v2").len(), 3);
+    assert_eq!(h.decrypt.calls("open_stateless_viewer_session_v2").len(), 3);
 }
 
 #[tokio::test]
@@ -1232,14 +1492,24 @@ async fn parallel_opens_admit_exactly_the_wallet_kid_count() {
     for n in 1..=3u8 {
         prepared.push((n, h.prepared(&item, &source(n)).await));
     }
-    let gate = h.decrypt.0.gates.close("open_viewer_session_v2");
+    let gate = h.decrypt.0.gates.close("open_stateless_viewer_session_v2");
     let tasks = prepared
-        .iter()
-        .map(|(n, prepared)| {
+        .into_iter()
+        .map(|(n, tuple)| {
             let server = h.server.clone();
-            let open = open_request(&item, prepared);
-            let n = *n;
-            tokio::spawn(async move { server.open(open, &source(n), OPEN_AT).await })
+            let open = open_request(&item, &tuple.prepared);
+            tokio::spawn(async move {
+                server
+                    .open_stateless(
+                        open,
+                        &source(n),
+                        OPEN_AT,
+                        tuple.prepare,
+                        tuple.handle,
+                        tuple.prepared.recipient_public_key,
+                    )
+                    .await
+            })
         })
         .collect::<Vec<_>>();
     settle().await;
@@ -1270,11 +1540,15 @@ async fn sessions_per_wallet_and_per_endpoint_are_bounded() {
     let h = harness();
     let item = item(PoolSessionContentKindV1::Object, 0x21);
     for n in 0..bounds.max_sessions_per_wallet {
-        h.prepared(&item, &source(n + 1)).await;
+        let mut kid_item = item.clone();
+        kid_item.kid_seed = 0x50 + n;
+        h.opened(&kid_item, &source(n + 1)).await;
     }
+    let mut extra_item = item.clone();
+    extra_item.kid_seed = 0x70;
+    let extra_tuple = h.prepared(&extra_item, &source(0xf0)).await;
     assert_eq!(
-        h.server
-            .prepare(item.prepare(BUYER_RUNTIME_SEED), &source(0xf0), PREPARE_AT)
+        h.open_tuple(&extra_item, &extra_tuple, &source(0xf0), OPEN_AT)
             .await,
         Err(PoolSessionRefusal::Bound("sessions_per_wallet"))
     );
@@ -1283,13 +1557,13 @@ async fn sessions_per_wallet_and_per_endpoint_are_bounded() {
     for n in 0..bounds.max_sessions_per_endpoint {
         let mut wallet_item = item.clone();
         wallet_item.wallet_seed = 0x20 + n;
-        h.prepared(&wallet_item, &source(1)).await;
+        h.opened(&wallet_item, &source(1)).await;
     }
     let mut extra = item.clone();
     extra.wallet_seed = 0x70;
+    let extra_tuple = h.prepared(&extra, &source(1)).await;
     assert_eq!(
-        h.server
-            .prepare(extra.prepare(BUYER_RUNTIME_SEED), &source(1), PREPARE_AT)
+        h.open_tuple(&extra, &extra_tuple, &source(1), OPEN_AT)
             .await,
         Err(PoolSessionRefusal::Bound("sessions_per_endpoint"))
     );
@@ -1339,21 +1613,34 @@ async fn parallel_reads_never_exceed_the_total_bytes_budget() {
 async fn expired_session_is_swept_and_frees_its_slot() {
     let h = harness_with(ServePolicyV1::DEFAULT, None, 1);
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let first = h.prepared(&item, &source(1)).await;
+    let first = h.opened(&item, &source(1)).await;
+    let blocked = h.prepared(&item, &source(2)).await;
     assert_eq!(
-        h.server
-            .prepare(item.prepare(BUYER_RUNTIME_SEED), &source(2), PREPARE_AT)
-            .await,
+        h.open_tuple(&item, &blocked, &source(2), OPEN_AT).await,
         Err(PoolSessionRefusal::PoolBusy)
     );
-    // Past the first prepare's expiry, the next call sweeps it.
-    let mut later = item.prepare(BUYER_RUNTIME_SEED);
-    later.expires_at = PREPARE_EXPIRES_AT + 100;
-    h.server
-        .prepare(later, &source(2), PREPARE_EXPIRES_AT)
+    // Past the first session's expiry, the next call sweeps it.
+    let late = NOW + 220;
+    let mut later_prepare = item.prepare(BUYER_RUNTIME_SEED);
+    later_prepare.expires_at = late + 100;
+    let (later_prepared, later_handle) = h
+        .server
+        .prepare_stateless(later_prepare.clone(), &source(2), late - 1)
         .await
         .unwrap();
-    assert_eq!(h.decrypt.calls("cancel_prepared_recipient").len(), 1);
+    let (later_open, _) = open_request_at(&item, &later_prepared, late);
+    h.server
+        .open_stateless(
+            later_open,
+            &source(2),
+            late + 5,
+            later_prepare,
+            later_handle,
+            later_prepared.recipient_public_key,
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.decrypt.calls("close_viewer_session").len(), 1);
     assert_eq!(
         h.server.close(first.session_id, &source(1)).await,
         Err(PoolSessionRefusal::UnknownSession)
@@ -1364,38 +1651,47 @@ async fn expired_session_is_swept_and_frees_its_slot() {
 async fn close_during_open_cleans_up_the_late_result() {
     let h = harness();
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let prepared = h.prepared(&item, &source(1)).await;
-    let gate = h.decrypt.0.gates.close("open_viewer_session_v2");
+    let tuple = h.prepared(&item, &source(1)).await;
+    let gate = h.decrypt.0.gates.close("open_stateless_viewer_session_v2");
     let server = h.server.clone();
-    let open = open_request(&item, &prepared);
-    let task = tokio::spawn(async move { server.open(open, &source(1), OPEN_AT).await });
+    let open = open_request(&item, &tuple.prepared);
+    let session_id = tuple.prepared.session_id;
+    let task = tokio::spawn(async move {
+        server
+            .open_stateless(
+                open,
+                &source(1),
+                OPEN_AT,
+                tuple.prepare,
+                tuple.handle,
+                tuple.prepared.recipient_public_key,
+            )
+            .await
+    });
     settle().await;
-    h.server
-        .close(prepared.session_id, &source(1))
-        .await
-        .unwrap();
+    h.server.close(session_id, &source(1)).await.unwrap();
     gate.add_permits(1);
     assert_eq!(task.await.unwrap(), Err(PoolSessionRefusal::UnknownSession));
     // The open call closed the session it opened and discarded its stage.
     assert_eq!(h.decrypt.calls("close_viewer_session").len(), 1);
-    assert_eq!(h.content.discarded(), vec![prepared.session_id]);
+    assert_eq!(h.content.discarded(), vec![session_id]);
 }
 
 #[tokio::test]
-async fn cancelled_prepare_releases_its_reservation() {
+async fn cancelled_open_releases_its_reservation() {
     let h = harness_with(ServePolicyV1::DEFAULT, None, 1);
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let gate = h.decrypt.0.gates.close("prepare_recipient_v2");
+    let tuple = h.prepared(&item, &source(1)).await;
+    let gate = h.decrypt.0.gates.close("open_stateless_viewer_session_v2");
     let cancelled = tokio::time::timeout(
         Duration::from_millis(50),
-        h.server
-            .prepare(item.prepare(BUYER_RUNTIME_SEED), &source(1), PREPARE_AT),
+        h.open_tuple(&item, &tuple, &source(1), OPEN_AT),
     )
     .await;
-    assert!(cancelled.is_err(), "the prepare was held at its gate");
+    assert!(cancelled.is_err(), "the open was held at its gate");
     gate.add_permits(10);
     // The dropped call left its entry abandoned; the next call sweeps it.
-    h.prepared(&item, &source(2)).await;
+    h.opened(&item, &source(2)).await;
 }
 
 #[tokio::test]
@@ -1433,49 +1729,51 @@ async fn cancelled_read_releases_its_bytes() {
 }
 
 #[tokio::test]
-async fn failed_open_rolls_back_to_prepared() {
-    let h = harness();
+async fn failed_open_cleans_up_stage_and_frees_slot() {
+    let h = harness_with(ServePolicyV1::DEFAULT, None, 1);
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let prepared = h.prepared(&item, &source(1)).await;
+    let first = h.prepared(&item, &source(1)).await;
     *h.decrypt.0.open_failure.lock().unwrap() = Some(ProviderFailureCodeV1::BindingMismatch);
     assert_eq!(
-        h.server
-            .open(open_request(&item, &prepared), &source(1), OPEN_AT)
-            .await,
+        h.open_tuple(&item, &first, &source(1), OPEN_AT).await,
         Err(PoolSessionRefusal::BindingMismatch)
     );
-    // The prepared session keeps the stage it made (J4-F1).
-    assert!(h.content.discarded().is_empty());
+    assert_eq!(h.content.discarded(), vec![first.prepared.session_id]);
     *h.decrypt.0.open_failure.lock().unwrap() = None;
-    h.server
-        .open(open_request(&item, &prepared), &source(1), OPEN_AT)
-        .await
-        .unwrap();
+    h.opened(&item, &source(1)).await;
 }
 
 #[tokio::test]
 async fn guard_second_open_of_the_same_session_is_refused() {
     let h = harness();
     let item = item(PoolSessionContentKindV1::Object, 0x21);
-    let prepared = h.prepared(&item, &source(1)).await;
-    let gate = h.decrypt.0.gates.close("open_viewer_session_v2");
+    let tuple = h.prepared(&item, &source(1)).await;
+    let gate = h.decrypt.0.gates.close("open_stateless_viewer_session_v2");
     let server = h.server.clone();
-    let open = open_request(&item, &prepared);
-    let first = tokio::spawn(async move { server.open(open, &source(1), OPEN_AT).await });
+    let open = open_request(&item, &tuple.prepared);
+    let tuple_clone = tuple.clone();
+    let first = tokio::spawn(async move {
+        server
+            .open_stateless(
+                open,
+                &source(1),
+                OPEN_AT,
+                tuple_clone.prepare,
+                tuple_clone.handle,
+                tuple_clone.prepared.recipient_public_key,
+            )
+            .await
+    });
     settle().await;
     assert_eq!(
-        h.server
-            .open(open_request(&item, &prepared), &source(1), OPEN_AT)
-            .await,
+        h.open_tuple(&item, &tuple, &source(1), OPEN_AT).await,
         Err(PoolSessionRefusal::UnknownSession)
     );
     gate.add_permits(1);
     first.await.unwrap().unwrap();
     // An opened session cannot be opened again.
     assert_eq!(
-        h.server
-            .open(open_request(&item, &prepared), &source(1), OPEN_AT)
-            .await,
+        h.open_tuple(&item, &tuple, &source(1), OPEN_AT).await,
         Err(PoolSessionRefusal::UnknownSession)
     );
 }
@@ -1502,6 +1800,11 @@ fn refusal_codes_are_the_wire_codes() {
             PoolSessionRefusal::DecryptUnavailable,
             "decrypt_unavailable",
         ),
+        (
+            PoolSessionRefusal::PoolHomeUpdateRequired,
+            "pool_home_update_required",
+        ),
+        (PoolSessionRefusal::RateLimited, "rate_limited"),
     ] {
         assert_eq!(refusal.code(), code);
     }
@@ -1521,19 +1824,21 @@ async fn everyday_host_session_ops_answer_not_eligible_server_and_close_still_wo
     let opened = h.opened(&item, &source(1)).await;
     let other = h.prepared(&item, &source(2)).await;
     h.host_trusted.store(false, Ordering::SeqCst);
-    let prepares = h.decrypt.calls("prepare_recipient_v2").len();
+    let prepares = h.decrypt.calls("prepare_stateless_recipient_v2").len();
 
     assert_eq!(
         h.server
-            .prepare(item.prepare(BUYER_RUNTIME_SEED), &source(3), PREPARE_AT)
+            .prepare_stateless(item.prepare(BUYER_RUNTIME_SEED), &source(3), PREPARE_AT)
             .await
             .unwrap_err(),
         PoolSessionRefusal::NotEligible
     );
-    assert_eq!(h.decrypt.calls("prepare_recipient_v2").len(), prepares);
     assert_eq!(
-        h.server
-            .open(open_request(&item, &other), &source(2), OPEN_AT)
+        h.decrypt.calls("prepare_stateless_recipient_v2").len(),
+        prepares
+    );
+    assert_eq!(
+        h.open_tuple(&item, &other, &source(2), OPEN_AT)
             .await
             .unwrap_err(),
         PoolSessionRefusal::NotEligible
@@ -1576,13 +1881,89 @@ async fn historical_descriptor_session_prepare_answers_not_eligible() {
     let item = item(PoolSessionContentKindV1::Object, 0x21);
     assert_eq!(
         h.server
-            .prepare(item.prepare(BUYER_RUNTIME_SEED), &source(1), PREPARE_AT)
+            .prepare_stateless(item.prepare(BUYER_RUNTIME_SEED), &source(1), PREPARE_AT)
             .await
             .unwrap_err(),
         PoolSessionRefusal::NotEligible
     );
-    assert!(h.decrypt.calls("prepare_recipient_v2").is_empty());
+    assert!(h.decrypt.calls("prepare_stateless_recipient_v2").is_empty());
     assert!(h.attest.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stateless_open_replay_ledger_isolates_wallets_and_bounds_per_wallet() {
+    let h = harness();
+    let base_item = item(PoolSessionContentKindV1::Object, 0x21);
+    let mut wallet_a = base_item.clone();
+    wallet_a.wallet_seed = 0x21;
+    let mut wallet_b = base_item;
+    wallet_b.wallet_seed = 0x22;
+
+    for n in 0..MAX_STATELESS_OPEN_CLAIMS_PER_WALLET {
+        let ep = source((n as u8) + 1);
+        let opened = h.opened(&wallet_a, &ep).await;
+        h.server.close(opened.session_id, &ep).await.unwrap();
+    }
+    let blocked_ep = source((MAX_STATELESS_OPEN_CLAIMS_PER_WALLET as u8) + 1);
+    let blocked = h.prepared(&wallet_a, &blocked_ep).await;
+    assert_eq!(
+        h.open_tuple(&wallet_a, &blocked, &blocked_ep, OPEN_AT)
+            .await,
+        Err(PoolSessionRefusal::Bound("recent_opens_per_wallet"))
+    );
+
+    let honest_ep = source(0x80);
+    h.opened(&wallet_b, &honest_ep).await;
+}
+
+#[tokio::test]
+async fn stateless_open_replay_ledger_bounds_per_endpoint_and_isolates_endpoints() {
+    let h = harness();
+    let base_item = item(PoolSessionContentKindV1::Object, 0x21);
+    let limited_ep = source(0x41);
+
+    for n in 0..MAX_STATELESS_OPEN_CLAIMS_PER_ENDPOINT {
+        let mut wallet_item = base_item.clone();
+        wallet_item.wallet_seed = 0x40 + (n / 8) as u8;
+        let opened = h.opened(&wallet_item, &limited_ep).await;
+        h.server
+            .close(opened.session_id, &limited_ep)
+            .await
+            .unwrap();
+    }
+
+    let mut fresh_wallet = base_item.clone();
+    fresh_wallet.wallet_seed = 0x71;
+    let blocked = h.prepared(&fresh_wallet, &limited_ep).await;
+    assert_eq!(
+        h.open_tuple(&fresh_wallet, &blocked, &limited_ep, OPEN_AT)
+            .await,
+        Err(PoolSessionRefusal::Bound("recent_opens_per_endpoint"))
+    );
+
+    let unrelated_ep = source(0x42);
+    h.opened(&fresh_wallet, &unrelated_ep).await;
+}
+
+#[tokio::test]
+async fn stateless_open_replay_ledger_enforces_global_cap_and_sweeps_expired() {
+    let h = harness();
+    let item = item(PoolSessionContentKindV1::Object, 0x21);
+    let ep = source(0x45);
+    let tuple = h.prepared(&item, &ep).await;
+
+    h.server
+        .seed_stateless_open_claims_for_test(MAX_STATELESS_OPEN_CLAIMS, OPEN_AT + 10);
+    assert_eq!(
+        h.open_tuple(&item, &tuple, &ep, OPEN_AT).await,
+        Err(PoolSessionRefusal::PoolBusy)
+    );
+
+    let opened = h
+        .open_tuple(&item, &tuple, &ep, OPEN_AT + 11)
+        .await
+        .unwrap();
+    assert!(opened.expires_at > OPEN_AT + 11);
 }
 
 /// Positive control: the same ops on a `wci_operated` host.
@@ -1605,3 +1986,94 @@ async fn wci_operated_host_serves_sessions() {
 // AUDIT-REPRO J3 (red tests, no fix).
 mod audit_j3_renewed_session;
 mod audit_j4_pool_session;
+
+#[tokio::test]
+async fn decrypt_unavailable_open_cleans_up_viewer_and_blocks_replay() {
+    let h = harness();
+    let item = item(PoolSessionContentKindV1::Object, 0x22);
+    let prepared = h.prepared(&item, &source(1)).await;
+    h.decrypt.0.open_unreachable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        h.open_tuple(&item, &prepared, &source(1), OPEN_AT).await,
+        Err(PoolSessionRefusal::DecryptUnavailable)
+    );
+    // Cleanup ran immediately (CloseViewer + Discard), and replay is rejected.
+    assert_eq!(h.decrypt.calls("close_viewer_session").len(), 1);
+    assert_eq!(h.content.discarded(), vec![prepared.prepared.session_id]);
+    h.decrypt.0.open_unreachable.store(false, Ordering::SeqCst);
+    assert_eq!(
+        h.open_tuple(&item, &prepared, &source(1), OPEN_AT).await,
+        Err(PoolSessionRefusal::UnknownSession)
+    );
+}
+
+#[tokio::test]
+async fn close_during_active_reads_defers_discard_until_last_read_guard_drops() {
+    let h = harness();
+    let item = item(PoolSessionContentKindV1::Object, 0x23);
+    let opened = h.opened(&item, &source(1)).await;
+    let gate = h.content.0.gates.close("part");
+
+    let s1 = h.server.clone();
+    let r1 = tokio::spawn(async move {
+        s1.read(
+            PoolSessionReadV1 {
+                session_id: opened.session_id,
+                part: ViewerPartIndexV1::ObjectChunk(0),
+            },
+            &source(1),
+            READ_AT,
+        )
+        .await
+    });
+    let s2 = h.server.clone();
+    let r2 = tokio::spawn(async move {
+        s2.read(
+            PoolSessionReadV1 {
+                session_id: opened.session_id,
+                part: ViewerPartIndexV1::ObjectChunk(1),
+            },
+            &source(1),
+            READ_AT,
+        )
+        .await
+    });
+    settle().await;
+
+    // Close while both reads are inside content.part: CloseViewer runs, Discard waits.
+    h.server.close(opened.session_id, &source(1)).await.unwrap();
+    assert_eq!(h.decrypt.calls("close_viewer_session").len(), 1);
+    assert!(
+        h.content.discarded().is_empty(),
+        "close() must not discard while active reads hold the stage"
+    );
+
+    // Release first read only: still one active read -> still not discarded.
+    gate.add_permits(1);
+    assert_eq!(r1.await.unwrap(), Err(PoolSessionRefusal::UnknownSession));
+    assert!(h.content.discarded().is_empty());
+
+    // Release second (last) read: ReadGuard::drop runs Discard and frees slot.
+    gate.add_permits(1);
+    assert_eq!(r2.await.unwrap(), Err(PoolSessionRefusal::UnknownSession));
+    assert_eq!(h.content.discarded(), vec![opened.session_id]);
+}
+
+#[tokio::test]
+async fn sweep_stale_cleans_abandoned_open_stateless_without_incoming_rpc() {
+    let h = harness_with(ServePolicyV1::DEFAULT, None, 1);
+    let item = item(PoolSessionContentKindV1::Object, 0x24);
+    let first = h.prepared(&item, &source(1)).await;
+    let gate = h.decrypt.0.gates.close("open_stateless_viewer_session_v2");
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(40),
+        h.open_tuple(&item, &first, &source(1), OPEN_AT),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    gate.add_permits(4);
+    // Background periodic sweep frees the abandoned slot with no new RPC call.
+    assert_eq!(h.server.sweep_stale(OPEN_AT + 1).await, 0);
+    // Slot is now free for a new session at node_budget = 1.
+    h.opened(&item, &source(2)).await;
+}

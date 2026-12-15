@@ -237,31 +237,49 @@ pub(in crate::api::gateway) fn native_amount_to_hex_quantity(
     Ok(format!("0x{raw:x}"))
 }
 
+pub(in crate::api::gateway) enum WalletChainProviderFailure {
+    Unavailable(String),
+    Admission { code: String, message: String },
+}
+
+pub(in crate::api::gateway) async fn wallet_chain_provider_call(
+    state: &GatewayState,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, WalletChainProviderFailure> {
+    let registry = state.provider_registry.as_ref().ok_or_else(|| {
+        WalletChainProviderFailure::Unavailable("chain provider unavailable".into())
+    })?;
+    let response = registry.send_raw("chain", &request).await.map_err(|err| {
+        WalletChainProviderFailure::Unavailable(format!("chain provider unavailable: {err}"))
+    })?;
+    if let Some((code, message)) = gateway_browser::provider_response_admission_error(&response) {
+        return Err(WalletChainProviderFailure::Admission { code, message });
+    }
+    gateway_browser::provider_response_data(&response).ok_or_else(|| {
+        WalletChainProviderFailure::Unavailable("chain provider returned malformed response".into())
+    })
+}
+
+pub(in crate::api::gateway) fn wallet_chain_provider_failure_http(
+    failure: WalletChainProviderFailure,
+) -> (StatusCode, String) {
+    match failure {
+        WalletChainProviderFailure::Unavailable(message) => {
+            (StatusCode::SERVICE_UNAVAILABLE, message)
+        }
+        WalletChainProviderFailure::Admission { code, message } => {
+            (StatusCode::BAD_REQUEST, format!("{code}: {message}"))
+        }
+    }
+}
+
 pub(in crate::api::gateway) async fn wallet_chain_provider_data(
     state: &GatewayState,
     request: serde_json::Value,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
-    let registry = state.provider_registry.as_ref().ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "chain provider unavailable".to_string(),
-        )
-    })?;
-    let response = registry.send_raw("chain", &request).await.map_err(|err| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("chain provider unavailable: {err}"),
-        )
-    })?;
-    if let Some(message) = gateway_browser::provider_response_error_message(&response) {
-        return Err((StatusCode::BAD_REQUEST, message));
-    }
-    gateway_browser::provider_response_data(&response).ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "chain provider returned malformed response".to_string(),
-        )
-    })
+    wallet_chain_provider_call(state, request)
+        .await
+        .map_err(wallet_chain_provider_failure_http)
 }
 
 pub(crate) fn is_managed_wallet_proof_type(proof_type: &str) -> bool {

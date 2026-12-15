@@ -425,7 +425,10 @@ async fn audit_j4_f6_an_unknown_pin_state_is_not_a_refusal() {
 /// test; the live state on demo Homes 5 and 6 is in audit-repro-j4.md.)
 #[test]
 fn audit_a2_f1_members_are_asked_again_after_the_mint() {
-    const LIBRARY: &str = include_str!("../../library.rs");
+    const LIBRARY: &str = concat!(
+        include_str!("../../library.rs"),
+        include_str!("../../library/quorum_listing.rs"),
+    );
     const CARRIER: &str = include_str!("../../carrier.rs");
     const SERVER_INFRA: &str = include_str!("../../server_infra.rs");
     const CUSTODY_CONSENT: &str = include_str!("../../custody_consent.rs");
@@ -436,6 +439,7 @@ fn audit_a2_f1_members_are_asked_again_after_the_mint() {
         include_str!("../../protected_content_runtime/library_publish.rs"),
         include_str!("../../protected_content_runtime/listing.rs"),
         include_str!("../../protected_content_runtime/viewer.rs"),
+        include_str!("../../protected_content_runtime/viewer_wallet.rs"),
     );
     const PROXY: &str = concat!(
         include_str!("../../api/gateway_provider_proxy.rs"),

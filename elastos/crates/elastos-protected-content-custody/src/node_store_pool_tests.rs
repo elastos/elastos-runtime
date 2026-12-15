@@ -12,9 +12,9 @@ use elastos_protected_content_contracts::test_fixtures::{
 };
 use elastos_protected_content_contracts::{
     CanonicalContract, ContentAccessIdV1, CustodyEnvelopeV1, CustodyNodeProvisioningRecordV1,
-    PoolMintShareStatementV2, RightsDecisionV1, RuntimeCustodyProvisioningIdV1,
-    RuntimeCustodyProvisioningStatementV1, SignedPoolMintShareAnyV1, SignedPoolMintShareV2,
-    SignedRuntimeCustodyProvisioningV1,
+    PoolMintHandoffStatementV1, PoolMintShareStatementV2, RightsDecisionV1,
+    RuntimeCustodyProvisioningIdV1, RuntimeCustodyProvisioningStatementV1, SignedPoolMintHandoffV1,
+    SignedPoolMintShareAnyV1, SignedPoolMintShareV2, SignedRuntimeCustodyProvisioningV1,
 };
 
 use crate::replay_store::DurableReplayClaimStoreV1;
@@ -66,7 +66,7 @@ fn mint_share_of(
     kid: ContentAccessIdV1,
     minter: u8,
 ) -> SignedPoolMintShareAnyV1 {
-    pool_mint_share(pool_did(), record.key_envelope_identity(), kid, minter).into()
+    signed_mint_share_v2(record, kid, minter, 11_155_111, 0x11)
 }
 
 fn mint_share_v2_of(
@@ -75,10 +75,20 @@ fn mint_share_v2_of(
     chain_id: u64,
     contract: u8,
 ) -> SignedPoolMintShareAnyV1 {
-    let key = signing_key(MINTER);
+    signed_mint_share_v2(record, kid, MINTER, chain_id, contract)
+}
+
+fn signed_mint_share_v2(
+    record: &CustodyNodeProvisioningRecordV1,
+    kid: ContentAccessIdV1,
+    minter: u8,
+    chain_id: u64,
+    contract: u8,
+) -> SignedPoolMintShareAnyV1 {
+    let key = signing_key(minter);
     let statement = PoolMintShareStatementV2::new(
         pool_did(),
-        runtime_issuer(MINTER),
+        runtime_issuer(minter),
         record.key_envelope_identity().clone(),
         kid,
         chain_id,
@@ -350,58 +360,71 @@ fn lost_reply_retry_after_60_s_is_already_stored_without_replacing_the_record() 
     let temp = temp_root();
     let test = pool_release_test(vec![(9, 1)], 1, 0x43);
     let record = record(&test.envelope);
+    let share = mint_share_v2_of(&record, item_kid(&test), 8453, 0x11);
     let first_statement = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW);
     let first = provision(
         &store(temp.path()),
         &record,
         &first_statement,
-        &share_for(&record, item_kid(&test), NOW),
+        &share,
         NOW + 1,
     )
     .unwrap();
-    // The reply was lost; 90 s later the minter retries with a fresh
-    // share statement and a fresh runtime statement.
+    // The restarted store accepts a fresh runtime statement for the same effect.
     let later = NOW + 90;
+    let restarted = store(temp.path());
     let fresh_statement = runtime_custody_provisioning(&record, MINTER, 0xf1, later);
-    let retry = provision(
-        &store(temp.path()),
-        &record,
-        &fresh_statement,
-        &share_for(&record, item_kid(&test), later),
-        later + 1,
-    )
-    .unwrap();
+    let retry = provision(&restarted, &record, &fresh_statement, &share, later + 1).unwrap();
     assert!(retry.already_stored());
     // The stored entry is the first one, unchanged.
     assert_eq!(retry.provisioned().receipt(), first.provisioned().receipt());
     // An expired statement is refused before the store, even for a duplicate.
-    assert!(provision(
-        &store(temp.path()),
-        &record,
-        &first_statement,
-        &share_for(&record, item_kid(&test), later),
-        later + 1,
-    )
-    .unwrap_err()
-    .proves_not_stored());
+    assert!(
+        provision(&restarted, &record, &first_statement, &share, later + 1,)
+            .unwrap_err()
+            .proves_not_stored()
+    );
+    let other_effect = runtime_custody_provisioning(&record, MINTER, 0xf2, later);
+    let error = provision(&restarted, &record, &other_effect, &share, later + 1).unwrap_err();
+    assert!(error.proves_not_stored());
+    assert!(matches!(
+        error.into_cause(),
+        CustodyError::NodeShareStore(NodeLocalShareStoreErrorV1::Conflict)
+    ));
+    assert_eq!(restarted.count().unwrap(), 1);
 }
 
 #[test]
-fn pool_retry_preserves_the_exact_signed_mint_share() {
+fn v1_pool_mint_retries_existing_slot_but_cannot_create_new_slot() {
     let test = pool_release_test(vec![(9, 1)], 1, 0x43);
     let record = record(&test.envelope);
     let kid = item_kid(&test);
-    let legacy = mint_share_of(&record, kid, MINTER);
+    let unbound_v1: SignedPoolMintShareAnyV1 =
+        pool_mint_share(pool_did(), record.key_envelope_identity(), kid, MINTER).into();
     let current = mint_share_v2_of(&record, kid, 8453, 0x11);
     let other_chain = mint_share_v2_of(&record, kid, 1, 0x11);
     let other_contract = mint_share_v2_of(&record, kid, 8453, 0x22);
     let statement = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW);
     let renewed = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW + 90);
-    for accepted in [&legacy, &current] {
+    for accepted in [&unbound_v1, &current] {
         let temp = temp_root();
         let shares = store(temp.path());
-        let first = provision(&shares, &record, &statement, accepted, NOW + 1).unwrap();
-        for retry in [&legacy, &current, &other_chain, &other_contract] {
+        let first = if accepted == &unbound_v1 {
+            assert!(provision(&shares, &record, &statement, accepted, NOW + 1)
+                .unwrap_err()
+                .proves_not_stored());
+            assert_eq!(shares.count().unwrap(), 0);
+            shares.seed_legacy_pool_share(
+                &record,
+                &statement,
+                accepted,
+                &pool_node_custody_secret(1),
+                NOW + 1,
+            )
+        } else {
+            provision(&shares, &record, &statement, accepted, NOW + 1).unwrap()
+        };
+        for retry in [&unbound_v1, &current, &other_chain, &other_contract] {
             let result = provision(&shares, &record, &renewed, retry, NOW + 91);
             if retry == accepted {
                 let stored = result.unwrap();
@@ -427,6 +450,74 @@ fn pool_retry_preserves_the_exact_signed_mint_share() {
             Some(accepted)
         );
     }
+}
+
+#[test]
+fn unbound_remote_share_admission_is_refused_before_write() {
+    use elastos_protected_content_contracts::test_fixtures::{
+        pool_bundle, pool_descriptor_signed_by, POOL_AUTHORITY_SEED,
+    };
+    use elastos_protected_content_contracts::{
+        ClearLayoutV1, MintRequestV1, PoolProvisioningAuthorizationV1, SignedMintRequestV1,
+        SignedPoolProvisioningAuthorizationV1,
+    };
+
+    let temp = temp_root();
+    let test = pool_release_test(vec![(9, 1)], 1, 0x55);
+    let record = record(&test.envelope);
+    let kid = item_kid(&test);
+    let shares = store(temp.path());
+    let bundle = pool_bundle(crate::test_support::xwing_public_key_from_seed, NOW);
+    let descriptor = pool_descriptor_signed_by(&bundle, 1, NOW, POOL_AUTHORITY_SEED);
+    let request = MintRequestV1 {
+        pool: pool_did(),
+        epoch: bundle.epoch_identity().unwrap(),
+        minter_issuer: runtime_issuer(POOL_AUTHORITY_SEED),
+        content_access_id: kid,
+        clear_layout: ClearLayoutV1::Object {
+            content_type: "application/pdf".into(),
+            length: 4096,
+        },
+        request_nonce: [7; 16],
+        issued_at: NOW,
+        expires_at: NOW + 300,
+    };
+    let req_sig = signing_key(POOL_AUTHORITY_SEED)
+        .sign(&request.canonical_bytes().unwrap())
+        .to_bytes();
+    let request = SignedMintRequestV1::new(request, req_sig).unwrap();
+    let authorization = PoolProvisioningAuthorizationV1 {
+        pool: pool_did(),
+        epoch: bundle.epoch_identity().unwrap(),
+        sealer_node_public_key: node_public_key(1),
+        sealer_runtime_issuer: runtime_issuer(0x55),
+        key_envelope: record.key_envelope_identity().clone(),
+        content_access_id: kid,
+        mint_request_hash: request.canonical_hash().unwrap(),
+        issued_at: NOW,
+        expires_at: NOW + 60,
+    };
+    let auth_sig = signing_key(1)
+        .sign(&authorization.canonical_bytes().unwrap())
+        .to_bytes();
+    let admission = elastos_protected_content_contracts::RemoteShareAdmissionV1 {
+        descriptor: descriptor.into(),
+        request,
+        authorization: SignedPoolProvisioningAuthorizationV1::new(authorization, auth_sig).unwrap(),
+    };
+    let signed = runtime_custody_provisioning(&record, 0x55, 0x63, NOW);
+    let err = shares
+        .provision_remote_node_share_classified(
+            &record,
+            &signed,
+            &admission,
+            pool_did(),
+            &pool_node_custody_secret(1),
+            NOW,
+        )
+        .unwrap_err();
+    assert!(err.proves_not_stored());
+    assert_eq!(shares.count().unwrap(), 0);
 }
 
 #[test]
@@ -747,4 +838,167 @@ fn a_damaged_entry_does_not_hide_the_other_minters() {
         store(temp.path()).accepted_pool_minters().unwrap(),
         vec![runtime_issuer(MINTER)]
     );
+}
+
+fn handoff_for(
+    record: &CustodyNodeProvisioningRecordV1,
+    share: &SignedPoolMintShareAnyV1,
+    original: &SignedRuntimeCustodyProvisioningV1,
+    holder: u8,
+) -> SignedPoolMintHandoffV1 {
+    let SignedPoolMintShareAnyV1::V2(share) = share else {
+        panic!("V2 fixture required")
+    };
+    let statement = PoolMintHandoffStatementV1::new(
+        share.clone(),
+        record.clone(),
+        original.clone(),
+        node_public_key(holder),
+        NOW + 1,
+        NOW + 3600,
+    )
+    .unwrap();
+    let signature = signing_key(MINTER)
+        .sign(&statement.canonical_bytes().unwrap())
+        .to_bytes();
+    SignedPoolMintHandoffV1::new(statement, signature.to_vec()).unwrap()
+}
+
+fn stored_bytes(root: &Path) -> Vec<u8> {
+    let path = std::fs::read_dir(root.join("shares"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap() != "node-share-store.lock")
+        .unwrap();
+    std::fs::read(path).unwrap()
+}
+
+#[test]
+fn handoff_accepts_after_original_window_and_reloads_exact_receipt() {
+    let temp = temp_root();
+    let test = pool_release_test(vec![(9, 1)], 1, 0x43);
+    let record = record(&test.envelope);
+    let original = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW);
+    let share = mint_share_v2_of(&record, item_kid(&test), 11_155_111, 0x11);
+    let handoff = handoff_for(&record, &share, &original, 2);
+    assert!(provision(&store(temp.path()), &record, &original, &share, NOW + 61).is_err());
+    let first = store(temp.path())
+        .provision_handoff_share_classified(&handoff, &pool_node_custody_secret(1), NOW + 61)
+        .unwrap();
+    assert!(!first.already_stored());
+    assert_eq!(first.provisioned().receipt().accepted_at(), NOW + 61);
+    let bytes = stored_bytes(temp.path());
+    assert_eq!(&bytes[..8], b"epc-ns04");
+    let loaded = store(temp.path())
+        .load_node_share(
+            record.key_envelope_identity(),
+            runtime_issuer(OWNER),
+            &pool_node_custody_secret(1),
+        )
+        .unwrap();
+    assert_eq!(&loaded, first.provisioned());
+    assert_eq!(claim(&test, loaded.node_share(), &temp).unwrap(), 1);
+    assert_eq!(
+        store(temp.path())
+            .accepted_pool_mint_share(runtime_issuer(MINTER), item_kid(&test))
+            .unwrap(),
+        Some(share.clone())
+    );
+    let alternate = handoff_for(&record, &share, &original, 3);
+    let duplicate = store(temp.path())
+        .provision_handoff_share_classified(&alternate, &pool_node_custody_secret(1), NOW + 120)
+        .unwrap();
+    assert!(duplicate.already_stored());
+    assert_eq!(
+        first.provisioned().receipt(),
+        duplicate.provisioned().receipt()
+    );
+    assert_eq!(bytes, stored_bytes(temp.path()));
+}
+
+#[test]
+fn handoff_and_direct_retries_keep_original_bytes_and_receipt() {
+    for handoff_first in [false, true] {
+        let temp = temp_root();
+        let test = pool_release_test(vec![(9, 1)], 1, 0x43);
+        let record = record(&test.envelope);
+        let original = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW);
+        let share = mint_share_v2_of(&record, item_kid(&test), 11_155_111, 0x11);
+        let handoff = handoff_for(&record, &share, &original, 2);
+        let first = if handoff_first {
+            store(temp.path())
+                .provision_handoff_share_classified(
+                    &handoff,
+                    &pool_node_custody_secret(1),
+                    NOW + 61,
+                )
+                .unwrap()
+        } else {
+            provision(&store(temp.path()), &record, &original, &share, NOW + 1).unwrap()
+        };
+        let bytes = stored_bytes(temp.path());
+        let duplicate = if handoff_first {
+            let renewed = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW + 120);
+            provision(&store(temp.path()), &record, &renewed, &share, NOW + 121).unwrap()
+        } else {
+            store(temp.path())
+                .provision_handoff_share_classified(
+                    &handoff,
+                    &pool_node_custody_secret(1),
+                    NOW + 121,
+                )
+                .unwrap()
+        };
+        assert!(duplicate.already_stored());
+        assert_eq!(
+            first.provisioned().receipt(),
+            duplicate.provisioned().receipt()
+        );
+        assert_eq!(bytes, stored_bytes(temp.path()));
+    }
+}
+
+#[test]
+fn handoff_wrong_recipient_expiry_and_slot_conflict_preserve_store() {
+    let temp = temp_root();
+    let test = pool_release_test(vec![(9, 1)], 1, 0x43);
+    let record = record(&test.envelope);
+    let original = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW);
+    let share = mint_share_v2_of(&record, item_kid(&test), 11_155_111, 0x11);
+    let handoff = handoff_for(&record, &share, &original, 2);
+    let wrong = NodeLocalShareStoreV1::new(node_public_key(2), temp.path().join("wrong"));
+    assert!(wrong
+        .provision_handoff_share_classified(&handoff, &pool_node_custody_secret(2), NOW + 61)
+        .unwrap_err()
+        .proves_not_stored());
+    assert!(!temp.path().join("wrong").exists());
+    assert!(store(temp.path())
+        .provision_handoff_share_classified(&handoff, &pool_node_custody_secret(1), NOW + 3600)
+        .unwrap_err()
+        .proves_not_stored());
+    let first = store(temp.path())
+        .provision_handoff_share_classified(&handoff, &pool_node_custody_secret(1), NOW + 61)
+        .unwrap();
+    let bytes = stored_bytes(temp.path());
+    let conflicting = runtime_custody_provisioning(&record, MINTER, 0xf2, NOW);
+    let conflicting = handoff_for(&record, &share, &conflicting, 2);
+    assert!(store(temp.path())
+        .provision_handoff_share_classified(&conflicting, &pool_node_custody_secret(1), NOW + 62)
+        .unwrap_err()
+        .proves_not_stored());
+    let changed_share = mint_share_v2_of(&record, item_kid(&test), 8453, 0x11);
+    let changed = handoff_for(&record, &changed_share, &original, 2);
+    assert!(store(temp.path())
+        .provision_handoff_share_classified(&changed, &pool_node_custody_secret(1), NOW + 62)
+        .unwrap_err()
+        .proves_not_stored());
+    assert_eq!(bytes, stored_bytes(temp.path()));
+    let loaded = store(temp.path())
+        .load_node_share(
+            record.key_envelope_identity(),
+            runtime_issuer(OWNER),
+            &pool_node_custody_secret(1),
+        )
+        .unwrap();
+    assert_eq!(loaded.receipt(), first.provisioned().receipt());
 }
