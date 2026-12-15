@@ -77,10 +77,18 @@ def evaluate(expression, context):
     expression = expression.removeprefix("${{").removesuffix("}}").strip()
     expression = expression.replace("&&", " and ").replace("||", " or ")
     expression = re.sub(r"!(?!=)", " not ", expression)
-    expression = re.sub(r"(?:github|inputs|env|steps|matrix|needs)\.[\w.-]+",
+    expression = re.sub(r"(?:github|inputs|env|steps|matrix|needs|runner)\.[\w.-]+",
                         lambda match: repr(context[match[0]]), expression)
     return eval(expression, {"__builtins__": {}},
                 {"startsWith": str.startswith, "always": lambda: True, "true": True, "false": False})
+
+
+def compile_cache_size(job, arch, save):
+    setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
+    limit = field(setup, "cache-size")
+    if limit.startswith("${{"):
+        return evaluate(limit, {"runner.arch": arch, "env.CI_SAVE_CACHE": str(save).lower()})
+    return limit
 
 
 def job_needs(job, workflow_jobs=JOBS):
@@ -1329,6 +1337,11 @@ class ReleasePolicyTests(unittest.TestCase):
             else:
                 self.assertEqual(field(job_steps[registry], "cache-directories"), "${{ env.SCCACHE_DIR }}", job)
 
+    def test_linux_update_cache_is_read_only(self):
+        consumer, = [step for step in steps("update-hop-linux") if "Swatinem/rust-cache@" in step]
+        self.assertEqual(field(consumer, "shared-key"), "linux-x64-source-home")
+        self.assertEqual(field(consumer, "save-if"), "false")
+
     def test_repository_cache_inventory_fits_github_10gb_cap(self):
         """Every cache writer is allowlisted; hard sccache caps plus measured baselines total 8178 MiB <= 8200 MiB.
 
@@ -1415,8 +1428,9 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertIsNotNone(match, f"invalid cache-size: {text}")
             return int(match[1]) * (1024 if match[2] == "G" else 1)
 
+        # Count the directory that a develop push can upload, not a reader's temporary limit.
         persisted_sccache = sum(
-            size_mib(field([step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step][0], "cache-size"))
+            size_mib(compile_cache_size(job, "ARM64" if job == "source-home-macos" else "X64", save=True))
             for job in SCCACHE_SAVED_JOBS)
         self.assertEqual(persisted_sccache, 6098)
         rust_baselines = sum(baseline for _, _, baseline in expected_rust_cache_writers.values())
@@ -1519,13 +1533,18 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_linux_cache_probe_preserves_the_compilers_seen_by_rust_cache(self):
         # Exercise the actual step. A rustup proxy may install stable when
         # sccache checks whether the compiler accepts "+stable".
-        probe, = [step for step in steps("source-home-linux") if "ci-rust-cache-smoke.py" in step]
+        linux = steps("source-home-linux")
+        probe, = [step for step in linux if "ci-rust-cache-smoke.py" in step]
+        restore, = [step for step in linux if "Swatinem/rust-cache@" in step]
+        self.assertLess(linux.index(probe), linux.index(restore))
         body = textwrap.dedent(probe.split("        run: ", 1)[1].removeprefix("|\n"))
         fixture = """
             rustup() {
                 case "$*" in
                     "toolchain list --quiet") cat "$RUNNER_TEMP/list" ;;
-                    "which rustc") echo "$RUNNER_TEMP/pinned rustc" ;;
+                    "which rustc")
+                        echo "$RUNNER_TEMP/pinned rustc"
+                        if [[ "$MODE" == lookup_error ]]; then return 1; fi ;;
                     *) return 2 ;;
                 esac
             }
@@ -1537,17 +1556,22 @@ class ReleasePolicyTests(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "pinned rustc").touch(mode=0o700)
-            for mode in ("normal", "drift", "failure"):
+            compiler = root / "pinned rustc"
+            compiler.touch()
+            for mode in ("lookup_error", "not_executable", "normal", "drift", "failure"):
                 with self.subTest(mode=mode):
+                    compiler.chmod(0o600 if mode == "not_executable" else 0o700)
                     (root / "list").write_text("pinned\n")
                     (root / "args").unlink(missing_ok=True)
                     result = subprocess.run(["bash", "-e", "-c", fixture + body], capture_output=True,
                                             text=True, env=dict(os.environ, RUNNER_TEMP=tmp, MODE=mode))
                     self.assertEqual(result.returncode == 0, mode == "normal", result.stderr)
+                    if mode in ("lookup_error", "not_executable"):
+                        self.assertFalse((root / "args").exists(), "probe ran without a valid compiler")
+                        continue
                     args = (root / "args").read_text().splitlines()
                     self.assertIn("--rustc", args)
-                    self.assertEqual(args[args.index("--rustc") + 1], str(root / "pinned rustc"))
+                    self.assertEqual(args[args.index("--rustc") + 1], str(compiler))
 
     def test_sccache_smoke_clients_discard_inherited_runtime(self):
         smoke = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-rust-cache-smoke.py"))
@@ -1784,6 +1808,11 @@ class ReleasePolicyTests(unittest.TestCase):
                 context["env.CI_USE_CACHE"] = str(use_cache).lower()
                 save = evaluate(field(SOURCE, "CI_SAVE_CACHE"), context)
                 self.assertEqual(save, event == "push" and ref == CACHE_SAVING_REF)
+                if cached:
+                    self.assertEqual(compile_cache_size("source-home-linux", "X64", save),
+                                     "1050M" if save else "3G")
+                    self.assertEqual(compile_cache_size("source-home-linux-arm64", "ARM64", save), "1050M")
+                    self.assertEqual(compile_cache_size("update-hop-linux", "X64", save), "3G")
                 context["env.CI_SAVE_CACHE"] = str(save).lower()
                 context.update(NO_CACHE_HIT)
                 for paths in ("true", "false"):

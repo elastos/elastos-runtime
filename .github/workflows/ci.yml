@@ -981,7 +981,9 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          cache-size: 1050M
+          # Keep restored objects alongside misses on read-only x64 runs.
+          # The develop writer and the ARM64 job keep their original limit.
+          cache-size: ${{ runner.arch == 'X64' && env.CI_SAVE_CACHE == 'false' && '3G' || '1050M' }}
       - name: verify compiler cache reuse and invalidation
         if: env.RUSTC_WRAPPER == 'sccache'
         run: |
@@ -1657,7 +1659,9 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          cache-size: 1050M
+          # Leave space for misses alongside the restored 1050M Home cache.
+          # This job never uploads its local objects.
+          cache-size: 3G
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
