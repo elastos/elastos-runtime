@@ -46,9 +46,9 @@ ships Bus v1 only.
 | ui | ui.wit | shipped | 2.0.0 | Typed document, declared actions, composer, tabs, confirmation and choice |
 | lifecycle | lifecycle.wit | shipped | 2.0.0 | Resident loop over an event stream |
 | world product-capsule-v2 | worlds.wit | shipped | 2.0.0 | The shipped app world |
-| handles | handles.wit | proposed | gate | Grant as a host-side handle (point a) |
+| handles | handles.wit | proposed | gate | Grant and person as host-side handles (points a and c) |
 | files | files.wit | proposed | gate | Typed file calls on a rel-name; ranged reads and revision guards |
-| reach | reach.wit | proposed | gate | Reach a person or a service with send and a channel (point c) |
+| reach | reach.wit | proposed | gate | Reach a person handle or a service with send and a channel (point c) |
 | surface-types | surface.wit | proposed | gate | Text spans only; imports no interfaces |
 | surface | surface.wit | proposed | gate | Typed document, buttons and one text entry (point b) |
 | input | input.wit | proposed | gate | Typed press and entry; save uses a write grant and a document revision guard (point b) |
@@ -149,24 +149,33 @@ each delivered action.
 ### (c) Reach people and services
 
 Position: a capsule calls `reach` to reach a person or a service. `target` is
-`person(person-service)` or `service(service-name)`. `person-service` pairs a
-DID with a service name. `send` is one request and one reply, at most 64 KiB
+`person(person-service)` or `service(service-name)`. `person-service` is
+`{ who: borrow<person>, service: service-name }`. `person` lives in `handles`
+beside `grant`, and it has no constructor. The capsule receives one only from
+the Runtime, after the owner picks that person. The handle is bound to this
+activation the same way a grant is: a handle of a stopped instance, or of
+another instance, fails. `send` is one request and one reply, at most 64 KiB
 each way. `open` returns a `channel`. The operation string lets the Runtime
 check and record permission per operation without parsing the body. The guest
 holds `authority: borrow<grant>`. The separate `carrier` / `call` shape is
 retired. No address, host, port, peer id or topic is capsule-facing. Until the
 owner approves, `send` and `open` answer `unavailable`.
 
-A DID is a string of any issuer. The Runtime checks its shape only (`did:`, a
-lowercase method, `:`, an id, at most 240 bytes in `did_shape.rs`). v3 accepts
-`did:key` only. Any other method answers
-`unavailable` before a provider effect. The Elastos Number is a later host
-alias: the host resolves a number to a DID, and the capsule keeps the DID.
-The Capsule Kit allowance of 4,096 bytes aligns to this 240-byte check.
-Resolving a DID grants no authority. The Runtime checks the peer key before
-the call proceeds (`endpoint_matches_peer` in `carrier_peer_route.rs`). The
-capsule keeps the DID. Grants and the audit record the DID. In v3 an agent is
-reached through its Home's DID.
+`borrow<person>` is the field because wit-parser 0.254.2 accepts `borrow<T>`
+inside a record when functions only pass that record in. `send` and `open`
+take `target` and return neither the record nor the person. `own<person>`
+would hand the handle to the call. The capsule keeps the person and lends it,
+as it lends a grant.
+
+Addressing stays inside the Runtime. A DID and an Elastos Number are facts
+the Runtime keeps for the person handle. The capsule never sees or sends a
+DID or an `elastos://` string. The Runtime checks a DID's shape before a
+provider effect (`did:`, a lowercase method, `:`, an id, at most 240 bytes).
+v3 accepts `did:key` only. Any other method answers `unavailable`. An Elastos
+Number is a later alias the Runtime resolves to the same person. Resolving
+the person grants no authority; the reach grant does. The Runtime checks the
+peer key before the call proceeds. In v3 an agent is reached through its Home,
+and the capsule still holds only the person handle.
 
 Evidence:
 - Our Runtime refuses every `peer/*` call from a v2 guest with typed
@@ -176,8 +185,9 @@ Evidence:
 - The closed call list in `docs/BUS_V2.md` is checked by
   `elastos/crates/elastos-server/tests/bus_closed_list.rs` and
   `no_tcpip_tripwire.rs`.
-- The Capsule Kit seam returns typed Unavailable. It accepts a DID only,
-  refuses a fragment, and caps payloads at 64 KiB. See branch `claude/kit-s12`
+- The Capsule Kit seam returns typed Unavailable and caps payloads at 64 KiB.
+  That seam still accepts a DID string and refuses a fragment. This draft
+  replaces that argument with the person handle. See branch `claude/kit-s12`
   (PR #2060), tests `current_runtime_returns_typed_unavailable` and
   `invalid_dids_and_oversized_requests_fail_before_transport`.
 
@@ -223,9 +233,11 @@ than ship an unstable one, and decide then whether to freeze an Option A subset.
 ## Call shape
 
 Apps reach people and services through `reach`. `target` is
-`person(person-service)` or `service(service-name)`. `send` is one request and
-one reply, at most 64 KiB each way. `open` returns a `channel`. The separate
-`carrier` / `call` shape is retired.
+`person(person-service)` or `service(service-name)`. `who` is
+`borrow<person>`, a handle the Runtime issues after the owner picks a person.
+The capsule never sees or sends a DID or an `elastos://` string. `send` is
+one request and one reply, at most 64 KiB each way. `open` returns a
+`channel`. The separate `carrier` / `call` shape is retired.
 
 ## Streaming
 
@@ -271,17 +283,28 @@ headless core and a `resident.event` of `stop-requested`,
 
 ## Provider binding
 
-A manifest interfaces list names candidate services and grants nothing. The
-Runtime stores each binding in the Home data root, outside the guest: the
-principal, the service name, the provider identity and version, and the
-approval. A local provider records the capsule id, package digest and version.
-A remote provider records the provider DID, peer-key fingerprint and interface
-version. Until a binding exists, `reach` answers `unavailable`. A grant binds
-that provider identity and version. When the owner changes the provider, or
-the provider DID, code digest or breaking version changes, the Runtime
-suspends the old grants, ends open channels, answers `denied`, and emits
-`grant-revoked`. The Inbox asks the owner again in people-and-services wording.
-A new approval issues a fresh handle.
+A person target is `borrow<person>`. Addressing stays inside the Runtime: the
+DID and the Elastos Number belong to that handle, and the capsule never sees
+or sends a DID or an `elastos://` string. A manifest interfaces list names
+candidate services and grants nothing. The Runtime stores each binding in the
+Home data root, outside the guest: the principal, the service name, the
+provider identity and version, and the approval. A local provider records the
+capsule id, package digest and version. A remote provider records the provider
+DID, peer-key fingerprint and interface version. Until a binding exists,
+`reach` answers `unavailable`. A grant binds that provider identity and
+version. When the owner changes the provider, or the provider DID, code digest
+or breaking version changes, the Runtime suspends the old grants, ends open
+channels, answers `denied`, and emits `grant-revoked`. The Inbox asks the
+owner again in people-and-services wording. A new approval issues a fresh
+handle.
+
+## Helper swap
+
+A second independent provider B can replace provider A for the same service
+with no app rebuild and no Runtime rebuild. B never inherits A's grants. A
+provider change suspends grants until the owner re-approves. That suspension
+is the fork contract since 14 Dec (P2-10 S8). Confirm this in the third-party
+helper test (CC-3), or right after v3.
 
 ## Compatibility check
 

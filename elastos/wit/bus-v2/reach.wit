@@ -2,6 +2,8 @@ package elastos:bus@2.0.0;
 
 // PROPOSED (not shipped). Feature gate: bus-v2-proposed. #463 point (c), Principle 4.
 // A capsule reaches a person or a service. The Runtime chooses how.
+// Addressing (a DID or an Elastos Number) stays inside the Runtime.
+// The capsule never sees or sends a DID or an elastos:// string.
 // No address, host, port, peer id or topic appears in this interface.
 // Carrier internals and HTTPS egress stay inside the Runtime.
 // Until the owner approves, send and open answer unavailable.
@@ -11,19 +13,19 @@ interface reach {
   @unstable(feature = bus-v2-proposed)
   use types.{bus-error};
   @unstable(feature = bus-v2-proposed)
-  use handles.{grant};
-  // Checked by parse_did_shape: at most 240 bytes. v3 accepts did:key only.
-  @unstable(feature = bus-v2-proposed)
-  type did = string;
+  use handles.{grant, person};
   // A WIT interface id, for example "elastos:documents/share@0.1.0".
   @unstable(feature = bus-v2-proposed)
   type service-name = string;
+  // who borrows the person handle. WIT allows borrow in a record that
+  // send and open only take as a parameter, and they do not return it.
+  // The capsule keeps the handle. own would move it into the call.
   @unstable(feature = bus-v2-proposed)
   record person-service {
-    who: did,
+    who: borrow<person>,
     service: service-name,
   }
-  // person reaches a service on one person's Home, named by DID.
+  // person reaches a service for the owner-picked person.
   // service reaches an owner-approved provider on this Home or another.
   @unstable(feature = bus-v2-proposed)
   variant target {
