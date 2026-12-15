@@ -1,15 +1,23 @@
 package elastos:bus@2.0.0;
 
 // SHIPPED on the ElastOS fork Runtime. Interface version: 2.0.0.
-// A render-only surface shows a typed document. The surface tells the guest
-// that it opened, that it closed, and that a grant was revoked. It does not
-// send text. PROPOSED successor with buttons and one text entry: surface.wit.
+// A surface shows a typed document and reports declared button actions.
+// It tells the guest when it opens, closes, or a grant is revoked.
+// A composer sends one UTF-8 text value of at most 1000 bytes.
+// PROPOSED successor with host-side grant handles: surface.wit.
 
 @since(version = 2.0.0)
 interface ui {
   use types.{bus-error, grant-id};
   variant span { plain(string), strong(string), emphasis(string), code(string) }
   record image { grant: grant-id, alt: string }
+  record button { action: string, label: list<span>, grant: option<grant-id> }
+  record control { action: string, grant: option<grant-id> }
+  record tab { label: list<span>, content: list<span>, selection: option<control> }
+  record confirmation { opener: button, prompt: list<span> }
+  record selection { options: list<string>, selected: string }
+  variant choice-state { toggle(bool), select(selection) }
+  record choice { control: button, state: choice-state }
   // A block inside a list. Its lists hold spans only, so depth stops at 2.
   variant nested {
     heading(tuple<u8, list<span>>),
@@ -19,6 +27,9 @@ interface ui {
     %list(tuple<bool, list<list<span>>>),
     rule,
     image(image),
+    button(button),
+    composer(button),
+    choice(choice),
   }
   variant item { spans(list<span>), blocks(list<nested>) }
   variant block {
@@ -29,6 +40,11 @@ interface ui {
     %list(tuple<bool, list<item>>),
     rule,
     image(image),
+    button(button),
+    composer(button),
+    tabs(list<tab>),
+    modal-confirm(confirmation),
+    choice(choice),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }

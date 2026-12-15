@@ -18,35 +18,37 @@ and no digest. Bus v1 (`elastos/wit/elastos-bus-v1.wit`) is unchanged.
 - Each interface carries its own version gate. Shipped interfaces say
   `@since(version = 2.0.0)`. Proposed interfaces and their items say
   `@unstable(feature = bus-v2-proposed)`, so a toolchain leaves them out unless
-  that feature is switched on. A later change to one interface adds a new
-  `@since` on that file only.
-- This replaces pinning one whole file by SHA-256. Our fork pins
-  `elastos_bus_v2_wit_sha256` over one file today. Proposed rule: a manifest
-  names the world and the package version; a review pins the commit.
-- Package boundaries stay open. The draft keeps one package name, and the #181
-  prototype shows where any split belongs.
+  that feature is switched on. From fork pin `75864039`, `2.0.0` is never
+  mutated in place. An addition needs a version bump. A change to an existing
+  record, variant or enum needs a new interface or package version, because
+  WIT cannot gate one case.
+- The fork keeps `elastos_bus_v2_wit_sha256` until #463. The compatibility
+  check below lands before that digest is replaced. A manifest names the world
+  and the package version; a review pins the commit.
+- This draft keeps one package name. The planned `elastos:ui` split is recorded
+  below and is not in these files.
 
 ## Interfaces
 
 "Shipped" means shipped in the ElastOS fork Runtime (`spike/agent-host` at
-`44cdf40c4`, file `elastos/wit-bus-v2/elastos-bus-v2.wit`). Upstream develop
+`75864039`, file `elastos/wit-bus-v2/elastos-bus-v2.wit`). Upstream develop
 ships Bus v1 only.
 
 | Interface | File | Status | Version | What it does |
 | --- | --- | --- | --- | --- |
-| types | types.wit | shipped | 2.0.0 | Shared types: errors, string grant id, events |
+| types | types.wit | shipped | 2.0.0 | Shared types: errors, string grant id, 12-case event |
 | runtime | runtime.wit | shipped | 2.0.0 | Launch facts |
 | identity | identity.wit | shipped | 2.0.0 | Caller facts |
 | capabilities | capabilities.wit | shipped | 2.0.0 | Ask for a grant; returns a string id |
 | providers | providers.wit | shipped | 2.0.0 | Generic invoke with byte streams; v2 guests may only `read` |
 | clock | clock.wit | shipped | 2.0.0 | Monotonic guest time and sleep |
 | random | random.wit | shipped | 2.0.0 | Random bytes, at most 65,536 per call |
-| ui | ui.wit | shipped | 2.0.0 | Render-only typed document |
+| ui | ui.wit | shipped | 2.0.0 | Typed document, declared actions, composer, tabs, confirmation and choice |
 | lifecycle | lifecycle.wit | shipped | 2.0.0 | Resident loop over an event stream |
 | world product-capsule-v2 | worlds.wit | shipped | 2.0.0 | The shipped app world |
 | handles | handles.wit | proposed | gate | Grant as a host-side handle (point a) |
-| files | files.wit | proposed | gate | Typed file calls; ranged reads and revision guards for reads and writes |
-| reach | reach.wit | proposed | gate | Reach a person by DID or a typed service with a named operation (point c) |
+| files | files.wit | proposed | gate | Typed file calls on a rel-name; ranged reads and revision guards |
+| reach | reach.wit | proposed | gate | Reach a person or a service with send and a channel (point c) |
 | surface-types | surface.wit | proposed | gate | Text spans only; imports no interfaces |
 | surface | surface.wit | proposed | gate | Typed document, buttons and one text entry (point b) |
 | input | input.wit | proposed | gate | Typed press and entry; save uses a write grant and a document revision guard (point b) |
@@ -58,10 +60,11 @@ Runtime already refuses a guest that imports it
 (`v2_refuses_the_removed_credentials_interface`,
 `elastos/crates/elastos-server/src/component.rs`).
 
-The shipped files match our fork's Runtime WIT item for item. Our fork's
-in-review branches add buttons and a text entry by editing `types` and `ui`. The
-draft carries those as the proposed `surface` and `input` instead, because a
-variant case cannot be feature-gated.
+The shipped files match fork `75864039` item for item. `types.event` has 12
+cases, and `ui` includes declared actions, a composer, tabs, confirmation and
+choice. A variant case cannot be feature-gated, so those cases are part of
+`@since(version = 2.0.0)`. Proposed `surface` and `input` stay the handle-based
+successor.
 
 The proposed world uses `surface-types.span` and imports no `ui` interface,
 including through its other imports. The shipped `ui` keeps its own span type.
@@ -71,9 +74,12 @@ traps; the function has no error result. `clock` is monotonic guest time in
 milliseconds, rather than wall time or a Unix timestamp. In the pinned fork,
 it starts at zero and advances to the greater of its current value and the
 `sleep-until-ms` deadline. Both clock calls use that same time base.
-These are the shipped host semantics in `component.rs:3462-3507,3578-3598` and
+These are the shipped host semantics in `component.rs:3921-3932`,
+`component.rs:3956-4035`, `component.rs:4038-4085` and
 `fuel_bucket.rs:81,101,190-201`, under
 `elastos/crates/elastos-compute/src/providers/` at the fork commit named above.
+`grant.expires-at-ms` is Unix wall-clock milliseconds and is informational.
+The guest clock stays a separate monotonic clock.
 
 ## Our position on the four freeze points
 
@@ -123,29 +129,44 @@ Evidence: Documents as a real Bus v2 app:
 - Spike PR #2013 (Documents component).
 - #1996 (launch document, merged).
 - #1989 and #1990 (buttons and presses).
-- #1994 (typed frame).
-- Text entry, branch `claude/ap5-s7-text-entry` (`459e5b41f`). Tests:
+- Merged widget input tests at `component.rs:7215-7469` on fork `75864039`.
+- Text entry is branch-only, on `claude/ap5-s7-text-entry` (`459e5b41f`), and
+  is absent from that fork commit. Tests:
   - `entry_refuses_wrong_principal_revision_action_text_and_missing_frame`
   - `entry_concurrent_submissions_deliver_once`
   - `entry_text_stays_with_the_named_app_and_revision`
-- Save, branch `claude/ap5-s9-save` (`b6c45feef`, `4b8379022`). Tests:
+- Save is branch-only, on `claude/ap5-s9-save` (`b6c45feef`, `4b8379022`), and
+  is absent from that fork commit. Tests:
   - `write_takes_only_the_entered_bytes_to_the_launched_document`
   - `launch_save_refusal_rows`
   - `launch_save_conflict_spends_the_token`
 
-Caveats: these slices are still in review on our fork. On the wire today the
-text arrives as untyped `user-input(list<u8>)` and a press as `pressed(string)`.
-The draft makes both typed.
+On fork `75864039` a press is `pressed(string)` and submitted text is
+`text-submitted`. The product Runtime leaves `stop-requested` and
+`user-input(list<u8>)` unused. Proposed `input` names the frame revision on
+each delivered action.
 
-### (c) Principle 4 routing
+### (c) Reach people and services
 
-Position: a capsule calls `reach.send` with a person's DID or a typed service
-name, an operation string, a grant handle and a body. The operation lets the
-Runtime check and record permission per operation without parsing the body.
-The Runtime picks the route. No address, URL,
-host, port, peer id or topic is capsule-facing, and neither are Carrier
-internals or raw HTTPS egress. Until a route is approved, `send` answers
-`unavailable`.
+Position: a capsule calls `reach` to reach a person or a service. `target` is
+`person(person-service)` or `service(service-name)`. `person-service` pairs a
+DID with a service name. `send` is one request and one reply, at most 64 KiB
+each way. `open` returns a `channel`. The operation string lets the Runtime
+check and record permission per operation without parsing the body. The guest
+holds `authority: borrow<grant>`. The separate `carrier` / `call` shape is
+retired. No address, host, port, peer id or topic is capsule-facing. Until the
+owner approves, `send` and `open` answer `unavailable`.
+
+A DID is a string of any issuer. The Runtime checks its shape only (`did:`, a
+lowercase method, `:`, an id, at most 240 bytes in `did_shape.rs`). v3 accepts
+`did:key` only. Any other method answers
+`unavailable` before a provider effect. The Elastos Number is a later host
+alias: the host resolves a number to a DID, and the capsule keeps the DID.
+The Capsule Kit allowance of 4,096 bytes aligns to this 240-byte check.
+Resolving a DID grants no authority. The Runtime checks the peer key before
+the call proceeds (`endpoint_matches_peer` in `carrier_peer_route.rs`). The
+capsule keeps the DID. Grants and the audit record the DID. In v3 an agent is
+reached through its Home's DID.
 
 Evidence:
 - Our Runtime refuses every `peer/*` call from a v2 guest with typed
@@ -155,15 +176,12 @@ Evidence:
 - The closed call list in `docs/BUS_V2.md` is checked by
   `elastos/crates/elastos-server/tests/bus_closed_list.rs` and
   `no_tcpip_tripwire.rs`.
-- The Capsule Kit Carrier seam returns typed Unavailable. It accepts a DID only
-  (no URL or fragment) and caps payloads at 64 KiB. See branch `claude/kit-s12`
+- The Capsule Kit seam returns typed Unavailable. It accepts a DID only,
+  refuses a fragment, and caps payloads at 64 KiB. See branch `claude/kit-s12`
   (PR #2060), tests `current_runtime_returns_typed_unavailable` and
   `invalid_dids_and_oversized_requests_fail_before_transport`.
 
-Still open:
-- How typed services are named and registered.
-- Whether the Runtime vouches for the sender of an incoming message.
-- Whether call audio and live streams are files or reach calls.
+Still open: whether the Runtime vouches for the sender of an incoming message.
 
 ### (d) Component-model-async and wasmtime 48
 
@@ -202,12 +220,96 @@ Risk:
 If the bar is not met when the prototype passes, we delay the freeze rather
 than ship an unstable one, and decide then whether to freeze an Option A subset.
 
+## Call shape
+
+Apps reach people and services through `reach`. `target` is
+`person(person-service)` or `service(service-name)`. `send` is one request and
+one reply, at most 64 KiB each way. `open` returns a `channel`. The separate
+`carrier` / `call` shape is retired.
+
+## Streaming
+
+`channel.read` and `channel.write` move chunks of at most 64 KiB. A full host
+buffer applies backpressure, and `write` waits. The Runtime checks the grant
+again on every chunk. A revoked grant ends the stream, and the next call
+answers `denied`. `cancel`, dropping the channel, or stopping the instance
+ends the stream at once. `send-file` relays a read-granted WebSpace file by
+`rel-name`. Camera, audio and large files use this channel. WebSpaces keep
+stored files.
+
+## World for #181
+
+`#181` exercises `world product-capsule-v2-proposed`. Shipped
+`product-capsule-v2` stays the regression world for fork `75864039` and for
+the read-only Documents capsule.
+
+Accepted mapping from fork `ui` onto proposed `surface` and `input`. This
+commit records the mapping. `surface.wit` and `input.wit` in this commit hold
+a button and one text entry.
+
+| Fork `ui` | Proposed `surface` | Fork event to proposed `input` |
+| --- | --- | --- |
+| `button` in `nested` and `block` | `button` in `nested` and `block`; grant is `option<borrow<grant>>` | `pressed(string)` to `pressed(press { action, revision })` |
+| `composer(button)` in `nested` and `block` | `entry { action, label, value }` in `block` only | `text-submitted(tuple<string, string>)` to `entered(entered { action, revision, text })` |
+| `tabs(list<tab>)` in `block` only | `control`, `tab`, and `tabs(list<tab>)` in `block` only | `tab-selected(string)` to `tab-selected(press { action, revision })` |
+| `modal-confirm(confirmation)` in `block` only | `confirmation` and `modal-confirm` in `block` only | `confirmed(string)` to `confirmed(press { action, revision })` |
+| `choice` in `nested` and `block` | `selection` (at most 16 options), `choice-state` and `choice` in both | `toggle-changed(tuple<string, bool>)` to `{ action, revision, enabled: bool }`; `select-changed(tuple<string, string>)` to `{ action, revision, selected: string }` |
+
+`surface.present` returns `result<u64, bus-error>`, the frame revision. Each
+`user-input` case carries that revision. Where a control carries
+`option<grant-id>`, the proposed surface uses `option<borrow<grant>>`.
+
+## UI package split
+
+Plan for before #463. This commit keeps one `elastos:bus@2.0.0` package.
+`elastos:ui` will depend on `elastos:bus` and will hold `surface-types`,
+`surface`, `input` and `world app-capsule-v2`. `elastos:bus` keeps the
+headless core and a `resident.event` of `stop-requested`,
+`grant-revoked(grant-key)` and `message(list<u8>)`. Widget changes then bump
+`elastos:ui`. Shipped `ui`, `capabilities`, `providers`, `lifecycle` and
+`product-capsule-v2` stay in `2.0.0` through #181 and retire at #463.
+
+## Provider binding
+
+A manifest interfaces list names candidate services and grants nothing. The
+Runtime stores each binding in the Home data root, outside the guest: the
+principal, the service name, the provider identity and version, and the
+approval. A local provider records the capsule id, package digest and version.
+A remote provider records the provider DID, peer-key fingerprint and interface
+version. Until a binding exists, `reach` answers `unavailable`. A grant binds
+that provider identity and version. When the owner changes the provider, or
+the provider DID, code digest or breaking version changes, the Runtime
+suspends the old grants, ends open channels, answers `denied`, and emits
+`grant-revoked`. The Inbox asks the owner again in people-and-services wording.
+A new approval issues a fresh handle.
+
+## Compatibility check
+
+The fork keeps `elastos_bus_v2_wit_sha256` until #463. Before that digest is
+replaced, a later change adds a snapshot check. The check fails when a
+released item is removed or renamed, a signature changes, or an existing
+record, variant or enum is edited in place, and it requires a higher `@since`
+or an `@unstable` gate on each new item. It also instantiates earlier
+conformance components on the host linker. The test is
+`elastos/crates/elastos-server/tests/bus_wit_semver_compat.rs`. At #463 the
+same rule becomes part of manifest admission.
+
+## Versioning after this pin
+
+Fork `75864039` is the `elastos:bus@2.0.0` baseline. After this pin, `2.0.0`
+is never mutated in place. Additions need a version bump. A change to an
+existing record, variant or enum needs a new interface or package version.
+Open fork edits to those shapes, including #2121 and #2124, take that bump.
+
 ## Parse check
 
-wit-parser 0.254.2 and wit-component 0.254.2 ran offline from the local cargo
-cache. These are the versions in our fork's lockfile.
+wit-parser 0.254.2 parses `elastos/wit/bus-v2/` in this commit. With the
+feature off, the package resolves to `world product-capsule-v2` and the nine
+shipped interfaces. With all features on, it also resolves
+`world product-capsule-v2-proposed` and the proposed interfaces, including
+`reach` and `files`. Shipped type shapes follow `elastos-bus-v2.wit` at fork
+`75864039`.
 
-- The package parses with the feature off and with `bus-v2-proposed` on.
-- Dummy components for both worlds encode and validate, in both the sync and
-  the async-callback ABI.
-- The shipped world prints identical to our fork's Runtime WIT.
+wit-component 0.254.2 encoded dummy components for both worlds, in the sync and
+the async-callback ABI, against the 8 Dec pin. That encode stays the record
+for the 8 Dec pin.

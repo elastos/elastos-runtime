@@ -9,6 +9,7 @@ interface types {
   type grant-id = string;
   type request-id = string;
   variant bus-error { denied(string), not-found(string), invalid(string), unavailable(string), timeout(string), conflict(string), internal(string) }
+  // expires-at-ms is Unix wall-clock milliseconds and is informational.
   record grant { id: grant-id, %resource: resource-uri, actions: list<string>, expires-at-ms: option<u64> }
   record invoke-request { %resource: resource-uri, operation: string, grant: option<grant-id>, params: list<u8> }
   record invoke-status { status: string, audit: option<request-id> }
@@ -19,5 +20,11 @@ interface types {
     grant-revoked(grant-id),
     opened,
     closed,
+    pressed(string),
+    text-submitted(tuple<string, string>), // action, text
+    tab-selected(string), // declared tab action
+    confirmed(string), // declared confirmation action
+    toggle-changed(tuple<string, bool>),
+    select-changed(tuple<string, string>),
   }
 }

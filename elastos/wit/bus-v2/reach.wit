@@ -1,10 +1,10 @@
 package elastos:bus@2.0.0;
 
 // PROPOSED (not shipped). Feature gate: bus-v2-proposed. #463 point (c), Principle 4.
-// A capsule asks the Runtime to reach a person (by DID) or a typed service.
-// The Runtime picks the route. No address, URL, host, port, peer id, topic or
-// route appears here: Carrier internals and HTTPS egress are not capsule-facing.
-// Until a route is approved the Runtime answers unavailable.
+// A capsule reaches a person or a service. The Runtime chooses how.
+// No address, host, port, peer id or topic appears in this interface.
+// Carrier internals and HTTPS egress stay inside the Runtime.
+// Until the owner approves, send and open answer unavailable.
 
 @unstable(feature = bus-v2-proposed)
 interface reach {
@@ -12,14 +12,56 @@ interface reach {
   use types.{bus-error};
   @unstable(feature = bus-v2-proposed)
   use handles.{grant};
+  // Checked by parse_did_shape: at most 240 bytes. v3 accepts did:key only.
   @unstable(feature = bus-v2-proposed)
   type did = string;
-  // A typed service by its WIT interface name, e.g. "elastos:documents/share@0.1.0".
+  // A WIT interface id, for example "elastos:documents/share@0.1.0".
   @unstable(feature = bus-v2-proposed)
   type service-name = string;
   @unstable(feature = bus-v2-proposed)
-  variant target { person(did), service(service-name) }
-  // operation lets the Runtime check and record permission per operation without parsing body.
+  record person-service {
+    who: did,
+    service: service-name,
+  }
+  // person reaches a service on one person's Home, named by DID.
+  // service reaches an owner-approved provider on this Home or another.
   @unstable(feature = bus-v2-proposed)
-  send: async func(to: target, operation: string, authority: borrow<grant>, body: list<u8>) -> result<list<u8>, bus-error>;
+  variant target {
+    person(person-service),
+    service(service-name),
+  }
+  // One request and one reply. Each side is at most 65536 bytes.
+  // operation lets the Runtime check permission without parsing body.
+  @unstable(feature = bus-v2-proposed)
+  send: async func(
+    to: target,
+    operation: string,
+    authority: borrow<grant>,
+    body: list<u8>,
+  ) -> result<list<u8>, bus-error>;
+  // Opens a channel for camera, audio and large payloads.
+  // initial is at most 65536 bytes.
+  @unstable(feature = bus-v2-proposed)
+  open: async func(
+    to: target,
+    operation: string,
+    authority: borrow<grant>,
+    initial: list<u8>,
+  ) -> result<channel, bus-error>;
+  @unstable(feature = bus-v2-proposed)
+  resource channel {
+    // ok(some(chunk)) holds at most max-bytes, and at most 65536.
+    // ok(none) is a verified clean end.
+    // err means truncation, revoke, peer abort or timeout.
+    read: async func(max-bytes: u32) -> result<option<list<u8>>, bus-error>;
+    // Waits while the host buffer for this channel is full.
+    // A chunk above 65536 bytes is invalid.
+    write: async func(chunk: list<u8>) -> result<_, bus-error>;
+    // The host relays a read-granted WebSpace file into this channel.
+    send-file: async func(src: borrow<grant>, rel-name: option<string>) -> result<u64, bus-error>;
+    // Half-close the outbound direction and flush bytes still buffered.
+    finish: async func() -> result<_, bus-error>;
+    // Abort now. Dropping the resource aborts too.
+    cancel: func();
+  }
 }
