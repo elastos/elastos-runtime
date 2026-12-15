@@ -1505,7 +1505,7 @@ mod pool_release {
         use elastos_protected_content_contracts::{
             ClearLayoutV1, MintRequestV1, PoolDidV1, PoolProvisioningAuthorizationV1,
             RemoteShareAdmissionV1, SealCompletedV1, SignedMintRequestV1,
-            SignedPoolProvisioningAuthorizationV1, SignedSealCompletedV1,
+            SignedPoolProvisioningAuthorizationV1,
         };
         use elastos_protected_content_custody::RemoteObjectSealerV1;
         use elastos_protected_content_provider_contracts::RemoteShareProvisionRequestV1;
@@ -1714,30 +1714,20 @@ mod pool_release {
         assert_eq!(error_code(&stale), "provisioning_refused");
         assert!(!custody_provider::node_share_store_dir(&root).exists());
         let accepted = node.provider.request(command(pool_did(), &accepted_frame));
-        assert_eq!(accepted["status"], "ok", "{accepted}");
-        assert_eq!(accepted["data"]["already_stored"], false);
+        assert_eq!(error_code(&accepted), "provisioning_refused");
         assert_eq!(
-            accepted["data"]["selected_node_public_key"],
-            serde_json::json!(selected.as_bytes())
+            elastos_protected_content_custody::NodeLocalShareStoreV1::new(
+                selected,
+                custody_provider::node_share_store_dir(&root),
+            )
+            .count()
+            .unwrap(),
+            0
         );
-        assert_eq!(
-            accepted["data"]["record_sha256"],
-            serde_json::json!(record.record_identity().unwrap().record_sha256().as_bytes())
-        );
-        assert_eq!(
-            accepted["data"]["provisioning_id"],
-            serde_json::json!(signed_provisioning
-                .statement()
-                .provisioning_id()
-                .digest()
-                .as_bytes())
-        );
-        assert!(!marks.admits(pool_did().issuer().as_bytes(), 2).unwrap());
-        let mut replay = node.provider.request(command(pool_did(), &accepted_frame));
-        assert_eq!(replay["status"], "ok", "{replay}");
-        assert_eq!(replay["data"]["already_stored"], true);
-        replay["data"]["already_stored"] = false.into();
-        assert_eq!(accepted, replay);
+        assert!(matches!(
+            loaded.provision_remote_share(pool_did(), &accepted_frame, now),
+            Err(RemoteShareWriteError::Refused)
+        ));
 
         let completion = SealCompletedV1 {
             pool: pool_did(),
@@ -1759,35 +1749,20 @@ mod pool_release {
             availability_receipt: vec![1],
             completed_at: now_unix_seconds(),
         };
-        let sign_completion = |statement: &SealCompletedV1| {
-            serde_json::json!({
-                "op": "sign_remote_seal_completion",
-                "pool_authority": pool_did().issuer().as_bytes(),
-                "descriptor": descriptor.canonical_bytes().unwrap(),
-                "mint_request": request.canonical_bytes().unwrap(),
-                "statement": statement.canonical_bytes().unwrap(),
-            })
-        };
-        let signed = node.provider.request(sign_completion(&completion));
-        assert_eq!(signed["status"], "ok", "{signed}");
-        let bytes: Vec<u8> = serde_json::from_value(signed["data"]["completion"].clone()).unwrap();
-        let verified = SignedSealCompletedV1::from_canonical_bytes(&bytes).unwrap();
-        let (statement, _) = verified
-            .verify_for_request_at(&descriptor, &request, selected, now_unix_seconds())
-            .unwrap();
-        assert_eq!(statement, &completion);
-        let mut changed = completion;
-        changed.content_key_commitment = Digest32::new([0x70; 32]);
-        assert_eq!(
-            error_code(&node.provider.request(sign_completion(&changed))),
-            "invalid_request"
-        );
+        let sign_completion = serde_json::json!({
+            "op": "sign_remote_seal_completion",
+            "pool_authority": pool_did().issuer().as_bytes(),
+            "descriptor": descriptor.canonical_bytes().unwrap(),
+            "mint_request": request.canonical_bytes().unwrap(),
+            "statement": completion.canonical_bytes().unwrap(),
+        });
+        assert_eq!(node.provider.request(sign_completion)["status"], "error");
 
         let mut spec = node.spec();
         spec.descriptor_sequence = 3;
         let fixture = pool_release_fixture(&spec);
-        let (request, response) = node.release_fixture(&fixture);
-        assert_eq!(contributions_of(&request, &response).len(), 1);
+        let (_, response) = node.release_fixture(&fixture);
+        assert_eq!(error_code(&response), "unknown_envelope");
     }
 
     #[test]
@@ -2303,16 +2278,54 @@ mod pool_release {
                 node.key_envelope.custody_committee_authorization(),
             )
             .unwrap();
-            let other = pool_mint_share(
+            let policy = policy_body();
+            let other_statement = PoolMintShareStatementV2::new(
                 pool_did(),
-                &other_envelope,
-                policy_body().content_access_id(),
-                MINTER,
-            );
+                runtime_issuer(MINTER),
+                other_envelope,
+                policy.content_access_id(),
+                policy.chain_id(),
+                *policy.contract_address().as_bytes(),
+            )
+            .unwrap();
+            let other_sig = signing_key(MINTER)
+                .sign(&other_statement.canonical_bytes().unwrap())
+                .to_bytes();
+            let other: elastos_protected_content_contracts::SignedPoolMintShareAnyV1 =
+                SignedPoolMintShareV2::new(other_statement, other_sig.to_vec())
+                    .unwrap()
+                    .into();
             value["signed_pool_mint_share"] =
                 serde_json::to_value(other.canonical_bytes().unwrap()).unwrap();
             let response = node.provider.request(value);
             assert_eq!(error_code(&response), "invalid_request");
+            node.provider.stop();
+        }
+
+        #[test]
+        fn unbound_v1_pool_mint_share_is_refused_before_write() {
+            let temp = tempfile::tempdir().unwrap();
+            let mut node = PoolNode::start(temp.path(), None, None, false);
+            let mut value: serde_json::Value = serde_json::from_slice(
+                &pool_request(&node, &Provision::default())
+                    .to_json_vec()
+                    .unwrap(),
+            )
+            .unwrap();
+            let v1_share = pool_mint_share(
+                pool_did(),
+                &node.key_envelope,
+                policy_body().content_access_id(),
+                MINTER,
+            );
+            let v1_any: elastos_protected_content_contracts::SignedPoolMintShareAnyV1 =
+                v1_share.into();
+            value["signed_pool_mint_share"] =
+                serde_json::to_value(v1_any.canonical_bytes().unwrap()).unwrap();
+            let response = node.provider.request(value);
+            assert_eq!(error_code(&response), "provisioning_refused");
+            let (_, release) = node.release_fixture(&pool_release_fixture(&node.spec()));
+            assert_eq!(error_code(&release), "unknown_envelope");
             node.provider.stop();
         }
 

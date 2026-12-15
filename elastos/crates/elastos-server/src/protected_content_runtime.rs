@@ -203,6 +203,10 @@ pub(crate) const RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE: &str =
 pub(crate) const RUNTIME_CUSTODY_NO_ELIGIBLE_SERVER_MESSAGE: &str =
     "No custody Home in this item's hosting pool can open it now. Try again later.";
 
+/// No reachable pool member Home supported stateless session ops.
+pub(crate) const RUNTIME_CUSTODY_POOL_NEEDS_UPDATE_MESSAGE: &str =
+    "This pool's Home needs an update";
+
 pub(crate) const RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE: &str =
     "Runtime custody content availability is unavailable";
 pub(crate) const RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE: &str =

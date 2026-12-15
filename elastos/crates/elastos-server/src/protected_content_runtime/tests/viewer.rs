@@ -286,7 +286,11 @@ fn runtime_custody_viewer_record_load_rejects_oversized_serialized_state() {
         "person:local:oversized-viewer-record",
         digest(0x61),
     );
-    write_owner_only_bytes(&viewer_path, &vec![b'x'; (64 * 1024) + 1]).unwrap();
+    write_owner_only_bytes(
+        &viewer_path,
+        &vec![b'x'; (super::super::MAX_RUNTIME_VIEWER_RECORD_BYTES as usize) + 1],
+    )
+    .unwrap();
 
     let error = super::super::load_runtime_custody_viewer_record(
         &data_dir,
@@ -323,7 +327,10 @@ fn runtime_custody_viewer_record_persist_rejects_oversized_serialized_state() {
         crate::auth::now_ts(),
     )
     .unwrap();
-    record.content_id = format!("content:{}", "a".repeat((64 * 1024) + 1));
+    record.content_id = format!(
+        "content:{}",
+        "a".repeat((super::super::MAX_RUNTIME_VIEWER_RECORD_BYTES as usize) + 1)
+    );
 
     let error = super::super::persist_runtime_custody_viewer_record(
         &data_dir,

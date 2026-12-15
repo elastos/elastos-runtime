@@ -23,21 +23,19 @@ pub(crate) use session_close::{
     close_pool_viewer, close_pool_viewer_collecting_unresolved, PoolCloseResult,
 };
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-use base64::Engine as _;
 use ed25519_dalek::Signer as _;
 use elastos_protected_content_contracts::{
     AuthenticatedRuntimeReleaseOperationV2, CanonicalContract, DeliveryKeyIdentityV1,
     DeliveryPublicKeyBytesV1, Digest32, KeyReleaseOutcomeV1, NodeContributionRefV1, NodePublicKey,
     PoolMemberV2, PoolSessionRecipientV1, ProtectedContentBindingV1, RecipientKeyIdentityV1,
-    RecipientPublicKeyBytesV1, ReplayNonce16, RightsActionV1, RightsEvaluationEvidenceRequestV1,
-    RightsPolicyBodyV1, RightsPolicyIdentityV1, RightsRequestAnyV1, RightsRequestV2,
-    RuntimeIssuerPolicyV1, RuntimeOperationIssuerKeyV1, RuntimeReleaseAuditIdV1,
-    RuntimeReleaseOperationStatementV2, SignedNodeContributionV1, SignedPoolRecipientAttestationV2,
-    SignedRuntimeReleaseOperationV2, SignedTerminalReceiptV1, TerminalReceiptIssuerKey,
-    TerminalReceiptStatementV1, ViewerPartAadV1, ViewerPartIndexV1, WalletSignedRightsRequestV2,
+    ReplayNonce16, RightsActionV1, RightsEvaluationEvidenceRequestV1, RightsPolicyBodyV1,
+    RightsPolicyIdentityV1, RightsRequestAnyV1, RightsRequestV2, RuntimeIssuerPolicyV1,
+    RuntimeOperationIssuerKeyV1, RuntimeReleaseAuditIdV1, RuntimeReleaseOperationStatementV2,
+    SignedNodeContributionV1, SignedRuntimeReleaseOperationV2, SignedTerminalReceiptV1,
+    TerminalReceiptIssuerKey, TerminalReceiptStatementV1, ViewerPartAadV1, ViewerPartIndexV1,
+    WalletSignedRightsRequestV2,
 };
 use elastos_protected_content_custody::{open_viewer_part_v1, DeliverySecretKeyV1};
 use elastos_protected_content_provider_contracts::MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1;
@@ -47,6 +45,7 @@ use elastos_protected_content_runtime::{
     PoolSessionOpenedV1, PoolSessionPrepareV1, PoolSessionPreparedV1, PoolSessionReadV1,
     PoolSessionTransport, PoolTransportError, ResolvedPoolV1, RuntimeContentIdentityV1,
     RuntimeMintDraft, RuntimeReleaseCoordinatorOutcome, RuntimeReleaseTerminalResult,
+    POOL_REFUSAL_HOME_UPDATE_REQUIRED,
 };
 use elastos_runtime::provider::ProviderInvocationTransport;
 use rand::RngCore as _;
@@ -54,8 +53,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::custody_pool_resolver::KeptCardTickets;
 use crate::protected_content_runtime::{
-    runtime_custody_open_denied, runtime_custody_open_unavailable, RuntimeCustodyAccessAt,
-    RuntimeCustodyOpenProgress, RuntimeCustodyPoolContentUnavailable, OPEN_ISSUED_AT_BACKDATE_SECS,
+    runtime_custody_open_denied, runtime_custody_open_pool_home_update_required,
+    runtime_custody_open_unavailable, RuntimeCustodyAccessAt, RuntimeCustodyOpenProgress,
+    RuntimeCustodyPoolContentUnavailable, OPEN_ISSUED_AT_BACKDATE_SECS,
     RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE, RUNTIME_CUSTODY_NO_ELIGIBLE_SERVER_MESSAGE,
     RUNTIME_CUSTODY_OPEN_FINALIZING_MESSAGE, RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE,
     RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE, RUNTIME_CUSTODY_UNRESOLVED_MESSAGE,
@@ -64,6 +64,10 @@ use crate::protected_content_runtime::{
 // Unix only, like the composition journal fixture the tests use.
 #[cfg(all(test, unix))]
 mod tests;
+
+mod pending;
+use pending::decode_persisted_session_pairs;
+pub(crate) use pending::{PoolDeliveryKeys, PoolPendingSessions};
 
 /// A viewer's handle, as the viewer record keeps it.
 pub(crate) type PoolViewerHandle = [u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1];
@@ -101,6 +105,8 @@ pub(crate) struct PoolDeliveryEntry {
     /// The last clear part, kept for an identical Home retry when its viewer
     /// cursor could not be persisted.
     last_part: Option<(ViewerPartIndexV1, zeroize::Zeroizing<Vec<u8>>)>,
+    /// Opaque server continuations kept strictly in-memory while approval is pending.
+    pending_continuations: Vec<Vec<u8>>,
 }
 
 impl PoolDeliveryEntry {
@@ -119,7 +125,18 @@ impl PoolDeliveryEntry {
             lost,
             expires_at,
             last_part: None,
+            pending_continuations: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_pending_continuations(mut self, continuations: Vec<Vec<u8>>) -> Self {
+        self.pending_continuations = continuations;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_continuations(&self) -> &[Vec<u8>] {
+        &self.pending_continuations
     }
 
     pub(crate) fn delivery_public_key(&self) -> anyhow::Result<DeliveryPublicKeyBytesV1> {
@@ -156,215 +173,16 @@ impl std::fmt::Debug for PoolDeliveryEntry {
             .debug_struct("PoolDeliveryEntry")
             .field("secret", &"[redacted]")
             .field("servers", &self.servers.len())
+            .field("pending_continuations", &self.pending_continuations.len())
             .field("operation_hash", &self.operation_hash.is_some())
             .field("expires_at", &self.expires_at)
             .finish()
     }
 }
 
-/// Viewer handle → delivery entry, for this process. An entry is dropped on
-/// close, and at its end when it is next looked at. It holds secrets and
-/// session facts only: no registry, transport, signer or authority.
-#[derive(Default)]
-pub(crate) struct PoolDeliveryKeys {
-    entries: Mutex<HashMap<PoolViewerHandle, PoolDeliveryEntry>>,
-}
-
-impl PoolDeliveryKeys {
-    pub(crate) fn global() -> &'static Self {
-        static KEYS: OnceLock<PoolDeliveryKeys> = OnceLock::new();
-        KEYS.get_or_init(Self::default)
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PoolViewerHandle, PoolDeliveryEntry>> {
-        // A panic while holding the map leaves only whole entries behind.
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    pub(crate) fn insert(&self, handle: PoolViewerHandle, entry: PoolDeliveryEntry) {
-        self.lock().insert(handle, entry);
-    }
-
-    /// Whether `handle` has a live entry at `now`; an ended one is dropped.
-    pub(crate) fn contains(&self, handle: &PoolViewerHandle, now: u64) -> bool {
-        let mut entries = self.lock();
-        match entries.get(handle) {
-            Some(entry) if now < entry.expires_at => true,
-            Some(_) => {
-                entries.remove(handle);
-                false
-            }
-            None => false,
-        }
-    }
-
-    pub(crate) fn take(&self, handle: &PoolViewerHandle) -> Option<PoolDeliveryEntry> {
-        self.lock().remove(handle)
-    }
-
-    /// Runs `f` on the entry of `handle`.
-    pub(crate) fn with_entry<R>(
-        &self,
-        handle: &PoolViewerHandle,
-        f: impl FnOnce(&mut PoolDeliveryEntry) -> R,
-    ) -> Option<R> {
-        self.lock().get_mut(handle).map(f)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // What the records keep
 // ---------------------------------------------------------------------------
-
-/// The pool part of a pending release (`RuntimeCustodyPendingRelease.pool`):
-/// the prepared sessions, so a resumed open replays the exact rights request
-/// to the same recipients. The delivery secret is not here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PoolPendingSessions {
-    /// Each server's node key, hex, in prepare order.
-    servers_hex: Vec<String>,
-    session_ids_hex: Vec<String>,
-    recipient_public_keys_hex: Vec<String>,
-    /// Each server's `SignedPoolRecipientAttestationV2`, canonical, base64.
-    attestations_b64: Vec<String>,
-}
-
-/// One validated slot decoded from [`PoolPendingSessions`].
-pub(crate) struct PoolPendingSlot {
-    pub(crate) server_key: NodePublicKey,
-    pub(crate) session_id: PoolSessionIdV1,
-    pub(crate) recipient_public_key: RecipientPublicKeyBytesV1,
-    pub(crate) attestation: SignedPoolRecipientAttestationV2,
-}
-
-impl PoolPendingSessions {
-    pub(crate) fn from_prepared(prepared: &[PoolPreparedServer]) -> anyhow::Result<Self> {
-        let mut sessions = Self {
-            servers_hex: Vec::with_capacity(prepared.len()),
-            session_ids_hex: Vec::with_capacity(prepared.len()),
-            recipient_public_keys_hex: Vec::with_capacity(prepared.len()),
-            attestations_b64: Vec::with_capacity(prepared.len()),
-        };
-        for server in prepared {
-            sessions
-                .servers_hex
-                .push(hex::encode(server.member.node_public_key().as_bytes()));
-            sessions
-                .session_ids_hex
-                .push(hex::encode(server.prepared.session_id));
-            sessions
-                .recipient_public_keys_hex
-                .push(hex::encode(server.prepared.recipient_public_key.as_bytes()));
-            sessions.attestations_b64.push(
-                base64::engine::general_purpose::STANDARD.encode(
-                    server
-                        .prepared
-                        .attestation
-                        .canonical_bytes()
-                        .map_err(|_| anyhow::anyhow!("a pool attestation does not encode"))?,
-                ),
-            );
-        }
-        Ok(sessions)
-    }
-
-    /// Validates that all four persisted parallel arrays have identical
-    /// non-zero length and decode cleanly into typed slot records.
-    pub(crate) fn slots(&self) -> Option<Vec<PoolPendingSlot>> {
-        let count = self.servers_hex.len();
-        if count == 0
-            || self.session_ids_hex.len() != count
-            || self.recipient_public_keys_hex.len() != count
-            || self.attestations_b64.len() != count
-        {
-            return None;
-        }
-        (0..count)
-            .map(|index| {
-                let key: [u8; 32] = hex::decode(&self.servers_hex[index])
-                    .ok()?
-                    .try_into()
-                    .ok()?;
-                let server_key = NodePublicKey::new(key).ok()?;
-                let session_id: PoolSessionIdV1 = hex::decode(&self.session_ids_hex[index])
-                    .ok()?
-                    .try_into()
-                    .ok()?;
-                let recipient_public_key = RecipientPublicKeyBytesV1::new(
-                    hex::decode(&self.recipient_public_keys_hex[index])
-                        .ok()?
-                        .try_into()
-                        .ok()?,
-                )
-                .ok()?;
-                let attestation = SignedPoolRecipientAttestationV2::from_canonical_bytes(
-                    &base64::engine::general_purpose::STANDARD
-                        .decode(&self.attestations_b64[index])
-                        .ok()?,
-                )
-                .ok()?;
-                Some(PoolPendingSlot {
-                    server_key,
-                    session_id,
-                    recipient_public_key,
-                    attestation,
-                })
-            })
-            .collect()
-    }
-
-    /// The prepared servers again, with each member read from `resolved`.
-    /// `None` when a server left the descriptor or a field does not decode:
-    /// the open then starts fresh.
-    pub(crate) fn restore(&self, resolved: &ResolvedPoolV1) -> Option<Vec<PoolPreparedServer>> {
-        self.slots()?
-            .into_iter()
-            .map(|slot| {
-                let member = resolved.descriptor.member(slot.server_key)?.clone();
-                Some(PoolPreparedServer {
-                    member,
-                    prepared: PoolSessionPreparedV1 {
-                        session_id: slot.session_id,
-                        recipient_public_key: slot.recipient_public_key,
-                        attestation: slot.attestation,
-                    },
-                })
-            })
-            .collect()
-    }
-
-    pub(crate) fn persisted_sessions(
-        &self,
-    ) -> anyhow::Result<Vec<(NodePublicKey, PoolSessionIdV1)>> {
-        decode_persisted_session_pairs(&self.servers_hex, &self.session_ids_hex)
-    }
-}
-
-fn decode_persisted_session_pairs(
-    servers_hex: &[String],
-    session_ids_hex: &[String],
-) -> anyhow::Result<Vec<(NodePublicKey, PoolSessionIdV1)>> {
-    anyhow::ensure!(
-        servers_hex.len() == session_ids_hex.len(),
-        "persisted pool session lists have mismatched lengths"
-    );
-    servers_hex
-        .iter()
-        .zip(session_ids_hex)
-        .map(|(s, id)| {
-            let key: [u8; 32] = hex::decode(s)?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid persisted pool node public key"))?;
-            let session_id: PoolSessionIdV1 = hex::decode(id)?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid persisted pool session id"))?;
-            Ok((NodePublicKey::new(key)?, session_id))
-        })
-        .collect()
-}
 
 /// The servers and sessions of an open pool viewer
 /// (`RuntimeCustodyViewerRecord.pool`). T4.5 reads and closes through them.
@@ -408,10 +226,11 @@ impl PoolViewerSessions {
 // ---------------------------------------------------------------------------
 
 /// One prepared session: the server and its vouched recipient.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PoolPreparedServer {
     pub(crate) member: PoolMemberV2,
     pub(crate) prepared: PoolSessionPreparedV1,
+    continuation: Vec<u8>,
 }
 
 impl PoolPreparedServer {
@@ -448,14 +267,22 @@ pub(crate) fn pool_content_ref(cid: &str, draft: &RuntimeMintDraft) -> PoolSessi
     }
 }
 
-/// A `session.prepare` failure the next server may answer (L11, S4-Q10).
+/// Whether a pool transport refusal reports that the member Home lacks
+/// stateless `session.prepare.v2` support.
+pub(crate) fn pool_home_update_required(error: &PoolTransportError) -> bool {
+    matches!(
+        error,
+        PoolTransportError::Refused(code) if code == POOL_REFUSAL_HOME_UPDATE_REQUIRED
+    )
+}
+
+/// A `session.prepare.v2` failure the next server may answer (L11, S4-Q10).
 /// `NoExactResult` stops: the server may have acted. `not_eligible_server`
 /// is refused before any action (OPEN-LOOP F4: a node of this Home's own).
-/// `content_unavailable`: the server staged the item at prepare and has no
-/// readable copy, before any Wallet request (J4-F1).
-/// `session_bound_exceeded`: the server is at its per-endpoint or per-wallet
-/// viewer session bound and refused before allocating a session or issuing a
-/// Wallet request (`prepare` only, never `open` or reads).
+/// `rate_limited` and `POOL_REFUSAL_HOME_UPDATE_REQUIRED` fail over before
+/// any Wallet request; `content_unavailable` and `session_bound_exceeded`
+/// remain accepted for compatibility with peers that still check them at
+/// prepare (stateless servers check both at `open`).
 pub(crate) fn prepare_fails_over(error: &PoolTransportError) -> bool {
     match error {
         PoolTransportError::Unreachable => true,
@@ -466,6 +293,8 @@ pub(crate) fn prepare_fails_over(error: &PoolTransportError) -> bool {
                 | "decrypt_unavailable"
                 | "not_eligible_server"
                 | "content_unavailable"
+                | "rate_limited"
+                | POOL_REFUSAL_HOME_UPDATE_REQUIRED
                 | "session_bound_exceeded"
         ),
         PoolTransportError::NoExactResult => false,
@@ -847,12 +676,14 @@ pub(crate) trait PoolSessionCalls: Send + Sync {
         &self,
         server: &PoolMemberV2,
         req: &PoolSessionPrepareV1,
-    ) -> Result<PoolSessionPreparedV1, PoolTransportError>;
+    ) -> Result<(PoolSessionPreparedV1, Vec<u8>), PoolTransportError>;
 
     async fn open(
         &self,
         server: &PoolMemberV2,
+        prepare: &PoolSessionPrepareV1,
         req: &PoolSessionOpenV1,
+        continuation: &[u8],
     ) -> Result<PoolSessionOpenedV1, PoolTransportError>;
 
     /// T4.5: one part, sealed to the session's delivery key.
@@ -876,16 +707,18 @@ impl<T: PoolSessionTransport> PoolSessionCalls for PoolSessionClient<T> {
         &self,
         server: &PoolMemberV2,
         req: &PoolSessionPrepareV1,
-    ) -> Result<PoolSessionPreparedV1, PoolTransportError> {
+    ) -> Result<(PoolSessionPreparedV1, Vec<u8>), PoolTransportError> {
         PoolSessionClient::prepare(self, server, req).await
     }
 
     async fn open(
         &self,
         server: &PoolMemberV2,
+        prepare: &PoolSessionPrepareV1,
         req: &PoolSessionOpenV1,
+        continuation: &[u8],
     ) -> Result<PoolSessionOpenedV1, PoolTransportError> {
-        PoolSessionClient::open(self, server, req).await
+        PoolSessionClient::open(self, server, prepare, req, continuation).await
     }
 
     async fn read_sealed(
@@ -1044,6 +877,20 @@ pub(crate) enum PoolOpenOutcome {
 /// Prepares sessions down the server order until enough answer (S4-Q8,
 /// S4-Q10). Every server refusing answers `no_eligible_server`, with no
 /// fallback to the local branch.
+fn pool_session_prepare_request(
+    ctx: &PoolOpenContext<'_>,
+    runtime_issuer: RuntimeOperationIssuerKeyV1,
+) -> PoolSessionPrepareV1 {
+    PoolSessionPrepareV1 {
+        pool: *ctx.resolved.descriptor.pool(),
+        binding: ctx.binding.clone(),
+        action: ctx.action,
+        runtime_operation_issuer: runtime_issuer,
+        content: ctx.content.clone(),
+        expires_at: ctx.approval_expires_at,
+    }
+}
+
 async fn prepare_servers<S: PoolSessionCalls + ?Sized>(
     sessions: &S,
     ctx: &PoolOpenContext<'_>,
@@ -1056,25 +903,21 @@ async fn prepare_servers<S: PoolSessionCalls + ?Sized>(
         return Err(no_eligible_server());
     }
     let wanted = wanted_servers(ctx.resolved);
-    let request = PoolSessionPrepareV1 {
-        pool: *ctx.resolved.descriptor.pool(),
-        binding: ctx.binding.clone(),
-        action: ctx.action,
-        runtime_operation_issuer: runtime_issuer,
-        content: ctx.content.clone(),
-        expires_at: ctx.approval_expires_at,
-    };
+    let request = pool_session_prepare_request(ctx, runtime_issuer);
     let mut prepared = Vec::with_capacity(wanted);
+    let mut saw_home_update = false;
     for server in ordered {
         if prepared.len() == wanted {
             break;
         }
         match sessions.prepare(&server, &request).await {
-            Ok(answer) => prepared.push(PoolPreparedServer {
+            Ok((answer, continuation)) => prepared.push(PoolPreparedServer {
                 member: server,
                 prepared: answer,
+                continuation,
             }),
             Err(error) if prepare_fails_over(&error) => {
+                saw_home_update |= pool_home_update_required(&error);
                 tracing::debug!(
                     ?error,
                     "pool open: a server cannot prepare; trying the next"
@@ -1084,12 +927,15 @@ async fn prepare_servers<S: PoolSessionCalls + ?Sized>(
                 // J3-F10: the words name the pool, not the decrypt provider.
                 return Err(runtime_custody_open_unavailable(
                     RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE,
-                    &anyhow::anyhow!("session.prepare: {error:?}"),
+                    &anyhow::anyhow!("session.prepare.v2: {error:?}"),
                 ));
             }
         }
     }
     if prepared.is_empty() {
+        if saw_home_update {
+            return Err(runtime_custody_open_pool_home_update_required());
+        }
         return Err(no_eligible_server());
     }
     Ok(prepared)
@@ -1153,13 +999,19 @@ where
     // resume reuses all three; its delivery entry is live (the caller checked).
     let (prepared, delivery_public_key, fresh_rights, replay) = match &ctx.resume {
         Some(resume) => {
+            let (delivery_public_key, continuations) = keys
+                .with_entry(&ctx.handle, |entry| {
+                    (
+                        entry.delivery_public_key(),
+                        entry.pending_continuations.clone(),
+                    )
+                })
+                .ok_or_else(|| pool_unavailable("the delivery key is gone".into()))?;
+            let delivery_public_key = delivery_public_key?;
             let prepared = resume
                 .sessions
-                .restore(ctx.resolved)
+                .restore(ctx.resolved, &continuations)
                 .ok_or_else(|| pool_unavailable("the pending pool sessions are gone".into()))?;
-            let delivery_public_key = keys
-                .with_entry(&ctx.handle, |entry| entry.delivery_public_key())
-                .ok_or_else(|| pool_unavailable("the delivery key is gone".into()))??;
             (
                 prepared,
                 delivery_public_key,
@@ -1196,6 +1048,12 @@ where
                         .map(|server| server.prepared.session_id)
                         .collect(),
                     ctx.approval_expires_at,
+                )
+                .with_pending_continuations(
+                    prepared
+                        .iter()
+                        .map(|server| server.continuation.clone())
+                        .collect(),
                 ),
             );
             (prepared, delivery_public_key, Some(rights), None)
@@ -1303,9 +1161,11 @@ where
 
         // Step 9: each server's receipt and session, with fresh proofs. One
         // server failing here does not discard sessions that opened cleanly.
+        let session_prepare = pool_session_prepare_request(&ctx, runtime_issuer);
         let mut servers = Vec::with_capacity(prepared.len());
         let mut session_ids = Vec::with_capacity(prepared.len());
         let mut last_error = None;
+        let mut saw_home_update_open = false;
         for server in &prepared {
             let recipient = server.recipient_identity();
             let own = contributions
@@ -1351,7 +1211,14 @@ where
                 contributions: own,
                 terminal_receipt,
             };
-            let opened = sessions.open(&server.member, &request).await;
+            let opened = sessions
+                .open(
+                    &server.member,
+                    &session_prepare,
+                    &request,
+                    &server.continuation,
+                )
+                .await;
             match opened {
                 Ok(opened) if opened.expires_at == session_end => {
                     servers.push(server.member.clone());
@@ -1367,12 +1234,28 @@ where
                         tracing::debug!(?error, "pool open: a skipped server session ends later");
                     }
                 }
+                Err(error) if pool_home_update_required(&error) => {
+                    saw_home_update_open = true;
+                    tracing::debug!(
+                        ?error,
+                        "pool open: a server session needs an upgrade; trying the next prepared server"
+                    );
+                    if let Err(close_error) = sessions
+                        .close(&server.member, server.prepared.session_id)
+                        .await
+                    {
+                        tracing::debug!(
+                            ?close_error,
+                            "pool open: a failed server session ends later"
+                        );
+                    }
+                }
                 Err(error) => {
                     tracing::debug!(
                         ?error,
                         "pool open: a server session did not open; skipping it"
                     );
-                    last_error = Some(pool_unavailable(format!("session.open: {error:?}")));
+                    last_error = Some(pool_unavailable(format!("session.open.v2: {error:?}")));
                     if let Err(close_error) = sessions
                         .close(&server.member, server.prepared.session_id)
                         .await
@@ -1386,6 +1269,9 @@ where
             }
         }
         if servers.is_empty() {
+            if saw_home_update_open {
+                return Err(runtime_custody_open_pool_home_update_required());
+            }
             return Err(last_error
                 .unwrap_or_else(|| pool_unavailable("no pool server opened the session".into())));
         }
@@ -1397,6 +1283,7 @@ where
             entry.lost = vec![false; servers.len()];
             entry.operation_hash = Some(authenticated.operation_hash());
             entry.expires_at = session_end;
+            entry.pending_continuations.clear();
         })
         .ok_or_else(|| pool_unavailable("the delivery key is gone".into()))?;
         anyhow::Ok(PoolOpened {
@@ -1524,6 +1411,7 @@ fn server_is_lost(error: &PoolTransportError) -> bool {
                 | "server_not_ready"
                 | "content_unavailable"
                 | "pool_busy"
+                | "rate_limited",
         ),
     }
 }
@@ -1631,14 +1519,16 @@ mod retry_cache_tests {
             &self,
             _server: &PoolMemberV2,
             _req: &PoolSessionPrepareV1,
-        ) -> Result<PoolSessionPreparedV1, PoolTransportError> {
+        ) -> Result<(PoolSessionPreparedV1, Vec<u8>), PoolTransportError> {
             panic!("cached retry must not prepare a session")
         }
 
         async fn open(
             &self,
             _server: &PoolMemberV2,
+            _prepare: &PoolSessionPrepareV1,
             _req: &PoolSessionOpenV1,
+            _continuation: &[u8],
         ) -> Result<PoolSessionOpenedV1, PoolTransportError> {
             panic!("cached retry must not open a session")
         }

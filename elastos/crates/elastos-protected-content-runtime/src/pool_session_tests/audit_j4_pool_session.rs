@@ -61,29 +61,26 @@ async fn audit_j4_f1_a_server_without_the_content_refuses_prepare_before_approva
     .with_node_budget(64);
     let item = item(PoolSessionContentKindV1::DashV2, 0x4a);
 
-    let prepared = server
-        .prepare(item.prepare(BUYER_RUNTIME_SEED), &source(1), PREPARE_AT)
-        .await;
-    let Ok(prepared) = prepared else {
-        // The fixed behaviour: refused before any approval.
-        assert_eq!(
-            content.staged.lock().unwrap().len(),
-            1,
-            "prepare staged once"
-        );
-        return;
-    };
-    // Today: prepare answered without reading the item. The open, which in
-    // production comes after the Wallet signature and the key release,
-    // is the first point that reads it, and it fails there.
-    let opened = server
-        .open(open_request(&item, &prepared), &source(1), OPEN_AT)
-        .await;
-    panic!(
-        "J4-F1: a server that cannot read the item answered session.prepare \
-         (session {:02x?}, content stages at prepare: 0); its session.open after the \
-         approval then answered {opened:?} (stages tried: {})",
-        prepared.session_id,
-        content.staged.lock().unwrap().len()
+    let prepare = item.prepare(BUYER_RUNTIME_SEED);
+    let (prepared, handle) = server
+        .prepare_stateless(prepare.clone(), &source(1), PREPARE_AT)
+        .await
+        .unwrap();
+    assert_eq!(
+        content.staged.lock().unwrap().len(),
+        0,
+        "stateless prepare must not stage content before approval"
     );
+    let opened = server
+        .open_stateless(
+            open_request(&item, &prepared),
+            &source(1),
+            OPEN_AT,
+            prepare,
+            handle,
+            prepared.recipient_public_key,
+        )
+        .await;
+    assert_eq!(opened, Err(PoolSessionRefusal::ContentUnavailable));
+    assert_eq!(content.staged.lock().unwrap().len(), 1);
 }

@@ -146,8 +146,10 @@ interface and restrict it with the host firewall.
    that binds the installed Runtime and component hashes. Keep custody shares
    on the private holder Homes. For high-concurrency launch pools, operators
    can set node-local `ELASTOS_CUSTODY_RELEASES_PER_ENDPOINT_PER_MINUTE`
-   (default `30`, clamped `30..=600`, e.g. `240` for busy launch gateways) on
-   holder nodes without modifying pool descriptors or provisioning records.
+   (default `30`, clamped `30..=600`, e.g. `240` for busy launch gateways),
+   which scales per-endpoint custody release and pool prepare budgets per minute
+   (while keeping node-wide prepare headroom) on holder nodes without modifying
+   pool descriptors or provisioning records.
 2. Configure the viewer with `enabled = true`, the exact
    `https://base.ela.city` origin, SIWE domain `base.ela.city`, Base chain ID
    `8453`, short nonce and session TTLs, and limits sized for the node. Keep

@@ -395,21 +395,21 @@ fn lost_reply_retry_after_60_s_is_already_stored_without_replacing_the_record() 
 }
 
 #[test]
-fn legacy_pool_mint_can_retry_exact_stored_share_but_cannot_create_a_slot() {
+fn v1_pool_mint_retries_existing_slot_but_cannot_create_new_slot() {
     let test = pool_release_test(vec![(9, 1)], 1, 0x43);
     let record = record(&test.envelope);
     let kid = item_kid(&test);
-    let legacy: SignedPoolMintShareAnyV1 =
+    let unbound_v1: SignedPoolMintShareAnyV1 =
         pool_mint_share(pool_did(), record.key_envelope_identity(), kid, MINTER).into();
     let current = mint_share_v2_of(&record, kid, 8453, 0x11);
     let other_chain = mint_share_v2_of(&record, kid, 1, 0x11);
     let other_contract = mint_share_v2_of(&record, kid, 8453, 0x22);
     let statement = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW);
     let renewed = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW + 90);
-    for accepted in [&legacy, &current] {
+    for accepted in [&unbound_v1, &current] {
         let temp = temp_root();
         let shares = store(temp.path());
-        let first = if accepted == &legacy {
+        let first = if accepted == &unbound_v1 {
             assert!(provision(&shares, &record, &statement, accepted, NOW + 1)
                 .unwrap_err()
                 .proves_not_stored());
@@ -424,7 +424,7 @@ fn legacy_pool_mint_can_retry_exact_stored_share_but_cannot_create_a_slot() {
         } else {
             provision(&shares, &record, &statement, accepted, NOW + 1).unwrap()
         };
-        for retry in [&legacy, &current, &other_chain, &other_contract] {
+        for retry in [&unbound_v1, &current, &other_chain, &other_contract] {
             let result = provision(&shares, &record, &renewed, retry, NOW + 91);
             if retry == accepted {
                 let stored = result.unwrap();
@@ -450,6 +450,74 @@ fn legacy_pool_mint_can_retry_exact_stored_share_but_cannot_create_a_slot() {
             Some(accepted)
         );
     }
+}
+
+#[test]
+fn unbound_remote_share_admission_is_refused_before_write() {
+    use elastos_protected_content_contracts::test_fixtures::{
+        pool_bundle, pool_descriptor_signed_by, POOL_AUTHORITY_SEED,
+    };
+    use elastos_protected_content_contracts::{
+        ClearLayoutV1, MintRequestV1, PoolProvisioningAuthorizationV1, SignedMintRequestV1,
+        SignedPoolProvisioningAuthorizationV1,
+    };
+
+    let temp = temp_root();
+    let test = pool_release_test(vec![(9, 1)], 1, 0x55);
+    let record = record(&test.envelope);
+    let kid = item_kid(&test);
+    let shares = store(temp.path());
+    let bundle = pool_bundle(crate::test_support::xwing_public_key_from_seed, NOW);
+    let descriptor = pool_descriptor_signed_by(&bundle, 1, NOW, POOL_AUTHORITY_SEED);
+    let request = MintRequestV1 {
+        pool: pool_did(),
+        epoch: bundle.epoch_identity().unwrap(),
+        minter_issuer: runtime_issuer(POOL_AUTHORITY_SEED),
+        content_access_id: kid,
+        clear_layout: ClearLayoutV1::Object {
+            content_type: "application/pdf".into(),
+            length: 4096,
+        },
+        request_nonce: [7; 16],
+        issued_at: NOW,
+        expires_at: NOW + 300,
+    };
+    let req_sig = signing_key(POOL_AUTHORITY_SEED)
+        .sign(&request.canonical_bytes().unwrap())
+        .to_bytes();
+    let request = SignedMintRequestV1::new(request, req_sig).unwrap();
+    let authorization = PoolProvisioningAuthorizationV1 {
+        pool: pool_did(),
+        epoch: bundle.epoch_identity().unwrap(),
+        sealer_node_public_key: node_public_key(1),
+        sealer_runtime_issuer: runtime_issuer(0x55),
+        key_envelope: record.key_envelope_identity().clone(),
+        content_access_id: kid,
+        mint_request_hash: request.canonical_hash().unwrap(),
+        issued_at: NOW,
+        expires_at: NOW + 60,
+    };
+    let auth_sig = signing_key(1)
+        .sign(&authorization.canonical_bytes().unwrap())
+        .to_bytes();
+    let admission = elastos_protected_content_contracts::RemoteShareAdmissionV1 {
+        descriptor: descriptor.into(),
+        request,
+        authorization: SignedPoolProvisioningAuthorizationV1::new(authorization, auth_sig).unwrap(),
+    };
+    let signed = runtime_custody_provisioning(&record, 0x55, 0x63, NOW);
+    let err = shares
+        .provision_remote_node_share_classified(
+            &record,
+            &signed,
+            &admission,
+            pool_did(),
+            &pool_node_custody_secret(1),
+            NOW,
+        )
+        .unwrap_err();
+    assert!(err.proves_not_stored());
+    assert_eq!(shares.count().unwrap(), 0);
 }
 
 #[test]

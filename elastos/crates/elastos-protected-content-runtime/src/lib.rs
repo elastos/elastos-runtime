@@ -117,12 +117,15 @@ pub use policy_seal::{
     RuntimeSealedPolicyStoreV1, RuntimeSealedRightsPolicyV1,
 };
 pub use pool_client::{
-    content_kind_wire_name, part_json, pool_refusal_from_code, pool_wire_answer,
-    resolve_pool_from_candidates, select_session_servers, stripe_index, AcceptAnyPool,
-    PoolCallClass, PoolResolveError, PoolResolver, PoolResolverSource, PoolSessionClient,
-    PoolSessionTransport, PoolTransportError, PoolTrustCheck, ResolvedPoolV1, POOL_MISMATCH,
-    POOL_OP_DESCRIBE, POOL_OP_SESSION_CLOSE, POOL_OP_SESSION_OPEN, POOL_OP_SESSION_PREPARE,
-    POOL_OP_SESSION_READ,
+    content_kind_wire_name, decode_pool_session_continuation, part_json,
+    pool_custody_unsupported_op_carrier_error, pool_refusal_from_code,
+    pool_session_prepare_claims_sha256, pool_wire_answer, resolve_pool_from_candidates,
+    select_session_servers, stripe_index, AcceptAnyPool, PoolCallClass, PoolResolveError,
+    PoolResolver, PoolResolverSource, PoolSessionClient, PoolSessionTransport, PoolTransportError,
+    PoolTrustCheck, ResolvedPoolV1, MAX_POOL_SESSION_CONTINUATION_BYTES,
+    POOL_CUSTODY_UNSUPPORTED_OP, POOL_MISMATCH, POOL_OP_DESCRIBE, POOL_OP_SESSION_CLOSE,
+    POOL_OP_SESSION_OPEN, POOL_OP_SESSION_PREPARE, POOL_OP_SESSION_READ,
+    POOL_REFUSAL_HOME_UPDATE_REQUIRED,
 };
 pub use pool_session::{
     PoolSessionAttestPort, PoolSessionContentPort, PoolSessionDecryptPort, PoolSessionPolicyPort,

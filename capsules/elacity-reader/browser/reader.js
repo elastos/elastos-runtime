@@ -212,6 +212,14 @@ export function readOpenProgress(payload) {
   };
 }
 
+/** Terminal open copy for stages this reader does not resume. */
+export function terminalOpenDetail(progress) {
+  if (progress?.stage === "pool_home_update_required") {
+    return "This pool's Home needs an update.";
+  }
+  return null;
+}
+
 /**
  * What to tell the person while an open waits.
  *
@@ -312,6 +320,15 @@ function providerError(message, progress, code) {
   return error;
 }
 
+function providerRefusalMessage(payload, fallback, progress) {
+  const terminal = terminalOpenDetail(progress);
+  if (terminal) return terminal;
+  if (typeof payload?.message === "string" && payload.message.trim()) {
+    return payload.message.trim();
+  }
+  return fallback;
+}
+
 async function readProviderEnvelope(response, fallback) {
   const text = typeof response?.text === "function" ? await response.text() : "";
   let payload = null;
@@ -325,13 +342,15 @@ async function readProviderEnvelope(response, fallback) {
   if (payload) assertNoKeyMaterial(payload);
   const progress = readOpenProgress(payload);
   if (!response?.ok) {
-    const message =
-      typeof payload?.message === "string" && payload.message.trim() ? payload.message : fallback;
-    throw providerError(message, progress, payload?.code);
+    throw providerError(
+      providerRefusalMessage(payload, fallback, progress),
+      progress,
+      payload?.code,
+    );
   }
   if (payload?.status === "error") {
     throw providerError(
-      typeof payload?.message === "string" && payload.message.trim() ? payload.message : fallback,
+      providerRefusalMessage(payload, fallback, progress),
       progress,
       payload?.code,
     );
@@ -652,6 +671,8 @@ export function createReaderController({
   }
 
   function messageOf(error, fallback, { hostRetryActive } = {}) {
+    const terminal = terminalOpenDetail(error?.openProgress ?? null);
+    if (terminal) return terminal;
     const raw = error instanceof Error && error.message ? error.message : fallback;
     return buyerFacingReaderMessage(raw, fallback, { code: error?.code, hostRetryActive });
   }

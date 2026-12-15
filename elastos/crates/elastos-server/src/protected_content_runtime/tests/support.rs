@@ -425,75 +425,6 @@ impl ContentAvailabilityTestProvider {
     }
 }
 
-pub(crate) async fn register_remote_seal_content_fixture(
-    registry: &ProviderRegistry,
-    signing_key: SigningKey,
-) -> Arc<ContentAvailabilityTestProvider> {
-    let content = ContentAvailabilityTestProvider::with_signing_key(
-        signing_key,
-        ContentAvailabilityTestConfig::accepted_now(),
-    );
-    registry
-        .register_sub_provider("content", content.clone())
-        .await
-        .unwrap();
-    content
-}
-
-pub(crate) async fn register_remote_seal_provisional_policy_fixture(registry: &ProviderRegistry) {
-    registry
-        .register_sub_provider(
-            CHAIN_PROVIDER_ID,
-            Arc::new(RemoteSealProvisionalPolicyFixture),
-        )
-        .await
-        .unwrap();
-}
-
-pub(super) struct RemoteSealProvisionalPolicyFixture;
-
-#[async_trait::async_trait]
-impl Provider for RemoteSealProvisionalPolicyFixture {
-    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
-        Err(ProviderError::Provider(
-            "policy fixture is invoke-only".into(),
-        ))
-    }
-
-    fn schemes(&self) -> Vec<&'static str> {
-        vec![CHAIN_PROVIDER_ID]
-    }
-
-    fn name(&self) -> &'static str {
-        "remote-seal-provisional-policy-fixture"
-    }
-
-    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-        assert_eq!(
-            request["op"],
-            super::super::CHAIN_PROTECTED_CONTENT_POLICY_OP
-        );
-        assert_eq!(request["action"], "view");
-        assert!(request.get("expected_item").is_none());
-        let content = EncryptedContentIdentityV1::from_canonical_bytes(
-            &super::super::decode_0x_hex(request["encrypted_content"].as_str().unwrap()).unwrap(),
-        )
-        .unwrap();
-        let kid = ContentAccessIdV1::new(
-            super::super::decode_0x_hex(request["content_access_id"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        )
-        .unwrap();
-        let policy = policy_body_for(content, kid, RightsActionV1::View);
-        Ok(ok_provider_response(json!({
-            "schema": CHAIN_PROTECTED_CONTENT_POLICY_SCHEMA_V1,
-            "policy_body": format!("0x{}", hex::encode(policy.canonical_bytes().unwrap())),
-        })))
-    }
-}
-
 #[async_trait::async_trait]
 impl Provider for ContentAvailabilityTestProvider {
     async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
@@ -1034,6 +965,13 @@ pub(super) fn make_clear_segment(track_id: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn media_components(seed: u8) -> (Vec<u8>, Vec<Vec<u8>>) {
+    media_components_with_segment_count(seed, 2)
+}
+
+pub(crate) fn media_components_with_segment_count(
+    seed: u8,
+    segment_count: usize,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
     let ftyp = make_box(b"ftyp", b"isom\0\0\0\0isomiso6");
     let trak_video = make_track(1, b"vide");
     let trak_audio = make_track(2, b"soun");
@@ -1058,8 +996,7 @@ pub(crate) fn media_components(seed: u8) -> (Vec<u8>, Vec<Vec<u8>>) {
     moov_content.extend_from_slice(&trak_audio);
     moov_content.extend_from_slice(&mvex);
     let moov = make_box(b"moov", &moov_content);
-    let encrypted_segments = [0usize, 1]
-        .into_iter()
+    let encrypted_segments = (0..segment_count)
         .map(|index| {
             let track_id = if index % 2 == 0 { 1 } else { 2 };
             let payload = vec![

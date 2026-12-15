@@ -2544,6 +2544,7 @@ fn verify_staged_dash_parts(
 /// Rebuild the signed media identity and playable MPD from encrypted staging.
 /// The signed upload fixes rendition kind and segment count. The staged
 /// inits supply timescales and the proven segments supply the MPD timelines.
+#[cfg(test)]
 pub(crate) fn rebuild_staged_remote_dash(
     directory: &Path,
     renditions: &[elastos_protected_content_contracts::ClearRenditionV1],
@@ -3242,6 +3243,7 @@ pub(super) async fn publish_and_verify_mint_object_availability(
 
 /// Evidence for building a remote sealer's signed completion. This retains
 /// the receipt verified at publication time for later archival.
+#[cfg(test)]
 pub struct RemoteSealedPublication {
     availability: RuntimeVerifiedContentAvailability,
     file_cids: Vec<(String, String)>,
@@ -3251,6 +3253,7 @@ pub struct RemoteSealedPublication {
     commitment: Digest32,
 }
 
+#[cfg(test)]
 impl RemoteSealedPublication {
     pub fn prepare_completion(
         &self,
@@ -3319,6 +3322,7 @@ impl RemoteSealedPublication {
 /// has been matched to the exact envelope and recipient. The caller obtains
 /// those receipts through its private custody provisioning path and supplies
 /// the independently resolved publisher and Content signer.
+#[cfg(test)]
 pub(crate) async fn publish_remote_sealed_content(
     registry: &ProviderRegistry,
     directory: &Path,

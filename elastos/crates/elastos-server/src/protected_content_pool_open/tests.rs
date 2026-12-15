@@ -284,21 +284,25 @@ impl PoolSessionCalls for FakeServers<'_> {
         &self,
         server: &PoolMemberV2,
         req: &PoolSessionPrepareV1,
-    ) -> Result<PoolSessionPreparedV1, PoolTransportError> {
+    ) -> Result<(PoolSessionPreparedV1, Vec<u8>), PoolTransportError> {
         let seed = seed_of(server.node_public_key());
         self.prepares.lock().unwrap().push((seed, req.clone()));
         if let Some(error) = self.refusals.get(&seed) {
             return Err(error.clone());
         }
-        Ok(attested_recipient(self.pool, seed))
+        Ok((attested_recipient(self.pool, seed), vec![seed; 16]))
     }
 
     async fn open(
         &self,
         server: &PoolMemberV2,
+        prepare: &PoolSessionPrepareV1,
         req: &PoolSessionOpenV1,
+        continuation: &[u8],
     ) -> Result<PoolSessionOpenedV1, PoolTransportError> {
+        let _ = prepare;
         let seed = seed_of(server.node_public_key());
+        assert_eq!(continuation, [seed; 16]);
         self.opens.lock().unwrap().push((seed, req.clone()));
         if let Some(error) = self.next_open_refusals.lock().unwrap().pop_front() {
             return Err(error);
@@ -680,6 +684,7 @@ fn one_prepared(pool: &Pool, seed: u8) -> Vec<PoolPreparedServer> {
             .unwrap()
             .clone(),
         prepared: attested_recipient(pool, seed),
+        continuation: vec![seed; 16],
     }]
 }
 
@@ -901,6 +906,7 @@ async fn prepare_fails_over_to_next_server() {
         PoolTransportError::Refused("decrypt_unavailable".into()),
         // J4-F1: a server with no readable copy refuses at prepare.
         PoolTransportError::Refused("content_unavailable".into()),
+        PoolTransportError::Refused("rate_limited".into()),
         // A node at its active session cap refuses before issuing a Wallet request.
         PoolTransportError::Refused("session_bound_exceeded".into()),
     ] {
@@ -1044,7 +1050,8 @@ async fn pending_approval_resumes_same_server_session() {
 
     let resume = PoolResume {
         wallet_request: persisted.wallet_request.clone(),
-        sessions: persisted.sessions.clone(),
+        sessions: serde_json::from_slice(&serde_json::to_vec(&persisted.sessions).unwrap())
+            .unwrap(),
     };
     let opened = opened(
         open_pool_viewer(context(&pool, &[], Some(resume)), &servers, &ports, &keys)
@@ -1110,8 +1117,60 @@ async fn pending_resume_without_delivery_secret_starts_fresh() {
         .find("mode if mode.can_resume_pending_release()\n                && pending_wallet_request_live")
         .expect("the resume arm");
     let resume_end = open[resume_arm..].find("=>").unwrap();
-    assert!(open[resume_arm..resume_arm + resume_end]
-        .contains("runtime_custody_pool_record_has_secret(&record, viewer_now)"));
+    let guard = &open[resume_arm..resume_arm + resume_end];
+    assert!(guard.contains("runtime_custody_pool_record_has_secret(&record, viewer_now)"));
+    assert!(guard
+        .contains("runtime_custody_pool_record_has_pending_continuations(&record, viewer_now)"));
+}
+
+#[tokio::test]
+async fn legacy_pool_pending_record_is_readable_and_never_replayed() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rc2PoolPendingSessions {
+        #[allow(dead_code)]
+        servers_hex: Vec<String>,
+        #[allow(dead_code)]
+        session_ids_hex: Vec<String>,
+        #[allow(dead_code)]
+        recipient_public_keys_hex: Vec<String>,
+        #[allow(dead_code)]
+        attestations_b64: Vec<String>,
+    }
+
+    let pool = pool(1);
+    let servers = FakeServers::new(&pool);
+    let ports = FakePorts::new(&pool, &[WalletMode::Pending]);
+    let keys = PoolDeliveryKeys::default();
+    open_pool_viewer(context(&pool, &[], None), &servers, &ports, &keys)
+        .await
+        .unwrap();
+    let persisted = ports.persisted.lock().unwrap().pop().unwrap();
+    // Serialized pending sessions must match RC.2's strict 4-field schema on disk
+    // so Undo to RC.2 reads the pending record without hitting unknown fields.
+    let encoded = serde_json::to_vec(&persisted.sessions).unwrap();
+    let _: Rc2PoolPendingSessions = serde_json::from_slice(&encoded).unwrap();
+
+    // Missing in-memory continuations (e.g., process restart / Undo-then-upgrade)
+    // refuses replay and settles cleanly before opening fresh.
+    assert!(!keys.has_pending_continuations(&[0xff; 32], NOW));
+    assert!(persisted.sessions.restore(&pool.resolved, &[]).is_none());
+    let fresh_keys = PoolDeliveryKeys::default();
+    let resume = PoolResume {
+        wallet_request: persisted.wallet_request,
+        sessions: persisted.sessions,
+    };
+    assert!(open_pool_viewer(
+        context(&pool, &[], Some(resume)),
+        &servers,
+        &ports,
+        &fresh_keys
+    )
+    .await
+    .is_err());
+    assert_eq!(ports.wallet_calls(), 1);
+    assert!(ports.replays.lock().unwrap().is_empty());
+    assert!(servers.opened().is_empty());
 }
 
 #[test]
@@ -1732,10 +1791,18 @@ async fn pool_open_pending_request_for_another_chain_is_refused_before_the_walle
     let persisted = ports.persisted.lock().unwrap().pop().unwrap();
     let held = ports.fresh.lock().unwrap()[0].clone();
     // The same request on another chain, as an older pending record holds.
-    let delivery = keys
-        .with_entry(&handle(), |entry| entry.delivery_public_key().unwrap())
+    let (delivery, continuations) = keys
+        .with_entry(&handle(), |entry| {
+            (
+                entry.delivery_public_key().unwrap(),
+                entry.pending_continuations().to_vec(),
+            )
+        })
         .unwrap();
-    let prepared = persisted.sessions.restore(&pool.resolved).unwrap();
+    let prepared = persisted
+        .sessions
+        .restore(&pool.resolved, &continuations)
+        .unwrap();
     let other_chain = pool_rights_request(
         &pool.binding,
         RightsActionV1::View,
@@ -1862,6 +1929,7 @@ fn public_viewer_prepare_window_builds_a_rights_request_within_its_lifetime() {
             recipient_public_key: recipient_key,
             attestation,
         },
+        continuation: vec![1],
     }];
     assert_eq!(prepared[0].attestation_expires_at(), NOW + default_ttl);
     let delivery = delivery_key();
@@ -2963,6 +3031,7 @@ async fn each_server_gets_only_its_contributions() {
                 .unwrap()
                 .clone(),
             prepared: attested_recipient(&narrow, seed),
+            continuation: vec![seed; 16],
         })
         .to_vec();
     let rights = pool_rights_request(
@@ -3121,6 +3190,9 @@ async fn an_own_node_first_in_rank_fails_over_to_the_next_server() {
     }
     assert!(failed_over, "the open moved past an own node ranked first");
 }
+
+// Mixed-version pool session prepare (red tests, no fix).
+mod mixed_version_pool_play;
 
 // AUDIT-REPRO J4 (red tests, no fix).
 mod audit_j4_pool_open;

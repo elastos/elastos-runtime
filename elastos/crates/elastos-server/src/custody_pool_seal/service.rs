@@ -9,7 +9,7 @@ use elastos_protected_content_contracts::{
 };
 use elastos_protected_content_provider_contracts::{
     RemoteObjectSealTransferV1, RemoteSealAckFieldsV1, RemoteSealOpenFieldsV1,
-    RemoteSealPartFieldsV1, RemoteSealSessionFieldsV1,
+    RemoteSealPartFieldsV1,
 };
 use elastos_protected_content_runtime::PoolSessionSource;
 use elastos_runtime::provider::ProviderRegistry;
@@ -25,10 +25,6 @@ use tokio::sync::Mutex;
 
 use super::{prepare_remote_seal_open, FinalizedRemoteObjectUpload, RemoteObjectUploadStaging};
 use crate::custody_seal_completion::SealerCompletionStore;
-use crate::custody_surface::{
-    OP_CUSTODY_POOL_SEAL_FINALIZE, OP_CUSTODY_POOL_SEAL_OPEN, OP_CUSTODY_POOL_SEAL_PART,
-    OP_CUSTODY_POOL_SEAL_RESUME,
-};
 
 const INVALID: &str = "invalid_request";
 const LOST: &str = "seal_session_lost";
@@ -60,45 +56,6 @@ struct UploadState {
 }
 
 impl RemoteObjectSealService {
-    pub(crate) async fn answer(
-        &self,
-        data_dir: &Path,
-        registry: &Arc<ProviderRegistry>,
-        op: &str,
-        mut request: Value,
-        source: &PoolSessionSource,
-        now: u64,
-    ) -> Result<Value, &'static str> {
-        if source.local {
-            return Err("not_eligible_sealer");
-        }
-        request.as_object_mut().ok_or(INVALID)?.remove("op");
-        match op {
-            OP_CUSTODY_POOL_SEAL_OPEN => self.open(data_dir, registry, request, source, now).await,
-            OP_CUSTODY_POOL_SEAL_PART => self.part(registry, request, source, now).await,
-            OP_CUSTODY_POOL_SEAL_RESUME => {
-                let id = session_id(request)?;
-                let live = self.session(id, source, now).await?;
-                let mut state = live.state.lock().await;
-                if state.finalized.is_some() {
-                    return Err(LOST);
-                }
-                let last_acked = state
-                    .staging
-                    .transfer(registry, RemoteObjectSealTransferV1::Resume)
-                    .await
-                    .map_err(transfer_error)?;
-                state.last_piece = None;
-                ack(id, None, last_acked)
-            }
-            OP_CUSTODY_POOL_SEAL_FINALIZE => {
-                self.finalize(data_dir, registry, session_id(request)?, source, now)
-                    .await
-            }
-            _ => Err(INVALID),
-        }
-    }
-
     async fn open(
         &self,
         data_dir: &Path,
@@ -250,78 +207,6 @@ impl RemoteObjectSealService {
         ack(id, Some(piece), last_acked)
     }
 
-    async fn finalize(
-        &self,
-        data_dir: &Path,
-        registry: &Arc<ProviderRegistry>,
-        id: [u8; 16],
-        source: &PoolSessionSource,
-        now: u64,
-    ) -> Result<Value, &'static str> {
-        let completion = SealerCompletionStore::new(data_dir);
-        let frame = serde_json::to_vec(&RemoteSealSessionFieldsV1 {
-            seal_session_id: hex::encode(id),
-        })
-        .map_err(|_| INVALID)?;
-        if let Some(replayed) = completion
-            .replay_finalize(source, &frame, now)
-            .map_err(|_| "publication_unavailable")?
-        {
-            return Ok(replayed);
-        }
-        let live = self.session(id, source, now).await?;
-        let operation_data = data_dir.to_path_buf();
-        let operation_registry = Arc::clone(registry);
-        let operation_upload = Arc::clone(&live);
-        // The provider bridge can finish a dispatched import after the caller
-        // leaves. This task owns the spool and its reservation until settlement.
-        let operation = async move {
-            let mut guard = operation_upload.state.lock().await;
-            let UploadState {
-                staging, finalized, ..
-            } = &mut *guard;
-            if finalized.is_none() {
-                *finalized = Some(
-                    staging
-                        .finalize(&operation_registry)
-                        .await
-                        .map_err(|_| "seal_finalize_unavailable")?,
-                );
-            }
-            let object = finalized.as_ref().ok_or("seal_finalize_unavailable")?;
-            staging
-                .deliver_shares(&operation_data, &operation_registry, object)
-                .await
-                .map_err(|error| {
-                    if error.is::<super::RemoteSealShareReceiptsPending>() {
-                        super::SEAL_SHARE_RECEIPTS_PENDING
-                    } else {
-                        "publication_unavailable"
-                    }
-                })?;
-            staging
-                .complete(&operation_data, &operation_registry, object)
-                .await
-                .map_err(|_| "publication_unavailable")?;
-            drop(guard);
-            Ok::<_, &'static str>(())
-        };
-        let task = match elastos_runtime::provider::dispatch::DispatchFence::current() {
-            Some(fence) => tokio::spawn(async move { fence.scope(operation).await }),
-            None => tokio::spawn(operation),
-        };
-        task.await.map_err(|_| "publication_unavailable")??;
-        let reply = completion
-            .replay_finalize(source, &frame, crate::auth::now_ts())
-            .map_err(|_| "publication_unavailable")?
-            .ok_or(LOST)?;
-        self.by_request
-            .lock()
-            .await
-            .retain(|_, upload| !Arc::ptr_eq(upload, &live));
-        Ok(reply)
-    }
-
     async fn session(
         &self,
         id: [u8; 16],
@@ -384,11 +269,6 @@ fn transfer_error(error: anyhow::Error) -> &'static str {
 
 fn fields<T: DeserializeOwned>(value: Value) -> Result<T, &'static str> {
     serde_json::from_value(value).map_err(|_| INVALID)
-}
-
-fn session_id(value: Value) -> Result<[u8; 16], &'static str> {
-    let request: RemoteSealSessionFieldsV1 = fields(value)?;
-    parse_hex(&request.seal_session_id)
 }
 
 fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N], &'static str> {

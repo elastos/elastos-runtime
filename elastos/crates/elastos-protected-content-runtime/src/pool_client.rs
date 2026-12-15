@@ -38,8 +38,17 @@ use crate::pool_session_values::{
 
 /// The `custody-pool` wire ops (T3.4's surface rows).
 pub const POOL_OP_DESCRIBE: &str = "describe";
-pub const POOL_OP_SESSION_PREPARE: &str = "session.prepare";
-pub const POOL_OP_SESSION_OPEN: &str = "session.open";
+pub const POOL_OP_SESSION_PREPARE: &str = "session.prepare.v2";
+pub const POOL_OP_SESSION_OPEN: &str = "session.open.v2";
+/// Wire refusal when a pool member Home lacks stateless v2 session support
+/// and cannot answer the buyer's v2 prepare or open.
+pub const POOL_REFUSAL_HOME_UPDATE_REQUIRED: &str = "pool_home_update_required";
+/// `custody_pool_service` text when an op is not on the declared surface.
+pub const POOL_CUSTODY_UNSUPPORTED_OP: &str = "custody-pool request op is unsupported";
+/// Carrier `provider_error` answer text for [`POOL_CUSTODY_UNSUPPORTED_OP`].
+pub fn pool_custody_unsupported_op_carrier_error() -> String {
+    format!("provider error: {POOL_CUSTODY_UNSUPPORTED_OP}")
+}
 pub const POOL_OP_SESSION_READ: &str = "session.read";
 pub const POOL_OP_SESSION_CLOSE: &str = "session.close";
 
@@ -51,6 +60,46 @@ pub const POOL_MISMATCH: &str = "pool_mismatch";
 /// The code a malformed request earns on the server; used when this side
 /// cannot even encode one, so nothing was sent.
 const INVALID_REQUEST: &str = "invalid_request";
+
+/// Maximum decoded size of the server's opaque prepare continuation.
+pub const MAX_POOL_SESSION_CONTINUATION_BYTES: usize = 32 * 1024;
+
+const PREPARE_CLAIMS_SHA256_DOMAIN: &[u8] = b"elastos/custody-pool/session-prepare-claims/v1\0";
+/// Field order and length prefixes for [`pool_session_prepare_claims_sha256`].
+const PREPARE_CLAIMS_SHA256_SERIALIZATION: u8 = 1;
+
+fn push_prepare_claims_field(hasher: &mut Sha256, bytes: &[u8]) -> Result<(), ContractError> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| ContractError::FieldTooLong("prepare claims field"))?;
+    hasher.update(len.to_be_bytes());
+    hasher.update(bytes);
+    Ok(())
+}
+
+/// SHA-256 over the prepare claims the buyer resends at `session.open.v2`.
+pub fn pool_session_prepare_claims_sha256(
+    prepare: &PoolSessionPrepareV1,
+) -> Result<[u8; 32], ContractError> {
+    let mut hasher = Sha256::new();
+    hasher.update(PREPARE_CLAIMS_SHA256_DOMAIN);
+    hasher.update([PREPARE_CLAIMS_SHA256_SERIALIZATION]);
+    push_prepare_claims_field(&mut hasher, prepare.pool.issuer().as_bytes())?;
+    push_prepare_claims_field(&mut hasher, &prepare.binding.canonical_bytes()?)?;
+    push_prepare_claims_field(&mut hasher, &[prepare.action as u8])?;
+    push_prepare_claims_field(&mut hasher, prepare.runtime_operation_issuer.as_bytes())?;
+    push_prepare_claims_field(&mut hasher, prepare.content.cid.as_bytes())?;
+    push_prepare_claims_field(
+        &mut hasher,
+        content_kind_wire_name(prepare.content.kind).as_bytes(),
+    )?;
+    push_prepare_claims_field(&mut hasher, &identity_bytes(&prepare.content.identity)?)?;
+    push_prepare_claims_field(
+        &mut hasher,
+        prepare.content.content_key_commitment.as_bytes(),
+    )?;
+    hasher.update(prepare.expires_at.to_be_bytes());
+    Ok(hasher.finalize().into())
+}
 
 // ---------------------------------------------------------------------------
 // Resolve
@@ -412,6 +461,8 @@ pub fn pool_refusal_from_code(code: &str) -> Option<PoolSessionRefusal> {
         "binding_mismatch" => PoolSessionRefusal::BindingMismatch,
         "content_unavailable" => PoolSessionRefusal::ContentUnavailable,
         "decrypt_unavailable" => PoolSessionRefusal::DecryptUnavailable,
+        POOL_REFUSAL_HOME_UPDATE_REQUIRED => PoolSessionRefusal::PoolHomeUpdateRequired,
+        "rate_limited" => PoolSessionRefusal::RateLimited,
         _ => return None,
     })
 }
@@ -457,13 +508,13 @@ impl<T: PoolSessionTransport> PoolSessionClient<T> {
         Ok(descriptor)
     }
 
-    /// `session.prepare`. The answer must be a recipient the asked server
-    /// vouched for, for exactly this request.
+    /// `session.prepare.v2`. The answer must carry a recipient attested by
+    /// the chosen server for this request, with that server's continuation.
     pub async fn prepare(
         &self,
         server: &PoolMemberV2,
         req: &PoolSessionPrepareV1,
-    ) -> Result<PoolSessionPreparedV1, PoolTransportError> {
+    ) -> Result<(PoolSessionPreparedV1, Vec<u8>), PoolTransportError> {
         let body = prepare_body(req).map_err(|_| invalid_request())?;
         let data = self
             .transport
@@ -477,15 +528,19 @@ impl<T: PoolSessionTransport> PoolSessionClient<T> {
         prepared_answer(&data, server, req).ok_or(PoolTransportError::NoExactResult)
     }
 
-    /// `session.open`. The session lives to the signed rights expiry, capped
-    /// by the attestations (user 2026-11-13 04:45), and the server must say
-    /// so.
+    /// `session.open.v2`. Replay the continuation to the server that issued
+    /// it. The server must confirm the signed session expiry.
     pub async fn open(
         &self,
         server: &PoolMemberV2,
+        prepare: &PoolSessionPrepareV1,
         req: &PoolSessionOpenV1,
+        continuation: &[u8],
     ) -> Result<PoolSessionOpenedV1, PoolTransportError> {
-        let body = open_body(req).map_err(|_| invalid_request())?;
+        if continuation.is_empty() || continuation.len() > MAX_POOL_SESSION_CONTINUATION_BYTES {
+            return Err(invalid_request());
+        }
+        let body = open_body(prepare, req, continuation).map_err(|_| invalid_request())?;
         let data = self
             .transport
             .call(
@@ -568,6 +623,18 @@ fn b64_field(value: &Value, field: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
+/// Decode a continuation without allocating beyond its wire size limit.
+pub fn decode_pool_session_continuation(encoded: &str) -> Option<Vec<u8>> {
+    if encoded.is_empty() || encoded.len() > 4 * MAX_POOL_SESSION_CONTINUATION_BYTES.div_ceil(3) {
+        return None;
+    }
+    let continuation = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    (!continuation.is_empty() && continuation.len() <= MAX_POOL_SESSION_CONTINUATION_BYTES)
+        .then_some(continuation)
+}
+
 /// The wire name of a content kind (T3.4 reads the same names).
 pub fn content_kind_wire_name(kind: PoolSessionContentKindV1) -> &'static str {
     match kind {
@@ -585,7 +652,7 @@ fn identity_bytes(identity: &PoolContentIdentityV1) -> Result<Vec<u8>, ContractE
     }
 }
 
-/// rev 3 wire table, `session.prepare` (F4).
+/// The request body for `session.prepare.v2`.
 fn prepare_body(req: &PoolSessionPrepareV1) -> Result<Value, ContractError> {
     Ok(json!({
         "pool": req.pool.to_did_key()?,
@@ -602,8 +669,12 @@ fn prepare_body(req: &PoolSessionPrepareV1) -> Result<Value, ContractError> {
     }))
 }
 
-/// rev 3 wire table, `session.open` (F3).
-fn open_body(req: &PoolSessionOpenV1) -> Result<Value, ContractError> {
+/// The request body for `session.open.v2`.
+fn open_body(
+    prepare: &PoolSessionPrepareV1,
+    req: &PoolSessionOpenV1,
+    continuation: &[u8],
+) -> Result<Value, ContractError> {
     let contributions = req
         .contributions
         .iter()
@@ -614,7 +685,9 @@ fn open_body(req: &PoolSessionOpenV1) -> Result<Value, ContractError> {
         "operation_v2_b64": b64(&req.operation.canonical_bytes()?),
         "delivery_public_key_b64": b64(req.delivery_public_key.as_bytes()),
         "contributions_b64": contributions,
+        "continuation_b64": b64(continuation),
         "terminal_receipt_b64": b64(&req.terminal_receipt.canonical_bytes()?),
+        "prepare": prepare_body(prepare)?,
     }))
 }
 
@@ -641,7 +714,8 @@ fn prepared_answer(
     data: &Value,
     server: &PoolMemberV2,
     req: &PoolSessionPrepareV1,
-) -> Option<PoolSessionPreparedV1> {
+) -> Option<(PoolSessionPreparedV1, Vec<u8>)> {
+    let continuation = decode_pool_session_continuation(data.get("continuation_b64")?.as_str()?)?;
     let session_id: PoolSessionIdV1 = hex::decode(data.get("session_id_hex")?.as_str()?)
         .ok()?
         .try_into()
@@ -664,9 +738,35 @@ fn prepared_answer(
         && statement.binding() == &req.binding
         && statement.action() == req.action
         && statement.runtime_operation_issuer() == req.runtime_operation_issuer;
-    matches.then_some(PoolSessionPreparedV1 {
-        session_id,
-        recipient_public_key,
-        attestation,
-    })
+    matches.then_some((
+        PoolSessionPreparedV1 {
+            session_id,
+            recipient_public_key,
+            attestation,
+        },
+        continuation,
+    ))
+}
+
+#[cfg(test)]
+mod prepare_claims_sha256_tests {
+    use super::*;
+
+    fn digest_pair(left: &[u8], right: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(PREPARE_CLAIMS_SHA256_DOMAIN);
+        hasher.update([PREPARE_CLAIMS_SHA256_SERIALIZATION]);
+        push_prepare_claims_field(&mut hasher, left).unwrap();
+        push_prepare_claims_field(&mut hasher, right).unwrap();
+        hasher.finalize().into()
+    }
+
+    #[test]
+    fn variable_fields_are_length_framed() {
+        assert_ne!(
+            digest_pair(b"x", b"yz"),
+            digest_pair(b"xy", b"z"),
+            "field boundaries must not rely on naive concatenation"
+        );
+    }
 }

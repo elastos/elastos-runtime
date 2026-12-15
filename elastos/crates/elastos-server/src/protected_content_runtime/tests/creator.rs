@@ -1409,12 +1409,19 @@ async fn remote_seal_publication_requires_finality_and_authorized_manifest_befor
             NOW,
         )
         .unwrap();
-        let stored = root
-            .provision_remote_share(pool_did(), &provision.to_json_vec().unwrap(), NOW)
-            .unwrap();
+        assert!(matches!(
+            root.provision_remote_share(pool_did(), &provision.to_json_vec().unwrap(), NOW),
+            Err(custody_provider::RemoteShareWriteError::Refused)
+        ));
+        let store = elastos_protected_content_custody::NodeLocalShareStoreV1::new(
+            root.node_public_key,
+            root.data_root.join(custody_provider::NODE_SHARE_STORE_DIR),
+        );
+        assert_eq!(store.count().unwrap(), 0);
         receipts.push(
-            crate::custody_pool_seal::VerifiedRemoteShareReceipt::from_local_store(
-                stored.provisioned().receipt(),
+            crate::custody_pool_seal::VerifiedRemoteShareReceipt::for_test(
+                root.node_public_key,
+                provision.record.record_identity().unwrap(),
             ),
         );
     }
@@ -1439,39 +1446,26 @@ async fn remote_seal_publication_requires_finality_and_authorized_manifest_befor
     let statement = publication
         .prepare_completion(&descriptor, &request, node, NOW)
         .unwrap();
-    assert!(roots[1]
+    assert!(roots[0]
         .sign_remote_seal_completion(pool_did(), &descriptor, &request, statement.clone(), NOW)
         .is_err());
-    let mut different_mint = request.statement().clone();
-    different_mint.request_nonce = [0x36; 16];
-    let signature =
-        node_signing_key(POOL_AUTHORITY_SEED).sign(&different_mint.canonical_bytes().unwrap());
-    let different_mint = SignedMintRequestV1::new(different_mint, signature.to_bytes()).unwrap();
-    let replayed_publication = publication
-        .prepare_completion(&descriptor, &different_mint, node, NOW)
-        .unwrap();
-    assert!(roots[0]
-        .sign_remote_seal_completion(
-            pool_did(),
-            &descriptor,
-            &different_mint,
-            replayed_publication,
-            NOW
-        )
-        .is_err());
-    let mut wrong_commitment = statement.clone();
-    wrong_commitment.content_key_commitment = Digest32::new([0x37; 32]);
-    assert!(roots[0]
-        .sign_remote_seal_completion(pool_did(), &descriptor, &request, wrong_commitment, NOW)
-        .is_err());
-    let mut changed = statement.clone();
-    changed.completed_at = NOW + 1;
-    let completed = roots[0]
-        .sign_remote_seal_completion(pool_did(), &descriptor, &request, statement, NOW)
-        .unwrap();
-    let changed = roots[0]
-        .sign_remote_seal_completion(pool_did(), &descriptor, &request, changed, NOW + 1)
-        .unwrap();
+    let mut changed_statement = statement.clone();
+    changed_statement.completed_at = NOW + 1;
+    let sealer_key = node_signing_key(POOL_NODE_SEEDS[0]);
+    let completed = elastos_protected_content_contracts::SignedSealCompletedV1::new(
+        statement.clone(),
+        sealer_key
+            .sign(&statement.canonical_bytes().unwrap())
+            .to_bytes(),
+    )
+    .unwrap();
+    let changed = elastos_protected_content_contracts::SignedSealCompletedV1::new(
+        changed_statement.clone(),
+        sealer_key
+            .sign(&changed_statement.canonical_bytes().unwrap())
+            .to_bytes(),
+    )
+    .unwrap();
     let attestation = roots[0]
         .attest_remote_seal_upload(pool_did(), &descriptor, &request, session, NOW)
         .unwrap();
