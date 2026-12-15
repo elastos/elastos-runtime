@@ -698,6 +698,349 @@ pub(crate) fn reserve_prepared_creator_recovery_wraps(
     Ok(reservation)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct CreatorKitCoverageStatus {
+    status: &'static str,
+    finalized_count: usize,
+    missing_count: usize,
+    unavailable_count: usize,
+}
+
+pub(crate) async fn creator_kit_coverage_status_async(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+) -> CreatorKitCoverageStatus {
+    let data_dir = data_dir.to_path_buf();
+    let principal_id = principal_id.to_string();
+    let localhost_root = localhost_root.to_string();
+    tokio::task::spawn_blocking(move || {
+        creator_kit_coverage_status(&data_dir, &principal_id, &localhost_root)
+    })
+    .await
+    .unwrap_or(CreatorKitCoverageStatus {
+        status: "unavailable",
+        finalized_count: 0,
+        missing_count: 0,
+        unavailable_count: 0,
+    })
+}
+
+pub(crate) fn creator_kit_coverage_status(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+) -> CreatorKitCoverageStatus {
+    match inspect_creator_kit_coverage(data_dir, principal_id, localhost_root) {
+        Ok(status) => status,
+        Err(error) => {
+            tracing::debug!(%error, "creator Recovery Kit coverage is unavailable");
+            CreatorKitCoverageStatus {
+                status: "unavailable",
+                finalized_count: 0,
+                missing_count: 0,
+                unavailable_count: 0,
+            }
+        }
+    }
+}
+
+fn verify_owned_wrap_exportable(
+    data_dir: &Path,
+    authority: Option<&CreatorRecoveryAuthority>,
+    mint_id: Digest32,
+    expected_commitment: Digest32,
+) -> bool {
+    match (authority, load_creator_recovery_wrap(data_dir, mint_id)) {
+        (Some(authority), Ok(Some(wrap))) => {
+            wrap.creator_recovery_public_key() == authority.public_key()
+                && elastos_protected_content_custody::verify_creator_backup_cek(
+                    &wrap,
+                    expected_commitment,
+                    &authority.data_key,
+                    &authority.principal_id,
+                    &authority.localhost_root,
+                )
+                .is_ok()
+        }
+        _ => false,
+    }
+}
+
+fn journal_entry_owner(data_dir: &Path, mint_id: Digest32, principal_id: &str) -> Option<bool> {
+    match super::load_runtime_custody_listing(data_dir, mint_id) {
+        Ok(Some(listing)) => match listing.origin {
+            super::RuntimeCustodyListingOrigin::LocalCreator {
+                principal_id: owner,
+                ..
+            } => Some(owner == principal_id),
+            _ => Some(false),
+        },
+        Ok(None) => {
+            super::creator_finality_watcher::creator_finality_watch_principal(data_dir, mint_id)
+                .ok()
+                .map(|owner| owner == principal_id)
+        }
+        Err(_) => {
+            super::creator_finality_watcher::creator_finality_watch_principal(data_dir, mint_id)
+                .ok()
+                .and_then(|owner| (owner == principal_id).then_some(true))
+        }
+    }
+}
+
+fn scan_journal_creator_coverage(
+    data_dir: &Path,
+    principal_id: &str,
+    coverage: &crate::auth::CreatorKitExportCoverage,
+    authority: Option<&CreatorRecoveryAuthority>,
+    seen_mints: &mut std::collections::BTreeSet<Digest32>,
+    status: &mut CreatorKitCoverageStatus,
+) -> anyhow::Result<()> {
+    use crate::auth::CreatorKitExportCoverage;
+    use elastos_protected_content_runtime::RuntimeMintCreatorStage;
+
+    let root = super::runtime_mint_journal_root(data_dir);
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    validate_owner_only_directory(&root, "creator mint journal")?;
+    let journal = runtime_mint_journal(data_dir);
+    let mut scanned = 0;
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name
+            .to_str()
+            .filter(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        scanned += 1;
+        anyhow::ensure!(
+            scanned <= 65_536,
+            "creator mint coverage scan exceeds its bounds"
+        );
+        let Ok(mint_id) = super::parse_mint_id_hex(name) else {
+            continue;
+        };
+        let Ok(mint) = journal.load(mint_id) else {
+            // Isolate per-mint damage: only fail this principal if ownership resolves to them.
+            if journal_entry_owner(data_dir, mint_id, principal_id) == Some(true) {
+                seen_mints.insert(mint_id);
+                status.finalized_count += 1;
+                if let CreatorKitExportCoverage::Recorded(ids) = coverage {
+                    if ids.binary_search_by(|id| id.as_str().cmp(name)).is_err() {
+                        status.missing_count += 1;
+                        status.unavailable_count += 1;
+                    }
+                } else {
+                    status.unavailable_count += 1;
+                }
+            }
+            continue;
+        };
+        if !mint
+            .creator_state()
+            .is_some_and(|state| state.stage() == RuntimeMintCreatorStage::Settled)
+        {
+            continue;
+        }
+        let owner_matches = match super::load_runtime_custody_listing(data_dir, mint_id) {
+            Ok(Some(listing)) => matches!(
+                listing.origin,
+                super::RuntimeCustodyListingOrigin::LocalCreator {
+                    principal_id: owner,
+                    ..
+                } if owner == principal_id
+            ),
+            Ok(None) => {
+                super::creator_finality_watcher::creator_finality_watch_principal(data_dir, mint_id)
+                    .is_ok_and(|owner| owner == principal_id)
+            }
+            Err(_) => {
+                if super::creator_finality_watcher::creator_finality_watch_principal(
+                    data_dir, mint_id,
+                )
+                .is_ok_and(|owner| owner == principal_id)
+                {
+                    seen_mints.insert(mint_id);
+                    status.finalized_count += 1;
+                    if let CreatorKitExportCoverage::Recorded(ids) = coverage {
+                        if ids.binary_search_by(|id| id.as_str().cmp(name)).is_err() {
+                            status.missing_count += 1;
+                            status.unavailable_count += 1;
+                        }
+                    } else {
+                        status.unavailable_count += 1;
+                    }
+                }
+                continue;
+            }
+        };
+        if !owner_matches {
+            continue;
+        }
+        seen_mints.insert(mint_id);
+        status.finalized_count += 1;
+        if let CreatorKitExportCoverage::Recorded(ids) = coverage {
+            if ids.binary_search_by(|id| id.as_str().cmp(name)).is_err() {
+                status.missing_count += 1;
+                let exportable = verify_owned_wrap_exportable(
+                    data_dir,
+                    authority,
+                    mint_id,
+                    mint.draft().content_key_commitment(),
+                );
+                status.unavailable_count += usize::from(!exportable);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_imported_wrap_coverage(
+    data_dir: &Path,
+    coverage: &crate::auth::CreatorKitExportCoverage,
+    authority: &CreatorRecoveryAuthority,
+    seen_mints: &mut std::collections::BTreeSet<Digest32>,
+    status: &mut CreatorKitCoverageStatus,
+) -> anyhow::Result<()> {
+    use crate::auth::CreatorKitExportCoverage;
+    use elastos_protected_content_runtime::RuntimeMintJournalError;
+
+    let root = creator_recovery_wrap_root(data_dir);
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    validate_owner_only_directory(&root, "creator recovery sidecar directory")?;
+    let _lock = ExclusiveFileLock::acquire(&root.join(CREATOR_RECOVERY_WRAP_LOCK_FILE))?;
+    let entries = fs::read_dir(&root)?;
+    let journal = runtime_mint_journal(data_dir);
+    for entry in entries {
+        let entry = entry?;
+        let Some(mint_id) = mint_id_from_sidecar_name(&entry.file_name())? else {
+            continue;
+        };
+        if seen_mints.contains(&mint_id) {
+            continue;
+        }
+        let Ok(Some(bytes)) = read_creator_recovery_wrap_bytes(&entry.path()) else {
+            continue;
+        };
+        let Ok(wrap) = decode_creator_recovery_wrap(&bytes) else {
+            continue;
+        };
+        if wrap.creator_recovery_public_key() != authority.public_key() {
+            continue;
+        }
+        match journal.load(mint_id) {
+            Ok(_) => continue,
+            Err(RuntimeMintJournalError::NotFound) => {
+                match read_creator_recovery_wrap_mint_binding(data_dir, mint_id) {
+                    Ok(None) => continue,
+                    Ok(Some(binding)) => {
+                        seen_mints.insert(mint_id);
+                        status.finalized_count += 1;
+                        if let CreatorKitExportCoverage::Recorded(ids) = coverage {
+                            let mint_hex = hex::encode(mint_id.as_bytes());
+                            if ids.binary_search(&mint_hex).is_err() {
+                                status.missing_count += 1;
+                                let expected = creator_recovery_wrap_mint_binding(
+                                    &authority.data_key,
+                                    &authority.principal_id,
+                                    &authority.localhost_root,
+                                    mint_id,
+                                    &bytes,
+                                );
+                                let exportable = bool::from(binding.ct_eq(&expected))
+                                    && elastos_protected_content_custody::verify_creator_backup_cek(
+                                        &wrap,
+                                        wrap.envelope_commitment(),
+                                        &authority.data_key,
+                                        &authority.principal_id,
+                                        &authority.localhost_root,
+                                    )
+                                    .is_ok();
+                                status.unavailable_count += usize::from(!exportable);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        seen_mints.insert(mint_id);
+                        status.finalized_count += 1;
+                        if let CreatorKitExportCoverage::Recorded(ids) = coverage {
+                            let mint_hex = hex::encode(mint_id.as_bytes());
+                            if ids.binary_search(&mint_hex).is_err() {
+                                status.missing_count += 1;
+                                status.unavailable_count += 1;
+                            }
+                        } else {
+                            status.unavailable_count += 1;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                seen_mints.insert(mint_id);
+                status.finalized_count += 1;
+                if let CreatorKitExportCoverage::Recorded(ids) = coverage {
+                    let mint_hex = hex::encode(mint_id.as_bytes());
+                    if ids.binary_search(&mint_hex).is_err() {
+                        status.missing_count += 1;
+                        status.unavailable_count += 1;
+                    }
+                } else {
+                    status.unavailable_count += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inspect_creator_kit_coverage(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+) -> anyhow::Result<CreatorKitCoverageStatus> {
+    use crate::auth::CreatorKitExportCoverage;
+
+    let coverage =
+        crate::auth::load_creator_kit_export_coverage(data_dir, principal_id, localhost_root)?;
+    let authority = creator_recovery_authority(data_dir, principal_id)?;
+    let mut status = CreatorKitCoverageStatus {
+        status: "unknown",
+        finalized_count: 0,
+        missing_count: 0,
+        unavailable_count: 0,
+    };
+    let mut seen_mints = std::collections::BTreeSet::new();
+    scan_journal_creator_coverage(
+        data_dir,
+        principal_id,
+        &coverage,
+        authority.as_ref(),
+        &mut seen_mints,
+        &mut status,
+    )?;
+    if let Some(authority) = authority.as_ref() {
+        scan_imported_wrap_coverage(data_dir, &coverage, authority, &mut seen_mints, &mut status)?;
+    }
+    status.status = match coverage {
+        CreatorKitExportCoverage::Unavailable => "unavailable",
+        _ if status.unavailable_count != 0 => "unavailable",
+        CreatorKitExportCoverage::Unknown => "unknown",
+        CreatorKitExportCoverage::Recorded(_) if status.missing_count != 0 => "outdated",
+        CreatorKitExportCoverage::Recorded(_) => "current",
+    };
+    Ok(status)
+}
+
 #[cfg(test)]
 fn export_creator_recovery_wraps_for_principal(
     data_dir: &Path,
@@ -1159,5 +1502,444 @@ mod tests {
         let error =
             export_creator_recovery_wraps_for_principal(data_dir.path(), principal_id).unwrap_err();
         assert!(error.to_string().contains("mint binding"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creator_kit_coverage_reports_unknown_current_outdated_and_unavailable() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:creator-kit-coverage-status";
+        let (authority, kit) = configured_authority_and_kit(data_dir.path(), principal_id);
+        let root = &authority.localhost_root;
+        let template =
+            crate::protected_content_runtime::tests::mint_draft_for_composition_journal_test();
+        let seed_settled_mint = |seed: u8, with_wrap: bool| -> Digest32 {
+            let (mut sealer, framed_prefix) =
+                elastos_protected_content_custody::PayloadSealerV1::open("text/plain", 1).unwrap();
+            sealer.seal_chunk(0, &[seed]).unwrap();
+            let sealed = sealer.finish_unprovisioned().unwrap();
+            let commitment = Digest32::new(
+                framed_prefix[framed_prefix.len() - 32..]
+                    .try_into()
+                    .unwrap(),
+            );
+            let mut key_hash = *template.content_access_id().as_bytes();
+            key_hash[0] ^= seed;
+            let access_id =
+                elastos_protected_content_contracts::ContentAccessIdV1::new(key_hash).unwrap();
+            let draft = elastos_protected_content_runtime::RuntimeMintDraft::new_from_identity(
+                template.content_identity().clone(),
+                access_id,
+                template.key_envelope().clone(),
+                template.policy().clone(),
+                commitment,
+                template.threshold(),
+                template.nodes().to_vec(),
+            )
+            .unwrap();
+            let mint_id = draft.mint_id();
+            let journal = runtime_mint_journal(data_dir.path());
+            journal.persist_bound(&draft).unwrap();
+            for (index, node) in draft.nodes().iter().enumerate() {
+                journal
+                    .mark_node_effect_started(mint_id, node.node_public_key())
+                    .unwrap();
+                journal
+                    .mark_node_receipt(
+                        mint_id,
+                        elastos_protected_content_runtime::RuntimeMintNodeReceipt::new(
+                            node.node_public_key(),
+                            elastos_protected_content_contracts::RuntimeCustodyProvisioningIdV1::new(
+                                Digest32::new([0x71 + index as u8; 32]),
+                            )
+                            .unwrap(),
+                            elastos_protected_content_contracts::CustodyNodeProvisioningRecordIdentityV1::new(
+                                Digest32::new([0x81 + index as u8; 32]),
+                                128 + index as u32,
+                            )
+                            .unwrap(),
+                            node.owner_state_root(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+            journal.mark_custody_provisioned(mint_id).unwrap();
+            let content_id = crate::protected_content_runtime::runtime_protected_content_id(
+                draft.encrypted_content(),
+            )
+            .unwrap();
+            let publisher_profile_did = format!("did:elastos:creator:{seed:02x}");
+            let requirement =
+                elastos_protected_content_runtime::RuntimeContentAvailabilityRequirement::new(
+                    "did:elastos:protect-provider",
+                    content_id.clone(),
+                    publisher_profile_did.clone(),
+                    "protected-content-replication/v1",
+                    3,
+                    600,
+                    60,
+                )
+                .unwrap();
+            let evidence =
+                elastos_protected_content_runtime::RuntimeVerifiedContentAvailability::new(
+                    "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+                    content_id,
+                    publisher_profile_did,
+                    &requirement,
+                    3,
+                    12,
+                    Digest32::new([0xa1; 32]),
+                    draft.encrypted_content().clone(),
+                    elastos_protected_content_runtime::RuntimeVerifiedContentIdentityRootV1::for_media(
+                        draft.media_identity().unwrap(),
+                    ),
+                )
+                .unwrap();
+            journal
+                .mark_content_available(mint_id, &requirement, evidence)
+                .unwrap();
+            let creator_state = elastos_protected_content_runtime::RuntimeMintCreatorState::new(
+                elastos_protected_content_runtime::RuntimeMintCreatorDesiredTerms::new(
+                    "wallet-account-1".to_string(),
+                    "0x1",
+                    "0x1",
+                    Vec::new(),
+                    elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce,
+                    None,
+                    "0x0000000000000000000000000000000000000022".to_string(),
+                    String::new(),
+                )
+                .unwrap(),
+                "bafycoverage",
+                "ipfs://bafycoverage/metadata.json",
+            )
+            .unwrap();
+            journal
+                .bind_creator_state(mint_id, creator_state.clone())
+                .unwrap();
+            journal
+                .bind_creator_effect(
+                    mint_id,
+                    &creator_state,
+                    elastos_protected_content_runtime::RuntimeMintCreatorEffectBinding::new(
+                        format!("effect-{seed}"),
+                        "wallet-request-1",
+                        "a".repeat(64),
+                        "wallet-account-1",
+                        "0x1111111111111111111111111111111111111111",
+                        "eip155:8453",
+                        "base-mainnet",
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            journal
+                .mark_creator_completed(
+                    mint_id,
+                    elastos_protected_content_runtime::RuntimeMintCreatorTerminalEvidence::new(
+                        "bafycoverage",
+                        "ipfs://bafycoverage/metadata.json",
+                        "0x1111111111111111111111111111111111111111",
+                        "eip155:8453",
+                        "base-mainnet",
+                        "0x0000000000000000000000000000000000000022",
+                        "0x01",
+                        "0x2222222222222222222222222222222222222222",
+                        "0x1",
+                        "0x1",
+                        "0x3333333333333333333333333333333333333333",
+                        None,
+                        "0x1111111111111111111111111111111111111111111111111111111111111111",
+                        12,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let mint_hex = hex::encode(mint_id.as_bytes());
+            crate::protected_content_runtime::creator_finality_watcher::persist_creator_finality_watch(
+                data_dir.path(),
+                &crate::protected_content_runtime::creator_finality_watcher::CreatorFinalityWatchV1 {
+                    schema: crate::protected_content_runtime::creator_finality_watcher::CREATOR_FINALITY_WATCH_SCHEMA_V1.to_string(),
+                    mint_id: mint_hex.clone(),
+                    principal_id: principal_id.to_string(),
+                    object_uri: format!("{root}/Creator/{seed}.pdf"),
+                    source_storage: "protected_principal_root".to_string(),
+                    creator_mint_source_digest: hex::encode(commitment.as_bytes()),
+                    recorded_at: 10,
+                    generation: 1,
+                    attempt_count: 1,
+                    authority: crate::protected_content_runtime::creator_finality_watcher::CreatorFinalityAuthorityV1 {
+                        principal_id: principal_id.to_string(),
+                        session_id: "s".to_string(),
+                        proof_binding_id: Some("p".to_string()),
+                        grant_id: "g".to_string(),
+                        actor: "creator".to_string(),
+                        launch_id: "l".to_string(),
+                    },
+                    chain_plan: crate::protected_content_runtime::creator_finality_watcher::CreatorFinalityChainPlanV1 {
+                        network: "base-mainnet".to_string(),
+                        chain_namespace: "eip155:8453".to_string(),
+                        ledger: "0x0000000000000000000000000000000000000022".to_string(),
+                        pay_token: "0x3333333333333333333333333333333333333333".to_string(),
+                        to: "0x0000000000000000000000000000000000000022".to_string(),
+                        data: "0x1234".to_string(),
+                        value: "0x0".to_string(),
+                    },
+                    request: crate::protected_content_runtime::creator_finality_watcher::CreatorFinalityRequestV1 {
+                        effect_id: format!("effect-{seed}"),
+                        approval_request_id: "wallet-request-1".to_string(),
+                        request_sha256: "a".repeat(64),
+                        account_id: "wallet-account-1".to_string(),
+                        address: "0x1111111111111111111111111111111111111111".to_string(),
+                        chain_namespace: "eip155:8453".to_string(),
+                        network: "base-mainnet".to_string(),
+                        to: "0x0000000000000000000000000000000000000022".to_string(),
+                        value: "0x0".to_string(),
+                        data: "0x1234".to_string(),
+                        approval_reason: "Creator mint".to_string(),
+                        metadata: json!({ "mint_id": mint_hex }),
+                    },
+                    facts: crate::protected_content_runtime::creator_finality_watcher::CreatorFinalityFactsV1 {
+                        content_cid: "bafycoverage".to_string(),
+                        content_id: "content:creator-coverage".to_string(),
+                        display_name: format!("{seed}.pdf"),
+                        availability: json!({ "status": "available" }),
+                        receipt: json!({ "receipt_digest": "31" }),
+                        content_security: json!({ "mint_id": mint_id }),
+                        listing_uri: None,
+                        capsule_uri: None,
+                    },
+                },
+                true,
+                false,
+            )
+            .unwrap();
+            if with_wrap {
+                let wrap = elastos_protected_content_custody::wrap_creator_backup_cek_with_os_rng(
+                    sealed.content_key(),
+                    commitment,
+                    authority.public_key(),
+                )
+                .unwrap();
+                persist_creator_recovery_wrap_file(data_dir.path(), mint_id, &wrap).unwrap();
+            }
+            mint_id
+        };
+
+        let first = seed_settled_mint(0x31, true);
+        assert_eq!(
+            creator_kit_coverage_status(data_dir.path(), principal_id, root),
+            CreatorKitCoverageStatus {
+                status: "unknown",
+                finalized_count: 1,
+                missing_count: 0,
+                unavailable_count: 0,
+            }
+        );
+
+        let exported_id = hex::encode(first.as_bytes());
+        crate::auth::mark_recovery_kit_handed_to_person(
+            data_dir.path(),
+            &kit,
+            None,
+            &[exported_id],
+            20,
+        )
+        .unwrap();
+        assert_eq!(
+            creator_kit_coverage_status(data_dir.path(), principal_id, root),
+            CreatorKitCoverageStatus {
+                status: "current",
+                finalized_count: 1,
+                missing_count: 0,
+                unavailable_count: 0,
+            }
+        );
+
+        let second = seed_settled_mint(0x32, true);
+        assert_eq!(
+            creator_kit_coverage_status(data_dir.path(), principal_id, root),
+            CreatorKitCoverageStatus {
+                status: "outdated",
+                finalized_count: 2,
+                missing_count: 1,
+                unavailable_count: 0,
+            }
+        );
+
+        // Other principal's corrupt journal entry (explicitly bound to another principal
+        // via its finality watch) is isolated and must not break `principal_id`.
+        let corrupt_id = "f".repeat(64);
+        crate::protected_content_runtime::creator_finality_watcher::persist_creator_finality_watch(
+            data_dir.path(),
+            &crate::protected_content_runtime::creator_finality_watcher::CreatorFinalityWatchV1 {
+                schema: crate::protected_content_runtime::creator_finality_watcher::CREATOR_FINALITY_WATCH_SCHEMA_V1.to_string(),
+                mint_id: corrupt_id.clone(),
+                principal_id: "person:local:other-principal".to_string(),
+                object_uri: "localhost://Other/Creator/corrupt.pdf".to_string(),
+                source_storage: "protected_principal_root".to_string(),
+                creator_mint_source_digest: "f".repeat(64),
+                recorded_at: 10,
+                generation: 1,
+                attempt_count: 1,
+                authority: crate::protected_content_runtime::creator_finality_watcher::CreatorFinalityAuthorityV1 {
+                    principal_id: "person:local:other-principal".to_string(),
+                    session_id: "s".to_string(),
+                    proof_binding_id: Some("p".to_string()),
+                    grant_id: "g".to_string(),
+                    actor: "creator".to_string(),
+                    launch_id: "l".to_string(),
+                },
+                chain_plan: crate::protected_content_runtime::creator_finality_watcher::CreatorFinalityChainPlanV1 {
+                    network: "base-mainnet".to_string(),
+                    chain_namespace: "eip155:8453".to_string(),
+                    ledger: "0x0000000000000000000000000000000000000022".to_string(),
+                    pay_token: "0x3333333333333333333333333333333333333333".to_string(),
+                    to: "0x0000000000000000000000000000000000000022".to_string(),
+                    data: "0x1234".to_string(),
+                    value: "0x0".to_string(),
+                },
+                request: crate::protected_content_runtime::creator_finality_watcher::CreatorFinalityRequestV1 {
+                    effect_id: "effect-other".to_string(),
+                    approval_request_id: "wallet-request-other".to_string(),
+                    request_sha256: "f".repeat(64),
+                    account_id: "wallet-account-other".to_string(),
+                    address: "0x1111111111111111111111111111111111111111".to_string(),
+                    chain_namespace: "eip155:8453".to_string(),
+                    network: "base-mainnet".to_string(),
+                    to: "0x0000000000000000000000000000000000000022".to_string(),
+                    value: "0x0".to_string(),
+                    data: "0x1234".to_string(),
+                    approval_reason: "Creator mint".to_string(),
+                    metadata: json!({ "mint_id": corrupt_id }),
+                },
+                facts: crate::protected_content_runtime::creator_finality_watcher::CreatorFinalityFactsV1 {
+                    content_cid: "bafyother".to_string(),
+                    content_id: "content:other".to_string(),
+                    display_name: "corrupt.pdf".to_string(),
+                    availability: json!({ "status": "available" }),
+                    receipt: json!({ "receipt_digest": "ff" }),
+                    content_security: json!({ "mint_id": corrupt_id }),
+                    listing_uri: None,
+                    capsule_uri: None,
+                },
+            },
+            true,
+            false,
+        )
+        .unwrap();
+        fs::write(
+            super::super::runtime_mint_journal_root(data_dir.path()).join(&corrupt_id),
+            b"{corrupt",
+        )
+        .unwrap();
+
+        // Imported wrap without a mint journal entry is also tracked accurately.
+        let imported_mint_id = Digest32::new([0x34; 32]);
+        let (_, imported_wrap) = valid_wrap(&authority);
+        let bundle = json!({
+            "creator_recovery_wraps": [creator_recovery_bundle_entry(
+                imported_mint_id,
+                &imported_wrap.canonical_bytes().unwrap(),
+            )],
+        });
+        let prepared = prepare_creator_recovery_wraps_from_bundle(&bundle, &kit).unwrap();
+        restore_prepared_creator_recovery_wraps(data_dir.path(), prepared).unwrap();
+        assert_eq!(
+            creator_kit_coverage_status(data_dir.path(), principal_id, root),
+            CreatorKitCoverageStatus {
+                status: "outdated",
+                finalized_count: 3,
+                missing_count: 2,
+                unavailable_count: 0,
+            }
+        );
+
+        let all_ids = {
+            let mut ids = vec![
+                hex::encode(first.as_bytes()),
+                hex::encode(second.as_bytes()),
+                hex::encode(imported_mint_id.as_bytes()),
+            ];
+            ids.sort();
+            ids
+        };
+        crate::auth::mark_recovery_kit_handed_to_person(data_dir.path(), &kit, None, &all_ids, 25)
+            .unwrap();
+        assert_eq!(
+            creator_kit_coverage_status(data_dir.path(), principal_id, root),
+            CreatorKitCoverageStatus {
+                status: "current",
+                finalized_count: 3,
+                missing_count: 0,
+                unavailable_count: 0,
+            }
+        );
+
+        // Simulated Store Undo: downgrade to RC.2 performs an export (appending audit event
+        // without touching RC.3 sidecar). Re-upgrade detects the newer export and returns `unknown`.
+        crate::auth::append_audit_event(
+            data_dir.path(),
+            elastos_runtime::auth::RuntimeAuditEventV1 {
+                schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.to_string(),
+                event_id: "audit:rc2-downlevel-export".to_string(),
+                event_type: "auth.full_recovery_bundle.exported".to_string(),
+                principal_id: Some(principal_id.to_string()),
+                proof_binding_id: None,
+                session_id: None,
+                challenge_id: None,
+                capsule_id: None,
+                result: "ok".to_string(),
+                reason: "downlevel RC.2 export".to_string(),
+                occurred_at: 30,
+                signer_did: None,
+                signature: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            creator_kit_coverage_status(data_dir.path(), principal_id, root),
+            CreatorKitCoverageStatus {
+                status: "unknown",
+                finalized_count: 3,
+                missing_count: 0,
+                unavailable_count: 0,
+            }
+        );
+        crate::auth::mark_recovery_kit_handed_to_person(data_dir.path(), &kit, None, &all_ids, 35)
+            .unwrap();
+        assert_eq!(
+            creator_kit_coverage_status(data_dir.path(), principal_id, root),
+            CreatorKitCoverageStatus {
+                status: "current",
+                finalized_count: 3,
+                missing_count: 0,
+                unavailable_count: 0,
+            }
+        );
+
+        let _missing_wrap = seed_settled_mint(0x33, false);
+        assert_eq!(
+            creator_kit_coverage_status(data_dir.path(), principal_id, root),
+            CreatorKitCoverageStatus {
+                status: "unavailable",
+                finalized_count: 4,
+                missing_count: 1,
+                unavailable_count: 1,
+            }
+        );
+
+        // Store Undo compatibility: tracking coverage in an external sidecar
+        // leaves `auth-state.json` untouched for RC.2 downgrade readers.
+        let raw = fs::read(data_dir.path().join("ElastOS/System/Auth/auth-state.json")).unwrap();
+        let raw_text = std::str::from_utf8(&raw).unwrap();
+        assert!(!raw_text.contains("creator_kit_export_slots"));
+        #[derive(serde::Deserialize)]
+        struct Rc2AuthStateSubset {
+            schema: String,
+        }
+        let parsed: Rc2AuthStateSubset = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed.schema, "elastos.auth.state/v1");
     }
 }

@@ -1,0 +1,59 @@
+name: Normalize Rust toolchain
+description: Uninstall ephemeral runner toolchains so rust-cache keys stay stable on pinned channel
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        if [ ! -f rust-toolchain.toml ]; then
+          echo "::error::missing rust-toolchain.toml"
+          exit 1
+        fi
+        channel=$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ { if (!found) { print $2; found=1 } }' rust-toolchain.toml)
+        if [ -z "$channel" ]; then
+          echo "::error::could not read channel from rust-toolchain.toml"
+          exit 1
+        fi
+        toolchains=$(rustup toolchain list)
+        has_pinned=0
+        while read -r tc _; do
+          case "$tc" in
+            "${channel}"-*) has_pinned=1 ;;
+          esac
+        done <<<"$toolchains"
+        if [ "$has_pinned" = 0 ]; then
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+          toolchains=$(rustup toolchain list)
+        fi
+        rustup default "$channel"
+        while read -r tc _; do
+          [ -z "$tc" ] && continue
+          case "$tc" in
+            "${channel}"-*) ;;
+            *) rustup toolchain uninstall "$tc" ;;
+          esac
+        done <<<"$toolchains"
+        rustc_out=$(rustc -vV)
+        rustc_line=${rustc_out%%$'\n'*}
+        case "$rustc_line" in
+          "rustc ${channel} "*) ;;
+          *)
+            echo "::error::rustc version mismatch: ${rustc_line}"
+            exit 1
+            ;;
+        esac
+        remaining_toolchains=$(rustup toolchain list)
+        pinned_count=0
+        total_count=0
+        while read -r tc _; do
+          [ -z "$tc" ] && continue
+          total_count=$((total_count + 1))
+          case "$tc" in
+            "${channel}"-*) pinned_count=$((pinned_count + 1)) ;;
+          esac
+        done <<<"$remaining_toolchains"
+        if [ "$pinned_count" != 1 ] || [ "$total_count" != 1 ]; then
+          echo "::error::expected only one ${channel} toolchain, found ${pinned_count}/${total_count}"
+          exit 1
+        fi

@@ -191,9 +191,9 @@ assert(
   // the shape Runtime has always required of it.
   js.includes("async function readMarketListing(start, actionId, cardAccess = false) {")
     && js.includes('postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId)')
-    && js.includes("function marketLinkFromInput(value) {")
+    && js.includes("const start = marketListingStartFromInput(value);")
     && js.includes("function legacyListingUriFromLink(link) {")
-    && js.includes("return marketListingLinkFromInput(value);")
+    && listingJs.includes("export function marketListingStartFromInput(value) {")
     && listingJs.includes("export function marketListingLinkFromInput(value) {")
     && listingJs.includes("const MARKET_LINK_FOLDER_URI =")
     && js.includes("result.legacy")
@@ -259,7 +259,7 @@ assert(
     && js.includes("restoreOfferSheetFocus(focusMark);")
     && js.includes("This offer is no longer available")
     && js.includes("showToast(`${OFFER_IN_PROGRESS_COPY}.`, false);")
-    && js.includes("recordedOfferAttempts.delete(marketItemKey(listing.item));")
+    && layoutSmoke.includes("Reopening a sold-out listing must keep Continue without starting a purchase")
     && layoutSmoke.includes("The purchase confirmation must open with focus on Cancel, not on Buy")
     && marketListingJs.includes('const BUY_OFFER_OFFER_CODES = ["terms_changed", "attempt_in_progress"];')
     && marketListingTests.includes("attempt_in_progress carries the recorded offer, validated like one")
@@ -515,14 +515,14 @@ assert(
 // every surface says to add the pool in Custody instead of offering Buy,
 // Open or Download.
 assert(
-  marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder"];')
+  marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder", "buyer_balances"];')
     && marketListingJs.includes('export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];')
     && marketListingJs.includes("Connect the default hosting pool, then try again.")
     && cardJs.includes('data-action="connect-default-pool"')
     && js.includes('if (action === "connect-default-pool")')
     && js.includes('const elsewhere = listing.custodyRoute === "unresolved";')
     && js.includes("notes.push(CUSTODY_ELSEWHERE_COPY);")
-    && js.includes("owned: Boolean(ownership) || elsewhere,")
+    && js.includes("readOnly: Boolean(ownership) || elsewhere || checkAccess,")
     && cardJs.includes('title="${escapeAttr(CUSTODY_ELSEWHERE_COPY)}">${CUSTODY_UNRESOLVED_LABEL}</span>')
     && cardJs.includes('if (ctx.access === "elsewhere") {\n      return `${elsewhere}${details}`;')
     && marketListingJs.includes('if (adoption === "custody_elsewhere") {\n    return CUSTODY_ELSEWHERE_PURCHASE_COPY;')

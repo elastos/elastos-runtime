@@ -119,8 +119,21 @@ pub(super) struct ListingChainFixture {
     pub(super) revert_broadcast: bool,
     /// The node refuses every broadcast with this sentence of its own.
     pub(super) broadcast_error: Option<String>,
+    pub(super) prepare_unavailable: bool,
+    /// Account nonce after a previous transaction has been mined, including a revert.
+    pub(super) next_transaction_nonce: Option<u64>,
+    pub(super) transaction_unseen: bool,
     /// Every transaction receipt reads as mined and reverted (`status` 0x0).
     pub(super) revert_receipt: bool,
+    /// What `balanceOf` answers for any holder; `None` is more than any
+    /// fixture price, so no buy is refused for funds.
+    pub(super) token_balance: Option<String>,
+    /// What native `balance` answers for any holder; `None` delegates to
+    /// `MockChainProvider`.
+    pub(super) native_balance: Option<String>,
+    /// The node refuses every `prepare_transaction` (its gas estimate) with
+    /// this sentence of its own.
+    pub(super) prepare_error: Option<String>,
     /// Run once, the next time the named op is asked -- to act as another
     /// driver of the same purchase between two steps of this one.
     pub(super) hooks: HashMap<&'static str, Box<dyn FnOnce() + Send>>,
@@ -328,7 +341,15 @@ impl Provider for ListingChainStub {
         // the market itself says.
         match self.answer(request) {
             Some(answer) => Ok(answer),
-            None => MockChainProvider.send_raw(request).await,
+            None => {
+                let mut answer = MockChainProvider.send_raw(request).await?;
+                if request.get("op").and_then(Value::as_str) == Some("prepare_transaction") {
+                    if let Some(nonce) = self.0.lock().unwrap().next_transaction_nonce {
+                        answer["data"]["nonce"] = json!(format!("0x{nonce:x}"));
+                    }
+                }
+                Ok(answer)
+            }
         }
     }
 }
@@ -356,6 +377,18 @@ impl ListingChainStub {
                 listing_stub_error("upstream_rpc_error")
             }
             Some("resolve_protected_content_purchase") => fixture.purchase_answer(request),
+            Some("prepare_transaction") if fixture.prepare_unavailable => {
+                listing_stub_error("upstream_rpc_error")
+            }
+            Some("receipt" | "transaction") if fixture.transaction_unseen => json!({
+                "status": "ok",
+                "data": {
+                    "network": text("network"),
+                    "hash": text("hash"),
+                    "transaction": null,
+                    "receipt": null,
+                }
+            }),
             Some("receipt") if fixture.revert_receipt => json!({
                 "status": "ok",
                 "data": {
@@ -367,6 +400,34 @@ impl ListingChainStub {
                         "blockNumber": "0x2a",
                         "logs": [],
                     }
+                }
+            }),
+            Some("prepare_transaction") if fixture.prepare_error.is_some() => json!({
+                "status": "error",
+                "code": "upstream_rpc_error",
+                "message": fixture.prepare_error.clone().unwrap_or_default(),
+            }),
+            Some("balance") if fixture.native_balance.is_some() => json!({
+                "status": "ok",
+                "data": {
+                    "schema": "elastos.chain.balance/v1",
+                    "network": text("network"),
+                    "address": text("address"),
+                    "balance_hex": fixture.native_balance.clone().unwrap_or_default(),
+                }
+            }),
+            Some("contract_call") if text("data").starts_with("0x70a08231") => json!({
+                "status": "ok",
+                "data": {
+                    "schema": "elastos.chain.contract_call/v1",
+                    "network": text("network"),
+                    "to": text("to"),
+                    "data": text("data"),
+                    "block": "latest",
+                    "result": fixture
+                        .token_balance
+                        .clone()
+                        .unwrap_or_else(|| format!("0x{:064x}", u128::MAX)),
                 }
             }),
             Some("broadcast_transaction") if fixture.broadcast_error.is_some() => json!({
@@ -611,7 +672,7 @@ impl Provider for ListingContentStub {
 }
 
 pub(super) struct ListingEnv {
-    state: GatewayState,
+    pub(super) state: GatewayState,
     pub(super) _dir: tempfile::TempDir,
     pub(super) app: axum::Router,
     pub(super) token: String,
@@ -3186,4 +3247,126 @@ pub(super) fn listing_market_item() -> crate::protected_content_market::RuntimeM
         operative: LISTING_OPERATIVE.to_string(),
         kid: None,
     }
+}
+
+/// The Buy sheet is told what the buyer holds of each pay token the offers
+/// name -- the balance, never the account.
+#[tokio::test]
+async fn listing_object_states_the_buyers_pay_token_balances() {
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(
+            LISTING_FOLDER,
+            "metadata.json",
+            &elastos_v1_metadata(LISTING_KID),
+        ),
+    )
+    .await;
+    env.chain.lock().unwrap().token_balance = Some("0x186a0".into());
+    let (status, object) = env.post(item_start()).await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    let balances = object["buyer_balances"].as_array().expect("buyer_balances");
+    assert!(
+        balances.contains(&json!({ "pay_token": LISTING_PAY_TOKEN, "balance": "0x186a0" })),
+        "{object}"
+    );
+    assert!(balances
+        .iter()
+        .any(|entry| entry["pay_token"] == LISTING_NATIVE_PAY_TOKEN));
+    let serialized = object.to_string().to_ascii_lowercase();
+    assert!(!serialized.contains(
+        &env.buyer_address
+            .trim_start_matches("0x")
+            .to_ascii_lowercase()
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn listing_balances_skip_cards_and_keep_completed_reads_when_one_stalls() {
+    use tokio::time::Instant;
+
+    let mut chain = chain_with_item(LISTING_FOLDER, LISTING_KID);
+    // The native token sorts first and stalls. The other 31 sellers share
+    // eight tokens. Completed reads should free slots for the later tokens.
+    let mut offers = vec![default_listing_offers()[1].clone()];
+    for index in 1..=31 {
+        let mut offer = default_listing_offers()[0].clone();
+        offer["seller"] = json!(format!("0x{index:040x}"));
+        offer["pay_token"] = json!(format!("0x{:040x}", 8 - index % 8));
+        offers.push(offer);
+    }
+    chain.offers = Some(Value::Array(offers));
+    chain.never_answers = Some("balance");
+    let env = ListingEnv::new(
+        chain,
+        content_with(
+            LISTING_FOLDER,
+            "metadata.json",
+            &elastos_v1_metadata(LISTING_KID),
+        ),
+    )
+    .await;
+    let count = |op: &str| {
+        env.chain
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|request| request["op"] == op)
+            .count()
+    };
+    let mut card = item_start();
+    card["card_access"] = json!(true);
+    let (status, answer) = env.post(card).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["offers"].as_array().unwrap().len(), 32);
+    assert!(answer.get("buyer_balances").is_none());
+    assert_eq!((count("balance"), count("contract_call")), (0, 0));
+
+    let started = Instant::now();
+    let (status, answer) = env.post(item_start()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!((count("balance"), count("contract_call")), (1, 8));
+    let balances = answer["buyer_balances"].as_array().unwrap();
+    assert_eq!(balances.len(), 8);
+    for (index, entry) in balances.iter().enumerate() {
+        assert_eq!(entry["pay_token"], format!("0x{:040x}", index + 1));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn listing_balances_bound_stalled_reads_and_purchase_checks_again() {
+    use tokio::time::Instant;
+
+    let chain = ListingChainFixture {
+        never_answers: Some("contract_call"),
+        ..ListingChainFixture::default()
+    };
+    let env = ListingEnv::new(chain, ListingContentFixture::default()).await;
+    let tokens: Vec<_> = (1..=32).map(|n| format!("0x{n:040x}")).collect();
+    let started = Instant::now();
+    for (seconds_left, expected_calls) in [(1, 0), (30, 4)] {
+        let balances = market_buyer_pay_token_balances(
+            &env.state,
+            "base-mainnet",
+            &env.buyer_address,
+            tokens.iter().map(String::as_str),
+            started + Duration::from_secs(seconds_left),
+        )
+        .await;
+        assert!(balances.is_empty());
+        assert_eq!(env.chain.lock().unwrap().requests.len(), expected_calls);
+    }
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let purchase =
+        read_market_pay_token_balance(&env.state, "base-mainnet", &tokens[0], &env.buyer_address);
+    let started = Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(4), purchase)
+        .await
+        .expect("the purchase balance has its own deadline")
+        .unwrap_err();
+    assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert_eq!(env.chain.lock().unwrap().requests.len(), 5);
 }

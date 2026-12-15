@@ -415,7 +415,11 @@ fn format_human_lines(value: &serde_json::Value) -> anyhow::Result<Vec<String>> 
                 .as_str()
                 .map(|s| format!(" ({})", s.replace('_', " ")))
                 .unwrap_or_default();
-            lines.push(format!("Share {}: {state}{detail}", member["share"]));
+            let route = member["route"]
+                .as_str()
+                .map(|r| format!(" [{r}]"))
+                .unwrap_or_default();
+            lines.push(format!("Share {}: {state}{detail}{route}", member["share"]));
         }
         return Ok(lines);
     }

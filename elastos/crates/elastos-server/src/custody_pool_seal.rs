@@ -78,6 +78,19 @@ use crate::protected_content_runtime::{
 };
 use crate::protected_content_runtime::{invoke_json_provider_with_transport, PROTECT_PROVIDER_ID};
 
+pub(crate) const SEAL_SHARE_RECEIPTS_PENDING: &str = "seal_share_receipts_pending";
+
+#[cfg(test)]
+#[derive(Debug)]
+struct RemoteSealShareReceiptsPending;
+
+#[cfg(test)]
+impl std::fmt::Display for RemoteSealShareReceiptsPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(SEAL_SHARE_RECEIPTS_PENDING)
+    }
+}
+
 /// Authorities captured at Open and carried unchanged to publication.
 pub struct RemoteSealOpenAuthority {
     pub descriptor: SignedPoolDescriptorAnyV1,
@@ -270,7 +283,7 @@ impl RemoteObjectUploadStaging {
             }
         }
         if let Some(error) = failure {
-            return Err(error);
+            return Err(error.context(RemoteSealShareReceiptsPending));
         }
         Ok(&self.delivered_shares)
     }

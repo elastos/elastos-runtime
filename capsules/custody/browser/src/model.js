@@ -44,9 +44,9 @@ export const SERVED_POOL_REMOVE_OPERATION = "custody.served_pool.remove";
 export const SERVED_POOL_CONFIRM_PUBLISHER_OPERATION = "custody.served_pool.confirm_publisher";
 export const PUBLISHER_NOTE = "Confirm your admin profile so this Home can publish sealed items for this pool.";
 export const PUBLISHER_CONFIRMED_LINE = "Sealed items for this pool are now published under your profile.";
-export const HOSTING_POOLS_LINE = "This Home keeps shares for the pools below. A pool owner asks this Home to join; you approve in Inbox.";
-export const SERVING_ATTENTION_LINE = "A pool this Home served before this version needs attention: its consent is missing. Nothing was changed.";
-export const KNOWN_POOLS_LINE = "Add a pool to mint into it, and to buy and play items that its nodes keep.";
+export const HOSTING_POOLS_LINE = "This Home keeps encrypted copies and key shares for the hosting pools below. A hosting pool owner asks this Home to join; you approve in Inbox.";
+export const SERVING_ATTENTION_LINE = "A hosting pool this Home served before this version needs attention: its consent is missing. Nothing was changed.";
+export const KNOWN_POOLS_LINE = "Add a hosting pool to mint into it, and to buy and play items that its custody Homes keep.";
 export const NEEDS_UPDATE_LINE = "This contact's Home cannot receive custody requests yet. They need Custody messages or a newer ElastOS.";
 export const TERM_CHANGED_LINE = "A node agreed to a different term. Ask it again for this term.";
 export const FIND_BUSY_LINE = "Asking your contacts…";
@@ -246,7 +246,7 @@ export function checkLine(result, threshold) {
   }
 }
 
-export const COPIES_LINE = "Your Home serves the protected copy. Nodes keep key shares only.";
+export const COPIES_LINE = "Custody Homes keep encrypted copies and key shares for your protected items.";
 
 export function termEnd(startMs, termDays) {
   return startMs + termDays * DAY_MS;
@@ -610,6 +610,10 @@ const SERVED_POOL_STATUSES = Object.freeze({
   consent_ended: { tone: "danger", word: "Term ended" },
 });
 
+function handoffCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 // Plan B T2.3: the served pools from `custody/pools/served`, one per pool. An
 // item without a pool key or a known status is dropped.
 export function readServedPools(answer) {
@@ -622,6 +626,12 @@ export function readServedPools(answer) {
       status: item.status,
       termEnd: Number.isInteger(item.term_end) && item.term_end > 0 ? item.term_end * 1000 : 0,
       sharesHeld: Number.isInteger(item.shares_held) && item.shares_held >= 0 ? item.shares_held : null,
+      pendingMintHandoffs: handoffCount(item.pending_mint_handoffs),
+      recoveryMintHandoffs: arrayValue(item.recovery_mint_handoffs)
+        .filter((entry) => POOL_FINGERPRINT_HEX.test(readText(entry?.operation)))
+        .map((entry) => ({ operation: entry.operation, listingCid: readText(entry.listing_cid) })),
+      deliveredMintHandoffs: handoffCount(item.delivered_mint_handoffs),
+      handoffStatusUnavailable: Object.hasOwn(item, "pending_mint_handoffs") && handoffCount(item.pending_mint_handoffs) === null,
       publisherConfirmed: item.publisher_confirmed === true,
     }));
 }

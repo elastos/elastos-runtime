@@ -47,6 +47,73 @@ pub(crate) const CUSTODY_NODE_SETTINGS: CustodyNodeSettingsV1 = CustodyNodeSetti
     pool_sessions_per_node: 64,
 };
 
+/// Optional node-local override for per-endpoint custody release and pool
+/// prepare budgets per minute (preserving at least 2x node-wide prepare
+/// headroom). Stored only in local process configuration (never in immutable
+/// pool descriptors or provisioning records).
+pub(crate) const CUSTODY_RELEASES_PER_ENDPOINT_ENV: &str =
+    "ELASTOS_CUSTODY_RELEASES_PER_ENDPOINT_PER_MINUTE";
+pub(crate) const MIN_RELEASES_PER_ENDPOINT_PER_MINUTE: u32 = 30;
+pub(crate) const MAX_RELEASES_PER_ENDPOINT_PER_MINUTE: u32 = 600;
+
+/// Parse and bound the optional node-local per-endpoint release limit.
+pub(crate) fn parse_releases_per_endpoint_per_minute(raw: Option<&str>) -> u32 {
+    let default = CUSTODY_NODE_SETTINGS.releases_per_endpoint_per_minute;
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default;
+    };
+    let Ok(parsed) = trimmed.parse::<u32>() else {
+        tracing::warn!(
+            env = CUSTODY_RELEASES_PER_ENDPOINT_ENV,
+            value = trimmed,
+            default,
+            "invalid node-local custody endpoint limit; falling back to default"
+        );
+        return default;
+    };
+    let bounded = parsed.clamp(
+        MIN_RELEASES_PER_ENDPOINT_PER_MINUTE,
+        MAX_RELEASES_PER_ENDPOINT_PER_MINUTE,
+    );
+    if bounded != parsed {
+        tracing::warn!(
+            env = CUSTODY_RELEASES_PER_ENDPOINT_ENV,
+            requested = parsed,
+            bounded,
+            "clamped node-local custody endpoint limit to safe bounds"
+        );
+    } else if bounded != default {
+        tracing::info!(
+            env = CUSTODY_RELEASES_PER_ENDPOINT_ENV,
+            releases_per_endpoint_per_minute = bounded,
+            "applied node-local custody endpoint limit override"
+        );
+    }
+    bounded
+}
+
+/// Build custody node settings from an explicit endpoint-limit override value,
+/// scaling stateless pool prepare budgets in lockstep with release budgets.
+pub(crate) fn custody_node_settings_with_endpoint_override(
+    raw: Option<&str>,
+) -> CustodyNodeSettingsV1 {
+    let endpoint_limit = parse_releases_per_endpoint_per_minute(raw);
+    CustodyNodeSettingsV1 {
+        releases_per_endpoint_per_minute: endpoint_limit,
+        prepares_per_endpoint_per_minute: endpoint_limit,
+        prepares_per_node_per_minute: CUSTODY_NODE_SETTINGS
+            .prepares_per_node_per_minute
+            .max(endpoint_limit.saturating_mul(2)),
+        ..CUSTODY_NODE_SETTINGS
+    }
+}
+
+/// Resolve runtime custody node settings with node-local overrides applied.
+pub(crate) fn custody_node_settings_from_env() -> CustodyNodeSettingsV1 {
+    let raw = std::env::var(CUSTODY_RELEASES_PER_ENDPOINT_ENV).ok();
+    custody_node_settings_with_endpoint_override(raw.as_deref())
+}
+
 const _: () = assert!(CUSTODY_NODE_SETTINGS.pool_sessions_per_node <= MAX_VIEWER_SESSIONS_V1);
 
 /// The window of every release budget.

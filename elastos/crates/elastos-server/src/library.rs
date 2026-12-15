@@ -1,3 +1,12 @@
+mod quorum_listing;
+#[cfg(test)]
+pub(crate) use quorum_listing::record_runtime_custody_publication_for_test;
+use quorum_listing::{listing_confirmation_pending, record_listing};
+pub(crate) use quorum_listing::{
+    listing_publication_recorded, quorum_listing_publication_recorded,
+    quorum_listing_recovery_recorded,
+};
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Cursor, Read as _, Write as _};
@@ -17,6 +26,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use zip::{ZipArchive, ZipWriter};
+
+#[path = "library_redaction.rs"]
+mod redaction;
+
+#[cfg(test)]
+use redaction::text_names_a_local_path;
+pub(crate) use redaction::{hides_a_local_path, is_raw_fault};
+use redaction::{redact_account_addresses, redact_evm_address_runs};
 
 const LIBRARY_OBJECT_SCHEMA: &str = "elastos.library.object/v1";
 const LIBRARY_ROOT_SCHEMA: &str = "elastos.library.root/v1";
@@ -113,6 +130,13 @@ struct LibraryRoot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuorumListingConfirmationV1 {
+    mint_id: String,
+    listing_uri: String,
+    provisioning_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct LibraryPublishRecord {
     schema: String,
     object_uri: String,
@@ -132,6 +156,8 @@ struct LibraryPublishRecord {
     availability: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     listing_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quorum_listing_confirmation: Option<QuorumListingConfirmationV1>,
     /// The file revision this publication shares (plain publications).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
@@ -356,6 +382,8 @@ enum ObjectProviderRequest {
     PublishProgress {
         principal_id: String,
         uri: String,
+        #[serde(default)]
+        custody_mint_id: Option<String>,
     },
     Unpublish {
         principal_id: String,
@@ -639,53 +667,13 @@ const RUNTIME_CUSTODY_ROYALTY_TOTAL_UNITS: u32 = 950;
 /// Upper bound on a cover thumbnail, before base64. Large enough for a real
 /// cover, small enough that a publish cannot be used to push arbitrary bulk
 /// through the metadata directory.
-const RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Validated listing terms. Distinct from the request type so nothing
 /// downstream can reach an unvalidated field.
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeCustodyListingTerms {
-    pub(crate) title: String,
-    pub(crate) description: String,
-    pub(crate) category: String,
-    pub(crate) tags: Vec<String>,
-    pub(crate) thumbnail: Option<RuntimeCustodyListingThumbnail>,
-    pub(crate) royalties: Vec<RuntimeCustodyListingRoyalty>,
-    /// The access method this mint creates, alongside the royalty split it
-    /// sits with: both are terms the chain call is re-encoded from on a
-    /// retry, not descriptions of the asset.
-    pub(crate) access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod,
-    pub(crate) reseller_cut: Option<u16>,
-    /// The decimal scale the creator's price was expressed in, checked against
-    /// the pay token the mint settles in before anything is signed.
-    pub(crate) adult: bool,
-    pub(crate) licensing: Option<Value>,
-    pub(crate) legal_attestation: Option<Value>,
-}
-
-#[derive(Clone)]
-pub(crate) struct RuntimeCustodyListingThumbnail {
-    pub(crate) mime: String,
-    pub(crate) bytes: Vec<u8>,
-}
-
-/// Never renders the image bytes: a debug line is for an operator, and an
-/// operator needs the size, not the picture.
-impl std::fmt::Debug for RuntimeCustodyListingThumbnail {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RuntimeCustodyListingThumbnail")
-            .field("mime", &self.mime)
-            .field("bytes", &self.bytes.len())
-            .finish()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeCustodyListingRoyalty {
-    pub(crate) address: String,
-    pub(crate) units: u32,
-}
+pub(crate) use crate::protected_content_runtime::pending_terms::{
+    RuntimeCustodyListingRoyalty, RuntimeCustodyListingTerms, RuntimeCustodyListingThumbnail,
+};
 
 struct LoadedRuntimeCustodyPublishInput {
     copies: String,
@@ -738,6 +726,24 @@ impl Provider for ObjectProvider {
         let data_dir = self.data_dir.clone();
         let marketplace_buy = request.is_marketplace_buy();
         let result = match request {
+            ObjectProviderRequest::PublishProgress {
+                principal_id,
+                uri,
+                custody_mint_id,
+            } => {
+                if let Some(registry) = self.registry.upgrade() {
+                    quorum_listing::publish_progress_with_holder_status(
+                        &data_dir,
+                        &registry,
+                        &principal_id,
+                        &uri,
+                        custody_mint_id.as_deref(),
+                    )
+                    .await
+                } else {
+                    library_publish_progress(&data_dir, &principal_id, &uri)
+                }
+            }
             ObjectProviderRequest::Publish {
                 principal_id,
                 uri,
@@ -1077,8 +1083,19 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             )
             .await
         }
-        ObjectProviderRequest::PublishProgress { principal_id, uri } => {
-            library_publish_progress(&data_dir, &principal_id, &uri)
+        ObjectProviderRequest::PublishProgress {
+            principal_id,
+            uri,
+            custody_mint_id,
+        } => {
+            quorum_listing::publish_progress_with_holder_status(
+                &data_dir,
+                &registry,
+                &principal_id,
+                &uri,
+                custody_mint_id.as_deref(),
+            )
+            .await
         }
         ObjectProviderRequest::Unpublish {
             principal_id,
@@ -1343,9 +1360,9 @@ fn handle_library_request(
         ObjectProviderRequest::Roots { principal_id } => {
             Ok(json!({ "roots": library_roots(data_dir, &principal_id) }))
         }
-        ObjectProviderRequest::PublishProgress { principal_id, uri } => {
-            library_publish_progress(data_dir, &principal_id, &uri)
-        }
+        ObjectProviderRequest::PublishProgress {
+            principal_id, uri, ..
+        } => library_publish_progress(data_dir, &principal_id, &uri),
         ObjectProviderRequest::List { principal_id, uri } => {
             let root = crate::auth::principal_localhost_root(&principal_id);
             let uri = uri.unwrap_or_else(|| root.clone());
@@ -2284,9 +2301,9 @@ async fn library_unfinished_protections(
             let object_uri = format!("{}/{}", folder.uri.trim_end_matches('/'), name);
             // A finished publish is answered from the Library's own record,
             // without reading the mint journal at all.
-            if read_publish_record(data_dir, principal_id, &object_uri)
-                .is_ok_and(|record| record.listing_uri.is_some())
-            {
+            if read_publish_record(data_dir, principal_id, &object_uri).is_ok_and(|record| {
+                record.listing_uri.is_some() && !listing_confirmation_pending(&record)
+            }) {
                 continue;
             }
             let outcome = match library_target(data_dir, principal_id, &object_uri)
@@ -2370,12 +2387,13 @@ async fn run_runtime_custody_publish(
 ) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
     // Plan B S7-lite T7.6: a Home with no pool to mint into is told so
     // before any media is processed.
-    crate::protected_content_runtime::load_runtime_custody_mint_pool(
+    crate::protected_content_runtime::load_runtime_custody_mint_pool_with_renewal(
         data_dir,
         Arc::clone(&registry),
         loaded.pool_did.as_deref(),
         Some((principal_id, &target.uri, source_storage)),
-    )?;
+    )
+    .await?;
     let creator_binding = crate::api::gateway::resolve_runtime_custody_creator_publish_binding(
         state,
         authority,
@@ -2544,12 +2562,18 @@ async fn library_publish(
         // this function's state machine.
         if loaded.new_attempt {
             Box::pin(crate::api::gateway::archive_runtime_custody_creator_attempt(
+                state, authority, principal_id, &target.uri, &source_storage,
+                crate::protected_content_runtime::RuntimeCustodyAttemptArchiveReason::NewAttempt,
+            )).await?;
+        } else if terms_source
+            == crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Recorded
+        {
+            Box::pin(crate::api::gateway::advance_aborted_escrow_for_resume(
                 state,
                 authority,
                 principal_id,
                 &target.uri,
                 &source_storage,
-                crate::protected_content_runtime::RuntimeCustodyAttemptArchiveReason::NewAttempt,
             ))
             .await?;
         }
@@ -2602,23 +2626,13 @@ async fn library_publish(
                 return Err(error);
             }
         };
-        let record = runtime_custody_publish_record(&target.uri, &facts);
-        write_publish_record(data_dir, principal_id, &record)?;
-        // MC-F1: the listing is persisted and its publication recorded, so
-        // the members of its pool can now read it back to keep a copy.
-        // STAB-18: the publish answers without waiting for them; each member
-        // still pulls its copy before it answers the placement.
-        if record.listing_uri.is_some() {
-            let registry = Arc::clone(&registry);
-            let data_dir = data_dir.to_path_buf();
-            let mint_id = facts.mint_id;
-            tokio::spawn(async move {
-                crate::api::gateway::place_runtime_custody_listing_copies(
-                    &registry, &data_dir, mint_id,
-                )
-                .await;
-            });
-        }
+        let record = record_listing(
+            data_dir,
+            &registry,
+            (principal_id, &target.uri, &source_storage),
+            &facts,
+        )
+        .await?;
         // The capsule the tail filed for this mint is the openable item, so it
         // is what the publish answers with. The source keeps its own record --
         // which is what stops the Library offering to mint the same bytes a
@@ -2851,6 +2865,7 @@ async fn publish_plain_locked(
         receipt,
         availability,
         listing_uri: None,
+        quorum_listing_confirmation: None,
         revision: Some(revision),
         publication_id: Some(publication_id.clone()),
         size_bytes: Some(size_bytes),
@@ -3051,59 +3066,6 @@ fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRec
         principal_id,
         &format!("{root}/{LIBRARY_RUNTIME_DIR}/Published"),
     )
-}
-
-/// The publish record a creator's protected publish writes for `object_uri`
-/// once its tail answered with `facts`: the Library's publication of the mint.
-fn runtime_custody_publish_record(
-    object_uri: &str,
-    facts: &crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
-) -> LibraryPublishRecord {
-    LibraryPublishRecord {
-        schema: "elastos.library.publish-record/v1".to_string(),
-        object_uri: object_uri.to_string(),
-        cid: facts.content_cid.clone(),
-        published_at: now_ts(),
-        unpublished_at: None,
-        shared_at: None,
-        share_policy: None,
-        share_grants: Vec::new(),
-        content_security: facts.content_security.clone(),
-        receipt: facts.receipt.clone(),
-        availability: facts.availability.clone(),
-        listing_uri: facts.listing_uri.clone(),
-        revision: None,
-        publication_id: None,
-        size_bytes: None,
-    }
-}
-
-/// Test twin of the publish's last step: record the publication the way the
-/// production publish does after its creator tail answered with `facts`.
-#[cfg(test)]
-pub(crate) fn record_runtime_custody_publication_for_test(
-    data_dir: &Path,
-    principal_id: &str,
-    object_uri: &str,
-    facts: &crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
-) -> anyhow::Result<()> {
-    write_publish_record(
-        data_dir,
-        principal_id,
-        &runtime_custody_publish_record(object_uri, facts),
-    )
-}
-
-/// Whether this person's Library recorded the publication of the protected
-/// listing at `listing_uri`: the last step of a creator's mint (STAB-13).
-pub(crate) fn listing_publication_recorded(
-    data_dir: &Path,
-    principal_id: &str,
-    listing_uri: &str,
-) -> bool {
-    publish_records(data_dir, principal_id)
-        .iter()
-        .any(|record| record.listing_uri.as_deref() == Some(listing_uri))
 }
 
 /// Every plain (not protected) publish record of this person, active or not.
@@ -8093,9 +8055,7 @@ fn validate_runtime_custody_publish_input(
 
 /// The publish input a resume runs with, read from the mint's own record.
 ///
-/// The creator tail takes its terms from the record when resuming and reads
-/// none of these; they are filled from it only so that every stage before the
-/// tail sees the same terms the record holds rather than blanks.
+/// Fill a `LoadedRuntimeCustodyPublishInput` from recorded terms when resuming.
 fn resumed_runtime_custody_publish_input(
     data_dir: &Path,
     principal_id: &str,
@@ -8108,15 +8068,22 @@ fn resumed_runtime_custody_publish_input(
         &target.uri,
         source_storage,
     )?;
+    let pending = crate::protected_content_runtime::pending_terms::load(
+        data_dir,
+        principal_id,
+        &target.uri,
+        source_storage,
+    )?;
+    let listing = pending.as_ref().and_then(|entry| entry.listing.clone());
+    let pool_did = pending.and_then(|entry| entry.pool_did);
     Ok(LoadedRuntimeCustodyPublishInput {
         copies: recorded.copies().to_string(),
         price: recorded.price().to_string(),
         channel: recorded.ledger().to_string(),
         pay_token: recorded.pay_token().to_string(),
-        listing: None,
+        listing,
         new_attempt: false,
-        // A resume keeps the pool its intent recorded (S7-lite T7.6).
-        pool_did: None,
+        pool_did,
     })
 }
 
@@ -9807,7 +9774,11 @@ fn provider_error_from(code: &str, error: &anyhow::Error) -> Value {
     let text = error.to_string();
     let hidden = hides_a_local_path(&text) || is_raw_fault(error);
     if hidden || error.chain().nth(1).is_some() {
-        tracing::warn!("Library request failed: {error:#}");
+        if crate::protected_content_runtime::is_expected_wait(error) {
+            tracing::debug!("Library request is waiting: {error:#}");
+        } else {
+            tracing::warn!("Library request failed: {error:#}");
+        }
     }
     let message = if hidden {
         LIBRARY_INTERNAL_ERROR_MESSAGE
@@ -9822,64 +9793,6 @@ fn provider_error_from(code: &str, error: &anyhow::Error) -> Value {
     response
 }
 
-/// Whether the outermost error is itself a file system or parse error, whose
-/// text is OS or parser output rather than a sentence for the caller.
-pub(crate) fn is_raw_fault(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .next()
-        .is_some_and(|outer| outer.is::<std::io::Error>() || outer.is::<serde_json::Error>())
-}
-
-/// Whether an error text must be replaced by a fixed sentence before it
-/// reaches a caller: it names an absolute local path.
-pub(crate) fn hides_a_local_path(text: &str) -> bool {
-    text_names_a_local_path(text)
-}
-
-/// Whether `text` names an absolute local path: a `/` that starts a word
-/// (after a space, quote or bracket) and is followed by a name, or a Windows
-/// drive path such as `C:\`. A URI such as `localhost://Users/x` and a
-/// relative name such as `Documents/a.txt` do not count.
-fn text_names_a_local_path(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.iter().enumerate().any(|(at, &byte)| {
-        let before = at.checked_sub(1).map(|i| bytes[i]);
-        let after = bytes.get(at + 1).copied();
-        let starts_word = matches!(
-            before,
-            None | Some(
-                b' ' | b'"'
-                    | b'\''
-                    | b'('
-                    | b'['
-                    | b'{'
-                    | b'<'
-                    | b'|'
-                    | b'@'
-                    | b'`'
-                    | b'='
-                    | b':'
-                    | b','
-                    | b';'
-                    | b'\t'
-                    | b'\n'
-            )
-        );
-        let file_uri_path =
-            bytes[..at].ends_with(b"file://") || bytes[..at].ends_with(b"file://localhost");
-        let unix = byte == b'/'
-            && (starts_word || file_uri_path)
-            && after.is_some_and(|next| {
-                next.is_ascii_alphanumeric() || matches!(next, b'.' | b'_' | b'~')
-            });
-        let windows = byte == b':'
-            && after == Some(b'\\')
-            && before.is_some_and(|letter| letter.is_ascii_alphabetic());
-        unix || windows
-    })
-}
-
 #[cfg(test)]
 pub(crate) fn provider_error_from_for_test(error: &anyhow::Error) -> Value {
     provider_error_from("library_error", error)
@@ -9888,7 +9801,7 @@ pub(crate) fn provider_error_from_for_test(error: &anyhow::Error) -> Value {
 fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
     // The typed error's own sentence. It is product text for the caller.
     // A generic cause chain stays in the Runtime log.
-    let mut typed_sentence = None;
+    let mut typed_sentence = quorum_listing::attach_handoff_recovery(response, error);
     if let Some(blocked) =
         error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorMintBlocked>()
     {
@@ -9901,6 +9814,9 @@ fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
         error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyAttemptConflict>()
     {
         response["attempt_conflict"] = conflict.as_json();
+        if let Some(failure) = conflict.media_failure() {
+            response["media_preparation"] = json!({"reason": failure.code()});
+        }
         typed_sentence = Some(conflict.to_string());
     }
     if let Some(unusable) = error
@@ -10027,7 +9943,11 @@ fn provider_error_with_detail(code: &str, error: &anyhow::Error, detail: String)
     let text = error.to_string();
     let hidden = hides_a_local_path(&text) || is_raw_fault(error);
     if hidden || error.chain().nth(1).is_some() {
-        tracing::warn!("Library request failed: {error:#}");
+        if crate::protected_content_runtime::is_expected_wait(error) {
+            tracing::debug!("Library request is waiting: {error:#}");
+        } else {
+            tracing::warn!("Library request failed: {error:#}");
+        }
     }
     let message = if hidden {
         LIBRARY_INTERNAL_ERROR_MESSAGE
@@ -10054,45 +9974,6 @@ fn marketplace_buy_error_from(marketplace_buy: bool, error: &anyhow::Error) -> V
     let mut response = provider_error_with_detail("library_error", error, detail);
     redact_account_addresses(&mut response);
     response
-}
-
-/// D14 for a Marketplace buy (R31): the page never learns this Home's account.
-/// A node's own sentence can name it ("insufficient funds ... address 0x…"),
-/// and `detail` carries such sentences, so every `0x` + 40-hex run in `message`
-/// and `detail` becomes `0x…`. Typed fields (`code`, `current`,
-/// `buy_progress`) are left exactly as they are: they are built to carry no
-/// account, and `current` names a seller the page was already shown.
-fn redact_account_addresses(response: &mut Value) {
-    for key in ["message", "detail"] {
-        if let Some(Value::String(text)) = response.get_mut(key) {
-            *text = redact_evm_address_runs(text);
-        }
-    }
-}
-
-/// Replace every `0x` followed by at least 40 hex digits with `0x…`.
-fn redact_evm_address_runs(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let is_prefix = bytes[index] == b'0' && matches!(bytes.get(index + 1), Some(b'x' | b'X'));
-        if is_prefix {
-            let digits = bytes[index + 2..]
-                .iter()
-                .take_while(|byte| byte.is_ascii_hexdigit())
-                .count();
-            if digits >= 40 {
-                out.push_str("0x\u{2026}");
-                index += 2 + digits;
-                continue;
-            }
-        }
-        let ch = text[index..].chars().next().unwrap_or('\u{fffd}');
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
 }
 
 /// The cause chain beneath the outermost error, outermost first.
@@ -10455,6 +10336,11 @@ mod tests {
                 "dispatch_uncertain",
                 "Runtime custody mint requires cleanup reconciliation",
             ),
+            (
+                RuntimeCustodyAttemptConflictReason::MediaPreparationFailed,
+                "media_preparation_failed",
+                "Runtime custody media preparation failed",
+            ),
         ] {
             let value = super::provider_error_from(
                 "library_error",
@@ -10598,6 +10484,57 @@ mod tests {
     /// over the old shared sentence is `awaits_person`: one of these needs the
     /// creator to go and approve something, and the other needs them to do
     /// nothing at all.
+    /// A failed media preparation answers with its fixed reason code and the
+    /// sentence for it, never with the generic "could not protect" text.
+    #[test]
+    fn provider_error_from_carries_the_media_preparation_reason() {
+        use crate::protected_content_runtime::{
+            RuntimeCustodyAttemptConflict, RuntimeMediaPreparationFailure,
+        };
+        let failure = RuntimeMediaPreparationFailure::ToolsUnavailable;
+        let value = super::provider_error_from(
+            "library_error",
+            &RuntimeCustodyAttemptConflict::media_preparation_failed(Some(failure)),
+        );
+        assert_eq!(value["media_preparation"]["reason"], "tools_unavailable");
+        assert_eq!(
+            value["attempt_conflict"]["reason"],
+            "media_preparation_failed"
+        );
+        assert_eq!(value["message"], failure.sentence());
+        // Without a known reason: the conflict alone, with the plain sentence.
+        let value = super::provider_error_from(
+            "library_error",
+            &RuntimeCustodyAttemptConflict::media_preparation_failed(None),
+        );
+        assert!(value.get("media_preparation").is_none());
+        assert_eq!(
+            value["attempt_conflict"]["reason"],
+            "media_preparation_failed"
+        );
+        assert_eq!(value["message"], "Runtime custody media preparation failed");
+    }
+
+    /// Waiting for a wallet or for finality is the expected state of a mint,
+    /// not a fault: it is told apart so the log keeps WARN for real failures.
+    #[test]
+    fn an_expected_wait_is_told_apart_from_a_failure() {
+        use crate::protected_content_runtime::{
+            is_expected_wait, provider_refusal_is_expected_wait, RuntimeCustodyEffectPending,
+        };
+        let pending = anyhow::Error::new(RuntimeCustodyEffectPending::awaiting_finality(1))
+            .context("Runtime custody creator mint is pending exact Wallet or Chain settlement");
+        assert!(is_expected_wait(&pending));
+        assert!(!is_expected_wait(&anyhow::anyhow!(
+            "chain provider is unavailable"
+        )));
+        assert!(provider_refusal_is_expected_wait("item_binding_not_final"));
+        assert!(provider_refusal_is_expected_wait(
+            "protected_content_mint_receipt_pending"
+        ));
+        assert!(!provider_refusal_is_expected_wait("internal_error"));
+    }
+
     #[test]
     fn provider_error_from_carries_the_typed_effect_pending_state() {
         let external =
@@ -10647,6 +10584,29 @@ mod tests {
         assert_eq!(value["effect_pending"]["awaits_person"], false);
         assert!(value["effect_pending"].get("external_signer").is_none());
         assert!(value["effect_pending"].get("connector_id").is_none());
+        assert!(value["effect_pending"].get("wait").is_none());
+        assert!(value["effect_pending"].get("ready_at").is_none());
+
+        // A confirmed transaction waiting for finality says so, with when to
+        // expect it, and its sentence no longer claims it is unconfirmed.
+        let finality =
+            crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_finality(
+                1_796_934_178,
+            );
+        assert!(!finality.awaits_person());
+        assert_eq!(finality.reason_label(), "chain_settlement");
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(finality));
+        assert_eq!(value["effect_pending"]["reason"], "chain_settlement");
+        assert_eq!(value["effect_pending"]["wait"], "finality");
+        assert_eq!(value["effect_pending"]["ready_at"], 1_796_934_178_u64);
+        let sentence =
+            crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_finality(1)
+                .to_string();
+        assert!(sentence.contains("confirmed"), "{sentence}");
+        assert!(
+            !sentence.contains("waiting for the network to confirm"),
+            "{sentence}"
+        );
 
         let plain = super::provider_error_from("library_error", &anyhow!("only"));
         assert!(plain.get("effect_pending").is_none());
@@ -12479,6 +12439,7 @@ mod publish_tests {
                 receipt: json!({}),
                 availability: json!({ "status": "local_pinned" }),
                 listing_uri: Some("elastos://bafylisting".to_string()),
+                quorum_listing_confirmation: None,
                 revision: None,
                 publication_id: None,
                 size_bytes: None,
@@ -12549,6 +12510,7 @@ mod publish_tests {
                 receipt: json!({}),
                 availability: json!({ "status": "local_pinned" }),
                 listing_uri: Some(format!("elastos://{LISTING_CID}")),
+                quorum_listing_confirmation: None,
                 revision: None,
                 publication_id: None,
                 size_bytes: None,
@@ -12556,6 +12518,74 @@ mod publish_tests {
         )
         .unwrap();
         uri
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quorum_listing_confirmation_reopens_and_binds_exact_mint_listing_and_operation() {
+        use elastos_protected_content_contracts::Digest32;
+        let home = home("did:key:z6MkQuorumListingConfirmed").await;
+        let uri = minted_film(&home).await;
+        let mint = Digest32::new([0x4d; 32]);
+        let operation = Digest32::new([0x81; 32]);
+        let listing = format!("elastos://{LISTING_CID}");
+        assert!(listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            &listing
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
+        let mut record = read_publish_record(home.dir.path(), home.principal, &uri).unwrap();
+        record.quorum_listing_confirmation = Some(QuorumListingConfirmationV1 {
+            mint_id: hex::encode(mint.as_bytes()),
+            listing_uri: listing.clone(),
+            provisioning_id: hex::encode(operation.as_bytes()),
+        });
+        write_publish_record(home.dir.path(), home.principal, &record).unwrap();
+        // Each query reopens the saved Library record, rather than a live cache.
+        assert!(quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            Digest32::new([0x4e; 32]),
+            &listing,
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            "elastos://another-listing",
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            Digest32::new([0x82; 32])
+        ));
+        record.content_security["mint_id"] = json!(hex::encode([0x4e; 32]));
+        write_publish_record(home.dir.path(), home.principal, &record).unwrap();
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
     }
 
     /// Whether a peer that is no contact of anyone here may read `cid`.

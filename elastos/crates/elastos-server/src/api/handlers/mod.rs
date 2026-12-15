@@ -11,9 +11,9 @@ pub mod provider;
 pub mod storage;
 
 pub use capability::{
-    deny_request, get_audit_event_types, get_audit_log, grant_request, list_capabilities,
-    list_pending, request_capability, request_status, revoke_all_capabilities, revoke_capability,
-    session_info, CapabilityState,
+    cancel_request, deny_request, get_audit_event_types, get_audit_log, grant_request,
+    list_capabilities, list_pending, request_capability, request_capability_http, request_status,
+    revoke_all_capabilities, revoke_capability, session_info, CapabilityState,
 };
 
 pub use namespace::{

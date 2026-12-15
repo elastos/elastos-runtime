@@ -37,7 +37,7 @@ async fn audit_j1_f3_a_placement_short_of_its_members_is_queued_for_repair() {
     )));
     {
         let mut guard = state.lock().await;
-        guard.joined_topics.insert(topic_name.clone());
+        guard.insert_detached_topic_for_test(&topic_name);
         guard
             .buffers
             .lock()

@@ -10,14 +10,46 @@ map $http_origin $public_viewer_origin {
 log_format public_viewer_safe '$remote_addr - $request_method $uri '
                               '$status $body_bytes_sent $request_time';
 
-limit_req_zone  $binary_remote_addr zone=public_viewer_ip:10m rate=120r/m;
-limit_conn_zone $binary_remote_addr zone=public_viewer_conn:10m;
+# An empty key is not counted. Media and Reader reads have no per-minute
+# limit: playback needs a steady read rate and the connection cap bounds each
+# client. Close is kept out of the playback zones and has its own small
+# allowance, so a busy player can always release a session.
+map $uri $public_viewer_request_key {
+    default                         $binary_remote_addr;
+    ~^/public/viewer/(media|object)/  "";
+    "/public/viewer/custody/close"  "";
+}
+map $uri $public_viewer_playback_key {
+    default                         $binary_remote_addr;
+    "/public/viewer/custody/close"  "";
+}
+map $uri $public_viewer_close_key {
+    default                         "";
+    "/public/viewer/custody/close"  $binary_remote_addr;
+}
 
+limit_req_zone  $public_viewer_request_key zone=public_viewer_ip:10m rate=120r/m;
+limit_req_zone  $public_viewer_close_key zone=public_viewer_close_ip:1m rate=30r/m;
+limit_conn_zone $public_viewer_playback_key zone=public_viewer_conn:10m;
+
+# Only edge-level 429 rejections need a synthetic Retry-After. Runtime sets its
+# own Retry-After on upstream 429 responses and nginx passes it through.
+map "$limit_req_status:$limit_conn_status" $public_viewer_retry_after {
+    default "";
+    ~(^|:)REJECTED(:|$) 1;
+}
+
+# Each gateway process holds its own sign-in nonces, session key and viewer
+# sessions, so one viewer stays on one gateway from challenge to close. The
+# client address is the only key every request carries (no cookies, and the
+# bearer changes after open). Failover moves the client, which signs in again.
 upstream public_viewer_wci_pool {
-    least_conn;
+    hash $binary_remote_addr consistent;
     server 10.20.0.11:21422 max_fails=2 fail_timeout=10s;
     server 10.20.0.12:21422 max_fails=2 fail_timeout=10s;
-    server 10.20.0.13:21422 max_fails=2 fail_timeout=10s backup;
+    server 10.20.0.13:21422 max_fails=2 fail_timeout=10s;
+    # Reuse upstream connections (HTTP/1.1 and an empty Connection header in
+    # each location) instead of opening one connection per media part.
     keepalive 32;
 }
 
@@ -43,7 +75,8 @@ server {
     location = /public/viewer/health {
         allow 10.20.0.0/16;
         deny all;
-        proxy_pass http://public_viewer_wci_pool/health;
+        # No URI part: the gateway serves the viewer under /public/viewer.
+        proxy_pass http://public_viewer_wci_pool;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
@@ -56,12 +89,17 @@ server {
         if ($public_viewer_origin = "") { return 403; }
 
         limit_req zone=public_viewer_ip burst=20 nodelay;
+        limit_req zone=public_viewer_close_ip burst=10 nodelay;
         limit_conn public_viewer_conn 8;
+        # A per-client limit refuses with 429, not nginx's default 503.
+        limit_req_status 429;
+        limit_conn_status 429;
 
         # Remove any duplicate upstream policy headers and set one edge policy.
         proxy_hide_header Access-Control-Allow-Origin;
         proxy_hide_header Access-Control-Allow-Methods;
         proxy_hide_header Access-Control-Allow-Headers;
+        proxy_hide_header Access-Control-Expose-Headers;
         proxy_hide_header Access-Control-Allow-Credentials;
         proxy_hide_header Vary;
         proxy_hide_header Cache-Control;
@@ -70,6 +108,8 @@ server {
         add_header Access-Control-Allow-Origin $public_viewer_origin always;
         add_header Access-Control-Allow-Methods "GET, POST, OPTIONS" always;
         add_header Access-Control-Allow-Headers "Authorization, Content-Type" always;
+        add_header Access-Control-Expose-Headers "Retry-After" always;
+        add_header Retry-After $public_viewer_retry_after always;
         add_header Access-Control-Allow-Credentials "false" always;
         add_header Vary "Origin" always;
         add_header Cache-Control "no-store" always;
@@ -77,7 +117,8 @@ server {
 
         if ($request_method = OPTIONS) { return 204; }
 
-        proxy_pass http://public_viewer_wci_pool/;
+        # No URI part: keep the /public/viewer path the gateway routes on.
+        proxy_pass http://public_viewer_wci_pool;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header Origin $http_origin;
@@ -96,9 +137,9 @@ server {
         proxy_send_timeout 60s;
         send_timeout 60s;
 
-        # Retry only before a response starts. A client repeats SIWE after a
-        # failover because each Runtime process owns its own ephemeral key.
-        proxy_next_upstream error timeout http_502 http_503 http_504;
+        # Retry only on connection errors or timeouts. Return the gateway's
+        # HTTP 502/503/504 responses to the client to keep the session on that gateway.
+        proxy_next_upstream error timeout;
         proxy_next_upstream_tries 3;
         proxy_next_upstream_timeout 15s;
 

@@ -99,10 +99,12 @@ mod gateway_inspect_actions;
 mod gateway_marketplace;
 #[path = "gateway_marketplace_buy.rs"]
 mod gateway_marketplace_buy;
+#[path = "gateway_marketplace_buy_reconcile.rs"]
+mod gateway_marketplace_buy_reconcile;
 #[path = "gateway_marketplace_directory.rs"]
 mod gateway_marketplace_directory;
 #[path = "gateway_marketplace_listing.rs"]
-mod gateway_marketplace_listing;
+pub(crate) mod gateway_marketplace_listing;
 #[path = "gateway_model_remote.rs"]
 mod gateway_model_remote;
 #[path = "gateway_model_service.rs"]
@@ -127,6 +129,8 @@ mod gateway_provider_proxy;
 mod gateway_public_ipfs;
 #[path = "gateway_public_web_viewer_backend.rs"]
 mod gateway_public_web_viewer_backend;
+#[cfg(test)]
+pub(crate) use gateway_public_web_viewer_backend::wallet_request_for_rights_for_test;
 #[path = "gateway_room.rs"]
 mod gateway_room;
 #[path = "gateway_server.rs"]
@@ -230,6 +234,7 @@ use gateway_marketplace_buy::*;
 pub(crate) use gateway_marketplace_buy::{
     runtime_custody_buy_offer_via_gateway, RuntimeMarketBuyRefusal,
 };
+use gateway_marketplace_buy_reconcile::*;
 use gateway_marketplace_directory::*;
 use gateway_marketplace_listing::*;
 use gateway_origin::*;
@@ -245,7 +250,8 @@ pub(super) use gateway_passkey_step_up::{
 };
 use gateway_provider_proxy::*;
 pub(crate) use gateway_provider_proxy::{
-    bus_model_provider_request, creator_publish_continuation_completed,
+    advance_aborted_escrow_for_resume, bus_model_provider_request,
+    complete_runtime_custody_quorum_listing, creator_publish_continuation_completed,
     place_runtime_custody_listing_copies, resolve_runtime_custody_creator_publish_binding,
     runtime_custody_buy_via_gateway, runtime_custody_download_owned_copy_via_gateway,
     runtime_custody_publish_object_via_gateway, runtime_custody_publish_via_gateway,
@@ -873,6 +879,10 @@ fn gateway_router_with_public_viewer(
         .route(
             "/api/auth/recovery/full-export",
             post(super::auth_gateway::full_recovery_bundle_export),
+        )
+        .route(
+            "/api/auth/recovery/local-archives/remove",
+            post(super::auth_recovery_local::remove_local_recovery_archives),
         )
         .merge(
             Router::new()
@@ -1573,6 +1583,10 @@ fn gateway_router_with_public_viewer(
             get(creator_public_ipfs_read),
         )
         .route("/api/apps/creator/recovery", get(creator_recovery_status))
+        .route(
+            "/api/apps/protected-content/fee-replacement",
+            post(protected_content_fee_replacement),
+        )
         .route("/api/apps/chat-room/summary", get(chat_room_summary))
         .route(
             "/api/apps/chat-room/direct/conversations",
@@ -2209,6 +2223,40 @@ mod public_web_viewer_gateway_tests {
             public_viewer,
         );
         let (key, wallet) = wallet_key(24);
+        let challenge = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/public/viewer/siwe/challenge",
+                Some(ORIGIN),
+                json!({ "wallet": wallet }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(challenge.status(), StatusCode::OK);
+        let challenge = json_body(challenge).await;
+        let message = challenge["message"].as_str().unwrap();
+        let verified = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/public/viewer/siwe/verify",
+                Some(ORIGIN),
+                json!({ "message": message, "signature": sign(&key, message) }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(verified.status(), StatusCode::OK);
+        let session = json_body(verified).await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let with_session = |mut request: Request<Body>| {
+            request
+                .headers_mut()
+                .insert(AUTHORIZATION, format!("Bearer {session}").parse().unwrap());
+            request
+        };
 
         let health = app
             .clone()
@@ -2236,12 +2284,12 @@ mod public_web_viewer_gateway_tests {
 
         let prepared = app
             .clone()
-            .oneshot(request(
+            .oneshot(with_session(request(
                 Method::POST,
                 "/public/viewer/custody/prepare",
                 Some(ORIGIN),
                 json!({ "wallet": wallet, "mint_id": MINT }),
-            ))
+            )))
             .await
             .unwrap();
         assert_eq!(prepared.status(), StatusCode::OK);
@@ -2249,7 +2297,7 @@ mod public_web_viewer_gateway_tests {
         let signing_message = prepared["signing_message"].as_str().unwrap();
         let opened = app
             .clone()
-            .oneshot(request(
+            .oneshot(with_session(request(
                 Method::POST,
                 "/public/viewer/custody/open",
                 Some(ORIGIN),
@@ -2257,7 +2305,7 @@ mod public_web_viewer_gateway_tests {
                     "prepare_id": prepared["prepare_id"],
                     "signature": sign(&key, signing_message),
                 }),
-            ))
+            )))
             .await
             .unwrap();
         assert_eq!(opened.status(), StatusCode::OK);

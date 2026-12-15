@@ -108,6 +108,194 @@ struct PoolNoticesFileV1 {
     members: Vec<NoticeMemberV1>,
 }
 
+/// Strict in-memory descriptor delivery status (`Skipped` is unrepresentable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DescriptorDeliveryStatus {
+    Pending,
+    Delivered,
+    Refused(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DescriptorDelivery {
+    sequence: u64,
+    status: DescriptorDeliveryStatus,
+}
+
+impl DescriptorDelivery {
+    fn from_v1(raw: &DescriptorDeliveryV1) -> anyhow::Result<Self> {
+        let status = match raw.state {
+            NoticeState::Pending => DescriptorDeliveryStatus::Pending,
+            NoticeState::Delivered => DescriptorDeliveryStatus::Delivered,
+            NoticeState::Refused => DescriptorDeliveryStatus::Refused(raw.code.clone()),
+            NoticeState::Skipped => {
+                anyhow::bail!("descriptor delivery cannot be skipped");
+            }
+        };
+        Ok(Self {
+            sequence: raw.sequence,
+            status,
+        })
+    }
+
+    fn to_v1(&self) -> DescriptorDeliveryV1 {
+        let (state, code) = match &self.status {
+            DescriptorDeliveryStatus::Pending => (NoticeState::Pending, None),
+            DescriptorDeliveryStatus::Delivered => (NoticeState::Delivered, None),
+            DescriptorDeliveryStatus::Refused(code) => (NoticeState::Refused, code.clone()),
+        };
+        DescriptorDeliveryV1 {
+            sequence: self.sequence,
+            state,
+            code,
+        }
+    }
+}
+
+/// Strict in-memory notice lifecycle preventing illegal combinations such as
+/// `Skipped + descriptor: Some(Delivered)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoticeMemberLifecycle {
+    Pending {
+        recipient_home: Option<String>,
+        recipient_profile_did: Option<String>,
+        recipient_name: Option<String>,
+        code: Option<String>,
+    },
+    Delivered {
+        recipient_home: Option<String>,
+        recipient_profile_did: Option<String>,
+        recipient_name: Option<String>,
+        code: Option<String>,
+        descriptor: Option<DescriptorDelivery>,
+    },
+    Refused {
+        recipient_home: Option<String>,
+        recipient_profile_did: Option<String>,
+        recipient_name: Option<String>,
+        code: Option<String>,
+    },
+    Skipped {
+        recipient_home: Option<String>,
+        code: Option<String>,
+    },
+}
+
+impl NoticeMemberLifecycle {
+    fn from_v1(raw: &NoticeMemberV1) -> anyhow::Result<Self> {
+        match raw.state {
+            NoticeState::Pending => {
+                anyhow::ensure!(
+                    raw.descriptor.is_none(),
+                    "pending notice member cannot carry descriptor delivery"
+                );
+                Ok(Self::Pending {
+                    recipient_home: raw.recipient_home.clone(),
+                    recipient_profile_did: raw.recipient_profile_did.clone(),
+                    recipient_name: raw.recipient_name.clone(),
+                    code: raw.code.clone(),
+                })
+            }
+            NoticeState::Delivered => {
+                let descriptor = raw
+                    .descriptor
+                    .as_ref()
+                    .map(DescriptorDelivery::from_v1)
+                    .transpose()?;
+                Ok(Self::Delivered {
+                    recipient_home: raw.recipient_home.clone(),
+                    recipient_profile_did: raw.recipient_profile_did.clone(),
+                    recipient_name: raw.recipient_name.clone(),
+                    code: raw.code.clone(),
+                    descriptor,
+                })
+            }
+            NoticeState::Refused => {
+                anyhow::ensure!(
+                    raw.descriptor.is_none(),
+                    "refused notice member cannot carry descriptor delivery"
+                );
+                Ok(Self::Refused {
+                    recipient_home: raw.recipient_home.clone(),
+                    recipient_profile_did: raw.recipient_profile_did.clone(),
+                    recipient_name: raw.recipient_name.clone(),
+                    code: raw.code.clone(),
+                })
+            }
+            NoticeState::Skipped => {
+                anyhow::ensure!(
+                    raw.descriptor.is_none(),
+                    "skipped notice member cannot carry descriptor delivery"
+                );
+                Ok(Self::Skipped {
+                    recipient_home: raw.recipient_home.clone(),
+                    code: raw.code.clone(),
+                })
+            }
+        }
+    }
+
+    fn to_v1(&self, share: u8) -> NoticeMemberV1 {
+        match self {
+            Self::Pending {
+                recipient_home,
+                recipient_profile_did,
+                recipient_name,
+                code,
+            } => NoticeMemberV1 {
+                share,
+                recipient_home: recipient_home.clone(),
+                recipient_profile_did: recipient_profile_did.clone(),
+                recipient_name: recipient_name.clone(),
+                state: NoticeState::Pending,
+                code: code.clone(),
+                descriptor: None,
+            },
+            Self::Delivered {
+                recipient_home,
+                recipient_profile_did,
+                recipient_name,
+                code,
+                descriptor,
+            } => NoticeMemberV1 {
+                share,
+                recipient_home: recipient_home.clone(),
+                recipient_profile_did: recipient_profile_did.clone(),
+                recipient_name: recipient_name.clone(),
+                state: NoticeState::Delivered,
+                code: code.clone(),
+                descriptor: descriptor.as_ref().map(DescriptorDelivery::to_v1),
+            },
+            Self::Refused {
+                recipient_home,
+                recipient_profile_did,
+                recipient_name,
+                code,
+            } => NoticeMemberV1 {
+                share,
+                recipient_home: recipient_home.clone(),
+                recipient_profile_did: recipient_profile_did.clone(),
+                recipient_name: recipient_name.clone(),
+                state: NoticeState::Refused,
+                code: code.clone(),
+                descriptor: None,
+            },
+            Self::Skipped {
+                recipient_home,
+                code,
+            } => NoticeMemberV1 {
+                share,
+                recipient_home: recipient_home.clone(),
+                recipient_profile_did: None,
+                recipient_name: None,
+                state: NoticeState::Skipped,
+                code: code.clone(),
+                descriptor: None,
+            },
+        }
+    }
+}
+
 /// Who was told about the installed pool, as the Custody app shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct PoolNoticesView {
@@ -510,6 +698,85 @@ fn notice_set(
     }
 }
 
+/// Syncs `PoolNoticesFileV1::fingerprint_full` and reconciles `members` against
+/// the newly installed composition when a custody pool rollover activates so
+/// kept members keep receiving descriptors, removed members are dropped, and
+/// added members can be notified cleanly.
+pub(crate) fn sync_notices_fingerprint_on_rollover(
+    data_dir: &Path,
+    new_fingerprint_full: &str,
+) -> anyhow::Result<()> {
+    if !present(&notices_path(data_dir))? {
+        return Ok(());
+    }
+    let _guard = lock()?;
+    let Some(pool) = installed_pool(data_dir)? else {
+        return Ok(());
+    };
+    if pool.fingerprint_full != new_fingerprint_full {
+        return Ok(());
+    }
+    let Some(mut set) = load_set(data_dir)? else {
+        return Ok(());
+    };
+    let too_large = pool.config.len() > MAX_POOL_ACTIVE_CONFIG_BYTES;
+    let next_members: Vec<NoticeMemberV1> = pool
+        .members
+        .iter()
+        .map(|member| {
+            if member.this_home {
+                return NoticeMemberV1 {
+                    share: member.share,
+                    recipient_home: None,
+                    recipient_profile_did: None,
+                    recipient_name: None,
+                    state: NoticeState::Skipped,
+                    code: Some(THIS_HOME.to_string()),
+                    descriptor: None,
+                };
+            }
+            let Some(home) = member.home_id.clone() else {
+                return NoticeMemberV1 {
+                    share: member.share,
+                    recipient_home: None,
+                    recipient_profile_did: None,
+                    recipient_name: None,
+                    state: NoticeState::Skipped,
+                    code: Some(NOT_CONTACT.to_string()),
+                    descriptor: None,
+                };
+            };
+            if let Some(mut kept) = set
+                .members
+                .iter()
+                .find(|old| old.recipient_home.as_deref() == Some(home.as_str()))
+                .cloned()
+            {
+                kept.share = member.share;
+                if too_large && kept.state == NoticeState::Pending {
+                    refuse(&mut kept, TOO_LARGE.to_string());
+                }
+                return kept;
+            }
+            NoticeMemberV1 {
+                share: member.share,
+                recipient_home: Some(home),
+                recipient_profile_did: None,
+                recipient_name: None,
+                state: NoticeState::Skipped,
+                code: Some(NOT_CONTACT.to_string()),
+                descriptor: None,
+            }
+        })
+        .collect();
+    if set.fingerprint_full == new_fingerprint_full && set.members == next_members {
+        return Ok(());
+    }
+    set.fingerprint_full = new_fingerprint_full.to_string();
+    set.members = next_members;
+    store_set(data_dir, &set)
+}
+
 /// The delivery-pass step: each member still waiting is settled from what
 /// the outbox saw, and one the outbox no longer holds, as after a restart,
 /// gets a fresh notice built from the installed pool while that pool is the
@@ -619,25 +886,27 @@ fn deliver_descriptors(
     };
     let fingerprint_full = set.fingerprint_full.clone();
     let local_profile_did = set.local_profile_did.clone();
-    for member in set
-        .members
-        .iter_mut()
-        .filter(|member| member.state == NoticeState::Delivered)
-    {
-        let (Some(key), Some(recipient)) = (
-            descriptor_key(&fingerprint_full, member, sequence),
-            member.recipient_profile_did.clone(),
-        ) else {
+    for member in set.members.iter_mut() {
+        let Ok(NoticeMemberLifecycle::Delivered {
+            recipient_profile_did: Some(recipient),
+            descriptor: current_descriptor,
+            ..
+        }) = NoticeMemberLifecycle::from_v1(member)
+        else {
             continue;
         };
-        let sent = member
-            .descriptor
+        let Some(key) = descriptor_key(&fingerprint_full, member, sequence) else {
+            continue;
+        };
+        let sent = current_descriptor
             .as_ref()
             .filter(|sent| sent.sequence == sequence)
-            .map(|sent| sent.state);
+            .map(|sent| &sent.status);
         match sent {
-            Some(state) if state != NoticeState::Pending => continue,
-            Some(_) => match outbox.state(&key, now) {
+            Some(DescriptorDeliveryStatus::Delivered | DescriptorDeliveryStatus::Refused(_)) => {
+                continue;
+            }
+            Some(DescriptorDeliveryStatus::Pending) => match outbox.state(&key, now) {
                 Some(CustodyOutboxState::Delivered) => {
                     set_descriptor(member, sequence, NoticeState::Delivered, None);
                     continue;
@@ -697,11 +966,19 @@ fn set_descriptor(
     state: NoticeState,
     code: Option<String>,
 ) {
-    member.descriptor = Some(DescriptorDeliveryV1 {
-        sequence,
-        state,
-        code,
-    });
+    let Ok(mut lifecycle) = NoticeMemberLifecycle::from_v1(member) else {
+        return;
+    };
+    let status = match state {
+        NoticeState::Pending => DescriptorDeliveryStatus::Pending,
+        NoticeState::Delivered => DescriptorDeliveryStatus::Delivered,
+        NoticeState::Refused => DescriptorDeliveryStatus::Refused(code),
+        NoticeState::Skipped => return,
+    };
+    if let NoticeMemberLifecycle::Delivered { descriptor, .. } = &mut lifecycle {
+        *descriptor = Some(DescriptorDelivery { sequence, status });
+        *member = lifecycle.to_v1(member.share);
+    }
 }
 
 /// A member's descriptor outbox key, scoped to the pool and the sequence.
@@ -856,35 +1133,51 @@ pub(crate) fn pool_notices_view(
 /// that instead of waiting. This Home's own node and a member already
 /// refused for size stay as they are.
 fn renew(member: &mut NoticeMemberV1, contacts: &[AcceptedContact], too_large: bool) {
-    let retry = match member.state {
-        NoticeState::Pending => true,
-        NoticeState::Refused => member.code.as_deref() != Some(TOO_LARGE),
-        NoticeState::Skipped => member.code.as_deref() == Some(NOT_CONTACT),
-        NoticeState::Delivered => false,
-    };
-    let Some(home) = member.recipient_home.clone().filter(|_| retry) else {
+    let Ok(lifecycle) = NoticeMemberLifecycle::from_v1(member) else {
         return;
     };
-    match contact_for(contacts, &home) {
+    let retry_home = match &lifecycle {
+        NoticeMemberLifecycle::Pending { recipient_home, .. } => recipient_home.clone(),
+        NoticeMemberLifecycle::Refused {
+            recipient_home,
+            code,
+            ..
+        } if code.as_deref() != Some(TOO_LARGE) => recipient_home.clone(),
+        NoticeMemberLifecycle::Skipped {
+            recipient_home,
+            code,
+        } if code.as_deref() == Some(NOT_CONTACT) => recipient_home.clone(),
+        NoticeMemberLifecycle::Delivered { .. }
+        | NoticeMemberLifecycle::Refused { .. }
+        | NoticeMemberLifecycle::Skipped { .. } => None,
+    };
+    let Some(home) = retry_home else {
+        return;
+    };
+    let next = match contact_for(contacts, &home) {
         Some(contact) => {
-            member.recipient_profile_did = Some(contact.profile_did.clone());
-            member.recipient_name = Some(contact.name.clone());
-            // The pool-wide size rule holds before anything waits again.
             if too_large {
-                member.state = NoticeState::Refused;
-                member.code = Some(TOO_LARGE.to_string());
+                NoticeMemberLifecycle::Refused {
+                    recipient_home: Some(home),
+                    recipient_profile_did: Some(contact.profile_did.clone()),
+                    recipient_name: Some(contact.name.clone()),
+                    code: Some(TOO_LARGE.to_string()),
+                }
             } else {
-                member.state = NoticeState::Pending;
-                member.code = None;
+                NoticeMemberLifecycle::Pending {
+                    recipient_home: Some(home),
+                    recipient_profile_did: Some(contact.profile_did.clone()),
+                    recipient_name: Some(contact.name.clone()),
+                    code: None,
+                }
             }
         }
-        None => {
-            member.recipient_profile_did = None;
-            member.recipient_name = None;
-            member.state = NoticeState::Skipped;
-            member.code = Some(NOT_CONTACT.to_string());
-        }
-    }
+        None => NoticeMemberLifecycle::Skipped {
+            recipient_home: Some(home),
+            code: Some(NOT_CONTACT.to_string()),
+        },
+    };
+    *member = next.to_v1(member.share);
 }
 
 /// The accepted contact whose Home is `home`: its Profile's sole endpoint.
@@ -939,6 +1232,7 @@ fn refuse(member: &mut NoticeMemberV1, code: String) {
     tracing::debug!(%code, share = member.share, "a pool member refused its notice");
     member.state = NoticeState::Refused;
     member.code = Some(code);
+    member.descriptor = None;
 }
 
 /// A member's outbox key, scoped to the pool, so a later pool never reads an
@@ -975,14 +1269,21 @@ fn load_set(data_dir: &Path) -> anyhow::Result<Option<PoolNoticesFileV1>> {
         return Ok(None);
     }
     let bytes = read_owner_only_file(&path, MAX_NOTICES_FILE_BYTES, "custody pool notices")?;
-    let set: PoolNoticesFileV1 = serde_json::from_slice(&bytes)?;
+    let mut set: PoolNoticesFileV1 = serde_json::from_slice(&bytes)?;
     if set.schema != NOTICES_SCHEMA_V1 {
         anyhow::bail!("custody pool notices have an unknown schema");
+    }
+    for member in &mut set.members {
+        let decoded = NoticeMemberLifecycle::from_v1(member)?;
+        *member = decoded.to_v1(member.share);
     }
     Ok(Some(set))
 }
 
 fn store_set(data_dir: &Path, set: &PoolNoticesFileV1) -> anyhow::Result<()> {
+    for member in &set.members {
+        let _ = NoticeMemberLifecycle::from_v1(member)?;
+    }
     let bytes = serde_json::to_vec(set)?;
     if bytes.len() > MAX_NOTICES_FILE_BYTES {
         anyhow::bail!("custody pool notices exceed their byte limit");

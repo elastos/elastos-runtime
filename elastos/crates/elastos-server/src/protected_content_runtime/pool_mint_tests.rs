@@ -612,9 +612,11 @@ async fn resume_after_the_used_pool_is_removed_still_finishes_on_the_recorded_po
 // S7I-F2: the item's pool path travels with it, signed.
 // ---------------------------------------------------------------------------
 
+const ENVELOPE_FIXTURE_TS: u64 = 1_763_700_000;
+
 fn envelope(seed: u8) -> KeyEnvelopeIdentityV1 {
     key_envelope_for(
-        &pool_bundle(xwing, crate::auth::now_ts()),
+        &pool_bundle(xwing, ENVELOPE_FIXTURE_TS),
         &EncryptedContentIdentityV1::new(Digest32::new([seed; 32]), 4096).unwrap(),
     )
 }

@@ -17,6 +17,12 @@
 //! policy, device signing, release coordinator, chain and record store
 //! ([`PoolOpenPorts`]).
 
+mod session_close;
+use session_close::close_entry_sessions;
+pub(crate) use session_close::{
+    close_pool_viewer, close_pool_viewer_collecting_unresolved, PoolCloseResult,
+};
+
 use std::sync::Arc;
 
 use ed25519_dalek::Signer as _;
@@ -49,9 +55,9 @@ use crate::custody_pool_resolver::KeptCardTickets;
 use crate::protected_content_runtime::{
     runtime_custody_open_denied, runtime_custody_open_pool_home_update_required,
     runtime_custody_open_unavailable, RuntimeCustodyAccessAt, RuntimeCustodyOpenProgress,
-    RuntimeCustodyPoolContentUnavailable, RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE,
-    RUNTIME_CUSTODY_NO_ELIGIBLE_SERVER_MESSAGE, RUNTIME_CUSTODY_OPEN_FINALIZING_MESSAGE,
-    RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE,
+    RuntimeCustodyPoolContentUnavailable, OPEN_ISSUED_AT_BACKDATE_SECS,
+    RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE, RUNTIME_CUSTODY_NO_ELIGIBLE_SERVER_MESSAGE,
+    RUNTIME_CUSTODY_OPEN_FINALIZING_MESSAGE, RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE,
     RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE, RUNTIME_CUSTODY_UNRESOLVED_MESSAGE,
 };
 
@@ -60,6 +66,7 @@ use crate::protected_content_runtime::{
 mod tests;
 
 mod pending;
+use pending::decode_persisted_session_pairs;
 pub(crate) use pending::{PoolDeliveryKeys, PoolPendingSessions};
 
 /// A viewer's handle, as the viewer record keeps it.
@@ -138,14 +145,7 @@ impl PoolDeliveryEntry {
             .map_err(|_| anyhow::anyhow!("the pool delivery key is invalid"))
     }
 
-    // Unused since T4.5 reads through the viewer record; kept for review.
-    #[allow(dead_code)]
-    pub(crate) fn secret(&self) -> &DeliverySecretKeyV1 {
-        self.secret.as_ref()
-    }
-
-    // Unused since T4.5 reads through the viewer record; kept for review.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn servers(&self) -> &[PoolMemberV2] {
         &self.servers
     }
@@ -204,14 +204,20 @@ impl PoolViewerSessions {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // T4.5 reads and closes with it
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn servers_hex(&self) -> &[String] {
         &self.servers_hex
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // T4.5 reads and closes with it
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn session_ids_hex(&self) -> &[String] {
         &self.session_ids_hex
+    }
+
+    pub(crate) fn persisted_sessions(
+        &self,
+    ) -> anyhow::Result<Vec<(NodePublicKey, PoolSessionIdV1)>> {
+        decode_persisted_session_pairs(&self.servers_hex, &self.session_ids_hex)
     }
 }
 
@@ -273,7 +279,10 @@ pub(crate) fn pool_home_update_required(error: &PoolTransportError) -> bool {
 /// A `session.prepare.v2` failure the next server may answer (L11, S4-Q10).
 /// `NoExactResult` stops: the server may have acted. `not_eligible_server`
 /// is refused before any action (OPEN-LOOP F4: a node of this Home's own).
-/// `content_unavailable` indicates the server reported no readable copy.
+/// `rate_limited` and `POOL_REFUSAL_HOME_UPDATE_REQUIRED` fail over before
+/// any Wallet request; `content_unavailable` and `session_bound_exceeded`
+/// remain accepted for compatibility with peers that still check them at
+/// prepare (stateless servers check both at `open`).
 pub(crate) fn prepare_fails_over(error: &PoolTransportError) -> bool {
     match error {
         PoolTransportError::Unreachable => true,
@@ -286,6 +295,7 @@ pub(crate) fn prepare_fails_over(error: &PoolTransportError) -> bool {
                 | "content_unavailable"
                 | "rate_limited"
                 | POOL_REFUSAL_HOME_UPDATE_REQUIRED
+                | "session_bound_exceeded"
         ),
         PoolTransportError::NoExactResult => false,
     }
@@ -343,7 +353,7 @@ pub(crate) fn pool_rights_request(
             .map(|server| server.recipient_identity().clone())
             .collect(),
         delivery_public_key.identity(),
-        now.saturating_sub(5),
+        now.saturating_sub(OPEN_ISSUED_AT_BACKDATE_SECS),
         expires_at,
         ReplayNonce16::new(nonce),
         chain_id,
@@ -1406,22 +1416,6 @@ fn server_is_lost(error: &PoolTransportError) -> bool {
     }
 }
 
-/// Closes every server session of a taken entry, best effort: a server that
-/// does not answer keeps its session only until the session's end.
-async fn close_entry_sessions<S: PoolSessionCalls + ?Sized>(
-    entry: &PoolDeliveryEntry,
-    sessions: &S,
-) {
-    for (server, session_id) in entry.servers.iter().zip(&entry.session_ids) {
-        if let Err(error) = sessions.close(server, *session_id).await {
-            tracing::debug!(
-                ?error,
-                "pool close: a server session ends at the session's end instead"
-            );
-        }
-    }
-}
-
 /// Reads one part of an open pool viewer: the server [`stripe_index`]
 /// picks returns it sealed, and it opens here with the in-memory delivery
 /// secret and its `ViewerPartAadV1`. The buyer sends only the part index;
@@ -1580,25 +1574,4 @@ mod retry_cache_tests {
         assert_eq!(clear.as_slice(), [1, 2, 3, 4]);
         assert_eq!(sessions.0.load(Ordering::Relaxed), 0);
     }
-}
-
-/// How a pool viewer closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PoolCloseResult {
-    Closed,
-    /// No delivery entry here: the server sessions end at the session's end.
-    AlreadyAbsent,
-}
-
-/// Ends every server session of the viewer and drops its delivery secret.
-pub(crate) async fn close_pool_viewer<S: PoolSessionCalls + ?Sized>(
-    handle: &PoolViewerHandle,
-    sessions: &S,
-    keys: &PoolDeliveryKeys,
-) -> PoolCloseResult {
-    let Some(entry) = keys.take(handle) else {
-        return PoolCloseResult::AlreadyAbsent;
-    };
-    close_entry_sessions(&entry, sessions).await;
-    PoolCloseResult::Closed
 }

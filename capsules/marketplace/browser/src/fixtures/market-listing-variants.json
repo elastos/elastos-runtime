@@ -12,6 +12,16 @@
       "title": "The giants",
       "uri": "elastos://QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2"
     },
+    "buyer_balances": [
+      {
+        "balance": "0xde0b6b3a7640000",
+        "pay_token": "0x0000000000000000000000000000000000000000"
+      },
+      {
+        "balance": "0xffffffffffffffffffffffffffffffff",
+        "pay_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+    ],
     "item": {
       "chain_namespace": "eip155:8453",
       "kid": "0xfacabcf1ea699570a8409db83779ae5c",
@@ -54,6 +64,16 @@
       "title": "Tradingviewww",
       "uri": "elastos://QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2"
     },
+    "buyer_balances": [
+      {
+        "balance": "0xde0b6b3a7640000",
+        "pay_token": "0x0000000000000000000000000000000000000000"
+      },
+      {
+        "balance": "0xffffffffffffffffffffffffffffffff",
+        "pay_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+    ],
     "item": {
       "chain_namespace": "eip155:8453",
       "kid": "0xfacabcf1ea699570a8409db83779ae5c",
@@ -96,6 +116,12 @@
       "title": "The giants",
       "uri": "elastos://QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2"
     },
+    "buyer_balances": [
+      {
+        "balance": "0xde0b6b3a7640000",
+        "pay_token": "0x0000000000000000000000000000000000000000"
+      }
+    ],
     "item": {
       "chain_namespace": "eip155:8453",
       "kid": "0xfacabcf1ea699570a8409db83779ae5c",
@@ -349,6 +375,16 @@
       "title": "",
       "uri": "elastos://QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2"
     },
+    "buyer_balances": [
+      {
+        "balance": "0xde0b6b3a7640000",
+        "pay_token": "0x0000000000000000000000000000000000000000"
+      },
+      {
+        "balance": "0xffffffffffffffffffffffffffffffff",
+        "pay_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+    ],
     "item": {
       "chain_namespace": "eip155:8453",
       "kid": null,
@@ -391,6 +427,16 @@
       "title": "The giants",
       "uri": "elastos://QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2"
     },
+    "buyer_balances": [
+      {
+        "balance": "0xde0b6b3a7640000",
+        "pay_token": "0x0000000000000000000000000000000000000000"
+      },
+      {
+        "balance": "0xffffffffffffffffffffffffffffffff",
+        "pay_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+    ],
     "item": {
       "chain_namespace": "eip155:8453",
       "kid": "0xfacabcf1ea699570a8409db83779ae5c",

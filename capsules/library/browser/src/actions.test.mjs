@@ -1,3 +1,4 @@
+import { custodyDeliveryLabel } from "./dialog.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -1050,4 +1051,33 @@ test("Library awaits async viewer launches and falls back cleanly on refusal", a
 
   assert.deepEqual(properties, ["localhost://Library/bundle.zip"]);
   assert.equal(statuses.at(-1), "No installed app can open this item.");
+});
+
+test("Library availability reads confirmed custody delivery for the selected protected item", async () => {
+  const mint = { acknowledged: 2, total: 3, state: "reduced", observed_at: "mint" };
+  const object = { name: "item", uri: "localhost://home/item" };
+  const calls = [];
+  const shown = [];
+  let published = { content_security: { mint_id: "m", custody_redundancy: mint } };
+  let confirmed = true;
+  const actions = makeActions({
+    async providerApi(op, payload) {
+      calls.push([op, payload]);
+      if (op === "status") return { object, published };
+      if (confirmed) return { custody_redundancy: { ...mint, catch_up: "delivered" } };
+      throw new Error("holders unavailable");
+    },
+    showObjectStatus(status) { shown.push(custodyDeliveryLabel(status.custody_redundancy)); },
+  });
+  await actions.showStatusObject(object);
+  assert.deepEqual(calls[1], ["publish_progress", { uri: object.uri, custody_mint_id: "m" }]);
+  assert.match(shown.pop(), /third Home confirmed/);
+  confirmed = false;
+  await actions.showStatusObject(object);
+  assert.match(shown.pop(), /latest delivery status is unavailable/);
+  published = { content_security: { mint_id: "legacy" } };
+  calls.length = 0;
+  await actions.showStatusObject(object);
+  assert.deepEqual(calls.map(([op]) => op), ["status"]);
+  assert.equal(shown.pop(), "");
 });

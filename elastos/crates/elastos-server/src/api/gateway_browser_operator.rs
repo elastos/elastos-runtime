@@ -538,36 +538,39 @@ pub(in crate::api::gateway) async fn approve_admission(
             .err()
             .unwrap_or_else(|| failure(StatusCode::CONFLICT, "operator_owner_changed"));
     }
-    let token = service.capabilities.grant(
-        session.id.as_str(),
-        resource(&page_id, &id),
-        Action::Write,
-        TokenConstraints::new(
-            service.capabilities.current_epoch(),
-            false,
-            None,
-            Some(request.max_actions.into()),
-        ),
-        Some(SecureTimestamp::after_secs(
-            u64::from(request.duration_ms).div_ceil(1000),
-        )),
-    );
-    if service
+    let (_, token) = match service
         .pending
-        .grant_request(&id, token.clone(), GrantDuration::Session)
+        .grant_request_with(&id, GrantDuration::Session, |_| {
+            service.capabilities.grant(
+                session.id.as_str(),
+                resource(&page_id, &id),
+                Action::Write,
+                TokenConstraints::new(
+                    service.capabilities.current_epoch(),
+                    false,
+                    None,
+                    Some(request.max_actions.into()),
+                ),
+                Some(SecureTimestamp::after_secs(
+                    u64::from(request.duration_ms).div_ceil(1000),
+                )),
+            )
+        })
         .await
-        .is_err()
     {
-        record.phase = "revoked";
-        drop(records);
-        let _ = engine_input(
-            &state,
-            &owner,
-            serde_json::json!({"type":"operator_lease","command":"release","admission_id":id}),
-        )
-        .await;
-        return failure(StatusCode::CONFLICT, "operator_request_expired");
-    }
+        Ok(granted) => granted,
+        Err(_) => {
+            record.phase = "revoked";
+            drop(records);
+            let _ = engine_input(
+                &state,
+                &owner,
+                serde_json::json!({"type":"operator_lease","command":"release","admission_id":id}),
+            )
+            .await;
+            return failure(StatusCode::CONFLICT, "operator_request_expired");
+        }
+    };
     record.inspection_token = client::grant_inspection(&service, record, &id);
     record.token = Some(token);
     record.phase = "active";
@@ -617,7 +620,17 @@ pub(in crate::api::gateway) async fn revoke_admission(
                 );
             }
         }
-        service.pending.revoke_request(&id).await;
+        if service
+            .pending
+            .revoke_request(&id, &service.capabilities)
+            .await
+            .is_err()
+        {
+            return failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "revocation_persistence_failed",
+            );
+        }
         record.release_pending
     };
     if !release_pending {
@@ -679,7 +692,16 @@ pub(in crate::api::gateway) async fn return_page_to_owner(
                         "revocation_persistence_failed",
                     )
                 })?;
-            service.pending.revoke_request(&id).await;
+            service
+                .pending
+                .revoke_request(&id, &service.capabilities)
+                .await
+                .map_err(|_| {
+                    failure(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "revocation_persistence_failed",
+                    )
+                })?;
         }
 
         engine_input(
@@ -827,7 +849,17 @@ pub(in crate::api::gateway) async fn operator_input(
                 );
             }
         }
-        service.pending.revoke_request(&input.admission_id).await;
+        if service
+            .pending
+            .revoke_request(&input.admission_id, &service.capabilities)
+            .await
+            .is_err()
+        {
+            return failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "revocation_persistence_failed",
+            );
+        }
     }
     drop(records);
     if !accepted {
@@ -842,4 +874,94 @@ pub(in crate::api::gateway) async fn operator_input(
         Json(receipt),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gateway_browser_operator_detach_reports_revocation_failure_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let session = sessions
+            .create_session(elastos_runtime::session::SessionType::Capsule, None)
+            .await;
+        let store = Arc::new(CapabilityStore::with_persistence(dir.path()).await.unwrap());
+        let service = Arc::new(BrowserOperatorService {
+            sessions,
+            pending: PendingRequestStore::with_timeout(audit.clone(), 60),
+            capabilities: CapabilityManager::new(store, audit, Arc::new(MetricsManager::new())),
+            records: Default::default(),
+            snapshots: Default::default(),
+        });
+        SERVICES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(dir.path().to_path_buf(), Arc::downgrade(&service));
+        let state = GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(OnceLock::new()),
+            cache_dir: dir.path().join("cache"),
+            data_dir: dir.path().to_path_buf(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            format!("Bearer {}", session.token).parse().unwrap(),
+        );
+        let response = request_admission(State(state.clone()), headers.clone(), Path("page".into()),
+            Json(serde_json::from_value(serde_json::json!({
+                "schema": "elastos.browser.operator-request/v1", "document_generation": "a".repeat(32),
+                "actions": ["click"], "duration_ms": 2000, "max_actions": 1, "reason": "fixture",
+            })).unwrap())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = value["request_id"].as_str().unwrap().to_string();
+        service
+            .pending
+            .grant_request_with(&id, GrantDuration::Session, |r| {
+                service.capabilities.grant(
+                    &r.session_id.to_string(),
+                    r.resource.clone(),
+                    r.action,
+                    TokenConstraints::default(),
+                    None,
+                )
+            })
+            .await
+            .unwrap();
+        std::fs::create_dir(dir.path().join("revoked_tokens")).unwrap();
+        let response = detach_operator(
+            State(state.clone()),
+            headers.clone(),
+            Path(("page".into(), id.clone())),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["code"], "revocation_persistence_failed");
+        assert!(service.pending.get_request(&id).await.unwrap().is_granted());
+        assert_eq!(service.records.lock().await[&id].phase, "revoked");
+        std::fs::remove_dir(dir.path().join("revoked_tokens")).unwrap();
+        let response =
+            detach_operator(State(state), headers, Path(("page".into(), id.clone()))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!service.pending.get_request(&id).await.unwrap().is_granted());
+        SERVICES.get().unwrap().lock().unwrap().remove(dir.path());
+    }
 }

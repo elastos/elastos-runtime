@@ -148,12 +148,13 @@ impl Runtime {
                     manifest_capabilities,
                     data_dir: Some(host_data_dir.clone()),
                 };
-                let response = host_handle
-                    .block_on(crate::resource_bridge::handle_component_resource_request(
-                        line, ctx,
-                    ))
-                    .map_err(|err| err.to_string())?;
-                serde_json::to_string(&response).map_err(|err| err.to_string())
+                host_handle
+                    .block_on(
+                        crate::resource_bridge::handle_component_resource_request_encoded(
+                            line, ctx,
+                        ),
+                    )
+                    .map_err(|err| err.to_string())
             }));
             tracing::info!("Component resource bridge configured");
         }

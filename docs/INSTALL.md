@@ -640,11 +640,14 @@ Home, take the original archive there and stage it again.
 For a large export, run `elastos recovery-kit enable-export` on the Home. In
 System, choose the option to save the Recovery Kit on this Home and approve the
 export. System shows the archive filename inside `recovery-kit-transfer` in the
-Home data directory. Copy the archive to private offline storage and keep its
-password. After you verify your offline copy, you can remove the local
-`.json` archive and its `.reference.json` file. Protect the reference like the
-kit itself. Operators who use a custom Home data directory can add
-`--data-dir <directory>` to either command.
+Home data directory and clearly notes when an unpassworded save is plain text.
+Copy the archive to private offline storage and keep its password if set.
+After you verify your offline copy, remove the saved local `.json` archive and
+its `.reference.json` file in System (`Remove from Home computer`) or with
+`elastos recovery-kit list` and `elastos recovery-kit remove --sha256 <digest>`
+(or `--all`). Protect the reference like the kit itself. Operators who use a
+custom Home data directory can add `--data-dir <directory>` to any recovery-kit
+command.
 
 Runtime admits one large archive operation per Home at a time and checks available
 memory and disk space. If the Home has insufficient resources, free space or

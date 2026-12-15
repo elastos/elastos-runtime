@@ -151,16 +151,47 @@ struct OpenSession {
     highest_read: [Option<u32>; 2],
     /// DASH segments whose read is in flight.
     in_flight: Vec<(u8, u32)>,
+    /// Active `read()` calls that still hold staged content references.
+    active_reads: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InFlightDisposition {
+    Active,
+    Closing,
+    Abandoned,
 }
 
 enum EntryState {
     OpeningStateless {
         handle: DecryptHandle,
         audit: RuntimeReleaseAuditIdV1,
+        disposition: InFlightDisposition,
     },
     Open(Box<OpenSession>),
+    /// Closed or swept while `read()` calls were in flight; the last active
+    /// `ReadGuard::drop` frees the entry and calls `discard`.
+    ClosingReads {
+        active_reads: usize,
+    },
     /// Swept; the slot is freed once its cleanup has run.
     Cleaning,
+}
+
+impl EntryState {
+    fn is_in_flight(&self) -> bool {
+        matches!(self, Self::OpeningStateless { .. })
+    }
+
+    fn is_abandoned(&self) -> bool {
+        matches!(
+            self,
+            Self::OpeningStateless {
+                disposition: InFlightDisposition::Abandoned,
+                ..
+            }
+        )
+    }
 }
 
 struct Entry {
@@ -170,10 +201,6 @@ struct Entry {
     kid: Option<ContentAccessIdV1>,
     bounds: SessionBoundsV1,
     expires_at: u64,
-    /// A close came while a port call was in flight; that call cleans up.
-    closing: bool,
-    /// The call that owned the entry was dropped; the sweep cleans it.
-    abandoned: bool,
     state: EntryState,
 }
 
@@ -201,8 +228,8 @@ enum Cleanup {
 
 fn cleanup_for(session_id: PoolSessionIdV1, state: &EntryState) -> Vec<Cleanup> {
     match state {
-        EntryState::Cleaning => Vec::new(),
-        EntryState::OpeningStateless { handle, audit } => vec![
+        EntryState::ClosingReads { .. } | EntryState::Cleaning => Vec::new(),
+        EntryState::OpeningStateless { handle, audit, .. } => vec![
             Cleanup::CloseViewer {
                 handle: *handle,
                 audit: *audit,
@@ -237,36 +264,60 @@ impl Drop for ReservationGuard<'_> {
         if self.armed {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = state.entries.get_mut(&self.session_id) {
-                entry.abandoned = true;
+                if let EntryState::OpeningStateless { disposition, .. } = &mut entry.state {
+                    *disposition = InFlightDisposition::Abandoned;
+                }
             }
         }
     }
 }
 
-/// Releases a read's in-flight index and reserved bytes unless committed.
-struct ReadGuard<'a> {
+/// Releases a read's in-flight index, reserved bytes, and active read count
+/// unless committed; runs deferred `discard` when the last read on a closing
+/// session drops.
+struct ReadGuard<'a, C: PoolSessionContentPort> {
     state: &'a Mutex<State>,
+    content: &'a C,
     session_id: PoolSessionIdV1,
     in_flight: Option<(u8, u32)>,
     reserved: u64,
     armed: bool,
 }
 
-impl Drop for ReadGuard<'_> {
+impl<C: PoolSessionContentPort> Drop for ReadGuard<'_, C> {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(Entry {
-            state: EntryState::Open(open),
-            ..
-        }) = state.entries.get_mut(&self.session_id)
+        let mut discard = false;
         {
-            open.reserved_bytes = open.reserved_bytes.saturating_sub(self.reserved);
-            if let Some(key) = self.in_flight {
-                open.in_flight.retain(|item| *item != key);
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match state.entries.get_mut(&self.session_id) {
+                Some(Entry {
+                    state: EntryState::Open(open),
+                    ..
+                }) => {
+                    open.active_reads = open.active_reads.saturating_sub(1);
+                    open.reserved_bytes = open.reserved_bytes.saturating_sub(self.reserved);
+                    if let Some(key) = self.in_flight {
+                        open.in_flight.retain(|item| *item != key);
+                    }
+                }
+                Some(Entry {
+                    state: EntryState::ClosingReads { active_reads },
+                    ..
+                }) => {
+                    *active_reads = active_reads.saturating_sub(1);
+                    if *active_reads == 0 {
+                        state.entries.remove(&self.session_id);
+                        discard = true;
+                    }
+                }
+                _ => {}
             }
+        }
+        if discard {
+            self.content.discard(self.session_id);
         }
     }
 }
@@ -416,6 +467,12 @@ where
 
     // -- sweep and cleanup -------------------------------------------------
 
+    /// Cleans expired and abandoned entries, returning how many slots/reads were
+    /// transitioned for cleanup. Called by incoming ops and periodic sweep.
+    pub async fn sweep_stale(&self, now: u64) -> usize {
+        self.sweep(now).await.len()
+    }
+
     /// Cleans expired and abandoned entries. Returns the expired ones with
     /// their owners, so a call can answer `Expired` for its own session.
     async fn sweep(&self, now: u64) -> Vec<(PoolSessionIdV1, String)> {
@@ -425,15 +482,31 @@ where
             let mut expired = Vec::new();
             let mut jobs = Vec::new();
             for (session_id, entry) in state.entries.iter_mut() {
-                let in_flight = matches!(entry.state, EntryState::OpeningStateless { .. });
+                let in_flight = entry.state.is_in_flight();
                 let is_expired = now >= entry.expires_at;
-                if matches!(entry.state, EntryState::Cleaning)
-                    || !(entry.abandoned || (is_expired && !in_flight))
+                if matches!(
+                    entry.state,
+                    EntryState::ClosingReads { .. } | EntryState::Cleaning
+                ) || !(entry.state.is_abandoned() || (is_expired && !in_flight))
                 {
                     continue;
                 }
                 if is_expired {
                     expired.push((*session_id, entry.owner.clone()));
+                }
+                if let EntryState::Open(open) = &entry.state {
+                    if open.active_reads > 0 {
+                        // Active reads still use staged content; defer `Discard`
+                        // and entry removal until the last `ReadGuard::drop`.
+                        jobs.push(Cleanup::CloseViewer {
+                            handle: open.viewer_handle,
+                            audit: open.audit,
+                        });
+                        entry.state = EntryState::ClosingReads {
+                            active_reads: open.active_reads,
+                        };
+                        continue;
+                    }
                 }
                 jobs.extend(cleanup_for(*session_id, &entry.state));
                 entry.state = EntryState::Cleaning;
@@ -441,12 +514,12 @@ where
             }
             (swept, expired, jobs)
         };
-        if !swept.is_empty() {
+        if !swept.is_empty() || !jobs.is_empty() {
             tracing::debug!(count = swept.len(), "pool sessions swept");
-            let _slots = CleaningGuard {
+            let _slots = (!swept.is_empty()).then(|| CleaningGuard {
                 state: &self.state,
                 session_ids: swept,
-            };
+            });
             self.run_cleanup(jobs).await;
         }
         expired
@@ -693,6 +766,7 @@ where
             .map_err(|_| PoolSessionRefusal::BindingMismatch)?;
 
         let session_id = open.session_id;
+        let kid = operation.statement().policy_body().content_access_id();
         let audit = operation.statement().audit_request_id();
         self.sweep_for(session_id, source, now).await?;
         self.reserve_stateless_open(
@@ -700,14 +774,13 @@ where
             Entry {
                 owner: source.endpoint_did.clone(),
                 wallet: operation.binding().wallet(),
-                kid: Some(operation.statement().policy_body().content_access_id()),
+                kid: Some(kid),
                 bounds: descriptor.serve_policy().bounds,
                 expires_at: operation.session_expires_at(),
-                closing: false,
-                abandoned: false,
                 state: EntryState::OpeningStateless {
                     handle: recipient_handle,
                     audit,
+                    disposition: InFlightDisposition::Active,
                 },
             },
             prepare.expires_at,
@@ -723,13 +796,14 @@ where
             .await;
         let (outcome, jobs) = {
             let mut state = self.lock();
-            let committable = state.entries.get(&session_id).is_some_and(|entry| {
-                matches!(entry.state, EntryState::OpeningStateless { .. })
-                    && !entry.closing
-                    && !entry.abandoned
+            let opening_disposition = state.entries.get(&session_id).and_then(|entry| match &entry
+                .state
+            {
+                EntryState::OpeningStateless { disposition, .. } => Some(*disposition),
+                _ => None,
             });
-            match result {
-                Ok(staged) if committable => {
+            match (result, opening_disposition) {
+                (Ok(staged), Some(InFlightDisposition::Active)) => {
                     let expires_at = operation.session_expires_at();
                     if let Some(entry) = state.entries.get_mut(&session_id) {
                         entry.expires_at = expires_at;
@@ -741,11 +815,12 @@ where
                             reserved_bytes: 0,
                             highest_read: [None; 2],
                             in_flight: Vec::new(),
+                            active_reads: 0,
                         }));
                     }
                     (Ok(PoolSessionOpenedV1 { expires_at }), Vec::new())
                 }
-                _ => {
+                (other, _) => {
                     let jobs = state
                         .entries
                         .get_mut(&session_id)
@@ -755,7 +830,7 @@ where
                             jobs
                         });
                     (
-                        Err(result.err().unwrap_or(PoolSessionRefusal::UnknownSession)),
+                        Err(other.err().unwrap_or(PoolSessionRefusal::UnknownSession)),
                         jobs,
                     )
                 }
@@ -973,10 +1048,12 @@ where
                 }
                 open.in_flight.push((rendition, index));
             }
+            open.active_reads = open.active_reads.saturating_add(1);
             (open.staged.clone(), open.viewer_handle, open.audit)
         };
         let mut guard = ReadGuard {
             state: &self.state,
+            content: &self.content,
             session_id,
             in_flight: dash_segment,
             reserved: 0,
@@ -1032,6 +1109,7 @@ where
         else {
             return Err(PoolSessionRefusal::UnknownSession);
         };
+        open.active_reads = open.active_reads.saturating_sub(1);
         open.reserved_bytes = open.reserved_bytes.saturating_sub(bytes);
         open.served_bytes += bytes;
         if let Some((rendition, index)) = dash_segment {
@@ -1057,17 +1135,39 @@ where
                 .get_mut(&session_id)
                 .filter(|entry| entry.owner == source.endpoint_did)
                 .ok_or(PoolSessionRefusal::UnknownSession)?;
-            match &entry.state {
-                // The call in flight finishes the cleanup.
-                EntryState::OpeningStateless { .. } => {
-                    entry.closing = true;
-                    Vec::new()
-                }
-                EntryState::Cleaning => return Err(PoolSessionRefusal::UnknownSession),
-                EntryState::Open(_) => {
+            match &mut entry.state {
+                // An abandoned in-flight call will never wake up, so clean it now.
+                EntryState::OpeningStateless {
+                    disposition: InFlightDisposition::Abandoned,
+                    ..
+                } => {
                     let jobs = cleanup_for(session_id, &entry.state);
                     state.entries.remove(&session_id);
                     jobs
+                }
+                // The live call in flight finishes the cleanup.
+                EntryState::OpeningStateless { disposition, .. } => {
+                    *disposition = InFlightDisposition::Closing;
+                    Vec::new()
+                }
+                EntryState::ClosingReads { .. } | EntryState::Cleaning => {
+                    return Err(PoolSessionRefusal::UnknownSession);
+                }
+                EntryState::Open(open) => {
+                    if open.active_reads > 0 {
+                        let jobs = vec![Cleanup::CloseViewer {
+                            handle: open.viewer_handle,
+                            audit: open.audit,
+                        }];
+                        entry.state = EntryState::ClosingReads {
+                            active_reads: open.active_reads,
+                        };
+                        jobs
+                    } else {
+                        let jobs = cleanup_for(session_id, &entry.state);
+                        state.entries.remove(&session_id);
+                        jobs
+                    }
                 }
             }
         };

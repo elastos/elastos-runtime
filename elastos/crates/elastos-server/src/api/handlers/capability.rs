@@ -6,15 +6,16 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderName, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use serde::{Deserialize, Serialize};
 
 use elastos_common::localhost::{is_supported_resource_scheme, is_system_only_backend_resource};
 use elastos_runtime::capability::{
-    pending::PendingRequestStore, Action, CapabilityManager, GrantDuration, PolicyEvaluator,
-    PolicyOutcome, ResourceId, TokenConstraints,
+    pending::PendingRequestStore, Action, CancelPendingOutcome, CapabilityManager, GrantDuration,
+    GrantRequestError, PolicyEvaluator, PolicyOutcome, ResourceId, TokenConstraints,
 };
 use elastos_runtime::session::Session;
 
@@ -89,6 +90,15 @@ pub async fn request_capability(
         }
     };
 
+    if input.resource.len() > elastos_runtime::capability::MAX_CAPABILITY_RESOURCE_BYTES
+        || input.reason.len() > elastos_runtime::capability::MAX_CAPABILITY_REASON_BYTES
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Capability request exceeds maximum field size".to_string(),
+        ));
+    }
+
     if !is_supported_resource_scheme(&input.resource) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -157,6 +167,27 @@ pub async fn request_capability(
     }))
 }
 
+/// HTTP route wrapper for `POST /api/capability/request` exposing `x-elastos-capability-request-id`
+/// in response headers so remote bridge callers can cancel even if reading the body fails.
+pub async fn request_capability_http(
+    state: State<CapabilityState>,
+    session: Extension<Session>,
+    input: Json<RequestCapabilityInput>,
+) -> Result<Response, (StatusCode, String)> {
+    let Json(output) = request_capability(state, session, input).await?;
+    let request_id_header = output.request_id.clone();
+    let mut response = Json(output).into_response();
+    if let Some(req_id) = request_id_header {
+        if let Ok(val) = HeaderValue::from_str(&req_id) {
+            response.headers_mut().insert(
+                HeaderName::from_static("x-elastos-capability-request-id"),
+                val,
+            );
+        }
+    }
+    Ok(response)
+}
+
 // === Request Status ===
 
 #[derive(Debug, Serialize)]
@@ -198,21 +229,7 @@ pub async fn request_status(
         ));
     }
 
-    // Check for expiry
-    if request.is_expired() {
-        return Ok(Json(RequestStatusOutput {
-            status: "expired".to_string(),
-            token: None,
-            reason: Some("Request timed out".to_string()),
-        }));
-    }
-
     match &request.status {
-        elastos_runtime::capability::RequestStatus::Pending => Ok(Json(RequestStatusOutput {
-            status: "pending".to_string(),
-            token: None,
-            reason: None,
-        })),
         elastos_runtime::capability::RequestStatus::Granted { token, .. } => {
             Ok(Json(RequestStatusOutput {
                 status: "granted".to_string(),
@@ -232,6 +249,67 @@ pub async fn request_status(
             token: None,
             reason: Some("Request timed out".to_string()),
         })),
+        elastos_runtime::capability::RequestStatus::Pending => {
+            if request.is_expired() {
+                Ok(Json(RequestStatusOutput {
+                    status: "expired".to_string(),
+                    token: None,
+                    reason: Some("Request timed out".to_string()),
+                }))
+            } else {
+                Ok(Json(RequestStatusOutput {
+                    status: "pending".to_string(),
+                    token: None,
+                    reason: None,
+                }))
+            }
+        }
+    }
+}
+
+/// DELETE /api/capability/request/:id
+///
+/// Atomically cancel a caller-owned pending capability request (or revoke a race-winning grant).
+/// Returns 204 NO_CONTENT only when a pending request was cancelled or a race-grant was revoked.
+pub async fn cancel_request(
+    State(state): State<CapabilityState>,
+    Extension(session): Extension<Session>,
+    Path(request_id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let (outcome, pin) = state
+        .pending_store
+        .cancel_or_peek_grant_sync_pinned(&request_id, Some(&session.id.0));
+    match outcome {
+        CancelPendingOutcome::Cancelled => Ok(StatusCode::NO_CONTENT),
+        CancelPendingOutcome::RevokedGrant(token_id) => {
+            let _pin = pin;
+            state
+                .capability_manager
+                .revoke(token_id, "Capability request cancelled by requester")
+                .await
+                .map_err(|err| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to revoke concurrently granted token: {err}"),
+                    )
+                })?;
+            if let Some(pin) = _pin {
+                pin.finalize("Cancelled by requester");
+            }
+            Ok(StatusCode::NO_CONTENT)
+        }
+        CancelPendingOutcome::Forbidden => Err((
+            StatusCode::FORBIDDEN,
+            "Cannot cancel another session's request".to_string(),
+        )),
+        CancelPendingOutcome::AlreadyTerminal => Err((
+            StatusCode::CONFLICT,
+            "Capability request is no longer pending".to_string(),
+        )),
+        CancelPendingOutcome::NotFound => Err((
+            StatusCode::NOT_FOUND,
+            "Capability request not found".to_string(),
+        )),
     }
 }
 
@@ -320,52 +398,41 @@ pub async fn grant_request(
         .parse()
         .map_err(|e: String| (StatusCode::BAD_REQUEST, e))?;
 
-    // Get the pending request
-    let request = state
+    state
         .pending_store
-        .get_request(&input.request_id)
-        .await
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("Request not found: {}", input.request_id),
-            )
-        })?;
+        .archive_inactive_grants(&state.capability_manager)
+        .await;
 
-    if !request.is_pending() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("Request {} is not pending", input.request_id),
-        ));
-    }
-
-    // Policy evaluation (observational)
     let rationale = input.rationale.as_deref().unwrap_or("Shell auto-grant");
-    let _decision = state
-        .policy_evaluator
-        .evaluate(&request, PolicyOutcome::Grant, rationale);
-
-    // Create the capability token
     let constraints = match duration {
         GrantDuration::Once => TokenConstraints::new(0, false, None, Some(1)),
         GrantDuration::Session => TokenConstraints::default(),
     };
 
-    // Use session ID as capsule ID for now
-    let token = state.capability_manager.grant(
-        &request.session_id.to_string(),
-        request.resource.clone(),
-        request.action,
-        constraints,
-        None, // No expiry for now (session-scoped)
-    );
-
-    // Mark request as granted
-    state
+    // Atomically verify Pending, evaluate policy, mint token, and transition to Granted.
+    let (_, token) = state
         .pending_store
-        .grant_request(&input.request_id, token.clone(), duration)
+        .grant_request_with(&input.request_id, duration, |request| {
+            let _decision =
+                state
+                    .policy_evaluator
+                    .evaluate(request, PolicyOutcome::Grant, rationale);
+            state.capability_manager.grant(
+                &request.session_id.to_string(),
+                request.resource.clone(),
+                request.action,
+                constraints,
+                None, // No expiry for now (session-scoped)
+            )
+        })
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(|err| match err {
+            GrantRequestError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            GrantRequestError::NotPending(msg) | GrantRequestError::Expired(msg) => {
+                (StatusCode::BAD_REQUEST, msg)
+            }
+            GrantRequestError::CapacityExceeded(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
+        })?;
 
     Ok(Json(GrantRequestOutput {
         success: true,
@@ -444,27 +511,26 @@ pub async fn list_capabilities(
     State(state): State<CapabilityState>,
     Extension(session): Extension<Session>,
 ) -> Json<ListCapabilitiesOutput> {
+    state
+        .pending_store
+        .archive_inactive_grants(&state.capability_manager)
+        .await;
     // Get granted requests for this session
     let session_id = session.id.to_string();
     let granted_requests = state.pending_store.list_session_granted(&session_id).await;
 
-    let capabilities = granted_requests
-        .into_iter()
-        .filter_map(|r| {
-            if let elastos_runtime::capability::RequestStatus::Granted { duration, .. } = &r.status
-            {
-                Some(CapabilityOutput {
-                    request_id: r.id.to_string(),
-                    resource: r.resource.to_string(),
-                    action: r.action.to_string(),
-                    duration: duration.to_string(),
-                    granted_at: r.requested_at.unix_secs, // Use requested_at as proxy for granted_at
-                })
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mut capabilities = Vec::new();
+    for r in granted_requests {
+        if let elastos_runtime::capability::RequestStatus::Granted { duration, .. } = &r.status {
+            capabilities.push(CapabilityOutput {
+                request_id: r.id.to_string(),
+                resource: r.resource.to_string(),
+                action: r.action.to_string(),
+                duration: duration.to_string(),
+                granted_at: r.requested_at.unix_secs,
+            });
+        }
+    }
 
     Json(ListCapabilitiesOutput { capabilities })
 }
@@ -487,47 +553,37 @@ pub async fn revoke_capability(
     Extension(_session): Extension<Session>, // Shell check done by middleware
     Path(request_id): Path<String>,
 ) -> Result<Json<RevokeCapabilityOutput>, (StatusCode, String)> {
-    // Get the request to find the token
-    let request = state
-        .pending_store
-        .get_request(&request_id)
-        .await
-        .ok_or_else(|| {
-            (
+    let Some((token_id, pin)) = state.pending_store.begin_revoke_grant_pinned(&request_id) else {
+        if state.pending_store.get_request(&request_id).await.is_none() {
+            return Err((
                 StatusCode::NOT_FOUND,
                 format!("Capability request not found: {}", request_id),
+            ));
+        }
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Capability {} was not granted", request_id),
+        ));
+    };
+
+    state
+        .capability_manager
+        .revoke(token_id, "Revoked by user via API")
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Revocation could not be saved: {error}"),
             )
         })?;
 
-    // Check if it was granted
-    match &request.status {
-        elastos_runtime::capability::RequestStatus::Granted { token, .. } => {
-            // Revoke the token
-            state
-                .capability_manager
-                .revoke(*token.id(), "Revoked by user via API")
-                .await
-                .map_err(|error| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Revocation could not be saved: {error}"),
-                    )
-                })?;
+    pin.finalize("Revoked by user");
 
-            // Mark the request as revoked in the pending store
-            state.pending_store.revoke_request(&request_id).await;
-
-            Ok(Json(RevokeCapabilityOutput {
-                success: true,
-                revoked_request_id: request_id,
-                error: None,
-            }))
-        }
-        _ => Err((
-            StatusCode::BAD_REQUEST,
-            format!("Capability {} was not granted", request_id),
-        )),
-    }
+    Ok(Json(RevokeCapabilityOutput {
+        success: true,
+        revoked_request_id: request_id,
+        error: None,
+    }))
 }
 
 // === Revoke All Capabilities (Shell Only) ===
@@ -559,17 +615,24 @@ pub async fn revoke_all_capabilities(
     State(state): State<CapabilityState>,
     Extension(_session): Extension<Session>, // Shell check done by middleware
     Json(input): Json<RevokeAllInput>,
-) -> Json<RevokeAllOutput> {
-    let new_epoch = state.capability_manager.revoke_all(&input.reason);
+) -> Result<Json<RevokeAllOutput>, (StatusCode, String)> {
+    let reason = input.reason.clone();
+    let new_epoch = state
+        .pending_store
+        .revoke_all_with(|| state.capability_manager.try_revoke_all(&reason))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to durably advance revocation epoch: {}", e),
+            )
+        })?;
 
-    // Mark all granted requests as revoked
-    state.pending_store.revoke_all_granted().await;
-
-    Json(RevokeAllOutput {
+    Ok(Json(RevokeAllOutput {
         success: true,
         new_epoch,
         reason: input.reason,
-    })
+    }))
 }
 
 // === Session Info ===
@@ -1002,5 +1065,345 @@ mod tests {
             crate::provider_resource::WALLET_STATUS_RESOURCE
         );
         assert_eq!(pending[0].action, Action::Read);
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_old_zero_preserves_granted_and_revoke_succeeds() {
+        let state = test_state();
+        let caller = Session::new_capsule("capsule-live".to_string());
+        let shell = Session::new_capsule("shell".to_string());
+
+        let req = request_capability(
+            State(state.clone()),
+            Extension(caller.clone()),
+            Json(RequestCapabilityInput {
+                resource: "elastos://content/publish".to_string(),
+                action: "write".to_string(),
+                reason: "publish content".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let request_id = req.request_id.unwrap();
+
+        let granted = grant_request(
+            State(state.clone()),
+            Extension(shell.clone()),
+            Json(GrantRequestInput {
+                request_id: request_id.clone(),
+                duration: "session".to_string(),
+                rationale: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(granted.success);
+
+        assert_eq!(state.pending_store.cleanup_old(0).await, 0);
+
+        let revoked = revoke_capability(
+            State(state.clone()),
+            Extension(shell),
+            Path(request_id.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(revoked.success);
+        assert_eq!(revoked.revoked_request_id, request_id);
+
+        let status = request_status(State(state), Extension(caller), Path(request_id))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(status.status, "denied");
+    }
+
+    #[tokio::test]
+    async fn test_granted_request_status_past_pending_ttl_reports_granted() {
+        let audit_log = std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+        let store = std::sync::Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let metrics =
+            std::sync::Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new());
+        let capability_manager =
+            std::sync::Arc::new(CapabilityManager::new(store, audit_log.clone(), metrics));
+        let state = CapabilityState {
+            pending_store: std::sync::Arc::new(PendingRequestStore::with_timeout(
+                audit_log.clone(),
+                300,
+            )),
+            capability_manager,
+            policy_evaluator: std::sync::Arc::new(PolicyEvaluator::new(
+                Box::new(elastos_runtime::capability::evaluator::ShellPassthroughVerifier),
+                audit_log,
+            )),
+        };
+
+        let caller = Session::new_capsule("capsule-ttl".to_string());
+        let shell = Session::new_capsule("shell".to_string());
+        let pending = state
+            .pending_store
+            .create_request(
+                caller.id.clone(),
+                ResourceId::new("elastos://content/publish"),
+                Action::Write,
+            )
+            .await;
+        let request_id = pending.id.to_string();
+
+        let _ = grant_request(
+            State(state.clone()),
+            Extension(shell),
+            Json(GrantRequestInput {
+                request_id: request_id.clone(),
+                duration: "session".to_string(),
+                rationale: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Even past the 5m pending TTL, a granted request remains granted; simulate >5m
+        // by creating a 0s-TTL store where pending expires immediately after granting.
+        let expired_ttl_store = std::sync::Arc::new(PendingRequestStore::with_timeout(
+            state.capability_manager.audit_log().clone(),
+            1,
+        ));
+        let state_short = CapabilityState {
+            pending_store: expired_ttl_store,
+            capability_manager: state.capability_manager.clone(),
+            policy_evaluator: state.policy_evaluator.clone(),
+        };
+        let p2 = state_short
+            .pending_store
+            .create_request(
+                caller.id.clone(),
+                ResourceId::new("elastos://content/publish"),
+                Action::Read,
+            )
+            .await;
+        let id2 = p2.id.to_string();
+        let _ = grant_request(
+            State(state_short.clone()),
+            Extension(Session::new_capsule("shell".to_string())),
+            Json(GrantRequestInput {
+                request_id: id2.clone(),
+                duration: "session".to_string(),
+                rationale: None,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        let status = request_status(State(state_short), Extension(caller), Path(id2))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(status.status, "granted");
+        assert!(status.token.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_grant_request_does_not_mint_orphaned_token_when_not_pending() {
+        let state = test_state();
+        let caller = Session::new_capsule("capsule-orphan".to_string());
+        let shell = Session::new_capsule("shell".to_string());
+
+        let req = request_capability(
+            State(state.clone()),
+            Extension(caller),
+            Json(RequestCapabilityInput {
+                resource: "elastos://content/publish".to_string(),
+                action: "write".to_string(),
+                reason: "publish content".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let request_id = req.request_id.unwrap();
+
+        let _ = deny_request(
+            State(state.clone()),
+            Extension(shell.clone()),
+            Json(DenyRequestInput {
+                request_id: request_id.clone(),
+                reason: Some("denied".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let err = grant_request(
+            State(state.clone()),
+            Extension(shell),
+            Json(GrantRequestInput {
+                request_id,
+                duration: "session".to_string(),
+                rationale: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let events = state.capability_manager.audit_log().recent_events(50);
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                elastos_runtime::primitives::audit::AuditEvent::CapabilityGrant { .. }
+            )),
+            "failed grant on non-Pending request must not mint a token or log CapabilityGrant"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_request_atomically_revokes_race_grant_and_returns_conflict_on_terminal() {
+        let state = test_state();
+        let caller = Session::new_capsule("capsule-cancel".to_string());
+        let shell = Session::new_capsule("shell".to_string());
+
+        let req = request_capability(
+            State(state.clone()),
+            Extension(caller.clone()),
+            Json(RequestCapabilityInput {
+                resource: "elastos://content/publish".to_string(),
+                action: "write".to_string(),
+                reason: "publish content".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let request_id = req.request_id.unwrap();
+
+        let granted = grant_request(
+            State(state.clone()),
+            Extension(shell),
+            Json(GrantRequestInput {
+                request_id: request_id.clone(),
+                duration: "session".to_string(),
+                rationale: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let token_b64 = granted.token.unwrap();
+
+        // Cancelling after a grant race revokes the race-winning token and returns 204 NO_CONTENT.
+        let status = cancel_request(
+            State(state.clone()),
+            Extension(caller.clone()),
+            Path(request_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let token = elastos_runtime::capability::CapabilityToken::from_base64(&token_b64).unwrap();
+        assert!(
+            state
+                .capability_manager
+                .validate(
+                    &token,
+                    &caller.id.to_string(),
+                    Action::Write,
+                    &ResourceId::new("elastos://content/publish"),
+                    None,
+                )
+                .await
+                .is_err(),
+            "race-winning grant must be revoked by DELETE /api/capability/request/:id"
+        );
+
+        // Calling cancel_request again on an already-terminal entry returns 409 CONFLICT, not 204.
+        let conflict = cancel_request(State(state), Extension(caller), Path(request_id))
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn test_failed_revocation_persistence_does_not_archive_granted_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_dir = dir.path().join("cap");
+        let audit = Arc::new(elastos_runtime::primitives::AuditLog::new());
+        let metrics = Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new());
+        let store = Arc::new(
+            elastos_runtime::capability::CapabilityStore::with_persistence(&cap_dir)
+                .await
+                .unwrap(),
+        );
+        let mgr = Arc::new(CapabilityManager::new(store, Arc::clone(&audit), metrics));
+        let state = CapabilityState {
+            pending_store: Arc::new(PendingRequestStore::new(Arc::clone(&audit))),
+            capability_manager: Arc::clone(&mgr),
+            policy_evaluator: Arc::new(PolicyEvaluator::new(
+                Box::new(elastos_runtime::capability::evaluator::ShellPassthroughVerifier),
+                audit,
+            )),
+        };
+        let caller = Session::new_capsule("cap-persist-fail".to_string());
+        let shell = Session::new_capsule("shell".to_string());
+
+        let req = request_capability(
+            State(state.clone()),
+            Extension(caller.clone()),
+            Json(RequestCapabilityInput {
+                resource: "elastos://content/publish".to_string(),
+                action: "write".to_string(),
+                reason: "persist retry test".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let req_id = req.request_id.unwrap();
+        let _ = grant_request(
+            State(state.clone()),
+            Extension(shell.clone()),
+            Json(GrantRequestInput {
+                request_id: req_id.clone(),
+                duration: "session".to_string(),
+                rationale: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Simulate revoked_tokens persistence failure (target path is a directory).
+        let revoked_dir = cap_dir.join("revoked_tokens");
+        std::fs::create_dir(&revoked_dir).unwrap();
+        let err = revoke_capability(
+            State(state.clone()),
+            Extension(shell.clone()),
+            Path(req_id.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Failed revocation persistence MUST keep the entry in `state.granted` AND visible
+        // in `list_capabilities` so callers/users can retry `DELETE /api/capability/:id`.
+        let list = list_capabilities(State(state.clone()), Extension(caller)).await;
+        assert_eq!(list.0.capabilities.len(), 1);
+        assert_eq!(list.0.capabilities[0].request_id, req_id);
+        assert!(state
+            .pending_store
+            .get_request(&req_id)
+            .await
+            .unwrap()
+            .is_granted());
+
+        // Fix disk path and retry DELETE /api/capability/:id -> succeeds cleanly!
+        std::fs::remove_dir(&revoked_dir).unwrap();
+        let ok = revoke_capability(State(state), Extension(shell), Path(req_id))
+            .await
+            .unwrap();
+        assert!(ok.0.success);
     }
 }

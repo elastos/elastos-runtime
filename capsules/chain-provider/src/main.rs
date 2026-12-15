@@ -23,9 +23,11 @@ mod abi;
 mod backends;
 mod config;
 mod lifecycle;
+mod protected_content_tx;
 mod protocol;
 mod rpc;
 mod validation;
+use protected_content_tx::{reverted_mint_receipt_answer, rpc_source_host, RevertedMintReceipt};
 
 #[cfg(test)]
 mod tests;
@@ -105,6 +107,7 @@ impl ProtectedContentAccessMethod {
 /// encoding and the price check need.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedPayToken {
+    symbol: String,
     address: String,
     decimals: u8,
 }
@@ -119,6 +122,7 @@ fn protected_content_pay_token_choices(
 ) -> Vec<ResolvedPayToken> {
     if mint.pay_tokens.is_empty() {
         return vec![ResolvedPayToken {
+            symbol: PROTECTED_CONTENT_NATIVE_PAY_TOKEN_SYMBOL.to_string(),
             address: normalize_evm_address(&mint.pay_token),
             decimals: PROTECTED_CONTENT_NATIVE_PAY_TOKEN_DECIMALS,
         }];
@@ -126,21 +130,10 @@ fn protected_content_pay_token_choices(
     mint.pay_tokens
         .iter()
         .map(|token| ResolvedPayToken {
+            symbol: token.symbol.clone(),
             address: normalize_evm_address(&token.address),
             decimals: token.decimals,
         })
-        .collect()
-}
-
-/// What each offered pay token is called, in the same order as the choices.
-/// Display only -- the address is what is encoded and what is checked.
-fn protected_content_pay_token_symbols(mint: &ProtectedContentCreatorMintMethod) -> Vec<String> {
-    if mint.pay_tokens.is_empty() {
-        return vec![PROTECTED_CONTENT_NATIVE_PAY_TOKEN_SYMBOL.to_string()];
-    }
-    mint.pay_tokens
-        .iter()
-        .map(|token| token.symbol.clone())
         .collect()
 }
 
@@ -155,6 +148,12 @@ fn resolve_protected_content_pay_token(
 ) -> Result<ResolvedPayToken, String> {
     let choices = protected_content_pay_token_choices(mint);
     let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        if choices.len() > 1 {
+            return Err(
+                "pay_token must be explicitly specified when multiple pay tokens are offered"
+                    .to_string(),
+            );
+        }
         return choices
             .first()
             .cloned()
@@ -464,6 +463,26 @@ impl ChainProvider {
             Request::Logs { network, filter } => self.logs(&network, filter),
             Request::Transaction { network, hash } => self.transaction(&network, &hash),
             Request::Receipt { network, hash } => self.receipt(&network, &hash),
+            Request::ObserveProtectedContentTransaction { network, hash } => {
+                self.observe_protected_content_transaction(&network, &hash)
+            }
+            Request::VerifyProtectedContentFeeReplacement {
+                network,
+                original,
+                expected_intent,
+                replacement_hash,
+            } => self.verify_protected_content_fee_replacement(
+                &network,
+                original.as_deref(),
+                expected_intent.as_deref(),
+                &replacement_hash,
+            ),
+            Request::CheckProtectedContentNonceSpent {
+                network,
+                from,
+                nonce,
+                hash,
+            } => self.check_protected_content_nonce_spent(&network, &from, &nonce, &hash),
             Request::ProtectedContentRightsEvidence {
                 signed_runtime_release_operation,
             } => self.protected_content_rights_evidence(&signed_runtime_release_operation),
@@ -1674,9 +1693,8 @@ impl ChainProvider {
             // price in.
             "pay_tokens": protected_content_pay_token_choices(mint)
                 .into_iter()
-                .zip(protected_content_pay_token_symbols(mint))
-                .map(|(token, symbol)| json!({
-                    "symbol": symbol,
+                .map(|token| json!({
+                    "symbol": token.symbol,
                     "address": token.address,
                     "decimals": token.decimals,
                 }))
@@ -3242,9 +3260,12 @@ impl ChainProvider {
         if let Some(response) = first_error {
             return Err(response);
         }
-        if let Some(response) =
-            reverted_mint_receipt_answer(&reverted, !successful.is_empty(), any_pending)
-        {
+        if let Some(response) = reverted_mint_receipt_answer(
+            &reverted,
+            !successful.is_empty(),
+            any_pending,
+            first_disagreement.is_some(),
+        ) {
             return Err(response);
         }
         // A deep block that one source's canonical chain does not carry is that
@@ -3519,10 +3540,45 @@ impl ChainProvider {
                     &receipt_block_hash,
                 )
                 .unwrap_or(MintRevertKind::Other);
+            // Finalized ordinary reverts unlock a fresh creator attempt even when
+            // non-archive RPC nodes cannot replay historical eth_call state.
+            let finalized = if kind == MintRevertKind::Other {
+                self.evm_rpc(
+                    &source_network,
+                    "eth_getBlockByNumber",
+                    json!(["finalized", false]),
+                )
+                .ok()
+                .and_then(|value| evm_finalized_block(&value).ok())
+                .map(|block| {
+                    if block.finalized_block_number == receipt_block_number {
+                        return block.finalized_block_hash == receipt_block_hash;
+                    }
+                    block.finalized_block_number > receipt_block_number
+                        && self
+                            .evm_rpc(
+                                &source_network,
+                                "eth_getBlockByNumber",
+                                json!([format!("0x{receipt_block_number:x}"), false]),
+                            )
+                            .is_ok_and(|block| {
+                                check_mint_receipt_canonical_block(
+                                    &block,
+                                    receipt_block_number,
+                                    &receipt_block_hash,
+                                    hash,
+                                )
+                                .is_ok()
+                            })
+                })
+            } else {
+                None
+            };
             return Ok(MintReceiptSourceReading::Reverted(RevertedMintReceipt {
                 block_number: receipt_block_number,
                 block_hash: receipt_block_hash,
                 kind,
+                finalized,
             }));
         }
         let logs = match receipt.get("logs").and_then(Value::as_array) {
@@ -5483,71 +5539,6 @@ enum MintReceiptSourceReading {
     DisagreesWithCanonical(Response),
 }
 
-/// One source's deep, canonical reading of a reverted mint receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RevertedMintReceipt {
-    block_number: u64,
-    block_hash: Digest32,
-    kind: MintRevertKind,
-}
-
-/// What the sources' reverted readings decide, or `None` while the answer is
-/// still pending.
-///
-/// A revert never outweighs a source that saw the mint succeed: while any
-/// source is still pending the answer waits, and once none is left the sources
-/// conflict. A duplicate-mint answer makes the Runtime stop this attempt, so
-/// it needs two sources that agree on the reverted block and its
-/// classification. One duplicate reading alone waits for a second source and,
-/// with none left, stays the plain failure it was before the replay. Any
-/// other revert is the plain failure, as a reverted receipt always was.
-fn reverted_mint_receipt_answer(
-    reverted: &[RevertedMintReceipt],
-    any_successful: bool,
-    any_pending: bool,
-) -> Option<Response> {
-    let conflicting = |message: &str| {
-        Response::error(
-            "conflicting_protected_content_mint_receipt_observations",
-            message,
-        )
-    };
-    let failed = || {
-        Response::error(
-            "protected_content_mint_receipt_failed",
-            "protected-content mint transaction failed",
-        )
-    };
-    let first = reverted.first()?;
-    if any_successful {
-        return (!any_pending).then(|| {
-            conflicting(
-                "protected-content mint receipt sources disagree on whether the mint reverted",
-            )
-        });
-    }
-    if reverted.iter().any(|revert| {
-        revert.block_number != first.block_number || revert.block_hash != first.block_hash
-    }) {
-        return Some(conflicting(
-            "protected-content mint receipt sources disagree on the block of the reverted mint",
-        ));
-    }
-    if reverted
-        .iter()
-        .any(|revert| revert.kind != MintRevertKind::AlreadyBound)
-    {
-        return Some(failed());
-    }
-    if reverted.len() >= 2 {
-        return Some(Response::error(
-            PROTECTED_CONTENT_MINT_RECEIPT_ALREADY_BOUND_CODE,
-            "protected-content mint transaction reverted: its content id is already bound",
-        ));
-    }
-    (!any_pending).then(failed)
-}
-
 /// Whether an `eth_getTransactionByHash` answer is the attempted transaction
 /// in the receipt's own block: the same hash, the creator as signer, and the
 /// same block number and hash.
@@ -6166,13 +6157,4 @@ fn main() {
     }
 
     eprintln!("chain-provider exiting");
-}
-
-/// The host of a configured RPC URL, for logs: never the path or query,
-/// which may carry an API key.
-fn rpc_source_host(rpc_url: &str) -> String {
-    reqwest::Url::parse(rpc_url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_else(|| "unparseable".to_string())
 }

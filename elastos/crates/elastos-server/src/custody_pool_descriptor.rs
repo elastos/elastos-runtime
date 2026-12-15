@@ -206,6 +206,9 @@ pub(crate) struct RolloverActivatedV1 {
     pub(crate) provisioning_epoch_base64: String,
 }
 
+mod rollover;
+pub use rollover::finish_in_progress_rollover;
+
 /// Activate a staged successor only after every successor member's stored
 /// approval and fresh readiness proof verifies against coordinator facts.
 /// The candidate descriptor is stored before the composition switch, so an
@@ -217,96 +220,7 @@ pub(crate) fn activate_owner_rollover(
     inputs: &[RolloverMemberEvidenceInputV1],
     now: u64,
 ) -> anyhow::Result<RolloverActivatedV1> {
-    use crate::custody_pool_setup::CustodyRefusal;
-
-    let refusal = || CustodyRefusal::new("invalid_rollover_evidence");
-    let _guard = lock()?;
-    let Some(SignedPoolDescriptorAnyV1::V3(previous)) = load_owner_descriptor(data_dir)? else {
-        return Err(CustodyRefusal::new("no_pool").into());
-    };
-    let path = protected_content_root(data_dir).join(STAGED_ROLLOVER_FILE);
-    let record = StagedRolloverV1::load(&path)?.ok_or_else(refusal)?;
-    if record.operation_id != operation_id {
-        return Err(refusal().into());
-    }
-    let (proposal, candidate, composition_digest) = record.verify(&previous, now)?;
-    let provisioning_epoch = proposal
-        .verify(&previous, &candidate, composition_digest, now)?
-        .provisioning_epoch;
-
-    let mut peer_dids = Vec::with_capacity(inputs.len());
-    let mut consents = Vec::with_capacity(inputs.len());
-    let mut readiness = Vec::with_capacity(inputs.len());
-    let mut expected_values = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let consent: SignedPoolRolloverConsentV1 = decode_canonical_contract_base64(
-            &input.consent_base64,
-            MAX_ROLLOVER_CONSENT_BYTES,
-            "rollover activation consent",
-        )
-        .map_err(|_| refusal())?;
-        let consent_key = hex::encode(consent.statement().node.as_bytes());
-        if record.consents.get(&consent_key) != Some(&input.consent_base64) {
-            return Err(refusal().into());
-        }
-        let reply: SignedPoolRolloverReadinessV1 = decode_canonical_contract_base64(
-            &input.readiness_base64,
-            MAX_ROLLOVER_READINESS_BYTES,
-            "rollover activation readiness",
-        )
-        .map_err(|_| refusal())?;
-        peer_dids.push(input.authenticated_peer_did.clone());
-        consents.push(consent);
-        readiness.push(reply);
-        expected_values.push((
-            Digest32::new(parse_fixed_hex::<32>(&input.staged_state_digest_hex)?),
-            Digest32::new(parse_fixed_hex::<32>(&input.provider_binary_digest_hex)?),
-            parse_fixed_hex::<16>(&input.generation_hex)?,
-            parse_fixed_hex::<16>(&input.challenge_hex)?,
-            input.challenge_issued_at,
-            input.challenge_expires_at,
-        ));
-    }
-    let evidence = inputs
-        .iter()
-        .enumerate()
-        .map(|(index, _)| PoolRolloverMemberEvidenceV1 {
-            expected: ExpectedPoolRolloverReadinessV1 {
-                authenticated_peer_did: &peer_dids[index],
-                staged_state_digest: expected_values[index].0,
-                provider_binary_digest: expected_values[index].1,
-                generation: expected_values[index].2,
-                challenge: expected_values[index].3,
-                challenge_issued_at: expected_values[index].4,
-                challenge_expires_at: expected_values[index].5,
-            },
-            consent: consents[index].clone(),
-            readiness: readiness[index].clone(),
-        })
-        .collect::<Vec<_>>();
-    proposal
-        .verify_member_evidence(&previous, &candidate, composition_digest, &evidence, now)
-        .map_err(|error| {
-            CustodyRefusal::with_detail("invalid_rollover_evidence", format!("{error:?}"))
-        })?;
-
-    let composition = base64::engine::general_purpose::STANDARD
-        .decode(&record.composition_base64)
-        .map_err(|_| refusal())?;
-    parse_owner_composition(&composition, now)?;
-    store_owner_descriptor(data_dir, &candidate)?;
-    write_owner_only_bytes(
-        &runtime_custody_composition_config_path(data_dir),
-        &composition,
-    )?;
-    std::fs::remove_file(&path)?;
-    Ok(RolloverActivatedV1 {
-        schema: "elastos.custody.pool-rollover-activated/v1",
-        operation_id_hex: hex::encode(operation_id),
-        descriptor_sequence: candidate.statement().sequence(),
-        provisioning_epoch_base64: base64::engine::general_purpose::STANDARD
-            .encode(provisioning_epoch.canonical_bytes()?),
-    })
+    rollover::activate_owner_rollover_impl(data_dir, operation_id, inputs, now)
 }
 
 fn parse_fixed_hex<const N: usize>(value: &str) -> anyhow::Result<[u8; N]> {
@@ -335,6 +249,7 @@ pub(crate) fn record_rollover_consent(
         "rollover consent",
     )
     .map_err(|_| refusal())?;
+    rollover::finish_in_progress_rollover(data_dir, now)?;
     let _guard = lock()?;
     let Some(SignedPoolDescriptorAnyV1::V3(previous)) = load_owner_descriptor(data_dir)? else {
         return Err(CustodyRefusal::new("no_pool").into());
@@ -393,94 +308,13 @@ pub(crate) fn stage_owner_rollover(
     now: u64,
     build_composition: impl FnOnce() -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<RolloverPreparedV1> {
-    let _guard = lock()?;
-    let active = installed_composition(data_dir, now)?
-        .ok_or_else(|| crate::custody_pool_setup::CustodyRefusal::new("no_pool"))?;
-    let previous = match load_owner_descriptor(data_dir)? {
-        Some(SignedPoolDescriptorAnyV1::V3(previous)) => previous,
-        stored => owner_descriptor_for_composition(data_dir, &active, stored, now)?,
-    };
-    anyhow::ensure!(
-        previous.statement().epochs().contains(&active.bundle),
-        "the active custody composition is missing from the current descriptor"
-    );
-    let path = protected_content_root(data_dir).join(STAGED_ROLLOVER_FILE);
-    if let Some(kept) = StagedRolloverV1::load(&path)? {
-        if kept.operation_id == operation_id {
-            anyhow::ensure!(
-                kept.input_digest == input_digest,
-                "custody rollover operation has different inputs"
-            );
-            kept.verify(&previous, now)?;
-            return Ok(kept.prepared);
-        }
-        anyhow::ensure!(
-            kept.prepared.expires_at <= now,
-            "a custody rollover candidate is already staged"
-        );
-    }
-
-    let bytes = build_composition()?;
-    anyhow::ensure!(
-        bytes.len() <= MAX_CUSTODY_COMPOSITION_FILE_BYTES,
-        "staged custody composition exceeds its limit"
-    );
-    let composition = parse_owner_composition(&bytes, now)?;
-    if previous.statement().epochs().contains(&composition.bundle) {
-        return Err(duplicate_epoch_refusal().into());
-    }
-    let stored = SignedPoolDescriptorAnyV1::from(previous.clone());
-    let candidate = build_descriptor(
+    rollover::stage_owner_rollover_impl(
         data_dir,
-        &composition,
-        Some(&stored),
-        *stored.serve_policy(),
-        stored.mint_policy().clone(),
-        now,
-    )?;
-    let expires_at = now
-        .saturating_add(86_400)
-        .min(previous.statement().expires_at())
-        .min(candidate.statement().expires_at());
-    let statement = PoolRolloverProposalV1 {
-        pool: *previous.statement().pool(),
-        predecessor_sequence: previous.statement().sequence(),
-        predecessor_digest: previous.canonical_hash()?,
-        candidate_descriptor_digest: candidate.canonical_hash()?,
-        candidate_composition_digest: Digest32::new(Sha256::digest(&bytes).into()),
-        provisioning_epoch: composition.bundle.epoch_identity()?,
-        operation_id,
-        issued_at: now,
-        expires_at,
-    };
-    let signature = policy_authority_signature(
-        &crate::custody_pool_setup::policy_authority_key_path(data_dir),
-        &statement.canonical_bytes()?,
-    )?;
-    let digest = statement.candidate_composition_digest;
-    let proposal = SignedPoolRolloverProposalV1::new(
-        statement,
-        signature
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid custody rollover signature size"))?,
-    )?;
-    proposal.verify(&previous, &candidate, digest, now)?;
-    let base64 = base64::engine::general_purpose::STANDARD;
-    let prepared = RolloverPreparedV1 {
-        proposal_base64: base64.encode(proposal.canonical_bytes()?),
-        descriptor_base64: base64.encode(candidate.canonical_bytes()?),
-        expires_at,
-    };
-    StagedRolloverV1 {
-        schema: STAGED_ROLLOVER_SCHEMA_V1.into(),
         operation_id,
         input_digest,
-        prepared: prepared.clone(),
-        composition_base64: base64.encode(bytes),
-        consents: BTreeMap::new(),
-    }
-    .write(&path)?;
-    Ok(prepared)
+        now,
+        build_composition,
+    )
 }
 
 fn owner_descriptor_path(data_dir: &Path) -> PathBuf {

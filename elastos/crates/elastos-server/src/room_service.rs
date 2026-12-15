@@ -17,6 +17,8 @@ use url::Url;
 
 use crate::host_lock::FileLock;
 
+mod lifecycle;
+
 const STATE_SCHEMA: &str = "elastos.room.state.v1";
 const ROOM_SLUG: &str = "chat-room";
 const ROOM_ROOT_URI: &str = "localhost://Local/Shared/AppCapsules/chat-room";
@@ -723,6 +725,8 @@ struct RoomKeyEpochRecord {
     created_at: u64,
     created_by: String,
     reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transition: Option<lifecycle::RoomMembershipTransition>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -788,6 +792,8 @@ struct SessionRecord {
     device_label: String,
     #[serde(default)]
     member_did: Option<String>,
+    #[serde(skip)]
+    host_member_did: Option<String>,
     #[serde(default = "default_room_access_capabilities")]
     capabilities: Vec<String>,
     approved_at: u64,
@@ -1202,15 +1208,30 @@ fn accept_room_invite_in_state(
     let now = now_ts();
     let role = state.invites[invite_index].role.clone();
     let invited_by = state.invites[invite_index].invited_by.clone();
+    if matches!(
+        lifecycle::member_status_in_state(state, &invited_by),
+        Some(lifecycle::MemberStatus::Removed)
+    ) {
+        state.invites[invite_index].status = InviteStatus::Revoked;
+        state.invites[invite_index].acted_at = Some(now);
+        anyhow::bail!("invite issuer is no longer an active member");
+    }
     state.invites[invite_index].status = InviteStatus::Accepted;
     state.invites[invite_index].acted_at = Some(now);
     state.invites[invite_index].acted_by = Some(actor_did.to_string());
-    let member = ensure_active_member(state, actor_did, role, &invited_by, now).clone();
-    rotate_key_epoch_record(
+    let member = ensure_active_member(state, actor_did, role.clone(), &invited_by, now).clone();
+    let invite_id = state.invites[invite_index].invite_id.clone();
+    lifecycle::rotate_key_epoch_with_transition(
         state,
         actor_did,
-        format!("membership changed: {} accepted room invite", actor_did),
+        lifecycle::invite_acceptance_epoch_reason(actor_did, &invite_id),
         now,
+        Some(lifecycle::RoomMembershipTransition::InviteAccepted {
+            member_did: actor_did.to_string(),
+            invite_id,
+            role: Some(role),
+            accepted_at: now,
+        }),
     );
     Ok(room_member_view_from_record(&member))
 }
@@ -1639,6 +1660,10 @@ fn import_room_invite_into_state(
         state.control.created_at = payload.created_at;
     }
     state.control.updated_at = now_ts();
+    anyhow::ensure!(
+        payload.current_key_epoch <= u32::MAX as u64,
+        "invite key epoch exceeds supported range"
+    );
     if state.control.current_key_epoch < payload.current_key_epoch {
         state.control.current_key_epoch = payload.current_key_epoch;
     }
@@ -1767,9 +1792,6 @@ pub fn import_room_acceptance_envelope(
         if state.control.title.trim().is_empty() {
             state.control.title = payload.room_title.clone();
         }
-        if state.control.current_key_epoch < payload.current_key_epoch {
-            state.control.current_key_epoch = payload.current_key_epoch;
-        }
         let invite_index = state
             .invites
             .iter()
@@ -1816,16 +1838,29 @@ pub fn import_room_acceptance_envelope(
                         Some(acceptance_envelope_sha256.clone());
                 }
             }
-            let existing = active_member_record_mut(state, &member_did)
-                .ok_or_else(|| anyhow::anyhow!("accepted invite has no active member"))?;
-            existing.profile_card = Some(room_profile_card_from_verified(&member_profile));
-            return Ok(room_member_view_from_record(existing));
+            return Ok(Ok(lifecycle::heal_accepted_invite_replay(
+                state,
+                invite_index,
+                &member_did,
+                payload.accepted_at,
+                &member_profile,
+            )?));
         }
         if active_member_record(state, &member_did).is_some() {
             anyhow::bail!("acceptance conflicts with an already-active member");
         }
         if invite_status != InviteStatus::Pending {
             anyhow::bail!("invite is not pending for acceptance envelope");
+        }
+        if matches!(
+            lifecycle::member_status_in_state(state, &payload.invited_by_profile_did),
+            Some(lifecycle::MemberStatus::Removed)
+        ) {
+            state.invites[invite_index].status = InviteStatus::Revoked;
+            state.invites[invite_index].acted_at = Some(now_ts());
+            return Ok(Err(anyhow::anyhow!(
+                "invite issuer is no longer an active member"
+            )));
         }
 
         state.invites[invite_index].status = InviteStatus::Accepted;
@@ -1841,14 +1876,20 @@ pub fn import_room_acceptance_envelope(
             Some(room_profile_card_from_verified(&member_profile)),
         )
         .clone();
-        rotate_key_epoch_record(
+        lifecycle::rotate_key_epoch_with_transition(
             state,
             &member_did,
-            format!("membership changed: {} accepted room invite", member_did),
+            lifecycle::invite_acceptance_epoch_reason(&member_did, &payload.invite_id),
             payload.accepted_at,
+            Some(lifecycle::RoomMembershipTransition::InviteAccepted {
+                member_did: member_did.clone(),
+                invite_id: payload.invite_id,
+                role: Some(payload.role),
+                accepted_at: payload.accepted_at,
+            }),
         );
-        Ok(room_member_view_from_record(&member))
-    })
+        Ok(Ok(room_member_view_from_record(&member)))
+    })?
 }
 
 pub fn revoke_room_invite(
@@ -1893,9 +1934,19 @@ pub fn remove_room_member(
     let member_did = normalize_member_did(&input.member_did)?;
     with_locked_state(data_dir, |_, state| {
         let actor_role = require_active_member_role(state, &actor_did)?;
+        let now = now_ts();
         let member = match active_member_record_mut(state, &member_did) {
             Some(member) => member,
-            None => return Ok(None),
+            None => {
+                lifecycle::heal_removed_member_retry(
+                    state,
+                    &actor_did,
+                    &actor_role,
+                    &member_did,
+                    now,
+                )?;
+                return Ok(None);
+            }
         };
         if member.role == RoomRole::Owner {
             anyhow::bail!("owner cannot be removed");
@@ -1908,14 +1959,20 @@ pub fn remove_room_member(
             );
         }
         member.active = false;
-        member.removed_at = Some(now_ts());
+        member.removed_at = Some(now);
         member.removed_by = Some(actor_did.clone());
         let out = room_member_view_from_record(member);
-        rotate_key_epoch_record(
+        lifecycle::cascade_revoke_member(state, &actor_did, &member_did, now);
+        lifecycle::rotate_key_epoch_with_transition(
             state,
             &actor_did,
             format!("membership changed: {} removed from room", member_did),
-            now_ts(),
+            now,
+            Some(lifecycle::RoomMembershipTransition::MemberRemoved {
+                member_did: member_did.clone(),
+                actor_did: actor_did.clone(),
+                removed_at: now,
+            }),
         );
         Ok(Some(out))
     })
@@ -1942,7 +1999,7 @@ pub fn rotate_room_key_epoch(
 }
 
 pub fn reset_room(data_dir: &Path) -> anyhow::Result<RoomResetOutput> {
-    with_locked_state(data_dir, |paths, state| {
+    lifecycle::with_locked_state_impl(data_dir, true, |paths, state| {
         let cleared_requests = state.pending_requests.len();
         let cleared_sessions = state.sessions.len();
         let cleared_objects = state
@@ -1967,9 +2024,6 @@ pub fn reset_room(data_dir: &Path) -> anyhow::Result<RoomResetOutput> {
             .map(|seq| state.next_seq.max(seq.saturating_add(1)))
             .unwrap_or(1);
         state.control.updated_at = now_ts();
-
-        remove_dir_all_if_exists(&paths.attachments_dir)?;
-        remove_dir_all_if_exists(&paths.uploads_dir)?;
 
         Ok(RoomResetOutput {
             room_slug: state.room_slug.clone(),
@@ -2354,8 +2408,7 @@ fn start_local_runtime_session_for_actor(
                             .is_some_and(|(saved, current)| saved.same_grant(current))
                 }
                 None => {
-                    session.member_did.as_deref() == Some(member_did.as_str())
-                        || (session.member_did.is_none() && session.device_label == device_label)
+                    lifecycle::is_reusable_local_session(state, session, &member_did, &device_label)
                 }
             })
             .max_by_key(|session| {
@@ -2368,6 +2421,14 @@ fn start_local_runtime_session_for_actor(
             .map(|session| session.token.clone());
 
         if let Some(token) = canonical_local_token {
+            let reusable_tokens: std::collections::HashSet<String> = state
+                .sessions
+                .iter()
+                .filter(|session| {
+                    lifecycle::is_reusable_local_session(state, session, &member_did, &device_label)
+                })
+                .map(|session| session.token.clone())
+                .collect();
             state.sessions.retain(|session| match actor_id.as_deref() {
                 Some(actor_id) => {
                     session.actor_id != actor_id
@@ -2378,11 +2439,7 @@ fn start_local_runtime_session_for_actor(
                             .is_some_and(|(saved, current)| saved.same_grant(current))
                         || session.token == token
                 }
-                None => {
-                    !(session.member_did.as_deref() == Some(member_did.as_str())
-                        || (session.member_did.is_none() && session.device_label == device_label))
-                        || session.token == token
-                }
+                None => !reusable_tokens.contains(&session.token) || session.token == token,
             });
             let existing = state
                 .sessions
@@ -2524,7 +2581,8 @@ fn approve_request_at_index(
         request.denial_reason = None;
         (request_id, display_name, device_label, capabilities)
     };
-    let session = create_session_record(&display_name, &device_label, None, capabilities, now);
+    let mut session = create_session_record(&display_name, &device_label, None, capabilities, now);
+    session.host_member_did = host_member_did;
     let expires_at = session.expires_at;
     {
         let request = &mut state.pending_requests[request_index];
@@ -2579,6 +2637,7 @@ fn create_session_record_with_actor(
         display_name: display_name.to_string(),
         device_label: device_label.to_string(),
         member_did,
+        host_member_did: None,
         capabilities,
         approved_at: now,
         expires_at: now + SESSION_TTL_SECS,
@@ -2646,7 +2705,7 @@ fn deny_request_at_index(
 }
 
 pub fn revoke_all_sessions(data_dir: &Path) -> anyhow::Result<Option<RevokeOutcome>> {
-    with_locked_state(data_dir, |paths, state| {
+    with_locked_state(data_dir, |_, state| {
         if state.sessions.is_empty() {
             return Ok(None);
         }
@@ -2659,7 +2718,7 @@ pub fn revoke_all_sessions(data_dir: &Path) -> anyhow::Result<Option<RevokeOutco
             .collect::<Vec<_>>();
         let mut removed_member_presence = BTreeSet::new();
         invalidate_approved_requests(state, &revoked_tokens);
-        remove_uploads_for_tokens(paths, state, &revoked_tokens);
+        remove_uploads_for_tokens(state, &revoked_tokens);
         let revoked_participants = revoked_sessions
             .into_iter()
             .map(|session| {
@@ -2718,7 +2777,7 @@ pub fn revoke_session(
     data_dir: &Path,
     token: &str,
 ) -> anyhow::Result<Option<RevokeSessionOutcome>> {
-    with_locked_state(data_dir, |paths, state| {
+    with_locked_state(data_dir, |_, state| {
         let Some(session_index) = state
             .sessions
             .iter()
@@ -2730,7 +2789,7 @@ pub fn revoke_session(
         let now = now_ts();
         let session = state.sessions.remove(session_index);
         invalidate_approved_requests(state, std::slice::from_ref(&session.token));
-        remove_uploads_for_tokens(paths, state, std::slice::from_ref(&session.token));
+        remove_uploads_for_tokens(state, std::slice::from_ref(&session.token));
         match session.member_did.as_deref() {
             Some(member_did)
                 if !state
@@ -2769,7 +2828,7 @@ pub fn revoke_guest_session_by_id(
     session_id: &str,
 ) -> anyhow::Result<Option<RevokeSessionOutcome>> {
     let session_id = normalize_session_id(session_id)?;
-    with_locked_state(data_dir, |paths, state| {
+    with_locked_state(data_dir, |_, state| {
         let Some(session_index) = state
             .sessions
             .iter()
@@ -2784,7 +2843,7 @@ pub fn revoke_guest_session_by_id(
         let now = now_ts();
         let session = state.sessions.remove(session_index);
         invalidate_approved_requests(state, std::slice::from_ref(&session.token));
-        remove_uploads_for_tokens(paths, state, std::slice::from_ref(&session.token));
+        remove_uploads_for_tokens(state, std::slice::from_ref(&session.token));
         push_system_object(
             state,
             session.display_name.clone(),
@@ -2847,7 +2906,7 @@ pub fn leave_session_with_transport(
             .ok_or_else(|| anyhow::anyhow!("invalid or expired session"))?;
         let session = state.sessions.remove(session_index);
         invalidate_approved_requests(state, std::slice::from_ref(&session.token));
-        remove_uploads_for_tokens(paths, state, std::slice::from_ref(&session.token));
+        remove_uploads_for_tokens(state, std::slice::from_ref(&session.token));
         let sender_member_did = session.member_did.clone();
         let object = match session.member_did.as_deref() {
             Some(member_did)
@@ -3027,7 +3086,7 @@ pub(crate) fn project_collaboration_text(
     let object = with_locked_state(data_dir, |_, state| {
         let current_session = match local_session_token {
             Some(token) => {
-                let session = validate_session(data_dir, state, token)?;
+                let session = validate_session_for_collaboration(data_dir, state, token)?;
                 if session.member_did.as_deref() != Some(sender_member_did.as_str()) {
                     anyhow::bail!(
                         "room session does not match the collaboration sender Profile DID"
@@ -3341,7 +3400,7 @@ pub(crate) fn collaboration_room_poll_with_delivery(
     let result = (|| {
         let mut state = load_state(&paths)?;
         let _ = expire_state_in_place(&mut state);
-        let session = validate_session_for_read(data_dir, &state, token)?;
+        let session = validate_session_for_collaboration_read(data_dir, &state, token)?;
         if session.member_did.as_deref() != Some(reader.as_str()) {
             anyhow::bail!("Chat delivery reader does not match the room Profile");
         }
@@ -3409,7 +3468,7 @@ fn collaboration_poll_from_state(
     scope: &CollaborationObjectScope,
     since: u64,
 ) -> anyhow::Result<RoomPollView> {
-    let session = validate_session_for_read(data_dir, state, token)?;
+    let session = validate_session_for_collaboration_read(data_dir, state, token)?;
     let current_session = current_session_identity(session);
     let participants = participant_views_from_state(state, Some(&current_session), Some(scope));
     let scoped = state.objects.iter().filter(|item| {
@@ -3683,13 +3742,7 @@ pub fn append_attachment_upload_chunk(
         }
 
         let staging_path = upload_staging_path(paths, upload_id);
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&staging_path)
-            .with_context(|| format!("failed to open staged upload {}", upload_id))?;
-        use std::io::Write as _;
-        file.write_all(bytes)?;
+        lifecycle::write_staged_upload_chunk(&staging_path, upload_id, offset, next_size, bytes)?;
         upload.received_bytes = next_size;
         upload.expires_at = now_ts() + UPLOAD_TTL_SECS;
 
@@ -3733,8 +3786,11 @@ pub fn finish_attachment_upload(
         }
 
         let staged_path = upload_staging_path(paths, &upload.upload_id);
-        let bytes = fs::read(&staged_path)
-            .with_context(|| format!("failed to read staged upload {}", upload.upload_id))?;
+        let bytes = lifecycle::read_validated_staged_upload(
+            &staged_path,
+            &upload.upload_id,
+            upload.size_bytes,
+        )?;
         let object = append_attachment_record(
             paths,
             state,
@@ -3804,41 +3860,32 @@ fn validate_session<'a>(
     state: &'a mut RoomState,
     token: &str,
 ) -> anyhow::Result<&'a mut SessionRecord> {
-    let session = state
-        .sessions
-        .iter_mut()
-        .find(|item| item.token == token)
-        .ok_or_else(|| anyhow::anyhow!("invalid or expired session"))?;
-    validate_session_authority(data_dir, session)?;
-    if !session
-        .capabilities
-        .iter()
-        .any(|capability| capability == ROOM_ACCESS_CAPABILITY)
-    {
-        anyhow::bail!("session is not approved for room access");
-    }
-    Ok(session)
+    lifecycle::validate_session_with_policy(data_dir, state, token, false)
 }
 
+fn validate_session_for_collaboration<'a>(
+    data_dir: &Path,
+    state: &'a mut RoomState,
+    token: &str,
+) -> anyhow::Result<&'a mut SessionRecord> {
+    lifecycle::validate_session_with_policy(data_dir, state, token, true)
+}
+
+#[cfg(test)]
 fn validate_session_for_read<'a>(
     data_dir: &Path,
     state: &'a RoomState,
     token: &str,
 ) -> anyhow::Result<&'a SessionRecord> {
-    let session = state
-        .sessions
-        .iter()
-        .find(|item| item.token == token && item.expires_at > now_ts())
-        .ok_or_else(|| anyhow::anyhow!("invalid or expired session"))?;
-    validate_session_authority(data_dir, session)?;
-    if !session
-        .capabilities
-        .iter()
-        .any(|capability| capability == ROOM_ACCESS_CAPABILITY)
-    {
-        anyhow::bail!("session is not approved for room access");
-    }
-    Ok(session)
+    lifecycle::validate_session_for_read_with_policy(data_dir, state, token, false)
+}
+
+fn validate_session_for_collaboration_read<'a>(
+    data_dir: &Path,
+    state: &'a RoomState,
+    token: &str,
+) -> anyhow::Result<&'a SessionRecord> {
+    lifecycle::validate_session_for_read_with_policy(data_dir, state, token, true)
 }
 
 fn verified_collaboration_sender_profile(
@@ -4514,7 +4561,14 @@ fn ensure_active_member_with_profile<'a>(
         .iter()
         .position(|member| member.member_did == member_did)
     {
+        if !state.members[index].active {
+            lifecycle::purge_member_sessions_and_uploads(state, member_did);
+        }
         let member = &mut state.members[index];
+        if !member.active {
+            member.added_at = now;
+            member.added_by = added_by.to_string();
+        }
         member.role = role;
         member.active = true;
         member.removed_at = None;
@@ -4543,21 +4597,7 @@ fn rotate_key_epoch_record(
     reason: String,
     now: u64,
 ) -> RoomKeyEpochRecord {
-    let next_epoch = state
-        .key_epochs
-        .last()
-        .map(|item| item.epoch + 1)
-        .unwrap_or(1);
-    let record = RoomKeyEpochRecord {
-        epoch: next_epoch,
-        created_at: now,
-        created_by: actor_did.to_string(),
-        reason,
-    };
-    state.key_epochs.push(record.clone());
-    state.control.current_key_epoch = next_epoch;
-    state.control.updated_at = now;
-    record
+    lifecycle::rotate_key_epoch_with_transition(state, actor_did, reason, now, None)
 }
 
 fn can_invite_role(actor_role: &RoomRole, invited_role: &RoomRole) -> bool {
@@ -4641,21 +4681,13 @@ fn invalidate_approved_requests(state: &mut RoomState, tokens: &[String]) {
     }
 }
 
-fn remove_uploads_for_tokens(paths: &RoomPaths, state: &mut RoomState, tokens: &[String]) {
+fn remove_uploads_for_tokens(state: &mut RoomState, tokens: &[String]) {
     if tokens.is_empty() {
         return;
     }
-    let mut removed_ids = Vec::new();
-    state.uploads.retain(|upload| {
-        let keep = !tokens.iter().any(|candidate| candidate == &upload.token);
-        if !keep {
-            removed_ids.push(upload.upload_id.clone());
-        }
-        keep
-    });
-    for upload_id in removed_ids {
-        let _ = fs::remove_file(upload_staging_path(paths, &upload_id));
-    }
+    state
+        .uploads
+        .retain(|upload| !tokens.iter().any(|candidate| candidate == &upload.token));
 }
 
 fn count_dir_entries(path: &Path) -> anyhow::Result<usize> {
@@ -4687,6 +4719,9 @@ fn append_attachment_record(
     state: &mut RoomState,
     input: AttachmentRecordInput<'_>,
 ) -> anyhow::Result<ConversationObjectRecord> {
+    if input.bytes.len() > MAX_ATTACHMENT_BYTES {
+        anyhow::bail!("attachment exceeds {} bytes", MAX_ATTACHMENT_BYTES);
+    }
     let attachment_id = random_hex(16);
     fs::create_dir_all(&paths.attachments_dir)?;
     write_bytes_atomic(&paths.attachments_dir.join(&attachment_id), input.bytes)?;
@@ -4915,24 +4950,7 @@ fn with_locked_state<T>(
     data_dir: &Path,
     f: impl FnOnce(&RoomPaths, &mut RoomState) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let paths = storage_paths(data_dir)?;
-    fs::create_dir_all(&paths.root_dir)?;
-
-    let lockfile = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&paths.lock_path)
-        .with_context(|| format!("failed to open lockfile {}", paths.lock_path.display()))?;
-    let lock = lock_state_file(lockfile)?;
-
-    let mut state = load_state(&paths)?;
-    prune_state(&paths, &mut state);
-    let result = f(&paths, &mut state)?;
-    save_state(&paths, &state)?;
-    unlock_state_file(lock)?;
-    Ok(result)
+    lifecycle::with_locked_state_impl(data_dir, false, f)
 }
 
 /// Read-only shared-room view that never creates the store, the lockfile, or the
@@ -5028,79 +5046,21 @@ fn load_split_state(paths: &RoomPaths) -> anyhow::Result<RoomState> {
     })
 }
 
+#[cfg(test)]
 fn save_state(paths: &RoomPaths, state: &RoomState) -> anyhow::Result<()> {
-    fs::create_dir_all(&paths.root_dir)?;
-    fs::create_dir_all(&paths.room_dir)?;
-    fs::create_dir_all(&paths.local_dir)?;
-    write_json_atomic(
-        &paths.room_meta_path,
-        &RoomMeta {
-            schema: state.schema.clone(),
-            room_slug: state.room_slug.clone(),
-            next_seq: state.next_seq,
-        },
-    )?;
-    write_json_atomic(&paths.control_path, &state.control)?;
-    write_json_atomic(&paths.members_path, &state.members)?;
-    write_json_atomic(&paths.invites_path, &state.invites)?;
-    write_json_atomic(&paths.key_epochs_path, &state.key_epochs)?;
-    write_json_atomic(&paths.pair_requests_path, &state.pending_requests)?;
-    write_json_atomic(&paths.sessions_path, &state.sessions)?;
-    // Product history and handoff ACKs may advance only after these rows
-    // and their directory entry are durable, including an idempotent retry.
-    write_json_atomic_with_sync(&paths.objects_path, &state.objects, true)?;
-    write_json_atomic(&paths.uploads_path, &state.uploads)?;
-    Ok(())
+    let has_inactive = state.members.iter().any(|member| !member.active);
+    lifecycle::save_state_ordered(paths, state, has_inactive)
 }
 
-fn prune_state(paths: &RoomPaths, state: &mut RoomState) {
-    for upload_id in expire_state_in_place(state) {
-        let _ = fs::remove_file(upload_staging_path(paths, &upload_id));
-    }
+fn prune_state(state: &mut RoomState) -> bool {
+    lifecycle::expire_state_in_place_with_dirty(state, now_ts()).1
 }
 
 /// Applies expiry to an in-memory state and reports the uploads whose staging
 /// files are no longer referenced. Read paths use this directly so a summary
 /// never materializes or rewrites the shared-room store.
 fn expire_state_in_place(state: &mut RoomState) -> Vec<String> {
-    let now = now_ts();
-    for request in &mut state.pending_requests {
-        if request.status == BrowserAccessStatus::Pending && request.expires_at <= now {
-            request.status = BrowserAccessStatus::Expired;
-            request.session_token = None;
-            request.session_expires_at = None;
-        }
-        if request.status == BrowserAccessStatus::Approved
-            && request
-                .session_expires_at
-                .is_some_and(|expires_at| expires_at <= now)
-        {
-            request.status = BrowserAccessStatus::Expired;
-            request.session_token = None;
-        }
-    }
-    for invite in &mut state.invites {
-        if invite.status == InviteStatus::Pending && invite.expires_at <= now {
-            invite.status = InviteStatus::Expired;
-            invite.acted_at = Some(now);
-        }
-    }
-    state.sessions.retain(|session| session.expires_at > now);
-    let active_tokens = state
-        .sessions
-        .iter()
-        .map(|session| session.token.clone())
-        .collect::<Vec<_>>();
-    let mut removed_uploads = Vec::new();
-    state.uploads.retain(|upload| {
-        let keep =
-            upload.expires_at > now && active_tokens.iter().any(|token| token == &upload.token);
-        if !keep {
-            removed_uploads.push(upload.upload_id.clone());
-        }
-        keep
-    });
-    removed_uploads
+    lifecycle::expire_state_in_place_impl(state, now_ts())
 }
 
 fn storage_paths(data_dir: &Path) -> anyhow::Result<RoomPaths> {
@@ -5168,6 +5128,9 @@ fn normalize_state_defaults(state: &mut RoomState) {
     if state.control.current_key_epoch == 0 {
         state.control.current_key_epoch = 1;
     }
+    if let Some(max_epoch) = state.key_epochs.iter().map(|entry| entry.epoch).max() {
+        state.control.current_key_epoch = state.control.current_key_epoch.max(max_epoch);
+    }
     if state.key_epochs.is_empty() {
         state.key_epochs.push(RoomKeyEpochRecord {
             epoch: state.control.current_key_epoch,
@@ -5178,17 +5141,20 @@ fn normalize_state_defaults(state: &mut RoomState) {
                 .clone()
                 .unwrap_or_else(|| "unseeded-room".to_string()),
             reason: "initial room epoch".to_string(),
+            transition: None,
         });
     }
     if let Some(owner_did) = state.control.owner_did.clone() {
         let created_at = state.control.created_at;
         ensure_active_member(state, &owner_did, RoomRole::Owner, &owner_did, created_at);
     }
+    lifecycle::enforce_epoch_membership_invariants(state);
     for object in &mut state.objects {
         if object.event_id.trim().is_empty() {
             object.event_id = format!("event-{}", object.seq.max(1));
         }
     }
+    lifecycle::hydrate_session_hosts(state);
 }
 
 fn upload_staging_path(paths: &RoomPaths, upload_id: &str) -> PathBuf {
@@ -5404,6 +5370,12 @@ fn normalize_key_rotation_reason(input: &str) -> anyhow::Result<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         anyhow::bail!("key rotation reason must not be empty");
+    }
+    if trimmed
+        .to_ascii_lowercase()
+        .starts_with("membership changed:")
+    {
+        anyhow::bail!("key rotation reason must not use reserved membership transition prefix");
     }
     if trimmed.chars().count() > 200 {
         anyhow::bail!("key rotation reason must be 200 characters or fewer");
@@ -7260,6 +7232,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replay.token, first.token);
+        let resolved = resolve_configured_collaboration_principal_session(
+            tmp.path(),
+            "did:key:z6device-one",
+            "principal-one",
+            &test_room_authorization("principal-one"),
+        )
+        .unwrap();
+        assert_eq!(resolved.token, first.token);
+        let hostile_poll = collaboration_room_poll(
+            tmp.path(),
+            &first.token,
+            "network-one",
+            "conversation-one",
+            0,
+        )
+        .unwrap();
+        assert!(hostile_poll.objects.is_empty());
 
         let actor_id = local_principal_room_actor_id("principal-one").unwrap();
         with_locked_state(tmp.path(), |_, state| {
@@ -7340,6 +7329,47 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read(paths.control_path).unwrap(), control_before);
         assert_eq!(fs::read(paths.objects_path).unwrap(), objects_before);
+
+        // Even with the hostile legacy room control & owner roster on disk, a configured
+        // collaboration principal can still project outgoing text and poll its scoped chat.
+        let scoped_session = start_configured_collaboration_principal_session(
+            tmp.path(),
+            "did:key:z6device-one",
+            "principal-one",
+            "Alice",
+            "ElastOS shell",
+            &test_room_authorization("principal-one"),
+        )
+        .unwrap();
+        let scoped_profile = RoomProfileCardView {
+            schema: "elastos.profile-card/v1".to_string(),
+            profile_id: "did:key:z6device-one".to_string(),
+            display_name: "Alice".to_string(),
+            handle: None,
+            updated_at: now_ts(),
+        };
+        let projected = project_collaboration_text(
+            tmp.path(),
+            ("network-one", "conversation-one"),
+            &format!("sha256:{}", "e".repeat(64)),
+            &scoped_profile,
+            "configured chat despite legacy roster",
+            now_ts(),
+            CollaborationTextOrigin::Outgoing {
+                local_session_token: Some(&scoped_session.token),
+            },
+        )
+        .unwrap();
+        let poll = collaboration_room_poll(
+            tmp.path(),
+            &scoped_session.token,
+            "network-one",
+            "conversation-one",
+            0,
+        )
+        .unwrap();
+        assert_eq!(poll.objects.len(), 1);
+        assert_eq!(poll.objects[0].seq, projected.seq);
     }
 
     #[test]
@@ -9000,5 +9030,1040 @@ mod tests {
         sequences.dedup();
         assert_eq!(sequences.len(), object_count);
         assert!(state.next_seq > *sequences.last().unwrap());
+    }
+
+    #[test]
+    fn removed_member_immediately_rejected_on_poll_post_upload_and_attachment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 201, "Owner", Some("owner"));
+        let admin = room_test_profile(tmp.path(), 202, "Admin", Some("admin"));
+        let invitee = room_test_profile(tmp.path(), 203, "Invitee", Some("invitee"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let admin_invite =
+            invite_room_member_for_test(tmp.path(), &owner, &admin.profile_did, RoomRole::Admin);
+        let _ = accept_room_invite_for_test(tmp.path(), &admin, &admin_invite.invite_id);
+
+        let owner_session =
+            start_local_runtime_session(tmp.path(), &owner.profile_did, "Owner", "Desktop")
+                .unwrap();
+        let attachment_obj = append_attachment_object(
+            tmp.path(),
+            &owner_session.token,
+            "note.txt",
+            "text/plain",
+            b"secret note",
+        )
+        .unwrap();
+        let attachment_id = attachment_obj.attachment.unwrap().attachment_id;
+
+        let admin_session =
+            start_local_runtime_session(tmp.path(), &admin.profile_did, "Admin", "Laptop").unwrap();
+        let upload = start_attachment_upload(
+            tmp.path(),
+            &admin_session.token,
+            "draft.bin",
+            "application/octet-stream",
+            4,
+        )
+        .unwrap();
+        let pending_invite =
+            invite_room_member_for_test(tmp.path(), &admin, &invitee.profile_did, RoomRole::Member);
+
+        assert!(remove_room_member(
+            tmp.path(),
+            RoomMemberRemoveInput {
+                actor_did: owner.profile_did.clone(),
+                member_did: admin.profile_did.clone(),
+            },
+        )
+        .unwrap()
+        .is_some());
+
+        assert!(room_poll(tmp.path(), &admin_session.token, 0).is_err());
+        assert!(append_object(tmp.path(), &admin_session.token, "after removal").is_err());
+        assert!(start_attachment_upload(
+            tmp.path(),
+            &admin_session.token,
+            "new.bin",
+            "application/octet-stream",
+            4,
+        )
+        .is_err());
+        assert!(append_attachment_upload_chunk(
+            tmp.path(),
+            &admin_session.token,
+            &upload.upload_id,
+            0,
+            b"test",
+        )
+        .is_err());
+        assert!(
+            finish_attachment_upload(tmp.path(), &admin_session.token, &upload.upload_id).is_err()
+        );
+        assert!(read_attachment(tmp.path(), &admin_session.token, &attachment_id).is_err());
+
+        let paths = storage_paths(tmp.path()).unwrap();
+        assert!(!upload_staging_path(&paths, &upload.upload_id).exists());
+        let state = load_state(&paths).unwrap();
+        assert!(state
+            .sessions
+            .iter()
+            .all(|s| s.token != admin_session.token));
+        assert!(state.uploads.is_empty());
+        assert_eq!(
+            state
+                .invites
+                .iter()
+                .find(|inv| inv.invite_id == pending_invite.invite_id)
+                .unwrap()
+                .status,
+            InviteStatus::Revoked
+        );
+
+        // Crash-split simulation: even if a stale session record survived on disk while
+        // members.json already recorded active=false, validation fails closed.
+        let mut stale_sessions = state.sessions.clone();
+        stale_sessions.push(create_session_record_with_actor(
+            "Admin",
+            "Laptop",
+            Some(admin.profile_did.clone()),
+            None,
+            room_access_capabilities(),
+            now_ts(),
+        ));
+        let stale_token = stale_sessions.last().unwrap().token.clone();
+        write_json_atomic(&paths.sessions_path, &stale_sessions).unwrap();
+
+        let reloaded = load_state(&paths).unwrap();
+        assert!(validate_session_for_read(tmp.path(), &reloaded, &stale_token).is_err());
+        assert!(room_poll(tmp.path(), &stale_token, 0).is_err());
+        assert!(append_object(tmp.path(), &stale_token, "stale post").is_err());
+        assert!(read_attachment(tmp.path(), &stale_token, &attachment_id).is_err());
+    }
+
+    #[test]
+    fn removed_host_revokes_hosted_guest_session_and_pending_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 204, "Owner", Some("owner"));
+        let host = room_test_profile(tmp.path(), 205, "Host", Some("host"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let host_invite =
+            invite_room_member_for_test(tmp.path(), &owner, &host.profile_did, RoomRole::Member);
+        let _ = accept_room_invite_for_test(tmp.path(), &host, &host_invite.invite_id);
+
+        let approved_req = request_browser_access(
+            tmp.path(),
+            browser_request("Guest One", "Browser", Some(&host.profile_did)),
+        )
+        .unwrap();
+        let _ = approve_request(tmp.path(), &approved_req.request_id)
+            .unwrap()
+            .unwrap();
+        let guest_token = browser_access_status(
+            tmp.path(),
+            &approved_req.request_id,
+            &approved_req.status_secret,
+        )
+        .unwrap()
+        .token
+        .unwrap();
+
+        let paths = storage_paths(tmp.path()).unwrap();
+        let state_before = load_state(&paths).unwrap();
+        let guest_session = state_before
+            .sessions
+            .iter()
+            .find(|s| s.token == guest_token)
+            .unwrap();
+        assert!(guest_session.member_did.is_none());
+        assert_eq!(
+            guest_session.host_member_did.as_deref(),
+            Some(host.profile_did.as_str())
+        );
+
+        assert!(append_object(tmp.path(), &guest_token, "before host removed").is_ok());
+        let pending_req = request_browser_access(
+            tmp.path(),
+            browser_request("Guest Two", "Browser", Some(&host.profile_did)),
+        )
+        .unwrap();
+
+        assert!(remove_room_member(
+            tmp.path(),
+            RoomMemberRemoveInput {
+                actor_did: owner.profile_did.clone(),
+                member_did: host.profile_did.clone(),
+            },
+        )
+        .unwrap()
+        .is_some());
+
+        assert!(room_poll(tmp.path(), &guest_token, 0).is_err());
+        assert!(append_object(tmp.path(), &guest_token, "after host removed").is_err());
+        let approved_status = browser_access_status(
+            tmp.path(),
+            &approved_req.request_id,
+            &approved_req.status_secret,
+        )
+        .unwrap();
+        assert_eq!(approved_status.status, "expired");
+        assert!(approved_status.token.is_none());
+        assert!(approved_status.expires_at.is_none());
+
+        let pending_status = browser_access_status(
+            tmp.path(),
+            &pending_req.request_id,
+            &pending_req.status_secret,
+        )
+        .unwrap();
+        assert_eq!(pending_status.status, "denied");
+        assert!(approve_request(tmp.path(), &pending_req.request_id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn expired_browser_request_clears_session_expires_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 206, "Owner", Some("owner"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let req = request_browser_access(
+            tmp.path(),
+            browser_request("Guest", "Browser", Some(&owner.profile_did)),
+        )
+        .unwrap();
+        let _ = approve_request(tmp.path(), &req.request_id)
+            .unwrap()
+            .unwrap();
+
+        let paths = storage_paths(tmp.path()).unwrap();
+        let mut state = load_state(&paths).unwrap();
+        let past = now_ts().saturating_sub(1);
+        for item in &mut state.pending_requests {
+            if item.request_id == req.request_id {
+                item.session_expires_at = Some(past);
+            }
+        }
+        for session in &mut state.sessions {
+            session.expires_at = past;
+        }
+        save_state(&paths, &state).unwrap();
+
+        let status =
+            browser_access_status(tmp.path(), &req.request_id, &req.status_secret).unwrap();
+        // Read path uses with_locked_state which calls prune_state -> expire_state_in_place
+        assert_eq!(status.status, "expired");
+        assert!(status.token.is_none());
+        assert!(
+            status.expires_at.is_none(),
+            "expired browser request must clear session_expires_at"
+        );
+    }
+
+    #[test]
+    fn interrupted_member_removal_save_heals_on_retry_and_blocks_invite_acceptance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 207, "Owner", Some("owner"));
+        let admin = room_test_profile(tmp.path(), 208, "Admin", Some("admin"));
+        let charlie = room_test_profile(tmp.path(), 209, "Charlie", Some("charlie"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let admin_invite = invite_room_member(
+            tmp.path(),
+            RoomInviteInput {
+                invited_profile_did: admin.profile_did.clone(),
+                role: RoomRole::Admin,
+            },
+            &owner.profile,
+        )
+        .unwrap();
+        let _ = accept_room_invite_for_test(tmp.path(), &admin, &admin_invite.invite_id);
+        let charlie_invite = invite_room_member(
+            tmp.path(),
+            RoomInviteInput {
+                invited_profile_did: charlie.profile_did.clone(),
+                role: RoomRole::Member,
+            },
+            &admin.profile,
+        )
+        .unwrap();
+
+        // Simulate crash right after writing members.json (inactive admin) before invites.json.
+        let paths = storage_paths(tmp.path()).unwrap();
+        let mut members: Vec<RoomMemberRecord> = read_json_or_default(&paths.members_path).unwrap();
+        for m in &mut members {
+            if m.member_did == admin.profile_did {
+                m.active = false;
+                m.removed_at = Some(now_ts());
+                m.removed_by = Some(owner.profile_did.clone());
+            }
+        }
+        write_json_atomic_with_sync(&paths.members_path, &members, true).unwrap();
+
+        // Direct acceptance on unpruned state must reject an invite issued by a removed member.
+        let mut raw_state = load_state(&paths).unwrap();
+        assert!(
+            accept_room_invite_in_state(
+                &mut raw_state,
+                &charlie.profile_did,
+                &charlie_invite.invite_id
+            )
+            .is_err(),
+            "stale pending invite from a removed issuer must be rejected even before save heals"
+        );
+
+        // Retry of remove_room_member still returns None cleanly and scrubs invites.json.
+        assert!(remove_room_member(
+            tmp.path(),
+            RoomMemberRemoveInput {
+                actor_did: owner.profile_did.clone(),
+                member_did: admin.profile_did.clone(),
+            },
+        )
+        .unwrap()
+        .is_none());
+        let healed_invites: Vec<RoomInviteRecord> =
+            read_json_or_default(&paths.invites_path).unwrap();
+        assert!(
+            healed_invites
+                .iter()
+                .all(|inv| inv.invite_id != charlie_invite.invite_id
+                    || inv.status == InviteStatus::Revoked),
+            "retry after interrupted member removal save must revoke stale invites on disk"
+        );
+    }
+
+    #[test]
+    fn interrupted_reinvite_acceptance_heals_and_rejects_sparse_upload_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 210, "Owner", Some("owner"));
+        let bob = room_test_profile(tmp.path(), 211, "Bob", Some("bob"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let invite1 = invite_room_member(
+            tmp.path(),
+            RoomInviteInput {
+                invited_profile_did: bob.profile_did.clone(),
+                role: RoomRole::Member,
+            },
+            &owner.profile,
+        )
+        .unwrap();
+        let _ = accept_room_invite_for_test(tmp.path(), &bob, &invite1.invite_id);
+        let _ = remove_room_member(
+            tmp.path(),
+            RoomMemberRemoveInput {
+                actor_did: owner.profile_did.clone(),
+                member_did: bob.profile_did.clone(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        // Re-invite Bob and commit key_epochs + Accepted invite while leaving members.json inactive
+        // (simulating a crash right after invites.json before members.json).
+        let invite2 = invite_room_member(
+            tmp.path(),
+            RoomInviteInput {
+                invited_profile_did: bob.profile_did.clone(),
+                role: RoomRole::Member,
+            },
+            &owner.profile,
+        )
+        .unwrap();
+        let paths = storage_paths(tmp.path()).unwrap();
+        let mut state = load_state(&paths).unwrap();
+        let accepted_at = now_ts() + 5;
+        let idx = state
+            .invites
+            .iter()
+            .position(|inv| inv.invite_id == invite2.invite_id)
+            .unwrap();
+        state.invites[idx].status = InviteStatus::Accepted;
+        state.invites[idx].acted_at = Some(accepted_at);
+        state.invites[idx].acted_by = Some(bob.profile_did.clone());
+        lifecycle::rotate_key_epoch_with_transition(
+            &mut state,
+            &bob.profile_did,
+            lifecycle::invite_acceptance_epoch_reason(&bob.profile_did, &invite2.invite_id),
+            accepted_at,
+            Some(lifecycle::RoomMembershipTransition::InviteAccepted {
+                member_did: bob.profile_did.clone(),
+                invite_id: invite2.invite_id.clone(),
+                role: Some(RoomRole::Member),
+                accepted_at,
+            }),
+        );
+        let healed = lifecycle::heal_accepted_invite_replay(
+            &mut state,
+            idx,
+            &bob.profile_did,
+            accepted_at,
+            &bob.profile,
+        )
+        .expect("re-invite acceptance after removal epoch must reactivate historical member");
+        assert_eq!(healed.member_did, bob.profile_did);
+        assert!(active_member_record(&state, &bob.profile_did).is_some());
+
+        // Verify sparse-prefix upload chunk retry fails closed when staging file prefix is missing.
+        let missing_stage = paths.uploads_dir.join("missing.part");
+        fs::create_dir_all(&paths.uploads_dir).unwrap();
+        let err =
+            lifecycle::write_staged_upload_chunk(&missing_stage, "missing", 128, 256, &[7u8; 128])
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("prefix missing"),
+            "nonzero offset write with missing staging prefix must fail closed: {err}"
+        );
+        assert!(!missing_stage.exists());
+    }
+
+    #[test]
+    fn replaying_superseded_admin_invite_never_restores_admin_role_after_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guest_dir = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 220, "Owner", Some("owner"));
+        let bob = room_test_profile(guest_dir.path(), 221, "Bob", Some("bob"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+
+        // Bob is invited as Admin first, accepts, and is later removed.
+        let admin_invite_env = export_room_invite_envelope(
+            tmp.path(),
+            RoomInviteInput {
+                invited_profile_did: bob.profile_did.clone(),
+                role: RoomRole::Admin,
+            },
+            &owner.profile,
+        )
+        .unwrap();
+        let imported = import_room_invite_envelope(
+            guest_dir.path(),
+            &serde_json::to_vec(&admin_invite_env).unwrap(),
+            &bob.profile,
+        )
+        .unwrap();
+        let _ = accept_room_invite_for_test(guest_dir.path(), &bob, &imported.invite_id);
+        let admin_accept_env =
+            export_room_acceptance_envelope(guest_dir.path(), &imported.invite_id, &bob.profile)
+                .unwrap();
+        let _ = import_room_acceptance_envelope(
+            tmp.path(),
+            &serde_json::to_vec(&admin_accept_env).unwrap(),
+        )
+        .unwrap();
+        let _ = remove_room_member(
+            tmp.path(),
+            RoomMemberRemoveInput {
+                actor_did: owner.profile_did.clone(),
+                member_did: bob.profile_did.clone(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        // Owner later re-invites Bob as a plain Member, and crashes AFTER writing the new
+        // invite-tagged key epoch before invites.json/members.json finish saving.
+        let member_invite = invite_room_member(
+            tmp.path(),
+            RoomInviteInput {
+                invited_profile_did: bob.profile_did.clone(),
+                role: RoomRole::Member,
+            },
+            &owner.profile,
+        )
+        .unwrap();
+        let paths = storage_paths(tmp.path()).unwrap();
+        let mut epochs: Vec<RoomKeyEpochRecord> =
+            read_json_or_default(&paths.key_epochs_path).unwrap();
+        let next_epoch = epochs.iter().map(|e| e.epoch).max().unwrap_or(1) + 1;
+        epochs.push(RoomKeyEpochRecord {
+            epoch: next_epoch,
+            created_by: bob.profile_did.clone(),
+            created_at: now_ts() + 10,
+            reason: lifecycle::invite_acceptance_epoch_reason(
+                &bob.profile_did,
+                &member_invite.invite_id,
+            ),
+            transition: None,
+        });
+        write_json_atomic_with_sync(&paths.key_epochs_path, &epochs, true).unwrap();
+
+        let err = import_room_acceptance_envelope(
+            tmp.path(),
+            &serde_json::to_vec(&admin_accept_env).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("removed from room") || err.to_string().contains("superseded"),
+            "old Admin invite replay must fail closed during partial Member re-invite: {err}"
+        );
+        let state = load_state(&paths).unwrap();
+        assert!(active_member_record(&state, &bob.profile_did).is_none());
+
+        // Even if Bob later accepts Member invite2 (epoch > admin_epoch) AND his earlier Admin
+        // invite1 had a future signer-controlled timestamp, replaying invite1 is still rejected!
+        with_locked_state(tmp.path(), |_, st| {
+            st.invites[0].acted_at = Some(u64::MAX - 10);
+            Ok(())
+        })
+        .unwrap();
+        let _ = accept_room_invite_for_test(tmp.path(), &bob, &member_invite.invite_id);
+        let mut reloaded_state = load_state(&paths).unwrap();
+        let err_future = lifecycle::heal_accepted_invite_replay(
+            &mut reloaded_state,
+            0,
+            &bob.profile_did,
+            u64::MAX - 10,
+            &bob.profile,
+        )
+        .unwrap_err();
+        assert!(
+            err_future.to_string().contains("superseded"),
+            "future timestamp on old Admin invite must not bypass superseded check: {err_future}"
+        );
+    }
+
+    #[test]
+    fn local_session_never_adopts_hosted_guest_and_orphan_staging_files_are_collected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 222, "Owner", Some("owner"));
+        let member = room_test_profile(tmp.path(), 223, "Member", Some("member"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let invite = invite_room_member(
+            tmp.path(),
+            RoomInviteInput {
+                invited_profile_did: member.profile_did.clone(),
+                role: RoomRole::Member,
+            },
+            &owner.profile,
+        )
+        .unwrap();
+        let _ = accept_room_invite_for_test(tmp.path(), &member, &invite.invite_id);
+
+        // Hosted guest approves under the same device label ("Shared Device").
+        let req = request_browser_access(
+            tmp.path(),
+            browser_request("Guest", "Shared Device", Some(&owner.profile_did)),
+        )
+        .unwrap();
+        let _approved = approve_next_request(tmp.path()).unwrap().unwrap();
+        let guest_token = browser_access_status(tmp.path(), &req.request_id, &req.status_secret)
+            .unwrap()
+            .token
+            .unwrap();
+
+        // Starting a local runtime session for another member with the same device label MUST NOT
+        // reuse/hijack the hosted guest bearer token.
+        let member_session =
+            start_local_runtime_session(tmp.path(), &member.profile_did, "Member", "Shared Device")
+                .unwrap();
+        assert_ne!(member_session.token, guest_token);
+        assert!(room_poll(tmp.path(), &guest_token, 0).is_ok());
+
+        // Plant an unreferenced orphaned staged upload file and trigger a locked state save.
+        let paths = storage_paths(tmp.path()).unwrap();
+        fs::create_dir_all(&paths.uploads_dir).unwrap();
+        let orphan = paths.uploads_dir.join("orphan-upload");
+        fs::write(&orphan, b"stale staged bytes").unwrap();
+
+        with_locked_state(tmp.path(), |_, _| Ok(())).unwrap();
+        assert!(
+            !orphan.exists(),
+            "orphan staged upload file must be collected"
+        );
+        // Configured collaboration principal in an unowned collaboration directory ignores room control.
+        let collab_tmp = tempfile::tempdir().unwrap();
+        let collab = start_configured_collaboration_principal_session(
+            collab_tmp.path(),
+            &member.profile_did,
+            "principal-survive",
+            "Member",
+            "Desktop",
+            &test_room_authorization("principal-survive"),
+        )
+        .unwrap();
+        assert!(resolve_configured_collaboration_principal_session(
+            collab_tmp.path(),
+            &member.profile_did,
+            "principal-survive",
+            &test_room_authorization("principal-survive"),
+        )
+        .is_ok());
+        assert!(collaboration_room_poll(
+            collab_tmp.path(),
+            &collab.token,
+            "network-survive",
+            "conversation-survive",
+            0,
+        )
+        .is_ok());
+
+        // Legacy principal runtime session + staged upload MUST be cascade-revoked on removal and
+        // MUST NOT resurrect if the member is later re-invited and accepted.
+        let legacy_principal = start_local_principal_runtime_session(
+            tmp.path(),
+            &member.profile_did,
+            "principal-legacy-room",
+            "Member",
+            "Desktop",
+            &test_room_authorization("principal-legacy-room"),
+        )
+        .unwrap();
+        let started_principal_upload = start_attachment_upload(
+            tmp.path(),
+            &legacy_principal.token,
+            "legacy.bin",
+            "application/octet-stream",
+            4,
+        )
+        .unwrap();
+        let _ = remove_room_member(
+            tmp.path(),
+            RoomMemberRemoveInput {
+                actor_did: owner.profile_did.clone(),
+                member_did: member.profile_did.clone(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let reinvite =
+            invite_room_member_for_test(tmp.path(), &owner, &member.profile_did, RoomRole::Member);
+        let _ = accept_room_invite_for_test(tmp.path(), &member, &reinvite.invite_id);
+        assert!(room_poll(tmp.path(), &legacy_principal.token, 0).is_err());
+        assert!(append_attachment_upload_chunk(
+            tmp.path(),
+            &legacy_principal.token,
+            &started_principal_upload.upload_id,
+            0,
+            b"abcd",
+        )
+        .is_err());
+
+        // Importing a room invite with higher key epoch does not move subsequent local epoch backward.
+        let src_tmp = tempfile::tempdir().unwrap();
+        let tgt_tmp = tempfile::tempdir().unwrap();
+        let src_owner = room_test_profile(src_tmp.path(), 240, "Epoch Owner", Some("epochowner"));
+        let tgt_member =
+            room_test_profile(tgt_tmp.path(), 241, "Epoch Member", Some("epochmember"));
+        let _ = seed_room_owner_for_test(src_tmp.path(), &src_owner.profile, "Epoch Room");
+        with_locked_state(src_tmp.path(), |_, st| {
+            st.control.current_key_epoch = 100;
+            Ok(())
+        })
+        .unwrap();
+        let epoch_env = export_room_invite_envelope(
+            src_tmp.path(),
+            RoomInviteInput {
+                invited_profile_did: tgt_member.profile_did.clone(),
+                role: RoomRole::Member,
+            },
+            &src_owner.profile,
+        )
+        .unwrap();
+        let imported_epoch_inv = import_room_invite_envelope(
+            tgt_tmp.path(),
+            &serde_json::to_vec(&epoch_env).unwrap(),
+            &tgt_member.profile,
+        )
+        .unwrap();
+        let _ =
+            accept_room_invite_for_test(tgt_tmp.path(), &tgt_member, &imported_epoch_inv.invite_id);
+        let state_after = load_state(&storage_paths(tgt_tmp.path()).unwrap()).unwrap();
+        assert_eq!(state_after.control.current_key_epoch, 101);
+        assert_eq!(state_after.key_epochs.last().unwrap().epoch, 101);
+
+        // Removed-inviter acceptance error still persists InviteStatus::Revoked recovery mutation.
+        let rm_owner_dir = tempfile::tempdir().unwrap();
+        let rm_guest_dir = tempfile::tempdir().unwrap();
+        let rm_owner = room_test_profile(rm_owner_dir.path(), 242, "RM Owner", Some("rmowner"));
+        let rm_admin = room_test_profile(rm_owner_dir.path(), 243, "RM Admin", Some("rmadmin"));
+        let rm_guest = room_test_profile(rm_guest_dir.path(), 244, "RM Guest", Some("rmguest"));
+        let _ = seed_room_owner_for_test(rm_owner_dir.path(), &rm_owner.profile, "RM Room");
+        let admin_inv = invite_room_member_for_test(
+            rm_owner_dir.path(),
+            &rm_owner,
+            &rm_admin.profile_did,
+            RoomRole::Admin,
+        );
+        let _ = accept_room_invite_for_test(rm_owner_dir.path(), &rm_admin, &admin_inv.invite_id);
+        let admin_to_guest_env = export_room_invite_envelope(
+            rm_owner_dir.path(),
+            RoomInviteInput {
+                invited_profile_did: rm_guest.profile_did.clone(),
+                role: RoomRole::Member,
+            },
+            &rm_admin.profile,
+        )
+        .unwrap();
+        let _ = remove_room_member(
+            rm_owner_dir.path(),
+            RoomMemberRemoveInput {
+                actor_did: rm_owner.profile_did.clone(),
+                member_did: rm_admin.profile_did.clone(),
+            },
+        )
+        .unwrap();
+        let imported_guest_inv = import_room_invite_envelope(
+            rm_guest_dir.path(),
+            &serde_json::to_vec(&admin_to_guest_env).unwrap(),
+            &rm_guest.profile,
+        )
+        .unwrap();
+        let _ = accept_room_invite_for_test(
+            rm_guest_dir.path(),
+            &rm_guest,
+            &imported_guest_inv.invite_id,
+        );
+        let guest_acc_env = export_room_acceptance_envelope(
+            rm_guest_dir.path(),
+            &imported_guest_inv.invite_id,
+            &rm_guest.profile,
+        )
+        .unwrap();
+        // Ensure invite on rm_owner_dir is Pending (simulating race where removal wasn't synced to invite list yet)
+        with_locked_state(rm_owner_dir.path(), |_, st| {
+            if let Some(inv) = st
+                .invites
+                .iter_mut()
+                .find(|inv| inv.invite_id == admin_to_guest_env.payload.invite_id)
+            {
+                inv.status = InviteStatus::Pending;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(import_room_acceptance_envelope(
+            rm_owner_dir.path(),
+            &serde_json::to_vec(&guest_acc_env).unwrap(),
+        )
+        .is_err());
+        let rm_state = load_state(&storage_paths(rm_owner_dir.path()).unwrap()).unwrap();
+        assert_eq!(
+            rm_state
+                .invites
+                .iter()
+                .find(|inv| inv.invite_id == admin_to_guest_env.payload.invite_id)
+                .unwrap()
+                .status,
+            InviteStatus::Revoked
+        );
+
+        let _ = revoke_session(tmp.path(), &guest_token).unwrap();
+        assert!(room_poll(tmp.path(), &guest_token, 0).is_err());
+
+        // Even a migrated dual-bound session (`member_did == owner` AND `host_member_did == owner`)
+        // cannot be reused by actor-less local session start.
+        let mut dual_token = String::new();
+        with_locked_state(tmp.path(), |_, st| {
+            let mut rec = create_session_record_with_actor(
+                "Dual",
+                "Shared Device",
+                Some(owner.profile_did.clone()),
+                None,
+                room_access_capabilities(),
+                now_ts(),
+            );
+            rec.host_member_did = Some(owner.profile_did.clone());
+            dual_token = rec.token.clone();
+            st.pending_requests.push(BrowserAccessRequestRecord {
+                request_id: "req-dual".to_string(),
+                display_name: "Dual".to_string(),
+                device_label: "Shared Device".to_string(),
+                host_member_did: Some(owner.profile_did.clone()),
+                capabilities: room_access_capabilities(),
+                status: BrowserAccessStatus::Approved,
+                requested_at: now_ts(),
+                expires_at: now_ts() + 300,
+                denial_reason: None,
+                session_token: Some(dual_token.clone()),
+                session_expires_at: Some(now_ts() + 300),
+                status_secret_sha256: None,
+            });
+            st.sessions.push(rec);
+            Ok(())
+        })
+        .unwrap();
+        let owner_local =
+            start_local_runtime_session(tmp.path(), &owner.profile_did, "Owner", "Shared Device")
+                .unwrap();
+        assert_ne!(owner_local.token, dual_token);
+
+        // Acceptance payload claiming u64::MAX key epoch must NOT saturate host epoch or break
+        // crash-recovery removal ordering.
+        let max_owner_dir = tempfile::tempdir().unwrap();
+        let max_guest_dir = tempfile::tempdir().unwrap();
+        let max_owner = room_test_profile(max_owner_dir.path(), 250, "Max Owner", Some("maxown"));
+        let max_guest = room_test_profile(max_guest_dir.path(), 251, "Max Guest", Some("maxgst"));
+        let _ = seed_room_owner_for_test(max_owner_dir.path(), &max_owner.profile, "Max Room");
+        let max_owner_forged = tempfile::tempdir().unwrap();
+        let forged_owner_actor =
+            room_test_profile(max_owner_forged.path(), 249, "Forged Owner", Some("forged"));
+        let _ = seed_room_owner_for_test(
+            max_owner_forged.path(),
+            &forged_owner_actor.profile,
+            "Forged Room",
+        );
+        with_locked_state(max_owner_forged.path(), |_, st| {
+            st.control.current_key_epoch = u32::MAX as u64 + 1;
+            Ok(())
+        })
+        .unwrap();
+        let forged_inv_boundary = export_room_invite_envelope(
+            max_owner_forged.path(),
+            RoomInviteInput {
+                invited_profile_did: max_guest.profile_did.clone(),
+                role: RoomRole::Member,
+            },
+            &forged_owner_actor.profile,
+        )
+        .unwrap();
+        assert!(import_room_invite_envelope(
+            max_guest_dir.path(),
+            &serde_json::to_vec(&forged_inv_boundary).unwrap(),
+            &max_guest.profile,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("supported range"));
+
+        with_locked_state(max_owner_forged.path(), |_, st| {
+            st.invites.clear();
+            st.control.current_key_epoch = u64::MAX;
+            Ok(())
+        })
+        .unwrap();
+        let forged_inv = export_room_invite_envelope(
+            max_owner_forged.path(),
+            RoomInviteInput {
+                invited_profile_did: max_guest.profile_did.clone(),
+                role: RoomRole::Member,
+            },
+            &forged_owner_actor.profile,
+        )
+        .unwrap();
+        assert_eq!(forged_inv.payload.current_key_epoch, u64::MAX);
+        assert!(import_room_invite_envelope(
+            max_guest_dir.path(),
+            &serde_json::to_vec(&forged_inv).unwrap(),
+            &max_guest.profile,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("supported range"));
+
+        let max_inv_env = export_room_invite_envelope(
+            max_owner_dir.path(),
+            RoomInviteInput {
+                invited_profile_did: max_guest.profile_did.clone(),
+                role: RoomRole::Member,
+            },
+            &max_owner.profile,
+        )
+        .unwrap();
+
+        let imported_max_inv = import_room_invite_envelope(
+            max_guest_dir.path(),
+            &serde_json::to_vec(&max_inv_env).unwrap(),
+            &max_guest.profile,
+        )
+        .unwrap();
+        let _ = accept_room_invite_for_test(
+            max_guest_dir.path(),
+            &max_guest,
+            &imported_max_inv.invite_id,
+        );
+        with_locked_state(max_guest_dir.path(), |_, st| {
+            st.control.current_key_epoch = u64::MAX;
+            Ok(())
+        })
+        .unwrap();
+        let max_acc_env = export_room_acceptance_envelope(
+            max_guest_dir.path(),
+            &imported_max_inv.invite_id,
+            &max_guest.profile,
+        )
+        .unwrap();
+        assert_eq!(max_acc_env.payload.current_key_epoch, u64::MAX);
+        let owner_epoch_before = load_state(&storage_paths(max_owner_dir.path()).unwrap())
+            .unwrap()
+            .control
+            .current_key_epoch;
+        let _ = import_room_acceptance_envelope(
+            max_owner_dir.path(),
+            &serde_json::to_vec(&max_acc_env).unwrap(),
+        )
+        .unwrap();
+        let owner_state = load_state(&storage_paths(max_owner_dir.path()).unwrap()).unwrap();
+        assert_eq!(
+            owner_state.control.current_key_epoch,
+            owner_epoch_before + 1
+        );
+
+        // Equal numeric epochs in key_epochs must still order strictly by index on recovery.
+        let mut tie_state = owner_state.clone();
+        tie_state.key_epochs = vec![
+            RoomKeyEpochRecord {
+                epoch: 5,
+                created_at: 100,
+                created_by: max_owner.profile_did.clone(),
+                reason: lifecycle::invite_acceptance_epoch_reason(
+                    &max_guest.profile_did,
+                    &imported_max_inv.invite_id,
+                ),
+                transition: None,
+            },
+            RoomKeyEpochRecord {
+                epoch: 5,
+                created_at: 101,
+                created_by: max_owner.profile_did.clone(),
+                reason: format!(
+                    "membership changed: {} removed from room",
+                    max_guest.profile_did
+                ),
+                transition: None,
+            },
+        ];
+        lifecycle::enforce_epoch_membership_invariants(&mut tie_state);
+        assert!(active_member_record(&tie_state, &max_guest.profile_did).is_none());
+
+        // If recovery save fails after an operation error, upload staging MUST remain untouched
+        // and the recovery failure must be surfaced in the error chain.
+        let rec_fail_dir = tempfile::tempdir().unwrap();
+        let rec_owner = room_test_profile(rec_fail_dir.path(), 252, "Rec Owner", Some("recown"));
+        let _ = seed_room_owner_for_test(rec_fail_dir.path(), &rec_owner.profile, "Rec Room");
+        let rec_sess =
+            start_local_runtime_session(rec_fail_dir.path(), &rec_owner.profile_did, "Rec", "Desk")
+                .unwrap();
+        let rec_up = start_attachment_upload(
+            rec_fail_dir.path(),
+            &rec_sess.token,
+            "rec.bin",
+            "application/octet-stream",
+            4,
+        )
+        .unwrap();
+        let rec_paths = storage_paths(rec_fail_dir.path()).unwrap();
+        with_locked_state(rec_fail_dir.path(), |_, st| {
+            st.uploads[0].expires_at = 1;
+            Ok(())
+        })
+        .unwrap();
+        fs::create_dir_all(&rec_paths.uploads_dir).unwrap();
+        let staged_file = upload_staging_path(&rec_paths, &rec_up.upload_id);
+        fs::write(&staged_file, b"keep").unwrap();
+        let rec_err = lifecycle::with_locked_state_impl(
+            rec_fail_dir.path(),
+            false,
+            |paths, _| -> anyhow::Result<()> {
+                fs::remove_file(&paths.invites_path)?;
+                fs::create_dir(&paths.invites_path)?;
+                anyhow::bail!("simulated operation failure")
+            },
+        )
+        .unwrap_err();
+        let rec_err_msg = format!("{rec_err:#}");
+        assert!(rec_err_msg.contains("simulated operation failure"));
+        assert!(rec_err_msg.contains("recovery save failed"));
+        assert!(
+            staged_file.exists(),
+            "staged bytes must not be deleted when recovery save failed"
+        );
+        let recovered_uploads: Vec<UploadRecord> =
+            read_json_or_default(&rec_paths.uploads_path).unwrap();
+        assert!(
+            recovered_uploads.is_empty(),
+            "recovery save must pre-purge uploads before later file write failure"
+        );
+    }
+
+    #[test]
+    fn crashed_legacy_role_reinvite_with_backdated_timestamp_blocks_admin_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 250, "Owner", Some("own"));
+        let other_admin = room_test_profile(tmp.path(), 251, "OtherAdmin", Some("oadmin"));
+        let target = room_test_profile(tmp.path(), 252, "Target", Some("tgt"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Role Crash Room");
+
+        let oa_inv = invite_room_member_for_test(
+            tmp.path(),
+            &owner,
+            &other_admin.profile_did,
+            RoomRole::Admin,
+        );
+        let _ = accept_room_invite_for_test(tmp.path(), &other_admin, &oa_inv.invite_id);
+
+        let tgt_inv1 =
+            invite_room_member_for_test(tmp.path(), &owner, &target.profile_did, RoomRole::Member);
+        let _ = accept_room_invite_for_test(tmp.path(), &target, &tgt_inv1.invite_id);
+
+        // Simulate legacy removed member record (active=false, role=Member, removed_at=Some(100),
+        // with NO removal epoch in key_epochs) followed by an Owner-approved Admin re-invite whose
+        // InviteAccepted epoch was written with a backdated signer timestamp before crash.
+        let paths = storage_paths(tmp.path()).unwrap();
+        let mut members: Vec<RoomMemberRecord> = read_json_or_default(&paths.members_path).unwrap();
+        for m in &mut members {
+            if m.member_did == target.profile_did {
+                m.active = false;
+                m.role = RoomRole::Member;
+                m.removed_at = Some(100);
+                m.removed_by = Some(owner.profile_did.clone());
+            }
+        }
+        write_json_atomic_with_sync(&paths.members_path, &members, true).unwrap();
+
+        let mut epochs: Vec<RoomKeyEpochRecord> =
+            read_json_or_default(&paths.key_epochs_path).unwrap();
+        // Legacy removal has no typed transition, including the prior acceptance.
+        epochs.retain(|epoch| {
+            !matches!(
+                &epoch.transition,
+                Some(lifecycle::RoomMembershipTransition::InviteAccepted { member_did, .. })
+                    if member_did == &target.profile_did
+            )
+        });
+        write_json_atomic_with_sync(&paths.key_epochs_path, &epochs, true).unwrap();
+        let reinv =
+            invite_room_member_for_test(tmp.path(), &owner, &target.profile_did, RoomRole::Admin);
+        let next_ep = epochs.last().map(|e| e.epoch + 1).unwrap_or(1);
+        epochs.push(RoomKeyEpochRecord {
+            epoch: next_ep,
+            created_at: 200,
+            created_by: target.profile_did.clone(),
+            reason: lifecycle::invite_acceptance_epoch_reason(
+                &target.profile_did,
+                &reinv.invite_id,
+            ),
+            transition: Some(lifecycle::RoomMembershipTransition::InviteAccepted {
+                member_did: target.profile_did.clone(),
+                invite_id: reinv.invite_id.clone(),
+                role: Some(RoomRole::Admin),
+                accepted_at: 1, // Backdated signer timestamp < removed_at (100)
+            }),
+        });
+        write_json_atomic_with_sync(&paths.key_epochs_path, &epochs, true).unwrap();
+
+        let loaded = load_state(&paths).unwrap();
+        let loaded_target = loaded
+            .members
+            .iter()
+            .find(|m| m.member_did == target.profile_did)
+            .unwrap();
+        assert_eq!(
+            loaded_target.role,
+            RoomRole::Admin,
+            "invariant repair must apply accepted Admin role even when no removal epoch exists"
+        );
+
+        let err = remove_room_member(
+            tmp.path(),
+            RoomMemberRemoveInput {
+                actor_did: other_admin.profile_did.clone(),
+                member_did: target.profile_did.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("already accepted")
+                || err.to_string().contains("cannot remove"),
+            "other admin must never remove crashed Owner-approved Admin re-invite: {err}"
+        );
     }
 }

@@ -1589,6 +1589,15 @@ async fn setup_server_infrastructure_impl(
     // Home's custody provider starts. Cleanup stays available when protected
     // content is off. The providers below do not start.
     elastos_server::custody_pool_setup::finish_interrupted_local_node_changes(&data_dir).await;
+    if let Err(error) = elastos_server::finish_in_progress_custody_rollover(
+        &data_dir,
+        elastos_server::auth::now_ts(),
+    ) {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "interrupted custody pool rollover recovery did not finish"
+        );
+    }
     // STAB-50: before Carrier starts, so no member copy is being staged.
     elastos_server::custody_pool_setup::remove_stale_member_copy_staging(&data_dir);
     if elastos_server::protected_content_runtime::protected_content_enabled(&data_dir) {
@@ -1600,6 +1609,10 @@ async fn setup_server_infrastructure_impl(
             provider_registry.clone(),
         )
         .await;
+        elastos_server::carrier::spawn_catchup_worker(
+            data_dir.clone(),
+            Arc::downgrade(&provider_registry),
+        );
 
         if let Some(path) =
             crate::find_installed_provider_binary("protected-content-decrypt-provider")
@@ -1761,6 +1774,10 @@ async fn setup_server_infrastructure_impl(
                     carrier_node,
                 ));
                 tracing::info!("Carrier node online (P2P + gossip)");
+                elastos_server::protected_content_runtime::flush_deferred_boot_pool_closes(
+                    &provider_registry,
+                )
+                .await;
             }
             Err(e) if carrier_bind_addr.is_some() => {
                 return Err(e).context("Configured Carrier listener could not start");
@@ -2466,6 +2483,7 @@ mod tests {
                 "protocol_version": MEDIA_PROVIDER_PROTOCOL_VERSION,
                 "version": "0.7.2-alpha.5",
                 "configured": true,
+                "tools_available": true,
                 "supported_operations": ["status", "prepare"],
             }
         })
@@ -4498,7 +4516,7 @@ mod tests {
                 )
                 .await
                 .expect("grant still validates before revoke");
-            manager.revoke_all("test restart revoke");
+            manager.try_revoke_all("test restart revoke").unwrap();
             token
         };
 

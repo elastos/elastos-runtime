@@ -19,10 +19,16 @@ use crate::journal::{deterministic_run_id, now_ms, request_fingerprint, RunJourn
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+mod offer_slot;
+use offer_slot::{
+    home_owned_hosted_key_model_replace, hosted_key_only_replace, is_home_owned_hosted_offer,
+    OfferSlot,
+};
+
 pub struct ModelProviderState<A: AdapterExecutor> {
     config: BridgeProviderConfig,
     journal: RunJournal,
-    offers: BTreeMap<String, ConfiguredOffer>,
+    offers: BTreeMap<String, OfferSlot>,
     adapters: A,
 }
 
@@ -32,103 +38,6 @@ pub(crate) struct ConfigRefresh {
     pub(crate) retire_offer: Option<String>,
     pub(crate) activation_close_offers: Vec<String>,
     reclaim_history: bool,
-}
-
-const HOME_OWNED_HOSTED_CHAT_URLS: &[&str] = &[
-    "https://openrouter.ai/api/v1/chat/completions",
-    "https://api.venice.ai/api/v1/chat/completions",
-    "https://openrouter.ai/api/alpha/decisions",
-];
-
-fn is_home_owned_hosted_offer(offer: &ConfiguredOffer) -> bool {
-    let (AdapterConfig::OpenAiCompatibleText { api_url, .. }
-    | AdapterConfig::OpenRouterDecisions { api_url, .. }) = &offer.adapter
-    else {
-        return false;
-    };
-    HOME_OWNED_HOSTED_CHAT_URLS.contains(&api_url.as_str())
-}
-
-// Held workers retain their cloned credentials; new dispatches use the refreshed
-// key. Every execution and disclosure field must keep its exact value.
-fn hosted_key_only_replace(old: &ConfiguredOffer, proposed: &ConfiguredOffer) -> bool {
-    let mut proposed = proposed.clone();
-    match (&old.adapter, &mut proposed.adapter) {
-        (
-            AdapterConfig::OpenAiCompatibleText { api_key, .. },
-            AdapterConfig::OpenAiCompatibleText {
-                api_key: next_key, ..
-            },
-        )
-        | (
-            AdapterConfig::OpenRouterDecisions { api_key, .. },
-            AdapterConfig::OpenRouterDecisions {
-                api_key: next_key, ..
-            },
-        ) => *next_key = api_key.clone(),
-        _ => return false,
-    }
-    &proposed == old
-}
-
-fn home_owned_hosted_key_model_replace(old: &ConfiguredOffer, proposed: &ConfiguredOffer) -> bool {
-    if !is_home_owned_hosted_offer(old)
-        || !is_home_owned_hosted_offer(proposed)
-        || old.id != proposed.id
-    {
-        return false;
-    }
-    let mut proposed = proposed.clone();
-    match (&old.adapter, &mut proposed.adapter) {
-        (
-            AdapterConfig::OpenAiCompatibleText {
-                api_key,
-                model,
-                hosted,
-                ..
-            },
-            AdapterConfig::OpenAiCompatibleText {
-                api_key: next_key,
-                model: next_model,
-                hosted: next_hosted,
-                ..
-            },
-        )
-        | (
-            AdapterConfig::OpenRouterDecisions {
-                api_key,
-                model,
-                hosted,
-                ..
-            },
-            AdapterConfig::OpenRouterDecisions {
-                api_key: next_key,
-                model: next_model,
-                hosted: next_hosted,
-                ..
-            },
-        ) => {
-            *next_key = api_key.clone();
-            *next_model = model.clone();
-            next_hosted.model_privacy = hosted.model_privacy.clone();
-        }
-        _ => return false,
-    }
-    if let (
-        AdapterConfig::OpenRouterDecisions {
-            expected_response_model,
-            ..
-        },
-        AdapterConfig::OpenRouterDecisions {
-            expected_response_model: next,
-            ..
-        },
-    ) = (&old.adapter, &mut proposed.adapter)
-    {
-        *next = expected_response_model.clone();
-    }
-    proposed.title = old.title.clone();
-    &proposed == old
 }
 
 fn offer_has_unresolved_activity<A: AdapterExecutor>(
@@ -187,6 +96,10 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
             }
         }
         let replaced_local_runs = require_retained_run_bindings(&journal, &offers)?;
+        let offers = offers
+            .into_iter()
+            .map(|(id, offer)| (id, OfferSlot::Active(offer)))
+            .collect();
         let mut state = Self {
             config,
             journal,
@@ -200,7 +113,10 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
     }
 
     pub fn ready_offer_count(&self) -> usize {
-        self.offers.values().filter(|offer| offer.enabled).count()
+        self.offers
+            .values()
+            .filter_map(OfferSlot::active_enabled)
+            .count()
     }
 
     #[cfg(test)]
@@ -301,9 +217,9 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
                         "model retirement pending",
                     ));
                 }
-                // A failed close disabled this exact offer. Only the same
+                // A failed close moved this offer to Retiring. Only the same
                 // withdrawal can reconcile it; stale Init cannot re-enable it.
-                if old.enabled && self.offers.get(&old.id).is_some_and(|o| !o.enabled) {
+                if self.offers.get(&old.id).is_some_and(OfferSlot::is_retiring) {
                     return Err(ProviderFault::selection_unavailable(
                         "model retirement pending",
                     ));
@@ -357,7 +273,8 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
             self.journal.visit_runs(|_, run, _| {
                 unresolved |= !run.status.is_terminal();
                 if run.status == RunStatus::SettlementUnknown {
-                    if let Some(offer) = self.offers.get(&run.offer.id) {
+                    if let Some(slot) = self.offers.get(&run.offer.id) {
+                        let offer = slot.offer();
                         if retained_local_llama_run(run)
                             && matches!(offer.adapter, AdapterConfig::LocalLlamaCppText { .. })
                         {
@@ -406,17 +323,23 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
     }
 
     pub(crate) fn begin_retirement(&mut self, refresh: &ConfigRefresh) {
-        if let Some(offer) = refresh
+        if let Some(slot) = refresh
             .retire_offer
             .as_ref()
             .and_then(|id| self.offers.get_mut(id))
         {
-            offer.enabled = false;
+            if let OfferSlot::Active(offer) = slot {
+                *slot = OfferSlot::Retiring(offer.clone());
+            }
         }
     }
 
     pub(crate) fn apply_refresh(&mut self, refresh: ConfigRefresh) {
-        self.offers = refresh.offers;
+        self.offers = refresh
+            .offers
+            .into_iter()
+            .map(|(id, offer)| (id, OfferSlot::Active(offer)))
+            .collect();
         self.config = refresh.config;
     }
 
@@ -475,13 +398,13 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
         let offers = self
             .offers
             .values()
-            .filter(|offer| offer.enabled)
+            .filter_map(OfferSlot::active_enabled)
             .map(ConfiguredOffer::summary)
             .collect::<Vec<_>>();
         let offer_revisions = self
             .offers
             .values()
-            .filter(|offer| offer.enabled)
+            .filter_map(OfferSlot::active_enabled)
             .map(|offer| Ok((offer.id.clone(), offer.execution_binding_hash()?)))
             .collect::<anyhow::Result<BTreeMap<_, _>>>()
             .map_err(|_| ProviderFault::internal("model offer revision unavailable"))?;
@@ -541,11 +464,14 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
                 "legacy model history awaits owner Reclaim and confirmed execution closure",
             ));
         }
-        let offer = self
+        let slot = self
             .offers
             .get(&request.offer_id)
-            .ok_or_else(|| ProviderFault::selection_unavailable("unknown offer_id"))?
-            .clone();
+            .ok_or_else(|| ProviderFault::selection_unavailable("unknown offer_id"))?;
+        if slot.is_retiring() {
+            return Err(ProviderFault::selection_unavailable("offer is retiring"));
+        }
+        let offer = slot.offer().clone();
         if let Some(expected) = request.expected_execution_binding_hash.as_deref() {
             let current = offer
                 .execution_binding_hash()
@@ -805,9 +731,10 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
         run: &StoredRun,
         result: &ReconcileResult,
     ) -> Result<bool, ProviderFault> {
-        let Some(offer) = self.offers.get(&run.offer.id) else {
+        let Some(slot) = self.offers.get(&run.offer.id) else {
             return Ok(false);
         };
+        let offer = slot.offer();
         Ok(!run.status.is_terminal()
             && matches!(&offer.adapter, AdapterConfig::LocalLlamaCppText { .. })
             && offer
@@ -1036,9 +963,10 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
         &self,
         run: &StoredRun,
     ) -> Result<Option<ConfiguredOffer>, ProviderFault> {
-        let Some(offer) = self.offers.get(&run.offer.id) else {
+        let Some(slot) = self.offers.get(&run.offer.id) else {
             return Ok(None);
         };
+        let offer = slot.offer();
         let current_summary = offer.execution_summary();
         let mut recorded_summary = run.offer.clone();
         recorded_summary.input_schemas.clear();
@@ -2206,10 +2134,13 @@ mod tests {
             let dispatched = adapters.dispatched_adapters.lock().unwrap();
             assert_eq!(dispatched.len(), 2);
             assert_eq!(dispatched[0], original.adapter);
-            assert_eq!(dispatched[1], state.offers[&original.id].adapter);
+            assert_eq!(dispatched[1], state.offers[&original.id].offer().adapter);
             assert_ne!(dispatched[0], dispatched[1]);
             assert_eq!(
-                state.offers[&original.id].execution_binding_hash().unwrap(),
+                state.offers[&original.id]
+                    .offer()
+                    .execution_binding_hash()
+                    .unwrap(),
                 original.execution_binding_hash().unwrap()
             );
             assert_eq!(
@@ -2426,7 +2357,7 @@ mod tests {
     #[cfg(unix)]
     fn withdrawal(state: &ModelProviderState<FakeAdapters>) -> BridgeProviderConfig {
         let mut config = state.config.clone();
-        config.extra["offers"] = json!([state.offers["operator"].clone()]);
+        config.extra["offers"] = json!([state.offers["operator"].offer().clone()]);
         config.extra["runtime_admitted_offers"] = json!([]);
         config
     }
@@ -2441,6 +2372,7 @@ mod tests {
             } else {
                 "admitted"
             }]
+            .offer()
             .clone();
             let input = json!({"schema": "elastos.model.input.text/v1", "prompt":"retained"});
             let binding = create_binding(&format!("request:strict-{case}"), &original.id, &input);
@@ -2454,7 +2386,7 @@ mod tests {
             let before =
                 serde_json::to_value(state.journal.load_run(&run.run_id).unwrap()).unwrap();
             let missing_local = if case == "hosted" {
-                let local = &state.offers["admitted"];
+                let local = state.offers["admitted"].offer();
                 let binding =
                     create_binding("request:missing-local-before-hosted", &local.id, &input);
                 let prepared = prepared_run_for_offer(binding, local, now_ms());
@@ -2510,6 +2442,7 @@ mod tests {
             } else {
                 "admitted"
             }]
+            .offer()
             .clone();
             let binding = create_binding(
                 &format!("request:stop-fact-{case}"),
@@ -2585,7 +2518,7 @@ mod tests {
     #[test]
     fn warm_local_engine_allows_only_idle_hosted_additions() {
         let mut state = retirement_state();
-        let local = state.offers["admitted"].clone();
+        let local = state.offers["admitted"].offer().clone();
         let binding = create_binding("request:warm-hosted", &local.id, &json!({"prompt":"x"}));
         let mut run = prepared_run_for_offer(binding, &local, now_ms());
         let prepared = run.clone();
@@ -2686,7 +2619,10 @@ mod tests {
         assert!(refresh.retire_offer.is_none());
         state.apply_refresh(refresh);
         assert_eq!(
-            state.offers["admitted"].execution_binding_hash().unwrap(),
+            state.offers["admitted"]
+                .offer()
+                .execution_binding_hash()
+                .unwrap(),
             original_binding
         );
         assert_eq!(state.offers.len(), 4);
@@ -2732,7 +2668,7 @@ mod tests {
         assert!(unmarked
             .plan_refresh(withdrawal(&unmarked), false, &[])
             .is_err());
-        assert!(state.offers["admitted"].enabled);
+        assert!(state.offers["admitted"].offer().enabled);
         assert_eq!(*state.adapters.dispatch_calls.lock().unwrap(), 0);
         let mut retained = 0;
         state
@@ -2769,7 +2705,7 @@ mod tests {
             "selection_unavailable"
         );
         assert_eq!(state.config.extra, old.extra);
-        assert!(state.offers["operator"].enabled);
+        assert!(state.offers["operator"].offer().enabled);
         assert_eq!(*state.adapters.dispatch_calls.lock().unwrap(), 0);
         let retried = state.plan_refresh(desired.clone(), true, &[]).unwrap();
         assert_eq!(retried.retire_offer.as_deref(), Some("admitted"));
@@ -2787,7 +2723,7 @@ mod tests {
     fn retirement_retains_unresolved_binding_after_expiry_and_restart_and_worker_exit() {
         let mut state = retirement_state();
         let desired = withdrawal(&state);
-        let local = state.offers["admitted"].clone();
+        let local = state.offers["admitted"].offer().clone();
         let binding = expired_create_binding(
             "request:retained-retirement",
             &local.id,
@@ -2846,7 +2782,7 @@ mod tests {
         let mut state = retirement_state();
         let mut desired = withdrawal(&state);
         desired.extra["owner_reclaim"] = json!(true);
-        let local = state.offers["admitted"].clone();
+        let local = state.offers["admitted"].offer().clone();
         let binding = create_binding(
             "request:owner-reclaim-unknown",
             &local.id,
@@ -2885,7 +2821,7 @@ mod tests {
         assert!(refresh.config.extra.get("owner_reclaim").is_none());
         state.apply_refresh(refresh);
         let mut restored = state.config.clone();
-        restored.extra["offers"] = json!([local.clone(), state.offers["operator"].clone()]);
+        restored.extra["offers"] = json!([local.clone(), state.offers["operator"].offer().clone()]);
         restored.extra["runtime_admitted_offers"] = json!([{"offer_id": local.id}]);
         let mut changed_binding = restored.clone();
         changed_binding.extra["offers"][0]["adapter"]["settings"]["threads"] = json!(2);
@@ -3169,7 +3105,10 @@ mod tests {
         });
         let request = RunsCreateRequest {
             expected_execution_binding_hash: Some(
-                state.offers["local-text"].execution_binding_hash().unwrap(),
+                state.offers["local-text"]
+                    .offer()
+                    .execution_binding_hash()
+                    .unwrap(),
             ),
             op: "runs_create".to_string(),
             offer_id: "local-text".to_string(),
@@ -3216,7 +3155,7 @@ mod tests {
             "prompt": "hello"
         });
         let binding = create_binding("request:prepared", "local-text", &input);
-        let offer = state.offers.get("local-text").unwrap().clone();
+        let offer = state.offers.get("local-text").unwrap().offer().clone();
         let run_id = deterministic_run_id(&binding);
         let mut run = prepared_run_for_offer(binding.clone(), &offer, now_ms());
         append_event(
@@ -3544,7 +3483,7 @@ mod tests {
             "prompt": "hello"
         });
         let binding = create_binding("request:owner", "local-text", &input);
-        let offer = state.offers.get("local-text").unwrap().clone();
+        let offer = state.offers.get("local-text").unwrap().offer().clone();
         let run_id = deterministic_run_id(&binding);
         let run = prepared_run_for_offer(binding.clone(), &offer, now_ms());
         state.journal.store_run(&run).unwrap();
@@ -6182,7 +6121,7 @@ mod tests {
     #[test]
     fn local_unknown_activation_requires_exact_owner_close_and_keeps_history() {
         let state = retirement_state();
-        let model = state.offers["admitted"].clone();
+        let model = state.offers["admitted"].offer().clone();
         let input = json!({"schema":"elastos.model.input.text/v1","prompt":"old"});
         let binding = create_binding("unknown-before-other-activation", &model.id, &input);
         let mut run = prepared_run_for_offer(binding, &model, now_ms());
@@ -6244,7 +6183,7 @@ mod tests {
     #[test]
     fn hosted_unknown_allows_local_activation_but_protects_its_own_retirement() {
         let fixture = retirement_state();
-        let local = fixture.offers["admitted"].clone();
+        let local = fixture.offers["admitted"].offer().clone();
         let hosted = home_owned_hosted_offer(
             "model:hosted",
             "https://openrouter.ai/api/v1/chat/completions",
@@ -6392,7 +6331,7 @@ mod tests {
     fn legacy_archive_owner_access_projects_unknown_and_reclaim_requires_all_execution_closed() {
         use std::os::unix::fs::OpenOptionsExt;
         let mut state = retirement_state();
-        let model = state.offers["admitted"].clone();
+        let model = state.offers["admitted"].offer().clone();
         let input = json!({"schema":"elastos.model.input.text/v1","prompt":"archived"});
         let mut binding = create_binding("archived-future-request", &model.id, &input);
         binding.request_id = crate::test_support::fixture_model_request_id_at(
@@ -6532,7 +6471,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(archived_path).unwrap(), original);
         let mut restored = state.config.clone();
-        restored.extra["offers"] = json!([model.clone(), state.offers["operator"].clone()]);
+        restored.extra["offers"] = json!([model.clone(), state.offers["operator"].offer().clone()]);
         restored.extra["runtime_admitted_offers"] = json!([{"offer_id":model.id}]);
         let refresh = state.plan_refresh(restored, false, &[]).unwrap();
         state.apply_refresh(refresh);
@@ -6622,7 +6561,7 @@ mod tests {
             .confirm_history_recovery(&refresh, false, &[])
             .unwrap();
         state.apply_refresh(refresh);
-        assert_eq!(state.offers[&model.id], model);
+        assert_eq!(state.offers[&model.id].offer(), &model);
         let request = |binding| RunsCreateRequest {
             op: "runs_create".into(),
             offer_id: model.id.clone(),
@@ -6798,7 +6737,12 @@ mod tests {
             state.journal.prune_expired_terminal_runs().unwrap();
             assert!(state.journal.pruned_issued_floor_ms().unwrap() > 0);
             let bytes = std::fs::read(run_path(&root, &retained.run_id)).unwrap();
-            state.offers.get_mut(&current.id).unwrap().enabled = false;
+            state
+                .offers
+                .get_mut(&current.id)
+                .unwrap()
+                .offer_mut()
+                .enabled = false;
             let response = state
                 .handle_runs_create(RunsCreateRequest {
                     op: "runs_create".into(),
@@ -6818,5 +6762,41 @@ mod tests {
             assert_eq!(*adapters.dispatch_calls.lock().unwrap(), 0);
             assert_eq!(*adapters.reconcile_calls.lock().unwrap(), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offer_slot_retiring_hides_offer_and_recovers_on_retry_even_when_configured_disabled() {
+        let mut state = retirement_state();
+        state
+            .offers
+            .get_mut("admitted")
+            .unwrap()
+            .offer_mut()
+            .enabled = false;
+        if let Some(offer) = state.config.extra["offers"]
+            .as_array_mut()
+            .and_then(|arr| arr.iter_mut().find(|o| o["id"] == "admitted"))
+        {
+            offer["enabled"] = json!(false);
+        }
+        let stale = state.config.clone();
+        let desired = withdrawal(&state);
+        let planned = state.plan_refresh(desired.clone(), true, &[]).unwrap();
+        state.begin_retirement(&planned);
+        assert!(state.offers["admitted"].is_retiring());
+        assert_eq!(state.ready_offer_count(), 1);
+        let listed = state
+            .handle_offers_list(OffersListRequest {
+                op: "offers_list".into(),
+            })
+            .unwrap();
+        assert_eq!(listed["data"]["offers"].as_array().unwrap().len(), 1);
+        assert!(state.plan_refresh(stale, false, &[]).is_err());
+
+        let retried = state.plan_refresh(desired, true, &[]).unwrap();
+        assert_eq!(retried.retire_offer.as_deref(), Some("admitted"));
+        state.apply_refresh(retried);
+        assert!(!state.offers.contains_key("admitted"));
     }
 }

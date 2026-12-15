@@ -6,6 +6,7 @@
 //! - Health and status endpoints
 
 pub mod auth_gateway;
+pub mod auth_recovery_local;
 pub mod browser_capsules;
 pub mod browser_engine_protocol;
 mod browser_profile_reset;
@@ -20,9 +21,10 @@ pub use capsule_inventory::preparation::{
 pub mod gateway;
 pub(crate) mod gateway_local_control;
 pub(crate) mod gateway_public_web_viewer;
+pub(crate) mod gateway_public_web_viewer_item;
 pub mod handlers;
 #[cfg(unix)]
-mod hosted_egress_admission;
+pub(crate) mod hosted_egress_admission;
 pub mod middleware;
 mod model_provider_config;
 #[cfg(target_os = "macos")]

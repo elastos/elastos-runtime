@@ -2437,3 +2437,108 @@ async fn guard_a_linked_spool_is_never_followed() {
     );
     assert!(sentinel.exists());
 }
+
+#[tokio::test]
+async fn background_sweep_periodically_cleans_expired_open_without_incoming_rpc() {
+    use std::time::Duration;
+
+    let dir = safe_ancestor_tempdir();
+    let data_dir = dir.path().join("home");
+    owner_only_dir(&data_dir);
+    crate::host_trust::seed_wci_host_for_test(&data_dir);
+    let stage_root = pool_session_spool(&data_dir);
+    let decrypt = FakeDecrypt::default();
+    let source = FakeSource::default();
+    let item = object_item(0x9a);
+    source.publish(&item);
+    let ready = Arc::new(AtomicBool::new(true));
+    let descriptor = pool_descriptor_with(
+        &pool_bundle(xwing, NOW),
+        1,
+        ServePolicyV1::DEFAULT,
+        None,
+        runtime_issuer(BUYER_RUNTIME_SEED),
+        NOW,
+    )
+    .verify(NOW)
+    .unwrap();
+    let server = PoolSessionServer::new(
+        FakePolicy {
+            descriptor,
+            ready: ready.clone(),
+        },
+        decrypt.clone(),
+        ContentPlanePoolContentPort::new(source, data_dir.clone()),
+        FakeAttest,
+    );
+    let clock = Arc::new(AtomicU64::new(PREPARE_AT));
+    let read_clock = clock.clone();
+    let provider: Arc<TestProvider> = Arc::new(
+        CustodyPoolServiceProvider::new(server, data_dir.clone(), ready, None)
+            .with_clock(Arc::new(move || read_clock.load(Ordering::SeqCst))),
+    );
+
+    let source_ep = PoolSessionSource {
+        endpoint_did: elastos_identity::derive_did(&[BUYER_ENDPOINT_SEED; 32]).1,
+        local: false,
+    };
+    let ans = provider
+        .answer(
+            OP_CUSTODY_POOL_SESSION_PREPARE,
+            item.prepare_fields(),
+            &source_ep,
+        )
+        .await
+        .unwrap();
+    assert!(ans["session_id_hex"].is_string(), "{ans}");
+    let continuation_b64 = ans["continuation_b64"].as_str().unwrap().to_owned();
+    assert_eq!(pool_session_stage_bytes(&data_dir).unwrap(), 0);
+
+    let recipient = RecipientPublicKeyBytesV1::new(
+        b64_decode(&ans["recipient_public_key_b64"])
+            .try_into()
+            .unwrap(),
+    )
+    .unwrap();
+    let fixture = pool_release_fixture(&item.spec(Some(recipient), NOW));
+    let (contributions, receipt) = release_for(&fixture);
+    decrypt.released(fixture.authenticated().operation_hash());
+    clock.store(OPEN_AT, Ordering::SeqCst);
+    let open_fields = json!({
+        "session_id_hex": ans["session_id_hex"],
+        "continuation_b64": continuation_b64,
+        "operation_v2_b64": b64(&fixture.operation.canonical_bytes().unwrap()),
+        "delivery_public_key_b64": b64(delivery_public_key(DELIVERY_SEED).as_bytes()),
+        "contributions_b64": contributions
+            .iter()
+            .map(|contribution| b64(&contribution.canonical_bytes().unwrap()))
+            .collect::<Vec<_>>(),
+        "terminal_receipt_b64": b64(&receipt.canonical_bytes().unwrap()),
+        "prepare": item.prepare_fields(),
+    });
+    let open_ans = provider
+        .answer(OP_CUSTODY_POOL_SESSION_OPEN, open_fields, &source_ep)
+        .await
+        .unwrap();
+    let open_expires_at = open_ans["expires_at"].as_u64().unwrap();
+    assert!(open_expires_at > OPEN_AT);
+    assert!(pool_session_stage_bytes(&data_dir).unwrap() > 0);
+    assert!(stage_root.read_dir().unwrap().next().is_some());
+
+    let sweep_handle =
+        CustodyPoolServiceProvider::spawn_background_sweep(&provider, Duration::from_millis(15));
+    clock.store(open_expires_at + 10, Ordering::SeqCst);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if pool_session_stage_bytes(&data_dir).unwrap() == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background sweep did not clean expired open without incoming RPC"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    sweep_handle.abort();
+}

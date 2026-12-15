@@ -27,7 +27,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -591,6 +592,177 @@ pub(crate) async fn refresh_known_pools<T: PoolSessionTransport>(
     refresh_known_pool_entries(data_dir, client, due, None, now).await
 }
 
+static EXPIRED_POOL_RENEW_COOLDOWN: LazyLock<Mutex<BTreeMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Returns `true` when at least one saved known custody pool descriptor has reached
+/// or passed its expiry timestamp at `now` (#692).
+pub(crate) fn has_expired_known_pool(data_dir: &Path, now: u64) -> bool {
+    let Ok(file) = load_known_pools(data_dir) else {
+        return false;
+    };
+    file.pools.iter().any(|entry| {
+        entry
+            .descriptor()
+            .is_some_and(|descriptor| descriptor.expires_at() <= now)
+    })
+}
+
+/// Attempts to renew expired (and near-expiry) known pool descriptors within `budget`.
+pub(crate) async fn renew_expired_known_pools_with_budget(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    now: u64,
+    budget: Duration,
+) -> usize {
+    let client = PoolSessionClient::new(RegistryPoolSessionTransport::new(data_dir, registry));
+    match tokio::time::timeout(budget, refresh_known_pools(data_dir, &client, now)).await {
+        Ok(Ok(count)) => count,
+        Ok(Err(error)) => {
+            tracing::debug!(error = %format!("{error:#}"), "expired known pools were not renewed");
+            0
+        }
+        Err(_) => {
+            tracing::debug!("expired known pool renewal timed out");
+            0
+        }
+    }
+}
+
+/// Renews expired known pool descriptors using the standard single-round node budget.
+pub(crate) async fn renew_expired_known_pools(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    now: u64,
+) -> usize {
+    let budget = Duration::from_millis(POOL_CONNECT_TIMEOUT_MS + POOL_RELEASE_REPLY_WAIT_MS);
+    renew_expired_known_pools_with_budget(data_dir, registry, now, budget).await
+}
+
+/// Renews expired known pool descriptors with a bounded per-Home cooldown (#692).
+pub(crate) async fn renew_expired_known_pools_with_cooldown(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    now: u64,
+    budget: Duration,
+    cooldown_secs: u64,
+) -> usize {
+    let key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if cooldown_secs > 0 {
+        let mut guard = EXPIRED_POOL_RENEW_COOLDOWN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&last) = guard.get(&key) {
+            if now < last.saturating_add(cooldown_secs) {
+                return 0;
+            }
+        }
+        guard.insert(key, now);
+    }
+    renew_expired_known_pools_with_budget(data_dir, registry, now, budget).await
+}
+
+/// Resolve an authorization descriptor for one saved mint. The original
+/// descriptor still owns the attempt and its selected committee.
+pub(crate) async fn resolve_saved_mint_descriptor(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    original: &SignedPoolDescriptorAnyV1,
+    key_envelope: &KeyEnvelopeIdentityV1,
+    now: u64,
+) -> anyhow::Result<Option<SignedPoolDescriptorAnyV1>> {
+    let client = PoolSessionClient::new(RegistryPoolSessionTransport::new(data_dir, registry));
+    resolve_saved_mint_descriptor_with(data_dir, &client, original, key_envelope, now).await
+}
+
+async fn resolve_saved_mint_descriptor_with<T: PoolSessionTransport>(
+    data_dir: &Path,
+    client: &PoolSessionClient<T>,
+    original: &SignedPoolDescriptorAnyV1,
+    key_envelope: &KeyEnvelopeIdentityV1,
+    now: u64,
+) -> anyhow::Result<Option<SignedPoolDescriptorAnyV1>> {
+    let authority = original.verify_for_release_continuity(now)?;
+    authority.admits_new_release()?;
+    let epoch = authority
+        .epoch_for(key_envelope)
+        .context("saved mint does not match the original custody epoch")?;
+    let mut routes = Vec::new();
+    let file = load_known_pools(data_dir)?;
+    let kept = position_of_pool(&file, original.pool()).map(|index| &file.pools[index]);
+    if let Some(route) = kept
+        .and_then(|entry| crate::custody_pool_descriptor::parse_pool_address(&entry.address).ok())
+        .filter(|address| address.pool() == original.pool())
+        .and_then(|address| PoolMemberRouteV2::new(address.peer_did().to_string()).ok())
+    {
+        routes.push(route);
+    }
+    for node in epoch.signed_epoch().statement().nodes() {
+        let member = authority
+            .member(node.node_public_key())
+            .context("saved mint custody member is missing its route")?;
+        if !routes.contains(member.route()) {
+            routes.push(member.route().clone());
+        }
+    }
+
+    let mut newest = original.clone();
+    let mut forked = false;
+    let mut keep_current = |candidate: SignedPoolDescriptorAnyV1| {
+        if candidate.pool() != original.pool()
+            || candidate.verify_for_release_continuity(now).is_err()
+        {
+            return;
+        }
+        match candidate.sequence().cmp(&newest.sequence()) {
+            std::cmp::Ordering::Greater => {
+                newest = candidate;
+                forked = false;
+            }
+            std::cmp::Ordering::Equal if candidate != newest => forked = true,
+            _ => {}
+        }
+    };
+    if let Some(candidate) = kept.and_then(KnownPoolEntry::descriptor) {
+        keep_current(candidate);
+    }
+    let budget =
+        std::time::Duration::from_millis(POOL_CONNECT_TIMEOUT_MS + POOL_RELEASE_REPLY_WAIT_MS);
+    let _ = tokio::time::timeout(budget, async {
+        use futures_util::{stream::FuturesUnordered, StreamExt as _};
+
+        let mut replies: FuturesUnordered<_> = routes
+            .iter()
+            .map(|route| client.describe(route, original.pool()))
+            .collect();
+        while let Some(reply) = replies.next().await {
+            if let Ok(candidate) = reply {
+                keep_current(candidate);
+            }
+        }
+    })
+    .await;
+    if forked
+        || !preserves_serving_history(original, &newest)
+        || newest.mint_policy() != original.mint_policy()
+        || newest.serve_policy() != original.serve_policy()
+    {
+        tracing::warn!(
+            original_sequence = original.sequence(),
+            successor_sequence = newest.sequence(),
+            "saved mint pool authorization changed"
+        );
+        return Ok(None);
+    }
+    Ok(newest
+        .verify(now)
+        .is_ok_and(|verified| {
+            verified.admits_new_release().is_ok()
+                && verified.epoch_for_provisioning(key_envelope, now).is_ok()
+        })
+        .then_some(newest))
+}
+
 /// The shared describe/verify/monotonic-store path. A release refresh must
 /// answer with the item's exact envelope bundle. Expiry maintenance can
 /// renew a descriptor without looking for a particular asset.
@@ -609,6 +781,9 @@ async fn refresh_known_pool_entries<T: PoolSessionTransport>(
         ) else {
             continue;
         };
+        if address.pool() != kept.pool() {
+            continue;
+        }
         // The address bootstrap's peer DID, then the kept members' peer
         // DIDs (item 10: no tickets).
         let Ok(bootstrap) = PoolMemberRouteV2::new(address.peer_did().to_string()) else {
@@ -792,9 +967,15 @@ impl PoolResolverSource for KnownPoolSource {
         // aggregate budget. Describe carries only each known pool's DID.
         let mut targets = Vec::new();
         for entry in &file.pools {
-            let Some(verified) = entry
-                .descriptor()
-                .and_then(|signed| signed.verify(now).ok())
+            let Some(signed) = entry.descriptor() else {
+                continue;
+            };
+            // Expired v3 descriptors keep continuity metadata/hints so the first open
+            // after a lapse can renew directly from the pool before failing (#692).
+            let Some(verified) = signed
+                .verify(now)
+                .ok()
+                .or_else(|| signed.verify_for_release_continuity(now).ok())
             else {
                 continue;
             };

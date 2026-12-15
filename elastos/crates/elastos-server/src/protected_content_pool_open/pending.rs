@@ -197,6 +197,12 @@ impl PoolPendingSessions {
             .collect()
     }
 
+    pub(crate) fn persisted_sessions(
+        &self,
+    ) -> anyhow::Result<Vec<(NodePublicKey, PoolSessionIdV1)>> {
+        decode_persisted_session_pairs(&self.servers_hex, &self.session_ids_hex)
+    }
+
     // Unused since T4.5 settles through the viewer record; kept for review.
     #[allow(dead_code)]
     pub(crate) fn session_ids(&self) -> Vec<PoolSessionIdV1> {
@@ -205,4 +211,27 @@ impl PoolPendingSessions {
             .filter_map(|id| hex::decode(id).ok()?.try_into().ok())
             .collect()
     }
+}
+
+pub(super) fn decode_persisted_session_pairs(
+    servers_hex: &[String],
+    session_ids_hex: &[String],
+) -> anyhow::Result<Vec<(NodePublicKey, PoolSessionIdV1)>> {
+    anyhow::ensure!(
+        servers_hex.len() == session_ids_hex.len(),
+        "persisted pool session lists have mismatched lengths"
+    );
+    servers_hex
+        .iter()
+        .zip(session_ids_hex)
+        .map(|(s, id)| {
+            let key: [u8; 32] = hex::decode(s)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid persisted pool node public key"))?;
+            let session_id: PoolSessionIdV1 = hex::decode(id)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid persisted pool session id"))?;
+            Ok((NodePublicKey::new(key)?, session_id))
+        })
+        .collect()
 }

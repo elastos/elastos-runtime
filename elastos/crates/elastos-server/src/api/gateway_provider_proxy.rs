@@ -204,13 +204,22 @@ macro_rules! creator_mint_unavailable_missing {
 
 #[path = "gateway_provider_proxy/creator_publish.rs"]
 mod creator_publish;
+#[path = "gateway_provider_proxy/creator_publish_reconcile.rs"]
+mod creator_publish_reconcile;
 #[path = "gateway_provider_proxy/custody_buy.rs"]
 mod custody_buy;
+#[path = "gateway_provider_proxy/custody_buy_reconcile.rs"]
+mod custody_buy_reconcile;
 #[path = "gateway_provider_proxy/library_transfer.rs"]
 mod library_transfer;
 
 pub(crate) use self::creator_publish::*;
+pub(crate) use self::creator_publish_reconcile::advance_aborted_escrow_for_resume;
 pub(crate) use self::custody_buy::*;
+pub(in crate::api::gateway) use self::custody_buy_reconcile::{
+    confirm_recorded_purchase_stage, purchase_receipt_has_mined_status,
+    retire_runtime_listing_attempt, runtime_listing_buy_reverted,
+};
 pub(super) use self::library_transfer::*;
 
 // The creator-mint wire, defined once in the contracts crate and used by both

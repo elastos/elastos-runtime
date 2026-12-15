@@ -567,6 +567,19 @@ button {
   box-shadow: var(--shadow-hover);
 }
 
+#fee-replacement-dialog {
+  width: min(520px, calc(100% - 24px));
+  padding: 0;
+}
+
+#fee-replacement-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+
+#fee-replacement-dialog .store-import-input {
+  width: 100%;
+}
+
 .modal-header {
   position: relative;
   display: flex;
@@ -817,6 +830,8 @@ button {
 
 .offer-row-action {
   flex: 0 0 auto;
+  display: grid;
+  gap: 6px;
 }
 
 .offer-row-empty {
@@ -1132,6 +1147,14 @@ button {
   color: var(--text-muted);
   font-size: 12px;
   letter-spacing: 0;
+}
+
+.store-nav-policy-note {
+  margin: 4px 0 6px;
+  padding: 0 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 /* What a purchase is waiting for, beside the item's own facts. */
@@ -2045,4 +2068,9 @@ button {
 :root[data-el-form-factor="phone"] .technical-details > summary {
   min-height: var(--el-touch-target);
   padding: 12px 0;
+}
+
+:root[data-el-form-factor="phone"] #fee-replacement-dialog .store-import-input {
+  min-height: var(--el-touch-target);
+  font-size: 16px;
 }

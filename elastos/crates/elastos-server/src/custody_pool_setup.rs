@@ -19,10 +19,12 @@ use crate::custody_node_card::{
     fingerprint, node_card_from_answer, parse_node_card, Fingerprint, LocalNodeCard, NodeCard,
 };
 use crate::operator_control::{
-    last_accepted_request_at, load_operator_control, request_remote_custody_node_card,
-    request_remote_custody_node_card_within, upsert_peer, OperatorAnswer, OperatorPeer,
-    OperatorPeerIpfs, CUSTODY_NODE_HAS_NO_CARD, OPERATOR_PROVIDES_IPFS,
+    last_accepted_request_at, load_operator_control, request_remote_custody_node_card, upsert_peer,
+    OperatorAnswer, OperatorPeer, OperatorPeerIpfs, CUSTODY_NODE_HAS_NO_CARD,
+    OPERATOR_PROVIDES_IPFS,
 };
+
+mod health;
 use crate::protected_content_config::{
     create_policy_authority_key, custody_node_descriptor_path, distinct_custody_node_descriptors,
     ensure_owner_only_dir, install_custody_composition, policy_authority_public_key,
@@ -38,6 +40,10 @@ use crate::protected_content_runtime::{
     RuntimeCustodyCompositionConfigFile, RuntimeCustodyRouteTransportConfig, CUSTODY_PROVIDER_ID,
     PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET,
 };
+pub(crate) use health::pool_health;
+use health::HEALTH_PROBE_WAIT;
+#[cfg(test)]
+use health::{pool_status, validated_live_ticket, MemberState, PoolHealth, PoolHealthView};
 
 const POLICY_AUTHORITY_KEY_FILE: &str = "policy-authority.key";
 const LOCAL_NODE_FILE: &str = "custody-local-node.descriptor.json";
@@ -58,10 +64,6 @@ pub(crate) const POOL_TERM_DAYS: [u16; 3] = [182, 365, 730];
 /// finite presets above. `u16::MAX` is about 179 years and remains encodable by
 /// the existing Stage 0 composition contract.
 pub(crate) const EVERGREEN_POOL_TERM_DAYS: u16 = u16::MAX;
-/// A stopped member must not hold the health check: its dial gives up soon,
-/// and the whole probe within a few seconds.
-const HEALTH_PROBE_CONNECT_TIMEOUT_SECS: u64 = 3;
-const HEALTH_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A refusal the Custody app shows by its stable `code`. `detail` carries the
 /// Runtime's own reason, for display and logs only.
@@ -572,12 +574,8 @@ pub(crate) fn prepare_rollover(
             {
                 return Err(CustodyRefusal::new("checks_failed").into());
             }
-            let descriptors = distinct_custody_node_descriptors(
-                members
-                    .into_iter()
-                    .map(|member| member.descriptor)
-                    .collect(),
-            )?;
+            let (records, raw_descriptors) = slot_records_and_descriptors(members);
+            let descriptors = distinct_custody_node_descriptors(raw_descriptors)?;
             let authority = crate::protected_content_config::read_policy_authority_key(
                 &policy_authority_key_path(data_dir),
             )?;
@@ -592,7 +590,19 @@ pub(crate) fn prepare_rollover(
                 now,
             )?;
             let bytes = serde_json::to_vec(&serde_json::to_value(&config)?)?;
-            crate::protected_content_runtime::validate_generated_custody_composition(bytes)
+            let validated =
+                crate::protected_content_runtime::validate_generated_custody_composition(bytes)?;
+            let config_sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&validated)));
+            let staged_members = serde_json::to_vec(&PoolMembersRecordV1 {
+                schema: POOL_MEMBERS_SCHEMA_V1.to_string(),
+                config_sha256,
+                members: records.into_values().collect(),
+            })?;
+            crate::protected_content_runtime::write_owner_only_bytes(
+                &staged_rollover_members_path(data_dir),
+                &staged_members,
+            )?;
+            Ok(validated)
         },
     )
 }
@@ -671,42 +681,6 @@ pub(crate) struct TermView {
     pub(crate) start: u64,
     pub(crate) end: u64,
     pub(crate) days: u64,
-}
-
-/// The pool's health from how many members are online, against its threshold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PoolHealth {
-    Healthy,
-    AtRisk,
-    Down,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum MemberState {
-    Online,
-    DifferentNode,
-    NotAnswering,
-    Refused,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct PoolHealthView {
-    pub(crate) status: PoolHealth,
-    pub(crate) online: u8,
-    pub(crate) required: u8,
-    pub(crate) total: u8,
-    pub(crate) checked_at: u64,
-    pub(crate) members: Vec<MemberHealthView>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct MemberHealthView {
-    pub(crate) share: u8,
-    pub(crate) state: MemberState,
-    /// The node's signed refusal, or why the probe got no usable answer.
-    pub(crate) detail: Option<String>,
 }
 
 /// What the owner's cards said about each member, kept beside the pool so the
@@ -1574,26 +1548,7 @@ pub(crate) async fn install(
         return Err(CustodyRefusal::with_detail("checks_failed", failed.join(",")).into());
     }
 
-    let mut records = BTreeMap::new();
-    let mut descriptors = Vec::with_capacity(members.len());
-    for member in members {
-        let key_hex = node_public_key_hex(&member.descriptor);
-        records.insert(
-            key_hex.clone(),
-            PoolMemberRecordV1 {
-                share: 0,
-                node_public_key_hex: key_hex,
-                run_by: member.run_by(),
-                location: member.descriptor.failure_domain.clone(),
-                home_id: member.peer_did(),
-                provides: member.provides,
-                ipfs_peer_id: member.ipfs_peer_id,
-                fingerprint: member.fingerprint,
-                card: member.card,
-            },
-        );
-        descriptors.push(member.descriptor);
-    }
+    let (mut records, descriptors) = slot_records_and_descriptors(members);
     // The committee rules stay the authority. The checks above only name who
     // breaks them, so a refusal here means the two disagree.
     let descriptors = distinct_custody_node_descriptors(descriptors).map_err(|error| {
@@ -1763,98 +1718,6 @@ pub(crate) fn read_pool(data_dir: &Path) -> anyhow::Result<Option<PoolView>> {
     }))
 }
 
-/// Ask every member of the installed pool whether it is serving, and weigh
-/// the answers against the pool's threshold. A remote member is online when
-/// its Home answers the owner's card read with the node key the pool names;
-/// this Home's member is online when its custody provider is serving.
-pub(crate) async fn pool_health(
-    data_dir: &Path,
-    registry: Option<&Arc<ProviderRegistry>>,
-) -> anyhow::Result<Option<PoolHealthView>> {
-    let Some(pool) = installed_pool(data_dir)
-        .map_err(|error| CustodyRefusal::from_error("verify_failed", &error))?
-    else {
-        return Ok(None);
-    };
-    let record = read_members_record(data_dir, &pool.config_sha256);
-    let peers = operator_peers_or_warn(data_dir);
-    let mut members = Vec::with_capacity(pool.nodes.len());
-    // One probe per member, all at once, so a stopped node costs one timeout.
-    let mut probes = tokio::task::JoinSet::new();
-    for node in &pool.nodes {
-        let unhealthy = |state, detail: &str| MemberHealthView {
-            share: node.share,
-            state,
-            detail: Some(detail.to_string()),
-        };
-        let Some(did) = node.peer_did.clone() else {
-            let dir = data_dir.to_path_buf();
-            let key = node.node_public_key_hex.clone();
-            let share = node.share;
-            let in_daemon = registry.is_some();
-            probes.spawn(async move {
-                let online = if in_daemon {
-                    local_share_online(&dir, &key).await
-                } else {
-                    crate::operator_control::probe_local_custody_share(&dir, &key).await
-                };
-                let (state, detail) = if online {
-                    (MemberState::Online, None)
-                } else {
-                    (MemberState::NotAnswering, Some("not_running".into()))
-                };
-                MemberHealthView {
-                    share,
-                    state,
-                    detail,
-                }
-            });
-            continue;
-        };
-        let Some(connect_ticket) = member_ticket(record.as_ref(), &peers, node) else {
-            members.push(unhealthy(MemberState::NotAnswering, "no_address"));
-            continue;
-        };
-        probes.spawn(probe_member(
-            data_dir.to_path_buf(),
-            node.share,
-            OperatorPeer {
-                did,
-                connect_ticket,
-                ..OperatorPeer::default()
-            },
-            node.node_public_key_hex.clone(),
-        ));
-    }
-    while let Some(probed) = probes.join_next().await {
-        members.push(probed.context("custody pool member probe failed")?);
-    }
-    members.sort_by_key(|member| member.share);
-    let online = members
-        .iter()
-        .filter(|member| member.state == MemberState::Online)
-        .count();
-    let online = u8::try_from(online).context("custody pool has too many members")?;
-    Ok(Some(PoolHealthView {
-        status: pool_status(online, pool.threshold),
-        online,
-        required: pool.threshold.required,
-        total: pool.threshold.total,
-        checked_at: crate::auth::now_ts(),
-        members,
-    }))
-}
-
-fn pool_status(online: u8, threshold: ThresholdView) -> PoolHealth {
-    if online >= threshold.total {
-        PoolHealth::Healthy
-    } else if online >= threshold.required {
-        PoolHealth::AtRisk
-    } else {
-        PoolHealth::Down
-    }
-}
-
 /// Where to dial a remote member: the ticket on its peer entry, which Carrier
 /// dials and an operator updates, else the one on its kept card.
 fn member_ticket(
@@ -1879,51 +1742,6 @@ fn member_ticket(
             .and_then(|card| parse_node_card(card).ok())
             .map(|card| card.ticket)
     })
-}
-
-/// One member's state from its Home's answer to the owner's card read.
-async fn probe_member(
-    data_dir: PathBuf,
-    share: u8,
-    peer: OperatorPeer,
-    node_public_key_hex: String,
-) -> MemberHealthView {
-    let answer = request_remote_custody_node_card_within(
-        &data_dir,
-        &peer,
-        HEALTH_PROBE_CONNECT_TIMEOUT_SECS,
-        HEALTH_PROBE_WAIT,
-    )
-    .await;
-    let (state, detail) = match answer {
-        Ok(OperatorAnswer::Accepted(answer)) => {
-            answered_state(&answer, &peer.connect_ticket, &node_public_key_hex)
-        }
-        Ok(OperatorAnswer::Refused(reason)) => (MemberState::Refused, Some(reason)),
-        Err(error) => (MemberState::NotAnswering, Some(format!("{error:#}"))),
-    };
-    tracing::debug!(share, ?state, ?detail, "custody pool member probed");
-    MemberHealthView {
-        share,
-        state,
-        detail,
-    }
-}
-
-/// Only the answered node key counts: everything else in the answer is the
-/// node's own word about itself.
-fn answered_state(
-    answer: &serde_json::Value,
-    ticket: &str,
-    expected_key_hex: &str,
-) -> (MemberState, Option<String>) {
-    match node_card_from_answer(answer, ticket).and_then(|text| parse_node_card(&text)) {
-        Ok(card) if node_public_key_hex(&card.descriptor) == expected_key_hex => {
-            (MemberState::Online, None)
-        }
-        Ok(_) => (MemberState::DifferentNode, None),
-        Err(refusal) => (MemberState::NotAnswering, Some(refusal.code().to_string())),
-    }
 }
 
 fn runtime_threshold() -> ThresholdView {
@@ -2196,6 +2014,9 @@ pub(crate) struct ServedPoolItem {
     pub(crate) term_end: Option<u64>,
     /// The shares this pool's root holds, from the running provider.
     pub(crate) shares_held: Option<u64>,
+    pub(crate) pending_mint_handoffs: Option<usize>,
+    pub(crate) recovery_mint_handoffs: Option<Vec<crate::carrier::MintHandoffRecovery>>,
+    pub(crate) delivered_mint_handoffs: Option<usize>,
     /// An admin profile is kept for this pool's sealed publication (S2-A3).
     pub(crate) publisher_confirmed: bool,
     /// Filled by later tasks (S2-Q7).
@@ -2231,6 +2052,9 @@ pub(crate) async fn served_pool_items(
     now: u64,
 ) -> anyhow::Result<Vec<ServedPoolItem>> {
     let pools = crate::custody_consent::served_pools(data_dir)?;
+    let handoffs = crate::carrier::mint_handoff_counts_by_pool(data_dir, now)
+        .inspect_err(|error| tracing::warn!(%error, "custody handoff status is unavailable"))
+        .ok();
     let running = custody_provider_ready(registry).await;
     let roots = crate::protected_content_runtime::custody_provider_root_statuses(data_dir)
         .await
@@ -2249,6 +2073,7 @@ pub(crate) async fn served_pool_items(
             .flatten()
             .map(|card| card.provides)
             .unwrap_or_default();
+        let counts = handoffs.as_ref().map(|pools| pools.get(&pool_key));
         items.push(ServedPoolItem {
             pool_fingerprint: pool_key.trim_start_matches("sha256:").to_string(),
             owner_name: name_of(&entry.owner_home).unwrap_or_else(|| entry.owner_home.clone()),
@@ -2256,6 +2081,10 @@ pub(crate) async fn served_pool_items(
             status,
             term_end,
             shares_held: root.and_then(|root| root.shares_held),
+            pending_mint_handoffs: counts.map(|item| item.map_or(0, |item| item.pending)),
+            recovery_mint_handoffs: counts
+                .map(|item| item.map(|item| item.recovery.clone()).unwrap_or_default()),
+            delivered_mint_handoffs: counts.map(|item| item.map_or(0, |item| item.delivered)),
             publisher_confirmed: entry.admin_profile_did.is_some(),
             sessions_24h: None,
             seals_24h: None,
@@ -2432,6 +2261,9 @@ pub(crate) async fn stop_serving_pool(
     // last root. Before the entry goes, so a refused withdrawal is retried
     // by asking again.
     crate::custody_consent::withdraw_member_copies(write, data_dir, registry, &pool_key)
+        .await
+        .map_err(failed)?;
+    crate::carrier::withdraw_mint_handoffs(write, data_dir, &pool_key)
         .await
         .map_err(failed)?;
     crate::custody_consent::withdraw_minter_copy_admissions(write, data_dir, &pool_key)
@@ -3009,6 +2841,106 @@ fn write_members_record(data_dir: &Path, config_sha256: &str, members: &[PoolMem
     }
 }
 
+fn slot_records_and_descriptors(
+    members: Vec<SlotMember>,
+) -> (
+    BTreeMap<String, PoolMemberRecordV1>,
+    Vec<ValidatedCustodyNodeDescriptor>,
+) {
+    let mut records = BTreeMap::new();
+    let mut descriptors = Vec::with_capacity(members.len());
+    for member in members {
+        let key_hex = node_public_key_hex(&member.descriptor);
+        records.insert(
+            key_hex.clone(),
+            PoolMemberRecordV1 {
+                share: 0,
+                node_public_key_hex: key_hex,
+                run_by: member.run_by(),
+                location: member.descriptor.failure_domain.clone(),
+                home_id: member.peer_did(),
+                provides: member.provides,
+                ipfs_peer_id: member.ipfs_peer_id,
+                fingerprint: member.fingerprint,
+                card: member.card,
+            },
+        );
+        descriptors.push(member.descriptor);
+    }
+    (records, descriptors)
+}
+
+pub(crate) fn staged_rollover_members_path(data_dir: &Path) -> PathBuf {
+    protected_content_root(data_dir).join("staged-rollover-members.json")
+}
+
+/// Updates and reconciles `PoolMembersRecordV1` (`config_sha256` and full
+/// member cards/labels when staged successor metadata exists, or kept
+/// member shares/routes otherwise) against the newly activated composition.
+pub(crate) fn sync_members_record_config_sha256(
+    data_dir: &Path,
+    new_config_sha256: &str,
+) -> anyhow::Result<()> {
+    let Some(pool) = installed_pool(data_dir)? else {
+        return Ok(());
+    };
+    if pool.config_sha256 != new_config_sha256 {
+        return Ok(());
+    }
+    let staged = load_members_record_at(&staged_rollover_members_path(data_dir))?.filter(|rec| {
+        rec.schema == POOL_MEMBERS_SCHEMA_V1 && rec.config_sha256 == new_config_sha256
+    });
+    let existing = load_members_record(data_dir)?;
+    if staged.is_none() && existing.is_none() {
+        return Ok(());
+    }
+    let existing_members = existing
+        .as_ref()
+        .filter(|rec| rec.schema == POOL_MEMBERS_SCHEMA_V1)
+        .map(|rec| rec.members.as_slice())
+        .unwrap_or(&[]);
+    let staged_members = staged
+        .as_ref()
+        .map(|rec| rec.members.as_slice())
+        .unwrap_or(&[]);
+    let mut reconciled = Vec::with_capacity(pool.nodes.len());
+    for node in &pool.nodes {
+        if let Some(mut next) = staged_members
+            .iter()
+            .chain(existing_members.iter())
+            .find(|member| member.node_public_key_hex == node.node_public_key_hex)
+            .cloned()
+        {
+            next.share = node.share;
+            next.home_id = node.peer_did.clone();
+            reconciled.push(next);
+        }
+    }
+    reconciled.sort_by_key(|member| member.share);
+    if existing.is_none() && reconciled.is_empty() {
+        return Ok(());
+    }
+    let unchanged = existing.as_ref().is_some_and(|rec| {
+        rec.config_sha256 == new_config_sha256
+            && rec.members.len() == reconciled.len()
+            && rec.members.iter().zip(&reconciled).all(|(old, new)| {
+                old.share == new.share
+                    && old.node_public_key_hex == new.node_public_key_hex
+                    && old.home_id == new.home_id
+                    && old.card == new.card
+            })
+    });
+    if unchanged {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(&PoolMembersRecordV1 {
+        schema: POOL_MEMBERS_SCHEMA_V1.to_string(),
+        config_sha256: new_config_sha256.to_string(),
+        members: reconciled,
+    })?;
+    crate::protected_content_runtime::write_owner_only_bytes(&pool_members_path(data_dir), &bytes)
+}
+
 /// The members record for this pool file, if one was kept for it.
 fn read_members_record(data_dir: &Path, config_sha256: &str) -> Option<PoolMembersRecordV1> {
     let record = match load_members_record(data_dir) {
@@ -3066,13 +2998,16 @@ fn remove_stale_members_record(data_dir: &Path) -> anyhow::Result<()> {
     }
 }
 
-fn load_members_record(data_dir: &Path) -> anyhow::Result<Option<PoolMembersRecordV1>> {
-    let path = pool_members_path(data_dir);
-    if !path_present(&path)? {
+fn load_members_record_at(path: &Path) -> anyhow::Result<Option<PoolMembersRecordV1>> {
+    if !path_present(path)? {
         return Ok(None);
     }
-    let bytes = read_owner_only_file(&path, MAX_POOL_MEMBERS_FILE_BYTES, "custody pool members")?;
+    let bytes = read_owner_only_file(path, MAX_POOL_MEMBERS_FILE_BYTES, "custody pool members")?;
     Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn load_members_record(data_dir: &Path) -> anyhow::Result<Option<PoolMembersRecordV1>> {
+    load_members_record_at(&pool_members_path(data_dir))
 }
 
 /// The pool the Runtime loader accepts, with the facts the Active view shows.
@@ -5411,10 +5346,10 @@ pub(crate) mod tests {
 
         let started = std::time::Instant::now();
         let health = pool_health(&data_dir, None).await.unwrap().unwrap();
-        // A stopped member costs the short probe timeout, within about five
-        // seconds, not the operator default.
+        // A stopped member costs the single probe wait, even across members
+        // probed in parallel.
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(6),
+            started.elapsed() < std::time::Duration::from_secs(16),
             "{:?}",
             started.elapsed()
         );
@@ -5774,5 +5709,143 @@ pub(crate) mod tests {
             .expect("content_storage check");
         assert!(!storage.passed);
         assert!(storage.detail.as_ref().is_some_and(|line| !line.is_empty()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pool_health_refreshes_stale_peer_ticket_and_refuses_mismatch() {
+        use crate::custody_node_card::tests::{carrier_descriptor_bytes, ticket_at};
+        use crate::operator_control::tests::{
+            start_custody_test_node, write_custody_node_descriptor,
+        };
+
+        let dir = safe_ancestor_tempdir();
+        let data_dir = data_dir(&dir);
+        let owner = owner_key(&data_dir);
+        create_signing_key(&data_dir).unwrap();
+        let alice = start_custody_test_node(68, &owner).await;
+        let descriptor = carrier_descriptor_bytes(&alice.device, "Alice", "Lisbon");
+        write_custody_node_descriptor(&alice.data_dir, &descriptor);
+        let cards = [
+            remote(&fetched_card(&data_dir, &alice.peer.connect_ticket).await),
+            remote(&labelled_card("Bob", "Oslo", STORAGE)),
+            remote(&labelled_card("Carol", "Kyiv", CUSTODY_ONLY)),
+        ];
+        install(&data_dir, &cards, 365).await.unwrap();
+        let alice_share = share_of(&data_dir, Some(&alice.peer.did));
+
+        // Build a stale multi-endpoint ticket [dead_ip, live_ip] distinct from alice.peer.connect_ticket.
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let gone_addr = gone.local_addr().unwrap().to_string();
+        drop(gone);
+        let dead = decode_ticket_endpoints(&ticket_at(&alice.device, &gone_addr)).remove(0);
+        let live = decode_ticket_endpoints(&alice.peer.connect_ticket).remove(0);
+        let stale_ticket_json = serde_json::json!({ "topic": null, "endpoints": [dead, live] });
+        let stale_ticket = data_encoding::BASE32_NOPAD
+            .encode(&serde_json::to_vec(&stale_ticket_json).unwrap())
+            .to_ascii_lowercase();
+        assert_ne!(stale_ticket, alice.peer.connect_ticket);
+
+        let ipfs_meta = OperatorPeerIpfs {
+            id: "12D3KooWGzBkSQVQ8yGgCcPRrMRwKcq5WmFjvYzR9qGpJn3cPWNx".to_string(),
+            addrs: vec!["/ip4/127.0.0.1/tcp/4001".to_string()],
+        };
+        upsert_peer(
+            &data_dir,
+            OperatorPeer {
+                did: alice.peer.did.clone(),
+                label: "Alice-ops".to_string(),
+                connect_ticket: stale_ticket.clone(),
+                allow: vec![crate::operator_control::OPERATOR_ACTION_STATUS_READ.to_string()],
+                provides: vec!["chain".into(), "custody".into(), "ipfs".into()],
+                ipfs_peer: Some(ipfs_meta.clone()),
+            },
+        )
+        .unwrap();
+
+        let health = pool_health(&data_dir, None).await.unwrap().unwrap();
+        assert_eq!(
+            member_health(&health, alice_share),
+            (MemberState::Online, None)
+        );
+        let alice_view = health
+            .members
+            .iter()
+            .find(|m| m.share == alice_share)
+            .unwrap();
+        assert_eq!(alice_view.route.as_deref(), Some("direct"));
+
+        let stored = load_operator_control(&data_dir)
+            .unwrap()
+            .peers
+            .into_iter()
+            .find(|p| p.did == alice.peer.did)
+            .unwrap();
+        assert_ne!(stored.connect_ticket, stale_ticket);
+        let refreshed = decode_ticket_endpoints(&stored.connect_ticket);
+        assert_eq!(refreshed.len(), 1);
+        assert!(crate::carrier::carrier_endpoint_matches_peer(
+            &refreshed[0],
+            &alice.peer.did
+        ));
+        let dead_addr = iroh::TransportAddr::Ip(gone_addr.parse().unwrap());
+        assert!(
+            !refreshed[0].addrs.contains(&dead_addr),
+            "refreshed ticket must drop stale dead endpoint"
+        );
+        assert!(
+            live.addrs
+                .iter()
+                .all(|addr| refreshed[0].addrs.contains(addr)),
+            "refreshed ticket must retain live endpoint addresses: live={live:?} refreshed={refreshed:?}"
+        );
+        assert_eq!(stored.label, "Alice-ops");
+        assert_eq!(
+            stored.allow,
+            vec![crate::operator_control::OPERATOR_ACTION_STATUS_READ.to_string()]
+        );
+        assert_eq!(stored.provides, vec!["chain", "custody", "ipfs"]);
+        assert_eq!(stored.ipfs_peer, Some(ipfs_meta));
+
+        // Swapping to a different node key must yield DifferentNode and MUST NOT refresh the peer entry.
+        let descriptor_path =
+            crate::protected_content_config::custody_node_descriptor_path(&alice.data_dir);
+        std::fs::remove_file(&descriptor_path).unwrap();
+        write_custody_node_descriptor(
+            &alice.data_dir,
+            &carrier_descriptor_bytes(&alice.device, "Alice", "Lisbon"),
+        );
+        upsert_peer(
+            &data_dir,
+            OperatorPeer {
+                did: alice.peer.did.clone(),
+                connect_ticket: stale_ticket.clone(),
+                ..OperatorPeer::default()
+            },
+        )
+        .unwrap();
+        let mismatch_health = pool_health(&data_dir, None).await.unwrap().unwrap();
+        assert_eq!(
+            member_health(&mismatch_health, alice_share).0,
+            MemberState::DifferentNode
+        );
+        let stored_after_mismatch = load_operator_control(&data_dir)
+            .unwrap()
+            .peers
+            .into_iter()
+            .find(|p| p.did == alice.peer.did)
+            .unwrap();
+        assert_eq!(stored_after_mismatch.connect_ticket, stale_ticket);
+
+        // `validated_live_ticket` rejects oversized tickets and wrong-DID tickets.
+        let oversized = serde_json::json!({
+            "connect_ticket": "a".repeat(crate::collaboration_network::MAX_CONNECT_TICKET_BYTES + 1)
+        });
+        assert!(validated_live_ticket(&oversized, &alice.peer.did).is_none());
+        let (_, other_did) = elastos_identity::derive_did(&[99; 32]);
+        let wrong_did = serde_json::json!({ "connect_ticket": alice.peer.connect_ticket });
+        assert!(validated_live_ticket(&wrong_did, &other_did).is_none());
+
+        alice.node.shutdown().await;
     }
 }

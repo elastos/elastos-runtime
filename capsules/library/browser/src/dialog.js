@@ -19,6 +19,19 @@ import {
   viewerOptions,
 } from "./model.js?v=download-progress-20261112";
 
+export function custodyDeliveryLabel(observation) {
+  if (observation?.acknowledged !== 2 || observation.total !== 3 ||
+      observation.observed_at !== "mint" || observation.state !== "reduced") return "";
+  const observed = "2 of 3 Homes confirmed at mint.";
+  switch (observation.catch_up) {
+    case "delivered": return observed + " The third Home confirmed its share and copy.";
+    case "pending": return observed + " Delivery to the third Home is pending.";
+    case "recovery_reported": return observed + " One custody Home reports an expired delivery. Contact the pool operator.";
+    case "recovery_required": return observed + " Contact the pool operator to recover the outstanding delivery.";
+    default: return observed + " The latest delivery status is unavailable.";
+  }
+}
+
 export function createLibraryDialog({
   allVisible,
   copyText,
@@ -400,6 +413,7 @@ export function createLibraryDialog({
     const shareGrants = Array.isArray(record?.share_grants) ? record.share_grants : [];
     const firstGrantKeyRelease = shareGrants.find((grant) => grant?.key_release)?.key_release || null;
     const contentSecurity = record?.content_security || null;
+    const custody = custodyDeliveryLabel(payload?.custody_redundancy || contentSecurity?.custody_redundancy);
     const remoteAccess = safeRemoteAccessSummary({
       policy: record?.share_policy,
       grants: shareGrants,
@@ -415,6 +429,7 @@ export function createLibraryDialog({
           <p class="subtitle">Availability and sharing</p>
         </div>
         <div class="details">
+          ${custody ? `<div><strong>Custody</strong><br>${escapeHtml(custody)}</div>` : ""}
           <div><strong>Stored</strong><br>${object.published ? "Published" : "On this device"}</div>
           <div><strong>Shared</strong><br>${object.shared ? "Yes" : "No"}</div>
         </div>
@@ -554,7 +569,7 @@ export function createLibraryDialog({
     const objectName = form.querySelector("[data-protect-and-list-object]")?.textContent || "this file";
     const summary = form.querySelector("[data-protect-and-list-summary]");
     if (!summary) return;
-    summary.textContent = `Open Creator for ${objectName}. Save your Recovery Kit so you can recover protected files if you lose access to Home.`;
+    summary.textContent = `Open Creator for ${objectName}. Save your Recovery Kit to back up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.`;
   }
 
   function confirmDestructive({ title, message, confirmLabel, targetUris = [] }) {
