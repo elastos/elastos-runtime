@@ -13,7 +13,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
   unfinished test, ends with one PASS or FAIL verdict, and stops its workers
   when the gate exits. Plain smoke scripts finish naturally with process.exitCode.
 
-## [2.1.0] - 2026-12-04
+## [2.1.0] - 2026-12-15
 
 ### Added
 
@@ -22,12 +22,14 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - From Library you can send a file to Creator, follow the five steps to protect and list it, and back up a Recovery Kit before your first sale.
 - In Creator you can connect your Home to the default hosting pool by confirming with your passkey.
 - Marketplace adds Explore, Shops and My listings to the Media tab. Paste an elastos:// or base.ela.city link to open a shared listing in Home.
+- Shared protected items can open in a web browser through a public web viewer without signing in to a personal Home.
 - In Custody you can dismiss a node approval or choose Leave hosted pool. Custody asks you to confirm before your Home leaves.
 - When you open Elacity Player or Elacity Reader without an item, choose Open Library to find one.
 
 ### Changed
 
 - For a new protected item, Creator waits for the hosting pool to confirm it has the encrypted file before listing it.
+- Creator can finish protecting and listing a new item when two of the three hosting pool members are online and deliver the remaining share when the third member returns.
 - When one member of a three-member pool goes offline during protected video playback, Player can continue through the two remaining members.
 - Custody stays out of the dock on everyday Homes until a pool is configured or hosted on that computer.
 - Marketplace shows Price unavailable when a listing has no price. You can find it by title, and either price sort puts it after listings with a known price.
@@ -41,6 +43,48 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Full Recovery Kit backups keep the records Creator needs to recover your protected items, including when you save another kit.
 - If a protection attempt stops before it finishes, Creator shows the last known step when you return.
 - Elacity Reader can open supported protected documents up to 100 MiB and renews access during a read. Elacity Player offers Retry after a video playback error.
+- Marketplace preserves an in-flight purchase when a seller changes price or runs out of stock, shows clearer wallet and stock refusals, and lets you resume or retry cleanly after a page reload.
+- Creator and Library recover interrupted protections, pending chain transactions, and stalled playback reads more reliably across restarts.
+
+### Security
+
+- Importing a full Recovery Kit asks for your passkey again before restoring Home data.
+- Protected content is off by default. Public metadata sharing and pool hosting require separate approval in Inbox.
+- Known issue: a replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647).
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
+
+## [2.1.0-rc.3] - 2026-12-15
+
+### Added
+
+- The standard Home installation includes Creator, Elacity Player and Elacity Reader. To use them for protected content, run elastos config set protected_content true.
+- In Custody you can set up a pool of three Homes, check its health and choose which pools this Home hosts. Two members must be available to open a protected item.
+- From Library you can send a file to Creator, follow the five steps to protect and list it, and back up a Recovery Kit before your first sale.
+- In Creator you can connect your Home to the default hosting pool by confirming with your passkey.
+- Marketplace adds Explore, Shops and My listings to the Media tab. Paste an elastos:// or base.ela.city link to open a shared listing in Home.
+- Shared protected items can open in a web browser through a public web viewer without signing in to a personal Home.
+- In Custody you can dismiss a node approval or choose Leave hosted pool. Custody asks you to confirm before your Home leaves.
+- When you open Elacity Player or Elacity Reader without an item, choose Open Library to find one.
+
+### Changed
+
+- For a new protected item, Creator waits for the hosting pool to confirm it has the encrypted file before listing it.
+- Since 2.1.0-rc.2, Creator can finish protecting and listing a new item when two of the three hosting pool members are online and deliver the remaining share when the third member returns.
+- When one member of a three-member pool goes offline during protected video playback, Player can continue through the two remaining members.
+- Custody stays out of the dock on everyday Homes until a pool is configured or hosted on that computer.
+- Marketplace shows Price unavailable when a listing has no price. You can find it by title, and either price sort puts it after listings with a known price.
+- Wallet keeps its text readable and its lists scrollable in narrow windows.
+
+### Fixed
+
+- Updates accept linked program files in the installation's libexec and Browser image folders.
+- Home clears stale locks after a crash so it can start again, and closes timed-out network connections.
+- System waits for recovery status before it enables Download Recovery Kit. If you start typing the optional password while you wait, the cursor stays in that field.
+- Full Recovery Kit backups keep the records Creator needs to recover your protected items, including when you save another kit.
+- If a protection attempt stops before it finishes, Creator shows the last known step when you return.
+- Elacity Reader can open supported protected documents up to 100 MiB and renews access during a read. Elacity Player offers Retry after a video playback error.
+- Marketplace preserves an in-flight purchase when a seller changes price or runs out of stock, shows clearer wallet and stock refusals, and lets you resume or retry cleanly after a page reload.
+- Creator and Library recover interrupted protections, pending chain transactions, and stalled playback reads more reliably across restarts.
 
 ### Security
 
