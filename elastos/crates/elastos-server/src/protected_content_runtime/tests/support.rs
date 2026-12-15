@@ -6348,64 +6348,6 @@ pub(super) fn granted_listing_record_for_test() -> super::super::RuntimeCustodyL
     record
 }
 
-pub(super) const FINALITY_WALLET: &str = "0x0000000000000000000000000000000000000007";
-
-pub(super) fn finality_access_answer(request: &Value, has_access: bool) -> Value {
-    ok_provider_response(json!({
-        "schema": "elastos.chain.protected-content-purchase-access/v1",
-        "request_id": request["request_id"],
-        "network": "base-mainnet",
-        "chain_id": 8453,
-        "wallet": FINALITY_WALLET,
-        "content_access_id": request["content_access_id"],
-        "has_access": has_access,
-        "finalized_block_number": 44,
-        "finalized_block_hash": format!("0x{}", "cc".repeat(32)),
-        "finalized_block_timestamp": 1_000,
-        "observed_at": 1_000,
-    }))
-}
-
-pub(super) fn finality_unbound_answer() -> Value {
-    json!({
-        "status": "error",
-        "code": "unknown_protected_content_object",
-        "message": "protected-content content access id is not bound on chain",
-    })
-}
-
-/// The request the finality check sends, so each answer can echo it.
-pub(super) fn finality_request(block: &str) -> Value {
-    json!({
-        "request_id": format!("open-finality:{block}"),
-        "content_access_id": format!("0x{}", hex::encode(content_access_id(0x51).as_bytes())),
-    })
-}
-
-pub(super) async fn finality_progress_with(
-    answers: Vec<Result<Value, ProviderError>>,
-    confirmed_at: u64,
-    now: u64,
-) -> (Option<super::super::RuntimeCustodyOpenProgress>, Vec<Value>) {
-    let registry = Arc::new(ProviderRegistry::new());
-    let chain = SequencedProvider::new(CHAIN_PROVIDER_ID, answers);
-    registry
-        .register_sub_provider(CHAIN_PROVIDER_ID, chain.clone())
-        .await
-        .unwrap();
-    let progress = super::super::runtime_custody_open_finality_progress(
-        registry.as_ref(),
-        "base-mainnet",
-        FINALITY_WALLET,
-        content_access_id(0x51),
-        "open-finality",
-        confirmed_at,
-        now,
-    )
-    .await;
-    (progress, chain.requests().await)
-}
-
 /// The typed reason a fail-closed refusal carries, so Creator offers Start over.
 pub(super) fn attempt_conflict_reason(
     error: &anyhow::Error,

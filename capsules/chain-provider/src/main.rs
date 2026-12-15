@@ -298,7 +298,7 @@ struct ChainProvider {
     retry_jitter: fn(&str, usize) -> Duration,
     /// Per-origin cooldowns and the next healthy origin to ask first.
     rpc_health: Mutex<RpcHealthState>,
-    /// Positive, corroborated finalized rights observations only.
+    /// Positive, corroborated `Finalized` rights observations only (`Head` reads bypass the cache).
     rights_cache: Mutex<RightsCache>,
     /// The bounds of a corroborated rights read. Fields, like the clock, so
     /// tests can shorten them.
@@ -1407,24 +1407,27 @@ impl ChainProvider {
             contract: &method.contract,
             data: &data,
             expected_content_access_id: Some(&policy.content_access_id()),
-            // Evidence that authorizes releasing a content key.
-            // Irreversible once released, so it rests only on finalized
-            // state.
-            block: ProtectedContentRightsBlock::Finalized,
+            // Evidence that authorizes releasing a content key: corroborated
+            // `Head` (`"latest"`) pinned across >= 2 independent RPC sources
+            // with `requireCanonical: true`.
+            block: ProtectedContentRightsBlock::Head,
         };
-        let (observation, observation_acquired_at, cache_hit) =
-            match self.cached_rights_observation(&cache_key, now, operation_expires_at) {
-                Some(entry) => (entry.observation, entry.cached_at, true),
-                None => match self.observe_protected_content_rights(
-                    network,
-                    &policy_source.evidence_rpc_urls,
-                    policy.chain_id(),
-                    call,
-                ) {
-                    Ok(observation) => (observation, 0, false),
-                    Err(response) => return response,
-                },
-            };
+        let use_cache = matches!(call.block, ProtectedContentRightsBlock::Finalized);
+        let (observation, observation_acquired_at, cache_hit) = match use_cache
+            .then(|| self.cached_rights_observation(&cache_key, now, operation_expires_at))
+            .flatten()
+        {
+            Some(entry) => (entry.observation, entry.cached_at, true),
+            None => match self.observe_protected_content_rights(
+                network,
+                &policy_source.evidence_rpc_urls,
+                policy.chain_id(),
+                call,
+            ) {
+                Ok(observation) => (observation, 0, false),
+                Err(response) => return response,
+            },
+        };
         let checked_at = (self.now_unix_seconds)().max(now);
         if let Err(err) = validate_finalized_observation_freshness(
             observation.finalized_block_timestamp,
@@ -1501,7 +1504,7 @@ impl ChainProvider {
             Ok(hash) => hash,
             Err(err) => return Response::error("invalid_evidence", &err.to_string()),
         };
-        if !cache_hit {
+        if use_cache && !cache_hit {
             self.cache_rights_observation(cache_key, observation, acquired_at);
         }
         Response::ok(json!({
@@ -1630,7 +1633,7 @@ impl ChainProvider {
         if binding.ledger == EVM_ZERO_ADDRESS && binding.token_id == "0x0" {
             return Err(Response::error(
                 "item_binding_not_final",
-                "the content access id is not bound at the finalized block",
+                "the content access id is not bound at the corroborated head block",
             ));
         }
         if parse_evm_contract_address(&binding.ledger).ok() != Some(channel)
@@ -2834,9 +2837,9 @@ impl ChainProvider {
                 // `Latest` is the upfront "is this copy theirs" check. The
                 // grant is readable at the block that carries the
                 // acquisition, so reading it at finality would deny a
-                // transaction the caller watched confirm. Releasing the key
-                // is gated separately, on finalized evidence; `Finalized`
-                // lets the open ask that same question before custody does.
+                // transaction the caller watched confirm. Key release also
+                // reads corroborated `Head` (`"latest"`) uncached across
+                // >= 2 RPC sources; `Finalized` remains when explicitly requested.
                 block: match block {
                     ProtectedContentAccessBlock::Finalized => {
                         ProtectedContentRightsBlock::Finalized
@@ -3815,7 +3818,7 @@ impl ChainProvider {
             .evm_rpc(
                 &source_network,
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
             )
             .ok()
             .and_then(|value| evm_finalized_block(&value).ok())
@@ -4200,7 +4203,7 @@ impl ChainProvider {
                 "item",
                 "finalized_block",
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
             )
             .and_then(|value| evm_finalized_block(&value).ok())
         {
@@ -4435,7 +4438,7 @@ impl ChainProvider {
                 "kid_binding",
                 "finalized_block",
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
             )
             .and_then(|value| evm_finalized_block(&value).ok())
         {
@@ -4658,7 +4661,7 @@ impl ChainProvider {
                 "item_offers",
                 "finalized_block",
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
             )
             .and_then(|value| evm_finalized_block(&value).ok())
         {
@@ -4962,17 +4965,15 @@ impl ChainProvider {
             }
             return Err(Response::error(
                 "insufficient_rights_observations",
-                "protected-content evidence sources produced fewer than two matching finalized observations",
+                "protected-content evidence sources produced fewer than two matching observations",
             ));
         }
-        // Independent sources legitimately lag each other by a block or more
-        // in what they consider finalized (finality is monotone, so the
-        // lowest finalized head is final on every source). `pin_to_lowest_finalized`
-        // pins every source to that lowest finalized block -- the block must
-        // be canonical there by hash -- and the rights call is re-evaluated
-        // at exactly that block, so the corroboration compares the same
-        // finalized state everywhere instead of racing finality. R32 reuses
-        // this same algorithm for the item / kid-binding / item-offers reads.
+        // Independent sources legitimately lag each other by a block or more;
+        // `lowest_finalized_pin` pins every source to the lowest common block
+        // observed across sources (finalized or canonical head according to `call.block`),
+        // verified canonical by hash before re-evaluating the rights call so corroboration
+        // never races across block heights. R32 reuses this same algorithm for
+        // the item / kid-binding / item-offers reads.
         let successful = match lowest_finalized_pin(&observed) {
             None => observed
                 .iter()
@@ -5000,7 +5001,7 @@ impl ChainProvider {
         if successful.len() < 2 {
             return Err(Response::error(
                 "insufficient_rights_observations",
-                "protected-content evidence sources produced fewer than two matching finalized observations",
+                "protected-content evidence sources produced fewer than two matching observations",
             ));
         }
         let reference = successful[0];
@@ -5802,21 +5803,15 @@ enum ProtectedContentRightsObservationKind {
     Unbound(ContentAccessIdV1),
 }
 
-/// Which block a rights call is evaluated at. The two readers of `hasAccess`
-/// want genuinely different answers, so neither may assume the other's.
+/// Which block a rights call is evaluated at.
 ///
-/// `Finalized` is for evidence that authorizes releasing a content key: that
-/// decision is irreversible once the key is out, so it may only rest on state
-/// no reorg can take back.
+/// `Head` (`"latest"`) is used for both upfront access checks and key-release
+/// rights evidence so users do not wait 13–18 minutes for L1 finality on L2s.
+/// Every source is still pinned to one common block (`requireCanonical: true`)
+/// and corroborated across >= 2 independent RPC sources.
 ///
-/// `Head` is for the upfront check that decides whether a principal may be
-/// shown an asset as theirs. The grant lands in the very block that carries
-/// the acquisition -- a mint is readable by `hasAccess` at its own block --
-/// while finality on an L2 trails the head by many minutes. Reading that
-/// check at `Finalized` would answer "no such content" about a transaction
-/// the caller has already watched confirm, which is why this exists.
-/// Corroboration is unchanged either way: every source is pinned to one
-/// common block and must agree there.
+/// `Finalized` (`"finalized"`) remains available when a caller explicitly asks
+/// for L1 finality (e.g., mixed-version diagnostics).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProtectedContentRightsBlock {
     Finalized,

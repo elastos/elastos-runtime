@@ -1206,7 +1206,7 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
             "needsApproval": false,
             "items": [],
             "note": note,
-            "finalityLagSecs": crate::protected_content_runtime::RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS,
+            "finalityLagSecs": 0,
         })
     );
 
@@ -1294,7 +1294,6 @@ fn a_balance_below_the_price_is_told_apart_from_one_that_covers_it() {
 /// catalog answer, whether the index answered or not.
 #[test]
 fn test_catalog_answer_carries_runtime_finality_lag() {
-    let lag = crate::protected_content_runtime::RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS;
     assert_eq!(
         market_catalog_items_answer(9, &[]),
         json!({
@@ -1302,11 +1301,11 @@ fn test_catalog_answer_carries_runtime_finality_lag() {
             "unavailable": false,
             "needsApproval": false,
             "items": [],
-            "finalityLagSecs": lag,
+            "finalityLagSecs": 0,
         })
     );
     assert_eq!(
         market_catalog_unavailable_answer(9, true, "x")["finalityLagSecs"],
-        json!(lag)
+        json!(0)
     );
 }

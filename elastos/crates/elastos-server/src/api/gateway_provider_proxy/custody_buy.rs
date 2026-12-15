@@ -529,22 +529,18 @@ pub(in crate::api::gateway) async fn resolve_runtime_custody_item_access(
     .await
 }
 
-/// The chain's grant of the item `kid` names to `buyer_account`, read the
-/// way custody reads it before any release: at the finalized block.
+/// The chain's grant of the item `kid` names to `buyer_account`, read at
+/// corroborated `latest`.
 pub(in crate::api::gateway) enum RuntimeCustodyFinalizedGrant {
-    /// Granted at finalized, with the evidence the copy records. Boxed: the
-    /// evidence dwarfs the other arms.
+    /// Granted at corroborated `latest`, with the evidence the copy records.
+    /// Boxed: the evidence dwarfs the other arms.
     Granted(Box<ResolvedProtectedContentPurchaseAccess>),
-    /// Granted at the head only: a grant still being confirmed, which
-    /// custody would refuse until finality reaches it.
-    Confirming,
-    /// Granted at neither.
+    /// Not granted at corroborated `latest`.
     NotGranted,
 }
 
-/// Read the grant a copy is built on: at finalized, and -- only when
-/// finalized says no -- at the head, to tell a grant still being confirmed
-/// from none at all. A chain that cannot answer either read is an error.
+/// Read the grant a copy is built on at corroborated `latest`. A chain that
+/// cannot answer is an error.
 pub(in crate::api::gateway) async fn resolve_runtime_custody_finalized_grant(
     state: &GatewayState,
     chain_namespace: &str,
@@ -559,28 +555,14 @@ pub(in crate::api::gateway) async fn resolve_runtime_custody_finalized_grant(
         chain_namespace,
         kid,
         buyer_account,
-        &format!("{request_id}:finalized"),
-        Some("finalized"),
+        request_id,
+        None,
     )
     .await?
     {
         return Ok(RuntimeCustodyFinalizedGrant::Granted(Box::new(access)));
     }
-    let at_head = runtime_custody_access_on_chain(
-        state,
-        network,
-        chain_namespace,
-        kid,
-        buyer_account,
-        &format!("{request_id}:head"),
-        None,
-    )
-    .await?;
-    Ok(if at_head.is_some() {
-        RuntimeCustodyFinalizedGrant::Confirming
-    } else {
-        RuntimeCustodyFinalizedGrant::NotGranted
-    })
+    Ok(RuntimeCustodyFinalizedGrant::NotGranted)
 }
 
 /// Whether `buyer_account` holds access to `item` itself -- asked by the item
@@ -656,8 +638,8 @@ impl std::error::Error for RuntimeCustodyAccessUnanswered {}
 
 /// The one read both access questions share. `chain_namespace` is the chain
 /// the answer must be on, as the package or the item names it. `block` is
-/// `None` for the chain provider's default, the head, or `Some("finalized")`
-/// for the block custody reads before any release.
+/// `None` for the chain provider's default corroborated head (`"latest"`), or
+/// `Some("finalized")` when a finalized read is explicitly requested.
 async fn runtime_custody_access_on_chain(
     state: &GatewayState,
     network: &str,
@@ -957,8 +939,8 @@ pub(in crate::api::gateway) fn pending_stages(
 /// The `.ddrm` capsule is made of public material — the metadata document the
 /// token URI resolves to, and the content the listing names — so the only
 /// question is whether the copy is theirs to hold. That answer lives on the
-/// chain and nowhere else: the access token, read at the finalized block for
-/// the wallet account this principal transacts with. A purchase record on this Home
+/// chain and nowhere else: the access token, read at the corroborated head
+/// block for the wallet account this principal transacts with. A purchase record on this Home
 /// is neither necessary nor sufficient, which is the point. It is not necessary
 /// because someone who bought on one Home owns the same token on another, and
 /// it is not sufficient because a record is local state and the grant is not.
@@ -1054,9 +1036,8 @@ pub(crate) async fn runtime_custody_download_owned_copy_via_gateway(
     }))
 }
 
-/// The grant a download builds a copy on, read at finalized as custody will
-/// read it. A chain that cannot answer is unavailable, not a "no"; a grant
-/// only the head has is `access_confirming`; none at all is `no_access`.
+/// The grant a download builds a copy on, read at corroborated `latest`. A
+/// chain that cannot answer is unavailable, not a "no"; none at all is `no_access`.
 async fn runtime_custody_download_grant(
     state: &GatewayState,
     chain_namespace: &str,
@@ -1077,9 +1058,6 @@ async fn runtime_custody_download_grant(
     .map_err(download_unavailable!())?
     {
         RuntimeCustodyFinalizedGrant::Granted(access) => return Ok(*access),
-        RuntimeCustodyFinalizedGrant::Confirming => {
-            crate::protected_content_runtime::RuntimeCustodyDownloadRefusal::Confirming
-        }
         RuntimeCustodyFinalizedGrant::NotGranted => {
             crate::protected_content_runtime::RuntimeCustodyDownloadRefusal::NoAccess
         }
@@ -1088,7 +1066,7 @@ async fn runtime_custody_download_grant(
         line = line!(),
         %request_id,
         code = refusal.code(),
-        "runtime custody download: the chain does not grant this account the copy at finalized"
+        "runtime custody download: the chain does not grant this account the copy"
     );
     Err(refusal.error())
 }

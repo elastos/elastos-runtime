@@ -89,9 +89,6 @@ pub(crate) const RUNTIME_CUSTODY_GRANT_STAGE: &str = "grant";
 pub(crate) const RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE: &str =
     "Runtime custody open is denied before purchase";
 
-pub(crate) const RUNTIME_CUSTODY_OPEN_FINALIZING_MESSAGE: &str =
-    "Runtime custody open awaits chain finality of the acquisition";
-
 pub(crate) const RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE: &str =
     "Runtime custody decrypt provider is unavailable";
 
@@ -1369,51 +1366,6 @@ async fn runtime_custody_access_at(
     }
 }
 
-/// Whether an open should wait for finality instead of asking custody now.
-///
-/// Custody releases a key only on finalized rights evidence, while an
-/// acquisition is readable at the head seconds after it confirms. Inside that
-/// lag, every custody node would answer "unbound" and the open would fail
-/// after spending a Wallet approval. This asks the same question custody will
-/// ask first, and answers `finalizing` when only the head has the grant.
-///
-/// It only ever turns a certain failure into a wait: when the copy is already
-/// finalized, not granted at the head either, or the chain cannot answer, it
-/// returns `None` and the open proceeds exactly as before. OPEN-LOOP OP2: it
-/// is asked however long ago the copy confirmed, so no Wallet request is
-/// raised that cannot lead to a release.
-pub(crate) async fn runtime_custody_open_finality_progress(
-    registry: &ProviderRegistry,
-    network: &str,
-    wallet: &str,
-    content_access_id: ContentAccessIdV1,
-    request_id: &str,
-    confirmed_at: u64,
-    now: u64,
-) -> Option<RuntimeCustodyOpenProgress> {
-    let read = |block| {
-        runtime_custody_access_at(
-            registry,
-            network,
-            wallet,
-            content_access_id,
-            request_id,
-            block,
-        )
-    };
-    if !matches!(read("finalized").await, RuntimeCustodyAccessAt::NotGranted) {
-        return None;
-    }
-    if !matches!(read("latest").await, RuntimeCustodyAccessAt::Granted) {
-        return None;
-    }
-    let expected = confirmed_at.saturating_add(RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS);
-    // A lag longer than usual reads as "any moment now", never a time gone by.
-    Some(RuntimeCustodyOpenProgress::finalizing(
-        expected.max(now.saturating_add(60)),
-    ))
-}
-
 /// Where a viewer's access to an item comes from. A completed purchase by
 /// this principal is today's only source; another source is one more variant.
 enum RuntimeCustodyViewerAccess {
@@ -1648,13 +1600,11 @@ pub(crate) async fn open_runtime_custody_viewer(
         Some(policy) => buy.with_sealed_policy(policy)?,
         None => buy,
     };
-    // Inside the finality lag custody would refuse this copy as unbound, and
-    // only after the Wallet approved the release. Ask first and answer a wait.
-    // A resumed approval is past this point already and is left to finish.
     if resumed_pending_release.is_none() {
         // A granted copy rests on nothing but the grant, so the grant is read
-        // again, at finalized, before anything is asked of the Wallet: an
-        // admin removed from the channel is refused here, not after approving.
+        // again, at corroborated `latest`, before anything is asked of the
+        // Wallet: an admin removed from the channel is refused here, not after
+        // approving.
         if let RuntimeCustodyPurchaseProgress::Granted { .. } = &purchase.progress {
             match runtime_custody_access_at(
                 registry.as_ref(),
@@ -1662,7 +1612,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                 &purchase.address,
                 draft.content_access_id(),
                 &format!("open-grant:{}", hex::encode(mint_id.as_bytes())),
-                "finalized",
+                "latest",
             )
             .await
             {
@@ -1682,27 +1632,6 @@ pub(crate) async fn open_runtime_custody_viewer(
                 // A chain that cannot answer here leaves the answer to
                 // custody, which reads the same grant before any release.
                 RuntimeCustodyAccessAt::Granted | RuntimeCustodyAccessAt::Unanswered => {}
-            }
-        }
-        if let RuntimeCustodyPurchaseProgress::Complete { terminal } = &purchase.progress {
-            if let Some(progress) = runtime_custody_open_finality_progress(
-                registry.as_ref(),
-                &purchase.network,
-                &purchase.address,
-                draft.content_access_id(),
-                &format!("open-finality:{}", hex::encode(mint_id.as_bytes())),
-                terminal.confirmed_at,
-                crate::auth::now_ts(),
-            )
-            .await
-            {
-                tracing::debug!(
-                    stage = progress.stage_label(),
-                    "runtime custody open: acquisition awaits finality, answering with typed open progress"
-                );
-                return Err(anyhow::Error::new(progress)
-                    .context(format!("{}:{}", file!(), line!()))
-                    .context(RUNTIME_CUSTODY_OPEN_FINALIZING_MESSAGE));
             }
         }
     }
@@ -2876,36 +2805,22 @@ impl crate::protected_content_pool_open::PoolOpenPorts for RuntimePoolOpenPorts<
 
     async fn rights_denied_verdict(
         &self,
-        now: u64,
+        _now: u64,
     ) -> crate::protected_content_pool_open::RightsDeniedVerdict {
         use crate::protected_content_pool_open::{
             rights_denied_class, RightsDeniedClass, RightsDeniedVerdict,
         };
         let request_id = format!("open-pool-denied:{}", hex::encode(self.mint_id.as_bytes()));
-        let read = |block| {
-            runtime_custody_access_at(
-                self.registry.as_ref(),
-                &self.purchase.network,
-                &self.purchase.address,
-                self.draft.content_access_id(),
-                &request_id,
-                block,
-            )
-        };
-        let finalized = read("finalized").await;
-        let latest = read("latest").await;
-        match rights_denied_class(finalized, latest) {
-            RightsDeniedClass::Finalizing => {
-                let confirmed_at = match &self.purchase.progress {
-                    RuntimeCustodyPurchaseProgress::Complete { terminal } => terminal.confirmed_at,
-                    _ => now,
-                };
-                let expected =
-                    confirmed_at.saturating_add(RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS);
-                RightsDeniedVerdict::Finalizing(RuntimeCustodyOpenProgress::finalizing(
-                    expected.max(now.saturating_add(60)),
-                ))
-            }
+        let latest = runtime_custody_access_at(
+            self.registry.as_ref(),
+            &self.purchase.network,
+            &self.purchase.address,
+            self.draft.content_access_id(),
+            &request_id,
+            "latest",
+        )
+        .await;
+        match rights_denied_class(latest) {
             RightsDeniedClass::Denied => RightsDeniedVerdict::Denied,
             RightsDeniedClass::Unavailable => RightsDeniedVerdict::Unavailable,
         }

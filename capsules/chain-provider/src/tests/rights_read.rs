@@ -36,7 +36,7 @@ fn rights_script_at(
         ScriptedReply::rpc("eth_chainId", json!([]), json!("0x14")),
         ScriptedReply::rpc(
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json_at("0x2a", BLOCK_HASH, finalized_block_timestamp),
         ),
         ScriptedReply::rpc(
@@ -83,25 +83,24 @@ fn cache_hit_now() -> u64 {
 }
 
 #[test]
-fn a_positive_corroborated_finalized_rights_read_is_cached() {
+fn head_rights_evidence_is_never_served_from_cache() {
     CACHE_HIT_NOW.store(RIGHTS_EVIDENCE_NOW, Ordering::SeqCst);
     let operation = protected_content_signed_operation();
     let (first, first_counter) =
-        spawn_scripted_rpc_server(rights_script(&operation, Duration::ZERO));
+        spawn_scripted_rpc_server(twice(rights_script(&operation, Duration::ZERO)));
     let (second, second_counter) =
-        spawn_scripted_rpc_server(rights_script(&operation, Duration::ZERO));
+        spawn_scripted_rpc_server(twice(rights_script(&operation, Duration::ZERO)));
     let mut provider = rights_provider(vec![first, second]);
     provider.now_unix_seconds = cache_hit_now;
 
     let first_evidence = evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation)));
     CACHE_HIT_NOW.store(RIGHTS_EVIDENCE_NOW + 10, Ordering::SeqCst);
-    let cached_evidence = evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation)));
+    let second_evidence = evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation)));
     assert!(first_evidence.has_access());
-    assert!(cached_evidence.has_access());
-    assert_eq!(cached_evidence.acquired_at(), first_evidence.acquired_at());
-    assert_eq!(cached_evidence.expires_at(), first_evidence.expires_at());
-    assert_eq!(requests(&first_counter), 3);
-    assert_eq!(requests(&second_counter), 3);
+    assert!(second_evidence.has_access());
+    assert_eq!(requests(&first_counter), 6);
+    assert_eq!(requests(&second_counter), 6);
+    assert!(provider.rights_cache.lock().unwrap().entries.is_empty());
 }
 
 #[test]
@@ -132,55 +131,65 @@ fn rights_cache_has_a_hard_entry_cap_and_evicts_the_oldest_entry() {
     assert_eq!(cache.entries.front().unwrap().0.data, "0x1");
 }
 
-static CACHE_TTL_NOW: AtomicU64 = AtomicU64::new(RIGHTS_EVIDENCE_NOW);
-
-fn cache_ttl_now() -> u64 {
-    CACHE_TTL_NOW.load(Ordering::SeqCst)
-}
-
 #[test]
 fn rights_cache_entry_expires_after_its_short_ttl() {
-    CACHE_TTL_NOW.store(RIGHTS_EVIDENCE_NOW, Ordering::SeqCst);
-    let operation = protected_content_signed_operation();
-    let (first, first_counter) =
-        spawn_scripted_rpc_server(twice(rights_script(&operation, Duration::ZERO)));
-    let (second, second_counter) =
-        spawn_scripted_rpc_server(twice(rights_script(&operation, Duration::ZERO)));
-    let mut provider = rights_provider(vec![first, second]);
-    provider.now_unix_seconds = cache_ttl_now;
-
-    ok_data(read_rights_evidence(&mut provider, &operation));
-    CACHE_TTL_NOW.store(RIGHTS_EVIDENCE_NOW + 16, Ordering::SeqCst);
-    ok_data(read_rights_evidence(&mut provider, &operation));
-    assert_eq!(requests(&first_counter), 6);
-    assert_eq!(requests(&second_counter), 6);
-}
-
-static CACHE_AGE_NOW: AtomicU64 = AtomicU64::new(RIGHTS_EVIDENCE_NOW);
-
-fn cache_age_now() -> u64 {
-    CACHE_AGE_NOW.load(Ordering::SeqCst)
+    let provider = ChainProvider::new();
+    let key = RightsCacheKey {
+        network_id: "esc-local".to_string(),
+        chain_id: 20,
+        contract: "0x0000000000000000000000000000000000000001".to_string(),
+        data: "0xttl".to_string(),
+        query_kind: "finalized_rights",
+    };
+    provider.cache_rights_observation(
+        key.clone(),
+        ProtectedContentRightsObservation {
+            chain_id: 20,
+            finalized_block_number: 1,
+            finalized_block_hash: Digest32::new([1u8; 32]),
+            finalized_block_timestamp: RIGHTS_EVIDENCE_NOW - 5,
+            outcome: ProtectedContentRightsObservationKind::HasAccess(true),
+        },
+        RIGHTS_EVIDENCE_NOW,
+    );
+    let op_expiry = RIGHTS_EVIDENCE_NOW + 1_000;
+    assert!(provider
+        .cached_rights_observation(&key, RIGHTS_EVIDENCE_NOW + 10, op_expiry)
+        .is_some());
+    assert!(provider
+        .cached_rights_observation(&key, RIGHTS_EVIDENCE_NOW + 16, op_expiry)
+        .is_none());
 }
 
 #[test]
 fn rights_cache_entry_is_invalidated_when_its_finalized_block_gets_too_old() {
-    CACHE_AGE_NOW.store(RIGHTS_EVIDENCE_NOW, Ordering::SeqCst);
-    let operation = protected_content_signed_operation();
-    let script = rights_script_at(&operation, Duration::ZERO, true, RIGHTS_EVIDENCE_NOW - 5);
-    let (first, first_counter) = spawn_scripted_rpc_server(twice(script.clone()));
-    let (second, second_counter) = spawn_scripted_rpc_server(twice(script));
-    let mut provider = rights_provider(vec![first, second]);
-    provider.now_unix_seconds = cache_age_now;
+    let mut provider = ChainProvider::new();
     provider.protected_content_max_finalized_block_age_secs = 6;
-
-    ok_data(read_rights_evidence(&mut provider, &operation));
-    CACHE_AGE_NOW.store(RIGHTS_EVIDENCE_NOW + 2, Ordering::SeqCst);
-    assert_eq!(
-        error_code(read_rights_evidence(&mut provider, &operation)),
-        "stale_rights_finalized_observation"
+    let key = RightsCacheKey {
+        network_id: "esc-local".to_string(),
+        chain_id: 20,
+        contract: "0x0000000000000000000000000000000000000001".to_string(),
+        data: "0xage".to_string(),
+        query_kind: "finalized_rights",
+    };
+    provider.cache_rights_observation(
+        key.clone(),
+        ProtectedContentRightsObservation {
+            chain_id: 20,
+            finalized_block_number: 1,
+            finalized_block_hash: Digest32::new([2u8; 32]),
+            finalized_block_timestamp: RIGHTS_EVIDENCE_NOW - 5,
+            outcome: ProtectedContentRightsObservationKind::HasAccess(true),
+        },
+        RIGHTS_EVIDENCE_NOW,
     );
-    assert_eq!(requests(&first_counter), 6);
-    assert_eq!(requests(&second_counter), 6);
+    let op_expiry = RIGHTS_EVIDENCE_NOW + 1_000;
+    assert!(provider
+        .cached_rights_observation(&key, RIGHTS_EVIDENCE_NOW, op_expiry)
+        .is_some());
+    assert!(provider
+        .cached_rights_observation(&key, RIGHTS_EVIDENCE_NOW + 2, op_expiry)
+        .is_none());
 }
 
 #[test]

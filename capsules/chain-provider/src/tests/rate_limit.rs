@@ -320,7 +320,7 @@ fn verified_listing_script() -> Vec<ScriptedReply> {
         chain_id_reply(),
         ScriptedReply::rpc(
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", FINALIZED_HASH),
         ),
         ScriptedReply::rpc(
@@ -455,7 +455,7 @@ fn item_script() -> Vec<ScriptedReply> {
         chain_id_reply(),
         ScriptedReply::rpc(
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", FINALIZED_HASH),
         ),
         ScriptedReply::rpc(
@@ -501,7 +501,7 @@ fn market_kid_binding_read_stops_once_two_sources_agree() {
             chain_id_reply(),
             ScriptedReply::rpc(
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
                 finalized_block_json("0x2c", FINALIZED_HASH),
             ),
             ScriptedReply::rpc(
@@ -553,7 +553,7 @@ fn rights_read_stops_once_two_sources_agree() {
             chain_id_reply(),
             ScriptedReply::rpc(
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
                 finalized_block_json("0x2a", FINALIZED_HASH),
             ),
             ScriptedReply::rpc(
@@ -589,7 +589,7 @@ fn market_item_offers_read_stops_once_two_sources_agree() {
             chain_id_reply(),
             ScriptedReply::rpc(
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
                 finalized_block_json("0x2c", FINALIZED_HASH),
             ),
             ScriptedReply::rpc(

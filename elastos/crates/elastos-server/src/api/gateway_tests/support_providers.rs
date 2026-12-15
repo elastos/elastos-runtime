@@ -760,7 +760,7 @@ impl Provider for MockChainProvider {
                         return Ok(json!({
                             "status": "error",
                             "code": "item_binding_not_final",
-                            "message": "the content access id is not bound at the finalized block",
+                            "message": "the content access id is not bound at the corroborated head block",
                         }));
                     }
                     use elastos_protected_content_contracts::{

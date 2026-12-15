@@ -290,7 +290,7 @@ fn finalized_rights_script(operation: &SignedRuntimeReleaseOperationV2) -> Vec<S
         ScriptedReply::rpc("eth_chainId", json!([]), json!("0x14")),
         ScriptedReply::rpc(
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2a", BLOCK_HASH),
         ),
         ScriptedReply::rpc(
@@ -454,10 +454,10 @@ fn v1_operation_still_needs_configured_issuer() {
 }
 
 #[test]
-fn v2_evidence_reads_finalized_block_only() {
+fn v2_evidence_reads_corroborated_head_block() {
     let operation = signed_runtime_operation_v2(0x43);
     let mut provider = v2_rights_provider(&operation);
-    // The scripted sources answer only `finalized` and a call pinned to that
+    // The scripted sources answer only `latest` and a call pinned to that
     // block's hash; any other block would not match the script.
     let data = ok_data(read_evidence(&mut provider, contract_hex(&operation)));
     assert_eq!(data["finalized_block_number"], 0x2a);
@@ -491,12 +491,12 @@ fn guard_adv02_v2_rights_signed_by_another_wallet_are_refused_before_any_read() 
     ok_data(read_evidence(&mut provider, contract_hex(&genuine)));
 }
 
-/// Gate (b): the read is the finalized block's even when the head already
-/// grants access. Each source's chain state answers both blocks: the head
-/// says yes, the finalized block says no, so the evidence must say no and
-/// name the finalized block. A read at the head would grant access.
+/// Gate (b): rights evidence reads the corroborated `latest` (`Head`) block so
+/// buyers are not blocked waiting for L1 finality when the head already grants
+/// access. Each source's chain state answers both blocks: `finalized` says no,
+/// `latest` says yes, so the evidence must say yes and name `HEAD_HASH`.
 #[test]
-fn guard_v2_evidence_ignores_access_granted_only_at_the_head() {
+fn guard_v2_evidence_reads_corroborated_head_even_before_finalized() {
     const HEAD_HASH: &str = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     let operation = signed_runtime_operation_v2(0x43);
     let policy = operation.statement().policy_body();
@@ -564,28 +564,28 @@ fn guard_v2_evidence_ignores_access_granted_only_at_the_head() {
     provider.sleep = record_sleep;
     provider.now_unix_seconds = rights_evidence_now;
     let data = ok_data(read_evidence(&mut provider, contract_hex(&operation)));
-    assert_eq!(data["finalized_block_hash"], BLOCK_HASH);
-    assert!(!evidence_of(&data).has_access());
+    assert_eq!(data["finalized_block_hash"], HEAD_HASH);
+    assert!(evidence_of(&data).has_access());
 }
 
-/// Gate (b): evidence is read at the finalized block only. Sources that have
-/// no finalized block yield no evidence. Positive control:
-/// `v2_evidence_reads_finalized_block_only`.
+/// Gate (b): evidence requires a canonical `latest` block. Sources that have
+/// no `latest` block yield no evidence. Positive control:
+/// `v2_evidence_reads_corroborated_head_block`.
 #[test]
-fn guard_adv02_v2_evidence_is_refused_without_a_finalized_block() {
+fn guard_adv02_v2_evidence_is_refused_without_a_head_block() {
     let operation = signed_runtime_operation_v2(0x43);
-    let no_finalized_block = || {
+    let no_head_block = || {
         vec![
             ScriptedReply::rpc("eth_chainId", json!([]), json!("0x14")),
             ScriptedReply::rpc(
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
                 Value::Null,
             ),
         ]
     };
-    let (first, _) = spawn_scripted_rpc_server(no_finalized_block());
-    let (second, _) = spawn_scripted_rpc_server(no_finalized_block());
+    let (first, _) = spawn_scripted_rpc_server(no_head_block());
+    let (second, _) = spawn_scripted_rpc_server(no_head_block());
     let mut provider = provider_with_rights_rpc_and_policies(
         "http://127.0.0.1:9".to_string(),
         "0x12345678",

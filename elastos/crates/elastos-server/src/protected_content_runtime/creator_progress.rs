@@ -265,6 +265,7 @@ impl RuntimeCustodyEffectPending {
 
     /// Confirmed already; waiting for chain finality, expected near
     /// `ready_at` (unix seconds). Never needs a person.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn awaiting_finality(ready_at: u64) -> Self {
         Self {
             reason: RuntimeCustodyEffectPendingReason::ChainSettlement,

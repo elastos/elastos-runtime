@@ -51,7 +51,7 @@ use crate::protected_content_runtime::{
     invoke_json_provider_classified, invoke_json_provider_with_transport,
     load_runtime_custody_listing, resolve_runtime_rights_policy, runtime_release_journal,
     verify_fresh_runtime_custody_availability, ProviderInvocationFailure, RuntimeCustodyAccessAt,
-    RuntimeCustodyOpenProgress, RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS,
+    RuntimeCustodyOpenProgress,
 };
 
 #[path = "gateway_public_web_viewer_parts.rs"]
@@ -227,7 +227,7 @@ struct PublicCustodySession {
     network: String,
     content_access_id: ContentAccessIdV1,
     /// When the wallet's access was last confirmed: the open, then each
-    /// re-check the chain answered with finalized access.
+    /// re-check the chain answered with corroborated access.
     last_rights_check_at: u64,
 }
 
@@ -265,11 +265,11 @@ impl GatewayPublicWebViewerBackend {
         )
     }
 
-    /// Re-confirms an open session's access on chain, the same way prepare
-    /// does. Only finalized access lets the read go on and moves the check
-    /// forward; access gone ends the session; anything else fails this read
-    /// and leaves the session for a retry. No lock is held across the chain
-    /// calls, so every read that finds the check due runs it.
+    /// Re-confirms an open session's access on chain at corroborated `latest`,
+    /// the same way prepare does. Only granted access lets the read go on and
+    /// moves the check forward; access gone ends the session; anything else
+    /// fails this read and leaves the session for a retry. No lock is held
+    /// across the chain calls, so every read that finds the check due runs it.
     async fn recheck_rights(
         &self,
         handle: &PoolViewerHandle,
@@ -278,30 +278,27 @@ impl GatewayPublicWebViewerBackend {
         now: u64,
     ) -> Result<(), PublicWebViewerError> {
         let registry = self.registry()?;
-        let access_at = |block| {
-            chain_access_state(
-                registry.as_ref(),
-                &session.network,
-                &session.wallet,
-                session.content_access_id,
-                request_id,
-                block,
-            )
-        };
-        let finalized = access_at("finalized").await;
-        if finalized == RuntimeCustodyAccessAt::Granted {
-            let mut store = self
-                .sessions
-                .lock()
-                .map_err(backend_step("viewer session store"))?;
-            if let Some(live) = store.entries.get_mut(handle) {
-                live.last_rights_check_at = live.last_rights_check_at.max(now);
+        match chain_access_state(
+            registry.as_ref(),
+            &session.network,
+            &session.wallet,
+            session.content_access_id,
+            request_id,
+            "latest",
+        )
+        .await
+        {
+            RuntimeCustodyAccessAt::Granted => {
+                let mut store = self
+                    .sessions
+                    .lock()
+                    .map_err(backend_step("viewer session store"))?;
+                if let Some(live) = store.entries.get_mut(handle) {
+                    live.last_rights_check_at = live.last_rights_check_at.max(now);
+                }
+                Ok(())
             }
-            return Ok(());
-        }
-        let latest = access_at("latest").await;
-        match crate::protected_content_pool_open::rights_denied_class(finalized, latest) {
-            RightsDeniedClass::Denied => {
+            RuntimeCustodyAccessAt::NotGranted => {
                 if let Ok(mut store) = self.sessions.lock() {
                     store.entries.remove(handle);
                     store.order.retain(|candidate| candidate != handle);
@@ -310,7 +307,7 @@ impl GatewayPublicWebViewerBackend {
                 self.close_handle(handle).await;
                 Err(PublicWebViewerError::AccessEnded)
             }
-            RightsDeniedClass::Finalizing | RightsDeniedClass::Unavailable => Err(backend_failure(
+            RuntimeCustodyAccessAt::Unanswered => Err(backend_failure(
                 "rights re-check",
                 &"the chain did not confirm access; the read is refused for a retry",
             )),
@@ -367,33 +364,24 @@ impl GatewayPublicWebViewerBackend {
         )
         .await
         .map_err(backend_step("content availability"))?;
-        let finalized = chain_access_state(
+        match chain_access_state(
             registry.as_ref(),
             &listing.package.network,
             wallet,
             draft.content_access_id(),
             mint_id_text,
-            "finalized",
+            "latest",
         )
-        .await;
-        if finalized != RuntimeCustodyAccessAt::Granted {
-            let latest = chain_access_state(
-                registry.as_ref(),
-                &listing.package.network,
-                wallet,
-                draft.content_access_id(),
-                mint_id_text,
-                "latest",
-            )
-            .await;
-            return Err(
-                match crate::protected_content_pool_open::rights_denied_class(finalized, latest) {
-                    RightsDeniedClass::Denied => PublicWebViewerError::Forbidden,
-                    RightsDeniedClass::Finalizing | RightsDeniedClass::Unavailable => {
-                        backend_failure("rights check", &"the chain did not confirm access")
-                    }
-                },
-            );
+        .await
+        {
+            RuntimeCustodyAccessAt::Granted => {}
+            RuntimeCustodyAccessAt::NotGranted => return Err(PublicWebViewerError::Forbidden),
+            RuntimeCustodyAccessAt::Unanswered => {
+                return Err(backend_failure(
+                    "rights check",
+                    &"the chain did not confirm access",
+                ))
+            }
         }
         let policy = listing_policy(registry.as_ref(), &draft).await?;
         validate_resolved_policy_binding(
@@ -842,7 +830,7 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
             wallet,
             draft.content_access_id(),
             &hex::encode(mint_id.as_bytes()),
-            "finalized",
+            "latest",
         )
         .await
     }
@@ -1193,16 +1181,7 @@ impl PoolOpenPorts for OpenPorts<'_> {
             .map_err(|error| anyhow::anyhow!("public viewer release resume failed: {error:?}"))
     }
 
-    async fn rights_denied_verdict(&self, now: u64) -> RightsDeniedVerdict {
-        let finalized = chain_access_state(
-            self.registry.as_ref(),
-            self.network,
-            self.wallet,
-            self.content_access_id,
-            self.request_id,
-            "finalized",
-        )
-        .await;
+    async fn rights_denied_verdict(&self, _now: u64) -> RightsDeniedVerdict {
         let latest = chain_access_state(
             self.registry.as_ref(),
             self.network,
@@ -1212,12 +1191,7 @@ impl PoolOpenPorts for OpenPorts<'_> {
             "latest",
         )
         .await;
-        match crate::protected_content_pool_open::rights_denied_class(finalized, latest) {
-            RightsDeniedClass::Finalizing => {
-                RightsDeniedVerdict::Finalizing(RuntimeCustodyOpenProgress::finalizing(
-                    now.saturating_add(RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS),
-                ))
-            }
+        match crate::protected_content_pool_open::rights_denied_class(latest) {
             RightsDeniedClass::Denied => RightsDeniedVerdict::Denied,
             RightsDeniedClass::Unavailable => RightsDeniedVerdict::Unavailable,
         }
@@ -1718,12 +1692,12 @@ mod tests {
         assert_eq!(stamp(&backend, handle), Some(1_000));
     }
 
-    /// Past the interval, finalized access advances the stamp; it is the only
-    /// answer that does.
+    /// Past the interval, corroborated `latest` access advances the stamp;
+    /// it is the only answer that does.
     #[tokio::test]
     async fn confirmed_access_advances_the_rights_check() {
         let directory = tempfile::tempdir().unwrap();
-        let (backend, chain) = backend_with_chain(directory.path(), Some(true), None).await;
+        let (backend, chain) = backend_with_chain(directory.path(), None, Some(true)).await;
         let mint_id = Digest32::new([4; 32]);
         let handle = [5; 32];
         let mut opened = session(WALLET, mint_id, 5_000);
@@ -1734,11 +1708,11 @@ mod tests {
         let result = read_at(&backend, handle, mint_id, now).await;
 
         assert_ne!(result.err(), Some(PublicWebViewerError::AccessEnded));
-        assert_eq!(*chain.calls.lock().unwrap(), ["finalized"]);
+        assert_eq!(*chain.calls.lock().unwrap(), ["latest"]);
         assert_eq!(stamp(&backend, handle), Some(now));
     }
 
-    /// Access gone on both blocks ends the session with `access_ended`
+    /// Access gone at `latest` ends the session with `access_ended`
     /// before any part is read.
     #[tokio::test]
     async fn lost_access_ends_the_session() {
@@ -1763,11 +1737,11 @@ mod tests {
         assert_eq!(stamp(&backend, handle), None);
     }
 
-    /// A chain that cannot answer, or answers "not final yet", fails the read
-    /// closed but keeps the session and its stamp for a retry.
+    /// A chain that cannot answer fails the read closed but keeps the
+    /// session and its stamp for a retry.
     #[tokio::test]
     async fn an_unanswered_rights_check_fails_closed_and_keeps_the_session() {
-        for (finalized, latest) in [(None, None), (Some(false), Some(true)), (Some(false), None)] {
+        for (finalized, latest) in [(None, None), (Some(false), None)] {
             let directory = tempfile::tempdir().unwrap();
             let (backend, _chain) = backend_with_chain(directory.path(), finalized, latest).await;
             let mint_id = Digest32::new([4; 32]);

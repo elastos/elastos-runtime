@@ -57,7 +57,7 @@ use crate::protected_content_runtime::{
     runtime_custody_open_unavailable, RuntimeCustodyAccessAt, RuntimeCustodyOpenProgress,
     RuntimeCustodyPoolContentUnavailable, OPEN_ISSUED_AT_BACKDATE_SECS,
     RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE, RUNTIME_CUSTODY_NO_ELIGIBLE_SERVER_MESSAGE,
-    RUNTIME_CUSTODY_OPEN_FINALIZING_MESSAGE, RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE,
+    RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE,
     RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE, RUNTIME_CUSTODY_UNRESOLVED_MESSAGE,
 };
 
@@ -575,46 +575,34 @@ pub(crate) fn device_issuer_of(
         .map_err(|_| anyhow::anyhow!("local Runtime device signing key is invalid"))
 }
 
-/// What a node's `rights_denied` means, from the chain at both blocks (F9,
-/// S4-Q17).
+/// What a node's `rights_denied` means, from the chain at the corroborated
+/// head (`"latest"`, F9 / S4-Q17).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RightsDeniedClass {
-    /// Only `latest` grants: custody waits for finality.
-    Finalizing,
-    /// Neither block grants: the open is denied.
+    /// The head does not grant access: the open is denied.
     Denied,
-    /// The chain cannot say, or it grants at `finalized`: retry.
+    /// The head still grants access or cannot be corroborated: retry.
     Unavailable,
 }
 
-/// `denied` only when finalized access is absent and the head agrees.
-pub(crate) fn rights_denied_class(
-    finalized: RuntimeCustodyAccessAt,
-    latest: RuntimeCustodyAccessAt,
-) -> RightsDeniedClass {
-    match (finalized, latest) {
-        (RuntimeCustodyAccessAt::NotGranted, RuntimeCustodyAccessAt::Granted) => {
-            RightsDeniedClass::Finalizing
+/// `denied` when the corroborated head confirms access is absent.
+pub(crate) fn rights_denied_class(latest: RuntimeCustodyAccessAt) -> RightsDeniedClass {
+    match latest {
+        RuntimeCustodyAccessAt::NotGranted => RightsDeniedClass::Denied,
+        RuntimeCustodyAccessAt::Granted | RuntimeCustodyAccessAt::Unanswered => {
+            RightsDeniedClass::Unavailable
         }
-        (RuntimeCustodyAccessAt::NotGranted, RuntimeCustodyAccessAt::NotGranted) => {
-            RightsDeniedClass::Denied
-        }
-        _ => RightsDeniedClass::Unavailable,
     }
 }
 
 /// [`RightsDeniedClass`] as the open answers it.
 pub(crate) enum RightsDeniedVerdict {
-    Finalizing(RuntimeCustodyOpenProgress),
     Denied,
     Unavailable,
 }
 
 fn rights_denied_error(verdict: RightsDeniedVerdict) -> anyhow::Error {
     match verdict {
-        RightsDeniedVerdict::Finalizing(progress) => anyhow::Error::new(progress)
-            .context(format!("{}:{}", file!(), line!()))
-            .context(RUNTIME_CUSTODY_OPEN_FINALIZING_MESSAGE),
         RightsDeniedVerdict::Denied => runtime_custody_open_denied(),
         RightsDeniedVerdict::Unavailable => runtime_custody_open_unavailable(
             RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE,
@@ -654,9 +642,8 @@ fn pool_unavailable(detail: String) -> anyhow::Error {
 /// OPEN-LOOP F2: what a failure after the Wallet signed answers. The signed
 /// rights are spent on this open's one release (rev14), and a resumable
 /// answer would re-run the open with a new Wallet request, so the open ends
-/// with the typed `content_unavailable` refusal and Retry. Only a final
-/// answer (a denial) stays as it is; a `finalizing` verdict here too (OP2:
-/// finality is read before the Wallet is asked).
+/// with the typed `content_unavailable` refusal and Retry; only a terminal
+/// denial stays `Denied`.
 fn after_approval_failure(error: anyhow::Error) -> anyhow::Error {
     match error.downcast_ref::<RuntimeCustodyOpenProgress>() {
         Some(progress) if !progress.resumable() => error,
