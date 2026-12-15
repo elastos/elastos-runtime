@@ -259,8 +259,6 @@ const summary = {
     { target: "assistant", title: "Assistant", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "home-agent", title: "Home Agent", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "creator", title: "Creator", attach_kind: "iframe", role: "app", target_kind: "app" },
-    { target: "elacity-player", title: "Player", attach_kind: "iframe", role: "viewer", target_kind: "app" },
-    { target: "elacity-reader", title: "Reader", attach_kind: "iframe", role: "viewer", target_kind: "app" },
     { target: "marketplace", title: "Marketplace", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "system", title: "System", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "wallet", title: "Wallet", attach_kind: "iframe", role: "app", target_kind: "app" },
@@ -1595,7 +1593,8 @@ for (const actor of ["assistant", "home-agent"]) {
     await new Promise(resolve => setTimeout(resolve, 0));
   }
   assert(shellMessages.some(m => m.payload?.result?.target === "marketplace"), "marketplace launch registered", shellMessages);
-  const marketSource = { parent: shellFrameWindow, postMessage() {} };
+  const marketReplies = [];
+  const marketSource = { parent: shellFrameWindow, postMessage(message) { marketReplies.push(message); } };
   sendChildMessage("null", marketSource, { type: "home:app-ready", homeToken: "marketplace-token" });
   const handoff = { type: "home:open-target", homeToken: "marketplace-token", target: "assistant", query: { model_cid: modelCid } };
   const count = () => shellMessages.filter(m => m.payload?.command === "open-target").length;
@@ -1612,15 +1611,67 @@ for (const actor of ["assistant", "home-agent"]) {
   assert(count() === before + 1, "Marketplace opens Assistant with exact CID", shellMessages);
   const opened = shellMessages.filter(m => m.payload?.command === "open-target").at(-1).payload;
   assert(opened.target === "assistant" && JSON.stringify(opened.query) === JSON.stringify({ model_cid: modelCid }), "exact Assistant handoff", opened);
+
+  // Neither viewer is in Home's summary. Only the exact Marketplace open grants one launch.
+  const mint = "ab".repeat(32);
+  const launch = async (requestId, target, query) => {
+    sendChildMessage("null", shellFrameWindow, {
+      type: "home:launch-target", requestId, target, query, homeToken: "gui-token",
+    });
+    return (await waitForShellResponse(shellMessages, requestId)).payload;
+  };
+  for (const target of ["elacity-player", "elacity-reader"]) {
+    const query = { mint_id: mint };
+    const open = { type: "home:open-target", homeToken: "marketplace-token", target, query };
+    const prior = count();
+    sendChildMessage("null", marketSource, open);
+    await settleLinks();
+    const command = shellMessages.filter(m => m.payload?.command === "open-target").at(-1).payload;
+    assert(count() === prior + 1 && command.target === target && command.query.mint_id === mint,
+      "Marketplace viewer open did not reach the desktop", command);
+    assert((await launch("other-" + target, target, { mint_id: "cd".repeat(32) })).error === "Home denied the shell launch",
+      "Marketplace viewer grant opened a different mint");
+    const reply = await launch("launch-" + target, target, command.query);
+    assert(reply.result?.target === target && requests.some(r => r.url === "/api/apps/home/launch"
+      && r.body?.target === target && r.body.query?.mint_id === mint), "Marketplace viewer launch failed", reply);
+    assert((await launch("replay-" + target, target, query)).error === "Home denied the shell launch",
+      "Marketplace viewer grant was reusable");
+    for (const invalid of [
+      { ...open, query: { mint_id: "bad" } },
+      { ...open, query: { mint_id: mint.toUpperCase() } },
+      { ...open, query: { mint_id: [mint] } },
+      { ...open, query: { ...query, extra: "x" } },
+      { ...open, extra: "x" },
+      { ...open, requestId: "invalid id" },
+      { ...open, requestId: "x".repeat(65) },
+    ]) sendChildMessage("null", marketSource, invalid);
+    await settleLinks();
+    assert(count() === prior + 1, "Marketplace forwarded a malformed viewer open", target);
+    const requestId = ("open-" + target).padEnd(64, "0");
+    sendChildMessage("null", marketSource, { ...open, requestId });
+    await settleLinks();
+    assert(count() === prior + 2 && marketReplies.some(message =>
+      message.type === "home:open-target-result" && message.requestId === requestId
+      && message.target === target && message.ok === true),
+    "Marketplace viewer open with a bounded request ID was not acknowledged", marketReplies);
+    assert((await launch("ack-" + target, target, query)).result?.target === target,
+      "Acknowledged Marketplace viewer open did not grant a launch");
+  }
+  const query = { mint_id: mint };
+  sendChildMessage("null", marketSource, { ...handoff, target: "archive-manager", query });
+  await settleLinks();
+  assert((await launch("market-archive", "archive-manager", query)).error === "Home denied the shell launch",
+    "Marketplace gained a hidden non-viewer launch");
 }
 
 // Open a published listing or return to Library through the actual shell listener.
 for (const app of ["creator", "elacity-player", "elacity-reader"]) {
-  const launchId = `launch-${app}`;
-  sendChildMessage("null", shellFrameWindow, {
-    type: "home:launch-target", requestId: launchId, target: app, query: {}, homeToken: "gui-token",
-  });
-  await waitForShellResponse(shellMessages, launchId);
+  if (app === "creator") {
+    sendChildMessage("null", shellFrameWindow, {
+      type: "home:launch-target", requestId: "launch-creator", target: app, query: {}, homeToken: "gui-token",
+    });
+    await waitForShellResponse(shellMessages, "launch-creator");
+  }
   const source = { parent: shellFrameWindow, postMessage() {} };
   const homeToken = `${app}-token`;
   sendChildMessage("null", source, { type: "home:app-ready", homeToken });
