@@ -94,6 +94,10 @@ class AptRetryTests(unittest.TestCase):
             for path in (archives, etc, shims):
                 path.mkdir()
             (etc / 'sources.list').write_text('deb https://archive.ubuntu.com/ubuntu noble main\n')
+            parts = etc / 'sources.list.d'
+            parts.mkdir()
+            (parts / 'ubuntu.sources').write_text('Types: deb\nURIs: https://archive.ubuntu.com/ubuntu\n')
+            (parts / 'microsoft-prod.list').write_text('deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n')
             payload = b'inert Ubuntu package'
             (archives / 'fixture_1_all.deb').write_bytes(b'x' * len(payload) if corrupt else payload)
             commands = {
@@ -106,6 +110,11 @@ class AptRetryTests(unittest.TestCase):
                 'sleep': 'pass',
                 'apt-get': '''
 if 'update' in args:
+    # A runner-added index returned 403 during Chromium setup. Only the
+    # isolated Ubuntu sources should participate in this refresh.
+    sources = next((a.split('=', 1)[1] for a in args if a.startswith('Dir::Etc::sourceparts=')), None)
+    if 'Dir::Etc::sourcelist=/dev/null' not in args or not sources or set(os.listdir(sources)) != {'sources.list', 'ubuntu.sources'}:
+        sys.exit(100)
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     failed = sum(c['command'] == 'apt-get' and 'update' in c['args'] for c in calls) - 1
     if failed < int(os.environ['FIXTURE_UPDATE_FAILURES']):
