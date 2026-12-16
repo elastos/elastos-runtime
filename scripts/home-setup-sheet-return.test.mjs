@@ -42,7 +42,7 @@ function fixture() {
     },
   });
   vm.runInContext(["typedReadinessStatus", "homeSetupStatus", "homeRecoveryStatus", "setupFinished",
-    "homeSetupNeedsAct", "setupSheetOpen", "yieldSetupSheet", "restoreSetupSheetOverlay", "openRecoveryAct",
+    "homeSetupNeedsAct", "setupSheetOpen", "yieldSetupSheet", "yieldSetupSheetIfOverlay", "restoreSetupSheetOverlay", "openRecoveryAct",
     "syncSetupSheet", "returnSetupSheet", "hideSetupSheet", "rememberSetupReminder", "openGoal",
     "onSetupCardPointerDown", "onSetupCardPointerMove", "onSetupCardPointerUp"]
     .map((name) => functionSource(setup, name)).join("\n"), f.context);
@@ -142,4 +142,50 @@ test("The Updates step opens System at About, where updates are installed", () =
   f.context.openGoal("system", "about");
   assert.equal(JSON.stringify(f.opened), JSON.stringify([["system", { query: { settings: "about" } }]]));
   assert(f.classes.has("is-yielded"), "the card stays as the way back");
+});
+
+test("Yielded Welcome Home parks bottom-left below Inbox/Wallet rails and toasts", () => {
+  const f = fixture();
+  assert.equal(f.shown(), true);
+  f.context.yieldSetupSheetIfOverlay();
+  assert(f.classes.has("is-yielded") && !f.sheet.hidden, "yieldSetupSheetIfOverlay yields active modal overlay");
+  f.context.yieldSetupSheetIfOverlay();
+  assert(f.classes.has("is-yielded"), "yieldSetupSheetIfOverlay is idempotent when already yielded");
+
+  const css = read("capsules/home-gui/browser/style.css");
+  const rule = (selector) => {
+    const start = css.indexOf(`${selector} {`);
+    assert(start >= 0, selector);
+    return css.slice(start, css.indexOf("}", start) + 1);
+  };
+  const zIndexOf = (block) => {
+    const m = block.match(/z-index:\s*(\d+)/);
+    assert(m, `missing z-index in ${block}`);
+    return Number(m[1]);
+  };
+  const sheet = rule(".setup-sheet");
+  const yielded = rule(".setup-sheet.is-yielded");
+  const toolbar = rule(".toolbar");
+  const rail = rule(".wallet-rail");
+  const toast = rule(".home-notification-toast");
+  assert.match(sheet, /inset:\s*var\(--stage-top\)\s+0\s+0\s+0;/, "setup sheet leaves the menubar clickable");
+  assert.match(yielded, /place-items:\s*end start;/, "yielded card parks bottom-left away from top-right notifications and rails");
+  assert(zIndexOf(yielded) < zIndexOf(toolbar), "yielded sheet stays below menubar stacking context and its dropdowns");
+  assert(zIndexOf(yielded) < zIndexOf(rail), "yielded sheet stays below Inbox/Wallet rails");
+  assert(zIndexOf(rail) < zIndexOf(toast), "rails stay below notification toasts");
+
+  assert(setup.includes("registerSetupOverlayYielder("), "setup sheet registers its overlay yielder");
+  assert(read("capsules/home-gui/browser/shell-inbox-rail.js").includes("yieldSetupSheetIfOverlay()"), "showInboxRail yields setup overlay");
+  assert(read("capsules/home-gui/browser/shell-wallet-rail.js").includes("yieldSetupSheetIfOverlay()"), "showWalletRail yields setup overlay");
+  assert(read("capsules/home-gui/browser/shell-windows.js").includes("yieldSetupSheetIfOverlay()"), "openTarget yields setup overlay");
+  assert(read("capsules/home-gui/browser/shell-windows.js").includes("windowHooks?.hideLauncher?.()"), "openTarget dismisses launcher");
+  for (const file of [
+    "capsules/home-gui/browser/shell-chrome.js",
+    "capsules/home-gui/browser/shell-menubar.js",
+    "capsules/home-gui/browser/shell-spotlight.js",
+    "capsules/home-gui/browser/shell-control-centre.js",
+    "capsules/home-gui/browser/shell-notifications.js",
+  ]) {
+    assert(read(file).includes("yieldSetupOverlay()"), `${file} yields setup overlay when opened`);
+  }
 });

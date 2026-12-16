@@ -1138,6 +1138,20 @@ export function pendingPhase(previous, pending, nowMs) {
 }
 
 /**
+ * Query parameters for opening Library directly to a published `.ddrm` capsule's
+ * parent folder (e.g. `Pictures`) and highlighting that object.
+ */
+export function libraryOpenQueryForObjectUri(objectUri) {
+  const trimmed = String(objectUri || "").trim();
+  if (!trimmed.startsWith("localhost://")) return null;
+  const rest = trimmed.slice("localhost://".length);
+  const slash = rest.lastIndexOf("/");
+  if (slash <= 0 || slash === rest.length - 1) return null;
+  const uri = `localhost://${rest.slice(0, slash)}`;
+  return { uri, objectUri: trimmed };
+}
+
+/**
  * How long this page will keep asking, for the wait it is actually in.
  */
 export function pendingBudgetMs(phase) {
@@ -1194,6 +1208,10 @@ export function mintPoolChoices(pools) {
       poolDid: pool.pool_did,
       label: typeof pool.label === "string" && pool.label ? pool.label : pool.pool_did,
     }));
+}
+
+export function poolRowHidden(pools) {
+  return !Array.isArray(pools) || pools.length === 0;
 }
 
 export function channelBlockerHint(reason) {
@@ -2048,6 +2066,7 @@ function bootCreatorApp() {
   // The object this run is protecting, so a recovery action targets the same
   // one the failure was about.
   let lastTargetUri = "";
+  let lastPublishedObjectUri = "";
   let libraryHandoffRevision = "";
   let libraryHandoffActive = false;
   // A file already in the Library whose unfinished mint the creator chose to
@@ -2683,6 +2702,7 @@ function bootCreatorApp() {
     libraryHandoffRevision = "";
     libraryHandoffActive = false;
     lastTargetUri = "";
+    lastPublishedObjectUri = "";
     finalityPending = false;
     clearFailureDetails();
     listed = false;
@@ -3085,12 +3105,13 @@ function bootCreatorApp() {
     refreshSubmitEnabled();
   }
 
-  // Plan B POOL-MINT: the pools this Home mints into. Shown only when there
-  // is a choice to make; one pool needs no picker.
+  // Plan B POOL-MINT: the pools this Home mints into. Shown whenever at least one
+  // connected hosting pool is available so creators can see and confirm it.
   function renderPools(pools) {
     if (!els.poolSelect || !els.poolRow) {
       return;
     }
+    const previousPoolDid = els.poolSelect.value;
     offeredPools = pools;
     poolsReady = true;
     els.poolSelect.replaceChildren();
@@ -3100,7 +3121,11 @@ function bootCreatorApp() {
       option.textContent = pool.label;
       els.poolSelect.append(option);
     }
-    els.poolRow.classList.toggle("hidden", pools.length < 2);
+    if (pools.length > 0) {
+      const retained = pools.find((pool) => pool.poolDid === previousPoolDid);
+      els.poolSelect.value = retained ? retained.poolDid : pools[0].poolDid;
+    }
+    els.poolRow.classList.toggle("hidden", poolRowHidden(pools));
     if (pools.length && confirmedPoolMessage) {
       setStatus(confirmedPoolMessage, "ok");
       confirmedPoolMessage = "";
@@ -3390,6 +3415,7 @@ function bootCreatorApp() {
       setStage("assemble", "done");
 
       const mintId = published?.content_security?.mint_id || "";
+      lastPublishedObjectUri = String(published?.object?.uri || "").trim();
       resumeTarget = null;
       showSuccess(mintId, settledFrom(published?.content_security), listingShareLink(published?.content_security, published), published?.content_security?.custody_redundancy);
     } finally {
@@ -3987,6 +4013,7 @@ function bootCreatorApp() {
       els.listingUriText.classList.add("hidden");
     }
     lastTargetUri = "";
+    lastPublishedObjectUri = "";
     clearFailureDetails();
     resetStages();
     setStatus("");
@@ -3996,7 +4023,11 @@ function bootCreatorApp() {
 
   function openLibrary() {
     if (homeParentOrigin && window.top && window.top !== window) {
-      window.top.postMessage({ type: "home:open-target", target: "library", homeToken }, homeParentOrigin);
+      const query = libraryOpenQueryForObjectUri(lastPublishedObjectUri || lastTargetUri);
+      window.top.postMessage(
+        { type: "home:open-target", target: "library", ...(query ? { query } : {}), homeToken },
+        homeParentOrigin,
+      );
     }
   }
 

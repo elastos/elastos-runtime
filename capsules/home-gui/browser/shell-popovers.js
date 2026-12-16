@@ -7,6 +7,15 @@
 const registry = new Map();
 /** @type {Map<string, { priority: number, isActive: () => boolean, dismiss: () => void }>} */
 const escapeHandlers = new Map();
+let setupOverlayYielder = null;
+
+export function registerSetupOverlayYielder(yielder) {
+  setupOverlayYielder = typeof yielder === "function" ? yielder : null;
+}
+
+export function yieldSetupOverlay() {
+  setupOverlayYielder?.();
+}
 
 export function registerShellPopover(id, close) {
   if (typeof id !== "string" || !id || typeof close !== "function") {

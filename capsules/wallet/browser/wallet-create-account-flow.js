@@ -141,7 +141,7 @@ export function createWalletCreateAccountFlow({
         <textarea name="recovery_key" rows="8" spellcheck="false" placeholder="Paste your Wallet recovery key"></textarea>
       </label>
       <label>Name <input name="label" autocomplete="off" maxlength="40" placeholder="Recovered address"></label>
-      <p class="wallet-flow-hint">Paste one Wallet recovery key. To restore from a Recovery Kit, open System and choose Import Recovery Kit. A Recovery Kit does not contain your files.</p>
+      <p class="wallet-flow-hint">Paste one Wallet recovery key. To restore a full Home, open System → Import Recovery Kit.</p>
     `;
     form.addEventListener("submit", (event) => {
       event.preventDefault();

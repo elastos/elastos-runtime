@@ -23,7 +23,7 @@ import {
   dismissWithMotion,
   prepareSurfaceOpen,
 } from "./shell-motion.js?v=home-20261101d";
-import { registerStageLayer } from "./shell-popovers.js?v=home-20261101d";
+import { registerStageLayer, yieldSetupOverlay } from "./shell-popovers.js?v=home-20261101d";
 
 /* Resolved lazily — the menubar lives in the lazy GUI template, which is not
    in the DOM at module-evaluation time. */
@@ -261,6 +261,7 @@ function menuContainers() {
 }
 
 function openMenuAt(index, options = {}) {
+  yieldSetupOverlay();
   // Instant close when sweeping between titles — leave motion only on full dismiss.
   closeMenus({ restoreFocus: false, animate: false });
   const container = menuContainers()[index];

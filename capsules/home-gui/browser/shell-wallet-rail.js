@@ -10,6 +10,7 @@ import {
   registerShellPopover,
   registerStageLayer,
 } from "./shell-popovers.js?v=home-20261101d";
+import { yieldSetupSheetIfOverlay } from "./shell-setup-sheet.js?v=home-20261101d";
 import {
   iframeAllowForLaunch,
   iframeSandboxForLaunch,
@@ -525,6 +526,7 @@ export function showWalletRail(options = {}) {
   if (!rail || !walletRailAvailable()) {
     return;
   }
+  yieldSetupSheetIfOverlay();
   closeOtherShellPopovers("wallet-rail");
   const fromEdgeHover = options.fromEdgeHover === true;
   if (!fromEdgeHover) {

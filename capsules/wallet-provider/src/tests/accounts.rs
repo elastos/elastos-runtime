@@ -1417,6 +1417,134 @@ fn revoke_account_hides_account_by_default() {
 }
 
 #[test]
+fn revoke_default_evm_account_adopts_sole_remaining_active_evm_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal_id = "person:local:alice";
+
+    let first_id = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::CreateManagedAccount {
+            chain_namespace: "eip155:20".into(),
+            label: Some("Primary".into()),
+            create_new: false,
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            data["account"]["account_id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected first managed account, got {other:?}"),
+    };
+
+    let second_id = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::CreateManagedAccount {
+            chain_namespace: "eip155:20".into(),
+            label: Some("Secondary".into()),
+            create_new: true,
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            data["account"]["account_id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected second managed account, got {other:?}"),
+    };
+    assert_ne!(first_id, second_id);
+
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            "wallet",
+            WalletProviderOperationV2::RevokeAccount {
+                account_id: first_id,
+            },
+        ),
+        Response::Ok { .. }
+    ));
+
+    match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::DefaultAccount {
+            chain_namespace: "eip155:8453".into(),
+            intent: "transaction_intent".into(),
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            assert_eq!(data["account"]["account_id"], second_id);
+        }
+        other => {
+            panic!("expected remaining EVM account to become transaction default, got {other:?}")
+        }
+    }
+}
+
+#[test]
+fn revoke_account_restores_store_on_save_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal_id = "person:local:alice";
+
+    let first_id = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::CreateManagedAccount {
+            chain_namespace: "eip155:20".into(),
+            label: Some("Primary".into()),
+            create_new: false,
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            data["account"]["account_id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected first managed account, got {other:?}"),
+    };
+
+    let _second_id = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::CreateManagedAccount {
+            chain_namespace: "eip155:20".into(),
+            label: Some("Secondary".into()),
+            create_new: true,
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            data["account"]["account_id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected second managed account, got {other:?}"),
+    };
+
+    let saved_path = provider.store_path.clone().unwrap();
+    let disk_before = std::fs::read(&saved_path).unwrap();
+    let store_before = serde_json::to_value(&provider.store).unwrap();
+
+    provider.store_path = Some(dir.path().join("missing").join("wallet-state.json"));
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            "wallet",
+            WalletProviderOperationV2::RevokeAccount {
+                account_id: first_id,
+            },
+        ),
+        Response::Error { ref code, .. } if code == "storage_error"
+    ));
+
+    assert_eq!(serde_json::to_value(&provider.store).unwrap(), store_before);
+    assert_eq!(std::fs::read(&saved_path).unwrap(), disk_before);
+}
+
+#[test]
 fn rename_account_updates_active_label_only() {
     let dir = tempfile::tempdir().unwrap();
     let mut provider = init_provider(dir.path());

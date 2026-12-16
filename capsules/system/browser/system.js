@@ -3318,7 +3318,7 @@ function setRecoveryStatus(status) {
   if (configured && downloadAvailable) {
     showRecoveryStatus("", "success");
     const checked = status.root_encrypted === true ? `${RECOVERY_ROOT_CHECKED_SENTENCE} ` : "";
-    showRecoveryNote(`${checked}Saves your Profile, Home recovery authority, included Wallet keys, and available creator recovery records after passkey verification. Keep your files backed up separately.`, "muted");
+    showRecoveryNote(`${checked}Saves your Profile, Home authority, Wallet keys, and available creator recovery records after passkey verification. Back up files separately.`, "muted");
     setRecoveryButton("Download Recovery Kit", false);
     return;
   }

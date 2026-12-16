@@ -1432,7 +1432,7 @@ img {
 
 .setup-sheet {
   position: fixed;
-  inset: 0;
+  inset: var(--stage-top) 0 0 0;
   z-index: 100140;
   display: grid;
   place-items: center;
@@ -1448,8 +1448,9 @@ img {
 }
 
 .setup-sheet.is-yielded {
-  place-items: start end;
-  padding: calc(var(--stage-top) + 16px) 20px var(--stage-bottom);
+  z-index: 100095;
+  place-items: end start;
+  padding: 16px 20px calc(var(--stage-bottom) + 16px);
   background: transparent;
   pointer-events: none;
 }
@@ -1461,8 +1462,8 @@ img {
   gap: 14px;
   width: min(92vw, 420px);
   /* A short screen scrolls the card: the page itself does not scroll. */
-  max-height: calc(100vh - 48px);
-  max-height: calc(100dvh - 48px);
+  max-height: calc(100vh - var(--stage-top) - 48px);
+  max-height: calc(100dvh - var(--stage-top) - 48px);
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
@@ -1475,9 +1476,26 @@ img {
 
 .setup-sheet.is-yielded .setup-sheet-card {
   pointer-events: auto;
-  width: min(92vw, 360px);
+  width: min(92vw, 276px);
+  padding: 14px 14px 12px;
+  gap: 8px;
+  border-radius: 16px;
   cursor: grab;
   user-select: none;
+}
+
+.setup-sheet.is-yielded .setup-sheet-title {
+  font-size: 0.95rem;
+}
+
+.setup-sheet.is-yielded .setup-sheet-lead,
+.setup-sheet.is-yielded .setup-sheet-step-body {
+  display: none;
+}
+
+.setup-sheet.is-yielded .setup-sheet-step {
+  padding: 10px 12px;
+  gap: 8px;
 }
 
 .setup-sheet.is-yielded .setup-sheet-card.is-dragging {
