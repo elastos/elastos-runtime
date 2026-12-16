@@ -65,14 +65,21 @@ pub(in crate::api::gateway) async fn creator_channels(
                 error = %err,
                 "creator channels: the protected-content mint source is unavailable"
             );
-            return creator_channels_blocked(CREATOR_CHANNELS_MINT_SOURCE_UNAVAILABLE, Vec::new());
+            return creator_channels_blocked(
+                &state,
+                CREATOR_CHANNELS_MINT_SOURCE_UNAVAILABLE,
+                Vec::new(),
+            )
+            .await;
         }
     };
     // Without an account there is nobody to ask the directory about, and an
     // approval would change nothing: say which Wallet step fixes it instead.
     let creator = match creator {
         Ok(creator) => creator,
-        Err(reason) => return creator_channels_blocked(reason.wire_value(), pay_tokens),
+        Err(reason) => {
+            return creator_channels_blocked(&state, reason.wire_value(), pay_tokens).await;
+        }
     };
     match creator_channels_response(&state.data_dir, &creator, Some(&context)).await {
         Ok(response) => {
@@ -88,34 +95,33 @@ pub(in crate::api::gateway) async fn creator_channels(
                 // that never had to know it should not learn it to fill a
                 // picker. It is resolved and used entirely inside the Runtime.
                 object.insert("payTokens".to_string(), serde_json::json!(pay_tokens));
-                // Plan B S7-lite T7.7: renew expired known pools with a short budget + cooldown (#692).
-                if let Some(registry) = state.provider_registry.as_ref() {
-                    let now = now_ts();
-                    if crate::custody_pool_resolver::has_expired_known_pool(&state.data_dir, now) {
-                        let _ =
-                            crate::custody_pool_resolver::renew_expired_known_pools_with_cooldown(
-                                &state.data_dir,
-                                Arc::clone(registry),
-                                now,
-                                std::time::Duration::from_secs(2),
-                                60,
-                            )
-                            .await;
-                    }
-                }
                 object.insert(
                     "pools".to_string(),
-                    serde_json::json!(
-                        crate::protected_content_runtime::runtime_custody_mint_pool_choices(
-                            &state.data_dir
-                        )
-                    ),
+                    serde_json::json!(creator_channels_pools(&state).await),
                 );
             }
             Json(answer).into_response()
         }
         Err(err) => system_error_response(err),
     }
+}
+
+async fn creator_channels_pools(state: &GatewayState) -> Vec<serde_json::Value> {
+    // Plan B S7-lite T7.7: renew expired known pools with a short budget + cooldown (#692).
+    if let Some(registry) = state.provider_registry.as_ref() {
+        let now = now_ts();
+        if crate::custody_pool_resolver::has_expired_known_pool(&state.data_dir, now) {
+            let _ = crate::custody_pool_resolver::renew_expired_known_pools_with_cooldown(
+                &state.data_dir,
+                Arc::clone(registry),
+                now,
+                std::time::Duration::from_secs(2),
+                60,
+            )
+            .await;
+        }
+    }
+    crate::protected_content_runtime::runtime_custody_mint_pool_choices(&state.data_dir)
 }
 
 /// The chain configuration Creator mints against could not be read, so neither
@@ -125,13 +131,19 @@ pub(in crate::api::gateway) const CREATOR_CHANNELS_MINT_SOURCE_UNAVAILABLE: &str
 
 /// An answer for a Home that cannot ask the directory yet. Never cached and
 /// never an approval request: the fix is on this Home, not the directory.
-fn creator_channels_blocked(reason: &'static str, pay_tokens: Vec<serde_json::Value>) -> Response {
-    Json(creator_channels_blocked_answer(reason, pay_tokens)).into_response()
+async fn creator_channels_blocked(
+    state: &GatewayState,
+    reason: &'static str,
+    pay_tokens: Vec<serde_json::Value>,
+) -> Response {
+    let pools = creator_channels_pools(state).await;
+    Json(creator_channels_blocked_answer(reason, pay_tokens, pools)).into_response()
 }
 
 pub(in crate::api::gateway) fn creator_channels_blocked_answer(
     reason: &'static str,
     pay_tokens: Vec<serde_json::Value>,
+    pools: Vec<serde_json::Value>,
 ) -> serde_json::Value {
     let response = CreatorChannelsResponse {
         as_of: now_ts(),
@@ -145,6 +157,7 @@ pub(in crate::api::gateway) fn creator_channels_blocked_answer(
     let mut answer = serde_json::to_value(&response).unwrap_or_default();
     if let Some(object) = answer.as_object_mut() {
         object.insert("payTokens".to_string(), serde_json::json!(pay_tokens));
+        object.insert("pools".to_string(), serde_json::json!(pools));
     }
     answer
 }

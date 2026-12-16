@@ -15,6 +15,7 @@ import {
   closeOtherShellPopovers,
   registerShellPopover,
   registerStageLayer,
+  yieldSetupOverlay,
 } from "./shell-popovers.js?v=home-20261101d";
 import {
   dismissWithMotion,
@@ -297,6 +298,7 @@ export function toggleNotificationCenter() {
 }
 
 function showNotificationCenter() {
+  yieldSetupOverlay();
   closeOtherShellPopovers("notification-center");
   renderNotificationCenter();
   prepareSurfaceOpen(panel);

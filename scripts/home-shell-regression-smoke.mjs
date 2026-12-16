@@ -1112,7 +1112,7 @@ assert(
 );
 assert(
   homeGuiTemplate.includes('id="setup-sheet"') &&
-    homeGuiTemplate.includes("Create your Profile and save a complete Recovery Kit in System.") &&
+    homeGuiTemplate.includes("Set your Profile and save a Recovery Kit in System.") &&
     homeGuiTemplate.includes('id="setup-sheet-recovery"') &&
     !homeGuiTemplate.includes('id="setup-sheet-profile"'),
   "Home setup must use one System action for Profile and complete recovery",
@@ -1155,7 +1155,7 @@ assert(
 assert(
   homeGuiStyle.includes(".setup-sheet {") &&
     homeGuiStyle.includes("width: min(92vw, 420px);") &&
-    homeGuiStyle.includes("width: min(92vw, 360px);") &&
+    homeGuiStyle.includes("width: min(92vw, 276px);") &&
     homeGuiStyle.includes("@media (prefers-reduced-motion: reduce)") &&
     homeGuiStyle.includes(".setup-sheet-step .el-button") &&
     homeGuiStyle.includes(".setup-sheet-step-body"),

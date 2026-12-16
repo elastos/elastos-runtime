@@ -4,7 +4,7 @@ import {
   rememberChromeNotification,
   setHomeSetupNotificationHandler,
 } from "./shell-notifications.js?v=home-20261101d";
-import { registerStageLayer } from "./shell-popovers.js?v=home-20261101d";
+import { registerStageLayer, registerSetupOverlayYielder } from "./shell-popovers.js?v=home-20261101d";
 import { openTarget, openSystemRecoverySave } from "./shell-windows.js?v=home-20261101d";
 
 const PROFILE_READINESS_SCHEMA = "elastos.profile.readiness/v1";
@@ -43,6 +43,7 @@ export function bindSetupSheet() {
     return;
   }
   bound = true;
+  registerSetupOverlayYielder(() => yieldSetupSheetIfOverlay());
   registerStageLayer("setup-sheet", { selector: "#setup-sheet", close: () => hideSetupSheet() });
   closeButton?.addEventListener("click", () => hideSetupSheet());
   document.querySelector("#setup-sheet-later")?.addEventListener("click", () => hideSetupSheet());
@@ -165,7 +166,7 @@ function rememberSetupReminder() {
     title: unavailable ? "Check Home setup" : profileReady ? "Save your Recovery Kit" : "Continue recovery",
     body: unavailable ? "Open System to check setup."
       : profileReady
-      ? "Download your Recovery Kit in System and keep it off this device. It restores your identity and keys if you lose this device. Your files need their own backup."
+      ? "Download your Recovery Kit in System and keep it off this device. Back up your files separately."
       : "Open System to finish setup or restore your Profile from a Recovery Kit.",
   });
 }
@@ -214,7 +215,7 @@ function renderSetupSheet(summary) {
   if (leadNode) leadNode.textContent = complete ? "Home is set up."
     : unavailable ? "Open System to check setup."
     : profileReady ? "Save your Recovery Kit to finish setting up Home."
-    : "Create your Profile and save a complete Recovery Kit in System.";
+    : "Set your Profile and save a Recovery Kit in System.";
   recoveryStep?.classList.toggle("is-complete", complete);
   recoveryStep?.classList.toggle("is-current", !complete && !unavailable);
   if (recoveryBody) recoveryBody.textContent = unavailable
@@ -285,6 +286,12 @@ function yieldSetupSheet() {
   sheet.setAttribute("aria-modal", "false");
   // The card is the way back: click it, or focus it and press Enter.
   card?.setAttribute("tabindex", "0");
+}
+
+export function yieldSetupSheetIfOverlay() {
+  if (sheet && !sheet.hidden && !sheet.classList.contains("is-yielded")) {
+    yieldSetupSheet();
+  }
 }
 
 function restoreSetupSheetOverlay() {

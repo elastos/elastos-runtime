@@ -56,6 +56,7 @@ import {
 } from "./shell-stages.js?v=home-20261101d";
 import { postShellLayout, shellLayout, capsuleFrameVisible } from "./shell-capsule-layout.js?v=home-20261101d";
 import { showAssistantFace } from "./shell-assistant-face.js?v=home-20261101d";
+import { yieldSetupSheetIfOverlay } from "./shell-setup-sheet.js?v=home-20261101d";
 
 let windowHooks = null;
 let pendingSystemRecoverySave = null;
@@ -1825,6 +1826,8 @@ export function openTarget(targetId, options = {}) {
   ) {
     return;
   }
+  yieldSetupSheetIfOverlay();
+  windowHooks?.hideLauncher?.();
   if (targetId === HOME_AGENT_TARGET_ID || targetId === "home-agent") {
     showAssistantFace(normalizedLaunchQuery(options.query));
     return;

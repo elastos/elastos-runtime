@@ -805,7 +805,7 @@ import {
     }
 
     async function runInitialObjectAction() {
-      if (state.initialActionHandled || !state.initialObjectUri || !state.initialAction) {
+      if (state.initialActionHandled || !state.initialObjectUri) {
         return;
       }
       const object = objectByUri(state.initialObjectUri)
@@ -815,6 +815,9 @@ import {
       }
       state.initialActionHandled = true;
       selectOnly(object.uri);
+      if (!state.initialAction) {
+        return;
+      }
       if (state.initialAction === "properties") {
         showProperties(object);
         return;

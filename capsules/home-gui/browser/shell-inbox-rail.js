@@ -9,6 +9,7 @@ import {
   registerShellPopover,
   registerStageLayer,
 } from "./shell-popovers.js?v=home-20261101d";
+import { yieldSetupSheetIfOverlay } from "./shell-setup-sheet.js?v=home-20261101d";
 import {
   iframeAllowForLaunch,
   iframeSandboxForLaunch,
@@ -117,6 +118,7 @@ export function showInboxRail() {
   if (!rail || !inboxRailAvailable()) {
     return;
   }
+  yieldSetupSheetIfOverlay();
   closeOtherShellPopovers("inbox-rail");
   cancelHideAnimation();
   invoker =

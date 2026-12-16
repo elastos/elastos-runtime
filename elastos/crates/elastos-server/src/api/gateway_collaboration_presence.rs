@@ -484,11 +484,9 @@ fn presence_answer_text(
     }
 }
 
-const COMMUNITY_PRESENCE_REQUEST_BODY: &str = "Community members would see your name, your \
-    Profile ID, this Home's device address, and that your Home is online, announced every 15 \
-    seconds while you are shown. Every Home in Community sees it, including the seed's Community \
-    node. It lets members see who is online and lets you load earlier posts. Change it any time \
-    in System → Security, under Community.";
+const COMMUNITY_PRESENCE_REQUEST_BODY: &str = "Community members see your name, \
+    Profile ID, Home address, and online status (including the Community seed node) so you can \
+    load earlier posts. Change this anytime in System → Security, under Community.";
 
 /// The one Inbox card a person with an open request sees.
 pub(super) fn community_presence_request_notification(

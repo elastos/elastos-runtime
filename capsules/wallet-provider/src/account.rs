@@ -525,6 +525,7 @@ impl WalletProvider {
         if let Err(err) = validate_opaque_id(account_id, "account_id") {
             return Response::error("invalid_request", err);
         }
+        let previous = self.store.clone();
         let now = now_ts();
         let Some(account) = self.store.accounts.iter_mut().find(|account| {
             account.principal_id == principal_id && account.account_id == account_id
@@ -543,7 +544,19 @@ impl WalletProvider {
         self.store.default_accounts.retain(|default| {
             !(default.principal_id == principal_id && default.account_id == account_id)
         });
+        if is_eip155_namespace(&account.chain_namespace) {
+            let mut active_evm = self.store.accounts.iter().filter(|candidate| {
+                candidate.principal_id == principal_id
+                    && candidate.revoked_at.is_none()
+                    && is_eip155_namespace(&candidate.chain_namespace)
+            });
+            if let (Some(sole_remaining), None) = (active_evm.next(), active_evm.next()) {
+                let sole_remaining = sole_remaining.clone();
+                self.adopt_first_evm_transaction_default(&sole_remaining, now);
+            }
+        }
         if let Err(err) = self.save() {
+            self.recover_store_after_save_failure(previous);
             return Response::error("storage_error", err);
         }
         // Runtime can retire the owner's pairing after its last connector account.

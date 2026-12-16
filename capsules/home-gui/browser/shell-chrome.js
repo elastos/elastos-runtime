@@ -15,7 +15,7 @@ import {
   prepareSurfaceOpen,
 } from "./shell-motion.js?v=home-20261101d";
 import { isPhone } from "./shell-form-factor.js?v=home-20261101d";
-import { registerStageLayer } from "./shell-popovers.js?v=home-20261101d";
+import { registerStageLayer, yieldSetupOverlay } from "./shell-popovers.js?v=home-20261101d";
 
 /* System chrome: the ElastOS brand at the far left of the bar is the system
    menu (the macOS Apple-menu position) — show desktop, fullscreen, System,
@@ -146,6 +146,7 @@ function setIdentityMenuExpanded(expanded) {
 }
 
 function openIdentityMenu({ focusLast = false } = {}) {
+  yieldSetupOverlay();
   prepareSurfaceOpen(toolbarIdentityMenu);
   toolbarIdentityMenu.hidden = false;
   setIdentityMenuExpanded(true);

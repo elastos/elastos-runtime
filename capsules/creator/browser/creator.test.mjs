@@ -5,6 +5,8 @@ import test from "node:test";
 import {
   buildPublishBody,
   mintPoolChoices,
+  poolRowHidden,
+  libraryOpenQueryForObjectUri,
   attemptConflictFrom,
   buildResumeBody,
   formatRecordedTerms,
@@ -1643,6 +1645,20 @@ test("Set aside recovery warns about a possible Wallet confirmation before Start
   assert.match(source, /discard\.textContent = "Start over"/);
 });
 
+test("libraryOpenQueryForObjectUri extracts folder and object URI for valid capsules", () => {
+  assert.deepEqual(
+    libraryOpenQueryForObjectUri("localhost://Users/abc123/Pictures/rc2-notes-light.ddrm"),
+    {
+      uri: "localhost://Users/abc123/Pictures",
+      objectUri: "localhost://Users/abc123/Pictures/rc2-notes-light.ddrm",
+    },
+  );
+  assert.equal(libraryOpenQueryForObjectUri(""), null);
+  assert.equal(libraryOpenQueryForObjectUri("localhost://Documents"), null);
+  assert.equal(libraryOpenQueryForObjectUri("localhost://Documents/"), null);
+  assert.equal(libraryOpenQueryForObjectUri("https://example.com/file.ddrm"), null);
+});
+
 test("a successful listing offers a Marketplace handoff for its listing URI", () => {
   const source = readCreatorSource();
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
@@ -2070,6 +2086,10 @@ test("creator lists the used pools and sends pool_did", () => {
     { poolDid: "did:key:z6MkOtherPool", label: "Pool AB12" },
   ]);
   assert.deepEqual(mintPoolChoices(undefined), []);
+  assert.equal(poolRowHidden(undefined), true);
+  assert.equal(poolRowHidden([]), true);
+  assert.equal(poolRowHidden([pools[0]]), false);
+  assert.equal(poolRowHidden(pools), false);
   const chosen = buildPublishBody({
     uri: "localhost://root/Creator/clip.mp4",
     ifRevision: 3,

@@ -3,6 +3,7 @@ import {
   registerEscapeHandler,
   registerShellPopover,
   registerStageLayer,
+  yieldSetupOverlay,
 } from "./shell-popovers.js?v=home-20261101d";
 import {
   dismissWithMotion,
@@ -255,6 +256,7 @@ export function showControlCentre() {
   if (!panel) {
     return;
   }
+  yieldSetupOverlay();
   closeOtherShellPopovers("control-centre");
   syncControlCentre(shellState.currentSummary);
   prepareSurfaceOpen(panel);

@@ -17,7 +17,7 @@ import {
   isDismissing,
   prepareSurfaceOpen,
 } from "./shell-motion.js?v=home-20261101d";
-import { LAYER_STATE, registerStageLayer } from "./shell-popovers.js?v=home-20261101d";
+import { LAYER_STATE, registerStageLayer, yieldSetupOverlay } from "./shell-popovers.js?v=home-20261101d";
 import { bindSheetHandle, SHEET_DRAG_UP } from "./shell-sheet-handle.js?v=home-20261101d";
 import { FORM_FACTOR_EVENT, isPhone } from "./shell-form-factor.js?v=home-20261101d";
 
@@ -337,6 +337,7 @@ function syncSpotlightButton() {
 }
 
 export function showSpotlight() {
+  yieldSetupOverlay();
   const panel = spotlightPanel();
   // On the phone, Search pressed while the sheet is still leaving opens it
   // again (a fresh open layer for Back); tablet and desktop keep their
