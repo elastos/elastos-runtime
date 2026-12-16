@@ -96,7 +96,7 @@ jobs:
         timeout-minutes: 15
         env:
           DEBUG: pw:install
-        run: ./scripts/test-behaviour.sh inputs
+        run: ./scripts/test-behaviour.sh inputs --ubuntu-24.04
       - name: JavaScript behavior tests
         env:
           # A pull request stops at its first failed file for a fast verdict.
