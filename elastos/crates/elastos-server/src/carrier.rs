@@ -5406,11 +5406,10 @@ impl CarrierAvailabilityProvider {
                 .and_then(|registry| registry.upgrade())
             {
                 Some(registry) => {
-                    // Timed per candidate. This loop is sequential and carries
-                    // no overall deadline, so one unreachable peer delays every
-                    // candidate behind it and the whole publish with them --
-                    // and the total alone cannot say whether the time went to
-                    // one dead peer or was spread across all of them.
+                    // Bounded wave-parallel fanout: dispatch up to the remaining
+                    // `remote_candidate_limit` slots per wave so slow/dead peers
+                    // do not serialize healthy peers behind them, while stopping
+                    // before dialing excess candidates once the target is met.
                     let replication_started = std::time::Instant::now();
                     for (batch, candidates) in remote_candidates
                         .chunks(MAX_CARRIER_REPLICATION_CANDIDATES)
@@ -5419,46 +5418,69 @@ impl CarrierAvailabilityProvider {
                         if remote_proofs.len() >= remote_candidate_limit {
                             break;
                         }
-                        tracing::debug!(cid = %cid, batch, candidates = candidates.len(),
-                        "carrier: availability replication batch");
-                        for candidate in candidates {
-                            if remote_proofs.len() >= remote_candidate_limit {
-                                break;
-                            }
+                        tracing::debug!(
+                            cid = %cid,
+                            batch,
+                            candidates = candidates.len(),
+                            "carrier: availability replication batch"
+                        );
+                        let mut offset = 0;
+                        while offset < candidates.len()
+                            && remote_proofs.len() < remote_candidate_limit
+                        {
+                            let wave_len = remote_candidate_limit
+                                .saturating_sub(remote_proofs.len())
+                                .min(candidates.len() - offset);
+                            let wave = &candidates[offset..offset + wave_len];
+                            offset += wave_len;
+                            let base_attempt = attempted_remote_invocations;
                             attempted_remote_invocations =
-                                attempted_remote_invocations.saturating_add(1);
-                            let candidate_started = std::time::Instant::now();
-                            let invocation = ensure_content_via_carrier_provider_invocation(
-                                &registry,
-                                candidate,
-                                cid,
-                                request,
-                                self.data_dir.as_deref(),
+                                attempted_remote_invocations.saturating_add(wave.len() as u32);
+                            let outcomes = futures_util::future::join_all(
+                                wave.iter().enumerate().map(|(index, candidate)| {
+                                    let attempt = base_attempt.saturating_add(index as u32 + 1);
+                                    let registry = &registry;
+                                    let data_dir = self.data_dir.as_deref();
+                                    async move {
+                                        let candidate_started = std::time::Instant::now();
+                                        let invocation =
+                                            ensure_content_via_carrier_provider_invocation(
+                                                registry, candidate, cid, request, data_dir,
+                                            )
+                                            .await;
+                                        (
+                                            candidate,
+                                            attempt,
+                                            candidate_started.elapsed().as_millis(),
+                                            invocation,
+                                        )
+                                    }
+                                }),
                             )
                             .await;
-                            // The peer's identity is the point: "attempt 1 was
-                            // slow" says nothing if the ordering changes, and one
-                            // consistently slow peer that still SUCCEEDS keeps its
-                            // reputation and so keeps being tried first.
-                            tracing::debug!(
-                                cid = %cid,
-                                attempt = attempted_remote_invocations,
-                                node_did = %candidate.node_did,
-                                reached = invocation.is_ok(),
-                                candidate_ms = candidate_started.elapsed().as_millis(),
-                                replication_ms = replication_started.elapsed().as_millis(),
-                                "carrier: availability replication candidate settled"
-                            );
-                            match invocation {
-                                Ok(proof) => {
-                                    self.record_peer_reputation(&candidate.node_did, true).await;
-                                    remote_proofs.push(proof)
-                                }
-                                Err(err) => {
-                                    self.record_peer_reputation(&candidate.node_did, false)
-                                        .await;
-                                    replication_errors
-                                        .push(format!("{}: {err}", candidate.node_did))
+                            let replication_ms = replication_started.elapsed().as_millis();
+                            for (candidate, attempt, candidate_ms, invocation) in outcomes {
+                                tracing::debug!(
+                                    cid = %cid,
+                                    attempt,
+                                    node_did = %candidate.node_did,
+                                    reached = invocation.is_ok(),
+                                    candidate_ms,
+                                    replication_ms,
+                                    "carrier: availability replication candidate settled"
+                                );
+                                match invocation {
+                                    Ok(proof) => {
+                                        self.record_peer_reputation(&candidate.node_did, true)
+                                            .await;
+                                        remote_proofs.push(proof);
+                                    }
+                                    Err(err) => {
+                                        self.record_peer_reputation(&candidate.node_did, false)
+                                            .await;
+                                        replication_errors
+                                            .push(format!("{}: {err}", candidate.node_did));
+                                    }
                                 }
                             }
                         }
@@ -24170,6 +24192,143 @@ pub(crate) mod tests {
         );
 
         shutdown_test_carrier_node(node).await;
+    }
+
+    #[tokio::test]
+    async fn replica_fanout_runs_wave_in_parallel_and_falls_back_beyond_failed_peer() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct WaveBarrierInvoker {
+            barrier: Arc<tokio::sync::Barrier>,
+            barrier_slots: AtomicUsize,
+            fail_first_call: AtomicBool,
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            asked: StdMutex<Vec<String>>,
+            inner: MockCarrierProviderPlaneInvoker,
+        }
+
+        #[async_trait::async_trait]
+        impl ProviderCarrierInvoker for WaveBarrierInvoker {
+            async fn invoke_carrier_provider(
+                &self,
+                route: &ProviderCarrierRoute,
+                invocation: &ProviderInvocation,
+                request: serde_json::Value,
+            ) -> std::result::Result<serde_json::Value, ProviderError> {
+                let ticket = match route {
+                    ProviderCarrierRoute::ConnectTicket { connect_ticket, .. } => {
+                        connect_ticket.clone()
+                    }
+                    ProviderCarrierRoute::PeerDid { peer_did, .. } => peer_did.clone(),
+                };
+                if request.get("op").and_then(|value| value.as_str()) == Some("admission") {
+                    self.asked.lock().unwrap().push(ticket);
+                    let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_in_flight.fetch_max(active, Ordering::SeqCst);
+                    if self
+                        .barrier_slots
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |slots| {
+                            slots.checked_sub(1)
+                        })
+                        .is_ok()
+                    {
+                        self.barrier.wait().await;
+                    }
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    if self.fail_first_call.swap(false, Ordering::SeqCst) {
+                        return Err(ProviderError::Provider("simulated dead peer".into()));
+                    }
+                }
+                self.inner
+                    .invoke_carrier_provider(route, invocation, request)
+                    .await
+            }
+        }
+
+        let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        let holders: Vec<(u8, &str)> = vec![
+            (211, "ticket:1"),
+            (212, "ticket:2"),
+            (213, "ticket:3"),
+            (214, "ticket:4"),
+        ];
+
+        // Case 1: 3 remote replicas needed across 4 candidates -> 1 parallel wave of 3
+        // (all 3 must rendezvous at the size-3 barrier), 4th candidate never dialed.
+        let invoker = WaveBarrierInvoker {
+            barrier: Arc::new(tokio::sync::Barrier::new(3)),
+            barrier_slots: AtomicUsize::new(3),
+            fail_first_call: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            asked: StdMutex::new(Vec::new()),
+            inner: MockCarrierProviderPlaneInvoker::default(),
+        };
+        let (provider, invoker, registry, data_dir) =
+            availability_provider_with_announced_holders(210, cid, &holders, invoker).await;
+        for (seed, _) in &holders {
+            let (_, did) = elastos_identity::derive_did(&[*seed; 32]);
+            grant_peer(data_dir.path(), &did, &[]);
+        }
+        registry
+            .register_sub_provider("ipfs", Arc::new(PinStatusIpfs { pinned: Some(true) }))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.send_raw(&serde_json::json!({
+                "op": "ensure",
+                "cid": cid,
+                "local": { "replicas": 1 },
+                "requirements": { "min_replicas": 4, "max_replicas": 4 }
+            })),
+        )
+        .await
+        .expect("wave 1 timed out waiting for 3 concurrent dials")
+        .unwrap();
+        assert_eq!(response["status"], "ok", "{response}");
+        assert_eq!(response["data"]["availability"]["replicas"], 4);
+        assert_eq!(invoker.max_in_flight.load(Ordering::SeqCst), 3);
+        assert_eq!(invoker.asked.lock().unwrap().len(), 3);
+
+        // Case 2: 1 peer in wave 1 fails -> healthy peers still converge concurrently
+        // at the barrier and wave 2 dials the 4th fallback candidate to reach 4 replicas.
+        let invoker2 = WaveBarrierInvoker {
+            barrier: Arc::new(tokio::sync::Barrier::new(3)),
+            barrier_slots: AtomicUsize::new(3),
+            fail_first_call: AtomicBool::new(true),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            asked: StdMutex::new(Vec::new()),
+            inner: MockCarrierProviderPlaneInvoker::default(),
+        };
+        let (provider2, invoker2, registry2, data_dir2) =
+            availability_provider_with_announced_holders(215, cid, &holders, invoker2).await;
+        for (seed, _) in &holders {
+            let (_, did) = elastos_identity::derive_did(&[*seed; 32]);
+            grant_peer(data_dir2.path(), &did, &[]);
+        }
+        registry2
+            .register_sub_provider("ipfs", Arc::new(PinStatusIpfs { pinned: Some(true) }))
+            .await
+            .unwrap();
+        let response2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider2.send_raw(&serde_json::json!({
+                "op": "ensure",
+                "cid": cid,
+                "local": { "replicas": 1 },
+                "requirements": { "min_replicas": 4, "max_replicas": 4 }
+            })),
+        )
+        .await
+        .expect("wave 1 timed out in fallback case")
+        .unwrap();
+        assert_eq!(response2["status"], "ok", "{response2}");
+        assert_eq!(response2["data"]["availability"]["replicas"], 4);
+        assert_eq!(invoker2.max_in_flight.load(Ordering::SeqCst), 3);
+        assert_eq!(invoker2.asked.lock().unwrap().len(), 4);
     }
 }
 
