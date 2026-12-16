@@ -300,3 +300,57 @@ async fn test_wallet_send_recovered_step_up_rejects_missing_transaction_effect()
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(String::from_utf8_lossy(&body).contains("no durable Runtime effect"));
 }
+
+#[tokio::test]
+async fn test_wallet_send_oversized_amount_rejects_before_consuming_step_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let (state, _) = wallet_chain_test_state_with_observer(dir.path()).await;
+    let app = gateway_router(state);
+    let oversized_amount = "340282366920938463464";
+    let send_intent = json!({
+        "account_id": "wallet-account:oversized",
+        "chain_namespace": "eip155:20",
+        "to": "0x2222222222222222222222222222222222222222",
+        "amount": oversized_amount,
+    });
+    let send_token = step_up_token_for_app_context(
+        dir.path(),
+        WALLET_CAPSULE_ID,
+        &token,
+        "wallet.send",
+        &send_intent,
+    );
+    let send_body = format!(
+        r#"{{"account_id":"wallet-account:oversized","chain_namespace":"eip155:20","to":"0x2222222222222222222222222222222222222222","amount":"{oversized_amount}","step_up_token":"{send_token}"}}"#
+    );
+
+    for attempt in 0..2 {
+        let res = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri("/api/apps/wallet/wallet/send")
+                    .header("x-elastos-home-token", token.clone())
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(send_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "attempt {attempt}");
+        assert_eq!(String::from_utf8_lossy(&body), "Amount is too large.");
+    }
+
+    let auth_state = crate::auth::load_auth_state(dir.path()).unwrap();
+    assert!(!auth_state
+        .audit
+        .iter()
+        .any(|event| event.event_type == "wallet.transaction.requested"));
+}

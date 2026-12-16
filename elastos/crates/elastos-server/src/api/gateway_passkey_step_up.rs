@@ -1566,18 +1566,23 @@ fn passkey_step_up_error_response(err: anyhow::Error) -> Response {
         return response;
     }
     let text = err.to_string();
-    let status = if text.contains("missing home launch token")
+    let (status, reason_code) = if text.contains("missing home launch token")
         || text.contains("original launch authority")
         || text.contains("Home-hosted")
     {
-        StatusCode::FORBIDDEN
+        (StatusCode::FORBIDDEN, "launch_authority_rejected")
     } else if text.contains("capacity") {
-        StatusCode::TOO_MANY_REQUESTS
+        (StatusCode::TOO_MANY_REQUESTS, "capacity_exceeded")
     } else if text.contains("unavailable") {
-        StatusCode::CONFLICT
+        (StatusCode::CONFLICT, "step_up_unavailable")
     } else {
-        StatusCode::BAD_REQUEST
+        (StatusCode::BAD_REQUEST, "invalid_step_up_request")
     };
+    tracing::warn!(
+        status = %status,
+        reason_code = reason_code,
+        "passkey step-up rejected"
+    );
     (status, text).into_response()
 }
 

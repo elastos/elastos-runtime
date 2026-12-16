@@ -1212,60 +1212,7 @@ async fn verify_runtime_portable_chain(
     registry: &ProviderRegistry,
     package: &RuntimePortableListingPackage,
 ) -> anyhow::Result<()> {
-    let chain_id = package
-        .chain_namespace
-        .strip_prefix("eip155:")
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-    let resolve = |request| async move {
-        let response = registry
-            .send_raw(CHAIN_PROVIDER_ID, &request)
-            .await
-            .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-        response
-            .get("data")
-            .cloned()
-            .filter(|_| response.get("status").and_then(Value::as_str) == Some("ok"))
-            .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))
-    };
-    // The one reader of the mint hash. Only an imported listing reaches here,
-    // and a published package always states it.
-    let mint_transaction_hash = package
-        .mint_transaction_hash
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-    let receipt: crate::api::gateway::ResolvedProtectedContentMintReceipt = serde_json::from_value(
-        resolve(json!({
-            "op": "resolve_protected_content_mint_receipt", "network": package.network,
-            "hash": mint_transaction_hash, "creator": package.seller_address,
-            "ledger": package.ledger, "token_uri": package.token_uri, "op_type_code": 1,
-        }))
-        .await?,
-    )?;
-    let listing: crate::api::gateway::ResolvedProtectedContentVerifiedListing = serde_json::from_value(resolve(json!({
-        "op": "resolve_protected_content_verified_listing", "network": package.network,
-        "seller": package.seller_address, "ledger": package.ledger, "token_id": package.token_id,
-    })).await?)?;
-    if receipt.schema != "elastos.chain.protected-content-mint-receipt/v1"
-        || listing.schema != "elastos.chain.protected-content-verified-listing/v1"
-        || receipt.network != package.network
-        || listing.network != package.network
-        || receipt.chain_id != chain_id
-        || listing.chain_id != chain_id
-        || receipt.token_id != package.token_id
-        || receipt.operative != package.operative
-        || !listing.seller.eq_ignore_ascii_case(&package.seller_address)
-        || !listing.ledger.eq_ignore_ascii_case(&package.ledger)
-        || listing.token_id != package.token_id
-        || listing.operative != package.operative
-        || listing.quantity != package.quantity
-        || listing.price != package.price
-        || !listing.pay_token.eq_ignore_ascii_case(&package.pay_token)
-        || listing.payment_processor != package.payment_processor
-    {
-        anyhow::bail!("Runtime custody portable listing is invalid");
-    }
-    Ok(())
+    super::listing_chain_verify::verify_runtime_portable_chain(registry, package).await
 }
 
 /// How an item was minted. Every M1 item is composition-minted; T7.6 adds

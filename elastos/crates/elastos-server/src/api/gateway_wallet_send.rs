@@ -16,6 +16,15 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
         Ok(authority) => authority,
         Err(err) => return system_error_response(err),
     };
+    if let Err((status, raw)) = validate_wallet_send_request_inputs(&input) {
+        let reason_code = classify_wallet_send_error_code(status, &raw);
+        tracing::warn!(
+            status = %status,
+            reason_code = reason_code,
+            "wallet send input rejected"
+        );
+        return (status, public_wallet_send_error_message(status, &raw)).into_response();
+    }
     let context = launch.context.clone();
     let step_up_request = serde_json::json!({
         "account_id": input.account_id,
@@ -32,7 +41,13 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
         &step_up_request,
     ) {
         Ok(step_up) => step_up,
-        Err(err) => return system_error_response(err),
+        Err(err) => {
+            tracing::warn!(
+                reason_code = "step_up_failed",
+                "wallet send passkey step-up failed"
+            );
+            return system_error_response(err);
+        }
     };
     let effect_id = match runtime_transaction_effect_id(
         NATIVE_TRANSACTION_SOURCE,
@@ -48,7 +63,99 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
     match wallet_send_transaction(&state, &context, &authority, &input, &effect_id, &step_up).await
     {
         Ok(payload) => Json(payload).into_response(),
-        Err((status, message)) => (status, message).into_response(),
+        Err((status, message)) => {
+            let reason_code = classify_wallet_send_error_code(status, &message);
+            tracing::warn!(
+                status = %status,
+                reason_code = reason_code,
+                "wallet send rejected"
+            );
+            (status, public_wallet_send_error_message(status, &message)).into_response()
+        }
+    }
+}
+
+fn validate_wallet_send_request_inputs(
+    input: &WalletSendTransactionRequest,
+) -> Result<(&'static str, String), (StatusCode, String)> {
+    let Some(network) = wallet_chain_namespace_network(&input.chain_namespace) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Wallet send currently supports EVM accounts on ESC and Base".to_string(),
+        ));
+    };
+    validate_wallet_evm_address(&input.to, "to")?;
+    let value = native_amount_to_hex_quantity(&input.amount, 18)?;
+    Ok((network, value))
+}
+
+fn public_wallet_send_error_message(status: StatusCode, raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if status == StatusCode::NOT_FOUND && lower.contains("no durable runtime effect") {
+        return "Step-up recovery found no durable Runtime effect.";
+    }
+    if lower.contains("outoffunds") || lower.contains("insufficient") {
+        return "Not enough funds to cover this amount plus network gas.";
+    }
+    if lower.contains("nonce too low")
+        || lower.contains("already known")
+        || lower.contains("replacement transaction underpriced")
+        || lower.contains("replacement underpriced")
+    {
+        return "A pending transaction is already in progress. Wait a moment and try again.";
+    }
+    if lower.contains("gas required exceeds allowance")
+        || lower.contains("underpriced")
+        || lower.contains("max fee per gas")
+    {
+        return "Network fee estimate failed. Try a smaller amount or try again.";
+    }
+    if lower.contains("supports evm accounts") {
+        return "Wallet send currently supports EVM accounts on ESC and Base.";
+    }
+    if lower.contains("address must start with 0x") || lower.contains("20-byte evm address") {
+        return "Enter a valid destination address.";
+    }
+    if lower.contains("amount is too large") {
+        return "Amount is too large.";
+    }
+    if lower.contains("amount supports") {
+        return "Amount supports at most 18 decimal places.";
+    }
+    if lower.contains("amount must be")
+        || lower.contains("too precise")
+        || lower.contains("precision is unsupported")
+    {
+        return "Enter a valid amount greater than zero.";
+    }
+    if lower.contains("not linked") {
+        return "Selected wallet address is not linked on this Home.";
+    }
+    if lower.contains("passkey-managed") {
+        return "This address requires passkey signing on this device.";
+    }
+    if status == StatusCode::SERVICE_UNAVAILABLE || lower.contains("unavailable") {
+        return "Wallet network service is temporarily unavailable.";
+    }
+    "Wallet action could not be completed."
+}
+
+fn classify_wallet_send_error_code(status: StatusCode, message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("outoffunds") || lower.contains("insufficient") {
+        "insufficient_funds"
+    } else if lower.contains("supports evm accounts") {
+        "unsupported_network"
+    } else if lower.contains("address") {
+        "invalid_recipient"
+    } else if lower.contains("amount") {
+        "invalid_amount"
+    } else if lower.contains("not linked") || lower.contains("passkey-managed") {
+        "account_unavailable"
+    } else if status == StatusCode::SERVICE_UNAVAILABLE || lower.contains("unavailable") {
+        "rpc_unavailable"
+    } else {
+        "send_rejected"
     }
 }
 
@@ -60,14 +167,7 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
     effect_id: &str,
     step_up: &PasskeyStepUpEffectIdentity,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
-    let Some(network) = wallet_chain_namespace_network(&input.chain_namespace) else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Wallet send currently supports EVM accounts on ESC and Base".to_string(),
-        ));
-    };
-    validate_wallet_evm_address(&input.to, "to")?;
-    let value = native_amount_to_hex_quantity(&input.amount, 18)?;
+    let (network, value) = validate_wallet_send_request_inputs(input)?;
     let approval = if step_up.recovered {
         resume_runtime_native_transaction_approval(
             state,
@@ -132,6 +232,10 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
         }),
     )
     .await?;
+    let public_completion_error = completion
+        .completion_error
+        .as_deref()
+        .map(|err| public_wallet_send_error_message(StatusCode::BAD_REQUEST, err));
     Ok(serde_json::json!({
         "schema": "elastos.wallet.send-transaction-result/v1",
         "request_id": completion.approval_request_id,
@@ -140,7 +244,7 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
         "signed_result": completion.signed_result,
         "receipt": completion.receipt,
         "completion_status": if completion.completion_pending { "pending" } else { "complete" },
-        "completion_error": completion.completion_error,
+        "completion_error": public_completion_error,
     }))
 }
 

@@ -152,7 +152,7 @@ export function createWalletAccountActions({
         }),
       ));
       closeModal();
-      showStatus(`${label} renamed.`, "success");
+      showStatus(`${label} renamed.`, "success", { safe: true });
       await refreshWalletState();
     } catch (error) {
       showStatus(String(error.message || error), "error");
@@ -194,7 +194,7 @@ export function createWalletAccountActions({
       }
       closeModal();
       clearAccountSelection();
-      showStatus(`${account.name} deleted.`, "success");
+      showStatus(`${account.name} deleted.`, "success", { safe: true });
       notifyHomeSummaryChanged();
       await refreshWalletState();
     } catch (error) {
@@ -209,6 +209,7 @@ export function createWalletAccountActions({
       openInfoModal(
         "Recovery",
         "This address is controlled by an external approval method. Recover it from that wallet.",
+        { safe: true },
       );
       return;
     }
@@ -284,6 +285,7 @@ export function createWalletAccountActions({
     showStatus(
       `${readText(displayName) || accountName(account)} is now the default for ${defaultIntentLabel(account).toLowerCase()}.`,
       "success",
+      { safe: true },
     );
     await refreshWalletState();
   }

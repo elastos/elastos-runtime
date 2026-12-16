@@ -26,8 +26,14 @@ export function createWalletFlows({
       && !prefersReducedMotion();
   }
 
-  function openInfoModal(title, message) {
-    openFlowModal(title, publicWalletText(message), [], [modalButton("Done", closeModal)], { surface: "modal" });
+  function openInfoModal(title, message, { safe = false } = {}) {
+    openFlowModal(
+      title,
+      safe ? String(message ?? "") : publicWalletText(message),
+      [],
+      [modalButton("Done", closeModal)],
+      { surface: "modal" },
+    );
   }
 
   function shouldUseAccountsFlip(title, options = {}) {
@@ -453,7 +459,7 @@ export function createWalletFlows({
     row.addEventListener("click", () => {
       Promise.resolve(onClick(row)).catch((error) => {
         const message = error && error.message ? error.message : error;
-        showStatus(publicWalletText(message), "error");
+        showStatus(String(message ?? ""), "error");
       });
     });
     return row;
@@ -478,7 +484,7 @@ export function createWalletFlows({
     button.addEventListener("click", () => {
       Promise.resolve(onClick(button)).catch((error) => {
         const message = error && error.message ? error.message : error;
-        showStatus(publicWalletText(message), "error");
+        showStatus(String(message ?? ""), "error");
       });
     });
     return button;

@@ -20,9 +20,11 @@ export function createWalletApi({ getHomeToken }) {
   async function fetchJson(url, init) {
     const response = await fetch(url, init);
     if (!response.ok) {
-      const detail = await response.text().catch(() => "");
-      const suffix = detail.trim() ? ` ${detail.trim()}` : ` ${response.statusText}`;
-      throw new Error(`request failed: ${response.status}${suffix}`);
+      const detail = (await response.text().catch(() => "")).trim();
+      const suffix = detail ? ` ${detail}` : response.statusText ? ` ${response.statusText}` : "";
+      const error = new Error(`request failed: ${response.status}${suffix}`);
+      error.status = response.status;
+      throw error;
     }
     return response.json();
   }

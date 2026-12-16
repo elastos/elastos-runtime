@@ -3746,6 +3746,26 @@ fn resolve_protected_content_creator_mint_encodes_a_free_mint_as_the_content_id_
     );
     assert_eq!(data["op_type_code"], 0);
     assert!(data.get("reseller_cut").is_none());
+    assert_eq!(data["pay_token"], EVM_ZERO_ADDRESS);
+    assert_eq!(data["pay_token_decimals"], 18);
+
+    // Free mints do not depend on a pay_token offered for paid sales.
+    let unoffered = ok_data(
+        provider.handle(Request::ResolveProtectedContentCreatorMint {
+            creator: creator.to_string(),
+            token_uri: "ipfs://protected-content".to_string(),
+            content_access_id: format!("0x{}", encode_hex(&access_id)),
+            copies: "0x0".to_string(),
+            price: "0x0".to_string(),
+            royalties: Vec::new(),
+            op_type_code: 0,
+            reseller_cut: None,
+            ledger: Some(CONFIGURED_TEST_LEDGER.to_string()),
+            pay_token: Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string()),
+        }),
+    );
+    assert_eq!(unoffered["pay_token"], EVM_ZERO_ADDRESS);
+    assert_eq!(unoffered["pay_token_decimals"], 18);
     assert_eq!(
         data["data"],
         encode_protected_content_creator_mint_call(
@@ -3769,32 +3789,36 @@ fn resolve_protected_content_creator_mint_encodes_a_free_mint_as_the_content_id_
 fn resolve_protected_content_creator_mint_refuses_paid_terms_on_a_free_mint() {
     let creator = "0x0000000000000000000000000000000000000011";
     let access_id = [0x41; 16];
-    let free =
-        |royalties: Vec<ProtectedContentRoyaltyShare>, price: &str, reseller_cut: Option<u16>| {
-            Request::ResolveProtectedContentCreatorMint {
-                creator: creator.to_string(),
-                token_uri: "ipfs://protected-content".to_string(),
-                content_access_id: format!("0x{}", encode_hex(&access_id)),
-                copies: "0x0".to_string(),
-                price: price.to_string(),
-                royalties,
-                op_type_code: 0,
-                reseller_cut,
-                ledger: Some(CONFIGURED_TEST_LEDGER.to_string()),
-                pay_token: None,
-            }
-        };
+    let free = |royalties: Vec<ProtectedContentRoyaltyShare>,
+                copies: &str,
+                price: &str,
+                reseller_cut: Option<u16>| {
+        Request::ResolveProtectedContentCreatorMint {
+            creator: creator.to_string(),
+            token_uri: "ipfs://protected-content".to_string(),
+            content_access_id: format!("0x{}", encode_hex(&access_id)),
+            copies: copies.to_string(),
+            price: price.to_string(),
+            royalties,
+            op_type_code: 0,
+            reseller_cut,
+            ledger: Some(CONFIGURED_TEST_LEDGER.to_string()),
+            pay_token: None,
+        }
+    };
     for request in [
-        free(Vec::new(), "0x5", None),
+        free(Vec::new(), "0x2", "0x0", None),
+        free(Vec::new(), "0x0", "0x5", None),
         free(
             vec![ProtectedContentRoyaltyShare {
                 address: creator.to_string(),
                 units: 950,
             }],
             "0x0",
+            "0x0",
             None,
         ),
-        free(Vec::new(), "0x0", Some(900)),
+        free(Vec::new(), "0x0", "0x0", Some(900)),
     ] {
         let mut provider = provider_with_creator_mint_rpc("http://127.0.0.1:9".to_string());
         assert_eq!(
