@@ -13,6 +13,7 @@ mod gateway_wallet_prices;
 #[path = "gateway_wallet_send.rs"]
 pub(crate) mod gateway_wallet_send;
 
+pub(in crate::api) use gateway_wallet_accounts::provision_default_evm_wallet_on_enrollment;
 pub(in crate::api::gateway) use gateway_wallet_accounts::*;
 pub(in crate::api::gateway) use gateway_wallet_app::*;
 pub(in crate::api::gateway) use gateway_wallet_approvals::*;
