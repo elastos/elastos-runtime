@@ -731,11 +731,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   async function loadMediaData() {
     state.mediaLoadError = null;
     try {
-      const payload = await postObjectProvider("list_runtime_custody", {});
+      const payload = await postObjectProvider("list_runtime_custody", {}, undefined, { timeoutMs: 15_000 });
       const parsed = parseRuntimeCustodyListings(payload);
       state.mediaListings = parsed.listings;
       state.mediaTruncated = parsed.truncated;
       state.mediaRejected = parsed.rejected;
+      if (typeof ensureFreeChannelAccess === "function") {
+        ensureFreeChannelAccess(state.mediaListings);
+      }
     } catch (error) {
       state.mediaListings = [];
       state.mediaTruncated = false;
@@ -797,7 +800,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   async function readCatalogOnce(current) {
     let answer = null;
     try {
-      const response = await fetch("/api/apps/marketplace/items", {
+      const response = await fetchWithTimeout("/api/apps/marketplace/items", {
         headers: { accept: "application/json", "x-elastos-home-token": homeToken },
       });
       const payload = await response.json().catch(() => ({}));
@@ -828,12 +831,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // card is presumed waiting, and each one's own read decides.
     const nowSecs = Math.floor(Date.now() / 1000);
     for (const item of state.catalog) {
-      const readyAt = item.catalogOnly && item.accessState === "available"
+      const isFreeItem = item.quantity !== "" && uint256Decimal(item.quantity) === "0"
+        && item.price !== "" && uint256Decimal(item.price) === "0";
+      const readyAt = !isFreeItem && item.catalogOnly && item.accessState === "available"
         ? estimatedReadyAt(item.publishedAt, nowSecs, answer.finalityLagSecs)
         : null;
       if (readyAt !== null) {
         finalityWatch.estimate(catalogLedgerKey(item), readyAt);
       }
+    }
+    if (typeof ensureFreeChannelAccess === "function") {
+      ensureFreeChannelAccess(state.catalog);
     }
     state.catalogNeedsApproval = answer.needsApproval === true;
     state.catalogReady = true;
@@ -914,7 +922,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // configuration rather than anything this Home has to reach out for.
   async function loadPayTokens() {
     try {
-      const response = await fetch("/api/apps/marketplace/pay-tokens", {
+      const response = await fetchWithTimeout("/api/apps/marketplace/pay-tokens", {
         headers: { accept: "application/json", "x-elastos-home-token": homeToken },
       });
       if (!response.ok) {
@@ -939,7 +947,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     state.shopsLoadError = null;
     renderSurfaceState();
     try {
-      const response = await fetch("/api/apps/marketplace/channels", {
+      const response = await fetchWithTimeout("/api/apps/marketplace/channels", {
         headers: { accept: "application/json", "x-elastos-home-token": homeToken },
       });
       const answer = await response.json().catch(() => ({}));
@@ -964,15 +972,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  // What this Home already holds on each of these channels. Its failure is not
-  // the surface's failure: every card simply stays at "checking", which is a
-  // state it draws, and no card claims access it could not confirm.
+  const shopAccessPending = new Set();
+
   async function loadShopAccess(addresses) {
     if (!addresses.length) {
       return;
     }
+    const answered = new Set();
     try {
-      const response = await fetch("/api/apps/marketplace/channel-access", {
+      const response = await fetchWithTimeout("/api/apps/marketplace/channel-access", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -981,20 +989,72 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         },
         body: JSON.stringify({ channels: addresses }),
       });
-      if (!response.ok) {
-        return;
-      }
-      const answer = await response.json().catch(() => ({}));
-      for (const entry of Array.isArray(answer.channels) ? answer.channels : []) {
-        const channel = String(entry && entry.channel || "");
-        const access = String(entry && entry.state || "");
-        if (channel && SHOP_ACCESS_STATES.includes(access)) {
-          state.shopAccess.set(channel, access);
+      if (response.ok) {
+        const answer = await response.json().catch(() => ({}));
+        if (answer?.unavailable !== true) {
+          for (const entry of Array.isArray(answer.channels) ? answer.channels : []) {
+            const channel = String(entry && entry.channel || "");
+            const access = String(entry && entry.state || "");
+            if (channel && SHOP_ACCESS_STATES.includes(access)) {
+              state.shopAccess.set(channel, access);
+              const lower = channel.toLowerCase();
+              if (lower !== channel) {
+                state.shopAccess.set(lower, access);
+              }
+              answered.add(channel);
+              answered.add(lower);
+            }
+          }
         }
       }
     } catch {
-      // Nothing to say and nothing to stop: the cards keep checking.
+      // Unsettled or unavailable cards settle below to "unknown" ("Access unknown")
+      // instead of remaining stuck on "Checking…".
     }
+    for (const address of addresses) {
+      const lower = String(address || "").toLowerCase();
+      if (!answered.has(address) && !answered.has(lower)) {
+        state.shopAccess.set(address, "unknown");
+        if (lower && lower !== address) {
+          state.shopAccess.set(lower, "unknown");
+        }
+      }
+    }
+  }
+
+  function ensureFreeChannelAccess(listings) {
+    if (!Array.isArray(listings) || !listings.length) {
+      return;
+    }
+    const missing = [];
+    const seen = new Set();
+    for (const item of listings) {
+      if (!item || !item.ledger || item.price === "" || item.price === undefined || item.price === null) {
+        continue;
+      }
+      if (uint256Decimal(item.quantity) !== "0" || uint256Decimal(item.price) !== "0") {
+        continue;
+      }
+      const lower = String(item.ledger).toLowerCase();
+      if (seen.has(lower) || shopAccessPending.has(lower) || state.shopAccess.has(lower) || state.shopAccess.has(item.ledger)) {
+        continue;
+      }
+      seen.add(lower);
+      missing.push(lower);
+    }
+    if (!missing.length) {
+      return;
+    }
+    for (const addr of missing) {
+      shopAccessPending.add(addr);
+    }
+    loadShopAccess(missing)
+      .finally(() => {
+        for (const addr of missing) {
+          shopAccessPending.delete(addr);
+        }
+      })
+      .then(() => render());
   }
 
   // Runtime has already bounded and screened these; this keeps the page's own
@@ -1298,12 +1358,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  // The chrome each surface needs. Adding a listing belongs to the shelves it
-  // adds to, and filtering by kind belongs where there are kinds to filter.
+  // The chrome each surface needs. Open link and Explore filters belong on Explore only.
   function syncMediaChrome(onMedia) {
-    const shelf = onMedia && state.mediaTab !== "shops";
-    els.importForm.classList.toggle("hidden", !shelf);
-    els.mediaToolbar.classList.toggle("hidden", !shelf);
+    const explore = onMedia && state.mediaTab === "explore";
+    els.importForm.classList.toggle("hidden", !explore);
+    els.mediaToolbar.classList.toggle("hidden", !explore);
     ensureMediaTabData();
   }
 
@@ -1326,6 +1385,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     try {
       state.catalogLoaded = false;
       state.shopsLoaded = false;
+      state.shopAccess?.clear();
       // Every card's settled, failed or final state goes with the refresh
       // (D5, STAB-29): a card stuck on Unavailable is asked again.
       accessWatch.forget();
@@ -2108,7 +2168,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // Nothing left to sell. Read from the quantity Runtime published, as a
   // string, because a uint256 is not a number this app may hold.
   function isSoldOut(listing) {
-    return uint256Decimal(listing.quantity) === "0";
+    if (uint256Decimal(listing.quantity) !== "0") {
+      return false;
+    }
+    // Free (no-sale / channel-access) listings are minted with 0 copies and 0 price.
+    return !(listing.price !== undefined && listing.price !== null && listing.price !== "" && uint256Decimal(listing.price) === "0");
   }
 
   // A price, short enough for a card and still exactly itself.
@@ -2164,7 +2228,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const meta = listingMetadata.get(itemKey(listing));
     const title = (meta && meta.title) || listing.displayName;
     const cover = meta && meta.coverCid ? escapeAttr(meta.coverCid) : "";
-    const stock = `${escapeHtml(uint256Decimal(listing.quantity))} available`;
+    const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
+      && uint256Decimal(listing.quantity) === "0"
+      && listing.price !== undefined && listing.price !== null && listing.price !== ""
+      && uint256Decimal(listing.price) === "0";
+    const stock = freeNoSale ? "Channel access" : `${escapeHtml(uint256Decimal(listing.quantity))} available`;
     const seller = listing.accessState === "creator" ? " · by you" : "";
     if (kind === "doc") {
       const thumb = cover
@@ -2242,7 +2310,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (listing.accessState === "purchased") {
       return seller || ownedLabel(listing);
     }
-    const stock = `${uint256Decimal(listing.quantity)} available`;
+    const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
+      && uint256Decimal(listing.quantity) === "0"
+      && listing.price !== undefined && listing.price !== null && listing.price !== ""
+      && uint256Decimal(listing.price) === "0";
+    const stock = freeNoSale ? "Channel access" : `${uint256Decimal(listing.quantity)} available`;
     return seller ? `${stock} · ${seller}` : stock;
   }
 
@@ -2279,6 +2351,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     if (listing.price === "" || listing.accessState === "price_unavailable") {
       return '<div class="price sold">Price unavailable</div>';
+    }
+    const zeroQuantity = listing.quantity === "0x0" || listing.quantity === "0" || listing.quantity === 0;
+    const zeroPrice = listing.price === "0x0" || listing.price === "0" || listing.price === 0;
+    if (zeroQuantity && zeroPrice) {
+      return '<div class="price">Free</div>';
     }
     const money = formatMoney(listing);
     return `<div class="price${state === "soldout" ? " sold" : ""}" title="${escapeAttr(money.title)}">${escapeHtml(money.value)}${money.unit ? ` <small>${escapeHtml(money.unit)}</small>` : ""}</div>`;
@@ -2664,11 +2741,20 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const answered = listing.mintId ? accessWatch.listing(key) : null;
     const otherChain = Boolean(answered && answered.item && listing.chainNamespace
       && answered.item.chainNamespace !== listing.chainNamespace);
+    const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
+      && uint256Decimal(listing.quantity) === "0"
+      && listing.price !== undefined && listing.price !== null && listing.price !== ""
+      && uint256Decimal(listing.price) === "0";
+    const channelAccess = freeNoSale
+      ? (state.shopAccess?.get(listing.ledger) || state.shopAccess?.get(String(listing.ledger || "").toLowerCase()) || "")
+      : "";
     return catalogCardControl(listing, {
       key,
       size,
       // A held listing's own mint: its card buys and opens through it.
       mint: listing.mintId || "",
+      freeNoSale,
+      channelAccess,
       finalityPending: finalityWatch.pendingReadyAt(key) !== null,
       access: otherChain ? "available" : accessWatch.state(key),
       noHolder: !otherChain && accessWatch.listing(key)?.noReachableHolder === true,
@@ -4752,8 +4838,28 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return publicError(payload.error || payload.message, "Apps and services could not be loaded.");
   }
 
-  async function postObjectProvider(operation, payload, actionId) {
-    const response = await fetch(`/api/provider/object/${operation}`, {
+  async function fetchWithTimeout(url, init = {}, timeoutMs = 15_000) {
+    if (init && init.signal) {
+      return fetch(url, init);
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : 0;
+    try {
+      return await fetch(
+        url,
+        controller ? { ...init, signal: controller.signal } : init,
+      );
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  async function postObjectProvider(operation, payload, actionId, { timeoutMs = 0 } = {}) {
+    const requestInit = {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -4761,7 +4867,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ...(actionId ? { "x-elastos-action-id": actionId } : {}),
       },
       body: JSON.stringify(payload),
-    });
+    };
+    const response = timeoutMs > 0 && typeof fetchWithTimeout === "function"
+      ? await fetchWithTimeout(`/api/provider/object/${operation}`, requestInit, timeoutMs)
+      : await fetch(`/api/provider/object/${operation}`, requestInit);
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw providerFailure(response, data);

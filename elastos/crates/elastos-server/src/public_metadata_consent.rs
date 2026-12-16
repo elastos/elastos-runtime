@@ -22,21 +22,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 /// Bump with every change to [`CONSENT_WORDING`].
-pub(crate) const CONSENT_WORDING_VERSION: u32 = 1;
+pub(crate) const CONSENT_WORDING_VERSION: u32 = 2;
 
-/// The exact text the admin agrees to (META-PUBLIC design §6, approved by the
-/// user 2026-11-10): a title line, one paragraph and four `- ` bullet lines.
-pub(crate) const CONSENT_WORDING: &str = "Publish your assets' metadata on IPFS\n\
-To list what you mint, your Home runs a public IPFS node. It holds and shares only the metadata \
-and cover of the assets you mint: title, description, cover, price, terms and your wallet address. \
-It never holds the asset itself, which stays encrypted on your Home.\n\
-- Metadata is published just before you approve each mint, so it stays public even if you don't \
-finish the mint.\n\
-- The public IPFS network records that your Home shares these files, along with your Home's \
-network address.\n\
-- Anyone may keep copies. Stopping later ends your Home's sharing; it cannot recall what was \
-already published.\n\
-- The node uses some bandwidth while your Home is on.";
+/// Concise consent copy shown in Inbox before enabling public IPFS metadata sharing.
+pub(crate) const CONSENT_WORDING: &str = "Shares only each listing's title, description, cover, price, terms, and your wallet address on public IPFS. Encrypted files stay on your Home.\n\
+Published before mint approval; shows your Home's network address. Copies can't be recalled; stop anytime.";
 
 /// The passkey step-up operation that enables the public store.
 pub(crate) const ENABLE_OPERATION: &str = "creator.public_ipfs.enable";
@@ -980,16 +970,11 @@ pub(crate) mod tests {
         );
         assert_eq!(
             enable_step_up_request(),
-            serde_json::json!({ "wording_version": 1, "wording_sha256": sha })
+            serde_json::json!({ "wording_version": 2, "wording_sha256": sha })
         );
-        assert!(CONSENT_WORDING.starts_with("Publish your assets' metadata on IPFS\n"));
-        assert_eq!(
-            CONSENT_WORDING
-                .lines()
-                .filter(|line| line.starts_with("- "))
-                .count(),
-            4
-        );
+        assert!(CONSENT_WORDING.len() <= 300);
+        assert!(CONSENT_WORDING.lines().count() <= 3);
+        assert!(!CONSENT_WORDING.starts_with("Publish your assets' metadata on IPFS\n"));
     }
 
     #[test]
