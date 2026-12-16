@@ -295,7 +295,20 @@ pub(crate) fn public_op_allowed(req: &Request) -> bool {
             | Request::RuntimePublicImportCar { .. }
             | Request::RuntimePublicPin { .. }
             | Request::RuntimePublicProvide { .. }
+            | Request::RuntimePublicCat { .. }
             | Request::RuntimePublicPeers {}
+    )
+}
+
+/// Identify public requests before deserialization so parse errors stay private.
+pub(crate) fn public_only_op_name(op: &str) -> bool {
+    matches!(
+        op,
+        "runtime_public_import_car"
+            | "runtime_public_pin"
+            | "runtime_public_provide"
+            | "runtime_public_cat"
+            | "runtime_public_peers"
     )
 }
 
@@ -306,6 +319,7 @@ pub(crate) fn public_only_op(req: &Request) -> bool {
         Request::RuntimePublicImportCar { .. }
             | Request::RuntimePublicPin { .. }
             | Request::RuntimePublicProvide { .. }
+            | Request::RuntimePublicCat { .. }
             | Request::RuntimePublicPeers {}
     )
 }
@@ -600,6 +614,12 @@ impl IpfsProvider {
                 let budget = PUBLIC_PROVIDE_DEADLINE.min(Duration::from_secs(timeout_secs));
                 self.public_provide(&cid, Instant::now() + budget)
             }
+            Request::RuntimePublicCat {
+                cid,
+                path,
+                max_bytes,
+                timeout_ms,
+            } => self.public_cat(&cid, &path, max_bytes, timeout_ms),
             Request::RuntimePublicPeers {} => self.public_peers(),
             _ => public_op_refused(),
         }
@@ -1070,6 +1090,35 @@ impl IpfsProvider {
             "preferred_port_busy": preferred_port_busy,
             "last_error": last_error,
         }))
+    }
+
+    fn public_cat(&mut self, cid: &str, path: &str, max_bytes: u64, timeout_ms: u64) -> Response {
+        if !valid_cid_arg(cid)
+            || !matches!(path, "metadata.json" | "listing.json")
+            || !(1..=256 * 1024).contains(&max_bytes)
+            || !(1..=20_000).contains(&timeout_ms)
+        {
+            return Response::error("invalid_request", "Invalid public metadata read");
+        }
+        if let Err(response) = self.public_ready() {
+            return response;
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let arg = format!("{cid}/{path}");
+        let result = public_rpc(
+            self.runtime.api_port(),
+            "cat",
+            &[("arg", &arg)],
+            None,
+            deadline,
+        )
+        .and_then(|response| {
+            super::read_whole_content(response.into_reader(), "kubo cat", max_bytes)
+        });
+        match result {
+            Ok(bytes) => Response::ok(json!({"data": BASE64.encode(bytes)})),
+            Err(_) => Response::error("cat_failed", "Public metadata unavailable"),
+        }
     }
 
     fn public_peers(&mut self) -> Response {
