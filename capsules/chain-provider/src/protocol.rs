@@ -565,8 +565,8 @@ pub(super) enum Request {
         network: String,
         wallet: String,
         content_access_id: String,
-        /// Absent means `latest`, the upfront ownership check. The open asks
-        /// `finalized` to learn whether custody can release yet.
+        /// Absent means `latest`, the default corroborated head read.
+        /// `finalized` reads finalized state only when explicitly requested.
         #[serde(default)]
         block: ProtectedContentAccessBlock,
     },

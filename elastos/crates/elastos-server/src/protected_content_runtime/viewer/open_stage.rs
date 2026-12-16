@@ -25,9 +25,8 @@ pub(crate) enum RuntimeCustodyOpenStage {
     Unavailable,
     /// This principal may not open this item. Asking again answers the same.
     Denied,
-    /// The acquisition is confirmed at the chain head but not yet at the
-    /// finalized block, which is the only state custody releases a key on.
-    /// Nobody has to act: the same open succeeds once finality passes it.
+    /// Retained for persisted Store Undo compatibility (unused by live
+    /// corroborated-head opens).
     Finalizing,
     /// No reachable pool member Home supported stateless session ops (at least
     /// one answering member reported `pool_home_update_required` and no other
@@ -132,7 +131,8 @@ impl RuntimeCustodyOpenProgress {
         }
     }
 
-    /// The acquisition awaits finality; `ready_at` is the estimate to show.
+    /// Retained for persisted Store Undo compatibility.
+    #[allow(dead_code)]
     pub(crate) const fn finalizing(ready_at: u64) -> Self {
         Self {
             stage: RuntimeCustodyOpenStage::Finalizing,

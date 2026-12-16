@@ -617,9 +617,8 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
 
 /// The catalog's answer when the index was read.
 ///
-/// Both catalog answers carry `finalityLagSecs`, Runtime's own estimate of
-/// how long finality trails a mint, which the page uses for its first guess
-/// on a newly published item; the page keeps no copy of it.
+/// Both catalog answers carry `finalityLagSecs` for wire compatibility (0 now
+/// that reads corroborate `latest` rather than waiting for L1 finality).
 pub(in crate::api::gateway) fn market_catalog_items_answer(
     now: u64,
     items: &[MarketCatalogItem],
@@ -629,7 +628,7 @@ pub(in crate::api::gateway) fn market_catalog_items_answer(
         "unavailable": false,
         "needsApproval": false,
         "items": items,
-        "finalityLagSecs": crate::protected_content_runtime::RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS,
+        "finalityLagSecs": 0,
     })
 }
 
@@ -646,7 +645,7 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
         "needsApproval": needs_approval,
         "items": [],
         "note": note,
-        "finalityLagSecs": crate::protected_content_runtime::RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS,
+        "finalityLagSecs": 0,
     })
 }
 

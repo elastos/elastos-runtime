@@ -227,6 +227,7 @@ fn read_creator_finality_watch_path(path: &Path) -> anyhow::Result<CreatorFinali
 }
 
 /// When the mint's finality watch was recorded, if it is readable.
+#[allow(dead_code)]
 pub(crate) fn creator_finality_watch_recorded_at(
     data_dir: &Path,
     mint_id: Digest32,

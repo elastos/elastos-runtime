@@ -10109,13 +10109,13 @@ async fn test_runtime_custody_creator_resume_assembles_the_listing_of_a_settled_
     reset_mock_protected_content_chain_mode();
     let pending = waiting
         .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyEffectPending>()
-        .expect("a mint whose seal is waiting on finality must remain pending");
+        .expect("a mint whose seal is waiting on corroborated head binding must remain pending");
     assert_eq!(pending.reason_label(), "chain_settlement");
     assert!(!pending.awaits_person());
-    // The finality wait is typed, with an expected time that is never past.
+    // Corroborated-head propagation retries stay on `chain_settlement` without a 20m finality wait.
     let wire = pending.as_json();
-    assert_eq!(wire["wait"], "finality");
-    assert!(wire["ready_at"].as_u64().unwrap() > crate::auth::now_ts());
+    assert!(wire.get("wait").is_none(), "{wire}");
+    assert!(wire.get("ready_at").is_none(), "{wire}");
     assert!(fx
         .mint(facts.mint_id)
         .creator_state()
@@ -18151,9 +18151,8 @@ async fn chain_granted_access_downloads_and_opens_without_a_purchase() {
     );
     assert_eq!(again["data"]["acquisition"], "granted");
 
-    // The head still grants it, but the finalized block no longer does: the
-    // copy no longer opens, because the open reads the grant at finalized.
-    set_mock_protected_content_purchase_access_granted_at_head_only();
+    // Access revoked on chain at corroborated `latest`: the copy no longer opens.
+    set_mock_protected_content_purchase_access_denied();
     let (_, refused) = post_library(
         buyer.app.clone(),
         &player_token,
@@ -19382,7 +19381,7 @@ async fn live_stab_real_library_publication_delivers_over_carrier_to_an_entitled
         json!({"mint_id":mint_id,"viewer_session_handle":handle}),
     )
     .await;
-    set_mock_protected_content_purchase_access_granted_at_head_only();
+    set_mock_protected_content_purchase_access_denied();
     let (_, denied) = post_library(
         buyer.app.clone(),
         &player_token,
@@ -19694,11 +19693,10 @@ async fn chain_granted_listing_is_never_bought_or_shared() {
     );
 }
 
-/// A grant the head has and the finalized block does not yet is not a grant
-/// to build a copy on: custody would refuse it. Nothing is written, and the
-/// answer says the access is still being confirmed rather than missing.
+/// A grant at corroborated `latest` succeeds on `download_owned_copy` without
+/// waiting for L1 finality, while an ungranted account still gets `no_access`.
 #[tokio::test]
-async fn chain_granted_download_waits_while_the_grant_is_only_at_the_head() {
+async fn chain_granted_download_accepts_head_grant_and_refuses_no_access() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
@@ -19709,16 +19707,28 @@ async fn chain_granted_download_waits_while_the_grant_is_only_at_the_head() {
     let package = asset.package.clone();
     let buyer = adoption_buyer(&asset).await;
     set_mock_protected_content_purchase_access_granted_at_head_only();
-    let (_, refused) = post_library(
+    let (_, downloaded) = post_library(
         buyer.app.clone(),
         &buyer.library_token,
         "download_owned_copy",
         json!({ "item": adoption_buy_offer_body(&package)["item"] }),
     )
     .await;
+    assert_eq!(downloaded["status"], "ok", "{downloaded}");
+    assert_eq!(downloaded["data"]["acquisition"], "granted");
+
+    let other_buyer = adoption_buyer(&asset).await;
+    set_mock_protected_content_purchase_access_denied();
+    let (_, refused) = post_library(
+        other_buyer.app.clone(),
+        &other_buyer.library_token,
+        "download_owned_copy",
+        json!({ "item": adoption_buy_offer_body(&package)["item"] }),
+    )
+    .await;
     assert_eq!(refused["status"], "error", "{refused}");
-    assert_eq!(refused["code"], "access_confirming", "{refused}");
-    assert_nothing_granted_was_written(&buyer, &package);
+    assert_eq!(refused["code"], "no_access", "{refused}");
+    assert_nothing_granted_was_written(&other_buyer, &package);
 }
 
 /// A KID binding the chain cannot state is the chain being unreachable, not

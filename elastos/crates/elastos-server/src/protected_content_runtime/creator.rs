@@ -250,16 +250,12 @@ pub(crate) const RUNTIME_CUSTODY_DOWNLOAD_DENIED_MESSAGE: &str =
 pub(crate) enum RuntimeCustodyDownloadRefusal {
     /// The chain grants this account no access to the item.
     NoAccess,
-    /// The head grants it and the finalized block does not yet: the grant is
-    /// still being confirmed, and custody would refuse it until it is.
-    Confirming,
 }
 
 impl RuntimeCustodyDownloadRefusal {
     pub(crate) const fn code(self) -> &'static str {
         match self {
             Self::NoAccess => "no_access",
-            Self::Confirming => "access_confirming",
         }
     }
 
@@ -272,7 +268,6 @@ impl std::fmt::Display for RuntimeCustodyDownloadRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::NoAccess => "the chain grants this account no access to the item",
-            Self::Confirming => "the chain has not finalized this account's access yet",
         })
     }
 }
@@ -778,13 +773,12 @@ pub(crate) fn creator_finality_ready_at(watch_recorded_at: Option<u64>, now: u64
 
 pub(crate) fn creator_listing_awaiting_seal_finality(
     mint: &PersistedRuntimeMint,
-    data_dir: &Path,
+    _data_dir: &Path,
 ) -> RuntimeCustodyEffectPending {
-    let ready_at = creator_finality_ready_at(
-        creator_finality_watch_recorded_at(data_dir, mint.draft().mint_id()),
-        crate::auth::now_ts(),
-    );
-    RuntimeCustodyEffectPending::awaiting_finality(ready_at).with_progress(creator_progress(
+    // Mint policy sealing reads corroborated `Head` (`"latest"`), so
+    // `item_binding_not_final` reflects brief RPC propagation lag rather than a
+    // 15–20 minute L1 finality wait.
+    RuntimeCustodyEffectPending::awaiting_chain_settlement().with_progress(creator_progress(
         mint,
         Some(RuntimeCustodyPublicMetadataStage::Done),
         true,

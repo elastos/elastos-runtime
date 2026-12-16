@@ -619,11 +619,8 @@ impl PoolOpenPorts for FakePorts<'_> {
         anyhow::bail!("no resume in these tests")
     }
 
-    async fn rights_denied_verdict(&self, now: u64) -> RightsDeniedVerdict {
+    async fn rights_denied_verdict(&self, _now: u64) -> RightsDeniedVerdict {
         match self.verdict {
-            RightsDeniedClass::Finalizing => {
-                RightsDeniedVerdict::Finalizing(RuntimeCustodyOpenProgress::finalizing(now + 900))
-            }
             RightsDeniedClass::Denied => RightsDeniedVerdict::Denied,
             RightsDeniedClass::Unavailable => RightsDeniedVerdict::Unavailable,
         }
@@ -1680,31 +1677,14 @@ async fn approval_progress_carries_no_delivery_key_and_the_log_names_it() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn rights_denied_maps_to_denied_only_when_finalized_access_is_absent() {
+async fn rights_denied_maps_to_denied_only_when_head_access_is_absent() {
     use RuntimeCustodyAccessAt::{Granted, NotGranted, Unanswered};
+    assert_eq!(rights_denied_class(NotGranted), RightsDeniedClass::Denied);
+    assert_eq!(rights_denied_class(Granted), RightsDeniedClass::Unavailable);
     assert_eq!(
-        rights_denied_class(NotGranted, NotGranted),
-        RightsDeniedClass::Denied
+        rights_denied_class(Unanswered),
+        RightsDeniedClass::Unavailable
     );
-    assert_eq!(
-        rights_denied_class(NotGranted, Granted),
-        RightsDeniedClass::Finalizing
-    );
-    for (finalized, latest) in [
-        (Granted, Granted),
-        (Granted, NotGranted),
-        (Granted, Unanswered),
-        (Unanswered, Granted),
-        (Unanswered, NotGranted),
-        (Unanswered, Unanswered),
-        (NotGranted, Unanswered),
-    ] {
-        assert_eq!(
-            rights_denied_class(finalized, latest),
-            RightsDeniedClass::Unavailable,
-            "{finalized:?} {latest:?}"
-        );
-    }
     // The open answers each class. OPEN-LOOP F2: an unavailable verdict
     // comes after the Wallet signed, so it ends the open (see
     // `assert_final_after_approval`).
@@ -1733,16 +1713,16 @@ async fn rights_denied_maps_to_denied_only_when_finalized_access_is_absent() {
     }
 }
 
-/// OPEN-LOOP OP2 (b): finality is read before the Wallet, so a `finalizing`
-/// verdict after the approval was spent follows F2: the open ends with
-/// Retry, and no second approval request is raised.
+/// OPEN-LOOP OP2 (b): a node denial while corroborated `latest` still grants
+/// after the approval was spent follows F2: the open ends with Retry, and no
+/// second approval request is raised.
 #[tokio::test]
 async fn rights_denied_while_latest_grants_after_the_approval_raises_no_second_request() {
     let pool = pool(1);
     let servers = FakeServers::new(&pool);
     let mut ports = FakePorts::new(&pool, &[WalletMode::Sign]);
     ports.release_mode = ReleaseMode::RightsDenied;
-    ports.verdict = RightsDeniedClass::Finalizing;
+    ports.verdict = RightsDeniedClass::Unavailable;
     let keys = PoolDeliveryKeys::default();
     let error = open_pool_viewer(context(&pool, &[], None), &servers, &ports, &keys)
         .await
