@@ -41,8 +41,25 @@ if [ "${1:-}" = inputs ]; then
   # The same install keeps the matching headless shell. Launches that do not
   # name an executable use that shell.
   export PLAYWRIGHT_SKIP_BROWSER_GC=1
-  # --with-deps installs Linux system libraries and needs root; CI only.
-  "${browser}/node_modules/.bin/playwright" install chromium --only-shell ${CI:+--with-deps}
+  playwright="${browser}/node_modules/.bin/playwright"
+  if [[ "${2:-}" == --ubuntu-24.04 ]]; then
+    # Playwright 1.60 Chromium and tools for Noble. The shared installer
+    # refreshes only Ubuntu indexes. Verify the list against the SDK offline.
+    packages=(
+      xvfb fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6
+      xfonts-cyrillic xfonts-scalable fonts-liberation fonts-ipafont-gothic
+      fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf
+      libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64
+      libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64
+      libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1
+      libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2
+    )
+    CI_APT_PACKAGES="${packages[*]}" bash scripts/ci-apt-prerequisites.sh
+    "$playwright" install-deps chromium --dry-run
+    "$playwright" install chromium --only-shell
+  else
+    "$playwright" install chromium --only-shell ${CI:+--with-deps}
+  fi
   # The 1.59.1 installer stalls extracting Chromium under Node 26.
   "${core}/node_modules/node/bin/node" "${core}/node_modules/playwright-core/cli.js" install chromium
   exit 0
