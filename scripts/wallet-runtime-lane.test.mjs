@@ -65,13 +65,20 @@ test("n3_reject_dismiss_acknowledgement: Wallet cards", async t => {
     const r = await runtimeView(t, "wallet", { approvals: [request], summaryFailureAfterDecision:failedRefresh });
     await r.frame.getByRole("button", { name: dismissed ? "Dismiss" : "Reject", exact: true }).click();
     const card = r.frame.locator(`[data-wallet-request-id="${request.request_id}"]`);
-    await card.locator("[role=status]").waitFor({ timeout: 3000 });
+    // The first acknowledgement precedes the refresh, which can replace the card.
+    // Wait for both signals together, before the progress message can auto-hide.
+    const status = r.frame.locator("#wallet-status");
+    await Promise.all([
+      card.locator("[role=status]").waitFor({ timeout: 3000 }),
+      failedRefresh
+        ? status.filter({ hasText:"Wallet could not refresh other requests." }).waitFor()
+        : status.waitFor({ state:"hidden", timeout:3000 }),
+    ]);
     assert.match(await card.textContent(), dismissed ? /Request dismissed/ : /Request rejected/);
     assert.equal(await card.locator("button,.wallet-request-time").count(), 0);
     assert.equal(await card.getByText(request.reason, { exact: true }).count(), 1);
     const box = await card.boundingBox();
-    assert(box.y >= 0 && box.y + box.height <= 682, "the whole answered card, including identity and outcome, remains in view");
-    if (failedRefresh) await r.frame.locator("#wallet-status").filter({ hasText:"Wallet could not refresh other requests." }).waitFor();
+    assert(box && box.height > 0 && box.y >= 0 && box.y + box.height <= 682, "the whole answered card, including identity and outcome, remains in view");
     assert.equal(await r.frame.locator("#wallet-approvals-badge").isVisible(), false, "a known decision clears the badge even when the next read fails");
     const outcome = dismissed ? "dismissed" : "rejected";
     await r.capture(`wallet-request-${outcome}${failedRefresh ? `-${failedRefresh}` : ""}-light-window.png`);
