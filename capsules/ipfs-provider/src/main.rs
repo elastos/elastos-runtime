@@ -6849,9 +6849,17 @@ mod tests {
             "Provide": {"DHT": {}},
             "Gateway": {"NoFetch": false, "NoDNSLink": false, "PublicGateways": null},
             "Peering": {"Peers": null},
-            "Swarm": {"ConnMgr": {}},
+            "Swarm": {
+                "DisableNatPortMap": false,
+                "RelayService": {"Enabled": true},
+                "Transports": {"Network": {"WebRTCDirect": true, "WebTransport": true}},
+                "ConnMgr": {},
+                "ResourceMgr": {},
+            },
             "Discovery": {"MDNS": {"Enabled": true}},
             "AutoConf": {},
+            "AutoNAT": {"ServiceMode": "enabled"},
+            "AutoTLS": {"Enabled": true},
             "Plugins": {"Plugins": null},
         });
         let settings = PublicInit {
@@ -6880,13 +6888,57 @@ mod tests {
                  "Addrs": ["/ip4/198.51.100.7/tcp/4001", "/ip6/2001:db8::7/udp/4001/quic-v1"]},
                 {"ID": "QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ", "Addrs": []},
             ]},
-            "Swarm": {"ConnMgr": {"Type": "basic", "LowWater": 20, "HighWater": 40,
-                "GracePeriod": "30s"}},
+            "Swarm": {
+                "DisableNatPortMap": true,
+                "RelayService": {"Enabled": false},
+                "Transports": {"Network": {"WebRTCDirect": false, "WebTransport": false}},
+                "ConnMgr": {"Type": "basic", "LowWater": 10, "HighWater": 25, "GracePeriod": "30s"},
+                "ResourceMgr": {"MaxMemory": "256MB", "MaxFileDescriptors": 1024},
+            },
             "Discovery": {"MDNS": {"Enabled": false}},
             "AutoConf": {"Enabled": false},
+            "AutoNAT": {"ServiceMode": "disabled"},
+            "AutoTLS": {"Enabled": false},
             "Plugins": {"Plugins": {"telemetry": {"Config": {"Mode": "off"}}}},
         });
         assert_eq!(config, expected);
+    }
+
+    fn seed_unsafe_public_kubo_config(config_path: &Path) {
+        let mut stale: serde_json::Value =
+            serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+        stale["Swarm"]["DisableNatPortMap"] = serde_json::json!(false);
+        stale["Swarm"]["RelayService"] = serde_json::json!({"Enabled": true});
+        stale["Swarm"]["Transports"]["Network"] =
+            serde_json::json!({"WebRTCDirect": true, "WebTransport": true});
+        stale["Swarm"]["ConnMgr"]["LowWater"] = serde_json::json!(200);
+        stale["Swarm"]["ConnMgr"]["HighWater"] = serde_json::json!(400);
+        stale["Swarm"]["ResourceMgr"] = serde_json::json!({});
+        stale["AutoNAT"] = serde_json::json!({"ServiceMode": "enabled"});
+        stale["AutoTLS"] = serde_json::json!({"Enabled": true});
+        stale["Discovery"]["MDNS"]["Enabled"] = serde_json::json!(true);
+        fs::write(config_path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
+    }
+
+    fn check_public_hardening_config(config: &serde_json::Value) -> Result<(), String> {
+        if config["Swarm"]["DisableNatPortMap"] != serde_json::json!(true)
+            || config["Swarm"]["RelayService"]["Enabled"] != serde_json::json!(false)
+            || config["Swarm"]["Transports"]["Network"]["WebRTCDirect"] != serde_json::json!(false)
+            || config["Swarm"]["Transports"]["Network"]["WebTransport"] != serde_json::json!(false)
+            || config["Swarm"]["ConnMgr"]["LowWater"] != serde_json::json!(10)
+            || config["Swarm"]["ConnMgr"]["HighWater"] != serde_json::json!(25)
+            || config["Swarm"]["ConnMgr"]["GracePeriod"] != serde_json::json!("30s")
+            || config["Swarm"]["ResourceMgr"]["MaxMemory"] != serde_json::json!("256MB")
+            || config["Swarm"]["ResourceMgr"]["MaxFileDescriptors"] != serde_json::json!(1024)
+            || config["AutoNAT"]["ServiceMode"] != serde_json::json!("disabled")
+            || config["AutoTLS"]["Enabled"] != serde_json::json!(false)
+            || config["Discovery"]["MDNS"]["Enabled"] != serde_json::json!(false)
+        {
+            return Err(format!(
+                "unexpected public swarm/autonat/autotls config: {config}"
+            ));
+        }
+        Ok(())
     }
 
     #[test]
@@ -6905,6 +6957,7 @@ mod tests {
         started.unwrap();
         let config: serde_json::Value =
             serde_json::from_slice(&fs::read(repo.join("config")).unwrap()).unwrap();
+        check_public_hardening_config(&config).unwrap();
         assert_eq!(config["Identity"]["PeerID"], "fixture-peer");
         assert_eq!(config["Addresses"]["Gateway"], serde_json::json!([]));
         assert_eq!(config["Gateway"]["NoFetch"], true);
@@ -6937,6 +6990,19 @@ mod tests {
             fs::metadata(&repo).unwrap().permissions().mode() & 0o777,
             0o700
         );
+
+        // Existing repo restart must also overwrite stale unsafe settings before spawn.
+        let _ = fs::remove_file(repo.with_extension("started"));
+        seed_unsafe_public_kubo_config(&repo.join("config"));
+        let mut provider2 = public_fixture_provider(root.path());
+        let api2 = serve_fixture_api(repo.clone(), false);
+        let restarted = provider2.public_start(Instant::now() + Duration::from_secs(15));
+        provider2.handle(Request::Shutdown);
+        api2.finish();
+        restarted.unwrap();
+        let config2: serde_json::Value =
+            serde_json::from_slice(&fs::read(repo.join("config")).unwrap()).unwrap();
+        check_public_hardening_config(&config2).unwrap();
     }
 
     #[test]
@@ -7918,8 +7984,6 @@ mod tests {
             "/ip6/::/ipcidr/0",
         ]);
         config["DNS"]["Resolvers"] = serde_json::json!({".": "https://127.0.0.1:9/dns-query"});
-        config["Swarm"]["DisableNatPortMap"] = serde_json::json!(true);
-        config["AutoTLS"]["Enabled"] = serde_json::json!(false);
     }
 
     /// The shipped Kubo in both modes on one data root. Needs
@@ -8010,6 +8074,7 @@ mod tests {
             if shown["Addresses"]["Gateway"] != serde_json::json!([]) {
                 return Err(format!("gateway: {}", shown["Addresses"]["Gateway"]));
             }
+            check_public_hardening_config(&shown)?;
             let pid = public.runtime.child_pid().ok_or("no child")?;
 
             // A CAR whose header root differs is refused before any RPC.
@@ -8040,19 +8105,41 @@ mod tests {
             if !matches!(&status, Response::Ok { data: Some(data) } if data["pinned"] == true) {
                 return Err(format!("pin status: {status:?}"));
             }
-            // The daemon holds no connection outside loopback.
-            if let Ok(out) = Command::new("lsof")
+            // The daemon holds no connection outside loopback and binds no mDNS UDP:5353 socket.
+            match Command::new("lsof")
                 .args(["-a", "-n", "-P", "-i", "-p", &pid.to_string()])
                 .output()
             {
-                let remote: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .filter(|line| line.contains("->") && !line.contains("->127.0.0.1:"))
-                    .map(str::to_owned)
-                    .collect();
-                if !remote.is_empty() {
-                    return Err(format!("non-loopback connections: {remote:?}"));
+                Ok(out) => {
+                    if !out.status.success() {
+                        return Err(format!(
+                            "lsof exited with {:?}: {}",
+                            out.status.code(),
+                            String::from_utf8_lossy(&out.stderr)
+                        ));
+                    }
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let remote: Vec<String> = stdout
+                        .lines()
+                        .filter(|line| line.contains("->") && !line.contains("->127.0.0.1:"))
+                        .map(str::to_owned)
+                        .collect();
+                    if !remote.is_empty() {
+                        return Err(format!("non-loopback connections: {remote:?}"));
+                    }
+                    let mdns_sockets: Vec<String> = stdout
+                        .lines()
+                        .filter(|line| line.contains("UDP") && line.contains(":5353"))
+                        .map(str::to_owned)
+                        .collect();
+                    if !mdns_sockets.is_empty() {
+                        return Err(format!(
+                            "unexpected mDNS UDP:5353 listeners: {mdns_sockets:?}"
+                        ));
+                    }
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("lsof invocation failed: {err}")),
             }
             Ok(())
         })();
@@ -8387,6 +8474,9 @@ mod tests {
             Response::Ok { .. }
         ));
 
+        // Seed stale unsafe config before restarting Node A to prove ensure_started overwrites it.
+        seed_unsafe_public_kubo_config(&root_a.path().join(PUBLIC_REPO_DIR).join("config"));
+
         // Restart Node A while preferred port is still occupied -> must get the exact same fallback port.
         let mut node_a2 = start_node_a();
         let started_a2 = node_a2.handle(request(serde_json::json!({"op": "ensure_started"})));
@@ -8396,6 +8486,16 @@ mod tests {
         assert_eq!(data2["swarm_port"].as_u64().unwrap() as u16, port1);
         assert_eq!(data2["preferred_port_busy"], true);
         assert_eq!(data2["peer_id"].as_str().unwrap(), peer_a);
+        let shown_a2: serde_json::Value = ureq::post(&kubo_rpc_url(
+            node_a2.runtime.api_port(),
+            "config/show",
+            &[],
+        ))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+        check_public_hardening_config(&shown_a2).unwrap();
 
         // Pin payload bytes via private store CAR -> public_import_car -> public_pin on Node A.
         let mut private_a = cold_fixture_provider(root_a.path());
@@ -8450,6 +8550,20 @@ mod tests {
             node_b.handle(request(serde_json::json!({"op": "ensure_started"}))),
             Response::Ok { .. }
         ));
+
+        // Verify Node B can connect over QUIC as well as TCP (WebRTCDirect/WebTransport are off, QUIC stays active).
+        let quic_dial_addr = format!("/ip4/127.0.0.1/udp/{port1}/quic-v1/p2p/{peer_a}");
+        let quic_connected = ureq::post(&kubo_rpc_url(
+            node_b.runtime.api_port(),
+            "swarm/connect",
+            &[("arg", &quic_dial_addr)],
+        ))
+        .timeout(Duration::from_secs(15))
+        .call();
+        assert!(
+            quic_connected.is_ok(),
+            "node B QUIC swarm/connect to fallback port failed: {quic_connected:?}"
+        );
 
         let dial_addr = format!("/ip4/127.0.0.1/tcp/{port1}/p2p/{peer_a}");
         let connected = ureq::post(&kubo_rpc_url(
