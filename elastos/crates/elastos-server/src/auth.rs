@@ -4304,6 +4304,14 @@ pub(crate) fn owner_setup_pending(data_dir: &Path) -> anyhow::Result<bool> {
         .is_some_and(|record| matches!(record.phase, OwnerEnrollmentPhase::Verified { .. })))
 }
 
+pub(crate) fn owner_enrollment_already_consumed(data_dir: &Path) -> bool {
+    load_auth_state(data_dir).is_ok_and(|state| {
+        state
+            .owner_enrollment
+            .is_some_and(|record| matches!(record.phase, OwnerEnrollmentPhase::Consumed { .. }))
+    })
+}
+
 pub(crate) fn confirmed_initial_profile_name(
     data_dir: &Path,
     grant: &AuthSessionGrantV1,

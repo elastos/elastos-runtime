@@ -21,6 +21,8 @@ function fixture(t, ci = "") {
       cache: process.env.PLAYWRIGHT_BROWSERS_PATH, gc: process.env.PLAYWRIGHT_SKIP_BROWSER_GC,
       installerNode: process.env.FIXTURE_NODE_VERSION || "host",
     }) + "\\n");
+    if (process.argv.includes("--with-deps") && process.env.BROKEN_EXTRA_INDEX) process.exit(100);
+    if (process.argv[2] === "install-deps") process.exit(process.env.MISSING_LIBRARY ? 1 : 0);
     if (process.env.FAIL_REVISION === String(__BUILD__)) process.exit(73);
     fs.mkdirSync(path.join(process.env.PLAYWRIGHT_BROWSERS_PATH, "shell-" + __BUILD__), { recursive: true });
   `;
@@ -84,6 +86,48 @@ for (const ci of ["", "true"]) {
     }
   });
 }
+
+test("Ubuntu browser setup isolates package sources and checks dependencies before installing either pin", t => {
+  const { env, log } = fixture(t, "true");
+  const scripts = join(env.BEHAVIOUR_INPUTS, "scripts");
+  mkdirSync(scripts);
+  const setup = join(scripts, "test-behaviour.sh");
+  writeFileSync(setup, readFileSync(script));
+  mkdirSync(join(scripts, "walletconnect"));
+  for (const name of ["package.json", "package-lock.json"]) {
+    writeFileSync(join(scripts, "walletconnect", name), readFileSync(new URL("./walletconnect/" + name, import.meta.url)));
+  }
+  writeFileSync(join(scripts, "ci-apt-prerequisites.sh"), `set -eu
+    test -n "$CI_APT_PACKAGES"
+    echo "$CI_APT_PACKAGES" >> "$INPUTS_LOG"
+    exit "$APT_RESULT"`);
+  env.BROKEN_EXTRA_INDEX = "1";
+  const run = () => spawnSync("bash", [setup, "inputs", "--ubuntu-24.04"], { env, encoding: "utf8", timeout: 10_000 });
+  env.APT_RESULT = "0";
+  const first = run();
+  assert.equal(first.status, 0, first.stderr);
+  writeFileSync(log, "");
+  env.APT_RESULT = "100";
+  assert.equal(run().status, 100);
+  assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 1);
+  env.APT_RESULT = "0";
+  env.MISSING_LIBRARY = "1";
+  assert.equal(run().status, 1);
+  delete env.MISSING_LIBRARY;
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  const [failed, missing, check, restored, ...commands] = readFileSync(log, "utf8").trim().split("\n");
+  assert.equal(failed, restored);
+  assert.equal(missing, restored);
+  assert.match(restored, /\blibnss3\b/);
+  assert.match(restored, /\bxvfb\b/);
+  assert.deepEqual(JSON.parse(check).args, ["install-deps", "chromium", "--dry-run"]);
+  assert.deepEqual(commands.map(JSON.parse).map(({revision, args}) => [revision, args]), [
+    [1223, ["install-deps", "chromium", "--dry-run"]],
+    [1223, ["install", "chromium", "--only-shell"]],
+    [1217, ["install", "chromium"]],
+  ]);
+});
 
 test("behaviour inputs fail when the older browser build cannot install", t => {
   const { env, run } = fixture(t);

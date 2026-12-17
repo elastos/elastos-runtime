@@ -1479,5 +1479,77 @@ class PrepushTests(unittest.TestCase):
         self.assertIn("fmt", cargo_ops)
 
 
+    def test_changelog_only_skips_rust_tests_and_narrows_behaviour_scope(self):
+        self.write("elastos/crates/server/src/publish.rs", 'pub const REL: &str = "scripts/release-platform-input.py";\n')
+        self.write("scripts/release-platform-input.py", 'CHANGELOG = "elastos/CHANGELOG.md"\n')
+        self.write("scripts/release-notes.test.mjs", 'const path = "elastos/CHANGELOG.md";\n')
+        self._install_listing_behaviour_stub(["scripts/release-notes.test.mjs", "scripts/unrelated-smoke.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("elastos/CHANGELOG.md", "## [2.1.0-rc.4]\n- Release note.\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("behaviour-scope=subset files=scripts/release-notes.test.mjs", result.stdout)
+        cargo_ops = [c["args"][0] for c in self.commands() if c["tool"] == "cargo"]
+        self.assertNotIn("test", cargo_ops)
+        self.assertNotIn("clippy", cargo_ops)
+        self.assertIn("fmt", cargo_ops)
+
+    def test_doc_markdown_does_not_trigger_rust_tests_via_string_reference(self):
+        self.write("elastos/crates/server/src/lib.rs", 'pub const HINT: &str = "docs/MAC.md";\n')
+        self._install_listing_behaviour_stub(["scripts/storage-documentation.test.mjs"])
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("docs/MAC.md", "# macOS notes\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cargo_ops = [c["args"][0] for c in self.commands() if c["tool"] == "cargo"]
+        self.assertNotIn("test", cargo_ops)
+        self.assertNotIn("clippy", cargo_ops)
+        owners = GATE.external_input_owners(
+            self.root,
+            [{"manifest_path": str(self.root / "elastos/crates/server/Cargo.toml")}],
+            ["elastos/CHANGELOG.md", "docs/MAC.md"],
+        )
+        self.assertEqual(owners, set())
+
+    def test_vendor_or_template_markdown_still_triggers_referencing_rust_tests(self):
+        self.write("elastos/crates/server/src/lib.rs",
+                   'pub const DOC: &str = "templates/guide.md";\npub const VENDOR: &str = "elastos/vendor/iroh-gossip/README.md";\n')
+        self.write("templates/guide.md", "# initial\n")
+        self.write("elastos/vendor/iroh-gossip/README.md", "# initial vendor doc\n")
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("templates/guide.md", "# updated\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cargo_ops = [c["args"][0] for c in self.commands() if c["tool"] == "cargo"]
+        self.assertIn("test", cargo_ops)
+        self.assertIn("clippy", cargo_ops)
+        self.log.unlink()
+        self.write("elastos/vendor/iroh-gossip/README.md", "# updated vendor doc\n")
+        self.commit()
+        vendor_result = self.invoke()
+        self.assertEqual(vendor_result.returncode, 0, vendor_result.stdout + vendor_result.stderr)
+        vendor_ops = [c["args"][0] for c in self.commands() if c["tool"] == "cargo"]
+        self.assertIn("test", vendor_ops)
+        self.assertIn("clippy", vendor_ops)
+
+    def test_standalone_crate_markdown_outside_crates_or_capsules_keeps_owner(self):
+        self.write("examples/hello/Cargo.toml", '[package]\nname = "hello"\n')
+        self.write("examples/hello/src/lib.rs", 'pub const README: &str = include_str!("../README.md");\n')
+        self.write("examples/hello/README.md", "# Hello example\n")
+        self.commit()
+        owners = GATE.external_input_owners(
+            self.root,
+            [{"manifest_path": str(self.root / "examples/hello/Cargo.toml")}],
+            ["examples/hello/README.md"],
+        )
+        self.assertEqual(owners, {(self.root / "examples/hello").resolve()})
+
+
 if __name__ == "__main__":
     unittest.main()

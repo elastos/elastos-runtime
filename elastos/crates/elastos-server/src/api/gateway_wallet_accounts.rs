@@ -419,6 +419,86 @@ pub(in crate::api::gateway) async fn create_managed_wallet_accounts(
     Json(system_wallet_accounts_summary(state, authority).await).into_response()
 }
 
+/// Provisions the default built-in EVM wallet (`eip155:20` + `eip155:8453`,
+/// sharing one EVM key) once on initial owner enrollment. Skipped on replays,
+/// recovery enrollments, and test states without a running `wallet-provider`.
+pub(in crate::api) async fn provision_default_evm_wallet_on_enrollment(
+    state: &GatewayState,
+    grant: &elastos_runtime::auth::AuthSessionGrantV1,
+) {
+    if state.provider_registry.is_none() {
+        return;
+    }
+    if let Ok(auth) = crate::auth::load_auth_state(&state.data_dir) {
+        if auth.audit.iter().any(|event| {
+            event.event_type == "wallet.managed.created"
+                && event.challenge_id.as_deref() == Some("wallet-managed-enrollment")
+                && event.principal_id.as_deref() == Some(grant.principal_id.as_str())
+        }) {
+            return;
+        }
+    }
+    let authority = match runtime_wallet_authority_for_system_grant(&state.data_dir, grant) {
+        Ok(authority) => authority,
+        Err(err) => {
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "default EVM wallet provisioning skipped: system grant authority unavailable"
+            );
+            return;
+        }
+    };
+    let existing = system_wallet_accounts_summary(state, &authority).await;
+    if !existing.available || !existing.accounts.is_empty() {
+        return;
+    }
+    let context = authority.home_launch_context();
+    let mut created_any = false;
+    let mut succeeded_count = 0usize;
+    for chain_namespace in ["eip155:20", "eip155:8453"] {
+        let label = managed_wallet_label(chain_namespace);
+        match runtime_wallet_data(
+            state,
+            &authority,
+            elastos_wallet_contract::WalletProviderOperationV2::CreateManagedAccount {
+                chain_namespace: chain_namespace.to_string(),
+                label: Some(label),
+                create_new: false,
+            },
+        )
+        .await
+        {
+            Ok(data) => {
+                succeeded_count += 1;
+                if data.get("created").and_then(serde_json::Value::as_bool) == Some(true) {
+                    created_any = true;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    chain_namespace,
+                    error = %format!("{err:#}"),
+                    "default EVM wallet provisioning failed at initial owner enrollment"
+                );
+            }
+        }
+    }
+    if created_any && succeeded_count == 2 {
+        let _ = append_wallet_approval_audit(
+            &state.data_dir,
+            WalletApprovalAuditInput {
+                capsule_id: SYSTEM_CAPSULE_ID,
+                event_type: "wallet.managed.created",
+                principal_id: &context.principal_id,
+                session_id: &context.session_id,
+                request_id: "wallet-managed-enrollment",
+                result: "ok",
+                reason: "Default built-in EVM wallet created at initial owner enrollment",
+            },
+        );
+    }
+}
+
 pub(in crate::api::gateway) async fn system_wallet_default_update(
     State(state): State<GatewayState>,
     headers: HeaderMap,

@@ -688,6 +688,17 @@ pub(in crate::api) fn runtime_wallet_authority(
     Ok(RuntimeWalletAuthority { context })
 }
 
+/// Build verified runtime Wallet authority for an already-authorized System grant
+/// during initial owner enrollment before the browser issues follow-up requests.
+pub(in crate::api) fn runtime_wallet_authority_for_system_grant(
+    data_dir: &std::path::Path,
+    grant: &elastos_runtime::auth::AuthSessionGrantV1,
+) -> anyhow::Result<RuntimeWalletAuthority> {
+    let token = issue_home_launch_token_for_auth_grant(data_dir, SYSTEM_CAPSULE_ID, grant)?;
+    let required = require_carried_home_launch_token(data_dir, &token, &[SYSTEM_CAPSULE_ID])?;
+    runtime_wallet_authority(&required)
+}
+
 pub(in crate::api) fn require_home_launch_token_binding(
     data_dir: &std::path::Path,
     headers: &HeaderMap,

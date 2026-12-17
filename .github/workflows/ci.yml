@@ -96,7 +96,7 @@ jobs:
         timeout-minutes: 15
         env:
           DEBUG: pw:install
-        run: ./scripts/test-behaviour.sh inputs
+        run: ./scripts/test-behaviour.sh inputs --ubuntu-24.04
       - name: JavaScript behavior tests
         env:
           # A pull request stops at its first failed file for a fast verdict.
@@ -1478,24 +1478,26 @@ jobs:
       # cached by the pin; only a miss reads them from the public seed.
       - name: restore the pinned published release
         id: previous-release-cache
-        if: env.CI_USE_CACHE == 'true'
+        if: github.event_name != 'pull_request' && env.CI_USE_CACHE == 'true'
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/previous-release-cache
           key: previous-release-${{ hashFiles('scripts/update-hop-previous-release.json') }}
       - name: fetch the pinned published release
+        if: github.event_name != 'pull_request'
         timeout-minutes: 15
         run: |
           set -euo pipefail
           python3 scripts/update-hop-compare.py fetch-previous-release \
             "$RUNNER_TEMP/previous-release-cache" "$RUNNER_TEMP/previous-release"
       - name: save the pinned published release
-        if: env.CI_USE_CACHE == 'true' && env.CI_SAVE_CACHE == 'true' && steps.previous-release-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && env.CI_USE_CACHE == 'true' && env.CI_SAVE_CACHE == 'true' && steps.previous-release-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/previous-release-cache
           key: previous-release-${{ hashFiles('scripts/update-hop-previous-release.json') }}
       - name: build two actual Runtime versions
+        if: github.event_name != 'pull_request'
         # This source compiled twice (new and next) over the restored intermediates.
         # Allow 60 minutes for builds plus verification and cleanup.
         timeout-minutes: 70
@@ -1524,6 +1526,7 @@ jobs:
           path.write_text(json.dumps(build, indent=2) + '\n')
           PY
       - name: generate disposable signed install and update fixture
+        if: github.event_name != 'pull_request'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1536,6 +1539,7 @@ jobs:
             --previous "$RUNNER_TEMP/previous-release" \
             > "$CI_HOP_ROOT/generation.json"
       - name: prove installed Home account and System update with Carrier hop and refusals
+        if: github.event_name != 'pull_request'
         # Expected about 20 minutes. The Home journey's waits are capped at: sign-up 240 s,
         # the published release's System update 480 s, 2 Home starts x 150 s, 2 reconnects
         # x 420 s (next release, Undo), tampered refusal 330 s, Undo commands 2 x 300 s:
@@ -1550,9 +1554,10 @@ jobs:
           python3 scripts/update-hop-compare.py inspect "$CI_HOP_ROOT/package/fixture.json"
           python3 scripts/update-hop-compare.py run "$CI_HOP_ROOT/package/fixture.json" "$CI_HOP_ROOT/package/results"
       - name: require the update from the published release, no new provider warnings and Undo
+        if: github.event_name != 'pull_request'
         run: python3 scripts/update-hop-compare.py check-result "$CI_HOP_ROOT/package/results/result.json"
       - name: retain the safe CI hop receipt
-        if: always()
+        if: always() && github.event_name != 'pull_request'
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: macos-cli-update-hop-receipt
@@ -1564,7 +1569,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: remove stopped CI hop fixture files
-        if: always() && env.CI_HOP_ROOT != ''
+        if: always() && github.event_name != 'pull_request' && env.CI_HOP_ROOT != ''
         run: |
           python3 -I - "$CI_HOP_ROOT" <<'PY'
           import json, pathlib, shutil, sys
@@ -1627,6 +1632,7 @@ jobs:
   # refuses wrong signers, platform and version and a tampered offer, and is undone.
   update-hop-linux:
     name: update-hop-linux
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     # The two hop builds have a 70-minute step budget and the update journey 75.
     timeout-minutes: 150

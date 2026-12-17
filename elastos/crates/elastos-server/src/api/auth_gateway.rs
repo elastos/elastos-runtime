@@ -4847,6 +4847,11 @@ async fn passkey_register_complete_inner(
             None,
         )?;
     }
+    let provision_default_evm_wallet =
+        !matches!(
+            input.intent,
+            Some(crate::auth::PasskeyEnrollmentIntent::Recover {})
+        ) && !crate::auth::owner_enrollment_already_consumed(&state.data_dir);
     if let Some(grant) = crate::auth::complete_owner_enrollment_with_intent(
         &state.data_dir,
         &mut manager,
@@ -4874,6 +4879,9 @@ async fn passkey_register_complete_inner(
             &grant.proof_binding_id,
             input.response.as_ref(),
         );
+        if provision_default_evm_wallet {
+            super::gateway::provision_default_evm_wallet_on_enrollment(state, &grant).await;
+        }
         return passkey_response_for_grant(state, grant);
     }
     drop(manager);

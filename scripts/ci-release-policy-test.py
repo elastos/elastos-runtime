@@ -660,10 +660,26 @@ def validate_restores_are_verified(source):
             if name not in RESTORE_VERIFIERS:
                 raise AssertionError(f"{job} restores {name} without a known verifier")
             step_id = field(step, "id") if re.search(r"(?m)^\s+id:", step) else None
+            restore_guard = field(step, "if") if re.search(r"(?m)^        if:", step) else None
             for later in job_steps[index + 1:]:
                 if RESTORE_VERIFIERS[name] in later:
                     if re.search(r"(?m)^        if:", later):
-                        raise AssertionError(f"{job} may skip verifying {name}")
+                        verify_guard = field(later, "if")
+                        if not restore_guard:
+                            raise AssertionError(f"{job} may skip verifying {name}")
+                        for event, ref, ref_type, override, cached in CASES:
+                            base = {"github.event_name": event, "github.ref": ref,
+                                    "github.ref_type": ref_type, "inputs.ref": override,
+                                    "env.CI_USE_CACHE": str(cached).lower(),
+                                    "env.CI_SAVE_CACHE": str(event == "push" and ref == CACHE_SAVING_REF).lower()}
+                            if not job_runs(job, base, workflow_jobs):
+                                continue
+                            for hit in ("true", "false"):
+                                context = {**base, **NO_CACHE_HIT}
+                                if step_id:
+                                    context[f"steps.{step_id}.outputs.cache-hit"] = hit
+                                if evaluate(restore_guard, context) and not evaluate(verify_guard, context):
+                                    raise AssertionError(f"{job} may skip verifying {name}")
                     break
                 # Only a cache-miss build or a save may run before the check.
                 miss = step_id and field(later, "if").startswith(f"steps.{step_id}.outputs.cache-hit != 'true'") \
@@ -1825,6 +1841,9 @@ class ReleasePolicyTests(unittest.TestCase):
                                 context["steps.apt-prerequisites.outputs.changed"] = apt_changed
                                 allowed = job_runs(job, context)
                                 expected = allowed and cached and (job != "custody-harness-smoke" or should_run)
+                                if step.startswith(("name: restore the pinned published release\n",
+                                                    "name: save the pinned published release\n")):
+                                    expected = expected and event != "pull_request"
                                 if "actions/cache/save@" in step:
                                     expected = expected and (event == "push" and ref == "refs/heads/develop"
                                                              if job == "engine-llama-arm64" else save)
@@ -2231,11 +2250,16 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_restored_inputs_are_verified_before_use(self):
         validate_restores_are_verified(SOURCE)
         kubo = "      - name: verify or download Kubo inputs\n        timeout-minutes: 10\n"
+        fetch = "      - name: fetch the pinned published release\n        if: github.event_name != 'pull_request'\n"
         mutations = {
             "Kubo check removed": SOURCE.replace(
                 kubo + '        run: python3 scripts/ci-kubo-cache.py fetch "$KUBO_PLATFORM" "$KUBO_CACHE_DIR"\n', "", 1),
             "Kubo check skipped on a hit": SOURCE.replace(
                 kubo, kubo + "        if: steps.kubo-cache.outputs.cache-hit != 'true'\n", 1),
+            "pinned release check skipped on push": SOURCE.replace(
+                fetch, "      - name: fetch the pinned published release\n        if: github.event_name == 'workflow_dispatch'\n", 1),
+            "pinned release check skipped on a hit": SOURCE.replace(
+                fetch, "      - name: fetch the pinned published release\n        if: github.event_name != 'pull_request' && steps.previous-release-cache.outputs.cache-hit != 'true'\n", 1),
             "engine used before its check": SOURCE.replace(
                 "      - name: verify accepted ARM64 engine archive\n",
                 "      - name: use engine\n        run: tar -tf \"$RUNNER_TEMP/llama-arm64-bundle\"/*.tar.gz\n"
@@ -2428,12 +2452,14 @@ class ReleasePolicyTests(unittest.TestCase):
         for step in (mac_steps[restore], mac_steps[save]):
             self.assertRegex(field(step, "uses"), r"^actions/cache/(?:restore|save)@[0-9a-f]{40} # v")
         self.assertIn('fetch-previous-release \\\n            "$RUNNER_TEMP/previous-release-cache" "$RUNNER_TEMP/previous-release"', mac_steps[fetch])
-        self.assertNotIn("if:", mac_steps[fetch])
+        self.assertEqual(field(mac_steps[restore], "if"), "github.event_name != 'pull_request' && env.CI_USE_CACHE == 'true'")
+        self.assertEqual(field(mac_steps[fetch], "if"), "github.event_name != 'pull_request'")
+        self.assertEqual(field(mac_steps[build], "if"), "github.event_name != 'pull_request'")
         self.assertIn('--previous "$RUNNER_TEMP/previous-release"', mac_steps[generate])
         self.assertLess(names.index("name: source-home into isolated MAC_TEST_HOME"), generate)
         self.assertEqual(prove, generate + 1)
-        self.assertNotIn("if:", mac_steps[generate])
-        self.assertNotIn("if:", mac_steps[prove])
+        self.assertEqual(field(mac_steps[generate], "if"), "github.event_name != 'pull_request'")
+        self.assertEqual(field(mac_steps[prove], "if"), "github.event_name != 'pull_request'")
         self.assertIn("generate-ci-hop", mac_steps[generate])
         self.assertIn('--runtime "$CI_HOP_ROOT/build-inputs/elastos-old"', mac_steps[generate])
         self.assertIn('--next-runtime "$CI_HOP_ROOT/build-inputs/elastos-new"', mac_steps[generate])
@@ -2445,7 +2471,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn('python3 scripts/update-hop-compare.py run "$CI_HOP_ROOT/package/fixture.json"', mac_steps[prove])
         verdict = mac_steps[prove + 1]
         self.assertIn('update-hop-compare.py check-result "$CI_HOP_ROOT/package/results/result.json"', verdict)
-        self.assertNotIn("if:", verdict)
+        self.assertEqual(field(verdict, "if"), "github.event_name != 'pull_request'")
         for step in mac_steps[generate:prove + 1]:
             self.assertNotIn("FIXTURE_ARTIFACT_ID", step)
             self.assertNotIn("GH_TOKEN", step)
@@ -2454,12 +2480,17 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("${{ env.CI_HOP_ROOT }}/package/results/result.json", upload)
         self.assertEqual(field(upload, "name"), "retain the safe CI hop receipt")
         self.assertIn("name: macos-cli-update-hop-receipt", upload)
-        self.assertIn("if: always()", upload)
+        self.assertEqual(field(upload, "if"), "always() && github.event_name != 'pull_request'")
         cleanup = mac_steps[names.index("name: remove stopped CI hop fixture files")]
+        self.assertEqual(field(cleanup, "if"), "always() && github.event_name != 'pull_request' && env.CI_HOP_ROOT != ''")
         self.assertIn("get('cleanup', {}).get('passed')", cleanup)
         self.assertIn("shutil.rmtree(root)", cleanup)
 
     def test_linux_hop_installs_the_pinned_release_and_proves_update_refusals_and_undo(self):
+        self.assertEqual(field(JOBS["update-hop-linux"], "if"), "github.event_name != 'pull_request'")
+        self.assertFalse(job_runs("update-hop-linux", {"github.event_name": "pull_request"}))
+        for event in ("push", "merge_group", "workflow_dispatch"):
+            self.assertTrue(job_runs("update-hop-linux", {"github.event_name": event}), event)
         linux_steps = steps("update-hop-linux")
         names = [step.splitlines()[0] for step in linux_steps]
         order = [names.index("name: " + name) for name in (

@@ -272,7 +272,17 @@ def external_input_owners(root, packages, paths):
     # and Runtime-launched scripts. Generic CI tooling keeps its own checks.
     tooling = {".githooks/pre-push", "scripts/ci-local-prepush.sh",
                "scripts/ci-local-prepush.py", "scripts/ci-local-prepush-test.py"}
-    external = {root / path for path in paths if path not in tooling}
+    package_roots = tuple(Path(package["manifest_path"]).parent.resolve() for package in packages)
+    external = {
+        root / path for path in paths
+        if path not in tooling
+        and not (
+            Path(path).suffix == ".md"
+            and not product_input(path)
+            and not path.startswith("elastos/vendor/")
+            and not any((root / path).resolve().is_relative_to(pkg_root) for pkg_root in package_roots)
+        )
+    }
     if not external:
         return set()
     files = {root / path for path in paths_from_git(root, "ls-files", "-z")} | external
@@ -608,7 +618,11 @@ def is_non_behaviour_path(path):
     if path.startswith("elastos/vendor/"):
         return True
     name = Path(path).name
-    return name in {"Cargo.toml", "Cargo.lock"} or Path(path).suffix in {".rs", ".txt"}
+    return (
+        path == "elastos/CHANGELOG.md"
+        or name in {"Cargo.toml", "Cargo.lock"}
+        or Path(path).suffix in {".rs", ".txt"}
+    )
 
 
 _JS_REL_IMPORT_RE = re.compile(
