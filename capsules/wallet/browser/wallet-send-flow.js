@@ -131,7 +131,7 @@ export function createWalletSendFlow({
     const form = document.createElement("form");
     form.className = "wallet-flow-form";
     form.innerHTML = `
-      <label>Amount <input name="amount" inputmode="decimal" autocomplete="off" placeholder="0.00"></label>
+      <label>Amount <input name="amount" inputmode="decimal" autocomplete="off" maxlength="64" placeholder="0.00"></label>
       <label>To address <input name="to" autocomplete="off" placeholder="${sendAccount.chain_namespace.startsWith("eip155:") ? "0x..." : "bc1q..."}"></label>
     `;
     form.addEventListener("submit", (event) => {
@@ -139,7 +139,30 @@ export function createWalletSendFlow({
       const data = new FormData(form);
       const amount = readText(data.get("amount"));
       const to = readText(data.get("to"));
-      if (!amount || !to || !validateAddress(to, sendAccount.chain_namespace)) {
+      if (amount.includes(",")) {
+        showStatus("Use a dot (.) for decimals.", "error");
+        return;
+      }
+      if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(amount) || /^0*(?:\.0*)?$/.test(amount)) {
+        showStatus("Enter a valid amount greater than zero.", "error");
+        return;
+      }
+      const [whole = "", fraction = ""] = amount.split(".");
+      if (fraction.length > 18) {
+        showStatus("Amount supports at most 18 decimal places.", "error", { safe: true });
+        return;
+      }
+      const significantWhole = whole.replace(/^0+/, "");
+      if (significantWhole.length > 21) {
+        showStatus("Amount is too large.", "error", { safe: true });
+        return;
+      }
+      const wei = BigInt(significantWhole || "0") * 10n ** 18n + BigInt(fraction.padEnd(18, "0"));
+      if (wei > (1n << 128n) - 1n) {
+        showStatus("Amount is too large.", "error", { safe: true });
+        return;
+      }
+      if (!to || !validateAddress(to, sendAccount.chain_namespace)) {
         showStatus("Enter a valid amount and address.", "error");
         return;
       }

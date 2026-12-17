@@ -123,6 +123,7 @@ export function createWalletCreateAccountFlow({
           ? `${label} created. Save a new Recovery Kit in System to include this address.`
           : `${label} EVM address created. Save a new Recovery Kit in System to include this address.`,
         "success",
+        { safe: true },
       );
       notifyHomeSummaryChanged();
       await refreshWalletState();

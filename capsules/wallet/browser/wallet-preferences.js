@@ -503,7 +503,7 @@ export function createWalletPreferences({
         headers: shellHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ step_up_token: stepUpToken }),
       });
-      showStatus(`${name} removed.`, "success");
+      showStatus(`${name} removed.`, "success", { safe: true });
       notifyHomeSummaryChanged();
       await refreshWalletState();
     } catch (error) {

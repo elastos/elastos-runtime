@@ -1782,10 +1782,18 @@ impl ChainProvider {
                 )
             }
         };
-        let pay_token = match resolve_protected_content_pay_token(mint, pay_token) {
-            Ok(pay_token) => pay_token,
-            Err(err) => {
-                return Response::error("invalid_protected_content_creator_mint_request", &err)
+        let pay_token = if method.is_paid() {
+            match resolve_protected_content_pay_token(mint, pay_token) {
+                Ok(pay_token) => pay_token,
+                Err(err) => {
+                    return Response::error("invalid_protected_content_creator_mint_request", &err)
+                }
+            }
+        } else {
+            ResolvedPayToken {
+                symbol: PROTECTED_CONTENT_NATIVE_PAY_TOKEN_SYMBOL.to_string(),
+                address: EVM_ZERO_ADDRESS.to_string(),
+                decimals: PROTECTED_CONTENT_NATIVE_PAY_TOKEN_DECIMALS,
             }
         };
 
@@ -1815,12 +1823,18 @@ impl ChainProvider {
                 return Response::error("invalid_protected_content_creator_mint_request", &err);
             }
         };
-        // A free mint creates no access token, so a supply is not a thing it
-        // can express. A paid one must grant at least one.
-        if method.is_paid() && copies == "0x0" {
+        // A free mint creates no access token, so zero copies is required.
+        if method.is_paid() {
+            if copies == "0x0" {
+                return Response::error(
+                    "invalid_protected_content_creator_mint_request",
+                    "copies must be greater than zero",
+                );
+            }
+        } else if copies != "0x0" {
             return Response::error(
                 "invalid_protected_content_creator_mint_request",
-                "copies must be greater than zero",
+                "a free mint must have zero copies",
             );
         }
         let price = match normalize_hex_quantity(price, "price") {
