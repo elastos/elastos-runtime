@@ -1661,6 +1661,12 @@ async fn enroll_recovering_device_with_current_flow(app: &axum::Router) -> Value
 
 async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
     let original_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(original_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
     let (original_state, _original_provider) =
         wallet_chain_test_state_with_observer(original_dir.path()).await;
     let original_app = gateway_router(original_state);
@@ -2446,13 +2452,17 @@ async fn test_full_recovery_repeat_import_honours_v1_completed_outcome() {
         crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id).unwrap();
     let export =
         export_full_recovery_bundle_response(&app, dir.path(), &owner, &owner_principal).await;
-    assert_eq!(export.status(), StatusCode::OK);
-    let bundle: Value = serde_json::from_slice(
-        &axum::body::to_bytes(export.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let export_status = export.status();
+    let export_bytes = axum::body::to_bytes(export.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        export_status,
+        StatusCode::OK,
+        "full-export failed: {}",
+        String::from_utf8_lossy(&export_bytes)
+    );
+    let bundle: Value = serde_json::from_slice(&export_bytes).unwrap();
     let imported_outcomes = || {
         crate::auth::load_auth_state(dir.path())
             .unwrap()
@@ -2570,13 +2580,17 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
     store_owner_passkey(dir.path(), &owner_principal);
     let export =
         export_full_recovery_bundle_response(&app, dir.path(), &owner, &owner_principal).await;
-    assert_eq!(export.status(), StatusCode::OK);
-    let bundle: Value = serde_json::from_slice(
-        &axum::body::to_bytes(export.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let export_status = export.status();
+    let export_bytes = axum::body::to_bytes(export.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        export_status,
+        StatusCode::OK,
+        "full-export failed: {}",
+        String::from_utf8_lossy(&export_bytes)
+    );
+    let bundle: Value = serde_json::from_slice(&export_bytes).unwrap();
     assert!(!crate::auth::guest_registration_enabled(dir.path()).unwrap());
     if kit_imported_before {
         let (status, earlier) = import_raw_full_recovery_bundle(
@@ -2897,6 +2911,342 @@ fn recovery_status_reports_pending_journal_and_damage() {
         .required_actions
         .iter()
         .any(|action| action == "finish_interrupted_principal_root_migration"));
+}
+
+#[tokio::test]
+async fn test_initial_owner_enrollment_provisions_default_evm_wallet_for_recovery_kit() {
+    let request = |path: &str, cookie: &str, body: Value| {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "localhost:61180")
+            .header("origin", "http://localhost:61180")
+            .header("cookie", cookie)
+            .header(CONTENT_TYPE, "application/json")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let original_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(original_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+    let (original_state, wallet_provider) =
+        wallet_chain_test_state_with_observer(original_dir.path()).await;
+    let original_app = gateway_router(original_state);
+
+    let begin = original_app
+        .clone()
+        .oneshot(request(
+            "/api/auth/passkey/register/begin",
+            "",
+            json!({"intent": {"purpose": "create", "public_name": "Fresh Owner"}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(begin.status(), StatusCode::OK);
+    let cookie = begin.headers()[axum::http::header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let begin: Value = serde_json::from_slice(
+        &axum::body::to_bytes(begin.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let attestation = crate::auth::owner_attestation_for_test(
+        begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
+        "localhost",
+        "http://localhost:61180",
+    );
+    let complete_payload = json!({
+        "ceremony_id": begin["ceremony_id"],
+        "response": attestation,
+        "intent": {"purpose": "create", "public_name": "Fresh Owner"}
+    });
+    let complete = original_app
+        .clone()
+        .oneshot(request(
+            "/api/auth/passkey/register/complete",
+            &cookie,
+            complete_payload.clone(),
+        ))
+        .await
+        .unwrap();
+    let complete_status = complete.status();
+    let complete_bytes = axum::body::to_bytes(complete.into_body(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(
+        complete_status,
+        StatusCode::OK,
+        "register/complete failed: {}",
+        String::from_utf8_lossy(&complete_bytes)
+    );
+    let enrolled: Value = serde_json::from_slice(&complete_bytes).unwrap();
+    // Replaying the consumed owner enrollment must stay idempotent and never touch wallet-provider.
+    let requests_before_replay = wallet_provider.requests.lock().await.len();
+    let replay = original_app
+        .clone()
+        .oneshot(request(
+            "/api/auth/passkey/register/complete",
+            &cookie,
+            complete_payload,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(
+        wallet_provider.requests.lock().await.len(),
+        requests_before_replay,
+        "enrollment replay must make zero wallet-provider calls"
+    );
+    let system_token = enrolled["system_token"].as_str().unwrap().to_string();
+    let principal_id = enrolled["principal_id"].as_str().unwrap().to_string();
+    let proof_binding_id = enrolled["proof_binding_id"].as_str().unwrap().to_string();
+    let principal =
+        crate::auth::load_principal_for_proof_binding(original_dir.path(), &proof_binding_id)
+            .unwrap();
+
+    // Default EVM wallet accounts (ESC + Base) are present immediately after fresh enrollment.
+    let accounts_resp = original_app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri("/api/apps/system/summary")
+                .header("x-elastos-home-token", system_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let accounts_status = accounts_resp.status();
+    let accounts_bytes = axum::body::to_bytes(accounts_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        accounts_status,
+        StatusCode::OK,
+        "system summary failed: {}",
+        String::from_utf8_lossy(&accounts_bytes)
+    );
+    let accounts_json: Value = serde_json::from_slice(&accounts_bytes).unwrap();
+    let accounts = accounts_json["wallet_accounts"]["accounts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        accounts.len(),
+        2,
+        "expected ESC + Base default accounts: {accounts_json}"
+    );
+    let esc_addr = accounts
+        .iter()
+        .find(|a| a["chain_namespace"] == "eip155:20")
+        .and_then(|a| a["address"].as_str())
+        .unwrap()
+        .to_string();
+    let base_addr = accounts
+        .iter()
+        .find(|a| a["chain_namespace"] == "eip155:8453")
+        .and_then(|a| a["address"].as_str())
+        .unwrap()
+        .to_string();
+    assert!(esc_addr.starts_with("0x"));
+    assert_eq!(
+        esc_addr.to_ascii_lowercase(),
+        base_addr.to_ascii_lowercase()
+    );
+
+    // The very first Recovery Kit download already carries the auto-generated wallet key.
+    let export_intent = json!({
+        "principal_id": principal_id,
+        "localhost_root": principal.localhost_root,
+        "label": "Initial Kit",
+        "download_password": Value::Null,
+    });
+    let fresh_token = step_up_token_for_app_context(
+        original_dir.path(),
+        SYSTEM_CAPSULE_ID,
+        &system_token,
+        "auth.full-recovery-bundle.export",
+        &export_intent,
+    );
+    let export = original_app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/auth/recovery/full-export")
+                .header("x-elastos-home-token", system_token.as_str())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "schema": "elastos.full-recovery-bundle.export.request/v1",
+                        "principal_id": export_intent["principal_id"],
+                        "localhost_root": export_intent["localhost_root"],
+                        "label": export_intent["label"],
+                        "step_up_token": fresh_token
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let export_status = export.status();
+    let export_bytes = axum::body::to_bytes(export.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        export_status,
+        StatusCode::OK,
+        "full-export failed: {}",
+        String::from_utf8_lossy(&export_bytes)
+    );
+    let bundle: Value = serde_json::from_slice(&export_bytes).unwrap();
+    assert_eq!(
+        bundle["included"]["wallet_recovery_key_count"]
+            .as_u64()
+            .unwrap_or(0),
+        2,
+        "initial recovery kit must include both auto-created EVM accounts: {bundle}"
+    );
+
+    // Enrolling with `purpose: "recover"` must NOT create an unrelated default wallet before restore.
+    let recover_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(recover_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+    let (recover_state, _recover_provider) =
+        wallet_chain_test_state_with_observer(recover_dir.path()).await;
+    let recover_app = gateway_router(recover_state);
+    let recovered_enrollment = enroll_recovering_device_with_current_flow(&recover_app).await;
+    let recover_system_token = recovered_enrollment["system_token"].as_str().unwrap();
+    let recover_principal_id = recovered_enrollment["principal_id"].as_str().unwrap();
+    let recover_principal = crate::auth::load_principal_for_proof_binding(
+        recover_dir.path(),
+        recovered_enrollment["proof_binding_id"].as_str().unwrap(),
+    )
+    .unwrap();
+    let recover_accounts_resp = recover_app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri("/api/apps/system/summary")
+                .header("x-elastos-home-token", recover_system_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let recover_accounts_status = recover_accounts_resp.status();
+    let recover_accounts_bytes =
+        axum::body::to_bytes(recover_accounts_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+    assert_eq!(
+        recover_accounts_status,
+        StatusCode::OK,
+        "recover summary failed: {}",
+        String::from_utf8_lossy(&recover_accounts_bytes)
+    );
+    let recover_accounts_json: Value = serde_json::from_slice(&recover_accounts_bytes).unwrap();
+    assert_eq!(
+        recover_accounts_json["wallet_accounts"]["accounts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "recover enrollment must start with zero local wallets before importing the Recovery Kit: {recover_accounts_json}"
+    );
+
+    // Importing that first Recovery Kit restores the auto-generated EVM wallet address.
+    let import = post_full_recovery_bundle_import(
+        &recover_app,
+        recover_dir.path(),
+        recover_system_token,
+        json!({
+            "schema": "elastos.full-recovery-bundle.import.request/v1",
+            "principal_id": recover_principal_id,
+            "localhost_root": recover_principal.localhost_root,
+            "bundle": bundle,
+            "reassign_to_current_principal": true
+        }),
+        None,
+    )
+    .await;
+    let import_status = import.status();
+    let import_bytes = axum::body::to_bytes(import.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        import_status,
+        StatusCode::OK,
+        "full-import failed: {}",
+        String::from_utf8_lossy(&import_bytes)
+    );
+    let restored_json: Value = serde_json::from_slice(&import_bytes).unwrap();
+    let restored_system_token = restored_json["system_token"].as_str().unwrap();
+    let restored_accounts_resp = recover_app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri("/api/apps/system/summary")
+                .header("x-elastos-home-token", restored_system_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let restored_accounts_status = restored_accounts_resp.status();
+    let restored_accounts_bytes =
+        axum::body::to_bytes(restored_accounts_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+    assert_eq!(
+        restored_accounts_status,
+        StatusCode::OK,
+        "restored summary failed: {}",
+        String::from_utf8_lossy(&restored_accounts_bytes)
+    );
+    let restored_accounts: Value = serde_json::from_slice(&restored_accounts_bytes).unwrap();
+    let restored_list = restored_accounts["wallet_accounts"]["accounts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        restored_list.len(),
+        2,
+        "restored accounts must recover both eip155:20 and eip155:8453: {restored_accounts}"
+    );
+    for namespace in ["eip155:20", "eip155:8453"] {
+        let addr = restored_list
+            .iter()
+            .find(|a| a["chain_namespace"] == namespace)
+            .and_then(|a| a["address"].as_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert_eq!(
+            addr,
+            esc_addr.to_ascii_lowercase(),
+            "restored accounts must recover {namespace} -> {esc_addr}: {restored_accounts}"
+        );
+    }
 }
 
 #[test]

@@ -210,9 +210,11 @@ pub(super) use gateway_home_token::{
     require_home_token, require_home_token_context, require_home_viewer_launch_token_context,
     require_internal_shell_launch_grant_for_any_context,
     require_internal_shell_runtime_wallet_authority, require_runtime_wallet_authority,
-    runtime_wallet_authority, HomeLaunchContext, RequiredHomeLaunchToken,
+    runtime_wallet_authority, runtime_wallet_authority_for_system_grant, HomeLaunchContext,
+    RequiredHomeLaunchToken,
 };
 use gateway_home_update::*;
+pub(super) use gateway_wallet::provision_default_evm_wallet_on_enrollment;
 
 #[cfg(test)]
 #[allow(unused_imports)]
