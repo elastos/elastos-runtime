@@ -247,6 +247,18 @@ async function playUnder(policyFor, { waitForFinality = false } = {}) {
       assert.equal(home.calls.read_viewer, 0);
       assert.equal(await page.locator(".player-action:visible").count(), 0);
     }
+    // Chromium can refuse unprompted playback. Follow the visible Player
+    // control in that case. The Wallet journey must still start on its own.
+    const deadline = Date.now() + 20_000;
+    const remaining = () => Math.max(1, deadline - Date.now());
+    if (!waitForFinality) {
+      const status = page.locator('#player-status:is([data-state="ready"], [data-state="error"])');
+      await status.waitFor({ timeout: remaining() });
+      const prompt = page.locator('#player-status[data-state="ready"]').filter({ hasText: /^Tap Play to start$/ });
+      if (await prompt.isVisible()) {
+        await page.locator("#player-video[controls]").click({ timeout: remaining() });
+      }
+    }
     await page
       .waitForFunction(
         () => {
@@ -255,7 +267,7 @@ async function playUnder(policyFor, { waitForFinality = false } = {}) {
           return status === "error" || (video && video.currentTime > 0.5);
         },
         undefined,
-        { timeout: 20_000 },
+        { timeout: remaining() },
       )
       .catch(() => {});
     const seen = await page.evaluate(() => {
