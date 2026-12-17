@@ -13,17 +13,17 @@
 // only `blob:` added to `media-src`, so nothing else on the client path
 // (open parse, MediaSource, append, play) is left unproven.
 //
-// Needs ffmpeg (libx264 + aac) and the product smoke browser with H.264/AAC.
+// The product smoke browser must decode H.264/AAC. The synthetic item is
+// checked in so a missing encoder can never turn playback into a skipped test.
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { readDashItem } from "./lib/elacity-player-dash-fixture/item.mjs";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -57,68 +57,6 @@ function runtimePlayerPolicy(homeSource) {
 
 function withBlobMedia(policy) {
   return policy.replace(/media-src ([^;]+)/, "media-src $1 blob:");
-}
-
-function ffmpegAvailable() {
-  const probe = spawnSync("ffmpeg", ["-hide_banner", "-encoders"], { encoding: "utf8" });
-  return probe.status === 0 && probe.stdout.includes("libx264");
-}
-
-/** A short DASH v2 item: one video and one audio rendition, 1 s segments. */
-function makeDashItem(dir) {
-  const result = spawnSync(
-    "ffmpeg",
-    [
-      "-hide_banner", "-loglevel", "error",
-      "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25",
-      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-      "-t", "3", "-map", "0:v", "-map", "1:a",
-      "-c:v", "libx264", "-profile:v", "high", "-level", "4.0", "-pix_fmt", "yuv420p",
-      "-g", "25", "-keyint_min", "25", "-sc_threshold", "0",
-      "-c:a", "aac", "-b:a", "64k", "-ac", "2",
-      "-f", "dash", "-seg_duration", "1", "-use_template", "1", "-use_timeline", "0",
-      "-init_seg_name", "init-$RepresentationID$.m4s",
-      "-media_seg_name", "chunk-$RepresentationID$-$Number%05d$.m4s",
-      "-adaptation_sets", "id=0,streams=v id=1,streams=a",
-      join(dir, "item.mpd"),
-    ],
-    { encoding: "utf8" },
-  );
-  assert.equal(result.status, 0, `ffmpeg failed: ${result.stderr}`);
-  const mpd = readFileSync(join(dir, "item.mpd"), "utf8");
-  assert.match(mpd, /codecs="avc1\.640028"/);
-  assert.match(mpd, /codecs="mp4a\.40\.2"/);
-  const segments = (rendition) =>
-    readdirSync(dir)
-      .filter((name) => name.startsWith(`chunk-${rendition}-`))
-      .sort()
-      .map((name) => readFileSync(join(dir, name)));
-  const video = segments(0);
-  const audio = segments(1);
-  // The fixed v2 interleave Runtime serves: both inits, then segment i of
-  // each rendition in turn, skipping a rendition that has no segment i.
-  const parts = [
-    { segmentIndex: null, bytes: readFileSync(join(dir, "init-0.m4s")) },
-    { segmentIndex: null, bytes: readFileSync(join(dir, "init-1.m4s")) },
-  ];
-  for (let index = 0; index < Math.max(video.length, audio.length); index += 1) {
-    if (index < video.length) parts.push({ segmentIndex: index, bytes: video[index] });
-    if (index < audio.length) parts.push({ segmentIndex: index, bytes: audio[index] });
-  }
-  return {
-    open: {
-      schema: "elastos.library.runtime-custody-viewer/v2",
-      content_kind: "media",
-      mint_id: MINT,
-      viewer_session_handle: HANDLE,
-      expires_at: Math.floor(Date.now() / 1000) + 600,
-      renditions: [
-        { rendition: "video", mime_type: "video/mp4", codecs: "avc1.640028", segment_count: video.length },
-        { rendition: "audio", mime_type: "audio/mp4", codecs: "mp4a.40.2", segment_count: audio.length },
-      ],
-    },
-    parts,
-  };
 }
 
 const CONTENT_TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png" };
@@ -224,12 +162,11 @@ async function startPlayerHome(item, policyFor, waitForFinality) {
 
 /** Opens the Player as Home launches it and reports where playback ended. */
 async function playUnder(policyFor, { waitForFinality = false } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "elacity-player-media-"));
   let home;
   let browser;
   const consoleLines = [];
   try {
-    home = await startPlayerHome(makeDashItem(dir), policyFor, waitForFinality);
+    home = await startPlayerHome(readDashItem(MINT, HANDLE), policyFor, waitForFinality);
     const { chromium } = await importProductSmokePlaywright();
     browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
     const page = await browser.newPage();
@@ -284,13 +221,10 @@ async function playUnder(policyFor, { waitForFinality = false } = {}) {
   } finally {
     await browser?.close();
     home?.close();
-    rmSync(dir, { recursive: true, force: true });
   }
 }
 
-const skip = ffmpegAvailable() ? false : "ffmpeg with libx264 is not installed";
-
-test("the Player plays a protected DASH v2 item under the policy Runtime serves for it", { skip }, async () => {
+test("the Player plays a protected DASH v2 item under the policy Runtime serves for it", async () => {
   const seen = await playUnder(runtimePlayerPolicy);
   assert.notEqual(
     seen.status,
@@ -301,7 +235,7 @@ test("the Player plays a protected DASH v2 item under the policy Runtime serves 
   assert.ok(seen.currentTime > 0.5, JSON.stringify(seen, null, 2));
 });
 
-test("control: the same Player and item play once media-src also allows blob:", { skip }, async () => {
+test("control: the same Player and item play once media-src also allows blob:", async () => {
   const seen = await playUnder((origin) => withBlobMedia(runtimePlayerPolicy(origin)));
   assert.equal(seen.mediaError, null, JSON.stringify(seen, null, 2));
   assert.equal(seen.calls.open_viewer, 1);
@@ -309,7 +243,7 @@ test("control: the same Player and item play once media-src also allows blob:", 
   assert.ok(seen.currentTime > 0.5, JSON.stringify(seen, null, 2));
 });
 
-test("the Player retries after chain finality and plays once Wallet approval is ready", { skip }, async () => {
+test("the Player retries after chain finality and plays once Wallet approval is ready", async () => {
   const seen = await playUnder(runtimePlayerPolicy, { waitForFinality: true });
   assert.deepEqual(seen.openRequests, Array.from({ length: 3 }, () => ({ mint_id: MINT })));
   assert.equal(seen.partsRead, seen.partsTotal, JSON.stringify(seen, null, 2));
