@@ -653,10 +653,21 @@ try {
     // before sampling the drag. Hover and paint can leave a faded thumb inert.
     const box = await room.locator("#agent-harness-stream").boundingBox();
     await page.mouse.move(box.x + box.width - 40, box.y + box.height / 2);
-    const startTop = (await scrollState()).top;
+    // The reply can grow between sampling and input. Check the wheel against
+    // the current end, and require delivery so growth alone cannot pass.
+    await frame.evaluate(() => {
+      const scroller = document.querySelector("#agent-harness-stream");
+      window.__revealWheel = false;
+      scroller.addEventListener("wheel", event => {
+        window.__revealWheel = event.isTrusted && event.deltaY < 0;
+      }, { capture: true, passive: true, once: true });
+    });
     await page.mouse.wheel(0, -40);
-    await frame.waitForFunction(top => document.querySelector("#agent-harness-stream").scrollTop < top - 10,
-      startTop, { timeout: 5000 });
+    await frame.waitForFunction(() => {
+      const scroller = document.querySelector("#agent-harness-stream");
+      return window.__revealWheel && !scroller.classList.contains("is-follow-bottom")
+        && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 10;
+    }, null, { timeout: 5000 });
     await room.locator("[data-agent-jump-latest]").click();
     await frame.waitForFunction(() => {
       const scroller = document.querySelector("#agent-harness-stream");
