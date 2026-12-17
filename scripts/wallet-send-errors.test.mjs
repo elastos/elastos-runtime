@@ -90,6 +90,12 @@ test("publicWalletText hides unrecognized HTTP failures, JSON-RPC phrases, and i
   assert.equal(publicWalletText("Transaction sent: 0x1234…abcd"), "Transaction sent: 0x1234…abcd");
   assert.equal(publicWalletText("Request rejected."), "Request rejected.");
   assert.equal(publicWalletText("Confirm with your passkey to sign."), "Confirm with your passkey to sign.");
+  assert.equal(publicWalletText("Wallet could not load your requests."), "Wallet could not load your requests.");
+  assert.equal(publicWalletText("Nothing to copy."), "Nothing to copy.");
+  assert.equal(
+    publicWalletText("request failed: 500 Wallet could not load your requests."),
+    "Wallet action could not be completed.",
+  );
 });
 
 test("wallet-send-flow validates decimal amount at submit before Review or Touch ID", async () => {
