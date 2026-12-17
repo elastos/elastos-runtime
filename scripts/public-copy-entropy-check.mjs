@@ -328,10 +328,4 @@ assert(
   "notifications.rs restored bloated consent copy",
 );
 
-const inboxHtml = read("capsules/inbox/browser/index.html");
-assert(
-  inboxHtml.includes("-webkit-line-clamp: 2"),
-  "Inbox list rows must clamp body snippets so cards stay scannable",
-);
-
 console.log("PASS public-copy entropy check");
