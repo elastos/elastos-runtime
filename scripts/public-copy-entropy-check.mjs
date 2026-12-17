@@ -302,4 +302,30 @@ assert(!browserStatus.includes("Browser failed closed") && browserStatus.include
 assert(!browserJs.includes("Browser Engine Adapter returned an invalid") && !browserDisplay.includes("Browser Engine Adapter returned an invalid"), "Browser must not show adapter contract failures");
 
 
+const consentSource = read("elastos/crates/elastos-server/src/public_metadata_consent.rs");
+const consentMatch = consentSource.match(
+  /pub\(crate\)\s+const\s+CONSENT_WORDING:\s*&str\s*=\s*"((?:[^"\\]|\\.|\\\r?\n)*)"/,
+);
+assert(consentMatch, "Could not locate CONSENT_WORDING in public_metadata_consent.rs");
+const consentWording = consentMatch[1]
+  .replace(/\\\r?\n\s*/g, "")
+  .replace(/\\n/g, "\n")
+  .replace(/\\"/g, '"');
+assert(
+  consentWording.length <= 300 && consentWording.split("\n").length <= 3,
+  `CONSENT_WORDING exceeds Inbox card copy budget (len=${consentWording.length}, lines=${consentWording.split("\n").length})`,
+  consentWording,
+);
+assert(
+  !/^Publish your assets' metadata on IPFS\n/.test(consentWording),
+  "CONSENT_WORDING must not repeat the card title as a 13-line header",
+  consentWording,
+);
+
+const notificationsSource = read("elastos/crates/elastos-server/src/notifications.rs");
+assert(
+  !notificationsSource.includes("Publish your assets' metadata on IPFS\\n"),
+  "notifications.rs restored bloated consent copy",
+);
+
 console.log("PASS public-copy entropy check");

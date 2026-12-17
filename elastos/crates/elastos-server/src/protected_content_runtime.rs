@@ -272,6 +272,7 @@ mod creator_progress;
 mod custody;
 mod library_publish;
 mod listing;
+mod listing_chain_verify;
 mod media_tool_start;
 mod mint_staging;
 #[cfg(all(test, unix))]

@@ -2376,10 +2376,11 @@ impl RuntimeMintCreatorDesiredTerms {
         if !self.pay_token.is_empty() {
             validate_intent_evm_address(&self.pay_token)?;
         }
-        // A free mint sells nothing, so terms that describe a sale are terms
-        // the chain call will not carry. Recording them would describe a
-        // payout that cannot happen.
-        if !self.access_method.is_paid() && (self.price != "0x0" || !self.royalties.is_empty()) {
+        // A free mint sells nothing, so zero copies/price and empty royalties
+        // are required before any approval or chain call.
+        if !self.access_method.is_paid()
+            && (self.copies != "0x0" || self.price != "0x0" || !self.royalties.is_empty())
+        {
             return Err(RuntimeMintJournalError::InvalidSelection);
         }
         // Absent is the chain default and always allowed. Present must be
@@ -2576,7 +2577,7 @@ impl RuntimeMintCreatorTerminalEvidence {
         validate_intent_text(&self.ledger)?;
         validate_intent_text(&self.token_id)?;
         validate_intent_text(&self.operative)?;
-        validate_canonical_intent_hex_quantity(&self.quantity)?;
+        validate_canonical_intent_hex_quantity_allowing_zero(&self.quantity)?;
         validate_intent_text(&self.price)?;
         validate_intent_text(&self.pay_token)?;
         validate_intent_text(&self.transaction_hash)?;
@@ -2715,6 +2716,20 @@ impl RuntimeMintCreatorState {
         }
         if let Some(terminal) = &self.terminal {
             terminal.validate()?;
+            if self.desired_terms.access_method().is_paid() {
+                validate_canonical_intent_hex_quantity(&terminal.quantity)?;
+            } else if terminal.quantity != "0x0"
+                || terminal.price != "0x0"
+                || !terminal
+                    .operative
+                    .eq_ignore_ascii_case("0x0000000000000000000000000000000000000000")
+                || !terminal
+                    .pay_token
+                    .eq_ignore_ascii_case("0x0000000000000000000000000000000000000000")
+                || terminal.payment_processor.is_some()
+            {
+                return Err(RuntimeMintJournalError::InvalidSelection);
+            }
             if terminal.metadata_cid != self.metadata_cid || terminal.token_uri != self.token_uri {
                 return Err(RuntimeMintJournalError::InvalidSelection);
             }
@@ -8192,10 +8207,10 @@ mod tests {
     /// recorded rather than when it is encoded.
     #[test]
     fn creator_terms_reject_an_access_method_the_chain_cannot_carry() {
-        let terms = |method, cut, price, royalties| {
+        let terms = |method, cut, copies, price, royalties| {
             RuntimeMintCreatorDesiredTerms::new(
                 "wallet-account-1",
-                "0x2",
+                copies,
                 price,
                 royalties,
                 method,
@@ -8209,6 +8224,7 @@ mod tests {
         assert!(terms(
             RuntimeMintAccessMethod::BuyAndResell,
             Some(900),
+            "0x2",
             "0x5",
             Vec::new()
         )
@@ -8216,6 +8232,7 @@ mod tests {
         assert!(terms(
             RuntimeMintAccessMethod::BuyAndResell,
             None,
+            "0x2",
             "0x5",
             Vec::new()
         )
@@ -8223,6 +8240,7 @@ mod tests {
         assert!(terms(
             RuntimeMintAccessMethod::BuyOnce,
             Some(900),
+            "0x2",
             "0x5",
             Vec::new()
         )
@@ -8231,22 +8249,128 @@ mod tests {
         assert!(terms(
             RuntimeMintAccessMethod::BuyAndResell,
             Some(RUNTIME_MINT_RESELLER_CUT_MAX + 1),
+            "0x2",
             "0x5",
             Vec::new()
         )
         .is_err());
-        // A free mint creates no operative, so it has no sale to price and no
-        // royalty share to split. Recording either would describe a payout
-        // that cannot happen.
-        assert!(terms(RuntimeMintAccessMethod::Free, None, "0x0", Vec::new()).is_ok());
-        assert!(terms(RuntimeMintAccessMethod::Free, None, "0x5", Vec::new()).is_err());
+        // A free mint creates no operative, so it has no copies, no sale to
+        // price, and no royalty share to split.
         assert!(terms(
             RuntimeMintAccessMethod::Free,
             None,
             "0x0",
+            "0x0",
+            Vec::new()
+        )
+        .is_ok());
+        assert!(terms(
+            RuntimeMintAccessMethod::Free,
+            None,
+            "0x2",
+            "0x0",
+            Vec::new()
+        )
+        .is_err());
+        assert!(terms(
+            RuntimeMintAccessMethod::Free,
+            None,
+            "0x0",
+            "0x5",
+            Vec::new()
+        )
+        .is_err());
+        assert!(terms(
+            RuntimeMintAccessMethod::Free,
+            None,
+            "0x0",
+            "0x0",
             vec![payee(0xab, 950)]
         )
         .is_err());
+    }
+
+    #[test]
+    fn creator_state_enforces_complete_free_terminal_invariant() {
+        let free_terms = RuntimeMintCreatorDesiredTerms::new(
+            "wallet-account-1",
+            "0x0",
+            "0x0",
+            Vec::new(),
+            RuntimeMintAccessMethod::Free,
+            None,
+            String::new(),
+            String::new(),
+        )
+        .unwrap();
+        let state = RuntimeMintCreatorState::new(
+            free_terms,
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/metadata.json",
+        )
+        .unwrap();
+        let zero = "0x0000000000000000000000000000000000000000";
+        let mk_terminal =
+            |quantity: &str, price: &str, operative: &str, pay_token: &str, proc: Option<&str>| {
+                RuntimeMintCreatorTerminalEvidence::new(
+                "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+                "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/metadata.json",
+                "0x1111111111111111111111111111111111111111",
+                "eip155:8453",
+                "base-mainnet",
+                "0x2222222222222222222222222222222222222222",
+                "0x7",
+                operative,
+                quantity,
+                price,
+                pay_token,
+                proc.map(str::to_string),
+                "0x52e8698d4ec43f9cb12305290cbb80249f19cc25cec450a4b4630ded6fba15ac",
+                1_797_439_359,
+            )
+            .unwrap()
+            };
+        assert!(state
+            .clone()
+            .with_terminal(mk_terminal("0x0", "0x0", zero, zero, None))
+            .is_ok());
+        assert!(state
+            .clone()
+            .with_terminal(mk_terminal("0x1", "0x0", zero, zero, None))
+            .is_err());
+        assert!(state
+            .clone()
+            .with_terminal(mk_terminal("0x0", "0x1", zero, zero, None))
+            .is_err());
+        assert!(state
+            .clone()
+            .with_terminal(mk_terminal(
+                "0x0",
+                "0x0",
+                "0x3333333333333333333333333333333333333333",
+                zero,
+                None
+            ))
+            .is_err());
+        assert!(state
+            .clone()
+            .with_terminal(mk_terminal(
+                "0x0",
+                "0x0",
+                zero,
+                "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                None
+            ))
+            .is_err());
+        assert!(state
+            .with_terminal(mk_terminal(
+                "0x0",
+                "0x0",
+                zero,
+                zero,
+                Some("0x4444444444444444444444444444444444444444")
+            ))
+            .is_err());
     }
 
     /// A record written before creators could choose meant buy once, and must

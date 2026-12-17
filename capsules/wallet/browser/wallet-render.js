@@ -20,7 +20,7 @@ const METHOD_ICON_SRC = Object.freeze({
 export function createWalletRender({ statusNode }) {
   let statusClearTimer = 0;
 
-  function showStatus(message, tone = "muted") {
+  function showStatus(message, tone = "muted", { safe = false } = {}) {
     if (!statusNode) {
       return;
     }
@@ -35,7 +35,7 @@ export function createWalletRender({ statusNode }) {
       delete statusNode.dataset.tone;
       return;
     }
-    const text = publicWalletText(raw);
+    const text = safe ? raw : publicWalletText(raw);
     statusNode.hidden = text.length === 0;
     statusNode.textContent = text;
     statusNode.dataset.tone = tone || "muted";
@@ -59,12 +59,61 @@ export function createWalletRender({ statusNode }) {
   };
 }
 
+const SAFE_WALLET_UI_COPY = /^(?:Transaction sent(?:\.|:\s*0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4})|Confirm with your passkey to sign\.|Confirm with your passkey to allow account access\.|Use a dot \(\.\) for decimals\.|Enter a valid amount(?: and address| greater than zero)?\.|Enter an address name\.|Amount supports at most 18 decimal places\.|Amount is too large\.|Address copied\.|Nothing to copy\.|Account access allowed\.|Request signed\.|Request rejected\.|Request dismissed\. This does not cancel the transaction in your wallet\. Check your wallet before making a new request\.|Rejecting request\.|Dismissing request\.|Wallet could not load your requests\.|Wallet could not refresh other requests\.|Could not open this request\. Refresh Wallet and try again\.|Review this request\.|This request is unavailable\. Check Activity and any wallet you used, then go back to the app and start a new request\.|This address type is not available yet\.|This is not a valid Wallet recovery key\.|Open Wallet from Home(?:\s+to verify your passkey)?\.|Paste a Wallet recovery key\.|Recovery key must be valid JSON\.|Wallet recovery key imported\. Save a new Recovery Kit in System to include this address\.|Home returned an invalid wallet result\.|Approval method added\.|Passkey verification (?:timed out|failed|returned an invalid result|is unavailable in this browser|returned an invalid challenge|did not return step-up proof)\.|Create an account before receiving funds\.|This EVM address can receive assets on supported EVM networks\. Always choose the correct chain in the sending wallet\.|Send only (?:Bitcoin|EVM|[A-Za-z0-9 -]{1,24}) assets to this address\. Other assets may be lost\.)$/;
+
+const SAFE_RUNTIME_WALLET_HTTP_ERRORS = new Set([
+  "Not enough funds to cover this amount plus network gas.",
+  "Network fee estimate failed. Try a smaller amount or try again.",
+  "A pending transaction is already in progress. Wait a moment and try again.",
+  "Wallet send currently supports EVM accounts on ESC and Base.",
+  "Enter a valid destination address.",
+  "Amount is too large.",
+  "Amount supports at most 18 decimal places.",
+  "Enter a valid amount greater than zero.",
+  "Selected wallet address is not linked on this Home.",
+  "This address requires passkey signing on this device.",
+  "Wallet network service is temporarily unavailable.",
+  "Wallet action could not be completed.",
+]);
+
 export function publicWalletText(value, fallback = "Wallet action could not be completed.") {
-  const message = String(value || "").trim();
-  if (!message || /\b(schema|projection|provider|adapter|capability|affordance|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(message)) {
+  const input = String(value || "").trim();
+  const httpMatch = input.match(/^request failed:\s*\d{3}(?:\s+([\s\S]*))?$/i);
+  const raw = httpMatch ? String(httpMatch[1] || "").trim() : input;
+  if (!raw) {
     return fallback;
   }
-  return message;
+  if (SAFE_RUNTIME_WALLET_HTTP_ERRORS.has(raw)) {
+    return raw;
+  }
+  if (/\b(?:out ?of ?funds|insufficient funds|insufficient balance|exceeds balance)\b/i.test(raw)) {
+    return "Not enough funds to cover this amount plus network gas.";
+  }
+  if (/\bamount is too large\b/i.test(raw)) {
+    return "Amount is too large.";
+  }
+  if (/\b(?:amount must be greater than zero|amount must be a positive decimal|invalid decimal|invalid native amount|too many decimal|amount supports at most)\b/i.test(raw)) {
+    return "Enter a valid amount greater than zero.";
+  }
+  if (/\b(?:address must start with 0x|20-byte EVM address)\b/i.test(raw)) {
+    return "Enter a valid destination address.";
+  }
+  if (/\b(?:gas required exceeds allowance|transaction underpriced|replacement transaction underpriced|max fee per gas less than block base fee)\b/i.test(raw)) {
+    return "Network fee estimate failed. Try a smaller amount or try again.";
+  }
+  if (/\b(?:nonce too low|replacement underpriced|already known)\b/i.test(raw)) {
+    return "A pending transaction is already in progress. Wait a moment and try again.";
+  }
+  if (/\bpasskey verification timed out\b/i.test(raw)) {
+    return "Passkey verification timed out.";
+  }
+  if (/\b(?:user rejected|user denied|notallowederror)\b/i.test(raw) || /\bpasskey\b.*\b(?:cancelled|canceled)\b/i.test(raw)) {
+    return "Passkey confirmation was cancelled.";
+  }
+  if (!httpMatch && SAFE_WALLET_UI_COPY.test(raw)) {
+    return raw;
+  }
+  return fallback;
 }
 
 export function textNode(tag, text, className = "") {

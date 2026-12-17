@@ -77,6 +77,31 @@ export function catalogCardControl(listing, ctx) {
       : "";
     return `<button class="btn btn-ghost ${size}" type="button" disabled aria-disabled="true" title="Price unavailable" ${watch}>Buy unavailable</button>${offers}`;
   }
+  if (ctx.freeNoSale && !locallyOwned) {
+    if (ctx.access === "elsewhere") {
+      return `<span class="store-row-state" title="${escapeAttr(CUSTODY_ELSEWHERE_COPY)}">${CUSTODY_UNRESOLVED_LABEL}</span><button class="btn btn-ghost ${size}" type="button" data-action="connect-default-pool" ${item}>Connect default hosting pool</button>`;
+    }
+    if (ctx.access === "held" || ctx.channelAccess === "subscribed" || ctx.channelAccess === "administrator") {
+      if (mint) {
+        return `<button class="btn btn-primary ${size}" type="button" data-action="open-media" ${mint}>Open</button>`;
+      }
+      if (ctx.noHolder) {
+        return `<button class="btn btn-ghost ${size}" type="button" disabled aria-disabled="true" title="${escapeAttr(NO_REACHABLE_HOLDER_COPY)}">Unavailable</button>`;
+      }
+      if (ctx.readability === "foreign") {
+        return `<span class="store-row-state">Opens on ela.city</span>`;
+      }
+      if (ctx.hasItem) {
+        const busy = ctx.downloading ? ' disabled aria-busy="true" aria-disabled="true"' : "";
+        return `<button class="btn btn-primary ${size}" type="button" data-action="open-market-item" ${item}${busy}>${ctx.downloading ? "Opening…" : "Open"}</button>`;
+      }
+      return `<button class="btn btn-ghost ${size}" type="button" disabled aria-disabled="true" title="Included with a channel subscription. Add its listing link to open it on this Home.">Channel access</button>`;
+    }
+    if (ctx.channelAccess === "") {
+      return `<button class="btn btn-ghost ${size}" type="button" disabled aria-disabled="true" aria-busy="true">Checking…</button>`;
+    }
+    return `<button class="btn btn-ghost ${size}" type="button" disabled aria-disabled="true" title="Included with a channel subscription.">Channel access</button>`;
+  }
   if (ctx.finalityPending) {
     // Disabled and with no action until a listing read says the item is
     // final; the card's note says why. The label is what this account's

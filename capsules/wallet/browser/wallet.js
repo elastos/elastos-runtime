@@ -381,7 +381,7 @@ function configureWalletWindowSelection() {
         failureCopy = "Could not open this request. Refresh Wallet and try again.";
       } finally { busy = false; }
     }
-    if (current() && !ok) showStatus(failureCopy, "muted");
+    if (current() && !ok) showStatus(failureCopy, "muted", { safe: true });
     if (active) window.parent.postMessage({ type: "elastos.wallet.window.result/v1",
       homeToken, documentNonce, requestId: data.requestId, ok }, "*");
   });

@@ -1543,11 +1543,14 @@ async fn publish_runtime_custody_creator_metadata(
     let pool_mint_share =
         crate::protected_content_runtime::runtime_pool_mint_record(data_dir, draft.mint_id())?
             .map(|record| record.mint_share_base64);
-    let (payment_token, payment_decimals) =
+    let (payment_token, payment_decimals) = if desired_terms.access_method().is_paid() {
         super::creator_publish_reconcile::resolve_runtime_custody_creator_pay_token(
             source,
             desired_terms.pay_token(),
-        )?;
+        )?
+    } else {
+        (RUNTIME_CUSTODY_NATIVE_PAY_TOKEN.to_string(), 18_u8)
+    };
     let inputs = crate::protected_content_elacity_metadata::ElacityMetadataInputs {
         encrypted_content_cid: &facts.content_cid,
         content_type: draft.content_identity().content_type(),
@@ -1936,7 +1939,7 @@ fn listing_copy_holders(
     crate::custody_pool_descriptor::pool_copy_holders(data_dir, pool, crate::auth::now_ts())
 }
 
-fn runtime_custody_creator_effect_binding(
+pub(super) fn runtime_custody_creator_effect_binding(
     request: &RuntimeTransactionRequest,
 ) -> anyhow::Result<elastos_protected_content_runtime::RuntimeMintCreatorEffectBinding> {
     elastos_protected_content_runtime::RuntimeMintCreatorEffectBinding::new(
@@ -2086,10 +2089,15 @@ async fn resolve_runtime_custody_creator_chain_plan(
         // The token the capsule priced in must be the one the terms recorded.
         // Empty terms are a record from before a token could be chosen, and
         // the capsule's own default answers for those.
-        || (!creator_state.desired_terms().pay_token().is_empty()
+        || (creator_state.desired_terms().access_method().is_paid()
+            && !creator_state.desired_terms().pay_token().is_empty()
             && !resolved
                 .pay_token
                 .eq_ignore_ascii_case(creator_state.desired_terms().pay_token()))
+        || (!creator_state.desired_terms().access_method().is_paid()
+            && !resolved
+                .pay_token
+                .eq_ignore_ascii_case(RUNTIME_CUSTODY_NATIVE_PAY_TOKEN))
     {
         return Err(creator_mint_unavailable_missing!()());
     }
@@ -2106,7 +2114,10 @@ async fn resolve_runtime_custody_creator_chain_plan(
         network: resolved.network,
         chain_namespace: resolved.chain_namespace,
         ledger: resolved.ledger.to_ascii_lowercase(),
-        pay_token: resolved.pay_token.to_ascii_lowercase(),
+        pay_token: super::creator_publish_reconcile::effective_creator_chain_plan_pay_token(
+            creator_state,
+            &resolved.pay_token,
+        ),
         to: resolved.to.to_ascii_lowercase(),
         data: resolved.data,
         value: resolved.value,
@@ -2391,38 +2402,7 @@ async fn finalize_runtime_custody_creator_listing(
     .map_err(creator_mint_unavailable!())
 }
 
-pub(super) fn validate_runtime_custody_creator_terminal_bindings(
-    creator_state: &elastos_protected_content_runtime::RuntimeMintCreatorState,
-    creator_address: &str,
-    chain_plan: &RuntimeCustodyCreatorChainPlan,
-    receipt: &ResolvedProtectedContentMintReceipt,
-    listing: &ResolvedProtectedContentVerifiedListing,
-) -> anyhow::Result<()> {
-    let expected_chain_id = runtime_custody_creator_chain_id(&chain_plan.chain_namespace)?;
-    if receipt.schema != "elastos.chain.protected-content-mint-receipt/v1"
-        || receipt.network != chain_plan.network
-        || receipt.chain_id != expected_chain_id
-    {
-        return Err(creator_mint_unavailable_missing!()());
-    }
-    if listing.schema != RUNTIME_CUSTODY_VERIFIED_LISTING_SCHEMA
-        || listing.network != chain_plan.network
-        || listing.chain_id != expected_chain_id
-        || listing.chain_id != receipt.chain_id
-        || !listing.seller.eq_ignore_ascii_case(creator_address)
-        || !listing.ledger.eq_ignore_ascii_case(&chain_plan.ledger)
-        || !listing.token_id.eq_ignore_ascii_case(&receipt.token_id)
-        || !listing.operative.eq_ignore_ascii_case(&receipt.operative)
-        || listing.quantity != creator_state.desired_terms().copies()
-        || listing.price != creator_state.desired_terms().price()
-        || !listing
-            .pay_token
-            .eq_ignore_ascii_case(&chain_plan.pay_token)
-    {
-        return Err(creator_mint_unavailable_missing!()());
-    }
-    Ok(())
-}
+pub(super) use super::creator_publish_reconcile::validate_runtime_custody_creator_terminal_bindings;
 
 pub(crate) async fn runtime_custody_publish_via_gateway(
     state: &GatewayState,

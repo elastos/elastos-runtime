@@ -2497,6 +2497,11 @@ async function run() {
     // ...and My listings is this Home's own, which never includes them.
     await frame.locator('[data-media-tab="mine"]').click();
     await frame.locator(".card").first().waitFor();
+    assert(
+      !(await frame.locator("#import-listing").isVisible())
+        && !(await frame.locator("#media-toolbar").isVisible()),
+      "My listings must hide Explore's Open link bar and filter toolbar",
+    );
     const mineTitles = await frame.locator(".card-title").evaluateAll(
       (nodes) => nodes.map((node) => node.textContent?.trim() || ""),
     );
@@ -3059,6 +3064,11 @@ async function run() {
     );
     await frame.locator('[data-media-tab="mine"]').click();
     await frame.locator(".card").first().waitFor();
+    assert(
+      !(await frame.locator("#import-listing").isVisible())
+        && !(await frame.locator("#media-toolbar").isVisible()),
+      "My listings must hide Explore's Open link bar and filter toolbar",
+    );
     const launchesBefore = (await readHomeMessages(page))
       .filter((entry) => entry.type === "home:open-target").length;
     await frame.locator('[data-action="open-creator"]').first().click();
