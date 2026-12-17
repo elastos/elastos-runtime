@@ -919,7 +919,7 @@ const BASE_MAINNET_RPC_URL: &str = "https://mainnet.base.org";
 const BASE_MAINNET_EVIDENCE_RPC_URLS: [&str; 4] = [
     "https://base-rpc.publicnode.com",
     "https://base-mainnet.public.blastapi.io",
-    "https://base.gateway.tenderly.co",
+    "https://base.meowrpc.com",
     "https://base.drpc.org",
 ];
 const PROVEN_BASE_MINT_LEDGER: &str = "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41";
