@@ -731,7 +731,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   async function loadMediaData() {
     state.mediaLoadError = null;
     try {
-      const payload = await postObjectProvider("list_runtime_custody", {}, undefined, { timeoutMs: 15_000 });
+      const payload = await postObjectProvider("list_runtime_custody", {});
       const parsed = parseRuntimeCustodyListings(payload);
       state.mediaListings = parsed.listings;
       state.mediaTruncated = parsed.truncated;
@@ -4858,7 +4858,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  async function postObjectProvider(operation, payload, actionId, { timeoutMs = 0 } = {}) {
+  async function postObjectProvider(operation, payload, actionId) {
+    const timeoutMs = operation === "list_runtime_custody" ? 15_000 : 0;
     const requestInit = {
       method: "POST",
       headers: {
