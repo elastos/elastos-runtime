@@ -1864,10 +1864,9 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  # A pull request run stops at its first failed job, so the macOS and Linux
-  # journeys do not run on for 30+ minutes after a decisive failure. Pushes,
-  # merge queues and dispatches keep running every job to the end. This job
-  # runs no repository code and is the only one that may cancel the run.
+  # Stop PRs early on decisive failures. Once the other capsule checks pass,
+  # a layout failure still blocks test-capsules, but independent jobs can finish
+  # and keep their results for a same-run retry. This job runs no repository code.
   cancel-on-failure:
     name: cancel-on-failure
     runs-on: ubuntu-24.04
@@ -1876,7 +1875,7 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: cancel this run after the first failed job
+      - name: cancel this run after a decisive failure
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1886,8 +1885,27 @@ jobs:
           # Jobs that wait on needs appear late; two quiet polls confirm the end.
           while (( done_polls < 2 )); do
             sleep 20
+            # jq owns the variables in its filter.
+            # shellcheck disable=SC2016
             counts="$(gh api "$run/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq \
-              '[.jobs[] | select(.name != "cancel-on-failure" and .name != "cargo-audit")] | "\(map(select(.conclusion == "failure" or .conclusion == "timed_out")) | length) \(map(select(.status != "completed")) | length)"')" || continue
+              '[.jobs[] | select(.name != "cancel-on-failure" and .name != "cargo-audit")] |
+               def passed($name):
+                 [.[] | select(.name == $name) | [.status, .conclusion]] == [["completed", "success"]];
+               def layout_failed:
+                 all(.steps[]?; .conclusion != "timed_out") and
+                 ([.steps[]? | select(.conclusion == "failure") | .name] |
+                 . == ["browser layout smokes"] or
+                 . == ["browser layout smokes", "wallet sign-in browser evidence"]);
+               (passed("test-capsules-rust") and
+                passed("check-release-musl (x86_64-unknown-linux-musl)") and
+                passed("check-release-musl (aarch64-unknown-linux-musl)") and
+                any(.[]; .name == "test-capsules-browser" and .status == "completed" and
+                    .conclusion == "failure" and layout_failed)
+               ) as $layout |
+               map(select(.conclusion == "timed_out" or
+                          (.conclusion == "failure" and
+                           ($layout and (.name == "test-capsules-browser" or .name == "test-capsules") | not)))) as $failed |
+               "\($failed | length) \(map(select(.status != "completed")) | length)"')" || continue
             read -r failed pending <<< "$counts"
             if (( failed > 0 )); then
               echo "A job failed; cancelling the rest of this pull request run."
