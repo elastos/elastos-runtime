@@ -14,6 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(super) const NAME: &str = "browser-vm-image";
+
+/// External components managed lazily outside normal release support staging
+/// and update snapshot rehashing (the ~4.35 GB Browser VM image set).
+pub(crate) fn excluded_from_update(name: &str) -> bool {
+    name == NAME
+}
 pub(super) const INSTALL_PATH: &str = "browser-vm/image-set";
 const RECEIPT: &str = "browser-vm-rootfs-manifest.json";
 const RECEIPT_HASH: &str = ".elastos-image-manifest-sha256";
