@@ -234,6 +234,18 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
 1. **Build.** Run the `Release package` workflow from `develop`
    ([`.github/workflows/release-package.yml`](../.github/workflows/release-package.yml))
    with the source commit, the install version N and the update version N+1.
+   For release preparation leave `seed_package` enabled and `build_only` off.
+   The seed receipt binds the package to the same relay as the native builds.
+   The operator controls any later seed upgrade separately.
+   Before starting the builders, admission compares the source's previous
+   release pin with the public head and checks the oldest update path, version
+   order, relay, stable workspace version and user-facing change notes.
+   A prerelease pair needs notes for both versions. For a stable N, only N
+   needs notes. Admission also verifies its tag and source tree on `main`.
+   If the head changed, follow step 5 and run CI on the updated source.
+   For a build exercise only, set `build_only` and clear `seed_package`.
+   This mode omits the release head and notes checks, seed build and attestations.
+   Preparation requires a fresh release run.
    Supply the qualified common ARM64 Browser archive's CID, independent SHA-256
    and exact byte size. The operator builds that guest outside CI from the
    committed Debian and Python locks, packages it once, and retains it in the
@@ -353,8 +365,8 @@ every published release pinned, so Undo and older Homes keep working. It does
 not push or notify anything. How Homes check and install is in
 [INSTALL.md](INSTALL.md#how-updates-reach-your-home).
 
-Upgrading the seed Runtime itself is rare. Use the same independent approval and run the workflow with
-`seed_package` set, then `scripts/release-publish.sh seed-upgrade RUN_ID` prints
+Upgrading the seed Runtime itself is rare. With the same independent approval
+and a release run, `scripts/release-publish.sh seed-upgrade RUN_ID` prints
 the steps only after the operator Mac verifies the approved producer, attested seed
 payloads and successful exact-source CI. Those steps create `/opt/elastos` for the service user, check and install the
 exact source at `/opt/elastos/release-source` (the seed Runtime runs its

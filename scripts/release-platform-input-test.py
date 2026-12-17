@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 from types import SimpleNamespace
@@ -1926,6 +1927,138 @@ class ReleaseNotesRulesTest(unittest.TestCase):
             "\n### Developer detail\n- `elastos serve` uses the gateway (#1)\n\n## [8.0.0] - 2026-11-02\n- Old.\n")
         self.assertEqual([rule for rule, _ in findings], [7])
         self.assertEqual(release_notes_findings("## [Unreleased]\n\n## 9.0.0\n- " + good + "\n")[1][0][0], 7)
+
+
+class PreflightTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        (self.root / "elastos").mkdir()
+        (self.root / "scripts").mkdir()
+        self.head = self.root / "head.json"
+        self.head.write_text(json.dumps({"signer_did": "did:key:zfixture", "payload": {
+            "signer_did": "did:key:zfixture", "version": "1.2.3", "latest_release_cid": "fixture",
+            "release_sha256": "a" * 64}}))
+        (self.root / "elastos/Cargo.toml").write_text('[workspace.package]\nversion = "1.2.4"\n')
+        pin = dict(schema="elastos.update-hop.previous-release/v1", version="1.2.3",
+                   release_cid="fixture", release_sha256="a" * 64, signer_did="did:key:zfixture",
+                   head_cid=signer.unixfs_metadata_cid(self.head.read_bytes()))
+        (self.root / "scripts/update-hop-previous-release.json").write_text(json.dumps(pin))
+        oldest = dict(pin, schema="elastos.update-hop.oldest-release/v1", components_schema="fixture", component_kinds=[])
+        (self.root / "scripts/update-hop-oldest-release.json").write_text(json.dumps(oldest))
+        (self.root / "components.json").write_text('{"schema":"fixture","external":{}}')
+        self.notes = self.root / "elastos/CHANGELOG.md"
+        self.notes.write_text("## [1.2.4-rc.1]\n- First fix.\n## [1.2.4]\n- Second fix.\n")
+
+    def check(self, **changes):
+        args = dict(source=self.root, install_version="1.2.4-rc.1", update_version="1.2.4",
+                    seed_package="true", build_only="false", head=self.head,
+                    source_commit="a" * 40, source_tree="b" * 40)
+        with patch.object(inputs, "check_checkout"), patch.dict(os.environ, {"RELEASE_CARRIER_RELAY_URL": ""}):
+            inputs.preflight(SimpleNamespace(**{**args, **changes}))
+
+    def test_missing_seed_stale_pin_and_recovery(self):
+        with self.assertRaisesRegex(ValueError, "seed_package"):
+            self.check(seed_package="false")
+        original = self.head.read_bytes()
+        self.head.write_bytes(original + b"\n")
+        with self.assertRaisesRegex(ValueError, "previous-release"):
+            self.check()
+        self.head.write_bytes(original)
+        self.check()
+
+    def test_bad_pair_and_missing_notes(self):
+        with self.assertRaisesRegex(ValueError, "newer"):
+            self.check(update_version="1.2.3")
+        self.notes.write_text("## [1.2.4-rc.1]\n- First fix.\n")
+        with self.assertRaisesRegex(ValueError, "CHANGELOG"):
+            self.check()
+
+    def test_partial_pin_and_wrong_stable_version(self):
+        path = self.root / "scripts/update-hop-previous-release.json"
+        oldest = self.root / "scripts/update-hop-oldest-release.json"
+        oldest.write_text(json.dumps(dict(json.loads(oldest.read_bytes()), version="1.2.0", head_cid="Qm" + "b" * 44)))
+        correct = json.loads(path.read_bytes())
+        for field, wrong in (("version", "1.2.1"), ("signer_did", "did:key:zother"),
+                             ("release_cid", "other"), ("release_sha256", "b" * 64)):
+            path.write_text(json.dumps({**correct, field: wrong}))
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "public head"):
+                self.check()
+        path.write_text(json.dumps(correct))
+        (self.root / "elastos/Cargo.toml").write_text('version = "1.2.3"\n')
+        with self.assertRaisesRegex(ValueError, "Cargo.toml"):
+            self.check()
+        with self.assertRaisesRegex(ValueError, "Cargo.toml"):
+            self.check(install_version="1.2.4", update_version="1.2.5-alpha.1")
+
+    def test_stable_install_requires_tag_and_main_but_no_synthetic_update_notes(self):
+        sha, tree = "a" * 40, "b" * 40
+        commit = dict(sha=sha, tree={"sha": tree})
+        tag = dict(ref="refs/tags/v1.2.4", object=dict(sha=sha, type="commit"))
+        responses = {
+            "git/ref/tags/v1.2.4": tag,
+            "git/ref/heads/main": dict(ref="refs/heads/main", object=dict(sha=sha, type="commit")),
+            "git/commits/" + sha: commit,
+            f"compare/{sha}...{sha}?per_page=1": dict(
+                status="identical", ahead_by=0, behind_by=0, base_commit=commit, merge_base_commit=commit),
+        }
+        def fetch(path):
+            return responses[path.removeprefix("/repos/elastos/elastos-runtime/")]
+
+        with patch.object(inputs.signer, "github_json", side_effect=fetch):
+            self.check(install_version="1.2.4", update_version="1.2.5-alpha.1")
+            tag["object"]["sha"] = "c" * 40
+            with self.assertRaisesRegex(ValueError, "tag commit differs"):
+                self.check(install_version="1.2.4", update_version="1.2.5-alpha.1")
+
+    def test_explicit_build_only_has_no_seed_and_needs_no_public_head(self):
+        self.head.unlink()
+        with self.assertRaisesRegex(ValueError, "seed_package"):
+            self.check(build_only="true")
+        self.check(build_only="true", seed_package="false")
+        with self.assertRaises(OSError):
+            self.check()
+
+    def test_workflow_preflight_uses_builder_rules_and_requested_checkout(self):
+        builder = inputs.SOURCE_ROOT
+        script = (builder / ".github/workflows/release-package.yml").read_text()
+        block = script.split("      - name: check release inputs before builds\n", 1)[1].split("\n      - ", 1)[0]
+        command = textwrap.dedent(block.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve()
+            (work / "builder").symlink_to(builder)
+            source = work / "source"
+            shutil.copytree(self.root, source)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", RUNNER_TEMP=str(work),
+                       PATH=str(work) + os.pathsep + os.environ["PATH"], RELEASE_CARRIER_RELAY_URL="",
+                       INSTALL_VERSION="1.2.4-rc.1", UPDATE_VERSION="1.2.4", SEED_PACKAGE="true", BUILD_ONLY="false")
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], env=env, cwd=source, text=True).strip()
+
+            git("init", "-q")
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+            env.update(SOURCE_COMMIT=git("rev-parse", "HEAD"), SOURCE_TREE=git("rev-parse", "HEAD^{tree}"))
+            curl = work / "curl"
+            curl.write_text('#!/bin/bash\nset -eu\n[ "$6" = "https://elastos.elacitylabs.com/release-head.json" ]\n'
+                            'cp "$FIXTURE_HEAD" "$8"\n')
+            curl.chmod(0o700)
+
+            def exercise(passes, **overrides):
+                result = subprocess.run(["bash", "-c", command], cwd=work, capture_output=True, text=True,
+                                        env={**env, "FIXTURE_HEAD": str(self.head), **overrides}, timeout=15)
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+            exercise(False, FIXTURE_HEAD=str(work / "missing"))
+            exercise(False, SOURCE_TREE="0" * 40)
+            exercise(False, SEED_PACKAGE="false")
+            exercise(True, BUILD_ONLY="true", SEED_PACKAGE="false", FIXTURE_HEAD=str(work / "missing"))
+            exercise(True)
+            (source / "elastos/CHANGELOG.md").write_text("changed locally")
+            exercise(False)
 
 
 class SourceRecordTest(unittest.TestCase):
