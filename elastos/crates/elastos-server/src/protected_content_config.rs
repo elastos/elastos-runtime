@@ -919,7 +919,7 @@ const BASE_MAINNET_RPC_URL: &str = "https://mainnet.base.org";
 const BASE_MAINNET_EVIDENCE_RPC_URLS: [&str; 4] = [
     "https://base-rpc.publicnode.com",
     "https://base-mainnet.public.blastapi.io",
-    "https://base.meowrpc.com",
+    "https://base-pokt.nodies.app",
     "https://base.drpc.org",
 ];
 const PROVEN_BASE_MINT_LEDGER: &str = "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41";
@@ -3212,13 +3212,15 @@ pub(crate) mod tests {
         );
         assert_eq!(mint["pay_tokens"][0]["symbol"], "USDC");
         assert_eq!(mint["pay_tokens"][0]["decimals"], 6);
-        assert_eq!(
-            network["protected_content_market"]["evidence_rpc_urls"]
-                .as_array()
-                .unwrap()
-                .len(),
-            BASE_MAINNET_EVIDENCE_RPC_URLS.len()
-        );
+        let evidence_urls: Vec<&str> = network["protected_content_market"]["evidence_rpc_urls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(evidence_urls.len(), BASE_MAINNET_EVIDENCE_RPC_URLS.len());
+        assert!(evidence_urls.contains(&"https://base-pokt.nodies.app"));
+        assert!(!evidence_urls.contains(&"https://base.meowrpc.com"));
 
         // The installed file is the operator's from now on.
         let path = data_dir.join("protected-content/chain-provider.json");
