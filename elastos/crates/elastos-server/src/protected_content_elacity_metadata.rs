@@ -825,6 +825,7 @@ mod tests {
             "title",
             "description",
             "cover",
+            "optional preview clips",
             "price",
             "terms",
             "wallet address",

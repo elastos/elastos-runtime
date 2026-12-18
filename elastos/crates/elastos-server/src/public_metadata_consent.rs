@@ -25,7 +25,7 @@ use sha2::{Digest as _, Sha256};
 pub(crate) const CONSENT_WORDING_VERSION: u32 = 3;
 
 /// Concise consent copy shown in Inbox before enabling public IPFS metadata sharing.
-pub(crate) const CONSENT_WORDING: &str = "Public IPFS shares listing details, covers, optional preview clips and your wallet address. Your Home keeps the encrypted files.\n\
+pub(crate) const CONSENT_WORDING: &str = "Public IPFS shares the title, description, cover, optional preview clips, price, terms and your wallet address. Your Home keeps the encrypted files.\n\
 Sharing starts before mint approval and shows your Home's network address. You can stop sharing. Others can keep copies.";
 
 /// The passkey step-up operation that enables the public store.

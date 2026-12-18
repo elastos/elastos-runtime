@@ -115,6 +115,20 @@ async fn creator_drafts_survive_reopen_and_conflict_only_on_stale_edits() {
         );
         future["drafts"][0]["draft"].pointer_mut(part).unwrap()["extension"] = json!({"kept":true});
     }
+    // The protected fixture writer requires private ancestors even when
+    // the test host has a group-readable default directory mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for parent in path
+            .parent()
+            .unwrap()
+            .ancestors()
+            .take_while(|p| p.starts_with(data))
+        {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
     crate::auth::write_protected_principal_root_object(
         data,
         &owner.principal_id,

@@ -95,6 +95,11 @@ mod tests {
     #[test]
     fn preview_survives_consumption_only_for_the_same_source_attempt_and_duration() {
         let root = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let op = root.path().join("ab".repeat(32));
         fs::create_dir(&op).unwrap();
         let path = super::super::pending_terms_path(
