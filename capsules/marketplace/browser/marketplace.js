@@ -170,6 +170,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // Which market read is the latest. An older read that lands after a newer
   // one started (a refresh during the first load) changes nothing.
   let catalogReadSeq = 0;
+  let mediaReadSeq = 0;
   const BUY_POLL_BUDGET_MS = 15 * 60 * 1000;
   let detailPreviousFocus = null;
   let detailModels = null;
@@ -412,6 +413,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     finalityWatch.resume();
     accessWatch.resume();
     syncFinalityWatch();
+    reloadMyListings();
     ensureMediaTabData();
   }
 
@@ -729,9 +731,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   async function loadMediaData() {
+    const read = ++mediaReadSeq;
     state.mediaLoadError = null;
     try {
       const payload = await postObjectProvider("list_runtime_custody", {});
+      if (read !== mediaReadSeq) return;
       const parsed = parseRuntimeCustodyListings(payload);
       state.mediaListings = parsed.listings;
       state.mediaTruncated = parsed.truncated;
@@ -740,12 +744,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ensureFreeChannelAccess(state.mediaListings);
       }
     } catch (error) {
+      if (read !== mediaReadSeq) return;
       state.mediaListings = [];
       state.mediaTruncated = false;
       state.mediaRejected = 0;
       state.mediaLoadError = publicError(error.message, "Couldn’t load your items.");
     } finally {
-      state.mediaLoading = false;
+      if (read === mediaReadSeq) state.mediaLoading = false;
     }
   }
 
@@ -1316,6 +1321,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     syncMediaTabSelection();
     syncMediaChrome(onMedia);
     if (!options.silent) {
+      reloadMyListings();
       const surfaceBlocked = renderSurfaceState();
       if (!surfaceBlocked) {
         renderSections();
@@ -1327,9 +1333,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return MEDIA_TABS.includes(id) ? id : "explore";
   }
 
+  // Creator can publish in another Home window. Only a return to this
+  // view or a deliberate selection reads the local list, never a repaint.
+  function reloadMyListings() {
+    if (state.destination !== "media" || state.mediaTab !== "mine" || state.mediaLoading) return;
+    state.mediaLoading = true;
+    renderSurfaceState();
+    loadMediaData().then(render);
+  }
+
   function selectMediaTab(id) {
     const next = normalizeMediaTab(id);
-    if (next === state.mediaTab) {
+    if (next === state.mediaTab && next !== "mine") {
       // The tab a person is already on still takes them back to the whole of
       // it. Pressing Explore while inside one of its sections is how anyone
       // would expect to leave that section.
@@ -1348,6 +1363,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // they chose is loading. It is hidden rather than gone otherwise, which
     // leaves a shelf of items sitting underneath the word "Shops".
     els.storeSections.innerHTML = "";
+    reloadMyListings();
     // Asked for the first time the person looks, and not before: asking is
     // what raises the approval request, and a Home whose owner never opened
     // Shops should never be asked about it.

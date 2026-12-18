@@ -2495,8 +2495,24 @@ async function run() {
       { foreignMeta },
     );
     // ...and My listings is this Home's own, which never includes them.
+    // Creator can publish while Marketplace stays open in Home.
+    const newMint = "2".repeat(64);
+    state[normalToken].mediaListings.push(mediaListing({
+      mintId: newMint,
+      displayName: "Second publish",
+      accessState: "creator",
+      quantity: "0x1",
+      price: "0x3",
+    }));
+    const newCard = frame.locator(`.card[data-mint="${newMint}"]`);
     await frame.locator('[data-media-tab="mine"]').click();
-    await frame.locator(".card").first().waitFor();
+    await newCard.waitFor({ timeout: 5_000 });
+    await frame.locator(`.card[data-mint="${mediaCreatorMint}"]`).waitFor();
+    state[normalToken].mediaListings.pop();
+    // The tab doubles as refresh when returning from Creator to My listings.
+    await frame.locator('[data-media-tab="mine"]').click();
+    await newCard.waitFor({ state: "detached", timeout: 5_000 });
+    await frame.locator(`.card[data-mint="${mediaCreatorMint}"]`).waitFor();
     assert(
       !(await frame.locator("#import-listing").isVisible())
         && !(await frame.locator("#media-toolbar").isVisible()),
