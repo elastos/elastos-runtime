@@ -2218,11 +2218,10 @@ fn support_paths(
         PathBuf::from("tools"),
         PathBuf::from("model-catalog.json"),
     ]);
-    for component in manifest
-        .external
-        .values()
-        .chain(old_manifest.external.values())
-    {
+    for (name, component) in manifest.external.iter().chain(old_manifest.external.iter()) {
+        if crate::setup::browser_vm_image::excluded_from_update(name) {
+            continue;
+        }
         let info = crate::setup::resolve_platform_info(component, platform);
         if let Some(path) = crate::setup::resolve_install_path(component, info) {
             paths.insert(PathBuf::from(path));
@@ -2492,6 +2491,99 @@ mod tests {
             std::fs::read(data.join("bin/support")).unwrap(),
             b"frozen installed support"
         );
+    }
+
+    #[test]
+    fn support_paths_excludes_browser_vm_image_and_matches_plan_update_support() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(fixture.path()).unwrap();
+        let platform = crate::setup::detect_platform();
+        std::fs::create_dir_all(data.join("bin")).unwrap();
+        std::fs::create_dir_all(data.join("browser-vm/image-set")).unwrap();
+        std::fs::write(data.join("bin/helper"), b"helper-v1").unwrap();
+        std::fs::write(
+            data.join("browser-vm/image-set/rootfs.ext4"),
+            b"vm-image-v1",
+        )
+        .unwrap();
+
+        let make_manifest = |with_new_image: bool| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1",
+                "external": {
+                    "browser-vm-image": {
+                        "install_path": "browser-vm/image-set",
+                        "platforms": {
+                            &platform: { "install_path": "browser-vm/image-set" }
+                        }
+                    },
+                    "helper": {
+                        "install_path": if with_new_image { "bin/helper" } else { "bin/helper-old" },
+                        "platforms": {}
+                    }
+                },
+                "profiles": {},
+                "capsules": {}
+            }))
+            .unwrap()
+        };
+        let old_manifest = make_manifest(false);
+        let new_manifest = make_manifest(true);
+        std::fs::write(data.join("bin/helper-old"), b"helper-old-v1").unwrap();
+
+        assert!(crate::setup::browser_vm_image::excluded_from_update(
+            "browser-vm-image"
+        ));
+        assert!(!crate::setup::browser_vm_image::excluded_from_update(
+            "helper"
+        ));
+
+        let paths = support_paths(&old_manifest, &new_manifest, &platform).unwrap();
+        assert!(
+            !paths.contains(&PathBuf::from("browser-vm/image-set")),
+            "browser-vm/image-set must be excluded from support_paths: {paths:?}"
+        );
+        assert!(paths.contains(&PathBuf::from("bin/helper")));
+        assert!(paths.contains(&PathBuf::from("bin/helper-old")));
+        assert!(paths.contains(&PathBuf::from("bin")));
+
+        // Verify exclusion also holds when browser-vm-image appears in only old or only new manifest.
+        let no_image_manifest = serde_json::to_vec(&serde_json::json!({
+            "schema": "elastos.components/v1",
+            "external": {
+                "helper": { "install_path": "bin/helper", "platforms": {} }
+            },
+            "profiles": {},
+            "capsules": {}
+        }))
+        .unwrap();
+        assert!(!support_paths(&old_manifest, &no_image_manifest, &platform)
+            .unwrap()
+            .contains(&PathBuf::from("browser-vm/image-set")));
+        assert!(!support_paths(&no_image_manifest, &new_manifest, &platform)
+            .unwrap()
+            .contains(&PathBuf::from("browser-vm/image-set")));
+
+        let excluded = std::collections::BTreeSet::new();
+        let before =
+            support_snapshot(&data, &old_manifest, &new_manifest, &platform, &excluded).unwrap();
+
+        // Concurrent browser-vm image prep or mutation must not change the update support snapshot.
+        std::fs::write(
+            data.join("browser-vm/image-set/rootfs.ext4"),
+            b"vm-image-mutated",
+        )
+        .unwrap();
+        std::fs::write(data.join("browser-vm/image-set/vmlinux"), b"kernel-mutated").unwrap();
+        let after_image_edit =
+            support_snapshot(&data, &old_manifest, &new_manifest, &platform, &excluded).unwrap();
+        assert_eq!(before, after_image_edit);
+
+        // Mutating an ordinary support component still invalidates the snapshot.
+        std::fs::write(data.join("bin/helper"), b"helper-v2").unwrap();
+        let after_helper_edit =
+            support_snapshot(&data, &old_manifest, &new_manifest, &platform, &excluded).unwrap();
+        assert_ne!(before, after_helper_edit);
     }
 
     #[test]
