@@ -870,14 +870,8 @@ export function displayedCurrencyMatchesTerms(payTokens, displayedSymbol, terms)
 }
 
 /**
- * Builds the exact request body `publishOnce` sends to
- * `/api/provider/object/publish`. This is the one place the publish payload
- * is assembled, kept deliberately narrow and pure so a test can assert its
- * key set never grows: today's server (`LibraryPublishProtectionRequest::
- * RuntimeCustody`) accepts only `copies` and `price`, and rejects unknown
- * fields outright — so if a future edit reads title/description/thumbnail/
- * category/reseller-cut/royalties/checkbox state into this object, publishing
- * breaks immediately and loudly instead of silently leaking form state.
+ * Keep the chain terms and optional listing separate in the request sent
+ * to /api/provider/object/publish. Runtime rejects unknown fields.
  */
 export function buildPublishBody({
   uri,
@@ -2120,9 +2114,6 @@ function bootCreatorApp() {
   let recoveryStatusRequest = 0;
   const firstMintRecoveryText = els.recoveryBundleNudgeText?.textContent || "";
   let creatorKitCoverage = null;
-  // Interval id while a publish is in flight, so the side-channel progress
-  // poll is stopped whether the publish succeeds, fails or throws.
-  let progressPoll = null;
   let listed = false;
   let recoveryBundleNudgeDismissed = false;
   let lastListingShareLink = "";
@@ -2407,7 +2398,7 @@ function bootCreatorApp() {
     const open = view.gate === "ready" || view.gate === "off";
     els.shell.classList.toggle("gated", !open);
     els.publicIpfsGate.classList.toggle("hidden", open);
-    els.publicMetadataStage?.classList.toggle("hidden", view.gate === "off");
+    els.publicMetadataStage.hidden = view.gate === "off";
     if (open) {
       if (view.gate === "ready" && view.detail && !els.statusText?.textContent?.trim()) {
         setStatus(view.detail, "ok");
@@ -3429,6 +3420,8 @@ function bootCreatorApp() {
     refreshSubmitEnabled();
     setStatus("");
     clearFailureDetails();
+    let progressPoll = null;
+    let polling = false;
     try {
       // "Encrypt & escrow" starts active because at this instant it is: the
       // request has just been sent and escrow is the first thing the server
@@ -3444,13 +3437,19 @@ function bootCreatorApp() {
       // would, while the response is still outstanding.
       setStage("encrypt", "active");
       setStatus("Protecting and listing...");
-      progressPoll = window.setInterval(() => {
-        // Never allowed to disturb the publish: a failed poll means this tick
-        // says nothing, not that the publish is in trouble. The next tick, or
-        // the response itself, carries the truth.
-        providerApi("publish_progress", { uri: targetUri })
-          .then((data) => applyServerProgress(data?.progress))
-          .catch(() => {});
+      progressPoll = window.setInterval(async () => {
+        // A slow progress reply belongs to this attempt only. Keep it
+        // from repainting a finished listing or the next file.
+        if (polling || progressPoll === null) return;
+        polling = true;
+        try {
+          const data = await providerApi("publish_progress", { uri: targetUri });
+          if (progressPoll !== null) applyServerProgress(data?.progress);
+        } catch {
+          // The publish response still determines the outcome.
+        } finally {
+          polling = false;
+        }
       }, PENDING_POLL_INTERVAL_MS);
       const published = await publishUntilSettled(targetUri, terms);
       // A fast publish may finish before the first progress poll.
@@ -3680,13 +3679,12 @@ function bootCreatorApp() {
       els.openMarketplaceButton.classList.toggle("hidden", !lastListingShareLink);
       els.openMarketplaceButton.disabled = !lastListingShareLink;
     }
+    setStatus("");
     if (settled && settled.before) {
-      setStatus("Already listed.", "ok");
       els.successTitle.textContent = "Already listed.";
       els.successDetail.textContent = settledDetail(settled);
       els.successDetail.hidden = false;
     } else {
-      setStatus("Listed for sale.", "ok");
       els.successTitle.textContent = "Listed for sale.";
       els.successDetail.textContent = "";
       els.successDetail.hidden = true;

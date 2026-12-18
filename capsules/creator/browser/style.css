@@ -160,6 +160,7 @@ textarea {
 
 .row > .field {
   flex: 1;
+  min-width: 0;
 }
 
 .field {
@@ -290,6 +291,7 @@ textarea {
 
 .ry-addr {
   flex: 1;
+  min-width: 0;
 }
 
 .ry-pct {
@@ -415,6 +417,10 @@ textarea {
   padding: 0;
 }
 
+.steps li[hidden] {
+  display: none;
+}
+
 .steps li {
   display: flex;
   align-items: center;
@@ -467,6 +473,14 @@ textarea {
 
 .status.err {
   color: var(--danger);
+}
+
+.listing-uri {
+  overflow-wrap: anywhere;
+}
+
+#status-text:empty {
+  display: none;
 }
 
 .success-panel {
@@ -627,6 +641,7 @@ textarea {
 }
 
 @media (pointer: coarse) {
+  .success-actions .btn,
   .unfinished-dialog .btn,
   #fee-replacement > summary,
   #fee-replacement .btn {
@@ -639,6 +654,7 @@ textarea {
   }
 }
 
+:root[data-el-form-factor="phone"] .success-actions .btn,
 :root[data-el-form-factor="phone"] .unfinished-dialog .btn,
 :root[data-el-form-factor="phone"] #fee-replacement > summary,
 :root[data-el-form-factor="phone"] #fee-replacement .btn {

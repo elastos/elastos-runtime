@@ -45,6 +45,13 @@ async function readJsonBody(req) {
 
 async function run() {
   const token = "creator-dialog-layout-token";
+  const channel = "0x" + "1".repeat(40);
+  const mint_id = "b7".repeat(32);
+  const asset_mime = "video/mp4";
+  const listing_uri = "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76";
+  const publishes = [];
+  const progressStarted = Promise.withResolvers();
+  const finishProgress = Promise.withResolvers();
   const server = createServer(async (req, res) => {
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
@@ -61,7 +68,7 @@ async function run() {
       const origin = `http://127.0.0.1:${server.address().port}`;
       const html = `<!doctype html><html><body>
         <iframe id="creator" sandbox="allow-scripts allow-forms allow-modals" style="width:100vw;height:100vh;border:0"
-          src="/apps/creator/?home_origin=${encodeURIComponent(origin)}#home_token=${encodeURIComponent(token)}"></iframe>
+          src="/apps/creator/?library_uri=localhost%3A%2F%2FUsers%2Ftest%2Fdemo.mp4&library_revision=rev1&home_origin=${encodeURIComponent(origin)}#home_token=${encodeURIComponent(token)}"></iframe>
       </body></html>`;
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(html);
@@ -109,7 +116,11 @@ async function run() {
       return;
     }
     if (url.pathname === "/api/creator/channels") {
-      json(res, { channels: [], payTokens: [], pools: [] });
+      json(res, {
+        channels: [{ name: "Studio", address: channel }],
+        payTokens: [{ symbol: "ETH", decimals: 18, address: "0x" + "0".repeat(40) }],
+        pools: [{ pool_did: "did:key:fixture", label: "Test pool" }],
+      });
       return;
     }
     if (url.pathname === "/api/provider/object/roots") {
@@ -143,6 +154,25 @@ async function run() {
             : [],
         },
       });
+      return;
+    }
+    if (url.pathname === "/api/provider/object/stat") {
+      json(res, { status: "ok", data: { object: { revision: "rev1" } } });
+      return;
+    }
+    if (url.pathname === "/api/provider/object/publish_progress") {
+      progressStarted.resolve();
+      await finishProgress.promise;
+      json(res, { status: "ok", data: { progress: { stages: [{ id: "listing", state: "active" }] } } });
+      return;
+    }
+    if (url.pathname === "/api/provider/object/publish") {
+      publishes.push(await readJsonBody(req));
+      await progressStarted.promise;
+      json(res, { status: "ok", data: {
+        listing_uri, content_security: { mint_id, asset_mime, status: "runtime_custody_available" },
+        object: { uri: "localhost://Users/test/Videos/demo.ddrm", metadata: { protected_content: { mint_id, asset_mime } } },
+      } });
       return;
     }
     if (url.pathname.startsWith("/api/provider/object/")) {
@@ -201,9 +231,62 @@ async function run() {
     assert.match(hintText || "", /Minting on Base is permanent/);
     const nudgeText = await frame.locator("#recovery-bundle-nudge-text").textContent();
     assert.match(nudgeText || "", /1 minted item/);
+    // Publish the file handed off by Library. Let an older progress reply
+    // arrive after success, then try a refused viewer launch and retry.
+    await page.evaluate(() => {
+      window.viewerRequests = [];
+      window.addEventListener("message", ({ source, data }) => {
+        if (data?.type !== "home:open-target") return;
+        window.viewerRequests.push(data);
+        source.postMessage({
+          type: "home:open-target-result", requestId: data.requestId,
+          target: data.target, ok: window.viewerRequests.length > 1,
+        }, "*");
+      });
+    });
+    await frame.locator("#channel").selectOption(channel);
+    await frame.locator("#title").fill("Studio demo");
+    await frame.locator("#price-input").fill("0.001");
+    await frame.locator("#copies-input").fill("2");
+    await frame.locator("#legal-attest").check();
+    await frame.locator("#submit-button").click();
+    const play = frame.getByRole("button", { name: "Play", exact: true });
+    await play.waitFor({ state: "visible", timeout: 12000 });
+    const progress = page.waitForResponse((res) =>
+      res.url().endsWith("/publish_progress") && res.request().method() === "POST");
+    finishProgress.resolve();
+    await (await progress).finished();
+    await play.click();
+    await frame.locator("#status-text.err").filter({ hasText: /Try again/ }).waitFor();
+    await play.click();
+    await frame.waitForFunction(() => !document.querySelector("#open-viewer-button").disabled);
+    assert.equal(publishes.length, 1);
+    assert.equal(publishes[0].uri, "localhost://Users/test/demo.mp4");
+    assert.equal(publishes[0].if_revision, "rev1");
+    const requests = await page.evaluate(() => window.viewerRequests);
+    assert.equal(requests.length, 2);
+    assert.notEqual(requests[0].requestId, requests[1].requestId);
+    for (const request of requests) {
+      assert.equal(request.target, "elacity-player");
+      assert.deepEqual(request.query, { mint_id });
+      assert.equal(request.homeToken, token);
+    }
+    assert.equal(await frame.locator("#progress-steps li.done:visible").count(), 5);
+    assert.equal(await frame.locator('[data-stage="public_metadata"]').isVisible(), false);
+    assert.equal(await frame.locator("#listing-uri-text").innerText(), listing_uri);
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: PHONE_VIEWPORT.height });
+      assert(await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        `Creator overflow at ${width}px`);
+      assert((await play.boundingBox()).height >= PHONE_TOUCH_TARGET_PX);
+    }
+    await frame.locator("#reset-button").click();
+    assert.equal(await play.isVisible(), false);
     assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join("; ")}`);
     console.log("creator-dialog-layout-smoke: OK");
   } finally {
+    progressStarted.resolve();
+    finishProgress.resolve();
     await browser.close();
     server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
