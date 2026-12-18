@@ -95,6 +95,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     sharedLoaded: false,
     remoteAvailability: [],
     mediaRejected: 0,
+    hiddenExploreAccessKeys: [],
     // Shops reads an outside index, so it carries the three answers that are
     // not "here are the channels": nobody has approved the read, the index
     // could not be reached, or it answered with nothing.
@@ -129,6 +130,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // Which kind the chips are filtering to, and the order items arrive in.
     exploreFilter: "all",
     exploreSort: "newest",
+    showUnavailable: false,
   };
 
   // The title, cover and public preview belong to the immutable metadata
@@ -927,10 +929,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     };
   }
 
-  // The index reports a category where a listing reports a MIME. The shelf
-  // groups on MIME, so the category is spelled as one -- `video` becomes
-  // `video/*` -- rather than teaching the grouping a second vocabulary.
+  // The index reports a category where a listing reports a MIME (or an
+  // actual MIME from `metadata.media.contentType`). Preserve valid MIME types
+  // cleanly so Creator-minted videos stay in Videos rather than Other.
   function catalogMimeType(category) {
+    const value = String(category || "").trim().toLowerCase();
+    if (/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(value)) {
+      return value;
+    }
     const known = {
       video: "video/*",
       audio: "audio/*",
@@ -939,7 +945,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ebook: "application/epub+zip",
       comic: "application/pdf",
       article: "text/plain",
-    }[category];
+    }[value];
     return known || "application/octet-stream";
   }
 
@@ -1904,7 +1910,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // The chips: every kind, with how many of it this shelf holds. A kind with
   // nothing in it is shown and disabled rather than hidden, so the set a
   // person can filter by does not change shape under them.
-  function renderExploreChips(counts, total) {
+  function renderExploreChips(counts, total, unavailableCount = 0) {
     const chips = [{ id: "all", title: "All", count: total }]
       .concat(EXPLORE_GROUPS.map((group) => ({
         id: group.id,
@@ -1912,13 +1918,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         count: counts.get(group.id) || 0,
       })))
       .filter((chip) => chip.id !== "other" || chip.count > 0);
+    const unavailableChip = state.mediaTab === "explore" && (unavailableCount > 0 || state.showUnavailable)
+      ? `<button class="chip" type="button" data-action="toggle-unavailable" aria-pressed="${state.showUnavailable ? "true" : "false"}">${escapeHtml(state.showUnavailable ? "Hide unavailable" : `Show ${unavailableCount} unavailable`)}</button>`
+      : "";
     els.mediaChips.innerHTML = chips.map((chip) => `
       <button class="chip" type="button" data-action="explore-filter" data-filter="${escapeAttr(chip.id)}"
               aria-pressed="${chip.id === state.exploreFilter ? "true" : "false"}"
               ${chip.count === 0 && chip.id !== "all" ? "disabled" : ""}>
         ${escapeHtml(chip.title)}${chip.count > 0 ? `<span class="n">${chip.count}</span>` : ""}
       </button>
-    `).join("");
+    `).join("") + unavailableChip;
     bindAppActions(els.mediaChips);
   }
 
@@ -1978,18 +1987,29 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function renderExploreSections() {
+    const isExploreCatalogUnavailable = (listing) => {
+      if (state.mediaTab !== "explore" || !listing?.catalogOnly || typeof accessWatch !== "object" || !accessWatch) {
+        return false;
+      }
+      const key = catalogLedgerKey(listing);
+      return accessWatch.state(key) === "unavailable"
+        || accessWatch.listing(key)?.noReachableHolder === true;
+    };
     const marketPending = state.mediaTab === "explore" && !state.catalogReady;
     const listings = marketPending
       ? filteredMediaListings(state.mediaListings.filter((listing) => listing.accessState !== "creator"))
       : filteredMediaListings();
     const notice = shelfNotice() + (marketPending ? marketPendingMarkup(listings.length > 0) : "");
     if (marketPending && !listings.length) {
-      renderExploreChips(new Map(), 0);
+      state.hiddenExploreAccessKeys = [];
+      renderExploreChips(new Map(), 0, 0);
       els.storeSections.innerHTML = notice;
       bindAppActions(els.storeSections);
       return;
     }
     if (!listings.length) {
+      state.hiddenExploreAccessKeys = [];
+      renderExploreChips(new Map(), 0, 0);
       // The notes ride with the empty shelf too. A person whose only item was
       // refused, or whose market still needs approval, is looking at an empty
       // surface that needs an explanation more than a full one does.
@@ -2001,25 +2021,70 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       bindAppActions(els.storeSections);
       return;
     }
-    const sorted = sortExploreListings(listings);
+    const allUnavailableItems = state.mediaTab === "explore"
+      ? listings.filter(isExploreCatalogUnavailable)
+      : [];
+    // Keep hidden catalog keys watched so automatic recovery brings items back when a node returns.
+    state.hiddenExploreAccessKeys = state.showUnavailable
+      ? []
+      : allUnavailableItems.map((listing) =>
+        `${String(listing?.ledger || "").toLowerCase()}|${listing?.tokenId || ""}`
+      );
+    const hiddenUnavailable = allUnavailableItems.filter((listing) =>
+      state.exploreFilter === "all" || exploreGroupId(listing) === state.exploreFilter
+    ).length;
+    const visibleListings = state.showUnavailable
+      ? listings
+      : listings.filter((listing) => !isExploreCatalogUnavailable(listing));
+    if (!visibleListings.length) {
+      renderExploreChips(new Map(), 0, hiddenUnavailable);
+      const hiddenDetail = hiddenUnavailable === 1
+        ? "1 unavailable item is hidden."
+        : `${hiddenUnavailable} unavailable items are hidden.`;
+      els.storeSections.innerHTML = `
+        ${notice}
+        ${marketNotice()}
+        ${emptyState("No available items right now", hiddenDetail, icons.media)}
+        <div class="store-empty-actions">
+          <button type="button" class="store-pill" data-action="toggle-unavailable">Show unavailable</button>
+        </div>
+      `;
+      bindAppActions(els.storeSections);
+      return;
+    }
+    const sorted = sortExploreListings(visibleListings);
     const { local: localShelf, market: marketShelf } = exploreSplitListings(sorted);
     const counts = new Map();
     for (const listing of sorted) {
       const id = exploreGroupId(listing);
       counts.set(id, (counts.get(id) || 0) + 1);
     }
-    renderExploreChips(counts, sorted.length);
+    renderExploreChips(counts, sorted.length, hiddenUnavailable);
     const filteredLocalShelf = state.exploreFilter === "all"
       ? localShelf
       : localShelf.filter((listing) => exploreGroupId(listing) === state.exploreFilter);
     const groups = groupExploreListings(marketShelf)
       .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
     if (!groups.length && !filteredLocalShelf.length) {
-      els.storeSections.innerHTML = notice + marketNotice() + emptyState(
-        "Nothing of that kind",
-        "This shelf holds nothing in the kind you picked.",
-        icons.media,
-      );
+      if (hiddenUnavailable > 0 && !state.showUnavailable) {
+        const hiddenDetail = hiddenUnavailable === 1
+          ? "1 unavailable item is hidden."
+          : `${hiddenUnavailable} unavailable items are hidden.`;
+        els.storeSections.innerHTML = `
+          ${notice}
+          ${marketNotice()}
+          ${emptyState("No available items right now", hiddenDetail, icons.media)}
+          <div class="store-empty-actions">
+            <button type="button" class="store-pill" data-action="toggle-unavailable">Show unavailable</button>
+          </div>
+        `;
+      } else {
+        els.storeSections.innerHTML = notice + marketNotice() + emptyState(
+          "Nothing of that kind",
+          "This shelf holds nothing in the kind you picked.",
+          icons.media,
+        );
+      }
       bindAppActions(els.storeSections);
       return;
     }
@@ -2692,9 +2757,35 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     // An asset this Home holds a listing for is shown from that listing: it
     // knows the availability, the purchase in flight and the viewer its kind
-    // names, none of which an index can answer.
+    // names, none of which an index can answer. When a local adopted/granted
+    // listing has `publishedAt: null` (or 0), inherit the catalog timestamp so
+    // opening an item does not drop it to the bottom of the shelf.
+    const byMint = new Map();
+    const byItem = new Map();
+    for (const item of state.catalog) {
+      if (item.mintId) byMint.set(item.mintId, item);
+      if (item.ledger && item.tokenId) {
+        byItem.set(`${String(item.ledger).toLowerCase()}|${item.tokenId}`, item);
+      }
+    }
+    const mergedLocal = state.mediaListings.map((listing) => {
+      if (listing.publishedAt !== null && listing.publishedAt !== 0) {
+        return listing;
+      }
+      const match = (listing.mintId && byMint.get(listing.mintId))
+        || (listing.ledger && listing.tokenId
+          && byItem.get(`${String(listing.ledger).toLowerCase()}|${listing.tokenId}`));
+      if (!match || !(match.publishedAt > 0)) {
+        return listing;
+      }
+      return {
+        ...listing,
+        publishedAt: match.publishedAt,
+        views: listing.views || match.views || 0,
+      };
+    });
     const held = new Set(state.mediaListings.map((listing) => listing.mintId));
-    return state.mediaListings.concat(
+    return mergedLocal.concat(
       state.catalog.filter((item) => !item.mintId || !held.has(item.mintId)),
     );
   }
@@ -2871,19 +2962,34 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // screen now. A hidden shelf shows none. An access read is for a card in
   // (or near) the viewport; where the browser cannot tell, every rendered
   // card counts.
+  function watchedExploreAccessKeys() {
+    if (state.destination !== "media" || state.mediaTab !== "explore") {
+      return [];
+    }
+    return Array.isArray(state.hiddenExploreAccessKeys) ? state.hiddenExploreAccessKeys : [];
+  }
+
   function syncFinalityWatch() {
     const hidden = els.storeSections.classList.contains("hidden");
     const nodes = (selector) => (hidden ? [] : [...els.storeSections.querySelectorAll(selector)]);
     finalityWatch.show(nodes("[data-finality-key]").map((node) => node.dataset.finalityKey));
     const accessNodes = nodes("[data-access-key]");
+    const hiddenKeys = hidden ? [] : watchedExploreAccessKeys();
     if (!accessViewport) {
-      accessWatch.show(accessNodes.map((node) => node.dataset.accessKey));
+      if (!hiddenKeys.length) {
+        accessWatch.show(accessNodes.map((node) => node.dataset.accessKey));
+      } else {
+        accessWatch.show([...new Set([...accessNodes.map((node) => node.dataset.accessKey), ...hiddenKeys])]);
+      }
       return;
     }
     accessViewport.disconnect();
     accessOnScreen.clear();
     for (const node of accessNodes) {
       accessViewport.observe(node);
+    }
+    if (hiddenKeys.length) {
+      accessWatch.show([...new Set([...accessOnScreen, ...hiddenKeys])]);
     }
   }
 
@@ -2897,7 +3003,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         accessOnScreen.delete(key);
       }
     }
-    accessWatch.show([...accessOnScreen]);
+    const hiddenKeys = watchedExploreAccessKeys();
+    if (!hiddenKeys.length) {
+      accessWatch.show([...accessOnScreen]);
+    } else {
+      accessWatch.show([...new Set([...accessOnScreen, ...hiddenKeys])]);
+    }
   }
 
   // Runtime answered that this Home cannot reach the item's pool
@@ -4742,6 +4853,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           renderSections();
         }
         if (action === "explore-all") {
+          state.exploreGroup = "";
+          renderSections();
+        }
+        if (action === "toggle-unavailable") {
+          state.showUnavailable = !state.showUnavailable;
           state.exploreGroup = "";
           renderSections();
         }
