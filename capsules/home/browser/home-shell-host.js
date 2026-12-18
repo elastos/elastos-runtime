@@ -113,7 +113,7 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
   "wallet-walletconnect": new Set(["inbox"]),
   "chat-room": new Set(["library", "people", "inbox"]),
   // META-PUBLIC A4: consent and Stop sharing live in Inbox.
-  creator: new Set(["library", "inbox", "marketplace", "system"]),
+  creator: new Set(["library", "inbox", "marketplace", "system", "elacity-player", "elacity-reader"]),
   "elacity-player": new Set(["library"]),
   "elacity-reader": new Set(["library"]),
   "gba-emulator": new Set(["library"]),
@@ -2380,15 +2380,15 @@ window.addEventListener("message", (event) => {
     refuseOpenTarget("Open Library without a query.");
     return;
   }
-  const marketplaceViewer = context.kind === "app-frame" && context.targetId === "marketplace"
+  const listingViewer = context.kind === "app-frame" && ["marketplace", "creator"].includes(context.targetId)
     && (target === "elacity-player" || target === "elacity-reader");
-  if (marketplaceViewer && (
+  if (listingViewer && (
     !hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
     || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
     || !hasExactMessageKeys(data.query, ["mint_id"])
     || typeof data.query.mint_id !== "string" || !/^[0-9a-f]{64}$/.test(data.query.mint_id)
   )) {
-    refuseOpenTarget("Home refused this Marketplace viewer open.");
+    refuseOpenTarget("Home refused this viewer open.");
     return;
   }
   // Marketplace selects a connection window; Wallet remains its launch owner.
@@ -2529,7 +2529,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (context.kind === "app-frame"
-    && (marketplaceViewer || SHELL_MESSAGE_OPEN_TARGET_SOURCES[context.targetId] instanceof Set)
+    && (listingViewer || SHELL_MESSAGE_OPEN_TARGET_SOURCES[context.targetId] instanceof Set)
     && !targetById(shellState.currentSummary, target)) {
     grantOwnerLaunch(target, query);
   }

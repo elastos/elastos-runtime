@@ -10,8 +10,8 @@
 //
 // This is a faithful structural port of the dkms Creator UI (title,
 // description, cover thumbnail, access-method grid, category, resale
-// royalty, royalty split, AI-licensing/adult/legal checkboxes, free-preview
-// settings, and the encode/publish tech-progress panel). dkms's separate
+// royalty, royalty split, AI-licensing/adult/legal checkboxes, and the
+// encode/publish tech-progress panel). dkms's separate
 // enable-trading step is deliberately NOT ported into the MINT flow: the
 // contract fulfils the mint without an ERC-1155 operator approval, so a mint
 // raises exactly one wallet effect and there is no second step to offer while
@@ -28,8 +28,7 @@
 // decimal scale the price was expressed in.
 //
 // The royalty split is sent only as the creator's own rows and only when they
-// name real addresses: see collectRoyaltyUnits. Free-preview is rendered
-// without being sent and keeps a hint saying so.
+// name real addresses: see collectRoyaltyUnits.
 //
 // The channel and the currency are both chosen, and both come from the host:
 // the channels this creator may publish into, and the tokens a sale may be
@@ -70,38 +69,72 @@ const MAX_UINT256 = (1n << 256n) - 1n;
 const POSITIVE_DECIMAL_INTEGER_RE = /^[0-9]+$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
-// Extension -> MIME for types browsers report unreliably (often "" or
-// octet-stream). Ported from dkms's EXT_MIME table.
+// Runtime selects the protection path by extension (library.rs: mime_for_name).
+// Library handoffs have no File.type, and a browser may supply a different one.
+// The tests compare these extensions and media types with Runtime's table.
+const PROTECTABLE_MIME = {
+  md: "text/markdown",
+  txt: "text/plain",
+  html: "text/html",
+  json: "application/json",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  pdf: "application/pdf",
+  tar: "application/x-tar",
+  zip: "application/zip",
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  "3gp": "video/3gpp",
+  "3g2": "video/3gpp",
+  mkv: "video/x-matroska",
+  mk3d: "video/x-matroska",
+  webm: "video/webm",
+  ogv: "video/ogg",
+  asf: "video/x-ms-asf",
+  avi: "video/x-msvideo",
+  flv: "video/x-flv",
+  f4v: "video/x-flv",
+  mpg: "video/mpeg",
+  mpeg: "video/mpeg",
+  vob: "video/mpeg",
+  ts: "video/mp2t",
+  m2t: "video/mp2t",
+  m2ts: "video/mp2t",
+  mts: "video/mp2t",
+  wmv: "video/x-ms-wmv",
+  mp3: "audio/mpeg",
+  mp2: "audio/mpeg",
+  m2a: "audio/mpeg",
+  mpa: "audio/mpeg",
+  m4a: "audio/mp4",
+  m4b: "audio/mp4",
+  aac: "audio/aac",
+  wav: "audio/wav",
+  flac: "audio/flac",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/opus",
+  mka: "audio/x-matroska",
+  wma: "audio/x-ms-wma",
+};
+export const RUNTIME_PROTECTABLE_EXTENSIONS = new Set(Object.keys(PROTECTABLE_MIME));
+
+// Display types for other files stay separate from what Runtime can protect.
 const EXT_MIME = {
+  ...PROTECTABLE_MIME,
   epub: "application/epub+zip",
   cbz: "application/vnd.comicbook+zip",
-  pdf: "application/pdf",
   svg: "image/svg+xml",
-  md: "text/markdown",
   markdown: "text/markdown",
-  txt: "text/plain",
-  json: "application/json",
   glb: "model/gltf-binary",
   gltf: "model/gltf+json",
   stl: "model/stl",
   obj: "model/obj",
   ply: "model/mesh",
 };
-
-// The extensions Runtime can protect. Runtime types a file by its name alone
-// (`mime_for_name` in elastos/crates/elastos-server/src/library.rs) and refuses
-// to publish anything that table leaves as `application/octet-stream` (see
-// RUNTIME_CUSTODY_PUBLISH_UNSUPPORTED_TYPE_MESSAGE there). Library applies the
-// same one-value rule to an object's server-reported type; Creator has no
-// object yet when a file is picked, so it carries a copy of the table's keys.
-// creator.test.mjs reads the Rust table and fails if the two differ.
-export const RUNTIME_PROTECTABLE_EXTENSIONS = new Set([
-  "md", "txt", "html", "json", "png", "jpg", "jpeg", "gif", "pdf", "tar", "zip",
-  "mp4", "m4v", "mov", "3gp", "3g2", "mkv", "mk3d", "webm", "ogv", "asf", "avi",
-  "flv", "f4v", "mpg", "mpeg", "vob", "ts", "m2t", "m2ts", "mts", "wmv",
-  "mp3", "mp2", "m2a", "mpa", "m4a", "m4b", "aac", "wav", "flac", "ogg", "oga",
-  "opus", "mka", "wma",
-]);
 
 const UNSUPPORTED_TYPE_MESSAGE =
   "This file type cannot be protected yet. Use an image (PNG, JPG, GIF), a PDF, or a video.";
@@ -190,7 +223,7 @@ const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
 const LOCALHOST_LIBRARY_URI_PREFIX = "localhost://";
 const LOCALHOST_LIBRARY_URI_MAX_LEN = 512;
 const LOCALHOST_HANDOFF_CONTROL_CHARS = /[\x00-\x1F\x7F-\u009F]/;
-const LISTING_URI_RE = /^(?:elastos|ipfs):\/\//i;
+const LISTING_URI_RE = /^(?:elastos|ipfs):\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 
 /** Total Library handoff URI length including the `localhost://` prefix (max 512). */
 export function creatorHandoffUriWithinBounds(uri) {
@@ -370,16 +403,36 @@ export function targetUriFor(rootUri, fileName) {
   return `${root}/Creator/${name}`;
 }
 
-/**
- * "media" for video/audio (plays in Elacity Player once protected); "object"
- * for everything else (opens in Elacity Reader once protected).
- */
+/** Runtime protects video and audio as media and everything else as objects. */
 export function classifyProtection(mime) {
   const value = String(mime || "");
   if (value.startsWith("video/") || value.startsWith("audio/")) {
     return "media";
   }
   return "object";
+}
+
+const MEDIA_TYPES = new Set(Object.values(PROTECTABLE_MIME).filter((type) => classifyProtection(type) === "media"));
+// Reader supports a subset of the objects Runtime can protect. Keep this
+// list in sync with the Reader renderer through creator.test.mjs.
+const READER_TYPES = new Set([
+  "application/json", "application/pdf", "image/gif", "image/jpeg", "image/png",
+  "text/markdown", "text/plain",
+]);
+
+export function creatorViewerForMime(mime) {
+  if (typeof mime !== "string") return "";
+  const type = mime.split(";")[0].trim().toLowerCase();
+  if (MEDIA_TYPES.has(type)) return "elacity-player";
+  return READER_TYPES.has(type) ? "elacity-reader" : "";
+}
+
+function viewerHint(mime) {
+  switch (creatorViewerForMime(mime)) {
+    case "elacity-player": return "plays in Elacity Player";
+    case "elacity-reader": return "opens in Elacity Reader";
+    default: return "Viewer unavailable for this format";
+  }
 }
 
 /** Read localStorage safely in sandboxed Home iframes where the getter throws SecurityError. */
@@ -546,17 +599,25 @@ export function awaitHomeOpenTargetAck({
   });
 }
 
-/** Shareable listing link once a mint is sealed (prefers published listing_uri). */
-export function listingShareLink(contentSecurity, published) {
-  const direct = String(published?.listing_uri || published?.published?.listing_uri || "").trim();
-  if (LISTING_URI_RE.test(direct)) {
-    return direct;
-  }
-  const mintId = String(contentSecurity?.mint_id || published?.content_security?.mint_id || "").trim().toLowerCase();
-  if (MINT_ID_HEX_RE.test(mintId)) {
-    return `elastos://${mintId}`;
-  }
-  return "";
+// Marketplace imports a listing by CID. A mint ID only identifies an item
+// on a Home that already knows the listing.
+export function listingShareLink(published) {
+  const uri = String(published?.listing_uri || published?.published?.listing_uri || "").trim();
+  return LISTING_URI_RE.test(uri) ? uri : "";
+}
+
+// Route on Runtime's settled asset, even when Library returns a .ddrm file.
+// Home launches the viewer, which asks Runtime for a fresh access decision.
+export function publishedViewer(published) {
+  const security = published?.content_security;
+  const identity = published?.object?.metadata?.protected_content;
+  const mintId = security?.mint_id;
+  if (security?.status !== "runtime_custody_available" ||
+      typeof mintId !== "string" || !MINT_ID_HEX_RE.test(mintId) ||
+      (identity && identity.mint_id !== mintId) ||
+      (identity?.asset_mime && identity.asset_mime !== security.asset_mime)) return null;
+  const target = creatorViewerForMime(security.asset_mime);
+  return target ? { target, query: { mint_id: mintId } } : null;
 }
 
 /** Submit control while finality is still pending (wallet or chain wait included). */
@@ -648,13 +709,13 @@ export function humanSize(bytes) {
  * Resolve the canonical MIME type for a chosen file. Trusts the extension
  * map for types browsers report unreliably (often "" or octet-stream);
  * otherwise falls back to the browser-reported type, then octet-stream.
- * Ported from dkms's resolveMime/EXT_MIME.
  */
 export function resolveMime(file) {
-  const name = String(file?.name || "");
+  const name = String(file?.name || "").toLowerCase();
+  if (name.endsWith(".tar.gz") || name.endsWith(".tgz")) return "application/gzip";
   const dot = name.lastIndexOf(".");
-  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
-  if (EXT_MIME[ext]) {
+  const ext = dot >= 0 ? name.slice(dot + 1) : "";
+  if (Object.hasOwn(EXT_MIME, ext)) {
     return EXT_MIME[ext];
   }
   return file?.type || "application/octet-stream";
@@ -926,6 +987,15 @@ export function stagesFromProgress(progress) {
     mapped.push({ name, state });
   }
   return mapped;
+}
+
+// Reset and journal updates both replace the row's CSS class. Keep the media
+// row hidden for other files throughout the operation.
+export function progressStageClass(name, state, source) {
+  if (name === "transcode" && (fileTypeRefusal(source?.name) || !MEDIA_TYPES.has(resolveMime(source)))) {
+    return "hidden";
+  }
+  return state || "";
 }
 
 /**
@@ -1998,12 +2068,6 @@ function bootCreatorApp() {
     adultFlag: document.querySelector("#adult-flag"),
     legalAttest: document.querySelector("#legal-attest"),
 
-    previewSettings: document.querySelector("#preview-settings"),
-    previewEnabled: document.querySelector("#preview-enabled"),
-    previewControls: document.querySelector("#preview-controls"),
-    previewDuration: document.querySelector("#preview-duration"),
-    previewDurationDisplay: document.querySelector("#preview-duration-display"),
-
     submitButton: document.querySelector("#submit-button"),
     progressSteps: document.querySelector("#progress-steps"),
     failureDetails: document.querySelector("#failure-details"),
@@ -2019,6 +2083,7 @@ function bootCreatorApp() {
     mintIdText: document.querySelector("#mint-id-text"),
     listingUriText: document.querySelector("#listing-uri-text"),
     copyListingLinkButton: document.querySelector("#copy-listing-link-button"),
+    openViewerButton: document.querySelector("#open-viewer-button"),
     openLibraryButton: document.querySelector("#open-library-button"),
     openMarketplaceButton: document.querySelector("#open-marketplace-button"),
     resetButton: document.querySelector("#reset-button"),
@@ -2061,6 +2126,7 @@ function bootCreatorApp() {
   let listed = false;
   let recoveryBundleNudgeDismissed = false;
   let lastListingShareLink = "";
+  let lastViewer = null;
   let homeChromeReady = false;
   let activeStageName = "";
   // The object this run is protecting, so a recovery action targets the same
@@ -2481,13 +2547,11 @@ function bootCreatorApp() {
     lastTargetUri = entry.uri;
     listed = false;
     clearFailureDetails();
-    const kind = classifyProtection(resolveMime({ name: entry.name, type: "" }));
+    const mime = resolveMime(resumeTarget);
     els.dropTitle.textContent = entry.name;
-    els.dropMetaText.textContent = meta;
-    els.dropBadge.textContent = kind;
+    els.dropMetaText.textContent = `${meta} · ${viewerHint(mime)}`;
+    els.dropBadge.textContent = classifyProtection(mime);
     els.dropBadge.classList.remove("hidden");
-    const transcodeStage = els.progressSteps.querySelector('li[data-stage="transcode"]');
-    if (transcodeStage) transcodeStage.classList.toggle("hidden", kind !== "media");
     resetStages();
     els.successPanel.classList.add("hidden");
   }
@@ -2594,13 +2658,6 @@ function bootCreatorApp() {
       void refreshConnectedPool();
     });
 
-    els.previewEnabled.addEventListener("change", () => {
-      els.previewControls.classList.toggle("hidden", !els.previewEnabled.checked);
-    });
-    els.previewDuration.addEventListener("input", () => {
-      els.previewDurationDisplay.textContent = `${els.previewDuration.value}s`;
-    });
-
     els.copiesInput.addEventListener("input", refreshSubmitEnabled);
     els.priceInput.addEventListener("input", refreshSubmitEnabled);
     els.resellerCut.addEventListener("input", refreshSubmitEnabled);
@@ -2664,6 +2721,7 @@ function bootCreatorApp() {
     els.copyListingLinkButton?.addEventListener("click", () => {
       copyListingLink();
     });
+    els.openViewerButton.addEventListener("click", openViewer);
     els.openLibraryButton.addEventListener("click", openLibrary);
     els.openMarketplaceButton?.addEventListener("click", openMarketplace);
     els.resetButton.addEventListener("click", resetForAnotherFile);
@@ -2707,23 +2765,12 @@ function bootCreatorApp() {
     clearFailureDetails();
     listed = false;
     const mime = resolveMime(file);
-    const kind = classifyProtection(mime);
-    const opensIn = kind === "media" ? "plays in Elacity Player" : "opens in Elacity Reader";
-    els.dropTitle.textContent = file.name;
-    els.dropMetaText.textContent = `${humanSize(file.size)} · ${mime} · ${opensIn}`;
-    els.dropBadge.textContent = kind;
-    els.dropBadge.classList.remove("hidden");
-    const isMedia = kind === "media";
-    els.previewSettings.classList.toggle("hidden", !isMedia);
-    els.previewEnabled.checked = isMedia;
-    els.previewControls.classList.toggle("hidden", !isMedia);
-    // "Transcode & fragment" only applies to media; see the progress-stage
-    // mapping notes by setStage/resetStages for what this tracker can and
-    // cannot actually observe.
-    const transcodeStage = els.progressSteps.querySelector('li[data-stage="transcode"]');
-    if (transcodeStage) transcodeStage.classList.toggle("hidden", !isMedia);
-    resetStages();
     const refusal = fileTypeRefusal(file.name);
+    els.dropTitle.textContent = file.name;
+    els.dropMetaText.textContent = `${humanSize(file.size)} · ${mime}${refusal ? "" : " · " + viewerHint(mime)}`;
+    els.dropBadge.textContent = classifyProtection(mime);
+    els.dropBadge.classList.toggle("hidden", Boolean(refusal));
+    resetStages();
     setStatus(refusal, refusal ? "err" : "");
     els.successPanel.classList.add("hidden");
     refreshSubmitEnabled();
@@ -2803,7 +2850,7 @@ function bootCreatorApp() {
     return btoa(binary);
   }
 
-  // -- Cover thumbnail: local preview only (see #thumb-drop's hint) --------
+  // -- Cover thumbnail ------------------------------------------------------
 
   function setCustomThumbnail(file) {
     if (!file || !file.type.startsWith("image/")) return;
@@ -3235,7 +3282,7 @@ function bootCreatorApp() {
 
   // -- Progress tracker -------------------------------------------------------
   //
-  // One tracker, sequenced by content kind (see onFile's transcode toggle):
+  // One tracker, sequenced by content kind:
   //   media:     Analyze source -> Transcode & fragment -> Encrypt & escrow
   //              -> Store on your Home -> Assemble listing
   //   non-media: the same minus Transcode & fragment
@@ -3254,7 +3301,7 @@ function bootCreatorApp() {
   function setStage(name, state) {
     if (state === "active") activeStageName = name;
     const li = els.progressSteps.querySelector(`li[data-stage="${name}"]`);
-    if (li) li.className = state || "";
+    if (li) li.className = progressStageClass(name, state, selectedFile || resumeTarget);
   }
 
   // Paint what the server's journal says, rather than what this page guessed.
@@ -3406,6 +3453,8 @@ function bootCreatorApp() {
           .catch(() => {});
       }, PENDING_POLL_INTERVAL_MS);
       const published = await publishUntilSettled(targetUri, terms);
+      // A fast publish may finish before the first progress poll.
+      setStage("transcode", "done");
       // A returned listing is the proof for all three server stages at once:
       // the escrow settled, the ciphertext is verifiably available, and the
       // listing projected. "publish" is no longer exempt from this.
@@ -3414,10 +3463,9 @@ function bootCreatorApp() {
       setStage("public_metadata", "done");
       setStage("assemble", "done");
 
-      const mintId = published?.content_security?.mint_id || "";
       lastPublishedObjectUri = String(published?.object?.uri || "").trim();
       resumeTarget = null;
-      showSuccess(mintId, settledFrom(published?.content_security), listingShareLink(published?.content_security, published), published?.content_security?.custody_redundancy);
+      showSuccess(published);
     } finally {
       if (progressPoll !== null) {
         window.clearInterval(progressPoll);
@@ -3611,12 +3659,19 @@ function bootCreatorApp() {
   // creator has to be able to tell the two apart, especially since a mint
   // keeps the account it started with and that account may no longer be the
   // one they would choose today.
-  function showSuccess(mintId, settled, shareLink = "", redundancy = null) {
+  function showSuccess(published) {
+    const mintId = published?.content_security?.mint_id || "";
+    const settled = settledFrom(published?.content_security);
+    const redundancy = published?.content_security?.custody_redundancy;
     showFeeReplacement();
     listed = true;
     finalityPending = false;
     refreshRecoveryBundleNudge();
-    lastListingShareLink = String(shareLink || listingShareLink({ mint_id: mintId }, null)).trim();
+    lastViewer = publishedViewer(published);
+    els.openViewerButton.classList.toggle("hidden", !lastViewer);
+    els.openViewerButton.disabled = !lastViewer;
+    els.openViewerButton.textContent = lastViewer?.target === "elacity-player" ? "Play" : "Open in Reader";
+    lastListingShareLink = listingShareLink(published);
     if (els.copyListingLinkButton) {
       els.copyListingLinkButton.classList.toggle("hidden", !lastListingShareLink);
       els.copyListingLinkButton.disabled = !lastListingShareLink;
@@ -3963,6 +4018,7 @@ function bootCreatorApp() {
     libraryHandoffActive = false;
     listed = false;
     lastListingShareLink = "";
+    lastViewer = null;
     finalityPending = false;
     els.fileInput.value = "";
     els.dropTitle.textContent = "Choose a file";
@@ -3989,15 +4045,6 @@ function bootCreatorApp() {
     els.adultFlag.checked = false;
     els.legalAttest.checked = false;
 
-    els.previewSettings.classList.add("hidden");
-    els.previewControls.classList.add("hidden");
-    els.previewEnabled.checked = false;
-    els.previewDuration.value = "15";
-    els.previewDurationDisplay.textContent = "15s";
-
-    const transcodeStage = els.progressSteps.querySelector('li[data-stage="transcode"]');
-    if (transcodeStage) transcodeStage.classList.add("hidden");
-
     els.successPanel.classList.add("hidden");
     if (els.copyListingLinkButton) {
       els.copyListingLinkButton.classList.add("hidden");
@@ -4019,6 +4066,20 @@ function bootCreatorApp() {
     setStatus("");
     refreshSubmitEnabled();
     refreshRecoveryBundleNudge();
+  }
+
+  async function openViewer() {
+    const viewer = lastViewer;
+    if (!listed || !viewer || els.openViewerButton.disabled) return;
+    els.openViewerButton.disabled = true;
+    setStatus("Opening your item...");
+    const accepted = await awaitHomeOpenTargetAck({
+      ...viewer, homeParentOrigin, homeToken, topWindow: window.top, selfWindow: window,
+    });
+    if (!listed || lastViewer !== viewer) return;
+    els.openViewerButton.disabled = false;
+    if (accepted) setStatus("");
+    else setStatus("Home could not open this item. Try again or open it from Library.", "err");
   }
 
   function openLibrary() {

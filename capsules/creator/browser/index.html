@@ -206,18 +206,6 @@
         </label>
         <p class="hint">Recorded on the listing as your attestation.</p>
       </div>
-
-      <div id="preview-settings" class="field hidden">
-        <label class="check">
-          <input id="preview-enabled" type="checkbox">
-          <span>Free preview clip (video/audio)</span>
-        </label>
-        <div id="preview-controls" class="preview-controls hidden">
-          <input id="preview-duration" type="range" min="5" max="60" step="5" value="15">
-          <p class="hint">Plays the first <strong id="preview-duration-display">15s</strong> unencrypted as a public teaser (max 60s).</p>
-        </div>
-        <p class="hint">Not sent — free preview clips aren't supported yet.</p>
-      </div>
     </section>
 
     <section class="card">
@@ -265,7 +253,8 @@
         <p id="mint-id-text" class="mint-id"></p>
         <p id="listing-uri-text" class="hint listing-uri hidden" hidden></p>
         <div class="success-actions">
-          <button id="copy-listing-link-button" class="btn btn-primary hidden" type="button" disabled>Copy link</button>
+          <button id="open-viewer-button" class="btn btn-primary hidden" type="button" disabled>Play</button>
+          <button id="copy-listing-link-button" class="btn hidden" type="button" disabled>Copy link</button>
           <button id="open-marketplace-button" class="btn hidden" type="button" disabled>View in Marketplace</button>
           <button id="open-library-button" class="btn" type="button">Open in Library</button>
           <button id="reset-button" class="btn btn-secondary" type="button">Protect another file</button>
@@ -286,6 +275,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="creator.js?v=creator-20261211a"></script>
+  <script type="module" src="creator.js?v=creator-20261218a"></script>
 </body>
 </html>

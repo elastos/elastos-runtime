@@ -68,6 +68,7 @@ import {
   uploadPlan,
 } from "./creator.js";
 import * as creator from "./creator.js";
+import { kindFor as readerKindFor } from "../../elacity-reader/browser/render.js";
 
 test("targetUriFor builds a Creator-folder object URI", () => {
   assert.equal(
@@ -331,7 +332,37 @@ test("resolveMime trusts the extension map for types browsers report unreliably"
 });
 
 test("resolveMime falls back to the browser-reported type for unmapped extensions", () => {
-  assert.equal(resolveMime({ name: "clip.mp4", type: "video/mp4" }), "video/mp4");
+  assert.equal(resolveMime({ name: "clip.unknown", type: "video/mp4" }), "video/mp4");
+});
+
+test("Library handoffs and picked files use the media type Runtime will protect", () => {
+  for (const [name, expected] of [["Clip.MP4", "video/mp4"], ["song.mp3", "audio/mpeg"], ["film.mkv", "video/x-matroska"]]) {
+    for (const type of ["", "application/octet-stream", "text/plain"]) {
+      const mime = resolveMime({ name, type });
+      assert.equal(mime, expected, name);
+      assert.equal(classifyProtection(mime), "media", name);
+    }
+  }
+  assert.equal(classifyProtection(resolveMime({ name: "cover.png", type: "video/mp4" })), "object");
+});
+
+test("Creator offers a viewer only for the protected files it can display", () => {
+  for (const invalid of [null, ["video/mp4"], "video/", "audio/unknown"]) {
+    assert.equal(creator.creatorViewerForMime(invalid), "");
+  }
+  assert.equal(creator.creatorViewerForMime("Text/Plain; charset=UTF-8"), "elacity-reader");
+  for (const extension of ["html", "tar", "zip", "tar.gz", "tgz"]) {
+    const name = `sample.${extension}`;
+    assert.equal(fileTypeRefusal(name), "");
+    assert.equal(creator.creatorViewerForMime(resolveMime({ name })), "", name);
+  }
+  for (const extension of RUNTIME_PROTECTABLE_EXTENSIONS) {
+    const mime = resolveMime({ name: `sample.${extension}` });
+    const expected = classifyProtection(mime) === "media"
+      ? "elacity-player"
+      : readerKindFor(mime) ? "elacity-reader" : "";
+    assert.equal(creator.creatorViewerForMime(mime), expected, extension);
+  }
 });
 
 test("resolveMime falls back to octet-stream when nothing else is known", () => {
@@ -386,9 +417,14 @@ test("RUNTIME_PROTECTABLE_EXTENSIONS matches Runtime's mime_for_name table", () 
   assert.ok(start >= 0 && end > start, "mime_for_name's match table is where this test expects it");
   const known = new Set();
   for (const line of source.slice(start, end).split("\n")) {
-    const arm = line.match(/^\s*("[^"]+"(?:\s*\|\s*"[^"]+")*)\s*=>/);
+    const arm = line.match(/^\s*("[^"]+"(?:\s*\|\s*"[^"]+")*)\s*=>\s*"([^"]+)"/);
     if (!arm) continue;
-    for (const [, extension] of arm[1].matchAll(/"([^"]+)"/g)) known.add(extension);
+    for (const [, extension] of arm[1].matchAll(/"([^"]+)"/g)) {
+      known.add(extension);
+      const mime = resolveMime({ name: `source.${extension}` });
+      assert.equal(classifyProtection(mime), classifyProtection(arm[2]), extension);
+      if (classifyProtection(arm[2]) === "media") assert.equal(mime, arm[2], extension);
+    }
   }
   assert.ok(known.has("png") && known.has("mp4"), "the table parsed");
   assert.deepEqual([...RUNTIME_PROTECTABLE_EXTENSIONS].sort(), [...known].sort());
@@ -1606,6 +1642,24 @@ test("the stage list includes public_metadata between publish and assemble", () 
   assert.match(readCreatorSource(), /\["analyze", "transcode", "encrypt", "publish", "public_metadata", "assemble"\]/);
 });
 
+test("only media shows preparation when progress resets or completes", () => {
+  for (const state of ["", "done"]) {
+    for (const source of [undefined, { name: "cover.png" }, { name: "notes.pdf" }, { name: "unsupported.xyz", type: "video/mp4" }]) {
+      assert.equal(creator.progressStageClass("transcode", state, source), "hidden");
+      assert.equal(creator.progressStageClass("encrypt", state, source), state);
+    }
+    for (const source of [{ name: "clip.mp4" }, { name: "song.flac", type: "application/octet-stream" }]) {
+      assert.equal(creator.progressStageClass("transcode", state, source), state);
+    }
+  }
+});
+
+test("Creator offers the cover preview and leaves out unsupported public clip controls", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /id="thumb-preview-img"/);
+  assert.equal(/id="preview-(?:settings|enabled|duration|controls)"|free preview clip/i.test(html), false);
+});
+
 test("Creator reads its scoped Recovery Kit status without using the auth route", () => {
   const source = readFileSync(new URL("./creator.js", import.meta.url), "utf8");
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
@@ -1657,6 +1711,25 @@ test("libraryOpenQueryForObjectUri extracts folder and object URI for valid caps
   assert.equal(libraryOpenQueryForObjectUri("localhost://Documents"), null);
   assert.equal(libraryOpenQueryForObjectUri("localhost://Documents/"), null);
   assert.equal(libraryOpenQueryForObjectUri("https://example.com/file.ddrm"), null);
+});
+
+test("Creator opens the published protected item by mint ID, independent of the source filename", () => {
+  const mint_id = "cf".repeat(32);
+  const security = { status: "runtime_custody_available", mint_id, asset_mime: "video/mp4" };
+  const publish = (content_security, identity) => ({
+    content_security, object: { uri: "localhost://Videos/movie.ddrm", metadata: { protected_content: identity } },
+  });
+  for (const asset_mime of ["video/mp4", "audio/mp4", "application/pdf", "image/jpeg"]) {
+    const target = /^(video|audio)/.test(asset_mime) ? "elacity-player" : "elacity-reader";
+    assert.deepEqual(creator.publishedViewer(publish({ ...security, asset_mime }, { mint_id, asset_mime })),
+      { target, query: { mint_id } });
+  }
+  for (const result of [
+    null, publish({ ...security, mint_id: [mint_id] }), publish({ ...security, mint_id: "bad" }),
+    publish({ ...security, status: "pending" }), publish({ ...security, asset_mime: "" }),
+    publish({ ...security, asset_mime: "application/zip" }),
+    publish(security, { mint_id: "ff".repeat(32) }), publish(security, { mint_id, asset_mime: "application/pdf" }),
+  ]) assert.equal(creator.publishedViewer(result), null);
 });
 
 test("a successful listing offers a Marketplace handoff for its listing URI", () => {
@@ -2210,16 +2283,16 @@ test("awaitHomeOpenTargetAck waits for a Home open-target result", async () => {
   assert.equal(await waiting, true);
 });
 
-test("listingShareLink prefers a published listing_uri and falls back to mint id", () => {
+test("listingShareLink shares a published listing and never substitutes the mint ID", () => {
   assert.equal(
     listingShareLink(
-      { mint_id: "a".repeat(64) },
       { listing_uri: "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76" },
     ),
     "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76",
   );
-  assert.equal(listingShareLink({ mint_id: "a".repeat(64) }, null), `elastos://${"a".repeat(64)}`);
-  assert.equal(listingShareLink(null, null), "");
+  assert.equal(listingShareLink({ content_security: { mint_id: "a".repeat(64) } }), "");
+  assert.equal(listingShareLink({ listing_uri: "elastos://" + "a".repeat(64) }), "");
+  assert.equal(listingShareLink(null), "");
 });
 
 test("protectSubmitDisabled blocks duplicate submission while finality is pending", () => {

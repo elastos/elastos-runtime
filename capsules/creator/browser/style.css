@@ -332,18 +332,6 @@ textarea {
   color: var(--danger);
 }
 
-.preview-controls {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-.preview-controls input[type="range"] {
-  width: 100%;
-  accent-color: var(--accent);
-}
-
 .btn {
   border: 1px solid var(--line);
   border-radius: var(--el-radius-md);
@@ -626,7 +614,7 @@ textarea {
   font-size: 0.86rem;
 }
 
-.success-actions .btn-primary#copy-listing-link-button {
+.success-actions .btn-primary#open-viewer-button {
   flex: 1 1 auto;
   min-width: min(100%, 10rem);
 }
