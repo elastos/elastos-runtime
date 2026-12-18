@@ -1483,17 +1483,17 @@ mod tests {
         let expected = manifest_names
             .intersection(&active_names)
             .copied()
-            // Protected content ships after 0.8.0, so its apps stay out of Home.
             .filter(|name| {
                 crate::protected_content_runtime::protected_content_enabled(data_dir.path())
                     || !crate::protected_content_runtime::is_protected_content_capsule(name)
             })
-            // WalletConnect stays out until an operator pins its config.
-            .filter(|name| *name != WALLET_WALLETCONNECT_CAPSULE_ID)
-            // Services is hidden until sharing moves into People.
-            .filter(|name| *name != SERVICES_CAPSULE_ID)
+            // Ownership/opt-in capsules (WalletConnect, Custody) and hidden
+            // Services stay out unless explicitly enabled/configured.
+            .filter(|name| capsule_is_offered(data_dir.path(), name))
             .collect::<BTreeSet<_>>();
         assert_eq!(catalog_names, expected);
+        assert!(catalog_names.contains("creator"));
+        assert!(!catalog_names.contains(CUSTODY_CAPSULE_ID));
         assert!(active_names.contains(WALLET_WALLETCONNECT_CAPSULE_ID));
         assert!(!catalog_names.contains(WALLET_WALLETCONNECT_CAPSULE_ID));
         assert!(active_names.contains(SERVICES_CAPSULE_ID));

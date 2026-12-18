@@ -2656,6 +2656,7 @@ async fn custody_boot_start_skips_only_a_home_that_never_provisioned_custody() {
 
     owner_only_dir(&inactive_custody_state_root(&data_dir));
     crate::host_trust::seed_for_test(&data_dir, true);
+    std::fs::write(data_dir.join("config.toml"), "protected_content = false\n").unwrap();
     assert_eq!(
         start_custody_provider_at_boot(&registry, Some(&binary), &data_dir)
             .await
@@ -2664,7 +2665,7 @@ async fn custody_boot_start_skips_only_a_home_that_never_provisioned_custody() {
     );
     assert!(!pid_file.exists());
     assert!(!request_log.exists());
-    std::fs::write(data_dir.join("config.toml"), "protected_content = true\n").unwrap();
+    std::fs::remove_file(data_dir.join("config.toml")).unwrap();
     assert_eq!(
         start_custody_provider_at_boot(&registry, Some(&binary), &data_dir)
             .await

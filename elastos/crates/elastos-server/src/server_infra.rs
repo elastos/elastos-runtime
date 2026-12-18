@@ -4298,32 +4298,48 @@ mod tests {
     #[tokio::test]
     async fn provider_host_keeps_custody_unregistered_when_protected_content_is_off() {
         let custody_binary = required_provider_host_test_binary(PROVIDER_HOST_TEST_CUSTODY_BIN_ENV);
-        for config in [None, Some("protected_content = false\n")] {
-            let temp = TempDir::new().unwrap();
-            let data_dir = provisioned_provider_host_data_dir(&temp);
-            let config_path = data_dir.join("config.toml");
-            match config {
-                Some(config) => fs::write(&config_path, config).unwrap(),
-                None => fs::remove_file(&config_path).unwrap(),
-            }
-            let plan = crate::provider_host::ProviderHostPlan::resolve(
-                data_dir,
-                custody_binary.to_str().unwrap(),
-                &[],
-                Some("127.0.0.1:0"),
-            )
-            .unwrap();
-            let host = crate::provider_host::compose(&plan).await.unwrap();
-            let status = host
-                .registry()
-                .invoke_provider(custody_status_invocation())
-                .await;
-            host.shutdown().await.unwrap();
-            assert!(matches!(
-                status,
-                Err(provider::ProviderError::NoProvider(target)) if target == "custody"
-            ));
-        }
+        let temp = TempDir::new().unwrap();
+        let data_dir = provisioned_provider_host_data_dir(&temp);
+        let config_path = data_dir.join("config.toml");
+
+        fs::write(&config_path, "protected_content = false\n").unwrap();
+        let plan = crate::provider_host::ProviderHostPlan::resolve(
+            data_dir.clone(),
+            custody_binary.to_str().unwrap(),
+            &[],
+            Some("127.0.0.1:0"),
+        )
+        .unwrap();
+        let host = crate::provider_host::compose(&plan).await.unwrap();
+        let status = host
+            .registry()
+            .invoke_provider(custody_status_invocation())
+            .await;
+        host.shutdown().await.unwrap();
+        assert!(matches!(
+            status,
+            Err(provider::ProviderError::NoProvider(target)) if target == "custody"
+        ));
+
+        // Removing config.toml defaults protected_content on, registering a provisioned custody node.
+        fs::remove_file(&config_path).unwrap();
+        let plan = crate::provider_host::ProviderHostPlan::resolve(
+            data_dir,
+            custody_binary.to_str().unwrap(),
+            &[],
+            Some("127.0.0.1:0"),
+        )
+        .unwrap();
+        let host = crate::provider_host::compose(&plan).await.unwrap();
+        let status = host
+            .registry()
+            .invoke_provider(custody_status_invocation())
+            .await;
+        host.shutdown().await.unwrap();
+        assert!(
+            status.is_ok(),
+            "expected custody status ok when config.toml absent: {status:?}"
+        );
     }
 
     #[cfg(unix)]

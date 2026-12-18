@@ -884,11 +884,12 @@ pub(crate) mod tests {
         (dir, data_dir)
     }
 
-    /// A Home as it is by default: no config, so nothing is offered.
+    /// A Home with protected content explicitly disabled, so nothing is offered.
     pub(crate) fn closed_data_dir() -> (tempfile::TempDir, PathBuf) {
         let dir = safe_ancestor_tempdir();
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
+        std::fs::write(data_dir.join("config.toml"), "protected_content = false\n").unwrap();
         (dir, data_dir)
     }
 
@@ -1381,6 +1382,17 @@ pub(crate) mod tests {
             "public_metadata"
         );
 
+        // Absent config.toml defaults protected_content on (offering sharing),
+        // while phase_allowed still fails closed until passkey consent exists.
+        let (_fresh_dir, fresh_data_dir) = {
+            let dir = safe_ancestor_tempdir();
+            let data_dir = dir.path().join("data");
+            owner_only_dir(&data_dir);
+            (dir, data_dir)
+        };
+        assert!(public_metadata_offered(&fresh_data_dir));
+        assert!(phase_allowed(&fresh_data_dir).is_err());
+
         let (_dir, data_dir) = closed_data_dir();
         assert!(!public_metadata_offered(&data_dir));
         assert_eq!(
@@ -1437,6 +1449,17 @@ pub(crate) mod tests {
     /// snapshot does.
     #[test]
     fn public_offering_reads_both_flags_from_one_config_snapshot() {
+        // Absent config.toml defaults protected_content on (offering sharing),
+        // while phase_allowed still fails closed until passkey consent exists.
+        let (_fresh_dir, fresh_data_dir) = {
+            let dir = safe_ancestor_tempdir();
+            let data_dir = dir.path().join("data");
+            owner_only_dir(&data_dir);
+            (dir, data_dir)
+        };
+        assert!(public_metadata_offered(&fresh_data_dir));
+        assert!(phase_allowed(&fresh_data_dir).is_err());
+
         let (_dir, data_dir) = closed_data_dir();
         let key = crate::custody_surface::PUBLIC_METADATA_CONFIG_KEY;
         set_config_flags(&data_dir, &[("protected_content", true), (key, false)]);
