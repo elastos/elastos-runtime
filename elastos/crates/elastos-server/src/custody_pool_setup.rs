@@ -2454,6 +2454,28 @@ fn read_local_node_or_warn(data_dir: &Path) -> Option<LocalNode> {
     })
 }
 
+/// Returns this Home's local custody node public key when `pool` is this
+/// Home's own installed pool and its local custody root holds the matching
+/// node keys.
+pub(crate) fn own_pool_node_public_key(
+    data_dir: &Path,
+    pool: &elastos_protected_content_contracts::PoolDidV1,
+) -> Option<elastos_protected_content_contracts::NodePublicKey> {
+    let pool_key = Fingerprint::of(pool.issuer().as_bytes()).full;
+    let own = signing_key_fingerprint(data_dir).ok().flatten()?;
+    if own.full != pool_key {
+        return None;
+    }
+    let local = read_local_node(data_dir).ok().flatten()?;
+    if !matches!(local_node_keyed(data_dir, &local), Keyed::Yes) {
+        return None;
+    }
+    elastos_protected_content_contracts::NodePublicKey::new(
+        *local.descriptor.node_public_key.as_bytes(),
+    )
+    .ok()
+}
+
 fn own_home(data_dir: &Path, local: Option<&LocalNode>) -> OwnHome {
     OwnHome {
         did: elastos_identity::load_existing_did(data_dir)
@@ -5847,5 +5869,44 @@ pub(crate) mod tests {
         assert!(validated_live_ticket(&wrong_did, &other_did).is_none());
 
         alice.node.shutdown().await;
+    }
+
+    #[test]
+    fn own_pool_node_public_key_matches_only_this_homes_pool_with_keys() {
+        let dir = safe_ancestor_tempdir();
+        let data_dir = data_dir(&dir);
+        let own_fp = create_signing_key(&data_dir).unwrap();
+        let own_public =
+            policy_authority_public_key(&policy_authority_key_path(&data_dir)).unwrap();
+        let own_pool = elastos_protected_content_contracts::PoolDidV1::from_issuer(
+            elastos_protected_content_contracts::CustodyEpochIssuerKeyV1::new(own_public).unwrap(),
+        );
+        let other_public = ed25519_dalek::SigningKey::from_bytes(&[0x22; 32])
+            .verifying_key()
+            .to_bytes();
+        let other_pool = elastos_protected_content_contracts::PoolDidV1::from_issuer(
+            elastos_protected_content_contracts::CustodyEpochIssuerKeyV1::new(other_public)
+                .unwrap(),
+        );
+
+        // No local node yet -> None even for own pool.
+        assert!(own_pool_node_public_key(&data_dir, &own_pool).is_none());
+
+        write_included_node(&data_dir, "Self", "Berlin");
+        let resolved = own_pool_node_public_key(&data_dir, &own_pool)
+            .expect("own pool with local custody keys resolves local node key");
+        let expected = read_local_node(&data_dir)
+            .unwrap()
+            .unwrap()
+            .descriptor
+            .node_public_key;
+        assert_eq!(resolved.as_bytes(), expected.as_bytes());
+        assert_eq!(
+            own_fp.full,
+            Fingerprint::of(own_pool.issuer().as_bytes()).full
+        );
+
+        // Unrelated pool never resolves to this Home's local node key.
+        assert!(own_pool_node_public_key(&data_dir, &other_pool).is_none());
     }
 }

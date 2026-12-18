@@ -2542,3 +2542,54 @@ async fn background_sweep_periodically_cleans_expired_open_without_incoming_rpc(
     }
     sweep_handle.abort();
 }
+
+#[test]
+fn server_pool_policy_falls_back_to_own_pool_node_key_when_not_in_served_pools() {
+    let dir = safe_ancestor_tempdir();
+    let data_dir = dir.path().join("data");
+    owner_only_dir(&data_dir);
+    crate::host_trust::write_host_trust(
+        &data_dir,
+        crate::host_trust::HostTrustModeV1::WciOperated,
+        Some(1 << 40),
+    )
+    .unwrap();
+    crate::host_trust::seed_for_test(&data_dir, true);
+
+    crate::custody_pool_setup::create_signing_key(&data_dir).unwrap();
+    crate::custody_pool_setup::tests::write_included_node(&data_dir, "Berlin", "Germany");
+
+    let own_public = crate::protected_content_config::policy_authority_public_key(
+        &crate::custody_pool_setup::policy_authority_key_path(&data_dir),
+    )
+    .unwrap();
+    let own_pool = PoolDidV1::from_issuer(
+        elastos_protected_content_contracts::CustodyEpochIssuerKeyV1::new(own_public).unwrap(),
+    );
+    let other_public = ed25519_dalek::SigningKey::from_bytes(&[0x33; 32])
+        .verifying_key()
+        .to_bytes();
+    let other_pool = PoolDidV1::from_issuer(
+        elastos_protected_content_contracts::CustodyEpochIssuerKeyV1::new(other_public).unwrap(),
+    );
+
+    let policy = ServerPoolPolicy {
+        data_dir: data_dir.clone(),
+        endpoint_did: OWN_ENDPOINT.to_string(),
+        runtime_issuer: runtime_issuer(OWN_ISSUER_SEED),
+        decrypt_ready: Arc::new(AtomicBool::new(true)),
+    };
+    assert!(
+        !crate::protected_content_runtime::protected_content_root(&data_dir)
+            .join("custody-served-pools.json")
+            .exists(),
+        "precondition: pool owner has no custody-served-pools entry"
+    );
+    let resolved = policy
+        .own_node_key(&own_pool)
+        .expect("pool owner with local included node resolves its own node key");
+    let local_pub =
+        crate::custody_pool_setup::own_pool_node_public_key(&data_dir, &own_pool).unwrap();
+    assert_eq!(resolved, local_pub);
+    assert!(policy.own_node_key(&other_pool).is_none());
+}
