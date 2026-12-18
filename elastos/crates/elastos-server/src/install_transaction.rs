@@ -936,6 +936,16 @@ impl InstallTransaction {
         Ok(self.read_journal()?.and_then(|journal| journal.restart))
     }
 
+    pub(crate) fn pre_activation_restart_request_id(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.read_journal()?.and_then(|journal| {
+            (journal.phase == Phase::Prepared)
+                .then_some(journal.restart)
+                .flatten()
+                .filter(|restart| restart.phase == RestartPhase::CandidatePending)
+                .map(|restart| restart.plan.request_id)
+        }))
+    }
+
     /// Controller loss before restart planning can leave an unchanged CLI staging journal.
     /// Recover only pre-activation state in its schema-bound namespace.
     pub(crate) fn recover_before_restart(&self) -> anyhow::Result<bool> {
