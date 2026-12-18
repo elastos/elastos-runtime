@@ -49,7 +49,7 @@ export async function writeDraft(token, { id, revision }, draft, fetcher = fetch
   return result.revision;
 }
 
-export function createDrafts({ token, capture, restore, refresh }) {
+export function createDrafts({ token, capture, restore, refresh, onSave = null }) {
   const save = document.querySelector("#save-draft-button");
   const browse = document.querySelector("#drafts-button");
   const dialog = document.querySelector("#drafts-dialog");
@@ -171,11 +171,15 @@ export function createDrafts({ token, capture, restore, refresh }) {
     const draft = await capture(record.id);
     const revision = await writeDraft(token(), record, draft);
     active = { id: record.id, revision, draft };
+    onSave?.(active);
     status("Draft saved. Open Drafts to continue later.");
   }));
 
   return {
     get busy() { return busy; },
+    snapshot() {
+      return active ? { id: active.id, revision: active.revision, uri: active.draft.source.uri } : null;
+    },
     update({ blocked, ready, listed }) {
       browse.disabled = blocked || busy;
       save.disabled = blocked || busy || !ready || listed;
@@ -192,8 +196,13 @@ export function createDrafts({ token, capture, restore, refresh }) {
         throw new Error("The saved draft changed. Open Drafts to review it before publishing.");
       }
     },
-    async published(uri) {
-      if (active?.draft.source.uri !== uri) return;
+    async published(uri, expected = undefined) {
+      if (!active || active.draft.source.uri !== uri) return;
+      if (expected !== undefined) {
+        if (!expected || active.id !== expected.id || active.revision !== expected.revision) {
+          return;
+        }
+      }
       const completed = active;
       active = null;
       try {

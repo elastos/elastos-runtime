@@ -2707,3 +2707,14 @@ test("extractVideoPosterFile extracts a JPEG cover, revokes URLs, and handles er
     true,
   );
 });
+
+test("shouldStartNewAttemptAfterEdit starts a fresh attempt when terms or preview are edited after a failure", () => {
+  assert.equal(creator.shouldStartNewAttemptAfterEdit({ hasSelectedFile: false, editedAfterFailure: false }), false);
+  assert.equal(creator.shouldStartNewAttemptAfterEdit({ hasSelectedFile: true, editedAfterFailure: false }), true);
+  assert.equal(creator.shouldStartNewAttemptAfterEdit({ hasSelectedFile: false, editedAfterFailure: true }), true);
+  assert.equal(creator.shouldStartNewAttemptAfterEdit(), false);
+
+  const source = readFileSync(new URL("./creator.js", import.meta.url), "utf8");
+  assert.match(source, /if \(!restoringPreview\) invalidateRetryAfterEdit\(\)/);
+  assert.match(source, /await drafts\.published\(targetUri, submittedDraft\)/);
+});
