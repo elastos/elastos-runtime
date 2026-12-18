@@ -199,12 +199,14 @@ try {
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   const origin = `http://127.0.0.1:${server.address().port}`;
   browser = await chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const desktop = { width: 1280, height: 900 };
+  const context = await browser.newContext({ viewport: desktop });
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
-  const open = async (document, query = "") => {
+  const open = async (document, { query = "", viewport } = {}) => {
     fixture.stored = { schema, revision: 1, document: structuredClone(document) };
     await page?.close();
     page = await context.newPage();
+    if (viewport) await page.setViewportSize(viewport);
     page.on("pageerror", error => pageErrors.push(`${stage}: ${error}`));
     await page.goto(`${origin}/${query}`);
     return page.frameLocator("#gui").frameLocator("iframe");
@@ -332,10 +334,13 @@ try {
     assert.equal(await clipboard(), expected, `${label}: the clipboard holds the exact text`);
   }
 
-  stage = "saved conversation";
-  let frame = await open(savedRoom);
-  for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
-    await page.setViewportSize(viewport);
+  // A resize closes the attachment menu. Load each room at its final size
+  // so a late iframe resize cannot dismiss the menu between the two clicks.
+  let frame;
+  for (const viewport of [{ width: 390, height: 844 }, desktop]) {
+    stage = `attachment menu at ${viewport.width}px`;
+    frame = await open(savedRoom, { viewport });
+    await frame.locator(".agent-msg").nth(3).waitFor({ state: "attached" });
     await frame.locator("#agent-attach-btn").click();
     const choose = frame.getByRole("button", { name: "Choose files on this device…" });
     if (process.env.PRODUCT_FAULT_PICTURES) {
@@ -358,9 +363,8 @@ try {
     await page.keyboard.press("Escape");
     await frame.locator("[data-agent-attach-menu]").waitFor({ state: "hidden" });
   }
-  await page.setViewportSize({ width: 1280, height: 900 });
+  stage = "saved conversation";
   let rows = frame.locator(".agent-msg");
-  await rows.nth(3).waitFor({ state: "attached" });
   const sent = rows.nth(0), received = rows.nth(1);
   assert.equal(await sent.getAttribute("data-role"), "user");
   assert.equal(await received.getAttribute("data-role"), "agent");
@@ -416,7 +420,7 @@ try {
   assert.deepEqual(written, [streamed.join(""), streamed.join("")], "Home wrote only what was confirmed");
 
   stage = "Home page from before the update";
-  frame = await open(savedRoom, "?home=before-update");
+  frame = await open(savedRoom, { query: "?home=before-update" });
   rows = frame.locator(".agent-msg");
   await rows.nth(3).waitFor({ state: "attached" });
   const stale = rows.nth(1);
