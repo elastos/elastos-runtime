@@ -18,27 +18,32 @@ export const ACCESS_SETTLED_TTL_MS = 5 * 60 * 1000;
 export const ACCESS_RETRY_BACKOFF_MS = [15 * 1000, 60 * 1000, 5 * 60 * 1000];
 
 /**
- * Listing refusals that are final for a card: no Home this one can reach
- * serves the item's document (`no_holder`), or the chain names no such item
- * on this market (`unbound`, `asset_mismatch`). Asking again soon gives the
- * same answer.
+ * Listing refusals that are permanently final for a card: the chain names no
+ * such item on this market (`unbound`, `asset_mismatch`). No-holder
+ * (`no_holder`) is also settled as unavailable on screen, but recovers on the
+ * normal TTL cadence so an item reappears once a custody/content node returns.
  */
-const FINAL_LISTING_CODES = new Set(["no_holder", "unbound", "asset_mismatch"]);
+const PERMANENT_LISTING_CODES = new Set(["unbound", "asset_mismatch"]);
+const TRANSIENT_UNAVAILABLE_CODES = new Set(["no_holder"]);
 
 /**
  * The one reading of a card's listing read, from what the page got back:
  * the parsed `listing`; a `legacy` folder, which is no market item; or a
  * refusal's `code`. `{kind: "listing", listing}`, `{kind: "unavailable"}`
- * for a final answer, or `{kind: "retry"}` for anything asking again may
- * change. Not final yet (`pending_finality`) belongs to the finality watch
- * and is answered before this.
+ * for a final answer (`{kind: "unavailable", recoverable: true}` when a
+ * missing holder may return), or `{kind: "retry"}` for anything asking again
+ * may change. Not final yet (`pending_finality`) belongs to the finality
+ * watch and is answered before this.
  */
 export function listingReadOutcome({ listing = null, legacy = false, code = "" } = {}) {
   if (listing) {
     return { kind: "listing", listing };
   }
-  if (legacy || FINAL_LISTING_CODES.has(code)) {
+  if (legacy || PERMANENT_LISTING_CODES.has(code)) {
     return { kind: "unavailable" };
+  }
+  if (TRANSIENT_UNAVAILABLE_CODES.has(code)) {
+    return { kind: "unavailable", recoverable: true };
   }
   return { kind: "retry" };
 }
@@ -192,10 +197,42 @@ export function createAccessWatch({
     return entry && valid(entry) ? entry.listing : null;
   }
 
+  function scheduleTtlReread(key, entry) {
+    retryTimers.set(key, setTimer(() => {
+      retryTimers.delete(key);
+      if (entries.get(key) !== entry) {
+        return;
+      }
+      // The firing timer is the due signal; the wall clock may read a hair early.
+      entry.at = Math.min(entry.at, now() - ACCESS_SETTLED_TTL_MS);
+      if (shown.has(key) && needsRead(key)) {
+        queue.push(key);
+        pump();
+      }
+    }, ACCESS_SETTLED_TTL_MS));
+  }
+
   // A state with no listing behind it: a failure, a final refusal, or not
   // final yet.
-  function settle(key, state, failures = 0, dueAt = null) {
-    entries.set(key, { state, listing: null, at: now(), chain: undefined, subject: null, failures, dueAt });
+  function settle(key, state, failures = 0, dueAt = null, recoverable = false) {
+    if (retryTimers.has(key)) {
+      clearTimer(retryTimers.get(key));
+      retryTimers.delete(key);
+    }
+    const entry = {
+      state,
+      listing: null,
+      at: now(),
+      chain: undefined,
+      subject: null,
+      failures,
+      dueAt,
+      recoverable: Boolean(recoverable),
+    };
+    entries.set(key, entry);
+    if (state === "unavailable" && entry.recoverable) {
+      scheduleTtlReread(key, entry);
+    }
   }
 
   // An answer the page already has -- a sheet's read, a finality re-check --
@@ -229,18 +266,7 @@ export function createAccessWatch({
     // once per answer. It runs only for this answer, still shown, and still
     // due, so the visibility, pause and account rules stand.
     if (listing.noReachableHolder === true) {
-      retryTimers.set(key, setTimer(() => {
-        retryTimers.delete(key);
-        if (entries.get(key) !== entry) {
-          return;
-        }
-        // The firing timer is the due signal; the wall clock may read a hair early.
-        entry.at = Math.min(entry.at, now() - ACCESS_SETTLED_TTL_MS);
-        if (shown.has(key) && needsRead(key)) {
-          queue.push(key);
-          pump();
-        }
-      }, ACCESS_SETTLED_TTL_MS));
+      scheduleTtlReread(key, entry);
     }
     onChange(key);
   }
@@ -260,7 +286,7 @@ export function createAccessWatch({
       return true;
     }
     if (entry.state === "unavailable") {
-      return false;
+      return Boolean(entry.recoverable) && now() - entry.at >= ACCESS_SETTLED_TTL_MS;
     }
     return now() - entry.at >= ACCESS_SETTLED_TTL_MS;
   }
@@ -331,7 +357,7 @@ export function createAccessWatch({
       return;
     }
     if (result && (result.kind === "pending" || result.kind === "unavailable")) {
-      settle(key, result.kind);
+      settle(key, result.kind, 0, null, Boolean(result.recoverable));
       onChange(key);
       return;
     }

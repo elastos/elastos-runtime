@@ -223,15 +223,29 @@ test("transient to settled: the failed read is retried and the card settles", as
   assert.equal(p.label(OLD), "Pool not connected");
 });
 
-test("a listing no reachable Home serves settles as Unavailable at once and is not read again", async () => {
+test("permanent market refusals (unbound) settle as Unavailable at once and are not read again", async () => {
   const clk = clock();
-  const p = page({ clk, catalog: [OLD], server: () => ({ error: { code: "no_holder" } }) });
+  const p = page({ clk, catalog: [OLD], server: () => ({ error: { code: "unbound" } }) });
   p.render();
   await clk.advance(100);
   assert.equal(p.label(OLD), "Unavailable");
   await clk.advance(60 * 60_000);
   assert.equal(p.label(OLD), "Unavailable");
   assert.equal(p.reads.filter(([key]) => key === OLD).length, 1);
+});
+
+test("no_holder settles as Unavailable at once and recovers on TTL recheck when a holder returns", async () => {
+  const clk = clock();
+  const p = page({
+    clk,
+    catalog: [OLD],
+    server: (key, n) => (n < 3 ? { error: { code: "no_holder" } } : { listing: elsewhereListing(key) }),
+  });
+  p.render();
+  await clk.advance(100);
+  assert.equal(p.label(OLD), "Unavailable");
+  await clk.advance(10 * 60_000);
+  assert.equal(p.label(OLD), "Pool not connected");
 });
 
 test("a read that keeps failing settles as Unavailable once its retries are spent, never View", async () => {

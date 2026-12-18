@@ -186,9 +186,14 @@ test("an automatic retry shows progress and returns to Try again on failure", as
 test("one function reads every listing answer: final refusals are unavailable, anything else is retried", () => {
   const read = listing();
   assert.deepEqual(listingReadOutcome({ listing: read }), { kind: "listing", listing: read });
-  for (const code of ["no_holder", "unbound", "asset_mismatch"]) {
+  for (const code of ["unbound", "asset_mismatch"]) {
     assert.deepEqual(listingReadOutcome({ code }), { kind: "unavailable" }, code);
   }
+  assert.deepEqual(
+    listingReadOutcome({ code: "no_holder" }),
+    { kind: "unavailable", recoverable: true },
+    "no_holder is unavailable until the TTL reread checks again",
+  );
   assert.deepEqual(listingReadOutcome({ legacy: true }), { kind: "unavailable" }, "a legacy folder is no market item");
   for (const code of ["unavailable", "malformed", "", undefined]) {
     assert.deepEqual(listingReadOutcome({ code }), { kind: "retry" }, String(code));
@@ -213,6 +218,62 @@ test("a typed unavailable is final: never read again, after its TTL or back in s
   await flush();
   assert.equal(count, 1);
   assert.equal(watch.state("a"), "unavailable");
+});
+
+test("no_holder settles as unavailable for now, then recovers automatically within 10 simulated minutes", async () => {
+  let nowMs = 0;
+  let calls = 0;
+  const answers = [
+    listingReadOutcome({ code: "no_holder" }),
+    listingReadOutcome({ code: "no_holder" }),
+    listingReadOutcome({ listing: listing() }),
+  ];
+  const { watch, timers, changed } = watchWith(async () => {
+    const answer = answers[Math.min(calls, answers.length - 1)];
+    calls += 1;
+    return answer;
+  }, { now: () => nowMs, slots: createReadSlots(8) });
+
+  watch.show(["0xabc|0x1"]);
+  await flush();
+  assert.equal(calls, 1);
+  assert.equal(watch.state("0xabc|0x1"), "unavailable");
+  assert.deepEqual(timers.delays(), [ACCESS_SETTLED_TTL_MS]);
+
+  // First 5-minute reread still sees no_holder and stays unavailable, scheduling a second reread.
+  nowMs += ACCESS_SETTLED_TTL_MS;
+  await timers.runAll();
+  assert.equal(calls, 2);
+  assert.equal(watch.state("0xabc|0x1"), "unavailable");
+  assert.deepEqual(timers.delays(), [ACCESS_SETTLED_TTL_MS]);
+
+  // At 10 simulated minutes a custody/content node is back; item recovers without manual refresh.
+  nowMs += ACCESS_SETTLED_TTL_MS;
+  await timers.runAll();
+  assert.equal(calls, 3);
+  assert.equal(watch.state("0xabc|0x1"), "available");
+  assert.deepEqual(timers.delays(), []);
+  assert.equal(changed.filter((key) => key === "0xabc|0x1").length, 3);
+});
+
+test("permanent refusals (unbound, asset_mismatch) stay final and never re-poll over 10 simulated minutes", async () => {
+  for (const code of ["unbound", "asset_mismatch"]) {
+    let nowMs = 0;
+    let calls = 0;
+    const { watch, timers } = watchWith(async () => {
+      calls += 1;
+      return listingReadOutcome({ code });
+    }, { now: () => nowMs, slots: createReadSlots(8) });
+    watch.show(["k"]);
+    await flush();
+    assert.equal(watch.state("k"), "unavailable", code);
+    assert.deepEqual(timers.delays(), [], code);
+    nowMs += 2 * ACCESS_SETTLED_TTL_MS;
+    await timers.runAll();
+    watch.show(["k"]);
+    await flush();
+    assert.equal(calls, 1, code);
+  }
 });
 
 test("an answer is cached: showing the card again reads nothing", async () => {
