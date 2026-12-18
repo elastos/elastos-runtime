@@ -668,6 +668,9 @@ export function createPlayerController({
   // J3-F8 (STAB-39): a seek into a range the browser no longer holds. The
   // segment it lands in, read again on a reopened session; `null` otherwise.
   let seekTo = null;
+  // Until the replacement segment lands, a drag back into the old buffer
+  // can look continuous even though the next read would leave a gap.
+  let refillingSeek = false;
   // The SourceBuffers, one per rendition, while a v2 session plays.
   let renditionBuffers = [];
   // Whether the read loop is running (a seek after it ended restarts it).
@@ -1238,7 +1241,7 @@ export function createPlayerController({
       }
       if (range.hasGap) refillAt = Math.min(refillAt, range.end);
     }
-    if (refillAt === Infinity && seekTo === null) return;
+    if (refillAt === Infinity && seekTo === null && !refillingSeek) return;
     // During a pending reopen, even a return to buffered media replaces
     // the old request. Only the latest position can choose its first read.
     seekTo = segmentFor(refillAt === Infinity ? time : refillAt);
@@ -1263,6 +1266,10 @@ export function createPlayerController({
       closed = false;
       closedAtEnd = false;
       await reopenOnce();
+    } else {
+      // A second drag can reuse an idle session without another open
+      // response to clear its loading message.
+      hideOverlay(playbackStatus());
     }
     // A drag can move the target again while the wallet is open.
     const target = seekTo;
@@ -1314,6 +1321,7 @@ export function createPlayerController({
       let segmentIndex = start;
       while (segmentIndex < longest) {
         if (seekTo !== null) {
+          refillingSeek = true;
           segmentIndex = await reopenAtSeek();
           continue;
         }
@@ -1321,6 +1329,9 @@ export function createPlayerController({
           if (seekTo !== null) continue;
           return;
         }
+        // A new seek can arrive while the final append awaits updateend.
+        if (seekTo !== null) continue;
+        refillingSeek = false;
         // Seeking the same media element preserves its own play/pause
         // state. Only a fresh launch needs a playback request.
         if (autoplay) {
@@ -1331,6 +1342,7 @@ export function createPlayerController({
       }
       if (mediaSource) mediaSource.endOfStream?.();
     } finally {
+      refillingSeek = false;
       reading = false;
     }
   }

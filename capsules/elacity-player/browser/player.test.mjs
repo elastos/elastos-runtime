@@ -1982,7 +1982,7 @@ async function evictedVideo(count = 4, close = {}) {
     video.currentTime = time;
     video.listeners.seeking[0]();
   }
-  return { world, video, buffer, seek };
+  return { world, video, buffer, seek, replies, open };
 }
 
 test("a seek into an earlier buffered island refills the next gap", async () => {
@@ -1994,6 +1994,24 @@ test("a seek into an earlier buffered island refills the next gap", async () => 
     assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [3, 4, 5, 6, 7]);
     assert.equal(video.currentTime, 15);
     assert.equal(opensOf(world).length, 2);
+  } finally {
+    world.controller.dispose();
+  }
+});
+
+test("a drag while the new session waits for the playhead clears Loading", async () => {
+  const { world, buffer, seek } = await evictedVideo(8);
+  buffer.buffered = { length: 2, start: i => i ? 50 : 0, end: i => i ? 80 : 40 };
+  try {
+    seek(5, []);
+    await turns();
+    assert.equal(opensOf(world).length, 2);
+    assert.equal(readsOf(world).length, 9);
+    seek(35, [3, 4, 5, 6, 7]);
+    await turns();
+    assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [3, 4, 5, 6, 7]);
+    assert.equal(opensOf(world).length, 2);
+    assert.equal(world.elements.get("player-overlay").hidden, true);
   } finally {
     world.controller.dispose();
   }
@@ -2011,6 +2029,81 @@ test("a second drag into a buffered range supersedes a pending seek", async () =
     await turns();
     assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [1, 2, 3, 4, 5, 6, 7]);
     assert.equal(opensOf(world).length, 2);
+  } finally {
+    gate.resolve();
+    world.controller.dispose();
+  }
+});
+
+test("a second drag during the first seek read still fills the gap after the retained range", async () => {
+  const gate = Promise.withResolvers();
+  const { world, video, buffer, seek, replies, open } = await evictedVideo(8);
+  const latest = "d".repeat(64);
+  // The first seek has reopened, but its first read has not yet made
+  // the gap visible. Only the first 20 seconds are buffered.
+  buffer.buffered = { length: 1, start: () => 0, end: () => 20 };
+  replies.push(
+    { ...partReplyFor("v6", RENEWED), wait: gate.promise },
+    { payload: { status: "ok", data: {} } },
+    open(latest),
+    ...Array.from({ length: 8 }, () => partReplyFor("fresh", latest)),
+  );
+  try {
+    seek(70, []);
+    await turns();
+    assert.deepEqual(readsOf(world).slice(9), [[6, RENEWED]]);
+    seek(10, []);
+    gate.resolve();
+    await turns();
+    const refilled = readsOf(world).filter(([, handle]) => handle === latest).map(([index]) => index);
+    assert.deepEqual(refilled.filter(i => i >= 2 && i < 6), [2, 3, 4, 5]);
+    assert.equal(video.currentTime, 10);
+    assert.equal(world.elements.get("player-overlay").hidden, true);
+  } finally {
+    gate.resolve();
+    world.controller.dispose();
+  }
+});
+
+test("a seek during the final append takes precedence over ending the stream", async () => {
+  const gate = Promise.withResolvers();
+  const renditions = [{ ...VIDEO_V2, segment_count: 4 }];
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions }) } },
+      partReply("vinit"), partReply("v0"), partReply("v1"), partReply("v2"),
+      { ...partReply("v3"), wait: gate.promise },
+      { payload: { status: "ok", data: {} } },
+      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
+      ...[0, 1, 2, 3].map(i => partReplyFor("v" + i, RENEWED)),
+    ],
+  });
+  const video = world.elements.get("player-video");
+  video.duration = 40;
+  video.currentTime = 25;
+  const playing = world.controller.startPlayback();
+  try {
+    await turns();
+    const [source] = world.sources();
+    const [buffer] = source.sourceBuffers;
+    buffer.buffered = { length: 1, start: () => 20, end: () => 30 };
+    // Hold the last updateend while the person seeks into evicted media.
+    const append = buffer.appendBuffer;
+    let finishAppend;
+    buffer.appendBuffer = bytes => {
+      buffer.appendBuffer = append;
+      finishAppend = () => append(bytes);
+    };
+    gate.resolve();
+    await turns();
+    video.currentTime = 5;
+    video.listeners.seeking[0]();
+    finishAppend();
+    await within(playing);
+    await turns();
+    assert.deepEqual(readsOf(world).slice(5), [0, 1, 2, 3].map(i => [i, RENEWED]));
+    assert.equal(source.ended, 1);
+    assert.equal(world.elements.get("player-overlay").hidden, true);
   } finally {
     gate.resolve();
     world.controller.dispose();
