@@ -33,7 +33,7 @@ pub fn run_config(cmd: crate::ConfigCommand) -> anyhow::Result<()> {
 }
 
 fn updated_config(contents: &str, key: &str, value: &str) -> anyhow::Result<String> {
-    if key == "developer_mode" || key == "protected_content" {
+    if matches!(key, "developer_mode" | "protected_content" | "custody_ui") {
         value
             .parse::<bool>()
             .with_context(|| format!("{key} requires true or false"))?;
@@ -113,6 +113,22 @@ mod tests {
         }
         for invalid in ["1", "yes", "True", ""] {
             assert!(super::updated_config("", "developer_mode", invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn protected_content_and_custody_ui_require_explicit_booleans_and_preserve_settings() {
+        for key in ["protected_content", "custody_ui"] {
+            for enabled in [true, false] {
+                let updated =
+                    super::updated_config("dev_mode = true\n", key, &enabled.to_string()).unwrap();
+                let table: toml::Table = updated.parse().unwrap();
+                assert_eq!(table[key].as_bool(), Some(enabled));
+                assert_eq!(table["dev_mode"].as_bool(), Some(true));
+            }
+            for invalid in ["1", "yes", "True", ""] {
+                assert!(super::updated_config("", key, invalid).is_err());
+            }
         }
     }
 

@@ -16644,6 +16644,11 @@ async fn test_library_provider_runtime_custody_publish_gates_on_content_type() {
 #[tokio::test]
 async fn test_library_provider_refuses_protected_publish_until_protected_content_is_enabled() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "protected_content = false\n",
+    )
+    .unwrap();
     let app = gateway_router(library_test_state_without_content(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);

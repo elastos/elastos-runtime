@@ -572,77 +572,94 @@ async fn custody_routes_hidden_when_protected_content_off() {
 }
 
 #[tokio::test]
-async fn protected_content_absent_or_false_refuses_its_http_routes() {
-    for absent in [true, false] {
-        let fixture = custody_fixture();
-        if absent {
-            std::fs::remove_file(fixture.data_dir.join("config.toml")).unwrap();
-        } else {
-            std::fs::write(
-                fixture.data_dir.join("config.toml"),
-                "protected_content = false\n",
-            )
-            .unwrap();
-        }
-        for (method, uri, body) in [
-            ("GET", "/api/creator/channels", None),
-            ("GET", "/api/apps/creator/public-ipfs", None),
-            ("GET", "/api/apps/marketplace/channels", None),
-            ("GET", "/api/apps/marketplace/pay-tokens", None),
-            ("GET", "/api/apps/marketplace/items", None),
-            (
-                "POST",
-                "/api/apps/marketplace/channel-access",
-                Some(json!({ "channels": [] })),
-            ),
-            (
-                "POST",
-                "/api/apps/marketplace/listing",
-                Some(json!({ "start": "not-a-start" })),
-            ),
-            (
-                "POST",
-                "/api/provider/object/list_runtime_custody",
-                Some(json!({})),
-            ),
-            (
-                "POST",
-                "/api/provider/object/publish_progress",
-                Some(json!({})),
-            ),
-            (
-                "POST",
-                "/api/provider/object/unfinished_protections",
-                Some(json!({})),
-            ),
-            (
-                "POST",
-                "/api/provider/object/discard_protection",
-                Some(json!({})),
-            ),
-            (
-                "POST",
-                "/api/provider/object/import_runtime_custody",
-                Some(json!({})),
-            ),
-            ("POST", "/api/provider/object/buy", Some(json!({}))),
-            ("POST", "/api/provider/object/buy_offer", Some(json!({}))),
-            (
-                "POST",
-                "/api/provider/object/download_owned_copy",
-                Some(json!({})),
-            ),
-            ("POST", "/api/provider/object/open_viewer", Some(json!({}))),
-            ("POST", "/api/provider/object/read_viewer", Some(json!({}))),
-            ("POST", "/api/provider/object/close_viewer", Some(json!({}))),
-            ("GET", "/api/apps/custody/summary", None),
-        ] {
-            let (status, answer) =
-                custody_call(&fixture.app, &fixture.token, method, uri, body).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}: {answer}");
-            assert_eq!(answer["code"], "protected_content_off", "{method} {uri}");
-        }
+async fn protected_content_false_refuses_its_http_routes_while_absent_defaults_on() {
+    let fixture = custody_fixture();
+    std::fs::write(
+        fixture.data_dir.join("config.toml"),
+        "protected_content = false\n",
+    )
+    .unwrap();
+    for (method, uri, body) in [
+        ("GET", "/api/creator/channels", None),
+        ("GET", "/api/apps/creator/public-ipfs", None),
+        ("GET", "/api/apps/marketplace/channels", None),
+        ("GET", "/api/apps/marketplace/pay-tokens", None),
+        ("GET", "/api/apps/marketplace/items", None),
+        (
+            "POST",
+            "/api/apps/marketplace/channel-access",
+            Some(json!({ "channels": [] })),
+        ),
+        (
+            "POST",
+            "/api/apps/marketplace/listing",
+            Some(json!({ "start": "not-a-start" })),
+        ),
+        (
+            "POST",
+            "/api/provider/object/list_runtime_custody",
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            "/api/provider/object/publish_progress",
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            "/api/provider/object/unfinished_protections",
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            "/api/provider/object/discard_protection",
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            "/api/provider/object/import_runtime_custody",
+            Some(json!({})),
+        ),
+        ("POST", "/api/provider/object/buy", Some(json!({}))),
+        ("POST", "/api/provider/object/buy_offer", Some(json!({}))),
+        (
+            "POST",
+            "/api/provider/object/download_owned_copy",
+            Some(json!({})),
+        ),
+        ("POST", "/api/provider/object/open_viewer", Some(json!({}))),
+        ("POST", "/api/provider/object/read_viewer", Some(json!({}))),
+        ("POST", "/api/provider/object/close_viewer", Some(json!({}))),
+        ("GET", "/api/apps/custody/summary", None),
+    ] {
+        let (status, answer) = custody_call(&fixture.app, &fixture.token, method, uri, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}: {answer}");
+        assert_eq!(answer["code"], "protected_content_off", "{method} {uri}");
     }
+
+    // Absent config.toml defaults protected_content on; its routes are
+    // available without an explicit flag. (Everyday Home Custody catalog
+    // hiding is covered in buyer_gateway_policy_tests.)
+    std::fs::remove_file(fixture.data_dir.join("config.toml")).unwrap();
+    let creator_token = app_token_for_authority(&fixture.data_dir, "creator", &fixture.admin);
+    let (status, answer) = custody_call(
+        &fixture.app,
+        &creator_token,
+        "GET",
+        "/api/apps/creator/public-ipfs",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, answer) = custody_call(
+        &fixture.app,
+        &fixture.token,
+        "GET",
+        "/api/apps/custody/summary",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
 }
 
 async fn install_pool(fixture: &CustodyFixture, slots: &Value) -> (StatusCode, Value) {

@@ -12424,6 +12424,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn protected_content_off_refuses_custody_targets_on_carrier() {
         let data_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            data_dir.path().join("config.toml"),
+            "protected_content = false\n",
+        )
+        .unwrap();
         let registry = Arc::new(ProviderRegistry::new());
         let source = authenticated_test_source_endpoint();
         let invoke = |target: &str| {
