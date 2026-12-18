@@ -1,3 +1,6 @@
+import { createClipControls } from "./preview.js";
+import { createDrafts, DraftSourceError, draftFileName, draftToken } from "./drafts.js";
+
 // Creator — uploads a file through the Library transport, protects it, and
 // lists copies at a price, in one flow.
 //
@@ -2136,6 +2139,8 @@ function bootCreatorApp() {
   // Settles once the host has said which tokens a price may be in, which is
   // what a recorded price is read back in.
   let channelsReady = Promise.resolve();
+  let drafts;
+  const clip = createClipControls(document, refreshSubmitEnabled);
   // The public metadata consent gate; set by boot once there is a token.
   let publicIpfs = null;
 
@@ -2147,6 +2152,12 @@ function bootCreatorApp() {
       return;
     }
     els.shell.classList.remove("hidden");
+    drafts = createDrafts({
+      token: () => homeToken,
+      capture: captureDraft,
+      restore: restoreDraft,
+      refresh: refreshSubmitEnabled,
+    });
     bindEvents();
     syncMethodUI();
     seedDefaultRoyaltyRows();
@@ -2302,6 +2313,7 @@ function bootCreatorApp() {
 
   function handleCreatorShellNavigate(event) {
     if (event.origin !== "null" || event.source !== window.parent) return;
+    if (drafts.busy || finalityPending) return;
     const data = event.data;
     if (data?.type !== "elastos.creator.navigate/v1") return;
     const keys = data && typeof data === "object" ? Object.keys(data).sort() : [];
@@ -2365,6 +2377,7 @@ function bootCreatorApp() {
     libraryHandoffRevision = String(entry.revision || "").trim();
     prepareEnterTerms({ uri: entry.uri, name: entry.name, revision: entry.revision });
     libraryHandoffActive = true;
+    refreshSubmitEnabled();
     setStatus("Opened from Library. Enter listing terms, then choose Protect and list.");
   }
 
@@ -2526,7 +2539,17 @@ function bootCreatorApp() {
 
   // Show which file a continued mint is about, in the same place a picked
   // file shows.
+
+  function previewSelection() {
+    return clip.seconds();
+  }
+  function restorePreviewSelection(seconds, localFile = selectedFile) {
+    const source = selectedFile || resumeTarget;
+    clip.restore(source && !fileTypeRefusal(source.name) ? resolveMime(source) : "", localFile, seconds);
+  }
+
   function showResumeTarget(entry, meta) {
+    drafts.detach();
     if (feeReplacement?.uri !== entry.uri) showFeeReplacement();
     selectedFile = null;
     libraryHandoffActive = false;
@@ -2537,6 +2560,7 @@ function bootCreatorApp() {
     };
     lastTargetUri = entry.uri;
     listed = false;
+    restorePreviewSelection(0);
     clearFailureDetails();
     const mime = resolveMime(resumeTarget);
     els.dropTitle.textContent = entry.name;
@@ -2655,6 +2679,7 @@ function bootCreatorApp() {
     // A currency change alone can invalidate an already-typed amount (e.g.
     // more fractional digits than USDC's 6 decimals allow), so re-check.
     els.currency.addEventListener("change", refreshSubmitEnabled);
+    els.poolSelect.addEventListener("change", refreshSubmitEnabled);
     els.channel.addEventListener("change", () => {
       els.channelManual.classList.toggle(
         "hidden",
@@ -2745,9 +2770,11 @@ function bootCreatorApp() {
 
   function onFile(file) {
     if (!file || submitting) return;
+    drafts.detach();
     showFeeReplacement();
     selectedFile = file;
     resumeTarget = null;
+    restorePreviewSelection(0);
     libraryHandoffRevision = "";
     libraryHandoffActive = false;
     lastTargetUri = "";
@@ -2785,6 +2812,8 @@ function bootCreatorApp() {
       licensing: { ai_training: els.aiLicensing.checked },
       legal_attestation: { owns_distribution_rights: els.legalAttest.checked },
     };
+    const seconds = previewSelection();
+    if (seconds) listing.preview_seconds = seconds;
     if (customThumbnail) {
       listing.thumbnail = {
         mime: customThumbnail.type,
@@ -2841,10 +2870,123 @@ function bootCreatorApp() {
     return btoa(binary);
   }
 
+  async function verifyDraftSource(source) {
+    if (!creatorHandoffUriWithinBounds(source.uri) || fileTypeRefusal(source.name)) {
+      throw new Error("Open a supported file from your Library.");
+    }
+    let result;
+    try {
+      result = await providerApi("stat", { uri: source.uri });
+    } catch {
+      throw new DraftSourceError("Creator could not check the Library file. Try again or choose another file.");
+    }
+    if (!source.revision || result.object?.revision !== source.revision) {
+      throw new DraftSourceError("The draft file changed. Choose a new file before publishing.");
+    }
+  }
+
+  // A partial form is useful even before a channel or price is valid. Only
+  // Protect and list collects and validates mint terms.
+  async function captureDraft(id) {
+    await channelsReady;
+    const preview_seconds = previewSelection();
+    if (clip.warning()) throw new Error(clip.warning());
+    if (customThumbnail && customThumbnail.size > 2 * 1024 * 1024) {
+      throw new Error("Choose a cover of 2 MB or less to save this draft.");
+    }
+    if (selectedFile) {
+      const file = selectedFile;
+      const { roots } = await providerApi("roots", {});
+      const home = roots.find((root) => root.id === "home");
+      if (!home) throw new Error("Could not find your Library folder.");
+      // The regular publish target may already contain an earlier file of
+      // this name. Each new draft gets its own Library object instead.
+      const uri = targetUriFor(home.uri, draftFileName(file.name, id));
+      const { object } = await uploadObject({ uri, file, mime: resolveMime(file) });
+      if (!object?.revision) throw new Error("Check the uploaded copy in Library before saving this draft.");
+      // Metadata may have arrived while the file was uploading.
+      const warning = clip.warning();
+      applyLibraryHandoff({ uri, name: file.name, revision: object.revision });
+      restorePreviewSelection(preview_seconds, file);
+      if (warning) throw new Error(warning);
+    }
+    if (!libraryHandoffActive || !resumeTarget) throw new Error("Choose a file to save a draft.");
+    await verifyDraftSource(resumeTarget);
+    if (clip.warning()) throw new Error(clip.warning());
+    return {
+      source: { uri: resumeTarget.uri, name: resumeTarget.name, revision: libraryHandoffRevision },
+      preview_seconds,
+      fields: {
+        title: els.title.value, description: els.desc.value, category: els.category.value,
+        access_method: accessMethod, copies: els.copiesInput.value, price: els.priceInput.value,
+        token: draftToken(selectedPayToken()), channel: els.channel.value,
+        manual: els.channel.value === MANUAL_CHANNEL_VALUE ? els.channelManualInput.value : "",
+        pool: selectedPoolDid(), reseller_cut: els.resellerCut.value,
+        adult: String(els.adultFlag.checked), ai_training: String(els.aiLicensing.checked),
+      },
+      royalties: collectRoyaltyRows().filter((row) => !row.protocol)
+        .map(({ address, royalty }) => ({ address, royalty })),
+      thumbnail: customThumbnail && { mime: customThumbnail.type, bytes_base64: await fileToBase64(customThumbnail) },
+    };
+  }
+
+  async function restoreDraft({ source, fields, royalties, thumbnail, preview_seconds }, { detailsOnly = false } = {}) {
+    if (!detailsOnly) await verifyDraftSource(source);
+    await channelsReady;
+    let unavailable = false;
+    try {
+      await loadChannels();
+    } catch {
+      unavailable = true;
+      poolsReady = false;
+      offerChannelRecheck();
+    }
+    const cover = thumbnail && new File([Uint8Array.from(atob(thumbnail.bytes_base64), (ch) => ch.charCodeAt(0))],
+      "cover", { type: thumbnail.mime });
+    resetForAnotherFile();
+    if (!detailsOnly) applyLibraryHandoff(source);
+    els.title.value = fields.title;
+    els.desc.value = fields.description;
+    els.category.value = fields.category;
+    els.copiesInput.value = fields.copies;
+    els.priceInput.value = fields.price;
+    els.resellerCut.value = fields.reseller_cut;
+    els.adultFlag.checked = fields.adult === "true";
+    els.aiLicensing.checked = fields.ai_training === "true";
+    // Consent to distribute is a fresh decision at publish time.
+    els.legalAttest.checked = false;
+    els.royaltyRows.replaceChildren();
+    for (const { address, royalty } of royalties) addRoyaltyRow(address, royalty);
+    addRoyaltyRow("Elacity", DEFAULT_PROTOCOL_ROYALTY_PERCENT, true);
+    if (cover) setCustomThumbnail(cover);
+    els.channel.value = fields.channel;
+    els.channelManualInput.value = fields.manual;
+    els.channelManual.classList.toggle("hidden", els.channel.value !== MANUAL_CHANNEL_VALUE);
+    if (fields.token) {
+      els.currency.value = offeredPayTokens.find((token) => draftToken(token) === fields.token)?.symbol || "";
+    }
+    // Two tokens can share a symbol. Never bind a saved price to a different
+    // address or number of decimals when the select resolves that symbol.
+    const tokenChanged = fields.token && draftToken(selectedPayToken()) !== fields.token;
+    if (tokenChanged) els.currency.value = "";
+    if (fields.pool) els.poolSelect.value = fields.pool;
+    accessMethod = fields.access_method;
+    syncMethodUI();
+    setStatus("");
+    if (!detailsOnly) restorePreviewSelection(preview_seconds);
+    if (unavailable) return "Channel list unavailable. Choose Check again under Channel before publishing.";
+    if ((fields.channel && !els.channel.value) || (tokenChanged && isPaidMethod())
+        || (fields.pool && !selectedPoolDid())) {
+      return "Some saved options are unavailable. Check the channel, currency and hosting pool.";
+    }
+    return "";
+  }
+
   // -- Cover thumbnail ------------------------------------------------------
 
   function setCustomThumbnail(file) {
     if (!file || !file.type.startsWith("image/")) return;
+    clearCustomThumbnail();
     customThumbnail = file;
     els.thumbPreviewImg.src = URL.createObjectURL(file);
     els.thumbPreviewWrap.classList.remove("hidden");
@@ -2852,6 +2994,8 @@ function bootCreatorApp() {
   }
 
   function clearCustomThumbnail() {
+    if (els.thumbPreviewImg.src) URL.revokeObjectURL(els.thumbPreviewImg.src);
+    els.thumbPreviewImg.removeAttribute("src");
     customThumbnail = null;
     els.thumbInput.value = "";
     els.thumbPreviewWrap.classList.add("hidden");
@@ -2865,6 +3009,10 @@ function bootCreatorApp() {
   }
 
   function syncMethodUI() {
+    if (!isPaidMethod() && !selectedPayToken() && offeredPayTokens.length) {
+      els.currency.value = offeredPayTokens[0].symbol;
+      els.priceInput.value = "";
+    }
     els.methodGrid.querySelectorAll(".method").forEach((card) => {
       const selected = card.dataset.method === accessMethod;
       card.classList.toggle("sel", selected);
@@ -3139,7 +3287,8 @@ function bootCreatorApp() {
       option.textContent = token.symbol;
       els.currency.append(option);
     }
-    els.currency.value = (retainedToken || offeredPayTokens[0]).symbol;
+    els.currency.value = !previousToken && els.priceInput.value && isPaidMethod()
+      ? "" : (retainedToken || offeredPayTokens[0]).symbol;
     refreshSubmitEnabled();
   }
 
@@ -3258,16 +3407,25 @@ function bootCreatorApp() {
 
   function refreshSubmitEnabled() {
     const source = selectedFile || resumeTarget;
+    const blocked = submitting || finalityPending;
+    drafts.update({
+      blocked,
+      ready: Boolean(selectedFile || (libraryHandoffActive && resumeTarget)) && !fileTypeRefusal(source.name),
+      listed,
+    });
+    document.querySelector("#draft-note").hidden = !selectedFile || listed;
+    document.querySelector("#creator-form").inert = drafts.busy || blocked;
+    els.drop.inert = drafts.busy;
     els.submitButton.disabled = protectSubmitDisabled({
-      submitting,
+      submitting: submitting || drafts.busy,
       finalityPending,
       listed,
       sourceReady: Boolean(source),
       fileRefusal: source ? Boolean(fileTypeRefusal(source.name)) : false,
-      termsValid: Boolean(validCopiesAndPrice()),
+      termsValid: !clip.warning() && Boolean(validCopiesAndPrice()),
       resellerValid: validResellerCut(),
       royaltiesValid: !isPaidMethod() || royaltySplitValidation(collectRoyaltyRows()).ok,
-      poolReady: poolsReady && offeredPools.length > 0,
+      poolReady: poolsReady && Boolean(selectedPoolDid()),
     });
   }
 
@@ -3339,6 +3497,8 @@ function bootCreatorApp() {
   async function protectAndList() {
     const source = selectedFile || resumeTarget;
     if (
+      drafts.busy ||
+      clip.warning() ||
       finalityPending ||
       submitting ||
       !source ||
@@ -3365,6 +3525,7 @@ function bootCreatorApp() {
 
     let targetUri = "";
     try {
+      await drafts.checkCurrent();
       terms.listing = await collectListing();
       // "Analyze source" covers everything up to and including the upload:
       // this client did inspect the file (resolveMime/classifyProtection)
@@ -3387,7 +3548,11 @@ function bootCreatorApp() {
             ? `Uploading ${selectedFile.name}...`
             : `Uploading ${selectedFile.name} in parts...`,
         );
-        await uploadObject({ uri: targetUri, file: selectedFile, mime });
+        const upload = await uploadObject({ uri: targetUri, file: selectedFile, mime });
+        if (terms.listing.preview_seconds) {
+          terms.sourceRevision = upload?.object?.revision;
+          if (!terms.sourceRevision) throw new Error("Check the uploaded file in Library before sharing a preview.");
+        }
       } else {
         // A continued mint: its file is already in the Library.
         targetUri = resumeTarget.uri;
@@ -3465,6 +3630,7 @@ function bootCreatorApp() {
       lastPublishedObjectUri = String(published?.object?.uri || "").trim();
       resumeTarget = null;
       showSuccess(published, terms);
+      await drafts.published(targetUri);
     } finally {
       if (progressPoll !== null) {
         window.clearInterval(progressPoll);
@@ -3549,14 +3715,14 @@ function bootCreatorApp() {
   async function publishWithRevisionRetry(targetUri, terms) {
     const stat = await providerApi("stat", { uri: targetUri });
     const boundRevision = revisionForPublish(
-      libraryHandoffActive,
-      libraryHandoffRevision,
+      Boolean(terms.sourceRevision) || libraryHandoffActive,
+      terms.sourceRevision || libraryHandoffRevision,
       stat.object?.revision,
     );
     try {
       return await publishOnce(targetUri, boundRevision, terms);
     } catch (error) {
-      if (libraryHandoffActive || !/revision/i.test(String(error?.message || ""))) {
+      if (terms.sourceRevision || libraryHandoffActive || !/revision/i.test(String(error?.message || ""))) {
         throw error;
       }
       const freshStat = await providerApi("stat", { uri: targetUri });
@@ -3664,6 +3830,7 @@ function bootCreatorApp() {
     const redundancy = published?.content_security?.custody_redundancy;
     showFeeReplacement();
     listed = true;
+    clip.restore("", null, 0);
     finalityPending = false;
     refreshRecoveryBundleNudge();
     lastViewer = publishedViewer(published);
@@ -4010,9 +4177,11 @@ function bootCreatorApp() {
 
   function resetForAnotherFile() {
     if (submitting || finalityPending) return;
+    drafts.detach();
     showFeeReplacement();
     selectedFile = null;
     resumeTarget = null;
+    restorePreviewSelection(0);
     retryLast = null;
     libraryHandoffRevision = "";
     libraryHandoffActive = false;

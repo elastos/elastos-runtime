@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { clipSeconds, clipWarning } from "./preview.js";
 
 import {
   buildPublishBody,
@@ -1654,10 +1655,24 @@ test("only media shows preparation when progress resets or completes", () => {
   }
 });
 
-test("Creator offers the cover preview and leaves out unsupported public clip controls", () => {
+test("a public clip requires a separate opt-in from the listing cover", () => {
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   assert.match(html, /id="thumb-preview-img"/);
-  assert.equal(/id="preview-(?:settings|enabled|duration|controls)"|free preview clip/i.test(html), false);
+  assert.match(html, /id="preview-panel" hidden/);
+  assert.match(html, /id="preview-enabled" type="checkbox"/);
+  assert.doesNotMatch(html, /id="preview-enabled"[^>]*checked/);
+  assert.match(html, /id="preview-duration" type="range" min="5" max="60" step="5"/);
+  assert.match(html, /Anyone can play and keep the opening clip/);
+});
+
+test("preview choices exclude a complete file and reject stale lengths", () => {
+  for (const n of [0, -5, 2, 7, 5.5, 65, NaN, "5s"]) assert.equal(clipSeconds(n), 0);
+  for (const n of [5, 15, 60]) assert.equal(clipSeconds(String(n)), n);
+  assert.equal(clipWarning(0, 2), "");
+  assert.equal(clipWarning(5, 5.1), "");
+  assert.equal(clipWarning(5, NaN), "");
+  assert.match(clipWarning(5, 5), /too short/);
+  assert.match(clipWarning(15, 8), /shorter/);
 });
 
 test("Creator reads its scoped Recovery Kit status without using the auth route", () => {

@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
   <title>Creator · ElastOS</title>
   <script src="./elastos-theme.js"></script>
   <link rel="stylesheet" href="./elastos-ui.css">
-  <link rel="stylesheet" href="style.css?v=creator-20261218b">
+  <link rel="stylesheet" href="style.css?v=creator-20261218d">
 </head>
 <body>
   <section id="locked-shell" class="locked-shell hidden">
@@ -22,6 +22,12 @@
     <header class="creator-header">
       <h1>Creator</h1>
       <p class="subtitle">Protect a file and list it for sale in one flow.</p>
+      <div class="draft-toolbar gated-hide">
+        <button id="save-draft-button" class="btn" type="button" disabled>Save draft</button>
+        <button id="drafts-button" class="btn btn-secondary" type="button" aria-haspopup="dialog">Drafts</button>
+      </div>
+      <p id="draft-note" class="hint gated-hide" hidden>Saving a draft copies this file to your Library. It stays private.</p>
+      <p id="draft-status" class="status" role="status"></p>
     </header>
 
     <section id="recovery-bundle-nudge" class="card recovery-bundle-nudge hidden" aria-live="polite">
@@ -76,6 +82,20 @@
           <button id="thumb-remove" class="btn" type="button">Remove</button>
         </div>
         <p class="hint">Published with the listing as its cover image.</p>
+      </div>
+
+      <div id="preview-panel" hidden>
+        <label class="check">
+          <input id="preview-enabled" type="checkbox" aria-controls="preview-options" aria-describedby="preview-public">
+          Share a public preview
+        </label>
+        <p class="hint" id="preview-public">Anyone can play and keep the opening clip, even before you approve the mint.</p>
+        <div id="preview-options" hidden>
+          <label for="preview-duration">Clip length <output id="preview-length" for="preview-duration">15 seconds</output></label>
+          <input id="preview-duration" type="range" min="5" max="60" step="5" value="15" aria-describedby="preview-note">
+          <div id="preview-player"></div>
+          <p class="hint" id="preview-note" role="status"></p>
+        </div>
       </div>
 
       <div class="field">
@@ -267,6 +287,13 @@
     </section>
   </main>
 
+  <dialog id="drafts-dialog" class="unfinished-dialog" aria-labelledby="draft-title">
+    <h2 id="draft-title" class="unfinished-heading">Drafts</h2>
+    <p id="draft-dialog-status" class="status" role="status"></p>
+    <ul id="draft-list" class="unfinished-list"></ul>
+    <button id="drafts-close" class="btn" type="button">Close</button>
+  </dialog>
+
   <dialog id="unfinished-dialog" class="unfinished-dialog" aria-labelledby="unfinished-title">
     <p id="unfinished-title" class="eyebrow">Unfinished protections</p>
     <div id="unfinished-body"></div>
@@ -275,6 +302,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="creator.js?v=creator-20261218c"></script>
+  <script type="module" src="creator.js?v=creator-20261218d"></script>
 </body>
 </html>
