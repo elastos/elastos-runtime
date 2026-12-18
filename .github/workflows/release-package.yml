@@ -1,5 +1,5 @@
 # Key-free release inputs: native Mac and Linux pairs (install N, update N+1
-# that reuses N's support) and the optional Linux seed package, all from
+# that reuses N's support) and the Linux seed package, all from
 # one exact source. Signing and seed import are operator steps; see
 # docs/VERSIONING.md.
 name: Release package
@@ -36,7 +36,11 @@ on:
         type: string
         default: ''
       seed_package:
-        description: Also build the Linux seed package (only to upgrade the seed Runtime)
+        description: Build the seed and its receipt for release preparation
+        type: boolean
+        default: true
+      build_only:
+        description: Test builds only (disable seed_package, cannot prepare a release)
         type: boolean
         default: false
 
@@ -95,8 +99,32 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_commit }}
+          path: source
           persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          path: builder
+          persist-credentials: false
+      - name: check release inputs before builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TREE: ${{ steps.admit.outputs.source_tree }}
+          SEED_PACKAGE: ${{ inputs.seed_package }}
+          BUILD_ONLY: ${{ inputs.build_only }}
+        run: |
+          set -euo pipefail
+          head="$RUNNER_TEMP/release-head.json"
+          if [[ "$BUILD_ONLY" != true ]]; then
+            curl -qfsS --max-time 20 --max-filesize 262144 \
+              https://elastos.elacitylabs.com/release-head.json -o "$head"
+          fi
+          python3 -I -S -B builder/scripts/release-platform-input.py preflight \
+            --source source --source-commit "$SOURCE_COMMIT" --source-tree "$SOURCE_TREE" \
+            --install-version "$INSTALL_VERSION" --update-version "$UPDATE_VERSION" \
+            --seed-package "$SEED_PACKAGE" --build-only "$BUILD_ONLY" --head "$head"
       - name: admit the common immutable image selector
+        working-directory: source
         run: |
           set -euo pipefail
           python3 -I -S scripts/browser-image-cid-input.py "$BROWSER_IMAGE_CID" "$BROWSER_IMAGE_SHA256" "$BROWSER_IMAGE_SIZE"
@@ -627,6 +655,7 @@ jobs:
   attest-platform:
     name: attest inert ${{ matrix.platform }} receipts
     needs: [admit, mac, linux]
+    if: ${{ !inputs.build_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:

@@ -743,13 +743,18 @@ def check_contents(root, platform, omissions):
     return manifest, template
 
 
-def source_identity(commit, tree):
+def check_checkout(root, commit, tree):
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[0-9a-f]{40}", tree):
         raise ValueError("source commit and tree must be full Git object names")
-    if run("git", "rev-parse", "HEAD") != commit or run("git", "rev-parse", "HEAD^{tree}") != tree:
+    git = ("git", "-C", str(root.resolve()))
+    if run(*git, "rev-parse", "HEAD") != commit or run(*git, "rev-parse", "HEAD^{tree}") != tree:
         raise ValueError("source identity changed during preparation")
-    if run("git", "status", "--porcelain", "--untracked-files=normal"):
+    if run(*git, "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("source checkout must be clean")
+
+
+def source_identity(commit, tree):
+    check_checkout(SOURCE_ROOT, commit, tree)
     locks = [p for p in run("git", "ls-files").splitlines() if p.endswith("Cargo.lock")]
     return {"commit": commit, "tree": tree, "clean": True,
             "lockfiles": {p: digest(SOURCE_ROOT / p) for p in locks}}
@@ -768,12 +773,12 @@ def relay_identity(origin, pins):
     return {"origin": origin, "spki_sha256": [pin.lower() for pin in pins]}
 
 
-def relay_build_identity(environment):
+def relay_build_identity(environment, root=None):
     origin = environment.get("ELASTOS_RELEASE_RELAY_URL")
     if origin is None:
         return None
     pins = [line.split("#", 1)[0].strip() for line in
-            (SOURCE_ROOT / "carrier-relay-spki-sha256.txt").read_text().splitlines()]
+            ((root or SOURCE_ROOT) / "carrier-relay-spki-sha256.txt").read_text().splitlines()]
     return relay_identity(origin, [pin for pin in pins if pin])
 
 
@@ -1308,13 +1313,13 @@ def installer_source_blob(source):
     return oid, data
 
 
-def changelog_changes(version):
+def changelog_changes(version, root=None):
     """Bounded change bullets from this release's own section.
 
     System shows these words to people before they update, so a release never
     borrows [Unreleased], which records developer detail."""
     sections = {}
-    text = (SOURCE_ROOT / "elastos/CHANGELOG.md").read_text(encoding="utf-8")
+    text = ((root or SOURCE_ROOT) / "elastos/CHANGELOG.md").read_text(encoding="utf-8")
     for section in re.split(r"(?m)^## ", text)[1:]:
         heading, _, body = section.partition("\n")
         name = re.match(r"\[?([^\]\s]+)", heading)
@@ -1430,9 +1435,72 @@ def signing_input(stage, cids_path, stamps_path, channel, output,
     return manifest
 
 
+def preflight(args):
+    """Validate the requested source using the builder's rules before allocating native jobs."""
+    if (args.build_only, args.seed_package) not in {("true", "false"), ("false", "true")}:
+        raise ValueError("Release preparation needs seed_package=true. Only explicit build_only runs omit it.")
+    root = args.source.resolve()
+    check_checkout(root, args.source_commit, args.source_tree)
+    spec = importlib.util.spec_from_file_location("update_hop", SCRIPT_ROOT / "update-hop-compare.py")
+    hop = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hop)
+    install, update = args.install_version, args.update_version
+    for version in (install, update):
+        check_version(version)
+    if hop.cli_version_order(update) <= hop.cli_version_order(install):
+        raise ValueError("The update version must be newer than the install version")
+    relay = os.environ.get("RELEASE_CARRIER_RELAY_URL")
+    relay_build_identity({"ELASTOS_RELEASE_RELAY_URL": relay} if relay else {}, root)
+    if args.build_only == "true":
+        print("Build only. Release preparation is disabled for these artifacts.")
+        return
+
+    previous = root / "scripts/update-hop-previous-release.json"
+    hop.cli_check_oldest_start(root / "components.json", root / "scripts/update-hop-oldest-release.json", previous)
+    pin = hop.cli_previous_pin(previous)
+    head = signer.regular_bytes(args.head, 256 * 1024)
+    if signer.unixfs_metadata_cid(head) != pin["head_cid"]:
+        raise ValueError("Update scripts/update-hop-previous-release.json to the public head and rerun CI")
+    envelope = signer.parse_json(head)
+    payload = envelope.get("payload")
+    if (not isinstance(payload, dict) or envelope.get("signer_did") != pin["signer_did"]
+            or payload.get("latest_release_cid") != pin["release_cid"]
+            or any(payload.get(k) != pin[k] for k in ("version", "release_sha256", "signer_did"))):
+        raise ValueError("Previous release metadata differs from the public head. Regenerate the entire pin.")
+    if hop.cli_version_order(install) <= hop.cli_version_order(pin["version"]):
+        raise ValueError("The install version must be newer than the public release")
+    # Stable N uses a synthetic update for the test journey. Only N ships.
+    for version in ((install, update) if "-" in install else (install,)):
+        if "-" not in version:
+            cargo = (root / "elastos/Cargo.toml").read_text(encoding="utf-8")
+            declared = next((line for line in cargo.splitlines() if line.startswith("version = ")), None)
+            if declared != f'version = "{version}"':
+                raise ValueError(f"elastos/Cargo.toml version is not {version}")
+        changes = changelog_changes(version, root)
+        if not changes:
+            raise ValueError(f"elastos/CHANGELOG.md needs user-facing changes for [{version}]")
+        signer.check_release_changes(changes)
+    if "-" not in install:
+        # Only stable N needs its tag now. A later stable N+1 has its own publication gate.
+        tag = "v" + install
+        ref = signer.github_json(f"/repos/{signer.REPOSITORY}/git/ref/tags/{tag}")
+        target = signer.ref_object(ref, "tags/" + tag)
+        signer.verify_source(dict(repository=signer.REPOSITORY, version=install, channel="stable",
+                                  tag=tag, tag_oid=target["sha"], commit=args.source_commit,
+                                  tree=args.source_tree), signer.github_json)
+    print("Release inputs match the public head. Preparation will verify them again.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    gate = commands.add_parser("preflight", help="check a release pair before native builds")
+    for name in ("source", "head"):
+        gate.add_argument("--" + name, type=Path, required=True)
+    for name in ("source-commit", "source-tree", "install-version", "update-version"):
+        gate.add_argument("--" + name, required=True)
+    for name in ("seed-package", "build-only"):
+        gate.add_argument("--" + name, choices=("true", "false"), required=True)
     browser = commands.add_parser("stage-browser-image", help="admit an operator-built, hash-pinned local image package")
     browser.add_argument("--root", type=Path, required=True)
     browser.add_argument("--platform", choices=PLATFORMS, required=True)
@@ -1481,7 +1549,9 @@ def main():
                              help="admit exactly this one native input instead of all release platforms")
     args = parser.parse_args()
     try:
-        if args.command == "stage-browser-image":
+        if args.command == "preflight":
+            preflight(args)
+        elif args.command == "stage-browser-image":
             stage_browser_image(args)
         elif args.command == "record":
             record(args)

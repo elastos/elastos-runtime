@@ -1186,6 +1186,25 @@ class ReleasePolicyTests(unittest.TestCase):
                     if step.startswith("name: hash native payloads and seal original-input receipts"))
         self.assertRegex(seal, r"\n        env:\n(?:          [^\n]+\n)+        run:")
 
+    def test_release_preflight_gates_all_builds(self):
+        source = (WORKFLOW.parent / "release-package.yml").read_text()
+        release = jobs(source)
+        self.assertIn("default: true", source.split("      seed_package:\n", 1)[1].split("\n\n", 1)[0])
+        self.assertEqual(field(release["attest-platform"], "if"), "${{ !inputs.build_only }}")
+        for name in ("seed", "attest-seed"):
+            self.assertEqual(field(release[name], "if"), "inputs.seed_package")
+        for job, block in release.items():
+            if job == "admit":
+                continue
+            self.assertIn("admit", re.findall(r"[\w-]+", field(block, "needs")), job)
+            self.assertNotRegex(block, r"(?m)^    if:.*(?:always|failure|cancelled)\(")
+        gate, = [step for step in steps("admit", release) if step.startswith("name: check release inputs before builds\n")]
+        self.assertNotIn("if:", gate)
+        self.assertNotIn("continue-on-error:", gate)
+        for value in ("inputs.seed_package", "inputs.build_only", "steps.admit.outputs.source_tree",
+                      "release-platform-input.py preflight", "https://elastos.elacitylabs.com/release-head.json"):
+            self.assertIn(value, gate)
+
     def test_release_builds_are_hermetic_with_fresh_outputs(self):
         source = (WORKFLOW.parent / "release-package.yml").read_text()
         validate_release_builds_are_hermetic(source)
