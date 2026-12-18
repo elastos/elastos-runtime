@@ -85,7 +85,11 @@ test-behaviour:
 test-behaviour-inputs:
     ./scripts/test-behaviour.sh inputs
 
-# Check a clean candidate against current develop before each push.
+# Push the named current task branch to origin. Git runs the full gate once.
+ci-push branch:
+    python3 scripts/ci-push.py {{quote(branch)}}
+
+# Standalone diagnosis without a push. A push always runs its own gate.
 ci-local-prepush:
     scripts/ci-local-prepush.sh
 
