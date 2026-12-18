@@ -67,6 +67,78 @@ pub fn valid_pid(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// True when the current process is running with effective root privileges.
+pub fn running_as_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn uid_set_is_foreign(caller_ruid: u32, caller_euid: u32, target_uids: &[u32]) -> bool {
+    caller_euid != 0
+        && !target_uids.is_empty()
+        && !target_uids.contains(&caller_ruid)
+        && !target_uids.contains(&caller_euid)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_status_uids(status: &str) -> Option<[u32; 4]> {
+    let rest = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    let mut uids = [0_u32; 4];
+    let mut count = 0usize;
+    for token in rest.split_whitespace() {
+        if count == 4 {
+            return None;
+        }
+        uids[count] = token.parse().ok()?;
+        count += 1;
+    }
+    (count == 4).then_some(uids)
+}
+
+/// True when `pid` belongs to a live process whose real/effective/saved UIDs
+/// are all distinct from the caller's real and effective UIDs (and caller is
+/// unprivileged), so `EPERM` from `process_identity(pid)` proves PID reuse
+/// rather than an ambiguous same-UID child exit.
+#[cfg(target_os = "macos")]
+pub fn is_foreign_owned_live_pid(pid: u32) -> bool {
+    if valid_pid(pid).is_err() {
+        return false;
+    }
+    let caller_ruid = rustix::process::getuid().as_raw();
+    let caller_euid = rustix::process::geteuid().as_raw();
+    let (bytes, info, _) = libproc::short_info(pid as libc::pid_t);
+    bytes == libproc::short_info_bytes()
+        && info.pbsi_pid == pid
+        && uid_set_is_foreign(
+            caller_ruid,
+            caller_euid,
+            &[info.pbsi_uid, info.pbsi_ruid, info.pbsi_svuid],
+        )
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_foreign_owned_live_pid(pid: u32) -> bool {
+    if valid_pid(pid).is_err() {
+        return false;
+    }
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    let Some(target_uids) = parse_linux_status_uids(&status) else {
+        return false;
+    };
+    uid_set_is_foreign(
+        rustix::process::getuid().as_raw(),
+        rustix::process::geteuid().as_raw(),
+        &target_uids,
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn is_foreign_owned_live_pid(_pid: u32) -> bool {
+    false
+}
+
 #[cfg(target_os = "linux")]
 pub fn process_identity(pid: u32) -> io::Result<Option<String>> {
     valid_pid(pid)?;
@@ -326,5 +398,47 @@ mod tests {
         assert!(!generation_gone(pid, &birth).unwrap());
         assert!(generation_gone(pid, "another-generation").is_err());
         assert!(process_identity(0).is_err());
+        assert!(!is_foreign_owned_live_pid(pid));
+        assert!(!is_foreign_owned_live_pid(0));
+        #[cfg(target_os = "macos")]
+        if !running_as_root() {
+            assert!(is_foreign_owned_live_pid(1));
+        }
+    }
+
+    #[test]
+    fn uid_set_is_foreign_matches_signal_permission_semantics() {
+        // Root can signal any UID, so nothing is treated as foreign-owned.
+        assert!(!uid_set_is_foreign(1000, 0, &[501, 501, 501]));
+        assert!(!uid_set_is_foreign(0, 0, &[0, 0, 0]));
+        // Empty target set fails closed.
+        assert!(!uid_set_is_foreign(501, 501, &[]));
+        // Any match against real/effective/saved target UIDs is not foreign.
+        assert!(!uid_set_is_foreign(501, 502, &[501, 999, 999]));
+        assert!(!uid_set_is_foreign(501, 502, &[999, 502, 999]));
+        assert!(!uid_set_is_foreign(501, 502, &[999, 999, 501]));
+        assert!(!uid_set_is_foreign(501, 502, &[999, 999, 502]));
+        // Disjoint target UIDs for an unprivileged caller are foreign.
+        assert!(uid_set_is_foreign(501, 501, &[0, 0, 0]));
+        assert!(uid_set_is_foreign(501, 502, &[1000, 1001, 1002]));
+    }
+
+    #[test]
+    fn parse_linux_status_uids_requires_four_numeric_fields() {
+        let valid = "Name:\tsleep\nUmask:\t0022\nUid:\t1000\t1001\t1002\t1003\nGid:\t1000\n";
+        assert_eq!(
+            parse_linux_status_uids(valid),
+            Some([1000, 1001, 1002, 1003])
+        );
+        assert_eq!(parse_linux_status_uids("Name:\tsleep\nGid:\t0\n"), None);
+        assert_eq!(parse_linux_status_uids("Uid:\t1000\t1001\t1002\n"), None);
+        assert_eq!(
+            parse_linux_status_uids("Uid:\t1000\t1001\t1002\t1003\t1004\n"),
+            None
+        );
+        assert_eq!(
+            parse_linux_status_uids("Uid:\t1000\tabc\t1002\t1003\n"),
+            None
+        );
     }
 }

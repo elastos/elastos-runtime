@@ -91,6 +91,10 @@ impl Owner {
             .join("gateway-owned-runtimes")
             .join(&self.generation)
     }
+
+    pub(crate) fn generation(&self) -> &str {
+        &self.generation
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -776,15 +780,25 @@ fn remove_opened_directory(
 }
 
 fn reconciled_generation(record: &Record) -> anyhow::Result<ReconciledGeneration> {
-    if let Some(current) = process_ownership::process_identity(record.pid)
-        .context("inspect managed runtime birth during reconciliation")?
-    {
-        let same = same_process_start(&record.process_start, &current)
-            .ok_or_else(|| anyhow::anyhow!("managed runtime birth record is imprecise"))?;
-        if same {
-            return Ok(ReconciledGeneration::Live);
+    match process_ownership::process_identity(record.pid) {
+        Ok(Some(current)) => {
+            let same = same_process_start(&record.process_start, &current)
+                .ok_or_else(|| anyhow::anyhow!("managed runtime birth record is imprecise"))?;
+            if same {
+                return Ok(ReconciledGeneration::Live);
+            }
+            return Ok(ReconciledGeneration::ReusedPid);
         }
-        return Ok(ReconciledGeneration::ReusedPid);
+        Ok(None) => {}
+        Err(error)
+            if error.raw_os_error() == Some(libc::EPERM)
+                && process_ownership::is_foreign_owned_live_pid(record.pid) =>
+        {
+            return Ok(ReconciledGeneration::ReusedPid);
+        }
+        Err(error) => {
+            return Err(error).context("inspect managed runtime birth during reconciliation");
+        }
     }
     if process_ownership::generation_gone(record.pid, &record.process_start)
         .context("confirm managed runtime generation during reconciliation")?
@@ -796,6 +810,17 @@ fn reconciled_generation(record: &Record) -> anyhow::Result<ReconciledGeneration
 }
 
 pub(crate) fn refuse_unreconciled_groups(data_dir: &Path) -> anyhow::Result<()> {
+    reconcile_groups(data_dir, None)
+}
+
+pub(crate) fn reconcile_other_generations(
+    data_dir: &Path,
+    current_generation: &str,
+) -> anyhow::Result<()> {
+    reconcile_groups(data_dir, Some(current_generation))
+}
+
+fn reconcile_groups(data_dir: &Path, skip_generation: Option<&str>) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let root_path = data_dir.join("gateway-owned-runtimes");
@@ -813,6 +838,9 @@ pub(crate) fn refuse_unreconciled_groups(data_dir: &Path) -> anyhow::Result<()> 
     let mut failures = Vec::new();
     let mut record_count = 0usize;
     for generation_name in generations {
+        if skip_generation.is_some_and(|current| generation_name == std::ffi::OsStr::new(current)) {
+            continue;
+        }
         let generation = match open_directory_at(&root, &generation_name) {
             Ok(generation) => generation,
             Err(error) => {
@@ -1365,6 +1393,35 @@ mod tests {
             coords_path.exists(),
             "unrelated live coordinates were removed"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reconciliation_retires_foreign_owned_reused_pid_record_without_touching_coords() {
+        if elastos_common::process_identity::running_as_root() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let gw_root = temp.path().join("gateway-owned-runtimes");
+        let generation = gw_root.join("earlier-run");
+        std::fs::create_dir_all(&generation).unwrap();
+        std::fs::set_permissions(&gw_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let coords_path = temp.path().join("foreign-reused-coords.json");
+        std::fs::write(&coords_path, b"keep-me").unwrap();
+        let record = write_fixture_record(
+            &generation,
+            &Record {
+                pid: 1,
+                process_start: "macos:1:1".into(),
+                coords_path: coords_path.clone(),
+            },
+        );
+
+        refuse_unreconciled_groups(temp.path()).unwrap();
+        assert!(!record.exists());
+        assert!(!generation.exists());
+        assert_eq!(std::fs::read(&coords_path).unwrap(), b"keep-me");
     }
 
     #[test]

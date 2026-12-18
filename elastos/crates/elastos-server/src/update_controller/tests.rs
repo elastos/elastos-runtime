@@ -5010,6 +5010,9 @@ struct StagingRestartOwner {
 }
 
 impl crate::update::RestartOwner for StagingRestartOwner {
+    fn check_ready_to_stop(&self) -> Result<()> {
+        crate::update::RestartOwner::check_ready_to_stop(&self.controller)
+    }
     fn download_plan(&self, completed: u64, total: Option<u64>) -> Result<()> {
         crate::update::RestartOwner::download_plan(&self.controller, completed, total)
     }
@@ -7552,4 +7555,190 @@ async fn download_progress_startup_removes_only_stale_private_temp_files_under_l
         );
     }
     assert_eq!(fs::read(target).unwrap(), b"keep target");
+}
+
+#[tokio::test]
+async fn pre_stop_reconciliation_aborts_before_stopping_home_when_other_generation_is_live() {
+    let fixture = PrivateFixture::new();
+    let components = serde_json::to_vec(&json!({
+        "schema": "elastos.components/v1",
+        "profiles": {},
+        "capsules": {},
+        "external": {}
+    }))
+    .unwrap();
+    fixture.publish_installed_release_with_components(&components);
+    publish_retained_receipt(&fixture);
+    let binary = b"#!/bin/sh\nprintf 'elastos 0.7.1\\n'\n".as_slice();
+    let descriptor =
+        |bytes: &[u8]| json!({"cid": raw_cid(bytes), "sha256": digest(bytes), "size": bytes.len()});
+    let release = signed(
+        json!({
+            "schema": "elastos.release/v1",
+            "version": "0.7.1",
+            "channel": "stable",
+            "platforms": {
+                (crate::update::detect_release_platform()): {
+                    "binary": descriptor(binary),
+                    "components": descriptor(&components)
+                }
+            }
+        }),
+        "elastos.release.v1",
+    );
+    let head = signed(
+        json!({
+            "schema": "elastos.release.head/v1",
+            "version": "0.7.1",
+            "channel": "stable",
+            "latest_release_cid": raw_cid(&release),
+            "release_sha256": digest(&release)
+        }),
+        "elastos.release.head.v1",
+    );
+    let (_, mut request, _) = choice_fixture();
+    request.head_cid = raw_cid(&head);
+    request.release_cid = raw_cid(&release);
+
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", "exec sleep 60"]);
+    let child = child::OwnedChild::spawn(&mut command).unwrap();
+    let pid = child.pid();
+    let update_generation = "a".repeat(32);
+    write_private(
+        &fixture.data.join("gateway-runtime-coords.json"),
+        &crate::runtime_control::RuntimeCoords {
+            api_url: "http://127.0.0.1:1".into(),
+            attach_secret: "test".into(),
+            pid,
+            runtime_kind: crate::runtime_control::RUNTIME_KIND_GATEWAY.into(),
+            binary_sha256: String::new(),
+            policy_sha256: String::new(),
+            dependency_sha256: String::new(),
+            generation: update_generation.clone(),
+            home_url: String::new(),
+        },
+    )
+    .unwrap();
+    let current_owner = crate::runtime_control::gateway_children::Owner::read(&fixture.data)
+        .expect("gateway owner coords readable");
+    let (current_child, _helper_pid) = crate::runtime_control::gateway_children::test_child(
+        &current_owner,
+        &fixture.data.join("current-child-coords.json"),
+    )
+    .await;
+
+    // Seed one stale dead generation (should be cleaned up) and one live
+    // other-generation child (must block pre-stop check BEFORE stopping Home).
+    let gw_root = fixture.data.join("gateway-owned-runtimes");
+    let stale_dir = gw_root.join("stale-other-gen");
+    let other_live_dir = gw_root.join("live-other-gen");
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::create_dir_all(&other_live_dir).unwrap();
+    fs::set_permissions(&stale_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&other_live_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut dead_cmd = tokio::process::Command::new("/bin/sleep");
+    dead_cmd.arg("60");
+    let mut dead = child::OwnedChild::spawn(&mut dead_cmd).unwrap();
+    let dead_pid = dead.pid();
+    let dead_birth = process_start(dead_pid).unwrap();
+    dead.stop().await.unwrap();
+    let stale_record = stale_dir.join(format!("{dead_pid}.json"));
+    write_private(
+        &stale_record,
+        &json!({
+            "pid": dead_pid,
+            "process_start": dead_birth,
+            "coords_path": fixture.data.join("dead-child-coords.json"),
+        }),
+    )
+    .unwrap();
+
+    let mut other_cmd = tokio::process::Command::new("/bin/sleep");
+    other_cmd.arg("60");
+    let mut other_live = child::OwnedChild::spawn(&mut other_cmd).unwrap();
+    let other_pid = other_live.pid();
+    let other_birth = process_start(other_pid).unwrap();
+    let other_record = other_live_dir.join(format!("{other_pid}.json"));
+    write_private(
+        &other_record,
+        &json!({
+            "pid": other_pid,
+            "process_start": other_birth,
+            "coords_path": fixture.data.join("other-live-coords.json"),
+        }),
+    )
+    .unwrap();
+
+    let mut owner = StagingRestartOwner {
+        controller: Controller {
+            receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+            directory: fixture.directory.clone(),
+            child: Some(child),
+            request: Some(request.clone()),
+            previous_binary_sha256: digest(b"signed fixture Runtime"),
+            previous_version: "0.7.0".into(),
+            generation: update_generation,
+            host_ready: true,
+            carrier: None,
+            carrier_close: None,
+            download_meter: Default::default(),
+            test_readiness: None,
+        },
+        host: Some(
+            crate::host_lock::acquire_host_process_lock(&fixture.data, "home", "fixture").unwrap(),
+        ),
+        stops: 0,
+        starts: 0,
+        fail_candidate: false,
+        candidate_support: PathBuf::from("bin/fixture-provider"),
+    };
+    let items = std::collections::BTreeMap::from([
+        (request.head_cid.clone(), head),
+        (request.release_cid.clone(), release),
+        (raw_cid(binary), binary.to_vec()),
+        (raw_cid(&components), components),
+    ]);
+    let fetch: crate::update::FetchFn = Box::new(move |cid| {
+        let bytes = items.get(&cid).unwrap().clone();
+        Box::pin(async move { Ok(bytes) })
+    });
+
+    let err =
+        crate::update::run_restarting_update(&fixture.data, &fetch, request.head_cid, &mut owner)
+            .await
+            .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("still need reconciliation"),
+        "expected reconciliation refusal, got: {err:#}"
+    );
+    assert_eq!(
+        owner.stops, 0,
+        "Home must not be stopped before reconciliation"
+    );
+    assert_eq!(owner.starts, 0);
+    assert!(
+        !InstallTransaction::has_pending_recovery(&fixture.binary),
+        "pre-activation restart must be aborted cleanly"
+    );
+    assert!(
+        !stale_record.exists(),
+        "stale other-generation record should be retired"
+    );
+    assert!(
+        !stale_dir.exists(),
+        "stale empty generation dir should be removed"
+    );
+    assert!(
+        other_record.exists(),
+        "live other-generation record stays protected"
+    );
+
+    drop(current_child);
+    other_live.stop().await.unwrap();
+    owner.host.take();
+    if let Some(mut c) = owner.controller.child.take() {
+        c.stop().await.unwrap();
+    }
 }
