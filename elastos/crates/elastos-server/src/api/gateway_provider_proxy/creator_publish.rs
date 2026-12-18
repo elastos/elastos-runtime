@@ -1,3 +1,5 @@
+#[path = "creator_publish/preview.rs"]
+mod preview;
 #[path = "creator_publish/quorum_listing.rs"]
 mod quorum_listing;
 pub(crate) use quorum_listing::complete_runtime_custody_quorum_listing;
@@ -1510,19 +1512,11 @@ async fn publish_runtime_custody_creator_metadata(
         .prefix("creator-metadata-")
         .tempdir_in(&parent)?;
 
-    // The excerpt shares the immutable folder CID. The cover keeps its
-    // separate CID for indexers that use the listing image directly.
-    if let Some(terms) = listing.filter(|terms| terms.preview_seconds.is_some()) {
-        anyhow::ensure!(
-            draft.media_dash_identity().is_some(),
-            "a clip requires prepared media"
-        );
-        let clip = terms
-            .preview
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("prepared preview unavailable"))?;
-        std::fs::write(staging.path().join("preview.mp4"), clip.0.as_ref())?;
-    }
+    preview::stage(
+        staging.path(),
+        listing,
+        draft.media_dash_identity().is_some(),
+    )?;
     let image = match listing.and_then(|listing| listing.thumbnail.as_ref()) {
         None => String::new(),
         Some(thumbnail) => {
@@ -2923,32 +2917,8 @@ async fn runtime_custody_publish_creator_tail_from_facts(
         | RuntimeTransactionEffectProgress::Mined => false,
     };
     if runtime_custody_creator_may_issue_approval(reissue) {
-        // Price and royalty equality cannot authorize reusing a different
-        // public excerpt. A requested retry must match the immutable folder
-        // before another pin or Wallet request. Resume uses recorded terms.
-        if reusing_metadata
-            && input.terms_source
-                == crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Requested
-            && mint.draft().media_dash_identity().is_some()
-        {
-            let selected = input
-                .listing
-                .as_ref()
-                .and_then(|listing| listing.preview_seconds);
-            let metadata = crate::content::fetch_verified_local_bytes_via_provider(
-                &registry,
-                creator_state.metadata_cid(),
-                Some("metadata.json"),
-                crate::public_metadata_publisher::PUBLIC_METADATA_CAR_MAX_BYTES,
-            )
-            .await;
-            if !metadata.is_ok_and(|bytes| {
-                crate::protected_content_elacity_metadata::preview_matches(&bytes, selected)
-            }) {
-                return Err(crate::protected_content_runtime::RuntimeCustodyAttemptConflict::media_preparation_failed(
-                    Some(crate::protected_content_runtime::RuntimeMediaPreparationFailure::PreviewChanged),
-                ));
-            }
+        if reusing_metadata && mint.draft().media_dash_identity().is_some() {
+            preview::check_retry(registry.as_ref(), &input, creator_state.metadata_cid()).await?;
         }
         // A5 (binding O2): while sharing is not offered the tail is develop's:
         // no publication, no consent check, and the approval is raised.
