@@ -929,7 +929,7 @@ test("a v2 item needs both mime types supported, or the browser is said not to p
   assert.equal(world.requests.some((r) => r.url.endsWith("read_viewer")), false);
 });
 
-test("v2 reading waits while a rendition is buffered far ahead, and resumes on timeupdate", async () => {
+test("v2 reading waits while both renditions are buffered far ahead, and resumes on timeupdate", async () => {
   const world = harness({
     replies: [
       { payload: { status: "ok", data: openDataV2() } },
@@ -947,9 +947,7 @@ test("v2 reading waits while a rendition is buffered far ahead, and resumes on t
   const original = FakeMediaSource.prototype.addSourceBuffer;
   FakeMediaSource.prototype.addSourceBuffer = function (mime) {
     const buffer = original.call(this, mime);
-    if (mime.startsWith("video/")) {
-      buffer.buffered = { get length() { return buffer.appended.length > 1 ? 1 : 0; }, end: () => videoEnd };
-    }
+    buffer.buffered = { get length() { return buffer.appended.length > 1 ? 1 : 0; }, end: () => videoEnd };
     return buffer;
   };
   try {
@@ -1986,6 +1984,95 @@ async function evictedVideo(count = 4, close = {}) {
   }
   return { world, video, buffer, seek };
 }
+
+test("a seek into an earlier buffered island refills the next gap", async () => {
+  const { world, video, buffer, seek } = await evictedVideo(8);
+  buffer.buffered = { length: 2, start: i => i ? 50 : 0, end: i => i ? 80 : 40 };
+  try {
+    seek(15, [3, 4, 5, 6, 7]);
+    await turns();
+    assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [3, 4, 5, 6, 7]);
+    assert.equal(video.currentTime, 15);
+    assert.equal(opensOf(world).length, 2);
+  } finally {
+    world.controller.dispose();
+  }
+});
+
+test("a second drag into a buffered range supersedes a pending seek", async () => {
+  const gate = Promise.withResolvers();
+  const { world, buffer, seek } = await evictedVideo(8, { wait: gate.promise });
+  buffer.buffered = { length: 2, start: i => i ? 70 : 0, end: i => i ? 80 : 20 };
+  try {
+    seek(55, []);
+    await turns();
+    seek(10, [1, 2, 3, 4, 5, 6, 7]);
+    gate.resolve();
+    await turns();
+    assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(opensOf(world).length, 2);
+  } finally {
+    gate.resolve();
+    world.controller.dispose();
+  }
+});
+
+test("long retained audio cannot block subsequent video segments after a seek", async () => {
+  const renditions = [VIDEO_V2, AUDIO_V2].map((r) => ({ ...r, segment_count: 10 }));
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions }) } },
+      ...Array.from({ length: 22 }, (_, i) => partReply(String(i))),
+      { payload: { status: "ok", data: {} } },
+      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
+      ...[1, 2, 3, 4, 5].flatMap(i => ["v", "a"].map(track => partReplyFor(track + i, RENEWED))),
+    ],
+  });
+  await within(world.controller.startPlayback());
+  const video = world.elements.get("player-video");
+  video.duration = 100;
+  const [picture, audio] = world.sources()[0].sourceBuffers;
+  picture.buffered = {
+    get length() { return picture.appended.length > 11 && picture.appended.length < 16 ? 2 : 1; },
+    start: i => i === 1 || picture.appended.length === 11 ? 60 : 10,
+    end: i => picture.buffered.length === 2 && i === 0 ? (picture.appended.length - 10) * 10 : 100,
+  };
+  audio.buffered = { length: 1, start: () => 0, end: () => 100 };
+  try {
+    video.currentTime = 25;
+    video.listeners.seeking[0]();
+    await turns();
+    assert.deepEqual(picture.appended.slice(11).map(text), ["v1", "v2", "v3", "v4", "v5"]);
+    assert.deepEqual(audio.appended.slice(11).map(text), ["a1", "a2", "a3", "a4", "a5"]);
+    assert.equal(world.controller.getState().retryOffered, false);
+  } finally {
+    world.controller.dispose();
+  }
+});
+
+test("legacy single-buffer playback resumes a paused seek on a fresh session", async () => {
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openData() } },
+      partReply("init"), partReply("first"), partReply("last"),
+      { payload: { status: "ok", data: {} } },
+      { payload: { status: "ok", data: openData({ viewer_session_handle: RENEWED }) } },
+      partReplyFor("first", RENEWED), partReplyFor("last", RENEWED),
+    ],
+  });
+  const video = world.elements.get("player-video");
+  video.duration = 20;
+  await within(world.controller.startPlayback());
+  video.paused = true;
+  const [buffer] = world.sources()[0].sourceBuffers;
+  buffer.buffered = { length: 1, start: () => 10, end: () => 20 };
+  video.currentTime = 5;
+  video.listeners.seeking[0]();
+  await turns();
+  assert.deepEqual(readsOf(world).slice(3), [[0, RENEWED], [1, RENEWED]]);
+  assert.equal(video.paused, true);
+  assert.equal(closesOf(world).length, 1);
+});
 
 test("a backward seek fills the gap before counting the buffered tail toward lookahead", async () => {
   const { world, video, buffer, seek } = await evictedVideo(8);

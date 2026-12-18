@@ -23,12 +23,12 @@ export function readDashItem(mint, handle) {
   // The fixed v2 interleave Runtime serves: both inits, then segment i of
   // each rendition in turn, skipping a rendition that has no segment i.
   const parts = [
-    { segmentIndex: null, bytes: fragment("init-0.m4s") },
-    { segmentIndex: null, bytes: fragment("init-1.m4s") },
+    { track: "video", segmentIndex: null, bytes: fragment("init-0.m4s") },
+    { track: "audio", segmentIndex: null, bytes: fragment("init-1.m4s") },
   ];
   for (let index = 0; index < Math.max(video.length, audio.length); index += 1) {
-    if (index < video.length) parts.push({ segmentIndex: index, bytes: video[index] });
-    if (index < audio.length) parts.push({ segmentIndex: index, bytes: audio[index] });
+    if (index < video.length) parts.push({ track: "video", segmentIndex: index, bytes: video[index] });
+    if (index < audio.length) parts.push({ track: "audio", segmentIndex: index, bytes: audio[index] });
   }
   return {
     open: {

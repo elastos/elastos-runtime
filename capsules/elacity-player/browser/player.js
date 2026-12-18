@@ -665,12 +665,12 @@ export function createPlayerController({
   let lookaheadResolve = null;
   // Plan B T4.5: lets a reopen waiting on the Wallet go when the page does.
   let reopenWake = null;
-  // J3-F8 (STAB-39): a v2 seek into a range the browser no longer holds. The
+  // J3-F8 (STAB-39): a seek into a range the browser no longer holds. The
   // segment it lands in, read again on a reopened session; `null` otherwise.
   let seekTo = null;
-  // The v2 SourceBuffers, one per rendition, while a v2 session plays.
+  // The SourceBuffers, one per rendition, while a v2 session plays.
   let renditionBuffers = [];
-  // Whether the v2 read loop is running (a seek after it ended restarts it).
+  // Whether the read loop is running (a seek after it ended restarts it).
   let reading = false;
 
   /** Lets a read waiting on the playhead go and look at the page again. */
@@ -1166,23 +1166,30 @@ export function createPlayerController({
   }
 
   /** Only continuous media from the playhead can satisfy the lookahead. */
-  function bufferedAhead(sourceBuffer, time) {
+  function bufferedRange(sourceBuffer, time) {
     const ranges = sourceBuffer.buffered;
     for (let i = 0; i < ranges?.length; i += 1) {
       const start = typeof ranges.start === "function" ? ranges.start(i) : 0;
       const end = ranges.end(i);
-      if (start <= time && time < end) return end - time;
+      if (start <= time && time < end) return { end, hasGap: i + 1 < ranges.length };
     }
-    return 0;
+    return null;
   }
 
-  async function waitForLookahead(sourceBuffer) {
+  // Runtime interleaves the tracks. Pause between complete segments only
+  // when every track has enough continuous data to keep playing.
+  function enoughAhead(buffers) {
+    const time = Number(video.currentTime) || 0;
+    return buffers.every((buffer) => bufferedRange(buffer, time)?.end > time + LOOKAHEAD_SECONDS);
+  }
+
+  async function waitForLookahead(buffers) {
     while (
       !disposed &&
       !closed &&
       !failed &&
       seekTo === null &&
-      bufferedAhead(sourceBuffer, Number(video.currentTime) || 0) > LOOKAHEAD_SECONDS
+      enoughAhead(buffers)
     ) {
       await new Promise((resolve) => {
         lookaheadResolve = resolve;
@@ -1190,14 +1197,20 @@ export function createPlayerController({
     }
   }
 
+  // A legacy media session interleaves its tracks in a single buffer.
+  // Both formats can start a fresh session at any media segment.
+  function tracks() {
+    return session.renditions ?? [session];
+  }
+
   /**
-   * The segment a v2 seek lands in, one back to be safe: segments are near
+   * The segment a seek lands in, one back to be safe: segments are near
    * enough equal in length that `duration / segmentCount` places it, and a
    * segment read too early costs one read where one read too late leaves a
    * gap the playhead cannot cross. Segment 0 when the duration is not known.
    */
   function segmentFor(time) {
-    const count = session.renditions[0].segmentCount;
+    const count = tracks()[0].segmentCount;
     const duration = Number(video.duration);
     if (!(duration > 0) || !Number.isFinite(duration) || count < 1) return 0;
     const landed = Math.floor((Math.max(0, time) / duration) * count);
@@ -1205,16 +1218,30 @@ export function createPlayerController({
   }
 
   /**
-   * J3-F8 (STAB-39): a v2 seek into a range the browser evicted. Runtime
+   * J3-F8 (STAB-39): a seek into a range the browser evicted. Runtime
    * releases a session's parts in order and never again, so the range is
    * read on a reopened session, which starts where its first read asks
    * (D6): the same path a renewal takes, the Wallet prompt included.
    */
   function onSeeking() {
-    if (disposed || (closed && !closedAtEnd) || failed || !session?.renditions || !renditionBuffers.length) return;
+    if (disposed || (closed && !closedAtEnd) || failed || !session || !renditionBuffers.length) return;
     const time = Number(video.currentTime) || 0;
-    if (time === video.duration || renditionBuffers.every((buffer) => bufferedAhead(buffer, time) > 0)) return;
-    seekTo = segmentFor(time);
+    if (time === video.duration) return;
+    // After jumping forward, a return to an earlier buffered range can
+    // strand playback at its end. Refill the first gap on either track.
+    let refillAt = Infinity;
+    for (const buffer of renditionBuffers) {
+      const range = bufferedRange(buffer, time);
+      if (!range) {
+        refillAt = time;
+        break;
+      }
+      if (range.hasGap) refillAt = Math.min(refillAt, range.end);
+    }
+    if (refillAt === Infinity && seekTo === null) return;
+    // During a pending reopen, even a return to buffered media replaces
+    // the old request. Only the latest position can choose its first read.
+    seekTo = segmentFor(refillAt === Infinity ? time : refillAt);
     // Keep an existing wallet prompt and its polling interval. The first
     // read on that session can start at the latest seek position.
     if (resumeStage) return;
@@ -1247,15 +1274,13 @@ export function createPlayerController({
    * Every rendition of a segment (or its initialization, for null). A
    * seek waits for initialization and can interrupt any later segment.
    */
-  async function readSegment(buffers, segmentIndex, fillingSeek = false) {
+  async function readSegment(buffers, segmentIndex) {
     const originalSession = session;
     const init = segmentIndex === null;
+    if (!init && segmentIndex > 0 && enoughAhead(buffers)) await waitForLookahead(buffers);
     let lastAppended = -1;
     for (let index = 0; index < buffers.length; index += 1) {
-      if (!init) {
-        if (segmentIndex >= session.renditions[index].segmentCount) continue;
-        if (!fillingSeek && index > lastAppended) await waitForLookahead(buffers[index]);
-      }
+      if (!init && segmentIndex >= tracks()[index].segmentCount) continue;
       // A page that closed part way through stops reading rather than
       // appending into a source nobody is watching.
       if (disposed || closed || failed || (!init && seekTo !== null)) return false;
@@ -1281,27 +1306,18 @@ export function createPlayerController({
     return true;
   }
 
-  /** The v2 segment loop from `start`; a seek moves it to another segment. */
+  /** The segment loop from `start`; a seek moves it to another segment. */
   async function readSegmentsFrom(buffers, start, autoplay = false) {
     reading = true;
     try {
-      const longest = Math.max(...session.renditions.map((rendition) => rendition.segmentCount));
+      const longest = Math.max(...tracks().map((rendition) => rendition.segmentCount));
       let segmentIndex = start;
-      let fillingSeek = false;
       while (segmentIndex < longest) {
         if (seekTo !== null) {
           segmentIndex = await reopenAtSeek();
-          fillingSeek = true;
           continue;
         }
-        // The two tracks can evict different ranges. A retained audio
-        // track must still let the reader reach the missing video, and
-        // vice versa. Restore pacing once both hold the playhead.
-        if (fillingSeek) {
-          const time = Number(video.currentTime) || 0;
-          fillingSeek = buffers.some((buffer) => bufferedAhead(buffer, time) === 0);
-        }
-        if (!(await readSegment(buffers, segmentIndex, fillingSeek))) {
+        if (!(await readSegment(buffers, segmentIndex))) {
           if (seekTo !== null) continue;
           return;
         }
@@ -1329,7 +1345,7 @@ export function createPlayerController({
   }
 
   /**
-   * v2: one SourceBuffer per rendition, fed in the order Runtime serves parts:
+   * One SourceBuffer per rendition, fed in the order Runtime serves parts:
    * every init, then segment i of each rendition in turn.
    */
   async function playRenditions(mimeTypes) {
@@ -1361,11 +1377,7 @@ export function createPlayerController({
       cancelResume();
       resumeStage = "";
       attempts = 0;
-      const mimeTypes = session.renditions
-        ? session.renditions.map((rendition) =>
-            buildViewerMimeType(rendition.mimeType, rendition.codecs),
-          )
-        : [buildViewerMimeType(session.mimeType, session.codecs)];
+      const mimeTypes = tracks().map(({ mimeType, codecs }) => buildViewerMimeType(mimeType, codecs));
       if (!mimeTypes.every((mimeType) => mediaSourceSupported(mediaSourceClass, mimeType))) {
         await fail("This browser cannot play protected media.");
         return;
@@ -1379,24 +1391,7 @@ export function createPlayerController({
       const sourceOpen = createDeferred();
       mediaSource.addEventListener("sourceopen", () => sourceOpen.resolve(), { once: true });
       await sourceOpen.promise;
-      if (session.renditions) {
-        await playRenditions(mimeTypes);
-        return;
-      }
-      const sourceBuffer = mediaSource.addSourceBuffer(mimeTypes[0]);
-      await appendBytes(sourceBuffer, await readPart());
-      await appendBytes(sourceBuffer, await readPart(0));
-      void startMediaPlayback();
-      for (let segmentIndex = 1; segmentIndex < session.segmentCount; segmentIndex += 1) {
-        // J3-F7: the same pacing as v2, so a long item never overflows the
-        // SourceBuffer.
-        await waitForLookahead(sourceBuffer);
-        // A page that closed part way through stops reading rather than
-        // appending into a source nobody is watching.
-        if (disposed || closed || failed) return;
-        await appendBytes(sourceBuffer, await readPart(segmentIndex));
-      }
-      if (mediaSource) mediaSource.endOfStream?.();
+      await playRenditions(mimeTypes);
     } catch (error) {
       await endAttempt(error);
     }
