@@ -240,7 +240,7 @@ test("loadMediaData aborts timed-out list_runtime_custody fetches cleanly", asyn
     "publicError",
     "providerFailure",
     "parseRuntimeCustodyListings",
-    `${pageFunction("fetchWithTimeout")}\n${pageFunction("postObjectProvider")}\n${pageFunction("loadMediaData")}\nreturn loadMediaData;`,
+    `let mediaReadSeq = 0;\n${pageFunction("fetchWithTimeout")}\n${pageFunction("postObjectProvider")}\n${pageFunction("loadMediaData")}\nreturn loadMediaData;`,
   )(
     state,
     fetch,

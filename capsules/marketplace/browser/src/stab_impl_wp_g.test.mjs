@@ -160,22 +160,24 @@ test("j2_f9 Explore asks the market again when it is looked at after its read we
 test("j2_f9 a page coming back into view asks what its surface needs", () => {
   const calls = [];
   const watch = (name) => ({ pause: () => calls.push(`${name}.pause`), resume: () => calls.push(`${name}.resume`) });
+  const document = { hidden: false };
   const onVisibilityChange = new Function(
-    "document", "finalityWatch", "accessWatch", "syncFinalityWatch", "ensureMediaTabData",
-    `${pageFunction("onVisibilityChange")}\nreturn onVisibilityChange;`,
+    "document", "finalityWatch", "accessWatch", "syncFinalityWatch", "ensureMediaTabData", "reloadMyListings",
+    `let shellVisible = true, pageVisible = true;\n${pageFunction("onVisibilityChange")}\nreturn onVisibilityChange;`,
+  )(
+    document, watch("finality"), watch("access"), () => calls.push("sync"),
+    () => calls.push("ensure"), () => calls.push("reload"),
   );
-  const visible = onVisibilityChange(
-    { hidden: false }, watch("finality"), watch("access"), () => calls.push("sync"), () => calls.push("ensure"),
-  );
-  visible();
-  assert.ok(calls.includes("ensure"), `back in sight, the surface's reads are checked: ${calls}`);
+  document.hidden = true;
+  onVisibilityChange();
+  assert.deepEqual(calls, ["finality.pause", "access.pause"], "a hidden tab reads nothing");
 
   calls.length = 0;
-  const hidden = onVisibilityChange(
-    { hidden: true }, watch("finality"), watch("access"), () => calls.push("sync"), () => calls.push("ensure"),
-  );
-  hidden();
-  assert.deepEqual(calls, ["finality.pause", "access.pause"], "a hidden tab reads nothing");
+  document.hidden = false;
+  onVisibilityChange();
+  onVisibilityChange();
+  assert.deepEqual(calls, ["finality.resume", "access.resume", "sync", "reload", "ensure"],
+    "a restored surface checks its reads once");
 });
 
 // D5 (STAB-24, 26): the one wording rule holds for a local card too.

@@ -181,6 +181,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
     const crypto = { randomUUID: () => "fixture-add-action" };
     const window = { setTimeout() { return 1; }, clearTimeout() {} };
     let importInFlight = false;
+    let mediaReadSeq = 0;
     const classes = new Set();
     const els = { importInput: { value: "fixture link" }, importSubmit: {
       disabled: false, setAttribute() {}, removeAttribute() {}

@@ -171,6 +171,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // one started (a refresh during the first load) changes nothing.
   let catalogReadSeq = 0;
   let mediaReadSeq = 0;
+  let myListingsRead = null;
+  let shellVisible = true;
+  let pageVisible = !document.hidden;
+  // Home can also send the launch query as a message while the first read runs.
+  let launchListingUri = params.get("listing_uri");
   const BUY_POLL_BUDGET_MS = 15 * 60 * 1000;
   let detailPreviousFocus = null;
   let detailModels = null;
@@ -357,10 +362,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     await loadData();
     render();
     applyModelsLaunch(modelsQueryFromLocation());
-    const listingUri = params.get("listing_uri");
-    if (listingUri) {
-      await importListing(listingUri);
-    }
+    const listingUri = launchListingUri;
+    launchListingUri = undefined;
+    if (listingUri) await openHomeListing(listingUri);
   }
 
   function announceHomeChrome() {
@@ -405,7 +409,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // on screen pick up where they were, and a surface whose read went stale
   // while the page was away is asked again.
   function onVisibilityChange() {
-    if (document.hidden) {
+    const visible = shellVisible && !document.hidden;
+    if (visible === pageVisible) return;
+    pageVisible = visible;
+    if (!visible) {
       finalityWatch.pause();
       accessWatch.pause();
       return;
@@ -510,6 +517,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     const data = event.data;
+    if (data?.type === "elastos:shell-layout" && typeof data.layout?.visible === "boolean") {
+      shellVisible = data.layout.visible;
+      onVisibilityChange();
+      return;
+    }
     if (data?.type === "elastos.marketplace.navigate/v1") {
       const keys = data && typeof data === "object" ? Object.keys(data).sort() : [];
       if (data.homeToken !== homeToken || keys.length !== 3
@@ -523,7 +535,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         Object.keys(data.query).length === 1 &&
         typeof data.query.listing_uri === "string"
       ) {
-        void importListing(data.query.listing_uri);
+        if (launchListingUri !== undefined) {
+          launchListingUri = data.query.listing_uri;
+        } else {
+          void openHomeListing(data.query.listing_uri, { refresh: true });
+        }
       } else {
         applyModelsLaunch(data.query);
       }
@@ -1339,7 +1355,45 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (state.destination !== "media" || state.mediaTab !== "mine" || state.mediaLoading) return;
     state.mediaLoading = true;
     renderSurfaceState();
-    loadMediaData().then(render);
+    readMyListings().then(render);
+  }
+
+  // Restoring a hidden window and navigating to a listing can arrive together.
+  function readMyListings() {
+    if (!myListingsRead) {
+      myListingsRead = loadMediaData().finally(() => { myListingsRead = null; });
+    }
+    return myListingsRead;
+  }
+
+  async function openHomeListing(uri, { refresh = false } = {}) {
+    if (!uri || !state.protectedContent || state.appLoadError) return;
+    if (refresh) await readMyListings();
+    if (state.mediaLoadError) {
+      showToast("Couldn’t load your items. Open the link again to retry.", true);
+      return;
+    }
+    const listingUri = uri.replace(/^ipfs:\/\//, "elastos://");
+    const listing = state.mediaListings.find((item) =>
+      item.listingUri === listingUri && item.accessState === "creator");
+    if (!listing) return importListing(uri);
+
+    if (els.detailModal.classList.contains("active")) closeDetail();
+    pendingModelLaunch = null;
+    state.search = "";
+    els.searchInput.value = "";
+    state.destination = "media";
+    state.mediaTab = "mine";
+    state.exploreFilter = "all";
+    state.exploreGroup = exploreGroupId(listing);
+    render();
+    focusListing(listing.mintId)?.scrollIntoView({ block: "nearest" });
+  }
+
+  function focusListing(mintId) {
+    const button = els.storeSections.querySelector(`.card-actions [data-action="open-media"][data-mint="${mintId}"]`);
+    button?.focus({ preventScroll: true });
+    return button?.closest(".card");
   }
 
   function selectMediaTab(id) {
@@ -1552,7 +1606,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       || els.storeSections.querySelector?.('[data-action="card-menu"]:focus');
     const focusedAction = menu?.parentElement.contains(document.activeElement)
       ? document.activeElement.dataset.action : null;
+    const open = state.mediaTab === "mine" && els.storeSections.querySelector?.('.card-actions [data-action="open-media"]:focus');
     drawSections();
+    if (open && !open.isConnected) focusListing(open.dataset.mint);
     if (menu && !menu.isConnected) {
       const trigger = cardMenuTrigger(menu.dataset.mint);
       if (trigger) {
@@ -3201,7 +3257,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       <header class="modal-header">
         <div class="modal-title-section">
           <div class="modal-title">Share ${escapeHtml(listing.displayName)}</div>
-          <div class="modal-developer">Anyone with this link can add your listing and buy a copy.</div>
+          <div class="modal-developer">Share this link so others can view your listing.</div>
         </div>
         <button class="modal-close" type="button" data-action="close-detail" aria-label="Close">${icons.close}</button>
       </header>
@@ -3209,7 +3265,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <section class="modal-section">
           <div class="modal-section-title">Listing link</div>
           <input id="share-listing-uri" class="store-import-input" type="text" readonly value="${escapeAttr(listing.listingUri)}">
-          <p class="store-inline-note">The link is selected: press the copy key, then send it. They paste it into Add a listing on their own Home.</p>
+          <p class="store-inline-note">To copy the selected link, press the copy key. Others can paste it in Media under Explore and choose Open link.</p>
         </section>
       </div>
       <footer class="modal-footer">

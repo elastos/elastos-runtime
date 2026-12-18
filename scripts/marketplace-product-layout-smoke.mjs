@@ -1002,7 +1002,9 @@ function startServer() {
       if (url.pathname.startsWith("/fixture-token/")) {
         const topOrigin = `http://${request.headers.host}`;
         const fixtureToken = decodeURIComponent(url.pathname.slice("/fixture-token/".length));
-        const appSrc = `/apps/marketplace/?home_origin=${encodeURIComponent(topOrigin)}#home_token=${encodeURIComponent(fixtureToken)}`;
+        const query = new URLSearchParams({ home_origin: topOrigin });
+        if (url.searchParams.has("listing_uri")) query.set("listing_uri", url.searchParams.get("listing_uri"));
+        const appSrc = `/apps/marketplace/?${query}#home_token=${encodeURIComponent(fixtureToken)}`;
         const shellSrc = `/fixture-shell?app_src=${encodeURIComponent(appSrc)}`;
         const body = Buffer.from(buildFixtureHtml(shellSrc));
         response.writeHead(200, { "content-length": body.length, "content-type": "text/html; charset=utf-8" });
@@ -2270,6 +2272,87 @@ async function runCardAccessRetryScenario(browser, port, state, requestLog) {
   }
 }
 
+async function runCreatorNavigationScenario(browser, port, state, requestLog) {
+  const token = "marketplace-creator-navigation-token";
+  const creator = (index) => ({
+    ...mediaListing({
+      mintId: String(index).repeat(64),
+      displayName: `Film ${index}.mp4`,
+      accessState: "creator",
+      quantity: "0x1",
+      price: "0x2",
+    }),
+    listing_uri: `elastos://Qm${String(index).repeat(44)}`,
+    published_at: 1_756_293_600 + index,
+  });
+  // The target is older than the first row of cards. A bought copy also
+  // has a local row, but only the creator should land in My listings.
+  const cold = creator(1);
+  const warm = creator(2);
+  const bought = { ...creator(3), access_state: "purchased", listing_uri: marketAssetLink };
+  const mediaListings = [creator(7), creator(6), creator(5), creator(4), bought, cold];
+  state[token] = { mediaListings };
+  const count = (path) => requestLog.filter((request) => request.token === token && request.path === path).length;
+  const reads = () => count("/api/provider/object/list_runtime_custody");
+  const page = await browser.newPage({ viewport: { width: 900, height: 640 } });
+  try {
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${token}?listing_uri=${encodeURIComponent(cold.listing_uri)}`);
+    const frame = await waitForMarketplaceFrame(page);
+    const post = (...messages) => page.evaluate((batch) => batch.forEach(window.postToMarketplace), messages);
+    const layout = (visible) => ({ type: "elastos:shell-layout", layout: { visible } });
+    const navigate = (item, homeToken = token) => ({
+      type: "elastos.marketplace.navigate/v1", homeToken, query: { listing_uri: item.listing_uri },
+    });
+    const card = (item) => frame.locator(`.card[data-mint="${item.mint_id}"]`);
+    const checkSelection = async (item) => {
+      await frame.locator('[data-media-tab="mine"][aria-selected="true"]').waitFor({ timeout: 5000 });
+      // The metadata response repaints the cards. The target stays selected.
+      await card(item).getByText("Big Buck Bunny").waitFor({ timeout: 5000 });
+      await card(item).locator('.card-actions [data-action="open-media"]:focus').waitFor({ timeout: 5000 });
+      assert(await card(item).evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        return rect.top < innerHeight && rect.bottom > 0;
+      }), "View in Marketplace must scroll to the listing it opens");
+    };
+    await checkSelection(cold);
+    assert(reads() === 1, "A cold open must use the initial local list");
+    await frame.locator("#search-input").fill("unrelated search");
+    mediaListings.push(warm);
+    await page.evaluate((message) => window.postToMarketplaceDirect(message), navigate(bought));
+    const ipfsLink = warm.listing_uri.replace("elastos://", "ipfs://");
+    await post(navigate(bought, "wrong-token"), layout(false), navigate({ listing_uri: ipfsLink }), layout(true));
+    await checkSelection(warm);
+    assert(await frame.locator("#search-input").inputValue() === "", "A Home link clears the old search");
+    assert(reads() === 2, "Restoring and navigating to a new listing must share one local read", reads());
+
+    // An ordinary restore, with no navigation, picks up new publications.
+    const next = creator(8);
+    mediaListings.push(next);
+    await post(layout(false), layout(true));
+    await card(next).waitFor({ timeout: 5000 });
+    await post(layout(true));
+    await card(next).getByText("Big Buck Bunny").waitFor({ timeout: 5000 });
+    assert(
+      reads() === 3 && !count("/api/apps/marketplace/items")
+        && !count("/api/apps/marketplace/listing") && !count("/api/provider/object/import_runtime_custody"),
+      "My listings reads this Home once per return and skips lookup and import for a creator’s own link",
+      requestLog.filter((request) => request.token === token).map((request) => request.path),
+    );
+
+    await post(navigate(bought));
+    await frame.locator("#detail-modal.active .offer-list").waitFor({ timeout: 5000 });
+    assert(count("/api/apps/marketplace/listing") === 1 && reads() === 4,
+      "A buyer link still opens the offer sheet after one local check");
+    await frame.locator("#detail-modal .modal-close").click();
+    await post(navigate({ listing_uri: marketForeignAssetLink }));
+    await frame.locator("#detail-modal.active .offer-list").waitFor({ timeout: 5000 });
+    assert(count("/api/apps/marketplace/listing") === 2 && reads() === 5,
+      "A link outside the local list still opens the offer sheet");
+  } finally {
+    await page.close();
+  }
+}
+
 async function run() {
   const { notFoundPaths, requestLog, server, state } = startServer();
   const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
@@ -2286,6 +2369,7 @@ async function run() {
     const address = server.address();
     assert(address && typeof address === "object", "fixture server did not bind");
     const port = address.port;
+    await runCreatorNavigationScenario(browser, port, state, requestLog);
     await runUnpricedOffersScenario(browser, port);
     await runFinalityScenario(browser, port, state, requestLog, notFoundPaths);
     await runCardAccessRetryScenario(browser, port, state, requestLog);
@@ -2957,7 +3041,7 @@ async function run() {
     );
     assert(
       await frame.locator("#import-listing").isVisible(),
-      "Add a listing must be offered on Explore",
+      "Open link must be offered on Explore",
     );
     await frame.locator('[data-media-tab="shops"]').click();
     assert(
@@ -4227,7 +4311,7 @@ async function run() {
     );
 
     // The person who listed an item has a link to pass on. It is the other
-    // half of Add a listing: without it, reaching an item on another Home
+    // half of Open link: without it, reaching an item on another Home
     // meant already knowing its address.
     // Share is an icon now, so the control is asserted rather than its label
     // -- and the label it does carry is asserted too, because an icon with no
@@ -4249,6 +4333,9 @@ async function run() {
     await ensureCard(mediaCreatorMint);
     await frame.locator(`.store-row-media[data-mint="${mediaCreatorMint}"] [data-action="share-listing"]`).click();
     await frame.locator("#share-listing-uri").waitFor();
+    const instructions = await frame.locator("#detail-content").innerText();
+    assert(instructions.includes("Open link") && !/buy a copy|Add a listing/i.test(instructions),
+      "Share explains how to open the link without promising a sale", instructions);
     assert(
       (await frame.locator("#share-listing-uri").inputValue()) === importedListingUri,
       "The share control must show the address Runtime published the listing at",
