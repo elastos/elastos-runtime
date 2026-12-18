@@ -68,18 +68,35 @@ try {
     const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
     const pageErrors = []; page.on("pageerror", error => pageErrors.push(String(error)));
     await page.goto(`http://127.0.0.1:${server.address().port}/?app=${app}`);
-    const frame = page.frameLocator("iframe");
+    const frame = page.frame({ url: /\/apps\/assistant\// });
+    assert.ok(frame, "Assistant iframe loaded");
+    const picker = frame.locator("#agent-model-picker");
+    const menu = frame.locator("#agent-model-menu");
     const draft = frame.locator("#agent-composer-input");
     const send = frame.locator("#agent-composer-send");
     await draft.filter({ visible: true }).waitFor({ timeout: 5000 });
     await frame.locator("#agent-composer-send:enabled").waitFor();
     assert.equal(await draft.inputValue(), "Keep my draft");
     {
-      for (const width of [680, 420]) {
+      await frame.locator("body.agent-harness-settled").waitFor({ state: "attached" });
+      const resize = async width => {
         await page.setViewportSize({ width, height: 800 });
-        await frame.locator("#agent-model-picker").click();
-        await frame.locator("#agent-model-menu").waitFor({ state: "visible" });
-        await frame.locator("#agent-model-menu").evaluate(async element => {
+        // The borderless iframe fills the host body. Its resize can lag the host.
+        const expected = await page.locator("body").evaluate(body => body.getBoundingClientRect().width);
+        await frame.waitForFunction(w => innerWidth === w, expected);
+        await frame.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+        return expected;
+      };
+      const toggle = async (width, open) => {
+        const label = `Assistant model menu should ${open ? "open" : "close"} at ${width}px`;
+        await picker.click();
+        assert.equal(await picker.getAttribute("aria-expanded"), String(open), label);
+        await menu.waitFor({ state: open ? "visible" : "hidden" });
+      };
+      for (const width of [680, 420]) {
+        const expected = await resize(width);
+        await toggle(width, true);
+        await menu.evaluate(async element => {
           await Promise.all(element.getAnimations().map(animation => animation.finished));
         });
         const controls = await frame.locator('#agent-model-menu [data-model-action="refresh-models"], #agent-model-menu [data-model-action="open-models"]').evaluateAll(buttons => buttons.map(button => {
@@ -90,6 +107,7 @@ try {
         }));
         assert.equal(controls.length, 2);
         for (const rect of controls) {
+          assert.equal(rect.viewportWidth, expected, `Assistant iframe width at ${width}px`);
           assert.ok(rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.top >= 0
             && rect.right <= rect.viewportWidth && rect.bottom <= rect.viewportHeight && !rect.clipped,
           `Assistant model control clipped at ${width}px: ${JSON.stringify(rect)}`);
@@ -97,12 +115,11 @@ try {
         const [a, b] = controls;
         assert.ok(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top,
           `Assistant model controls overlap at ${width}px`);
-        await frame.locator("#agent-model-picker").click();
+        await toggle(width, false);
       }
-      await page.setViewportSize({ width: 1100, height: 800 });
+      await resize(1100);
+      await toggle(1100, true);
     }
-    await frame.locator("#agent-model-picker").click();
-    const menu = frame.locator("#agent-model-menu");
     assert.equal(await menu.getByRole("option", { name: "Prepared model, This Home · local", exact: true }).count(), 1);
     assert.equal(await menu.getByRole("option", { name: "Hosted service, This Home · local", exact: true }).count(), 1);
     {
