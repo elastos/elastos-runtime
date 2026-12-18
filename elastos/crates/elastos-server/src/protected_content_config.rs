@@ -3233,6 +3233,7 @@ pub(crate) mod tests {
         let dir = safe_ancestor_tempdir();
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
+        std::fs::write(data_dir.join("config.toml"), "protected_content = false\n").unwrap();
 
         assert!(!ensure_default_chain_provider_config(&data_dir).unwrap());
         assert!(!data_dir.join("protected-content").exists());

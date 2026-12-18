@@ -334,14 +334,18 @@ fn capsule_visibility_policy(data_dir: &std::path::Path, name: &str) -> bool {
                 return true;
             }
         };
-    let operator_enabled = std::env::var("ELASTOS_CUSTODY_UI")
-        .ok()
-        .is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "enabled"
-            )
-        });
+    let config_enabled = crate::protected_content_runtime::read_home_config(data_dir)
+        .and_then(|config| config.get("custody_ui").and_then(toml::Value::as_bool))
+        .unwrap_or(false);
+    let operator_enabled = config_enabled
+        || std::env::var("ELASTOS_CUSTODY_UI")
+            .ok()
+            .is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "enabled"
+                )
+            });
     custody_capsule_visible(wci_operated, pool_installed, pool_served, operator_enabled)
 }
 
@@ -2069,10 +2073,24 @@ mod buyer_gateway_policy_tests {
         assert!(custody_capsule_visible(false, false, false, true));
 
         let data_dir = tempfile::tempdir().unwrap();
+        assert!(crate::protected_content_runtime::protected_content_enabled(
+            data_dir.path()
+        ));
         assert!(!capsule_is_offered(data_dir.path(), "custody"));
         for capsule in ["creator", "elacity-player", "elacity-reader"] {
             assert!(capsule_is_offered(data_dir.path(), capsule));
         }
+
+        std::fs::write(data_dir.path().join("config.toml"), "custody_ui = true\n").unwrap();
+        assert!(capsule_is_offered(data_dir.path(), "custody"));
+        std::fs::write(data_dir.path().join("config.toml"), "custody_ui = false\n").unwrap();
+        assert!(!capsule_is_offered(data_dir.path(), "custody"));
+        std::fs::write(
+            data_dir.path().join("config.toml"),
+            "protected_content = false\n",
+        )
+        .unwrap();
+        assert!(!crate::protected_content_runtime::protected_content_enabled(data_dir.path()));
 
         let corrupt = tempfile::tempdir().unwrap();
         let protected = corrupt.path().join("protected-content");

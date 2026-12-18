@@ -93,6 +93,11 @@ const CONNECT: &str = "/api/protected-content/default-pool/connect";
 #[tokio::test]
 async fn default_pool_connect_route_fails_closed_when_protected_content_is_off() {
     let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        data.path().join("config.toml"),
+        "protected_content = false\n",
+    )
+    .unwrap();
     let app = gateway_router(test_state(data.path()));
     let owner = passkey_authority_with_profile(data.path(), "Owner");
     for actor in [CREATOR_CAPSULE_ID, MARKETPLACE_CAPSULE_ID] {

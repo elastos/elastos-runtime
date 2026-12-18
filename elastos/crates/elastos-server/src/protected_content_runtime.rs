@@ -129,20 +129,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Digest as _;
 
-/// Protected content (Creator, Custody, Elacity Player, Elacity Reader, Protect
-/// and List, Marketplace Media) ships after 0.8.0 (#91). It stays off, and Home
-/// hides those surfaces and refuses protected publishing, unless the host sets
-/// `elastos config set protected_content true`.
+/// Protected content (Creator, Elacity Player, Elacity Reader, Protect and
+/// List, Marketplace Media) is enabled by default; set `elastos config set
+/// protected_content false` to turn it off. Public metadata sharing still
+/// requires owner passkey consent; Custody stays hidden until enabled or joined.
 pub fn protected_content_enabled(data_dir: &Path) -> bool {
     protected_content_enabled_in(read_home_config(data_dir).as_ref())
 }
 
-/// `protected_content` in a config snapshot; off when absent.
+/// `protected_content` in a config snapshot; on when absent.
 pub(crate) fn protected_content_enabled_in(config: Option<&toml::Table>) -> bool {
     config
         .and_then(|config| config.get("protected_content"))
         .and_then(toml::Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 pub(crate) const PROTECT_PROVIDER_ID: &str = "protect";
