@@ -38,6 +38,7 @@ const UNIXFS_HAMT_SHARD: u64 = 5;
 /// the content object manifest.
 pub(crate) const PUBLIC_FOLDER_FILES: &[&str] = &[
     "metadata.json",
+    "preview.mp4",
     "content.json",
     "contract.json",
     ACCESS_TOKEN_FILE,

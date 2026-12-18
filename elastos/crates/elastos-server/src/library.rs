@@ -611,6 +611,8 @@ struct LibraryPublishListingRequest {
     tags: Vec<String>,
     #[serde(default)]
     thumbnail: Option<LibraryPublishThumbnailRequest>,
+    #[serde(default)]
+    preview_seconds: Option<u16>,
     /// Must total exactly `RUNTIME_CUSTODY_ROYALTY_TOTAL_UNITS`. The protocol's
     /// own 50 units are minted by the contracts and are not the creator's to
     /// set, so they never appear here.
@@ -2384,6 +2386,7 @@ async fn run_runtime_custody_publish(
     loaded: &LoadedRuntimeCustodyPublishInput,
     terms_source: crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource,
     source_storage: &str,
+    if_revision: Option<&str>,
 ) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
     // Plan B S7-lite T7.6: a Home with no pool to mint into is told so
     // before any media is processed.
@@ -2409,6 +2412,9 @@ async fn run_runtime_custody_publish(
     // can be bought and opened exactly like a media one.
     if content_type.starts_with("video/") || content_type.starts_with("audio/") {
         let runtime_input = crate::protected_content_runtime::RuntimeCustodyLibrarySourceInput {
+            expected_revision: if_revision
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned),
             object_uri: target.uri.clone(),
             principal_id: principal_id.to_string(),
             source_file_path: target.path.clone(),
@@ -2588,6 +2594,7 @@ async fn library_publish(
                 &loaded,
                 terms_source,
                 &source_storage,
+                if_revision,
             ))
         };
         let facts = match publish().await {
@@ -8034,6 +8041,15 @@ fn validate_runtime_custody_publish_input(
     }
     let _ = (data_dir, principal_id);
     let listing = listing.map(validate_runtime_custody_listing).transpose()?;
+    if listing
+        .as_ref()
+        .is_some_and(|terms| terms.preview_seconds.is_some())
+    {
+        let mime = mime_for_name(&target.uri);
+        if !mime.starts_with("audio/") && !mime.starts_with("video/") {
+            bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+        }
+    }
     let pool_did = pool_did
         .map(|did| did.trim().to_string())
         .filter(|did| !did.is_empty());
@@ -8110,6 +8126,12 @@ fn validate_runtime_custody_listing(
         bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
     }
 
+    if listing
+        .preview_seconds
+        .is_some_and(|seconds| !(5..=60).contains(&seconds) || seconds % 5 != 0)
+    {
+        bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+    }
     let thumbnail = match listing.thumbnail {
         None => None,
         Some(thumbnail) => {
@@ -8193,6 +8215,8 @@ fn validate_runtime_custody_listing(
             .filter(|tag| !tag.is_empty())
             .collect(),
         thumbnail,
+        preview_seconds: listing.preview_seconds,
+        preview: None,
         royalties,
         access_method,
         reseller_cut: listing.reseller_cut,
@@ -10826,6 +10850,24 @@ mod tests {
             "0xab5028bdbb0826ad6f1885478e421db677b0001a"
         );
         assert_eq!(terms.royalties.len(), 2);
+    }
+
+    #[test]
+    fn preview_is_opt_in_and_only_accepts_bounded_five_second_steps() {
+        let validate = |value| super::validate_runtime_custody_listing(listing_request(value));
+        assert_eq!(
+            validate(valid_listing_json()).unwrap().preview_seconds,
+            None
+        );
+        for seconds in [0, 1, 5, 6, 15, 59, 60, 61] {
+            let mut value = valid_listing_json();
+            value["preview_seconds"] = json!(seconds);
+            let answer = validate(value);
+            match seconds {
+                5 | 15 | 60 => assert_eq!(answer.unwrap().preview_seconds, Some(seconds)),
+                _ => assert!(answer.is_err()),
+            }
+        }
     }
 
     #[test]

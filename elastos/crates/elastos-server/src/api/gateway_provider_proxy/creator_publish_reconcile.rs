@@ -509,6 +509,8 @@ mod tests {
             category: String::new(),
             tags: Vec::new(),
             thumbnail: None,
+            preview_seconds: None,
+            preview: None,
             royalties: Vec::new(),
             access_method,
             reseller_cut: None,

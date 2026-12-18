@@ -260,6 +260,8 @@ async fn public_tail(seed: u8, name: &str, cover: bool) -> PublicTail {
                 mime: "image/png".into(),
                 bytes: b"public cover bytes".to_vec(),
             }),
+            preview_seconds: None,
+            preview: None,
             royalties: Vec::new(),
             access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce,
             reseller_cut: None,

@@ -409,6 +409,10 @@ fn metadata_json(
     // category is carried in `properties.categories`, so an empty top-level
     // copy of it said nothing twice.
     if let Some(listing) = listing {
+        if let Some(seconds) = listing.preview_seconds {
+            document["media"]["previewURL"] = json!("self://preview.mp4");
+            document["media"]["previewDuration"] = json!(seconds);
+        }
         if let Some(licensing) = listing.licensing.clone() {
             document["properties"]["licensing"] = licensing;
         }
@@ -417,6 +421,28 @@ fn metadata_json(
         }
     }
     document
+}
+
+/// Match a requested retry against the immutable folder, including the
+/// absence of a clip on listings created before previews were supported.
+pub(crate) fn preview_matches(bytes: &[u8], seconds: Option<u16>) -> bool {
+    let Ok(document) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let Some(media) = document.get("media").and_then(Value::as_object) else {
+        return false;
+    };
+    match (
+        seconds,
+        media.get("previewURL"),
+        media.get("previewDuration"),
+    ) {
+        (None, None, None) => true,
+        (Some(seconds), Some(url), Some(duration)) => {
+            url == "self://preview.mp4" && duration.as_u64() == Some(u64::from(seconds))
+        }
+        _ => false,
+    }
 }
 
 fn content_json(inputs: &ElacityMetadataInputs<'_>, title: &str) -> Value {
@@ -880,6 +906,8 @@ mod tests {
             category: "art".to_string(),
             tags: vec!["one".to_string(), "two".to_string()],
             thumbnail: None,
+            preview_seconds: Some(15),
+            preview: None,
             royalties: Vec::new(),
             access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce,
             reseller_cut: None,
@@ -890,6 +918,15 @@ mod tests {
         let files = elacity_metadata_files(Some(&listing), &inputs()).unwrap();
         let metadata = parse(&files, "metadata.json");
         assert_eq!(metadata["name"], "My asset");
+        assert_eq!(metadata["media"]["previewURL"], "self://preview.mp4");
+        assert_eq!(metadata["media"]["previewDuration"], 15);
+        let bytes = serde_json::to_vec(&metadata).unwrap();
+        assert!(preview_matches(&bytes, Some(15)));
+        assert!(!preview_matches(&bytes, None));
+        assert!(!preview_matches(&bytes, Some(5)));
+        assert!(!preview_matches(b"", None));
+        assert!(preview_matches(br#"{"media":{}}"#, None));
+        assert!(!preview_matches(br#"{"media":{}}"#, Some(15)));
         assert_eq!(metadata["description"], "What it is");
         assert_eq!(metadata["category"], "art");
         assert_eq!(metadata["properties"]["tags"], json!(["one", "two"]));

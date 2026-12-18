@@ -22,11 +22,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 /// Bump with every change to [`CONSENT_WORDING`].
-pub(crate) const CONSENT_WORDING_VERSION: u32 = 2;
+pub(crate) const CONSENT_WORDING_VERSION: u32 = 3;
 
 /// Concise consent copy shown in Inbox before enabling public IPFS metadata sharing.
-pub(crate) const CONSENT_WORDING: &str = "Shares only each listing's title, description, cover, price, terms, and your wallet address on public IPFS. Encrypted files stay on your Home.\n\
-Published before mint approval; shows your Home's network address. Copies can't be recalled; stop anytime.";
+pub(crate) const CONSENT_WORDING: &str = "Public IPFS shares listing details, covers, optional preview clips and your wallet address. Your Home keeps the encrypted files.\n\
+Sharing starts before mint approval and shows your Home's network address. You can stop sharing. Others can keep copies.";
 
 /// The passkey step-up operation that enables the public store.
 pub(crate) const ENABLE_OPERATION: &str = "creator.public_ipfs.enable";
@@ -971,8 +971,9 @@ pub(crate) mod tests {
         );
         assert_eq!(
             enable_step_up_request(),
-            serde_json::json!({ "wording_version": 2, "wording_sha256": sha })
+            serde_json::json!({ "wording_version": 3, "wording_sha256": sha })
         );
+        assert!(CONSENT_WORDING.contains("optional preview clips"));
         assert!(CONSENT_WORDING.len() <= 300);
         assert!(CONSENT_WORDING.lines().count() <= 3);
         assert!(!CONSENT_WORDING.starts_with("Publish your assets' metadata on IPFS\n"));
@@ -997,21 +998,23 @@ pub(crate) mod tests {
         assert_eq!(read_consent(&data_dir).unwrap(), Some(record.clone()));
         assert!(!consent_enabled(&data_dir).unwrap());
 
-        let old_version = ConsentRecord {
-            wording_version: CONSENT_WORDING_VERSION + 1,
-            wording_sha256: consent_wording_sha256(),
-            ..record
-        };
-        crate::protected_content_runtime::write_owner_only_bytes(
-            &consent_path(&data_dir),
-            &serde_json::to_vec(&old_version).unwrap(),
-        )
-        .unwrap();
-        assert!(!consent_enabled(&data_dir).unwrap());
-        assert_eq!(
-            phase_allowed(&data_dir).unwrap_err().code(),
-            PublicMetadataErrorCode::Disabled
-        );
+        for wording_version in [2, CONSENT_WORDING_VERSION + 1] {
+            let other_version = ConsentRecord {
+                wording_version,
+                wording_sha256: consent_wording_sha256(),
+                ..record.clone()
+            };
+            crate::protected_content_runtime::write_owner_only_bytes(
+                &consent_path(&data_dir),
+                &serde_json::to_vec(&other_version).unwrap(),
+            )
+            .unwrap();
+            assert!(!consent_enabled(&data_dir).unwrap());
+            assert_eq!(
+                phase_allowed(&data_dir).unwrap_err().code(),
+                PublicMetadataErrorCode::Disabled
+            );
+        }
     }
 
     #[tokio::test]

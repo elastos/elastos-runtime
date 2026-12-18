@@ -22,6 +22,11 @@ pub(crate) struct RuntimeCustodyListingTerms {
     pub(crate) tags: Vec<String>,
     #[serde(default)]
     pub(crate) thumbnail: Option<RuntimeCustodyListingThumbnail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preview_seconds: Option<u16>,
+    // Only Runtime can attach the prepared excerpt. It never comes from a client.
+    #[serde(skip)]
+    pub(crate) preview: Option<preview::Clip>,
     #[serde(default)]
     pub(crate) royalties: Vec<RuntimeCustodyListingRoyalty>,
     #[serde(default)]
@@ -35,6 +40,8 @@ pub(crate) struct RuntimeCustodyListingTerms {
     #[serde(default)]
     pub(crate) legal_attestation: Option<Value>,
 }
+
+pub(super) mod preview;
 
 mod base64_bytes {
     use super::*;
@@ -198,6 +205,7 @@ pub(crate) fn clear(data_dir: &Path, principal_id: &str, object_uri: &str, sourc
     let Ok(path) = pending_terms_path(data_dir, principal_id, object_uri, source_storage) else {
         return;
     };
+    let _ = fs::remove_file(path.with_extension("preview"));
     let _ = fs::remove_file(path);
 }
 

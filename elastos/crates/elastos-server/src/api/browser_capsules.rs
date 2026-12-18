@@ -431,8 +431,14 @@ fn shell_content_security_policy(
         // WebKit does not match 'self' after the sandbox makes the origin opaque.
         format!("'self' 'wasm-unsafe-eval' {home_source}")
     };
+    // These two capsules can play local excerpts in their own sandbox.
+    let media = if matches!(app, "creator" | "marketplace") {
+        "media-src blob:; "
+    } else {
+        ""
+    };
     Some(format!(
-        "{sandbox}default-src {default_source}; script-src {script_source}; style-src {style_source}; img-src {default_source} blob: data:; connect-src {connect_source}; frame-src {default_source}; object-src 'none'; base-uri 'none'; form-action {default_source}{frame_ancestors}"
+        "{sandbox}default-src {default_source}; {media}script-src {script_source}; style-src {style_source}; img-src {default_source} blob: data:; connect-src {connect_source}; frame-src {default_source}; object-src 'none'; base-uri 'none'; form-action {default_source}{frame_ancestors}"
     ))
 }
 
@@ -1295,6 +1301,15 @@ mod tests {
         assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval' https://home.example.test;"));
         assert!(csp.contains("connect-src https://home.example.test wss://home.example.test"));
         assert!(!csp.contains("ws://home.example.test"));
+    }
+
+    #[test]
+    fn preview_controls_play_only_local_blobs_in_creator_and_marketplace() {
+        for name in ["creator", "marketplace"] {
+            let csp =
+                shell_content_security_policy(&test_request_headers(), name, true, false).unwrap();
+            assert!(csp.split(';').any(|part| part.trim() == "media-src blob:"));
+        }
     }
 
     #[test]

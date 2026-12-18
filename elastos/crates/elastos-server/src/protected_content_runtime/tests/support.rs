@@ -4204,6 +4204,7 @@ pub(super) fn media_preparation_source_input(
     principal_id: &str,
 ) -> RuntimeCustodyLibrarySourceInput {
     RuntimeCustodyLibrarySourceInput {
+        expected_revision: None,
         listing: None,
         object_uri: format!(
             "{}/Documents/source.mp4",

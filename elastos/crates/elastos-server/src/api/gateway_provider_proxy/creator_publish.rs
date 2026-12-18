@@ -1510,10 +1510,19 @@ async fn publish_runtime_custody_creator_metadata(
         .prefix("creator-metadata-")
         .tempdir_in(&parent)?;
 
-    // The cover is pinned first and separately: it is the one part of the
-    // listing that is bytes rather than a statement, and `metadata.json` has to
-    // name its CID. Absent means the indexer falls back to its own type icon,
-    // which is better than a broken image.
+    // The excerpt shares the immutable folder CID. The cover keeps its
+    // separate CID for indexers that use the listing image directly.
+    if let Some(terms) = listing.filter(|terms| terms.preview_seconds.is_some()) {
+        anyhow::ensure!(
+            draft.media_dash_identity().is_some(),
+            "a clip requires prepared media"
+        );
+        let clip = terms
+            .preview
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("prepared preview unavailable"))?;
+        std::fs::write(staging.path().join("preview.mp4"), clip.0.as_ref())?;
+    }
     let image = match listing.and_then(|listing| listing.thumbnail.as_ref()) {
         None => String::new(),
         Some(thumbnail) => {
@@ -2775,6 +2784,7 @@ async fn runtime_custody_publish_creator_tail_from_facts(
             return Ok(facts);
         }
     }
+    let reusing_metadata = mint.creator_state().is_some();
     let creator_state = match mint.creator_state().cloned() {
         Some(existing) => existing,
         None => {
@@ -2913,6 +2923,33 @@ async fn runtime_custody_publish_creator_tail_from_facts(
         | RuntimeTransactionEffectProgress::Mined => false,
     };
     if runtime_custody_creator_may_issue_approval(reissue) {
+        // Price and royalty equality cannot authorize reusing a different
+        // public excerpt. A requested retry must match the immutable folder
+        // before another pin or Wallet request. Resume uses recorded terms.
+        if reusing_metadata
+            && input.terms_source
+                == crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Requested
+            && mint.draft().media_dash_identity().is_some()
+        {
+            let selected = input
+                .listing
+                .as_ref()
+                .and_then(|listing| listing.preview_seconds);
+            let metadata = crate::content::fetch_verified_local_bytes_via_provider(
+                &registry,
+                creator_state.metadata_cid(),
+                Some("metadata.json"),
+                crate::public_metadata_publisher::PUBLIC_METADATA_CAR_MAX_BYTES,
+            )
+            .await;
+            if !metadata.is_ok_and(|bytes| {
+                crate::protected_content_elacity_metadata::preview_matches(&bytes, selected)
+            }) {
+                return Err(crate::protected_content_runtime::RuntimeCustodyAttemptConflict::media_preparation_failed(
+                    Some(crate::protected_content_runtime::RuntimeMediaPreparationFailure::PreviewChanged),
+                ));
+            }
+        }
         // A5 (binding O2): while sharing is not offered the tail is develop's:
         // no publication, no consent check, and the approval is raised.
         if crate::public_metadata_consent::public_metadata_offered(&state.data_dir) {
