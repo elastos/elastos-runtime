@@ -3464,7 +3464,7 @@ function bootCreatorApp() {
 
       lastPublishedObjectUri = String(published?.object?.uri || "").trim();
       resumeTarget = null;
-      showSuccess(published);
+      showSuccess(published, terms);
     } finally {
       if (progressPoll !== null) {
         window.clearInterval(progressPoll);
@@ -3658,7 +3658,7 @@ function bootCreatorApp() {
   // creator has to be able to tell the two apart, especially since a mint
   // keeps the account it started with and that account may no longer be the
   // one they would choose today.
-  function showSuccess(published) {
+  function showSuccess(published, terms) {
     const mintId = published?.content_security?.mint_id || "";
     const settled = settledFrom(published?.content_security);
     const redundancy = published?.content_security?.custody_redundancy;
@@ -3685,7 +3685,9 @@ function bootCreatorApp() {
       els.successDetail.textContent = settledDetail(settled);
       els.successDetail.hidden = false;
     } else {
-      els.successTitle.textContent = "Listed for sale.";
+      // A resumed request may have no terms. Only describe a sale when
+      // this submission offered copies.
+      els.successTitle.textContent = terms.copies && terms.copies !== "0x0" ? "Listed for sale." : "Published.";
       els.successDetail.textContent = "";
       els.successDetail.hidden = true;
     }

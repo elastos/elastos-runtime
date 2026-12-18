@@ -246,8 +246,7 @@ async function run() {
     });
     await frame.locator("#channel").selectOption(channel);
     await frame.locator("#title").fill("Studio demo");
-    await frame.locator("#price-input").fill("0.001");
-    await frame.locator("#copies-input").fill("2");
+    await frame.locator('[data-method="free"]').click();
     await frame.locator("#legal-attest").check();
     await frame.locator("#submit-button").click();
     const play = frame.getByRole("button", { name: "Play", exact: true });
@@ -261,6 +260,8 @@ async function run() {
     await play.click();
     await frame.waitForFunction(() => !document.querySelector("#open-viewer-button").disabled);
     assert.equal(publishes.length, 1);
+    assert.equal(publishes[0].protection.copies, "0x0");
+    assert.equal(await frame.locator("#success-title").innerText(), "Published.");
     assert.equal(publishes[0].uri, "localhost://Users/test/demo.mp4");
     assert.equal(publishes[0].if_revision, "rev1");
     const requests = await page.evaluate(() => window.viewerRequests);
