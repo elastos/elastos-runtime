@@ -1174,7 +1174,10 @@ export function createPlayerController({
     for (let i = 0; i < ranges?.length; i += 1) {
       const start = typeof ranges.start === "function" ? ranges.start(i) : 0;
       const end = ranges.end(i);
-      if (start <= time && time < end) return { end, hasGap: i + 1 < ranges.length };
+      // A track can start a frame late. Ignore only a small initial offset
+      // so a paused player with encoder padding keeps its read limit.
+      const startsAtZero = i === 0 && start <= 0.05;
+      if ((startsAtZero || start <= time) && time < end) return { end, hasGap: i + 1 < ranges.length };
     }
     return null;
   }
@@ -1229,7 +1232,7 @@ export function createPlayerController({
   function onSeeking() {
     if (disposed || (closed && !closedAtEnd) || failed || !session || !renditionBuffers.length) return;
     const time = Number(video.currentTime) || 0;
-    if (time === video.duration) return;
+    if (time === video.duration && mediaSource?.readyState === "ended") return;
     // After jumping forward, a return to an earlier buffered range can
     // strand playback at its end. Refill the first gap on either track.
     let refillAt = Infinity;
@@ -1313,12 +1316,27 @@ export function createPlayerController({
     return true;
   }
 
+  // A fragmented MP4 can open with infinite duration. Native controls then
+  // clamp every forward seek to the end of the buffered prefix. Use the
+  // first full segment and the segment count for a provisional timeline.
+  // The last segment can be shorter. endOfStream sets the exact duration.
+  function setInitialTimeline(buffer, index, firstEnd) {
+    if (mediaSource?.readyState !== "open" || mediaSource.duration !== Infinity) return;
+    const { segmentCount } = tracks()[0];
+    if (index + 1 >= segmentCount || buffer.buffered?.length !== 1) return;
+    const end = buffer.buffered.end(0);
+    const interval = end - firstEnd;
+    const duration = end + interval * (segmentCount - index - 1);
+    if (Number.isFinite(duration) && interval > 0) mediaSource.duration = duration;
+  }
+
   /** The segment loop from `start`; a seek moves it to another segment. */
   async function readSegmentsFrom(buffers, start, autoplay = false) {
     reading = true;
     try {
       const longest = Math.max(...tracks().map((rendition) => rendition.segmentCount));
       let segmentIndex = start;
+      let firstAudioEnd = null;
       while (segmentIndex < longest) {
         if (seekTo !== null) {
           refillingSeek = true;
@@ -1332,6 +1350,18 @@ export function createPlayerController({
         // A new seek can arrive while the final append awaits updateend.
         if (seekTo !== null) continue;
         refillingSeek = false;
+        if (autoplay && segmentIndex === 0) {
+          // AAC priming shortens the first fragment. Measure the second
+          // one so the padding error is not multiplied by the track length.
+          if (tracks()[0].kind === "audio") {
+            if (buffers[0].buffered?.length) firstAudioEnd = buffers[0].buffered.end(0);
+          } else {
+            setInitialTimeline(buffers[0], 0, 0);
+          }
+        } else if (segmentIndex === 1 && firstAudioEnd !== null) {
+          setInitialTimeline(buffers[0], 1, firstAudioEnd);
+          firstAudioEnd = null;
+        }
         // Seeking the same media element preserves its own play/pause
         // state. Only a fresh launch needs a playback request.
         if (autoplay) {

@@ -947,7 +947,12 @@ test("v2 reading waits while both renditions are buffered far ahead, and resumes
   const original = FakeMediaSource.prototype.addSourceBuffer;
   FakeMediaSource.prototype.addSourceBuffer = function (mime) {
     const buffer = original.call(this, mime);
-    buffer.buffered = { get length() { return buffer.appended.length > 1 ? 1 : 0; }, end: () => videoEnd };
+    buffer.buffered = {
+      get length() { return buffer.appended.length > 1 ? 1 : 0; },
+      // Even a small encoder delay on one track must keep the read bounded.
+      start: () => mime.startsWith("audio/") ? 0.012 : 0,
+      end: () => videoEnd,
+    };
     return buffer;
   };
   try {
@@ -1111,6 +1116,30 @@ test("a video-only v2 item plays through one buffer", async () => {
   assert.deepEqual(video.appended.map(text), ["vinit", "v0", "v1"]);
   assert.equal(world.sources()[0].ended, 1);
   assert.equal(world.controller.getState().failed, false);
+});
+
+test("an audio timeline accounts for priming only once", async () => {
+  const renditions = [{ ...AUDIO_V2, segment_count: 4 }];
+  const wait = Promise.withResolvers();
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions }) } },
+      { ...partReply("init"), wait: wait.promise },
+      partReply("a0"), partReply("a1"), partReply("a2"), partReply("a3"),
+    ],
+  });
+  const running = world.controller.startPlayback();
+  await turns();
+  const [source] = world.sources();
+  const [audio] = source.sourceBuffers;
+  source.duration = Infinity;
+  audio.buffered = {
+    get length() { return audio.appended.length > 1 ? 1 : 0; },
+    end: () => 2 * (audio.appended.length - 1) - 0.02,
+  };
+  wait.resolve();
+  await within(running);
+  assert.ok(Math.abs(source.duration - 7.98) < 0.001);
 });
 
 test("a buffer 20 s ahead is below the lookahead and is read without waiting", async () => {

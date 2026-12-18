@@ -258,6 +258,52 @@ async function playUnder(policyFor, { waitForFinality = false, replay = false, a
   }
 }
 
+test("a paused viewer can seek beyond the first buffered fragment", async () => {
+  const item = readDashItem(MINT, HANDLE);
+  const home = await startPlayerHome(item, runtimePlayerPolicy, false);
+  const release = Promise.withResolvers();
+  let browser;
+  try {
+    const { chromium } = await importProductSmokePlaywright();
+    browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
+    const page = await browser.newPage();
+    // Hold the second video read so the browser cannot learn the duration
+    // from endOfStream. Discard it once the seek requests a new session.
+    let held = false;
+    await page.route("**/read_viewer", async (route) => {
+      const request = route.request();
+      if (!held && request.method() === "POST" && request.postDataJSON().segment_index === 1) {
+        held = true;
+        await release.promise;
+        return route.abort();
+      }
+      return route.continue();
+    });
+    const pending = page.waitForRequest((r) => r.url().endsWith("/read_viewer") &&
+      r.method() === "POST" && r.postDataJSON().segment_index === 1);
+    await page.goto(`${home.origin}/apps/elacity-player/?mint_id=${MINT}#home_token=demo-home-token`);
+    await pending;
+    const video = page.locator("video");
+    const timeline = await video.evaluate((v) => {
+      v.pause();
+      return { end: v.buffered.end(0), seekable: v.seekable.end(0) };
+    });
+    assert.ok(timeline.end < 1.1 && timeline.seekable >= 2.5, JSON.stringify(timeline));
+    await video.evaluate((v) => new Promise((resolve) => {
+      v.addEventListener("seeking", () => resolve(), { once: true });
+      v.currentTime = 2.5;
+    }));
+    release.resolve();
+    await page.waitForFunction(() => !document.querySelector("video").seeking, null, { timeout: 10000 });
+    assert.equal(await video.evaluate((v) => v.paused && Math.abs(v.currentTime - 2.5) < 0.1), true);
+    assert.equal(home.calls.open_viewer, 2);
+  } finally {
+    release.resolve();
+    await browser?.close();
+    home.close();
+  }
+});
+
 test("the Player pauses, seeks and replays DASH v2 under the Runtime policy", async () => {
   const seen = await playUnder(runtimePlayerPolicy, { replay: true });
   assert.notEqual(
