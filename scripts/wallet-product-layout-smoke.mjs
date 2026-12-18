@@ -528,6 +528,7 @@ function trackWalletRequests(page) {
 }
 
 async function assertNoErrors(page, server, label) {
+  await page.__waitForWalletIdle();
   const details = await page.evaluate(() => ({
     fixture: structuredClone(window.__walletFixture),
   }));
@@ -587,7 +588,7 @@ async function openAccountMenu(frame) {
 async function run(engine) {
   const server=await startServer(),tempDir=await mkdtemp(join(tmpdir(),'wallet-uiux-'));
   const browser=await ({chromium,webkit}[engine]).launch({...engine==='chromium'?productSmokeLaunchOptions():{},headless:true});
-  const pageWithErrors=async viewport=>{const page=await browser.newPage({viewport});page.__pageErrors=[];page.__consoleErrors=[];page.__requestFailures=[];page.on('pageerror',e=>page.__pageErrors.push(e.message));page.on('console',m=>{if(m.type()==='error')page.__consoleErrors.push(m.text());});page.on('requestfailed',r=>page.__requestFailures.push(r.url()));if(engine==='webkit')trackWalletRequests(page);return page;};
+  const pageWithErrors=async viewport=>{const page=await browser.newPage({viewport});page.__pageErrors=[];page.__consoleErrors=[];page.__requestFailures=[];page.on('pageerror',e=>page.__pageErrors.push(e.message));page.on('console',m=>{if(m.type()==='error')page.__consoleErrors.push(m.text());});page.on('requestfailed',r=>page.__requestFailures.push(r.url()));trackWalletRequests(page);return page;};
   try {
     const locked=await pageWithErrors({width:1280,height:900});await locked.goto(server.baseUrl+'/fixture-host.html?mode=locked');const lockedFrame=await walletFrame(locked);
     await lockedFrame.getByText('Open Wallet from Home.',{exact:true}).waitFor();assert(server.state.summaryCalls===0&&server.state.priceCalls===0&&server.state.balanceCalls.length===0,'a locked Wallet keeps its APIs closed');await locked.close();
@@ -639,12 +640,12 @@ async function run(engine) {
     assert(await frame.locator('textarea[name="recovery_key"]').inputValue()==='','Import starts without a recovery secret');
     assert(await frame.getByText('Requires fresh passkey verification.',{exact:true}).isVisible(),'Import explains its passkey approval');
     await frame.getByRole('button',{name:'Cancel',exact:true}).click();
-    if(engine==='webkit')await page.__waitForWalletIdle();await assertNoErrors(page,server,'dashboard journeys');await page.close();
+    await assertNoErrors(page,server,'dashboard journeys');await page.close();
     server.state.accounts=structuredClone(defaultState().accounts);server.state.approvals=[{...defaultState().approvals[0],request_id:'approved-send',status:'approved',approved_at:Math.floor(Date.now()/1000),proof_type:'siwe',intent:'transaction_intent',connector_id:'wallet-walletconnect',transaction_hash:'0x'+'ab'.repeat(32),reason:'Payment result needs checking'}];
     const rail=await pageWithErrors({width:390,height:844});await rail.goto(server.baseUrl+'/fixture-host.html?mode=rail',{waitUntil:'networkidle'});let railFrame=await walletFrame(rail);await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor();assert(await railFrame.locator('#wallet-approvals-badge').textContent()==='1','WalletConnect unfinished send counts in Activity');const railState=await railFrame.evaluate(()=>({presentation:document.documentElement.dataset.walletPresentation,heroNavHidden:document.querySelector('.wallet-hero-nav')?.hasAttribute('hidden')===true}));assert(railState.presentation==='rail'&&railState.heroNavHidden,'Rail keeps its reviewed presentation');await assertNoHorizontalOverflow(railFrame,'late phone result');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).click();await waitForCondition(()=>server.state.rejectBodies.length===1,5000,'dismissal');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor({state:'hidden'});
     server.state.approvals[0].completed_at=Math.floor(Date.now()/1000);
     // The restored rail delegates Activity/Settings to Home chrome. Exercise their visible app controls in a phone-width window.
-    if(engine==='webkit')await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.goto(server.baseUrl+'/fixture-host.html?mode=window',{waitUntil:'networkidle'});railFrame=await walletFrame(rail);
+    await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.goto(server.baseUrl+'/fixture-host.html?mode=window',{waitUntil:'networkidle'});railFrame=await walletFrame(rail);
     await railFrame.locator('.wallet-account').first().click();
     await railFrame.getByRole('button',{name:'Activity',exact:true}).click();
     const lateRow=railFrame.locator('.wallet-activity-row');
@@ -654,16 +655,16 @@ async function run(engine) {
     await assertNoHorizontalOverflow(railFrame,'phone late hash');
     for(const connector_id of ['wallet-metamask','wallet-unisat']){
       server.state.approvals=[{...server.state.approvals[0],status:'approved',connector_id,expires_at:Math.floor(Date.now()/1000)+300,transaction_hash:undefined}];
-      if(engine==='webkit')await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.reload({waitUntil:'networkidle'});railFrame=await walletFrame(rail);
+      await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.reload({waitUntil:'networkidle'});railFrame=await walletFrame(rail);
       await railFrame.locator('.wallet-account').first().waitFor();
       assert(await railFrame.locator('[data-wallet-request-id="approved-send"]').count()===0,`${connector_id} offers no second approval`);
     }
     for(const name of ['Scripted wallet','Phone <img src=x onerror=alert(1)>','界'.repeat(40),'x'.repeat(41)]){
-      server.state.accounts=[{account_id:'phone',address:sendAddress,connector_id:'wallet-walletconnect',proof_type:'siwe',chain_namespace:'eip155:8453',wallet_display_name:name,wallet_mark:'wallet'}];server.state.approvals=[];if(engine==='webkit')await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.reload({waitUntil:'networkidle'});railFrame=await walletFrame(rail);
+      server.state.accounts=[{account_id:'phone',address:sendAddress,connector_id:'wallet-walletconnect',proof_type:'siwe',chain_namespace:'eip155:8453',wallet_display_name:name,wallet_mark:'wallet'}];server.state.approvals=[];await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.reload({waitUntil:'networkidle'});railFrame=await walletFrame(rail);
       await railFrame.locator('.wallet-account .wallet-card-name').filter({hasText:name.length>40?'Your wallet':name}).waitFor();assert(await railFrame.locator('img[onerror]').count()===0,'wallet names render as text');await assertNoHorizontalOverflow(railFrame,'phone name');
       await railFrame.getByRole('button',{name:'Open settings',exact:true}).click();await railFrame.locator('#wallet-settings-drawer').waitFor();await assertNoHorizontalOverflow(railFrame,'phone settings');
     }
-    if(engine==='webkit')await rail.__waitForWalletIdle();await assertNoErrors(rail,server,'rail');await rail.close();console.log(`wallet-product-layout-smoke: PASS ${engine} (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)`);
+    await assertNoErrors(rail,server,'rail');await rail.close();console.log(`wallet-product-layout-smoke: PASS ${engine} (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)`);
   } finally {await browser.close().catch(()=>{});await server.close().catch(()=>{});if(process.env.KEEP_WALLET_UIUX_SMOKE_TMP!=='1')await rm(tempDir,{recursive:true,force:true});}
 }
 const selectedEngine=process.env.WALLET_LAYOUT_ENGINE;

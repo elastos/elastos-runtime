@@ -2380,8 +2380,8 @@ class ReleasePolicyTests(unittest.TestCase):
             queue.mkdir()
             for index, poll in enumerate(polls):
                 (queue / f"{index:03}").write_text(json.dumps({"jobs": [
-                    {"name": name, "status": status, "conclusion": conclusion}
-                    for name, status, conclusion in poll]}))
+                    item if isinstance(item, dict) else dict(zip(("name", "status", "conclusion"), item))
+                    for item in poll]}))
             (shims / "sleep").write_text("#!/bin/bash\n")
             (shims / "gh").write_text(textwrap.dedent("""\
                 #!/bin/bash
@@ -2421,6 +2421,44 @@ class ReleasePolicyTests(unittest.TestCase):
         done = [watch, gate, ("source-home-macos", "completed", "success"), ("lint", "completed", "cancelled")]
         status, cancels, used = self.run_cancel_watcher([[watch, gate], [watch, gate, macos], done, done])
         self.assertEqual((status, cancels, used), (0, [], 4))
+
+    def test_layout_failure_keeps_independent_checks_only_after_capsule_peers_pass(self):
+        peers = [(name, "completed", "success") for name in (
+            "test-capsules-rust", "check-release-musl (x86_64-unknown-linux-musl)",
+            "check-release-musl (aarch64-unknown-linux-musl)")]
+        browser = dict(name="test-capsules-browser", status="completed", conclusion="failure",
+                       steps=[dict(name="browser layout smokes", conclusion="failure")])
+        aggregate = ("test-capsules", "completed", "failure")
+        running = ("source-home-macos", "in_progress", None)
+        passed = ("source-home-macos", "completed", "success")
+        cancel = ["repos/elastos/elastos-runtime/actions/runs/7/cancel"]
+        eligible = [*peers, browser]
+        # The aggregate still fails. Preserve the independent work on both polls.
+        done = [*eligible, aggregate, passed]
+        self.assertEqual(self.run_cancel_watcher([[*eligible, running], [*eligible, aggregate, running],
+                                                  done, done]), (0, [], 4))
+        # Layout can stop before screenshots exist. Both layout and upload failures stay red.
+        def also_failed(step, result="failure"):
+            return dict(browser, steps=[*browser["steps"], dict(name=step, conclusion=result)])
+        upload_failed = [*peers, also_failed("wallet sign-in browser evidence"), aggregate, passed]
+        self.assertEqual(self.run_cancel_watcher([upload_failed, upload_failed]), (0, [], 2))
+        # A second failure must still stop the run, even after the layout failure.
+        self.assertEqual(self.run_cancel_watcher([[*eligible, running],
+                                                  [*eligible, aggregate, ("lint", "completed", "failure")]]),
+                         (0, cancel, 2))
+        for other in ([*peers, aggregate], [*peers, dict(browser, steps=[])],
+                      [*peers, dict(browser, steps=[dict(name="install browser layout smoke tools",
+                                                         conclusion="failure")])],
+                      [*peers, dict(browser, conclusion="timed_out")],
+                      [*peers, also_failed("wallet sign-in browser evidence", "timed_out")],
+                      [*peers, also_failed("other check")],
+                      [*peers[:-1], (peers[-1][0], "in_progress", None), browser],
+                      [*peers[:-1], (peers[-1][0], "completed", "failure"), browser],
+                      [*peers, browser, ("source-gate", "completed", "failure")],
+                      [*peers, browser, ("test-elastos", "completed", "timed_out")],
+                      *([*peers[:i], *peers[i+1:], browser] for i in range(len(peers)))):
+            with self.subTest(other=other):
+                self.assertEqual(self.run_cancel_watcher([[*other, running], done, done]), (0, cancel, 1))
 
     def test_disposable_refusals_run_on_mac_build_without_operator_inputs(self):
         mac_steps = steps("source-home-macos")
