@@ -580,6 +580,62 @@ button {
   width: 100%;
 }
 
+.listing-preview-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 6px 12px 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-elev);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.listing-preview-button svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
+
+.thumb .listing-preview-button {
+  position: absolute;
+  bottom: 10px;
+  left: 10px;
+  background: rgba(0, 0, 0, .8);
+  border-color: rgba(255, 255, 255, .32);
+  color: white;
+}
+
+.listing-preview-button:is(:hover, :focus-visible) {
+  outline: 2px solid var(--el-focus);
+  outline-offset: 2px;
+}
+
+[data-offer-preview] { margin-bottom: 16px; }
+
+#listing-preview {
+  width: min(680px, calc(100% - 24px));
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+
+#listing-preview::backdrop { background: rgba(0, 0, 0, .62); }
+#listing-preview .modal-title { margin-top: 0; }
+#listing-preview [data-preview-status] { margin: 0 0 12px; }
+#listing-preview [data-preview-player] { display: block; width: 100%; max-height: 52vh; }
+#listing-preview [hidden] { display: none; }
+#listing-preview video { background: black; border-radius: 8px; }
+
+:root[data-el-form-factor="phone"] .listing-preview-button,
+:root[data-el-form-factor="phone"] #listing-preview .modal-close {
+  min-width: 44px;
+  min-height: 44px;
+}
+
 .modal-header {
   position: relative;
   display: flex;

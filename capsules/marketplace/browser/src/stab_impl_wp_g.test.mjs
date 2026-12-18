@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { ACCESS_STATES, RUNTIME_CUSTODY_MINT_ID, viewerForListing } from "./listing.js";
 import { listingReadOutcome } from "./market-access.js";
 import { catalogCardControl } from "./market-card.js";
+import { publicPreview } from "./listing-preview.js";
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const PAGE_JS = readFileSync(here("../marketplace.js"), "utf8");
@@ -43,6 +44,34 @@ const MINT = "4c1e5a7d".padEnd(64, "0");
 const LEDGER = `0x${"ab".repeat(20)}`;
 const TOKEN = "0xad527f81";
 const KEY = `${LEDGER}|${TOKEN}`;
+
+test("the shelf repaints when the offer sheet starts their shared metadata read", async () => {
+  const cid = "Qm" + "T".repeat(44);
+  const listingMetadata = new Map();
+  const reads = [];
+  let finish;
+  let repaints = 0;
+  const contentReader = { json: (folder, path) => {
+    reads.push([folder, path]);
+    return new Promise((resolve) => { finish = resolve; });
+  } };
+  const body = ["metadataFacts", "readListingMetadata", "requestListingMetadata"].map(pageFunction).join("\n");
+  const api = new Function(
+    "listingMetadata", "pendingMetadataReads", "contentReader", "publicPreview", "MAX_LISTING_TITLE_CHARS",
+    "repaintAfterFinalityCheck", `${body}\nreturn { readListingMetadata, requestListingMetadata };`,
+  )(listingMetadata, new Map(), contentReader, publicPreview, pageConstant("MAX_LISTING_TITLE_CHARS"), () => repaints++);
+  const offer = api.readListingMetadata(cid);
+  api.requestListingMetadata([{ metadataCid: cid }]);
+  assert.deepEqual(reads, [[cid, "metadata.json"]]);
+  assert.equal(repaints, 0);
+  finish({ media: { previewURL: "self://preview.mp4", previewDuration: 15, mimeType: "video/mp4" } });
+  assert.deepEqual((await offer).preview, { seconds: 15, type: "video" });
+  assert.equal(listingMetadata.get(cid), await offer);
+  assert.equal(repaints, 1);
+  api.requestListingMetadata([{ metadataCid: cid }]);
+  assert.equal(reads.length, 1);
+  assert.equal(repaints, 1);
+});
 
 // STAB-04. The catalog join names the kind of a held mint (`contentKind`),
 // because the shelf leaves Granted and Asset listings out and the catalog row
@@ -162,15 +191,15 @@ test("j2_f9 a page coming back into view asks what its surface needs", () => {
   const watch = (name) => ({ pause: () => calls.push(`${name}.pause`), resume: () => calls.push(`${name}.resume`) });
   const document = { hidden: false };
   const onVisibilityChange = new Function(
-    "document", "finalityWatch", "accessWatch", "syncFinalityWatch", "ensureMediaTabData", "reloadMyListings",
+    "document", "finalityWatch", "accessWatch", "syncFinalityWatch", "ensureMediaTabData", "reloadMyListings", "previewDialog",
     `let shellVisible = true, pageVisible = true;\n${pageFunction("onVisibilityChange")}\nreturn onVisibilityChange;`,
   )(
     document, watch("finality"), watch("access"), () => calls.push("sync"),
-    () => calls.push("ensure"), () => calls.push("reload"),
+    () => calls.push("ensure"), () => calls.push("reload"), { close: () => calls.push("close preview") },
   );
   document.hidden = true;
   onVisibilityChange();
-  assert.deepEqual(calls, ["finality.pause", "access.pause"], "a hidden tab reads nothing");
+  assert.deepEqual(calls, ["close preview", "finality.pause", "access.pause"], "a hidden tab reads nothing");
 
   calls.length = 0;
   document.hidden = false;

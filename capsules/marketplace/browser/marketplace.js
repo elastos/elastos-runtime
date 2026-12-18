@@ -50,7 +50,8 @@ import { createAccessWatch, createReadSlots, listingReadOutcome } from "./src/ma
 // The one control each Explore card offers, from what the page knows.
 import { catalogCardControl, formatBadge } from "./src/market-card.js";
 // Covers and metadata come from this Home's own content store, with its token.
-import { createContentReader, hydrateContentImages } from "./src/content-reads.js";
+import { createContentReader, hydrateContentImages } from "./src/content-reads.js?v=marketplace-20261218c";
+import { createPreviewDialog, publicPreview } from "./src/listing-preview.js";
 import { sharedModelOffers, REMOTE_MODEL_ID, detailPublisher, rowSubtitle } from "./model-services.js?v=download-progress-20261112";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
 
@@ -130,26 +131,24 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     exploreSort: "newest",
   };
 
-  // What each item's published metadata says about itself: the title its
-  // creator typed and the cover they chose. Read once per item, from this
-  // Home's own content store, and kept only for as long as this page lives.
+  // The title, cover and public preview belong to the immutable metadata
+  // folder. An item that changes folders gets a new read, and a shelf and
+  // offer sheet showing the same folder can share one read.
   //
   // Presentation only. Price, quantity, availability and who may open it are
   // answered by Runtime in the listing itself and are never taken from here.
   const listingMetadata = new Map();
+  const pendingMetadataReads = new Map();
   // What identifies one item on this shelf.
   //
   // A listing this Home holds answers to its mint. An item known only to the
   // index has no mint here at all, and is named by the asset instead --
-  // channel and token, which is how the chain names it. Keying both on the
-  // mint alone gave every catalogue item the same empty key, so one item's
-  // title and cover appeared on all of them.
+  // channel and token, which is how the chain names it.
   const itemKey = (item) => item.mintId || item.catalogId || "";
   // What a price is denominated in, keyed by the token's address: its decimals
   // and the name a person knows it by. Read once from this Home, which holds
   // the same allow-list a mint is priced against.
   const payTokens = new Map();
-  const listingMetadataAsked = new Set();
 
   // What each purchase in flight is waiting for, keyed by mint. A purchase
   // lives in Runtime, not here: this only remembers what to show while this
@@ -258,6 +257,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     installedBadge: document.querySelector("#installed-badge"),
     detailModal: document.querySelector("#detail-modal"),
     detailContent: document.querySelector("#detail-content"),
+    previewDialog: document.querySelector("#listing-preview"),
     feeReplacementDialog: document.querySelector("#fee-replacement-dialog"),
     searchInput: document.querySelector("#search-input"),
     mediaHead: document.querySelector("#media-head"),
@@ -270,6 +270,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     importSubmit: document.querySelector("#import-listing-submit"),
     toast: document.querySelector("#toast"),
   };
+
+  const previewDialog = createPreviewDialog(els.previewDialog, contentReader);
 
   const categories = [
     { id: "apps", label: "Apps", icon: "package" },
@@ -413,6 +415,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (visible === pageVisible) return;
     pageVisible = visible;
     if (!visible) {
+      previewDialog.close();
       finalityWatch.pause();
       accessWatch.pause();
       return;
@@ -426,6 +429,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function bindEvents() {
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", previewDialog.close);
     els.importForm.addEventListener("submit", (event) => {
     event.preventDefault();
     importListing(els.importInput.value);
@@ -457,7 +461,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
     });
     document.addEventListener("keydown", (event) => {
-      if (els.feeReplacementDialog?.open) return;
+      if (els.feeReplacementDialog?.open || els.previewDialog.open) return;
       if (event.key === "Escape" && document.querySelector(".menu-list:not([hidden])")) {
         event.preventDefault();
         const trigger = document.activeElement?.closest(".menu")?.querySelector('[aria-expanded="true"]');
@@ -1456,6 +1460,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       state.catalogLoaded = false;
       state.shopsLoaded = false;
       state.shopAccess?.clear();
+      // The document is immutable, but the holder may be back online.
+      // Retry misses only on a deliberate refresh, never on a repaint.
+      for (const [cid, meta] of listingMetadata) {
+        if (meta === null) listingMetadata.delete(cid);
+      }
       // Every card's settled, failed or final state goes with the refresh
       // (D5, STAB-29): a card stuck on Unavailable is asked again.
       accessWatch.forget();
@@ -1936,7 +1945,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function cardTitle(listing) {
-    const meta = listingMetadata.get(itemKey(listing));
+    const meta = listingMetadata.get(listing.metadataCid);
     return (meta && meta.title) || listing.displayName;
   }
 
@@ -2054,7 +2063,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       </section>
     `).join("");
     bindAppActions(els.storeSections);
-    requestListingMetadata(sorted.slice(0, 4 * EXPLORE_GROUPS.length));
+    requestListingMetadata([...filteredLocalShelf, ...groups.flatMap((group) => group.listings.slice(0, group.limit))]);
   }
 
   // The end of a section in My listings: where a new item of that kind comes
@@ -2297,7 +2306,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const kind = exploreGroupFor(listing).shape === "page" ? "doc" : "video";
     const mint = escapeAttr(listing.mintId);
     const state = cardStateName(listing);
-    const meta = listingMetadata.get(itemKey(listing));
+    const meta = listingMetadata.get(listing.metadataCid);
     const title = (meta && meta.title) || listing.displayName;
     const cover = meta && meta.coverCid ? escapeAttr(meta.coverCid) : "";
     const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
@@ -2347,6 +2356,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <span class="tag left">${escapeHtml(formatBadge(listing))}</span>
         ${statusTag(state, listing)}
         ${play}
+        ${meta?.preview ? previewButton(listing.metadataCid, title, meta.preview) : ""}
       </div>
       <div class="card-body">
         <h3 class="card-title" title="${escapeAttr(title)}">${escapeHtml(title)}</h3>
@@ -2583,6 +2593,43 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return `<svg class="icon ${extraClass}"${style ? ` style="${escapeAttr(style)}"` : ""} aria-hidden="true"><use href="#${escapeAttr(id)}"/></svg>`;
   }
 
+  // A pasted link can open the offer sheet before the shelf has read the
+  // item. Both views share the same immutable folder's presentation facts.
+  function readListingMetadata(cid) {
+    if (listingMetadata.get(cid)) return listingMetadata.get(cid);
+    if (!pendingMetadataReads.has(cid)) {
+      pendingMetadataReads.set(cid, contentReader.json(cid, "metadata.json").then((document) => {
+        const meta = document ? metadataFacts(document) : null;
+        listingMetadata.set(cid, meta);
+        pendingMetadataReads.delete(cid);
+        // Either the offer sheet or the shelf could have started this read.
+        if (meta && (meta.title || meta.coverCid || meta.preview)) repaintAfterFinalityCheck();
+        return meta;
+      }));
+    }
+    return pendingMetadataReads.get(cid);
+  }
+
+  function previewButton(cid, title, preview) {
+    return `<button type="button" class="listing-preview-button" data-action="play-preview"
+      data-preview-cid="${escapeAttr(cid)}" data-preview-type="${preview.type}" data-preview-duration="${preview.seconds}"
+      data-preview-title="${escapeAttr(title)}" aria-haspopup="dialog"
+      aria-label="Preview ${escapeAttr(title)} for ${preview.seconds} seconds">
+      ${spriteIcon("i-play", "fill")}Preview · ${preview.seconds}s</button>`;
+  }
+
+  async function showOfferPreview(listing) {
+    const slot = els.detailContent.querySelector("[data-offer-preview]");
+    const uri = listing.asset.uri;
+    const cid = uri.startsWith("elastos://") ? cidOrEmpty(uri.slice("elastos://".length)) : "";
+    if (!slot || !cid) return;
+    const meta = await readListingMetadata(cid);
+    if (!slot.isConnected || currentOfferListing !== listing || !meta?.preview) return;
+    slot.innerHTML = previewButton(cid, listing.asset.title || meta.title || "Protected item", meta.preview);
+    slot.hidden = false;
+    bindAppActions(slot);
+  }
+
   // Reads each item's published metadata document from this Home's own node,
   // once, and redraws when they arrive.
   //
@@ -2590,33 +2637,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // see their items immediately with the file names Runtime already sent, and
   // gain the titles and covers a moment later. A document that never arrives
   // costs a cover, never a row.
-  async function requestListingMetadata(listings) {
-    const pending = listings.filter((listing) =>
-      listing.metadataCid && itemKey(listing) && !listingMetadataAsked.has(itemKey(listing)));
-    if (!pending.length) {
-      return;
-    }
-    for (const listing of pending) {
-      listingMetadataAsked.add(itemKey(listing));
-    }
-    const found = await Promise.all(pending.map(async (listing) => {
-      // A document this Home cannot read is a cover it does not show.
-      const document = await contentReader.json(listing.metadataCid, "metadata.json");
-      return document ? { key: itemKey(listing), ...metadataFacts(document) } : null;
-    }));
-    let learned = false;
-    for (const entry of found) {
-      if (entry && entry.key && (entry.title || entry.coverCid)) {
-        listingMetadata.set(entry.key, entry);
-        learned = true;
+  function requestListingMetadata(listings) {
+    for (const { metadataCid: cid } of listings) {
+      if (cid && !listingMetadata.has(cid) && !pendingMetadataReads.has(cid)) {
+        void readListingMetadata(cid);
       }
-    }
-    if (learned) {
-      render();
     }
   }
 
-  // The two things this shelf takes from a published metadata document, each
+  // The facts this shelf takes from a published metadata document, each
   // bounded and screened. Everything else in that document is ignored here:
   // what an item costs and who may open it are Runtime's answers.
   function metadataFacts(document) {
@@ -2630,6 +2659,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return {
       title: name.slice(0, MAX_LISTING_TITLE_CHARS),
       coverCid,
+      preview: publicPreview(source),
     };
   }
 
@@ -3558,6 +3588,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <button class="modal-close" type="button" data-action="close-detail" aria-label="Close">${icons.close}</button>
       </header>
       <div class="modal-body">
+        <div data-offer-preview hidden></div>
         <div class="offer-sheet-status" role="status">${notes
           .map((note) => `<p class="store-inline-note offer-terms-note">${escapeHtml(note)}</p>`)
           .join("")}</div>
@@ -3596,6 +3627,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       </footer>
     `;
     bindAppActions(els.detailContent);
+    void showOfferPreview(listing);
     restoreOfferSheetFocus(focusMark);
   }
 
@@ -4668,6 +4700,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
         if (action === "refresh-media") {
           refreshMediaSurface(target);
+        }
+        if (action === "play-preview") {
+          void previewDialog.play(target);
         }
         if (action === "retry-market") {
           if (state.catalogLoading) {

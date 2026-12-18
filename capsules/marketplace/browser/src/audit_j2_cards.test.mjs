@@ -199,15 +199,18 @@ test("audit_j2_f5 Refresh asks again for a card that settled as unavailable", as
 
   // The page's own Refresh, then the render that shows the same cards again.
   const state = { mediaRefreshing: false, mediaTab: "explore", catalogLoaded: true, shopsLoaded: true };
+  const listingMetadata = new Map([["available", { title: "A film" }], ["unavailable", null]]);
   const refresh = new Function(
     "state", "loadMediaData", "loadCatalogItems", "loadPayTokens", "loadShopsData", "render", "showToast",
-    "refreshSummary", "accessWatch",
+    "refreshSummary", "accessWatch", "listingMetadata",
     `async ${pageFunction("refreshMediaSurface")}\nreturn refreshMediaSurface;`,
   )(
     state, async () => {}, async () => {}, async () => {}, async () => {},
-    () => watch.show([KEY]), () => {}, () => "", watch,
+    () => watch.show([KEY]), () => {}, () => "", watch, listingMetadata,
   );
   await refresh(null);
   for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
   assert.equal(reads, 2, "an explicit Refresh must read the card's listing again");
+  assert.deepEqual([...listingMetadata], [["available", { title: "A film" }]],
+    "Refresh retries missing documents and keeps cached titles, covers and previews");
 });

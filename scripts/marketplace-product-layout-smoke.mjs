@@ -37,6 +37,8 @@ const mediaMetadataCid = "QmX1KSGkt3fLX5GsuN7wVWrCj55PSnfbk4JJ2BTY2QRJ7F";
 const mediaBareMetadataCid = "QmUwdnvSofKYGnBSWwqtgnEJLWMPD9fDv9ZdvSrbFSg7ov";
 // What a creator hands out: `elastos://` and the listing package's CID.
 const importedListingUri = "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76";
+const importedPreviewCid = "Qm" + "T".repeat(44);
+const importedMetadataPath = `/content/${importedPreviewCid}/metadata.json`;
 const mediaPayToken = "0x1111111111111111111111111111111111111111";
 const mediaSellerAddress = "0x2222222222222222222222222222222222222222";
 const localMediaLedger = "0x2222222222222222222222222222222222222223";
@@ -220,6 +222,7 @@ const marketInvalidStartLink = `elastos://Qm${"S".repeat(44)}`;
 // word: the scenario item, an item with a purchase in progress through the
 // other path (`current: null`), and two items this Home already holds.
 const marketScenarioLink = `elastos://Qm${"A".repeat(44)}`;
+const marketOtherAssetLink = `elastos://Qm${"X".repeat(44)}`;
 const marketNullRaceLink = `elastos://Qm${"B".repeat(44)}`;
 const marketPurchasedLink = `elastos://Qm${"C".repeat(44)}`;
 const marketCreatorLink = `elastos://Qm${"D".repeat(44)}`;
@@ -1462,9 +1465,26 @@ function startServer() {
       if (url.pathname.endsWith("/metadata.json")) {
         const token = String(request.headers["x-elastos-home-token"] || "");
         requestLog.push({ path: url.pathname, token });
-        // Only one item has a published document here. The others fall back
-        // to the file name Runtime already sent, which is what a shelf shows
-        // for anything minted before covers existed.
+        // The listing reaches this Home before its metadata is available.
+        if (token === normalToken && url.pathname === importedMetadataPath && !state[token].importedMetadataReady) {
+          json(response, {}, 404);
+          return;
+        }
+        // Both paths to a purchase can show an optional public clip.
+        if (token && [marketAssetLinkCid, importedPreviewCid].some((cid) =>
+          url.pathname === `/content/${cid}/metadata.json`)) {
+          json(response, {
+            media: { previewURL: "self://preview.mp4", previewDuration: 5, mimeType: "video/mp4" },
+          });
+          return;
+        }
+        // Other direct links in this fixture carry no preview.
+        if (token && [marketForeignAssetLink, marketScenarioLink, marketOtherAssetLink, marketNullRaceLink,
+          marketGoneRecordedLink, marketUnknownLink, marketUnresolvedLink, marketPurchasedLink,
+          marketCreatorLink].some((link) => url.pathname === `/content/${link.slice("elastos://".length)}/metadata.json`)) {
+          json(response, { media: {} });
+          return;
+        }
         if (!token || !url.pathname.startsWith(`/content/${mediaMetadataCid}/`)) {
           response.writeHead(404, {
             "access-control-allow-origin": "null",
@@ -1480,6 +1500,13 @@ function startServer() {
           description: "A rabbit, at some length.",
           image: `ipfs://${mediaCoverCid}`,
         });
+        return;
+      }
+      if (url.pathname === `/content/${marketAssetLinkCid}/preview.mp4`) {
+        const token = String(request.headers["x-elastos-home-token"] || "");
+        requestLog.push({ path: url.pathname, token });
+        // A malformed response must leave the offer sheet usable.
+        json(response, {});
         return;
       }
       if (url.pathname.startsWith("/content/")) {
@@ -1646,6 +1673,7 @@ function startServer() {
                 quantity: "0x9",
                 price: "0xa",
               }),
+              metadata_cid: importedPreviewCid,
               // An item that just arrived is the newest thing on the shelf,
               // which is also where a person looks for it.
               published_at: 1_800_000_000,
@@ -2668,22 +2696,24 @@ async function run() {
       title: node.querySelector(".card-title")?.textContent?.trim() || "",
       meta: node.querySelector(".card-meta")?.textContent?.trim() || "",
       cover: node.querySelector(".app-icon-img")?.dataset.contentCid || "",
+      preview: !!node.querySelector('[data-action="play-preview"]'),
     }));
     // The line under the title names the file, because that differs from the
     // title and says which copy this is.
     assert(
       titled.title === "Big Buck Bunny"
         && /Creator Video/.test(titled.meta)
-        && titled.cover === mediaCoverCid,
+        && titled.cover === mediaCoverCid && !titled.preview,
       "A published document gives a card its title and cover, with the file still named beneath",
       titled,
     );
     const untitled = await frame.locator(`.card[data-mint="${mediaSongMint}"]`).evaluate((node) => ({
       title: node.querySelector(".card-title")?.textContent?.trim() || "",
       cover: node.querySelector(".app-icon-img")?.getAttribute("src") || "",
+      preview: !!node.querySelector('[data-action="play-preview"]'),
     }));
     assert(
-      untitled.title === "A Song.mp3" && untitled.cover === "",
+      untitled.title === "A Song.mp3" && untitled.cover === "" && !untitled.preview,
       "An item with no published document keeps its file name and its placeholder",
       untitled,
     );
@@ -3334,6 +3364,8 @@ async function run() {
       "Marketplace must not ask Runtime about a link it already knows is wrong -- neither the listing read nor the import",
     );
 
+    const importedMiss = page.waitForResponse((response) =>
+      response.url().endsWith(importedMetadataPath) && response.status() === 404);
     await frame.locator("#import-listing-uri").fill(importedListingUri);
     await frame.locator("#import-listing-submit").click();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/import_runtime_custody", 1);
@@ -3349,6 +3381,14 @@ async function run() {
     await ensureCard(mediaImportedMint);
     const importedCard = frame.locator(`.store-row-media[data-mint="${mediaImportedMint}"]`);
     await importedCard.locator('[data-action="buy-media"]').waitFor();
+    await importedMiss;
+    assert(await importedCard.locator('[data-action="play-preview"]').count() === 0,
+      "A missing document must leave Buy available without a preview");
+    state[normalToken].importedMetadataReady = true;
+    await frame.locator('[data-action="refresh-media"]').click();
+    await importedCard.locator(`[data-action="play-preview"][data-preview-cid="${importedPreviewCid}"]`).waitFor();
+    assert(requestLog.filter((entry) => entry.path === importedMetadataPath && entry.token === normalToken).length === 2,
+      "Refresh must retry a failed metadata read exactly once");
     const importedRowText = await importedCard.textContent();
     assert(
       // The control says what it does: an item this Home does not hold is
@@ -3376,6 +3416,23 @@ async function run() {
       await frame.evaluate(() => document.activeElement?.classList.contains("modal-close") === true),
       "The offer sheet must open with focus on its Close, not on a Buy",
     );
+    const previewButton = frame.locator('#detail-modal.active [data-action="play-preview"]');
+    const previewPath = `/content/${marketAssetLinkCid}/preview.mp4`;
+    const previewRequests = () => requestLog.filter((entry) => entry.path === previewPath);
+    const paymentRequests = () => requestLog.filter((entry) =>
+      ["/api/provider/object/buy", "/api/provider/object/buy_offer"].includes(entry.path)).length;
+    const paymentsBeforePreview = paymentRequests();
+    await previewButton.waitFor();
+    assert(previewRequests().length === 0, "Opening the listing must not fetch the preview");
+    await previewButton.press("Enter");
+    await frame.locator("#listing-preview[open] [data-retry-preview]").waitFor();
+    assert(previewRequests().length === 1 && previewRequests()[0].token === normalToken,
+      "Preview must read only the advertised clip with the current Home token");
+    await frame.locator("#listing-preview [data-retry-preview]").press("Escape");
+    await frame.locator("#listing-preview").waitFor({ state: "hidden" });
+    assert(paymentRequests() === paymentsBeforePreview
+      && await previewButton.evaluate((button) => button === document.activeElement),
+      "Closing a failed preview returns to the same listing without starting a purchase");
     // Each Buy names who it buys from and at what price, for a person who
     // cannot see the row around it (UI-M5).
     const buyALabel = await frame
@@ -3508,6 +3565,7 @@ async function run() {
     await frame.locator("#import-listing-submit").click();
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     const foreignSheetText = await frame.locator("#detail-modal").textContent();
+    assert(await previewButton.count() === 0, "An older listing must not inherit another listing’s preview");
     assert(
       /Opens on ela\.city/.test(foreignSheetText || ""),
       "A foreign listing's sheet must say it opens on ela.city",
@@ -3569,9 +3627,12 @@ async function run() {
     // in the background. What it must never do is repaint whatever sheet is
     // open by the time its next tick lands -- proven here by opening a
     // different item's sheet and letting a tick pass over it undisturbed.
-    const exploreBuyOfferRequestsBefore = requestLog.filter((entry) => entry.path === "/api/provider/object/buy_offer").length;
+    const offerRequests = () => requestLog.filter((entry) =>
+      entry.path === "/api/provider/object/buy_offer" && entry.token === normalToken);
+    const exploreBuyOfferRequestsBefore = offerRequests().length;
     await frame.locator('#detail-modal .offer-row [data-action="buy-offer"]').click();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/buy_offer", exploreBuyOfferRequestsBefore + 1);
+    const explorePoll = JSON.stringify(offerRequests().at(-1).body);
     await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
 
     await frame.locator("#import-listing-uri").fill(marketForeignAssetLink);
@@ -3584,7 +3645,8 @@ async function run() {
     await page.waitForTimeout(4500);
     const foreignSheetTextAfterTick = await frame.locator("#detail-modal").textContent();
     assert(
-      foreignSheetTextAfterTick === foreignSheetTextBeforeTick
+      offerRequests().filter((entry) => JSON.stringify(entry.body) === explorePoll).length >= 2
+        && foreignSheetTextAfterTick === foreignSheetTextBeforeTick
         && /Opens on ela\.city/.test(foreignSheetTextAfterTick || "")
         && (await frame.locator("#detail-modal .offer-row").count()) === 1,
       "A background buy still polling for one item must never repaint another item's open sheet",
@@ -3605,9 +3667,11 @@ async function run() {
     };
     const pendingAdoptionToast = "Bought. Use Download copy to add it to your Library here.";
     const offerRow = (seller) => frame.locator(`#detail-modal .offer-row[data-seller="${seller}"]`);
-    const buyOfferCount = () => requestLog.filter((entry) => entry.path === "/api/provider/object/buy_offer").length;
+    // Only the exact repeat of the pending Explore purchase is a status poll.
+    // A tick for it can arrive during any of the other sellers' checks.
+    const buyOfferCount = () => offerRequests().filter((entry) => JSON.stringify(entry.body) !== explorePoll).length;
     const pressBuy = async (seller) => {
-      const before = buyOfferCount();
+      const before = offerRequests().length;
       await offerRow(seller).locator('[data-action="buy-offer"]').click();
       await waitForRequestCount(requestLog, normalToken, "/api/provider/object/buy_offer", before + 1);
     };
@@ -4545,7 +4609,7 @@ async function run() {
       const refreshed = marketScenarioListingFixture();
       // A different asset cannot continue the purchase, even on the same chain row.
       const otherAsset = marketScenarioListingFixture();
-      otherAsset.asset.uri = `elastos://Qm${"X".repeat(44)}`;
+      otherAsset.asset.uri = marketOtherAssetLink;
       scenario.refreshedListing = otherAsset;
       await pendingBuyFrame.locator("#import-listing-uri").fill(otherAsset.asset.uri);
       await pendingBuyFrame.locator("#import-listing-submit").click();
@@ -4718,10 +4782,14 @@ async function run() {
     // failure, so it is named here rather than counted.
     const metadataMisses = nonOkResponses.filter((entry) =>
       entry.url.endsWith(`/content/${mediaBareMetadataCid}/metadata.json`) && entry.status === 404);
+    const importedMisses = nonOkResponses.filter((entry) =>
+      entry.url.endsWith(importedMetadataPath) && entry.status === 404 && entry.token === normalToken);
+    assert(importedMisses.length === 1, "Only the first imported preview document read should fail", importedMisses);
     // The deliberate `/listing` refusals whose wording the sheet test reads.
     const listingRefusals = nonOkResponses.filter((entry) =>
       entry.url.endsWith("/api/apps/marketplace/listing") && [400, 404, 409, 503].includes(entry.status));
-    const unexpectedNonOk = nonOkResponses.filter((entry) => !metadataMisses.includes(entry) && !listingRefusals.includes(entry));
+    const unexpectedNonOk = nonOkResponses.filter((entry) =>
+      !metadataMisses.includes(entry) && !importedMisses.includes(entry) && !listingRefusals.includes(entry));
     assert(
       metadataMisses.length > 0,
       "An item with no published document must be answered, not left hanging",

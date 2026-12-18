@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="./elastos-ui.css">
   <script type="module" src="./model-management.js?v=download-progress-20261112"></script>
   <script src="./elastos-drawer.js"></script>
-  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261203a">
+  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261218c">
   <link rel="stylesheet" href="media-studio.css?v=marketplace-20261125a">
 </head>
 <body>
@@ -163,6 +163,22 @@
   <div id="detail-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-label="App details">
     <article id="detail-content" class="app-detail-modal" tabindex="-1"></article>
   </div>
+  <dialog id="listing-preview" class="app-detail-modal" aria-labelledby="preview-heading" aria-describedby="preview-status">
+    <header class="modal-header">
+      <div class="modal-title-section">
+        <h2 class="modal-title" id="preview-heading">Preview</h2>
+        <div data-preview-title></div>
+      </div>
+      <button type="button" class="modal-close" data-action="close-preview" aria-label="Close preview">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 6 12 12 M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div class="modal-body">
+      <p id="preview-status" data-preview-status role="status"></p>
+      <div data-preview-frame></div>
+      <button class="modal-btn secondary" type="button" data-retry-preview hidden>Try again</button>
+    </div>
+  </dialog>
   <dialog id="fee-replacement-dialog" class="app-detail-modal" aria-labelledby="fee-replacement-title">
     <form novalidate>
       <div class="modal-body">
@@ -182,6 +198,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="marketplace.js?v=marketplace-20261218b"></script>
+  <script type="module" src="marketplace.js?v=marketplace-20261218c"></script>
 </body>
 </html>
