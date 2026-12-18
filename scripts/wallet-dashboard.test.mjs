@@ -104,11 +104,31 @@ for (const engine of ['chromium','webkit']) {
       f.fixture.state.balanceValues[homeAddress]['base-mainnet']=String(75n*10n**16n);
       await f.refresh(); await card.locator('.wallet-chip').filter({hasText:/0\.75 ETH$/}).waitFor();
       assert.equal(await card.locator('.wallet-chip').filter({hasText:/125 ELA$/}).count(),1);
+      // The previous render already shows four addresses. Check both refreshed records.
+      f.fixture.state.connected[0].label='Home on ESC and Base';
       f.fixture.state.connected.push({...f.fixture.state.connected[0], account_id:'home-base', chain_namespace:'eip155:8453'});
-      await f.refresh(); await f.wallet.locator('#wallet-account-state').filter({hasText:'4 addresses'}).waitFor();
+      f.fixture.state.balanceValues[homeAddress]['base-mainnet']=String(625n*10n**15n);
+      await f.refresh();
+      await card.locator('.wallet-card-name').filter({hasText:'Home on ESC and Base'}).waitFor();
+      await card.locator('.wallet-chip').filter({hasText:/0\.625 ETH$/}).waitFor();
+      await f.wallet.locator('#wallet-account-state').filter({hasText:'4 addresses'}).waitFor();
       assert.equal(await f.wallet.locator('[data-wallet-account-detail="home-address"]').count(),1);
-      f.fixture.state.balanceValues[homeAddress]['base-mainnet']='0'; await f.refresh();
-      await card.locator('.wallet-chip').filter({hasText:/0\.75 ETH$/}).waitFor({state:'detached'});
+      // Unavailable balances also hide the chip. Require a successful zero read for this account.
+      f.fixture.state.balanceValues[homeAddress]['base-mainnet']='0';
+      const [zero]=await Promise.all([
+        f.page.waitForResponse(response=>{
+          const request=response.request();
+          if(request.method()!=='POST'||new URL(response.url()).pathname!=='/api/provider/chain/balance')return false;
+          const body=request.postDataJSON();
+          return body.address===homeAddress && body.network==='base-mainnet';
+        }),
+        f.refresh(),
+      ]);
+      assert(zero.ok());
+      const reply=await zero.json();
+      assert.equal(reply.status,'ok');
+      assert.equal(reply.data.balance_hex,'0x0');
+      await card.locator('.wallet-chip').filter({hasText:/ ETH$/}).waitFor({state:'detached'});
       assert.equal(await card.locator('.wallet-chip').filter({hasText:/125 ELA$/}).count(),1);
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
