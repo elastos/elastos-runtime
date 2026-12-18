@@ -49,6 +49,8 @@ export function createLibraryDialog({
   // General shows what a person can read or act on, omitting a row rather
   // than showing "-"; Details keeps the one address and content ID.
   function showProperties(object) {
+    delete dialog.dataset.previewUri;
+    onBeforeClose();
     const file = !isDirectory(object);
     const trashed = inTrash(object);
     const blocked = isBlockedObject(object);

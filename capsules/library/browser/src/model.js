@@ -215,11 +215,26 @@ export function visibilityContract(object) {
 
 export function previewKind(object) {
   if (!object || isDirectory(object)) return "";
-  const mime = String(object.mime || "");
+  const mime = String(object.mime || "").toLowerCase();
   const name = String(object.name || "").toLowerCase();
-  if (mime.startsWith("image/")) return "image";
-  if (mime.startsWith("video/")) return "video";
-  if (mime.startsWith("audio/")) return "audio";
+  if (
+    mime.startsWith("image/") ||
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp", ".svg"].some((ext) => name.endsWith(ext))
+  ) {
+    return "image";
+  }
+  if (
+    mime.startsWith("video/") ||
+    [".mp4", ".m4v", ".webm", ".mov", ".ogv"].some((ext) => name.endsWith(ext))
+  ) {
+    return "video";
+  }
+  if (
+    mime.startsWith("audio/") ||
+    [".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac"].some((ext) => name.endsWith(ext))
+  ) {
+    return "audio";
+  }
   if (
     mime.startsWith("text/") ||
     [

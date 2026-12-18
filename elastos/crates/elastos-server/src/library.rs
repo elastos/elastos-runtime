@@ -7,11 +7,11 @@ pub(crate) use quorum_listing::{
     quorum_listing_recovery_recorded,
 };
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{Cursor, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context as _};
@@ -4646,12 +4646,26 @@ fn library_object(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Res
     let mut blocked_reason = None;
     let (size, revision, content_cid) = if is_dir {
         (0, directory_revision(&target.path, &target.uri)?, None)
+    } else if let Some(cached) =
+        cached_library_file_projection(&target.path, principal_id, metadata.as_ref())
+    {
+        (cached.0, cached.1, Some(cached.2))
     } else {
         match read_library_file_bytes(data_dir, principal_id, &target) {
             Ok(bytes) => {
-                let revision = format!("rev:{}", hex::encode(Sha256::digest(&bytes)));
-                let content_cid = raw_sha256_cid(&bytes)?;
-                (bytes.len() as u64, revision, Some(content_cid))
+                let digest = Sha256::digest(&bytes);
+                let revision = format!("rev:{}", hex::encode(digest));
+                let content_cid = raw_sha256_cid_from_digest(&digest)?;
+                let plaintext_size = bytes.len() as u64;
+                store_library_file_projection(
+                    &target.path,
+                    principal_id,
+                    metadata.as_ref(),
+                    plaintext_size,
+                    &revision,
+                    &content_cid,
+                );
+                (plaintext_size, revision, Some(content_cid))
             }
             Err(err) if is_unencrypted_principal_root_object(&err) => {
                 blocked_reason = Some("protected_principal_root_object_not_encrypted".to_string());
@@ -4868,11 +4882,129 @@ fn is_public_uri(localhost_root: &str, uri: &str) -> bool {
     uri == public_root || uri.starts_with(&format!("{public_root}/"))
 }
 
-fn raw_sha256_cid(bytes: &[u8]) -> anyhow::Result<String> {
-    let digest = Sha256::digest(bytes);
-    let multihash = cid::multihash::Multihash::<64>::wrap(0x12, &digest)
+#[cfg(unix)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+struct LibraryProjectionKey {
+    path: PathBuf,
+    principal_id: String,
+    dev: u64,
+    ino: u64,
+    file_len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+const MAX_LIBRARY_PROJECTION_CACHE_ENTRIES: usize = 4096;
+
+#[cfg(unix)]
+static LIBRARY_PROJECTION_CACHE: OnceLock<
+    Mutex<HashMap<LibraryProjectionKey, (u64, String, String)>>,
+> = OnceLock::new();
+
+#[cfg(unix)]
+fn library_projection_key(
+    path: &Path,
+    principal_id: &str,
+    metadata: Option<&fs::Metadata>,
+) -> Option<LibraryProjectionKey> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = metadata?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(LibraryProjectionKey {
+        path: path.to_path_buf(),
+        principal_id: principal_id.to_string(),
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        file_len: metadata.len(),
+        mtime_sec: metadata.mtime(),
+        mtime_nsec: metadata.mtime_nsec(),
+        ctime_sec: metadata.ctime(),
+        ctime_nsec: metadata.ctime_nsec(),
+    })
+}
+
+fn cached_library_file_projection(
+    path: &Path,
+    principal_id: &str,
+    metadata: Option<&fs::Metadata>,
+) -> Option<(u64, String, String)> {
+    #[cfg(unix)]
+    {
+        let key = library_projection_key(path, principal_id, metadata)?;
+        let cache = LIBRARY_PROJECTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            return guard.get(&key).cloned();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, principal_id, metadata);
+    None
+}
+
+fn store_library_file_projection(
+    path: &Path,
+    principal_id: &str,
+    metadata: Option<&fs::Metadata>,
+    plaintext_size: u64,
+    revision: &str,
+    content_cid: &str,
+) {
+    #[cfg(unix)]
+    {
+        let Some(key) = library_projection_key(path, principal_id, metadata) else {
+            return;
+        };
+        let cache = LIBRARY_PROJECTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_LIBRARY_PROJECTION_CACHE_ENTRIES && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(
+                key,
+                (
+                    plaintext_size,
+                    revision.to_string(),
+                    content_cid.to_string(),
+                ),
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (
+        path,
+        principal_id,
+        metadata,
+        plaintext_size,
+        revision,
+        content_cid,
+    );
+}
+
+fn invalidate_library_file_projection(path: &Path) {
+    #[cfg(unix)]
+    if let Some(cache) = LIBRARY_PROJECTION_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.retain(|key, _| key.path != path);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn raw_sha256_cid_from_digest(digest: &[u8]) -> anyhow::Result<String> {
+    let multihash = cid::multihash::Multihash::<64>::wrap(0x12, digest)
         .map_err(|err| anyhow!("failed to build raw content CID: {err}"))?;
     Ok(cid::Cid::new_v1(0x55, multihash).to_string())
+}
+
+fn raw_sha256_cid(bytes: &[u8]) -> anyhow::Result<String> {
+    let digest = Sha256::digest(bytes);
+    raw_sha256_cid_from_digest(&digest)
 }
 
 fn is_unencrypted_principal_root_object(err: &anyhow::Error) -> bool {
@@ -4980,6 +5112,7 @@ fn write_library_file_bytes(
         }
         Err(err) => return Err(err),
     }
+    invalidate_library_file_projection(&target.path);
     let object = library_object(data_dir, principal_id, &target.uri)?;
     append_library_event(
         data_dir,
@@ -8741,6 +8874,8 @@ fn move_library_file(
         &bytes,
     )?;
     fs::remove_file(&from.path)?;
+    invalidate_library_file_projection(&from.path);
+    invalidate_library_file_projection(&to.path);
     move_publish_record(data_dir, principal_id, &from.uri, &to.uri)
 }
 
@@ -13191,5 +13326,23 @@ mod publish_tests {
         assert!(
             validate_shared_access_recipient_proof("person:local:alice", Some(&proof)).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn library_object_projection_cache_reuses_and_invalidates_on_write() {
+        let home = home("did:key:z6MkProjCache").await;
+        home.write("Documents/sample.txt", b"hello-first").await;
+        let first = home.stat("Documents/sample.txt").await;
+        let second = home.stat("Documents/sample.txt").await;
+        assert_eq!(first["size"], second["size"]);
+        assert_eq!(first["revision"], second["revision"]);
+        assert_eq!(first["content_cid"], second["content_cid"]);
+
+        home.write("Documents/sample.txt", b"hello-updated-payload")
+            .await;
+        let third = home.stat("Documents/sample.txt").await;
+        assert_eq!(third["size"], 21);
+        assert_ne!(third["revision"], first["revision"]);
+        assert_ne!(third["content_cid"], first["content_cid"]);
     }
 }

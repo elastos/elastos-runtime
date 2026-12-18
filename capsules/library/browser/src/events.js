@@ -16,6 +16,7 @@ export function bindLibraryEvents({
   navigate,
   navigateBack,
   navigateForward,
+  navigatePreview,
   navigateUp,
   objectByUri,
   openObject,
@@ -223,6 +224,16 @@ export function bindLibraryEvents({
       hideMenu();
       hideDialog();
       clearSelection();
+      return;
+    }
+    if (
+      (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
+      isDialogOpen(elements) &&
+      elements.dialog?.dataset?.previewUri &&
+      typeof navigatePreview === "function"
+    ) {
+      event.preventDefault();
+      void navigatePreview(event.key === "ArrowLeft" ? -1 : 1);
       return;
     }
     const editable = event.target.closest?.("input, textarea, select, [contenteditable='true']");
