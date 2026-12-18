@@ -1865,8 +1865,6 @@ dependencies = [
  "axum-server",
  "rcgen 0.13.2",
  "time",
- "tokio",
- "tokio-rustls",
  "tracing",
 ]
 
