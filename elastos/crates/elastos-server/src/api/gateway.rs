@@ -63,6 +63,8 @@ mod gateway_capsule_catalog;
 mod gateway_collaboration_presence;
 #[path = "gateway_creator_channels.rs"]
 mod gateway_creator_channels;
+#[path = "gateway_creator_drafts.rs"]
+mod gateway_creator_drafts;
 #[path = "gateway_creator_recovery.rs"]
 mod gateway_creator_recovery;
 #[path = "gateway_custody.rs"]
@@ -175,6 +177,7 @@ pub(crate) fn principal_root_protected_object_inventory(
     let mut inventory =
         gateway_assistant::principal_root_protected_object_inventory(localhost_root);
     inventory.extend(gateway_home_agent::principal_root_protected_object_inventory(localhost_root));
+    inventory.push(gateway_creator_drafts::protected_root(localhost_root));
     inventory
         .extend(gateway_home_system::principal_root_protected_object_inventory(localhost_root));
     inventory.extend(
@@ -1589,6 +1592,12 @@ fn gateway_router_with_public_viewer(
             get(creator_public_ipfs_read),
         )
         .route("/api/apps/creator/recovery", get(creator_recovery_status))
+        .route(
+            "/api/apps/creator/drafts",
+            get(gateway_creator_drafts::get)
+                .put(gateway_creator_drafts::put)
+                .layer(DefaultBodyLimit::max(gateway_creator_drafts::MAX_REQUEST)),
+        )
         .route(
             "/api/apps/protected-content/fee-replacement",
             post(protected_content_fee_replacement),

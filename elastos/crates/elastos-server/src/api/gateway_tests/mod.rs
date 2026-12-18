@@ -1283,6 +1283,7 @@ mod buy_offer_fork;
 mod collaboration_presence;
 mod content_sandbox;
 mod creator_channels;
+mod creator_drafts;
 #[cfg(unix)]
 mod creator_pending_terms;
 pub(in crate::api) mod cs_child_saves;
