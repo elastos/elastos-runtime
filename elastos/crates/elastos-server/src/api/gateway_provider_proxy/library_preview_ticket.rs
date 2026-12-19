@@ -103,7 +103,7 @@ pub(in crate::api::gateway) fn admitted_library_preview_ticket(
     let mut ticket = None;
     let mut has_archive = false;
     let mut has_forbidden_query_token = false;
-    for (key, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+    for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
         match key.as_ref() {
             "uri" => {
                 let trimmed = value.trim();
