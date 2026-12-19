@@ -104,11 +104,31 @@ for (const engine of ['chromium','webkit']) {
       f.fixture.state.balanceValues[homeAddress]['base-mainnet']=String(75n*10n**16n);
       await f.refresh(); await card.locator('.wallet-chip').filter({hasText:/0\.75 ETH$/}).waitFor();
       assert.equal(await card.locator('.wallet-chip').filter({hasText:/125 ELA$/}).count(),1);
+      // The previous render already shows four addresses. Check both refreshed records.
+      f.fixture.state.connected[0].label='Home on ESC and Base';
       f.fixture.state.connected.push({...f.fixture.state.connected[0], account_id:'home-base', chain_namespace:'eip155:8453'});
-      await f.refresh(); await f.wallet.locator('#wallet-account-state').filter({hasText:'4 addresses'}).waitFor();
+      f.fixture.state.balanceValues[homeAddress]['base-mainnet']=String(625n*10n**15n);
+      await f.refresh();
+      await card.locator('.wallet-card-name').filter({hasText:'Home on ESC and Base'}).waitFor();
+      await card.locator('.wallet-chip').filter({hasText:/0\.625 ETH$/}).waitFor();
+      await f.wallet.locator('#wallet-account-state').filter({hasText:'4 addresses'}).waitFor();
       assert.equal(await f.wallet.locator('[data-wallet-account-detail="home-address"]').count(),1);
-      f.fixture.state.balanceValues[homeAddress]['base-mainnet']='0'; await f.refresh();
-      await card.locator('.wallet-chip').filter({hasText:/0\.75 ETH$/}).waitFor({state:'detached'});
+      // Unavailable balances also hide the chip. Require a successful zero read for this account.
+      f.fixture.state.balanceValues[homeAddress]['base-mainnet']='0';
+      const [zero]=await Promise.all([
+        f.page.waitForResponse(response=>{
+          const request=response.request();
+          if(request.method()!=='POST'||new URL(response.url()).pathname!=='/api/provider/chain/balance')return false;
+          const body=request.postDataJSON();
+          return body.address===homeAddress && body.network==='base-mainnet';
+        }),
+        f.refresh(),
+      ]);
+      assert(zero.ok());
+      const reply=await zero.json();
+      assert.equal(reply.status,'ok');
+      assert.equal(reply.data.balance_hex,'0x0');
+      await card.locator('.wallet-chip').filter({hasText:/ ETH$/}).waitFor({state:'detached'});
       assert.equal(await card.locator('.wallet-chip').filter({hasText:/125 ELA$/}).count(),1);
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
@@ -179,14 +199,19 @@ for (const engine of ['chromium','webkit']) {
     const f=await setup(engine,1440);
     try {
       await f.system.getByRole('heading',{name:'Wallets for sign-in',exact:true}).waitFor();
+      const homeChips=f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-chip');
+      await homeChips.filter({hasText:/0\.5 ETH$/}).waitFor({state:'attached'});
       await f.system.getByRole('button',{name:'Add wallet',exact:true}).click();
       const dialog=f.page.locator('.signin-dialog');
       await dialog.locator('.connection-option').filter({hasText:'MetaMask'}).click();
       await dialog.getByRole('button',{name:'Sign message',exact:true}).click();
+      // Open Wallet replaces the hidden frame. Verify its post-add refresh before navigating.
+      f.fixture.state.balanceValues[homeAddress]['base-mainnet']=String(75n*10n**16n);
       await dialog.getByRole('button',{name:'Approve with passkey',exact:true}).click();
       await f.system.getByText('MetaMask added for sign-in.',{exact:true}).waitFor();
       assert.equal(f.fixture.state.methods.length,3);
       assert.equal(f.fixture.state.calls.filter(call=>call.path==='/api/auth/passkey-step-up/complete').length,1);
+      await homeChips.filter({hasText:/0\.75 ETH$/}).waitFor({state:'attached'});
       await f.system.locator('[data-wallet-method]').filter({hasText:'MetaMask'}).getByRole('link',{name:'Open Wallet',exact:true}).click();
       await f.wallet.locator('#wallet-account-card-address').filter({hasText:'0x1212'}).waitFor();
       const metamaskRow=f.wallet.locator('#wallet-methods [data-wallet-inventory-id]').filter({hasText:'0x1212'});
