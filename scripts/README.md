@@ -59,8 +59,20 @@ cargo test --locked -p elastos-server --lib recovery_kit_roundtrip -- --include-
 
 ## Local pre-push gate
 
-Commit the candidate, then run `just ci-local-prepush`. Resolve the source and
-base before Git resolves the push object. The hook fetches develop and keeps the
+Commit the candidate and follow the inventory and approval rules in
+[AGENTS.md](../AGENTS.md). For an approved task push, run
+`just ci-push <branch>` with the short branch name. This publishes the current
+branch to the same name on origin and sets its upstream. The command checks
+the destination, the active hook and its two entry scripts. A private copy
+of those committed files under the worktree's Git directory keeps the hook
+executable while Git contacts the remote. This setting applies to one command.
+Git runs the full gate once on the exact object it will send. The command
+removes the copy on exit. A busy lease stops the push. Retry the same command
+when the slot is free.
+
+Use `just ci-local-prepush` only for a standalone local check. It sends
+nothing. Running it before a push repeats all the checks because the hook
+always verifies its own candidate. The hook fetches develop and keeps the
 checked HEAD fixed. It accepts an older develop base only when the candidate
 merges cleanly with current develop and develop changed none of the candidate's
 files since the merge base; otherwise merge develop first. The required PR checks
@@ -165,6 +177,7 @@ only the current worktree's hook path:
 ```bash
 python3 - <<'PY'
 from pathlib import Path
+import os
 import subprocess
 
 def git(*args):
@@ -187,8 +200,9 @@ else:
     default = Path(git("rev-parse", "--path-format=absolute", "--git-path", "hooks"))
     if default.exists() and any(not p.name.endswith(".sample") for p in default.iterdir()):
         raise SystemExit("Preserve the existing hooks and agree hook chaining first.")
-if not (desired / "pre-push").is_file():
-    raise SystemExit("The reviewed committed pre-push hook is required.")
+hook = desired / "pre-push"
+if not hook.is_file() or not os.access(hook, os.X_OK):
+    raise SystemExit("The reviewed committed pre-push hook must be executable.")
 subprocess.run(["git", "config", "--worktree", "core.hooksPath", str(desired)], check=True)
 PY
 ```

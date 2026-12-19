@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import shlex
 import signal
 import subprocess
 import sys
@@ -304,6 +305,9 @@ class PrepushTests(unittest.TestCase):
         self.assertTrue(all(c["build_dir"] == str(self.root / "target-build") for c in cargo))
 
     def test_push_refusals_run_before_cargo(self):
+        stale = self.invoke(self.push_line(), {"ELASTOS_PREPUSH_EXPECTED_HEAD": "f" * 40})
+        self.assert_stopped(stale, "HEAD changed after selecting the push hook")
+        self.assertEqual(self.commands(), [])
         for line in ("", "malformed\n", self.push_line() * 2,
                      self.push_line(oid="f" * 40), self.push_line(ref="refs/heads/other"),
                      self.push_line(remote="refs/tags/candidate"),
@@ -1225,6 +1229,85 @@ class PrepushTests(unittest.TestCase):
         self.assertNotIn("protected_content_runtime::tests::process", library["args"])
         self.assertFalse(any(c["args"][0] == "build" for c in self.commands()))
 
+    def install_push_fixture(self):
+        root = SCRIPT.resolve().parents[1]
+        for path in (".githooks/pre-push", "scripts/ci-local-prepush.sh",
+                     "scripts/ci-local-prepush.py", "scripts/ci-push.py"):
+            self.write(path, (root / path).read_text())
+            (self.root / path).chmod((root / path).stat().st_mode & 0o777)
+        self.commit()
+        self.git("config", "core.hooksPath", ".githooks")
+        return self.root / ".githooks/pre-push"
+
+    def push_fixture(self, branch="fix/fixture", **extra):
+        return subprocess.run([sys.executable, "scripts/ci-push.py", branch], cwd=self.root,
+                              env={**self.env, **extra}, text=True, capture_output=True)
+
+    def test_task_push_runs_one_full_gate_and_recovers_after_failure(self):
+        self.install_push_fixture()
+        head = self.git("rev-parse", "HEAD")
+        failed = self.push_fixture(PREPUSH_FAIL="1")
+        self.assert_stopped(failed, "command failed: cargo check")
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/fix/fixture"), "")
+        self.log.unlink()
+        result = self.push_fixture()
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(output.count("Local pre-push gate passed for " + head), 1)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/fix/fixture").split()[0], head)
+        self.assertEqual(self.git("rev-parse", "@{upstream}"), head)
+        self.assertEqual(self.git("config", "core.hooksPath"), ".githooks")
+        self.assertFalse(list((self.root / ".git").glob("ci-push-*")))
+        commands = self.commands()
+        self.assertEqual(sum(c["tool"] == "node" for c in commands), 1)
+        for tool in ("check", "clippy"):
+            self.assertEqual(sum(c["args"][0] == tool for c in commands), 1)
+        self.assertTrue(any(c["args"][0] == "test" and "--exact" in c["args"] for c in commands))
+
+    def test_task_push_requires_the_active_executable_committed_hook(self):
+        hook = self.install_push_fixture()
+        self.git("config", "core.filemode", "false")
+        self.assertNotEqual(self.push_fixture("fix/other").returncode, 0)
+        self.git("config", "core.hooksPath", ".git/hooks")
+        self.assertNotEqual(self.push_fixture().returncode, 0)
+        self.git("config", "core.hooksPath", str(hook.parent))
+        entry = self.root / "scripts/ci-local-prepush.sh"
+        entry.write_text("#!/bin/sh\nexit 0\n")
+        self.assert_stopped(self.push_fixture(), "Restore the committed gate")
+        self.git("restore", "scripts/ci-local-prepush.sh")
+        hook.chmod(0o644)
+        self.assertNotEqual(self.push_fixture().returncode, 0)
+        hook.chmod(0o755)
+        hook.write_text("#!/bin/sh\nexit 0\n")
+        self.assertNotEqual(self.push_fixture().returncode, 0)
+        hook.unlink()
+        self.assertNotEqual(self.push_fixture().returncode, 0)
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/fix/*"), "")
+
+    def test_task_push_checks_the_candidate_even_if_hook_mode_changes_during_contact(self):
+        hook = self.install_push_fixture()
+        self.git("config", "core.filemode", "true")
+        receive = self.tmp / "receive"
+        receive.write_text('#!/bin/sh\nset -eu\nchmod -x "$PREPUSH_ROOT/.githooks/pre-push"\n'
+                           'exec git-receive-pack "$@"\n')
+        receive.chmod(0o755)
+        self.git("config", "remote.origin.receivepack", shlex.quote(str(receive)))
+        self.assert_stopped(self.push_fixture(), "working tree changes")
+        self.assertFalse(os.access(hook, os.X_OK))
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/fix/fixture"), "")
+        self.assertFalse(list((self.root / ".git").glob("ci-push-*")))
+
+    def test_task_push_stops_on_busy_lease_or_moving_base(self):
+        self.install_push_fixture()
+        with (self.root / ".git/local-ai-heavy-build.lock").open("a+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assert_stopped(self.push_fixture(), "lease is busy")
+        self.assertEqual(self.commands(), [])
+        self.assert_stopped(self.push_fixture(PREPUSH_HEAD="1"), "HEAD changed")
+        self.assert_stopped(self.push_fixture(PREPUSH_ADVANCE=str(self.origin)), "develop changed")
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/fix/fixture"), "")
+
     def test_committed_hook_calls_reviewed_source_for_caller_candidate(self):
         hook = SCRIPT.parent.parent / ".githooks/pre-push"
         result = subprocess.run([str(hook), "origin", str(self.origin)], cwd=self.root, env=self.env,
@@ -1232,8 +1315,17 @@ class PrepushTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_interrupt_settles_owned_cargo_and_releases_lease(self):
+        self.check_interruption([str(SCRIPT)])
+
+    def test_task_push_interrupt_stops_git_and_removes_private_hook(self):
+        self.install_push_fixture()
+        self.check_interruption([sys.executable, "scripts/ci-push.py", "fix/fixture"])
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/fix/fixture"), "")
+        self.assertFalse(list((self.root / ".git").glob("ci-push-*")))
+
+    def check_interruption(self, command):
         child_file = self.tmp / "child.pid"
-        process = subprocess.Popen([str(SCRIPT)], cwd=self.root,
+        process = subprocess.Popen(command, cwd=self.root,
                                    env={**self.env, "PREPUSH_SLEEP": "1", "PREPUSH_CHILD": str(child_file)},
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:

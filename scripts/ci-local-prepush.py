@@ -770,6 +770,8 @@ def main():
     candidate = snapshot(root)
     if len(sys.argv) == 3:
         push_candidate(sys.stdin, candidate)
+        if os.environ.pop("ELASTOS_PREPUSH_EXPECTED_HEAD", candidate[1]) != candidate[1]:
+            raise GateError("HEAD changed after selecting the push hook")
     develop = current_develop(root, candidate[1])
     if snapshot(root) != candidate:
         raise GateError("source or HEAD changed while fetching develop")

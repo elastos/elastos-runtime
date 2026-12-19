@@ -275,9 +275,13 @@ git diff --stat <upstream>...HEAD
 git rev-list --left-right --count <upstream>...HEAD
 ```
 
-Before each push, commit the candidate and check it with
-`just ci-local-prepush`. The committed pre-push hook checks the exact pushed
-HEAD and refuses a base that conflicts or shares changed files with develop.
+Commit the candidate, then verify and report the inventory above. For an
+approved task push, use `just ci-push <branch>` with the current branch name.
+Git runs the full local gate once in the committed pre-push hook. Reserve
+`just ci-local-prepush` for diagnosis when you are keeping the candidate local.
+Each push verifies the candidate again.
+The hook checks the exact object Git will send and refuses a base that
+conflicts or shares changed files with develop.
 It runs formatting, workspace/all-targets checks, Clippy for touched crates, and
 their unit targets.
 Use the [local pre-push procedure](scripts/README.md#local-pre-push-gate) to
