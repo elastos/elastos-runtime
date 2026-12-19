@@ -1332,6 +1332,10 @@ impl ChainProvider {
                 .verify(RuntimeIssuerPolicyV1::Declared, now)
                 .ok()
                 .map(AuthenticatedRuntimeReleaseOperationAnyV1::V2),
+            RuntimeReleaseOperationAnyV1::V2Direct(operation) => operation
+                .verify(RuntimeIssuerPolicyV1::Declared, now)
+                .ok()
+                .map(AuthenticatedRuntimeReleaseOperationAnyV1::V2),
         };
         let Some(authenticated) = authenticated else {
             return Response::error(
