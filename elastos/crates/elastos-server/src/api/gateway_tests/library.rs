@@ -1431,7 +1431,21 @@ async fn test_library_preview_stream_ticket_and_real_ffmpeg_mp4_over_100mib_rang
         )
         .await
         .unwrap();
-    assert_eq!(archive_res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(archive_res.status(), StatusCode::FORBIDDEN);
+
+    let archive_authed_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(format!("{stream_url}&archive=zip"))
+                .header("x-elastos-home-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(archive_authed_res.status(), StatusCode::BAD_REQUEST);
 
     let query_token_res = app
         .clone()
@@ -1446,7 +1460,7 @@ async fn test_library_preview_stream_ticket_and_real_ffmpeg_mp4_over_100mib_rang
         )
         .await
         .unwrap();
-    assert_eq!(query_token_res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(query_token_res.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

@@ -222,6 +222,7 @@ pub(in crate::api::gateway) use self::custody_buy_reconcile::{
     confirm_recorded_purchase_stage, purchase_receipt_has_mined_status,
     retire_runtime_listing_attempt, runtime_listing_buy_reverted,
 };
+pub(in crate::api::gateway) use self::library_preview_ticket::admitted_library_preview_ticket;
 pub(super) use self::library_transfer::*;
 
 // The creator-mint wire, defined once in the contracts crate and used by both

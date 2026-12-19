@@ -90,3 +90,46 @@ pub(super) fn resolve_library_preview_ticket(
     }
     Ok(entry.context)
 }
+
+pub(in crate::api::gateway) fn admitted_library_preview_ticket(
+    data_dir: &std::path::Path,
+    path: &str,
+    query: Option<&str>,
+) -> bool {
+    if path != "/api/provider/object/download/raw" {
+        return false;
+    }
+    let mut uri = None;
+    let mut ticket = None;
+    let mut has_archive = false;
+    let mut has_forbidden_query_token = false;
+    for (key, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        match key.as_ref() {
+            "uri" => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    if uri.is_some() {
+                        return false;
+                    }
+                    uri = Some(trimmed.to_string());
+                }
+            }
+            "preview_ticket" => {
+                if ticket.is_some() {
+                    return false;
+                }
+                ticket = Some(value.trim().to_string());
+            }
+            "archive" if !value.trim().is_empty() => has_archive = true,
+            "home_token" | "x-elastos-home-token" | "token" => has_forbidden_query_token = true,
+            _ => {}
+        }
+    }
+    if has_archive || has_forbidden_query_token {
+        return false;
+    }
+    let (Some(uri), Some(ticket)) = (uri, ticket) else {
+        return false;
+    };
+    resolve_library_preview_ticket(data_dir, &ticket, &uri).is_ok()
+}
