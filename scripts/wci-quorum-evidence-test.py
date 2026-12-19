@@ -253,20 +253,20 @@ class RecipientTest(unittest.TestCase):
         return len(value).to_bytes(2, 'big') + value
 
     @staticmethod
-    def contract(name, data):
-        return b'elastos.protected-content.' + name.encode() + b'/v1\0' + data
+    def contract(name, data, version=b'v1'):
+        return b'elastos.protected-content.' + name.encode() + b'/' + version + b'\0' + data
 
-    def signed(self, name, data):
-        statement = self.contract(name + '-statement', data)
+    def signed(self, name, data, version=b'v1'):
+        statement = self.contract(name + '-statement', data, version)
         signature = digest(self.issuer + statement) * 2
-        return statement, self.contract(name, self.frame(statement) + self.frame(signature))
+        return statement, self.contract(name, self.frame(statement) + self.frame(signature), version)
 
-    def set_ticket(self, operation):
+    def set_ticket(self, operation, handoff_version=b'v1'):
         op = self.contract('runtime-custody-provisioning-id', operation)
         self.statement, self.original = self.signed('runtime-custody-provisioning',
             self.issuer + self.frame(self.identity) + self.frame(op) + bytes(16))
         _, self.ticket = self.signed('pool-mint-handoff',
-            self.frame(self.mint) + self.frame(self.record) + self.frame(self.original) + self.holder + bytes(16))
+            self.frame(self.mint) + self.frame(self.record) + self.frame(self.original) + self.holder + bytes(16), handoff_version)
         self.write_json('custody-mint-handoffs.json', {self.op.hex():{
             'delivered': False, 'cid':self.cid, 'handoff':base64.b64encode(self.ticket).decode()}})
 
@@ -326,8 +326,11 @@ class RecipientTest(unittest.TestCase):
             recipient_slot(self.root, self.pool, self.pool, self.issuer, self.kid, self.key.hex())
 
     def test_exact_delivery_in_served_slot(self):
-        self.share(self.original, self.ticket)
-        self.assertEqual(find_share(self.root, self.missing, self.deliveries(), self.slot), file_hash(self.slot))
+        for handoff_version in (b'v1', b'v2'):
+            with self.subTest(handoff_version=handoff_version.decode()):
+                self.set_ticket(self.op, handoff_version)
+                self.share(self.original, self.ticket)
+                self.assertEqual(find_share(self.root, self.missing, self.deliveries(), self.slot), file_hash(self.slot))
         self.slot.rename(self.root / self.slot.name)
         self.assertIsNone(find_share(self.root, self.missing, self.deliveries(), self.slot))
 

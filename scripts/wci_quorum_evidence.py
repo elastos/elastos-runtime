@@ -90,7 +90,10 @@ def retained_delivery(data_dir, cid, missing, holder_hash, signed_mint_hash, iss
     pending = json.loads(path.read_bytes())[missing['operation']]
     assert pending['cid'] == cid and pending['delivered'] is False
     ticket = base64.b64decode(pending['handoff'], validate=True)
-    fields = signed_contract(ticket, 'pool-mint-handoff', issuer, verify)
+    domain = ticket.partition(b'\0')[0]
+    assert re.fullmatch(rb'elastos\.protected-content\.pool-mint-handoff/v[12]', domain)
+    version = domain.rsplit(b'/', 1)[1].decode()
+    fields = signed_contract(ticket, 'pool-mint-handoff', issuer, verify, version)
     mint, fields = nested(fields)
     record, fields = nested(fields)
     provision, fields = nested(fields)
