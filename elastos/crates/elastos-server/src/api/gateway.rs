@@ -1012,6 +1012,10 @@ fn gateway_router_with_public_viewer(
             get(gateway_library_download),
         )
         .route(
+            "/api/provider/object/preview-stream",
+            post(gateway_library_preview_stream),
+        )
+        .route(
             "/api/provider/object/upload",
             put(gateway_library_upload).layer(DefaultBodyLimit::max(MAX_GATEWAY_FILE_SIZE)),
         )

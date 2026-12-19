@@ -1234,6 +1234,222 @@ async fn test_library_download_route_requires_library_token_and_streams_download
 }
 
 #[tokio::test]
+async fn test_library_preview_stream_ticket_and_real_ffmpeg_mp4_over_100mib_range_206() {
+    let dir = tempfile::tempdir().unwrap();
+    let mp4_path = dir.path().join("real-100mib-feature.mp4");
+    let ffmpeg_status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30,noise=alls=80:allf=t+u",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100",
+            "-t",
+            "2.5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-qp",
+            "0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&mp4_path)
+        .status()
+        .expect("ffmpeg must be installed for real >100 MiB MP4 proof");
+    assert!(ffmpeg_status.success(), "ffmpeg MP4 generation failed");
+    let mp4_bytes = std::fs::read(&mp4_path).unwrap();
+    assert!(
+        mp4_bytes.len() > 100 * 1024 * 1024,
+        "generated MP4 must exceed 100 MiB (got {} bytes)",
+        mp4_bytes.len()
+    );
+
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let documents_token = app_token_for_authority(dir.path(), DOCUMENTS_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let uri = format!("{root}/Videos/real-100mib-feature.mp4");
+    let encoded_uri = uri.replace(':', "%3A").replace('/', "%2F");
+    crate::library::test_write_library_file_bytes(
+        dir.path(),
+        &authority.principal_id,
+        &uri,
+        &mp4_bytes,
+    )
+    .unwrap();
+
+    // Preview ticket issuance requires Library app launch token.
+    let denied_mint = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/provider/object/preview-stream")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-elastos-home-token", documents_token)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "uri": uri })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_mint.status(), StatusCode::FORBIDDEN);
+
+    let mint_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/provider/object/preview-stream")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-elastos-home-token", &token)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "uri": uri })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mint_res.status(), StatusCode::OK);
+    let mint_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(mint_res.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let stream_url = mint_json["data"]["url"].as_str().unwrap().to_string();
+    assert!(stream_url.contains("preview_ticket="));
+    assert!(stream_url.contains("disposition=inline"));
+
+    // Stream without x-elastos-home-token header using HTTP Range 206 (initial header + 64 MiB seek).
+    let init_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(&stream_url)
+                .header(axum::http::header::RANGE, "bytes=0-65535")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        init_res
+            .headers()
+            .get(axum::http::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert_eq!(
+        init_res
+            .headers()
+            .get(axum::http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some("inline; filename=\"real-100mib-feature.mp4\"")
+    );
+    assert_eq!(
+        init_res
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("video/mp4")
+    );
+    let init_bytes = axum::body::to_bytes(init_res.into_body(), 128 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(init_bytes.as_ref(), &mp4_bytes[..65536]);
+
+    let seek_start = 64 * 1024 * 1024;
+    let seek_end = seek_start + 65535;
+    let seek_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(&stream_url)
+                .header(
+                    axum::http::header::RANGE,
+                    format!("bytes={seek_start}-{seek_end}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seek_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        seek_res
+            .headers()
+            .get(axum::http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes {seek_start}-{seek_end}/{}", mp4_bytes.len()).as_str())
+    );
+    let seek_bytes = axum::body::to_bytes(seek_res.into_body(), 128 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(seek_bytes.as_ref(), &mp4_bytes[seek_start..=seek_end]);
+
+    // Refuse wrong-URI replay, tampered ticket, raw token in query, and archive with ticket.
+    let wrong_uri = stream_url.replacen(&encoded_uri, "localhost%3A%2F%2Fother%2Fclip.mp4", 1);
+    let wrong_uri_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(wrong_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_uri_res.status(), StatusCode::FORBIDDEN);
+
+    let archive_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(format!("{stream_url}&archive=zip"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(archive_res.status(), StatusCode::BAD_REQUEST);
+
+    let query_token_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(format!(
+                    "/api/provider/object/download/raw?uri={encoded_uri}&home_token={token}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(query_token_res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn test_library_upload_route_requires_library_token_and_writes_raw_body() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);

@@ -221,6 +221,26 @@ export function createLibraryRuntime({ getHomeToken }) {
     };
   }
 
+  async function createPreviewStreamUrl({ uri }) {
+    const response = await fetch("/api/provider/object/preview-stream", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-elastos-home-token": getHomeToken(),
+      },
+      body: JSON.stringify({ uri }),
+    });
+    if (!response.ok) {
+      throw new Error((await response.text()) || `Preview stream setup failed: ${response.status}`);
+    }
+    const payload = await response.json();
+    const url = payload?.data?.url;
+    if (!url) {
+      throw new Error("Preview stream URL missing from runtime response.");
+    }
+    return url;
+  }
+
   function transferReceiptFromHeader(header) {
     try {
       return header ? JSON.parse(header) : null;
@@ -316,6 +336,7 @@ export function createLibraryRuntime({ getHomeToken }) {
     providerApi,
     uploadObject,
     downloadObjectRaw,
+    createPreviewStreamUrl,
     openTarget,
     deliverToTarget,
     closeSelf,

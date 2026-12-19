@@ -79,6 +79,7 @@ import {
       providerApi: runtimeProviderApi,
       uploadObject,
       downloadObjectRaw,
+      createPreviewStreamUrl,
       openTarget,
       deliverToTarget,
       closeSelf,
@@ -252,6 +253,7 @@ import {
       previewObject,
       revokePreviewUrl,
     } = createLibraryPreview({
+      createPreviewStreamUrl,
       dialog: elements.dialog,
       downloadObject: (...args) => downloadObject(...args),
       downloadObjectRaw,

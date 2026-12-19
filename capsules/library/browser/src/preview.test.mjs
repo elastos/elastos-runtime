@@ -81,7 +81,13 @@ function createFakeDialog() {
   };
 }
 
-function createPreviewHarness({ objects = [], downloadObjectRaw, downloadObject, showProperties } = {}) {
+function createPreviewHarness({
+  createPreviewStreamUrl,
+  objects = [],
+  downloadObjectRaw,
+  downloadObject,
+  showProperties,
+} = {}) {
   const dialog = createFakeDialog();
   const state = { objects, previewUrl: "" };
   const statuses = [];
@@ -96,6 +102,7 @@ function createPreviewHarness({ objects = [], downloadObjectRaw, downloadObject,
   };
 
   const preview = createLibraryPreview({
+    createPreviewStreamUrl,
     dialog,
     downloadObject: downloadObject || (async () => {}),
     downloadObjectRaw,
@@ -227,6 +234,35 @@ test("Closing preview mid-flight cancels stale blob swap without mutating closed
     await pending;
 
     assert.equal(h.dialog.innerHTML, "");
+    assert.equal(h.state.previewUrl, "");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("Library streams >100 MiB MP4 video and audio over Range-capable preview stream URL without blob buffering", async () => {
+  const feature = {
+    uri: "localhost://Library/Videos/feature-150mb.mp4",
+    name: "feature-150mb.mp4",
+    mime: "video/mp4",
+    size: 150 * 1024 * 1024,
+  };
+  const h = createPreviewHarness({
+    objects: [feature],
+    createPreviewStreamUrl: async ({ uri }) =>
+      `/api/provider/object/download/raw?uri=${encodeURIComponent(uri)}&preview_ticket=deadbeef&disposition=inline`,
+    downloadObjectRaw: async () => {
+      throw new Error("streamed video must not buffer full blob via downloadObjectRaw");
+    },
+  });
+
+  try {
+    await h.preview.previewObject(feature);
+    assert.equal(h.dialog.dataset.previewUri, feature.uri);
+    assert.equal(h.dialog.classList.contains("hidden"), false);
+    assert.match(h.dialog.innerHTML, /<video class="preview-video"/);
+    assert.match(h.dialog.innerHTML, /preview_ticket=deadbeef/);
+    assert.match(h.dialog.innerHTML, /disposition=inline/);
     assert.equal(h.state.previewUrl, "");
   } finally {
     h.cleanup();

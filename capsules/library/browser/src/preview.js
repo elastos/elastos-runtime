@@ -10,6 +10,7 @@ export const MEDIA_PREVIEW_MAX_BYTES = 100 * 1024 * 1024;
 export const TEXT_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
 
 export function createLibraryPreview({
+  createPreviewStreamUrl,
   dialog,
   downloadObject,
   downloadObjectRaw,
@@ -119,8 +120,10 @@ export function createLibraryPreview({
     previewSeq = seq;
     const nav = siblingNavState(object);
 
+    const canStreamMedia =
+      (kind === "video" || kind === "audio") && typeof createPreviewStreamUrl === "function";
     const maxBytes = kind === "text" ? TEXT_PREVIEW_MAX_BYTES : MEDIA_PREVIEW_MAX_BYTES;
-    if (Number(object.size || 0) > maxBytes) {
+    if (!canStreamMedia && Number(object.size || 0) > maxBytes) {
       dialog.innerHTML = `
         <div class="dialog-card preview-lightbox" data-preview-kind="oversized">
           ${headerHtml(object, kind, nav)}
@@ -158,9 +161,14 @@ export function createLibraryPreview({
     dialog.classList.remove("hidden");
     setStatus("");
 
-    let loaded;
+    let loaded = null;
+    let streamUrl = "";
     try {
-      loaded = await fetchPreviewBlob(object);
+      if (canStreamMedia) {
+        streamUrl = await createPreviewStreamUrl({ uri: object.uri });
+      } else {
+        loaded = await fetchPreviewBlob(object);
+      }
     } catch (error) {
       if (seq !== previewSeq) return;
       dialog.innerHTML = `
@@ -194,11 +202,15 @@ export function createLibraryPreview({
       }
       previewMarkup = `<pre class="preview-text">${escapeHtml(currentText)}</pre>`;
     } else {
-      const typedBlob = loaded.blob?.type
-        ? loaded.blob
-        : new Blob([loaded.blob], { type: loaded.mime });
-      state.previewUrl = URL.createObjectURL(typedBlob);
-      const url = escapeHtml(state.previewUrl);
+      let mediaUrl = streamUrl;
+      if (!mediaUrl) {
+        const typedBlob = loaded.blob?.type
+          ? loaded.blob
+          : new Blob([loaded.blob], { type: loaded.mime });
+        state.previewUrl = URL.createObjectURL(typedBlob);
+        mediaUrl = state.previewUrl;
+      }
+      const url = escapeHtml(mediaUrl);
       if (kind === "image") {
         previewMarkup = `<img class="preview-image" src="${url}" alt="${escapeHtml(object.name)}">`;
       } else if (kind === "video") {

@@ -1,0 +1,92 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use rand::RngCore as _;
+
+use super::{now_ts, HomeLaunchTokenContext};
+
+pub(super) const LIBRARY_PREVIEW_TICKET_TTL_SECS: u64 = 15 * 60;
+const MAX_LIBRARY_PREVIEW_TICKETS: usize = 512;
+
+#[derive(Clone)]
+struct LibraryPreviewTicketEntry {
+    context: HomeLaunchTokenContext,
+    uri: String,
+    expires_at: u64,
+}
+
+static LIBRARY_PREVIEW_TICKETS: OnceLock<Mutex<HashMap<String, LibraryPreviewTicketEntry>>> =
+    OnceLock::new();
+
+fn ticket_store() -> &'static Mutex<HashMap<String, LibraryPreviewTicketEntry>> {
+    LIBRARY_PREVIEW_TICKETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn mint_library_preview_ticket(context: &HomeLaunchTokenContext, uri: &str) -> String {
+    let mut raw = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let ticket = hex::encode(raw);
+    let now = now_ts();
+    let mut store = ticket_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    store.retain(|_, entry| entry.expires_at > now);
+    if store.len() >= MAX_LIBRARY_PREVIEW_TICKETS {
+        if let Some(oldest_key) = store
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(key, _)| key.clone())
+        {
+            store.remove(&oldest_key);
+        }
+    }
+    store.insert(
+        ticket.clone(),
+        LibraryPreviewTicketEntry {
+            context: context.clone(),
+            uri: uri.to_string(),
+            expires_at: now.saturating_add(LIBRARY_PREVIEW_TICKET_TTL_SECS),
+        },
+    );
+    ticket
+}
+
+pub(super) fn resolve_library_preview_ticket(
+    data_dir: &std::path::Path,
+    ticket: &str,
+    uri: &str,
+) -> anyhow::Result<HomeLaunchTokenContext> {
+    let trimmed = ticket.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        anyhow::bail!("home launch token preview ticket is invalid");
+    }
+    let now = now_ts();
+    let entry = {
+        let mut store = ticket_store()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.retain(|_, entry| entry.expires_at > now);
+        store.get(trimmed).cloned()
+    };
+    let Some(entry) = entry else {
+        anyhow::bail!("home launch token preview ticket is invalid or expired");
+    };
+    if entry.uri != uri {
+        anyhow::bail!("home launch token preview ticket does not match requested URI");
+    }
+    if let Some(proof_binding_id) = entry.context.proof_binding_id.as_deref() {
+        let grant = crate::auth::load_active_session_grant(
+            &crate::api::gateway_home_token::home_launch_auth_data_dir(data_dir),
+            &entry.context.session_id,
+            now,
+        )
+        .map_err(|_| anyhow::anyhow!("home launch token session is no longer active"))?;
+        if grant.principal_id != entry.context.principal_id
+            || grant.proof_binding_id != proof_binding_id
+            || grant.grant_id != entry.context.grant_id
+        {
+            anyhow::bail!("home launch token authority context mismatch");
+        }
+    }
+    Ok(entry.context)
+}

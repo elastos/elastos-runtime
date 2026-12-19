@@ -210,6 +210,8 @@ mod creator_publish_reconcile;
 mod custody_buy;
 #[path = "gateway_provider_proxy/custody_buy_reconcile.rs"]
 mod custody_buy_reconcile;
+#[path = "gateway_provider_proxy/library_preview_ticket.rs"]
+mod library_preview_ticket;
 #[path = "gateway_provider_proxy/library_transfer.rs"]
 mod library_transfer;
 
