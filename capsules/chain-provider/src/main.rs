@@ -1344,10 +1344,9 @@ impl ChainProvider {
                 operation.statement().policy_body(),
                 operation.statement().evidence_request(),
             ),
-            AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => (
-                operation.pool_statement().policy_body(),
-                operation.pool_statement().evidence_request(),
-            ),
+            AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => {
+                (operation.policy_body(), operation.evidence_request())
+            }
         };
         let operation_expires_at = authenticated.expires_at();
         if let Err(err) = request.validate_against_policy(policy) {
