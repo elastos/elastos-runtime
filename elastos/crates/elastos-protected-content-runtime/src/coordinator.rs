@@ -10,7 +10,7 @@ use elastos_protected_content_contracts::{
     NodePublicKey, NodeSetV1, RightsDecisionV1, RightsRequestAnyV1, RightsRequestV2,
     RuntimeIssuerPolicyV1, RuntimeOperationIssuerKeyV1, RuntimeReleaseOperationAnyV1,
     SignedNodeContributionV1, SignedNodeRightsDecisionV1, SignedRuntimeReleaseOperationV1,
-    SignedRuntimeReleaseOperationV2, WalletAddress, WalletSignedRightsRequestAnyV1,
+    SignedRuntimeReleaseOperationV2Any, WalletAddress, WalletSignedRightsRequestAnyV1,
     WalletSignedRightsRequestV1, WalletSignedRightsRequestV2,
 };
 use elastos_protected_content_provider_contracts::{
@@ -726,7 +726,16 @@ impl<'a> RuntimeReleaseCoordinator<'a> {
                 RuntimeReleaseOperationAnyV1::V2(signed),
                 AuthenticatedRuntimeReleaseOperationAnyV1::V2(authenticated),
             ) => {
-                self.collect_pool_contributions(context, signed, authenticated)
+                let signed_any = SignedRuntimeReleaseOperationV2Any::Pool(signed.clone());
+                self.collect_pool_contributions(context, &signed_any, authenticated)
+                    .await
+            }
+            (
+                RuntimeReleaseOperationAnyV1::V2Direct(signed),
+                AuthenticatedRuntimeReleaseOperationAnyV1::V2(authenticated),
+            ) => {
+                let signed_any = SignedRuntimeReleaseOperationV2Any::Direct(signed.clone());
+                self.collect_pool_contributions(context, &signed_any, authenticated)
                     .await
             }
             _ => Err(RuntimeReleaseCoordinatorError::OperationAuthority),
@@ -833,7 +842,7 @@ impl<'a> RuntimeReleaseCoordinator<'a> {
     async fn collect_pool_contributions(
         &self,
         context: &StartedOperationContext<'_, '_>,
-        signed: &SignedRuntimeReleaseOperationV2,
+        signed: &SignedRuntimeReleaseOperationV2Any,
         authenticated: &AuthenticatedRuntimeReleaseOperationV2,
     ) -> Result<Option<RuntimeReleaseReconcileOffer>, RuntimeReleaseCoordinatorError> {
         let node_set = context
@@ -855,7 +864,7 @@ impl<'a> RuntimeReleaseCoordinator<'a> {
         let requests = candidates
             .iter()
             .map(|(_, decision)| {
-                PoolCustodyRequestV1::new_release_pool_contribution(signed, decision)
+                PoolCustodyRequestV1::new_release_pool_contribution_any(signed, decision)
                     .map_err(|_| RuntimeReleaseCoordinatorError::OperationAuthority)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -4250,7 +4259,9 @@ mod tests {
     // that allows two servers per session (rev 3 F5).
     // -----------------------------------------------------------------
 
-    use elastos_protected_content_contracts::test_fixtures as pool_fixtures;
+    use elastos_protected_content_contracts::{
+        test_fixtures as pool_fixtures, SignedRuntimeReleaseOperationV2,
+    };
     use elastos_protected_content_provider_contracts::ValidatedPoolCustodyRequestV1;
 
     const POOL_RUNTIME_SEED: u8 = 0x43;
@@ -4367,7 +4378,10 @@ mod tests {
     }
 
     fn pool_wallet_bytes(operation: &SignedRuntimeReleaseOperationV2) -> (Vec<u8>, Vec<u8>) {
-        let signed = operation.statement().rights_request();
+        pool_wallet_bytes_from_rights(operation.statement().rights_request())
+    }
+
+    fn pool_wallet_bytes_from_rights(signed: &WalletSignedRightsRequestV2) -> (Vec<u8>, Vec<u8>) {
         let (request, response) = wallet_request_response_v2(signed.request(), signed);
         (
             serde_json::to_vec(&request).unwrap(),
@@ -4531,19 +4545,14 @@ mod tests {
         pool_nodes_at(operation, mode, NOW)
     }
 
-    /// The three pool nodes with their clocks at `base` (decisions from
-    /// `base + 3`, custody at `base + 6`).
-    fn pool_nodes_at(
-        operation: &SignedRuntimeReleaseOperationV2,
+    fn pool_nodes_from_authenticated(
+        authenticated: &AuthenticatedRuntimeReleaseOperationV2,
         mode: PoolCustodyMode,
         base: u64,
     ) -> PoolNodes {
-        let authenticated = operation
-            .verify(RuntimeIssuerPolicyV1::Declared, base + 3)
-            .unwrap();
         let rights = |node: u8| {
             FakeRightsProvider::new(vec![Ok(RightsProviderResponseV1::new_decision(
-                &pool_decision_at(&authenticated, node, base),
+                &pool_decision_at(authenticated, node, base),
             )
             .unwrap())])
         };
@@ -4555,6 +4564,19 @@ mod tests {
                 FakePoolCustody::at(3, mode, base),
             ],
         }
+    }
+
+    /// The three pool nodes with their clocks at `base` (decisions from
+    /// `base + 3`, custody at `base + 6`).
+    fn pool_nodes_at(
+        operation: &SignedRuntimeReleaseOperationV2,
+        mode: PoolCustodyMode,
+        base: u64,
+    ) -> PoolNodes {
+        let authenticated = operation
+            .verify(RuntimeIssuerPolicyV1::Declared, base + 3)
+            .unwrap();
+        pool_nodes_from_authenticated(&authenticated, mode, base)
     }
 
     /// Nodes that must not be asked anything (a resume after restart).
@@ -5416,5 +5438,90 @@ mod tests {
                 .unwrap();
             assert_eq!(verified.node_public_key(), node_public_key(*node));
         }
+    }
+
+    #[tokio::test]
+    async fn v2_direct_release_yields_contributions_and_completes_local_pool() {
+        use elastos_protected_content_contracts::{
+            LocalPlaybackRecipientV1, PlaybackIsolationTierV1, RecipientPublicKeyBytesV1,
+            ReplayNonce16, RuntimeReleaseAuditIdV1, RuntimeReleaseOperationStatementV2Direct,
+            SignedRuntimeReleaseOperationV2Direct,
+        };
+
+        let temp = tempdir().unwrap();
+        let root = owner_only_root(&temp);
+        let spec =
+            pool_fixtures::PoolReleaseSpecV1::new(xwing_public_key_bytes, policy_body(), NOW);
+        let fixture = pool_fixtures::pool_release_fixture(&spec);
+        let pool_stmt = fixture.operation.statement();
+        let policy = pool_stmt.policy_body().clone();
+        let recipient_identity = recipient_identity(0x61);
+        let recipient_key = RecipientPublicKeyBytesV1::new(xwing_public_key_bytes(0x61)).unwrap();
+        let local_recipient = LocalPlaybackRecipientV1::new(
+            recipient_key,
+            recipient_identity.clone(),
+            PlaybackIsolationTierV1::NativeSandboxed,
+            Vec::new(),
+        )
+        .unwrap();
+        let rights_req = RightsRequestV2::new_direct(
+            pool_stmt.rights_request().request().binding().clone(),
+            pool_stmt.rights_request().request().action(),
+            recipient_identity.clone(),
+            NOW,
+            NOW + 600,
+            ReplayNonce16::new([0x33; 16]),
+            policy.chain_id(),
+        )
+        .unwrap();
+        let (sig, rec) = pool_fixtures::wallet_signing_key(spec.wallet_seed)
+            .sign_prehash_recoverable(&rights_req.signing_hash().unwrap())
+            .unwrap();
+        let mut sig_bytes = sig.to_bytes().to_vec();
+        sig_bytes.push(rec.to_byte());
+        let signed_rights = WalletSignedRightsRequestV2::new(rights_req, sig_bytes).unwrap();
+        let direct_stmt = RuntimeReleaseOperationStatementV2Direct::new(
+            pool_stmt.runtime_operation_issuer(),
+            signed_rights.clone(),
+            local_recipient,
+            policy,
+            pool_stmt.evidence_request().clone(),
+            pool_stmt.pool_descriptor().clone(),
+            RuntimeReleaseAuditIdV1::new(digest(0x77)).unwrap(),
+            NOW,
+            NOW + 40,
+        )
+        .unwrap();
+        let direct_op = SignedRuntimeReleaseOperationV2Direct::new(
+            direct_stmt.clone(),
+            pool_fixtures::signing_key(spec.runtime_seed)
+                .sign(&direct_stmt.canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        let authenticated = direct_op
+            .verify(RuntimeIssuerPolicyV1::Declared, NOW + 3)
+            .unwrap();
+        let nodes = pool_nodes_from_authenticated(&authenticated, PoolCustodyMode::Honest, NOW);
+        let runtime = pool_coordinator(&root, &nodes);
+        let operation_any = RuntimeReleaseOperationAnyV1::V2Direct(direct_op);
+        let (wallet_request, wallet_response) = pool_wallet_bytes_from_rights(&signed_rights);
+
+        let contributions = contributions_of(
+            runtime
+                .release(&wallet_request, &wallet_response, operation_any, NOW + 6)
+                .await
+                .unwrap(),
+        );
+        let node_set = pool_node_set(&authenticated);
+        let (a, b) = pool_node_order(&authenticated);
+        assert_pool_pairs(
+            &authenticated,
+            &contributions,
+            &[(a, recipient_identity.clone()), (b, recipient_identity)],
+        );
+        assert_eq!(contributions.len(), 2);
+        assert_eq!(usize::from(node_set.threshold().required()), 2);
     }
 }
