@@ -136,7 +136,10 @@ def check_mint_pool(record_path, signed_mint_hash, pool_fingerprint, issuer, ver
     saved = json.loads(record_path.read_bytes())
     mint = base64.b64decode(saved['mint_share_base64'], validate=True)
     assert hashlib.sha256(mint).hexdigest() == signed_mint_hash
-    fields = signed_contract(mint, 'pool-mint-share', issuer, verify, 'v2')
+    domain = mint.partition(b'\0')[0]
+    assert re.fullmatch(rb'elastos\.protected-content\.pool-mint-share/v[23]', domain)
+    version = domain.rsplit(b'/', 1)[1].decode()
+    fields = signed_contract(mint, 'pool-mint-share', issuer, verify, version)
     assert len(fields) >= 32 and 'sha256:' + hashlib.sha256(fields[:32]).hexdigest() == pool_fingerprint, (
         'Signed mint names a different custody pool')
 

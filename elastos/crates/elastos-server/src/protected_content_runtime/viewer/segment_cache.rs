@@ -128,6 +128,49 @@ fn verify_ciphertext_segment_against_leaf(
     cenc_dash_segment_leaf_hash(rendition_kind, segment, sha, bytes.len() as u64) == expected_leaf
 }
 
+fn verify_and_cache_fetched_segment(
+    cache_path: &Path,
+    fetched: Vec<u8>,
+    rendition_index: u8,
+    rendition_kind: CencDashRenditionKindV2,
+    segment: u32,
+    expected_leaf: Digest32,
+    repaired: bool,
+) -> anyhow::Result<(Vec<u8>, SegmentCacheOutcome)> {
+    check_segment_size_cap(&fetched, rendition_index, segment)?;
+    if !verify_ciphertext_segment_against_leaf(&fetched, rendition_kind, segment, expected_leaf) {
+        anyhow::bail!(RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE);
+    }
+    if let Err(error) = write_owner_only_bytes(cache_path, &fetched) {
+        tracing::debug!(
+            ?error,
+            rendition_index,
+            segment,
+            "runtime custody cache: verified segment could not be cached on disk"
+        );
+    }
+    Ok((
+        fetched,
+        if repaired {
+            SegmentCacheOutcome::Repaired
+        } else {
+            SegmentCacheOutcome::Miss
+        },
+    ))
+}
+
+fn check_segment_size_cap(fetched: &[u8], rendition_index: u8, segment: u32) -> anyhow::Result<()> {
+    if fetched.len() > MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2 {
+        tracing::warn!(
+            rendition_index,
+            segment,
+            "runtime custody read: published segment exceeds the protected segment cap"
+        );
+        anyhow::bail!("Runtime custody viewer media part is invalid");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_or_fetch_verified_dash_segment<F, Fut>(
     data_dir: &Path,
@@ -169,33 +212,86 @@ where
     }
 
     let fetched = fetch_segment().await?;
-    if fetched.len() > MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2 {
-        tracing::warn!(
-            rendition_index,
-            segment,
-            "runtime custody read: published segment exceeds the protected segment cap"
-        );
-        anyhow::bail!("Runtime custody viewer media part is invalid");
-    }
-    if !verify_ciphertext_segment_against_leaf(&fetched, rendition_kind, segment, expected_leaf) {
-        anyhow::bail!(RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE);
-    }
-    if let Err(error) = write_owner_only_bytes(&cache_path, &fetched) {
-        tracing::debug!(
-            ?error,
-            rendition_index,
-            segment,
-            "runtime custody cache: verified segment could not be cached on disk"
-        );
-    }
-    Ok((
+    verify_and_cache_fetched_segment(
+        &cache_path,
         fetched,
-        if repaired {
-            SegmentCacheOutcome::Repaired
-        } else {
-            SegmentCacheOutcome::Miss
-        },
-    ))
+        rendition_index,
+        rendition_kind,
+        segment,
+        expected_leaf,
+        repaired,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn read_or_fetch_verified_dash_segment_with_proof<F, Fut>(
+    data_dir: &Path,
+    principal_id: &str,
+    mint_id: Digest32,
+    head: &CencDashMediaIdentityV2,
+    rendition_index: u8,
+    rendition_kind: CencDashRenditionKindV2,
+    segment: u32,
+    registry: &ProviderRegistry,
+    cid: &str,
+    fetch_segment: F,
+) -> anyhow::Result<(Vec<u8>, Vec<Digest32>, SegmentCacheOutcome)>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<Vec<u8>>>,
+{
+    let cache_path = segment_cache_path(data_dir, principal_id, mint_id, rendition_index, segment);
+    if cache_path.is_file() {
+        let (expected_leaf, proof) = load_or_fetch_media_dash_part_verification(
+            data_dir,
+            principal_id,
+            mint_id,
+            head,
+            rendition_index,
+            segment,
+            registry,
+            cid,
+        )
+        .await?;
+        let (encrypted, outcome) = read_or_fetch_verified_dash_segment(
+            data_dir,
+            principal_id,
+            mint_id,
+            rendition_index,
+            rendition_kind,
+            segment,
+            expected_leaf,
+            fetch_segment,
+        )
+        .await?;
+        return Ok((encrypted, proof, outcome));
+    }
+
+    // Cold miss: fetch the segment before falling back to the remote manifest so
+    // uncached fallback order stays `[segment, manifest]` when leaves aren't staged.
+    let fetched = fetch_segment().await?;
+    check_segment_size_cap(&fetched, rendition_index, segment)?;
+    let (expected_leaf, proof) = load_or_fetch_media_dash_part_verification(
+        data_dir,
+        principal_id,
+        mint_id,
+        head,
+        rendition_index,
+        segment,
+        registry,
+        cid,
+    )
+    .await?;
+    let (encrypted, outcome) = verify_and_cache_fetched_segment(
+        &cache_path,
+        fetched,
+        rendition_index,
+        rendition_kind,
+        segment,
+        expected_leaf,
+        false,
+    )?;
+    Ok((encrypted, proof, outcome))
 }
 
 #[cfg(test)]

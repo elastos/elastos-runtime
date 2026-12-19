@@ -312,12 +312,13 @@ class RecipientTest(unittest.TestCase):
         self.assertEqual(pool, 'sha256:' + digest(self.issuer).hex())
         self.assertEqual(active, config_hash)
         self.assertNotEqual(pool, active)
-        mint = signed('pool-mint-share', b'v2', self.key, self.issuer + b'mint scope')
-        path = self.root / 'mint.json'
-        path.write_bytes(wire({'mint_share_base64':base64.b64encode(mint).decode()}))
-        check_mint_pool(path, digest(mint).hex(), pool, self.key, verify)
-        with self.assertRaises(AssertionError):
-            check_mint_pool(path, digest(mint).hex(), active, self.key, verify)
+        for version in (b'v2', b'v3'):
+            mint = signed('pool-mint-share', version, self.key, self.issuer + b'mint scope')
+            path = self.root / f'mint-{version.decode()}.json'
+            path.write_bytes(wire({'mint_share_base64':base64.b64encode(mint).decode()}))
+            check_mint_pool(path, digest(mint).hex(), pool, self.key, verify)
+            with self.subTest(version=version.decode()), self.assertRaises(AssertionError):
+                check_mint_pool(path, digest(mint).hex(), active, self.key, verify)
         for signer, authority in [(self.key, self.issuer), (self.issuer, self.key)]:
             with self.subTest(signer=signer), self.assertRaises(AssertionError):
                 enrolled_pool(self.root, store_descriptor(signer, authority), verify)

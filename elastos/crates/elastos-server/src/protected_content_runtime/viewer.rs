@@ -3246,43 +3246,36 @@ pub(crate) async fn read_runtime_custody_viewer(
                     .map_err(|_| anyhow::anyhow!("Runtime custody viewer media part is invalid"))?,
                 Some(segment) => {
                     let path = runtime_media_dash_segment_path(rendition.kind(), segment);
-                    let (expected_leaf, proof) =
-                        segment_cache::load_or_fetch_media_dash_part_verification(
+                    let cid = &purchase.cid;
+                    let path_ref = &path;
+                    let registry_ref = registry.as_ref();
+                    let (encrypted, proof, _) =
+                        segment_cache::read_or_fetch_verified_dash_segment_with_proof(
                             data_dir,
                             principal_id,
                             mint_id,
                             head,
                             rendition_index,
+                            rendition.kind(),
                             segment,
-                            registry.as_ref(),
-                            &purchase.cid,
+                            registry_ref,
+                            cid,
+                            || async move {
+                                crate::content::fetch_bytes_via_provider_capped(
+                                    registry_ref,
+                                    cid,
+                                    Some(path_ref),
+                                    MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2,
+                                )
+                                .await
+                                .map_err(|_| {
+                                    anyhow::anyhow!(
+                                        RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE
+                                    )
+                                })
+                            },
                         )
                         .await?;
-                    let cid = &purchase.cid;
-                    let path_ref = &path;
-                    let registry_ref = registry.as_ref();
-                    let (encrypted, _) = segment_cache::read_or_fetch_verified_dash_segment(
-                        data_dir,
-                        principal_id,
-                        mint_id,
-                        rendition_index,
-                        rendition.kind(),
-                        segment,
-                        expected_leaf,
-                        || async move {
-                            crate::content::fetch_bytes_via_provider_capped(
-                                registry_ref,
-                                cid,
-                                Some(path_ref),
-                                MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2,
-                            )
-                            .await
-                            .map_err(|_| {
-                                anyhow::anyhow!(RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE)
-                            })
-                        },
-                    )
-                    .await?;
                     ViewerMediaPartSelectorV1::segment_v2(
                         rendition_index,
                         segment,
