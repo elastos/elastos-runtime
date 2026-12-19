@@ -168,3 +168,6 @@ async fn public_viewer_reads_every_part_through_disposable_pool_nodes() {
         }
     }
 }
+
+#[path = "unlisted.rs"]
+mod unlisted;
