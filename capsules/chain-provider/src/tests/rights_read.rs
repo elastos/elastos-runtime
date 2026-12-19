@@ -101,9 +101,11 @@ fn positive_head_rights_evidence_uses_15s_cache_and_expires_after_ttl() {
     assert_eq!(cached_evidence.acquired_at(), RIGHTS_EVIDENCE_NOW);
     assert_eq!(requests(&first_counter), 3);
     assert_eq!(requests(&second_counter), 3);
-    assert_eq!(provider.rights_cache.lock().unwrap().entries.len(), 1);
-    let entry_key = &provider.rights_cache.lock().unwrap().entries[0].0;
-    assert_eq!(entry_key.query_kind, "corroborated_head_rights");
+    {
+        let cache = provider.rights_cache.lock().unwrap();
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries[0].0.query_kind, "corroborated_head_rights");
+    }
 
     // Advancing past the 15s TTL evicts the cache entry and triggers a fresh corroborated read.
     CACHE_HIT_NOW.store(RIGHTS_EVIDENCE_NOW + 16, Ordering::SeqCst);
@@ -130,7 +132,7 @@ fn evm_status_exposes_rpc_telemetry_snapshot() {
         ])
         .0,
         "0x12345678",
-        Vec::new(),
+        json!([]),
     );
     let status = ok_data(provider.handle(Request::Status {
         network: "esc-local".to_string(),
