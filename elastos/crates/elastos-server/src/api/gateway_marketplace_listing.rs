@@ -1664,7 +1664,7 @@ impl MarketChain<'_> {
             .to_owned();
         let started = tokio::time::Instant::now();
         let mut stage = crate::action_trace::Stage::new(&phase, "chain");
-        let answer = wallet_chain_provider_data(self.state, request)
+        let answer = market_chain_provider_data(self.state, request)
             .instrument(stage.span())
             .await;
         stage.result(&answer);

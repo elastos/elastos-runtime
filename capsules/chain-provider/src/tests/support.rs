@@ -120,10 +120,18 @@ pub(super) fn spawn_rpc_sequence_asserting_server(
 pub(super) fn spawn_rpc_sequence_asserting_server_with_replies(
     responses: Vec<(&'static str, Value, RpcReply)>,
 ) -> String {
+    spawn_rpc_sequence_with_hook(responses, |_| {})
+}
+
+pub(super) fn spawn_rpc_sequence_with_hook(
+    responses: Vec<(&'static str, Value, RpcReply)>,
+    on_request: impl Fn(usize) + Send + 'static,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
-        for (expected_method, expected_params, reply) in responses {
+        for (index, (expected_method, expected_params, reply)) in responses.into_iter().enumerate()
+        {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut buf = [0u8; 1024];
@@ -157,6 +165,7 @@ pub(super) fn spawn_rpc_sequence_asserting_server_with_replies(
             let rpc: Value = serde_json::from_slice(body).unwrap();
             assert_eq!(rpc["method"], expected_method);
             assert_eq!(rpc["params"], expected_params);
+            on_request(index);
             let body = match reply {
                 RpcReply::Result(result) => json!({
                     "jsonrpc": "2.0",

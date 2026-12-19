@@ -68,6 +68,16 @@ impl RpcReadDeadline {
         }
     }
 
+    // The absolute timestamp includes time queued in the Runtime bridge.
+    // Switch to a monotonic clock once, before starting any source reads.
+    pub(super) fn market(unix_ms: u64) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let budget = Duration::from_millis(unix_ms).saturating_sub(now);
+        Self::after(budget.min(Duration::from_secs(30)), Duration::from_secs(15))
+    }
+
     fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
@@ -270,6 +280,14 @@ impl ChainProvider {
         unreachable: &str,
         deadline: Option<RpcReadDeadline>,
     ) -> Result<reqwest::blocking::Response, Response> {
+        // A rights read can already have tighter bounds of its own.
+        let deadline = match (deadline, self.market_deadline) {
+            (Some(read), Some(card)) => Some(RpcReadDeadline {
+                deadline: read.deadline.min(card.deadline),
+                request_timeout: read.request_timeout.min(card.request_timeout),
+            }),
+            (read, card) => read.or(card),
+        };
         let mut retry = 0;
         let mut reserved_wait = Duration::ZERO;
         loop {
