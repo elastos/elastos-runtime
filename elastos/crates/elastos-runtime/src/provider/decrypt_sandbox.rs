@@ -25,8 +25,57 @@ fn validate_binary(binary_path: &Path) -> io::Result<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn build_confined_command(binary_path: &Path) -> io::Result<Command> {
+pub(super) fn build_confined_command(binary_path: &Path) -> io::Result<(Command, &'static str)> {
+    extern "C" {
+        fn sandbox_check(
+            pid: libc::pid_t,
+            operation: *const libc::c_char,
+            filter_type: libc::c_int,
+        ) -> libc::c_int;
+    }
+
     let canonical = validate_binary(binary_path)?;
+    let max_fd = unsafe {
+        let mut rl = libc::rlimit {
+            rlim_cur: 256,
+            rlim_max: 256,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+            (rl.rlim_cur.min(4096) as libc::c_int).max(3)
+        } else {
+            1024
+        }
+    };
+
+    let apply_pre_exec = |command: &mut Command| unsafe {
+        use std::os::unix::process::CommandExt as _;
+        command.as_std_mut().pre_exec(move || {
+            let zero = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_CORE, &zero) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for fd in 3..max_fd {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    };
+
+    // macOS Sandbox.kext forbids nesting `sandbox_apply()` when the parent
+    // Runtime process is already inside an outer Seatbelt profile (e.g., App
+    // Sandbox or isolated-home verification harnesses). In that case, inherit
+    // the active outer Seatbelt confinement and rely on `harden_process_memory`
+    // (`RLIMIT_CORE=0`, `RLIMIT_NOFILE=0`, `PT_DENY_ATTACH`) inside the child.
+    let in_outer_sandbox = unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) } > 0;
+    if in_outer_sandbox {
+        let mut command = Command::new(&canonical);
+        apply_pre_exec(&mut command);
+        return Ok((command, "macos_outer_seatbelt+rlimit_nofile0"));
+    }
+
     let binary_str = super::bridge::seatbelt_path(&canonical)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
 
@@ -60,37 +109,10 @@ pub(super) fn build_confined_command(binary_path: &Path) -> io::Result<Command> 
          (allow process-exec (literal \"{binary_str}\"))\n"
     ));
 
-    let max_fd = unsafe {
-        let mut rl = libc::rlimit {
-            rlim_cur: 256,
-            rlim_max: 256,
-        };
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
-            (rl.rlim_cur.min(4096) as libc::c_int).max(3)
-        } else {
-            1024
-        }
-    };
-
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.arg("-p").arg(policy).arg(&canonical);
-    unsafe {
-        use std::os::unix::process::CommandExt as _;
-        command.as_std_mut().pre_exec(move || {
-            let zero = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            if libc::setrlimit(libc::RLIMIT_CORE, &zero) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            for fd in 3..max_fd {
-                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-            Ok(())
-        });
-    }
-    Ok(command)
+    apply_pre_exec(&mut command);
+    Ok((command, "macos_seatbelt+rlimit_nofile0"))
 }
 
 #[cfg(all(
@@ -264,7 +286,9 @@ mod linux_impl {
         code
     }
 
-    pub(super) fn build_confined_command(binary_path: &Path) -> io::Result<Command> {
+    pub(super) fn build_confined_command(
+        binary_path: &Path,
+    ) -> io::Result<(Command, &'static str)> {
         let canonical = super::validate_binary(binary_path)?;
         let allowed_paths = collect_allowed_paths(&canonical)?;
         let mut filter = build_seccomp_filter();
@@ -365,7 +389,7 @@ mod linux_impl {
                 Ok(())
             });
         }
-        Ok(command)
+        Ok((command, "linux_seccomp+rlimit_nofile0"))
     }
 }
 
@@ -373,7 +397,7 @@ mod linux_impl {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(super) fn build_confined_command(binary_path: &Path) -> io::Result<Command> {
+pub(super) fn build_confined_command(binary_path: &Path) -> io::Result<(Command, &'static str)> {
     linux_impl::build_confined_command(binary_path)
 }
 
@@ -384,7 +408,7 @@ pub(super) fn build_confined_command(binary_path: &Path) -> io::Result<Command> 
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 )))]
-pub(super) fn build_confined_command(_binary_path: &Path) -> io::Result<Command> {
+pub(super) fn build_confined_command(_binary_path: &Path) -> io::Result<(Command, &'static str)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "OS confinement for protected-content-decrypt-provider is unavailable on this platform",
@@ -529,7 +553,14 @@ mod tests {
         std::fs::write(&secret_path, b"super-secret-wallet").unwrap();
 
         let executable = std::env::current_exe().unwrap();
-        let mut command = build_confined_command(&executable).unwrap().into_std();
+        let (confined, mode) = build_confined_command(&executable).unwrap();
+        assert!(
+            mode == "macos_seatbelt+rlimit_nofile0"
+                || mode == "macos_outer_seatbelt+rlimit_nofile0"
+                || mode == "linux_seccomp+rlimit_nofile0",
+            "unexpected mode {mode}"
+        );
+        let mut command = confined.into_std();
         command
             .arg("--exact")
             .arg(test_name)

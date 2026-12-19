@@ -69,12 +69,18 @@ fn install_linux_fs_open_seccomp() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Process memory-dump hardening and post-init filesystem lock for the sandboxed
-/// decrypt provider boundary. Fails closed if core dumps, attach/dump
-/// protection, or Linux post-init seccomp confinement cannot be enforced.
+/// Process memory-dump hardening and post-init filesystem/fd lock for the
+/// sandboxed decrypt provider boundary. Fails closed if CSPRNG warm-up,
+/// zero core/fd limits, attach/dump protection, or Linux post-init seccomp
+/// confinement cannot be enforced.
 /// Deliberately silent on stderr because strict JSON-line protocol callers
 /// and tests assert empty stderr.
 pub fn harden_process_memory() -> Result<(), &'static str> {
+    // Warm the OS CSPRNG before closing off file descriptor allocation and
+    // filesystem opens so key generation works with zero new FDs afterwards.
+    let mut csprng_probe = [0u8; 32];
+    getrandom::getrandom(&mut csprng_probe).map_err(|_| "csprng_warmup_failed")?;
+
     #[cfg(unix)]
     unsafe {
         let zero = libc::rlimit {
@@ -83,6 +89,12 @@ pub fn harden_process_memory() -> Result<(), &'static str> {
         };
         if libc::setrlimit(libc::RLIMIT_CORE, &zero) != 0 {
             return Err("rlimit_core_failed");
+        }
+        // Prevent any post-init open(), openat(), socket(), pipe(), or dup()
+        // allocation even inside outer Seatbelt sandboxes that forbid nesting
+        // `sandbox_apply`.
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &zero) != 0 {
+            return Err("rlimit_nofile_failed");
         }
     }
     #[cfg(target_os = "linux")]
@@ -814,10 +826,7 @@ mod tests {
         assert!(state.open_replays.is_empty());
     }
 
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(unix)]
     #[test]
     fn post_exec_hardening_blocks_all_fs_opens_and_keeps_local_pool_decrypt_working() {
         let test_name = "local_pool::tests::post_exec_hardening_blocks_all_fs_opens_and_keeps_local_pool_decrypt_working";
@@ -839,8 +848,9 @@ mod tests {
             );
             let dash = dash_item.dash.as_ref().unwrap();
 
-            // Enforce post-exec seccomp + dump protection, verify fs opens are
-            // completely blocked, then exercise prepare + open + decrypt + shutdown.
+            // Enforce post-exec seccomp / RLIMIT_NOFILE=0 / dump protection, verify
+            // fs opens and socket allocation fail closed, then exercise
+            // prepare + open + decrypt + shutdown without opening any new fds.
             super::harden_process_memory().unwrap();
 
             let mut rl = libc::rlimit {
@@ -850,18 +860,46 @@ mod tests {
             assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut rl) }, 0);
             assert_eq!(rl.rlim_cur, 0);
             assert_eq!(rl.rlim_max, 0);
-            assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 0);
-            assert_eq!(
-                unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) },
-                1
-            );
-            assert_eq!(unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) }, 2);
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) }, 0);
+            assert_eq!(rl.rlim_cur, 0);
+            assert_eq!(rl.rlim_max, 0);
+
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 0);
+                assert_eq!(
+                    unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) },
+                    1
+                );
+                assert_eq!(unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) }, 2);
+            }
 
             let read_err = std::fs::read(&secret_path).expect_err("post-init read must fail");
-            assert_eq!(read_err.raw_os_error(), Some(libc::EPERM), "{read_err}");
+            assert!(
+                matches!(
+                    read_err.raw_os_error(),
+                    Some(e) if e == libc::EPERM || e == libc::EMFILE
+                ),
+                "{read_err}"
+            );
             let write_err =
                 std::fs::write(&write_path, b"escape").expect_err("post-init write must fail");
-            assert_eq!(write_err.raw_os_error(), Some(libc::EPERM), "{write_err}");
+            assert!(
+                matches!(
+                    write_err.raw_os_error(),
+                    Some(e) if e == libc::EPERM || e == libc::EMFILE
+                ),
+                "{write_err}"
+            );
+            for domain in [libc::AF_INET, libc::AF_INET6, libc::AF_UNIX] {
+                let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+                assert_eq!(fd, -1, "socket domain {domain} must be denied post-init");
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                assert!(
+                    errno == libc::EPERM || errno == libc::EMFILE,
+                    "unexpected errno {errno} for socket domain {domain}"
+                );
+            }
 
             // Fresh recipient preparation (uses CSPRNG) still works without fs opens.
             let fresh_audit = RuntimeReleaseAuditIdV1::new(Digest32::new([0x66; 32])).unwrap();

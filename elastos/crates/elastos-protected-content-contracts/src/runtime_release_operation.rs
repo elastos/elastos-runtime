@@ -1128,13 +1128,13 @@ fn verify_release_operation_statement_v2(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
-pub(self) enum AuthenticatedStatementV2Kind {
+enum AuthenticatedStatementV2Kind {
     Pool(RuntimeReleaseOperationStatementV2),
     Direct(RuntimeReleaseOperationStatementV2Direct),
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(self) fn authenticated_from_direct(
+fn authenticated_from_direct(
     statement: RuntimeReleaseOperationStatementV2Direct,
     operation_hash: Digest32,
     rights_request_hash: Digest32,

@@ -1808,12 +1808,11 @@ pub async fn register_protected_content_decrypt_provider(
             anyhow::anyhow!("failed to spawn confined protected-content decrypt provider: {error}")
         })?,
     );
-    anyhow::ensure!(
-        bridge.is_confined_decrypt(),
-        "protected-content decrypt provider must run under OS confinement"
-    );
+    let confinement_mode = bridge.confined_decrypt_mode().ok_or_else(|| {
+        anyhow::anyhow!("protected-content decrypt provider must run under OS confinement")
+    })?;
     register_protected_content_decrypt_provider_with_bridge(registry, bridge).await?;
-    super::playback_telemetry::set_decrypt_provider_confined(true);
+    super::playback_telemetry::set_decrypt_provider_confined(true, confinement_mode);
     Ok(())
 }
 

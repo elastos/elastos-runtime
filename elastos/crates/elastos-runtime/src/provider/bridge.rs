@@ -628,7 +628,7 @@ pub struct ProviderBridge {
     _local_provider_birth: Arc<AtomicU64>,
     #[cfg(target_os = "macos")]
     hosted_run_bindings: Arc<StdMutex<BTreeMap<String, HostedRunBinding>>>,
-    confined_decrypt: bool,
+    confined_decrypt_mode: Option<&'static str>,
 }
 
 async fn wait_caller_cancelled(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
@@ -1025,7 +1025,7 @@ impl ProviderBridge {
         binary_path: &Path,
         config: ProviderConfig,
     ) -> Result<Self, BridgeError> {
-        let command = super::decrypt_sandbox::build_confined_command(binary_path)
+        let (command, mode) = super::decrypt_sandbox::build_confined_command(binary_path)
             .map_err(BridgeError::Spawn)?;
         let mut bridge = Self::spawn_command(
             command,
@@ -1036,12 +1036,16 @@ impl ProviderBridge {
             false,
         )
         .await?;
-        bridge.confined_decrypt = true;
+        bridge.confined_decrypt_mode = Some(mode);
         Ok(bridge)
     }
 
     pub fn is_confined_decrypt(&self) -> bool {
-        self.confined_decrypt
+        self.confined_decrypt_mode.is_some()
+    }
+
+    pub fn confined_decrypt_mode(&self) -> Option<&'static str> {
+        self.confined_decrypt_mode
     }
 
     async fn spawn_with_timeouts(
@@ -1146,7 +1150,7 @@ impl ProviderBridge {
             _local_provider_birth: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "macos")]
             hosted_run_bindings: Arc::new(StdMutex::new(BTreeMap::new())),
-            confined_decrypt: false,
+            confined_decrypt_mode: None,
         };
 
         // Send Init request
@@ -1217,7 +1221,7 @@ impl ProviderBridge {
             _local_provider_birth: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "macos")]
             hosted_run_bindings: Arc::new(StdMutex::new(BTreeMap::new())),
-            confined_decrypt: false,
+            confined_decrypt_mode: None,
         }
     }
 

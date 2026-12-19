@@ -15,6 +15,8 @@ static CUSTODY_MEDIA_PARTS_SERVED: AtomicU64 = AtomicU64::new(0);
 static CUSTODY_MEDIA_BYTES_SERVED: AtomicU64 = AtomicU64::new(0);
 static CUSTODY_POOL_RELEASES_SERVED: AtomicU64 = AtomicU64::new(0);
 static DECRYPT_PROVIDER_CONFINED: AtomicBool = AtomicBool::new(false);
+static DECRYPT_PROVIDER_CONFINEMENT_MODE: std::sync::Mutex<&'static str> =
+    std::sync::Mutex::new("none");
 
 pub(crate) fn record_segcache_hit(bytes: u64) {
     SEGCACHE_HITS.fetch_add(1, Ordering::Relaxed);
@@ -43,11 +45,18 @@ pub(crate) fn record_custody_pool_release_served() {
     CUSTODY_POOL_RELEASES_SERVED.fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn set_decrypt_provider_confined(confined: bool) {
+pub(crate) fn set_decrypt_provider_confined(confined: bool, mode: &'static str) {
     DECRYPT_PROVIDER_CONFINED.store(confined, Ordering::Release);
+    if let Ok(mut guard) = DECRYPT_PROVIDER_CONFINEMENT_MODE.lock() {
+        *guard = mode;
+    }
 }
 
 pub(crate) fn snapshot_json() -> serde_json::Value {
+    let mode = DECRYPT_PROVIDER_CONFINEMENT_MODE
+        .lock()
+        .map(|guard| *guard)
+        .unwrap_or("unknown");
     serde_json::json!({
         "segcache_hits": SEGCACHE_HITS.load(Ordering::Relaxed),
         "segcache_hit_bytes": SEGCACHE_HIT_BYTES.load(Ordering::Relaxed),
@@ -60,5 +69,6 @@ pub(crate) fn snapshot_json() -> serde_json::Value {
         "custody_media_bytes_served": CUSTODY_MEDIA_BYTES_SERVED.load(Ordering::Relaxed),
         "custody_pool_releases_served": CUSTODY_POOL_RELEASES_SERVED.load(Ordering::Relaxed),
         "decrypt_provider_confined": DECRYPT_PROVIDER_CONFINED.load(Ordering::Acquire),
+        "decrypt_provider_confinement_mode": mode,
     })
 }
