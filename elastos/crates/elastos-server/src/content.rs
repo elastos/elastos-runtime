@@ -27,6 +27,7 @@ const AVAILABILITY_RECEIPT_SCHEMA: &str = "elastos.content.availability.receipt/
 const AVAILABILITY_RECEIPT_DOMAIN: &str = "elastos.content.availability.receipt.v1";
 const AVAILABILITY_DASHBOARD_SCHEMA: &str = "elastos.content.availability.dashboard/v1";
 mod admission_receipt;
+mod local_retain;
 pub(crate) use admission_receipt::MINT_HANDOFF_PROTOCOL;
 const CONTENT_ADMISSION_DOMAIN: &str = "elastos.content.admission.v1";
 /// The policies a publisher sends when it asks one admitted peer to hold one
@@ -3021,33 +3022,7 @@ pub(crate) async fn retain_local_via_provider(
     registry: &ProviderRegistry,
     cid: &str,
 ) -> Result<(), ProviderError> {
-    if !is_valid_cid(cid) {
-        return Err(ProviderError::Provider(
-            "local content retention requires a valid CID".into(),
-        ));
-    }
-    let response = registry
-        .invoke_provider(ProviderInvocation {
-            source: "content-provider".to_string(),
-            target: "ipfs".to_string(),
-            op: "pin".to_string(),
-            request: json!({"op":"pin", "cid":cid}),
-            transfer: ProviderTransfer::Json,
-            range: None,
-            progress: None,
-            transport: ProviderInvocationTransport::Local,
-        })
-        .await?;
-    if response.get("status").and_then(Value::as_str) != Some("ok") {
-        return Err(ProviderError::Provider(format!(
-            "local content pin was not confirmed: {}",
-            response
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("invalid_response")
-        )));
-    }
-    Ok(())
+    local_retain::retain_local_via_provider(registry, cid).await
 }
 
 /// Read from this node's IPFS repo only, refused once the file passes

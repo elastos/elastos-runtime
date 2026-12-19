@@ -577,8 +577,18 @@ pub(super) async fn write_runtime_custody_owned_capsule(
         }
     }
     // The asset's material belongs on the machine that owns it, whether this
-    // copy was minted here or bought from someone else.
-    materialize_runtime_custody_artifacts(registry, package).await;
+    // copy was minted here or bought from someone else. When a shared registry
+    // Arc is present on GatewayState, run full acquisition in the background so
+    // purchase confirmation and Library filing never block on downloading a large
+    // media package.
+    if let Some(bg_registry) = state.provider_registry.clone() {
+        let bg_package = package.clone();
+        tokio::spawn(async move {
+            materialize_runtime_custody_artifacts(&bg_registry, &bg_package).await;
+        });
+    } else {
+        materialize_runtime_custody_artifacts(registry, package).await;
+    }
     let content_type =
         crate::protected_content_runtime::runtime_custody_capsule_content_type(&metadata);
     match crate::library::write_runtime_custody_capsule(

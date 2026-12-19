@@ -376,6 +376,7 @@ pub(crate) fn known_pool_member_peer_dids_for(
                 verified
                     .members()
                     .iter()
+                    .filter(|member| member.roles().hold)
                     .map(|member| member.route().peer_did().to_string())
                     .collect::<Vec<_>>()
             }),

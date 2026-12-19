@@ -1,5 +1,7 @@
 #[path = "viewer/local_pool.rs"]
 mod local_pool;
+#[path = "viewer/segment_cache.rs"]
+mod segment_cache;
 use local_pool::{open_runtime_custody_local_pool_viewer, RuntimeCustodyLocalPoolOpenInput};
 
 use super::*;
@@ -3244,38 +3246,40 @@ pub(crate) async fn read_runtime_custody_viewer(
                     .map_err(|_| anyhow::anyhow!("Runtime custody viewer media part is invalid"))?,
                 Some(segment) => {
                     let path = runtime_media_dash_segment_path(rendition.kind(), segment);
-                    // The manifest check bounds the declared size at import, buy
-                    // and open. This capped fetch is a second check only: the
-                    // registry applies the range after loading the file, so it
-                    // does not stop buffering. A longer file is refused before
-                    // the decrypt provider is called.
-                    let encrypted = crate::content::fetch_bytes_via_provider_capped(
-                        registry.as_ref(),
-                        &purchase.cid,
-                        Some(&path),
-                        MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2,
-                    )
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!(RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE)
-                    })?;
-                    if encrypted.len() > MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2 {
-                        tracing::warn!(
+                    let (expected_leaf, proof) =
+                        segment_cache::load_or_fetch_media_dash_part_verification(
+                            data_dir,
+                            principal_id,
+                            mint_id,
+                            head,
                             rendition_index,
                             segment,
-                            "runtime custody read: published segment exceeds the protected segment cap"
-                        );
-                        anyhow::bail!("Runtime custody viewer media part is invalid");
-                    }
-                    let proof = runtime_custody_media_dash_proof(
+                            registry.as_ref(),
+                            &purchase.cid,
+                        )
+                        .await?;
+                    let cid = &purchase.cid;
+                    let path_ref = &path;
+                    let registry_ref = registry.as_ref();
+                    let (encrypted, _) = segment_cache::read_or_fetch_verified_dash_segment(
                         data_dir,
                         principal_id,
                         mint_id,
-                        head,
                         rendition_index,
                         segment,
-                        registry.as_ref(),
-                        &purchase.cid,
+                        expected_leaf,
+                        || async move {
+                            crate::content::fetch_bytes_via_provider_capped(
+                                registry_ref,
+                                cid,
+                                Some(path_ref),
+                                MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2,
+                            )
+                            .await
+                            .map_err(|_| {
+                                anyhow::anyhow!(RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE)
+                            })
+                        },
                     )
                     .await?;
                     ViewerMediaPartSelectorV1::segment_v2(

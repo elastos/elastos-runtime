@@ -887,17 +887,18 @@ pub(crate) fn pool_copy_holders(
         .ok()
         .flatten()
         .into_iter()
-        .chain(served_descriptors(data_dir, now).unwrap_or_default())
+        .chain(served_descriptors_for_release_continuity(data_dir, now).unwrap_or_default())
         .chain(crate::custody_pool_resolver::known_pool_descriptors(
             data_dir,
         ))
         .filter(|descriptor| descriptor_names_custody_pool(descriptor, pool))
-        .find_map(|descriptor| descriptor.verify(now).ok())
+        .find_map(|descriptor| descriptor.verify_for_release_continuity(now).ok())
         .map(|verified| {
             crate::custody_pool_resolver::bounded_unique_peer_dids(
                 verified
                     .members()
                     .iter()
+                    .filter(|member| member.roles().hold)
                     .map(|member| member.route().peer_did().to_string())
                     .filter(|did| *did != own),
             )
@@ -930,6 +931,7 @@ pub(crate) fn pool_member_content_holder_peer_dids(data_dir: &Path, now: u64) ->
             verified
                 .members()
                 .iter()
+                .filter(|member| member.roles().hold)
                 .map(|member| member.route().peer_did().to_string())
                 .collect::<Vec<_>>()
         });
