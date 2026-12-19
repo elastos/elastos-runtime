@@ -631,17 +631,10 @@ impl InactiveCustodyProvider {
     ) -> Result<Value, ProviderError> {
         let request = serde_json::to_value(request)
             .map_err(|_| ProviderError::Provider("custody private request is invalid".into()))?;
-        let response = self
-            .bridge
+        self.bridge
             .send_raw(&request)
             .await
-            .map_err(|error| ProviderError::Provider(error.to_string()))?;
-        if op == OP_CUSTODY_RELEASE_POOL_CONTRIBUTION
-            && response.get("status").and_then(Value::as_str) == Some("ok")
-        {
-            super::playback_telemetry::record_custody_pool_release_served();
-        }
-        Ok(response)
+            .map_err(|error| ProviderError::Provider(error.to_string()))
     }
 
     fn private_ok_data(&self, response: Value) -> Result<Value, ProviderError> {

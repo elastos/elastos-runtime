@@ -825,7 +825,7 @@ mod tests {
             let secret_path = std::env::var("ELASTOS_DECRYPT_PROBE_SECRET").expect("secret");
             let write_path = std::env::var("ELASTOS_DECRYPT_PROBE_WRITE").expect("write");
 
-            harden_process_memory().unwrap();
+            super::harden_process_memory().unwrap();
 
             let mut rl = libc::rlimit {
                 rlim_cur: 1,
@@ -896,8 +896,9 @@ mod tests {
                 seg_resp.clear_media_part().unwrap(),
                 dash.clear_segments[0][0].as_slice()
             );
-            let shutdown = provider.handle_value(json!({"op": "shutdown"}));
-            assert_eq!(shutdown["status"], "ok");
+            let (shutdown, should_shutdown) = provider.handle_frame(br#"{"op": "shutdown"}"#);
+            assert!(should_shutdown);
+            assert!(matches!(shutdown, ProviderResponse::Ok { .. }));
             std::process::exit(0);
         }
 
