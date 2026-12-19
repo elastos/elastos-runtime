@@ -991,6 +991,9 @@ where
                     .read(read_request(request)?, source, now)
                     .await
                     .map_err(refusal)?;
+                crate::protected_content_runtime::playback_telemetry::record_custody_media_part_served(
+                    sealed.len() as u64,
+                );
                 Ok(json!({ "sealed_b64": b64(&sealed) }))
             }
             OP_CUSTODY_POOL_SESSION_CLOSE => {

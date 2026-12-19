@@ -11,22 +11,35 @@ use super::{
     PreparedRecipientEntry, Refusal,
 };
 
-/// Best-effort process memory-dump hardening for the sandboxed decrypt
-/// provider boundary. Deliberately silent on stderr because strict JSON-line
-/// protocol callers and tests assert empty stderr.
-pub fn harden_process_memory() {
+/// Process memory-dump hardening for the sandboxed decrypt provider boundary.
+/// Fails closed if core dumps or attach/dump protection cannot be enforced.
+/// Deliberately silent on stderr because strict JSON-line protocol callers
+/// and tests assert empty stderr.
+pub fn harden_process_memory() -> Result<(), &'static str> {
     #[cfg(unix)]
     unsafe {
         let zero = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero);
+        if libc::setrlimit(libc::RLIMIT_CORE, &zero) != 0 {
+            return Err("rlimit_core_failed");
+        }
     }
     #[cfg(target_os = "linux")]
     unsafe {
-        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            return Err("pr_set_dumpable_failed");
+        }
     }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        // PT_DENY_ATTACH blocks debugger attachment on macOS user processes.
+        if libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) != 0 {
+            return Err("pt_deny_attach_failed");
+        }
+    }
+    Ok(())
 }
 
 /// Opens a `LocalProviderV1` viewer session using a recipient prepared by the
@@ -675,5 +688,63 @@ mod tests {
         let ans = send(&mut provider, &open_req, OPEN_AT);
         assert_eq!(ans["status"], "error", "{ans}");
         assert_eq!(ans["code"], REQUEST_ERROR_CODE);
+    }
+
+    #[test]
+    fn expired_local_pool_session_purges_keys_and_handles() {
+        let mut provider = configured_provider();
+        let dash_item = make_dash_item();
+        let audit = RuntimeReleaseAuditIdV1::new(Digest32::new([0x64; 32])).unwrap();
+        let (handle, pub_key, id) = prepare_local(&mut provider, &dash_item.binding(), audit);
+        let (signed_op, contributions, receipt) = build_direct_release(
+            &dash_item,
+            TRUSTED_RUNTIME_SEED,
+            pub_key,
+            id,
+            audit,
+            NOW + 50,
+        );
+        let dash = dash_item.dash.as_ref().unwrap();
+        let open_req = DecryptProviderRequestV1::new_open_local_pool_viewer_session(
+            handle,
+            &signed_op,
+            TerminalReceiptIssuerKey::new(
+                signing_key(TRUSTED_RUNTIME_SEED).verifying_key().to_bytes(),
+            )
+            .unwrap(),
+            dash_item.envelope.manifest().content_key_commitment(),
+            DecryptViewerContentV1::DashV2 {
+                identity: &dash.head,
+                protected_init_segments: &dash.protected_inits,
+            },
+            &contributions,
+            &receipt,
+        )
+        .unwrap();
+        let opened = typed(send(&mut provider, &open_req, OPEN_AT));
+        let sess = *opened.viewer_session_handle().unwrap();
+        {
+            let state = provider.state.as_ref().unwrap();
+            assert_eq!(state.viewer_by_handle.len(), 1);
+            assert_eq!(state.open_replays.len(), 1);
+        }
+
+        // Past NOW + 50 expiry: next request triggers purge_expired and drops all
+        // prepared keys, active viewer session keys, and open replays.
+        let read_req = DecryptProviderRequestV1::new_read_viewer_media_part(
+            audit,
+            sess,
+            ViewerMediaPartSelectorV1::init_v2(0).unwrap(),
+        )
+        .unwrap();
+        let expired = typed(send(&mut provider, &read_req, NOW + 55));
+        assert_eq!(
+            expired.failure_code().unwrap(),
+            ProviderFailureCodeV1::HandleAbsent
+        );
+        let state = provider.state.as_ref().unwrap();
+        assert!(state.prepared_by_handle.is_empty());
+        assert!(state.viewer_by_handle.is_empty());
+        assert!(state.open_replays.is_empty());
     }
 }

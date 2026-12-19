@@ -957,6 +957,15 @@ impl Harness {
 
         self.at(READ_AT);
         let secret = delivery_secret();
+        let before_telemetry =
+            crate::protected_content_runtime::playback_telemetry::snapshot_json();
+        let before_parts = before_telemetry["custody_media_parts_served"]
+            .as_u64()
+            .unwrap();
+        let before_bytes = before_telemetry["custody_media_bytes_served"]
+            .as_u64()
+            .unwrap();
+        let mut total_sealed_bytes = 0_u64;
         for part in &item.parts {
             let data = self
                 .ok(
@@ -968,6 +977,7 @@ impl Harness {
                 )
                 .await;
             let sealed = b64_decode(&data["sealed_b64"]);
+            total_sealed_bytes += sealed.len() as u64;
             let aad = ViewerPartAadV1 {
                 session_id: prepared.session_id,
                 operation_hash,
@@ -984,6 +994,19 @@ impl Harness {
             assert!(open_viewer_part_v1(&secret, &other, &sealed).is_err());
             answers.push(data);
         }
+        let after_telemetry = crate::protected_content_runtime::playback_telemetry::snapshot_json();
+        assert!(
+            after_telemetry["custody_media_parts_served"]
+                .as_u64()
+                .unwrap()
+                >= before_parts + item.parts.len() as u64
+        );
+        assert!(
+            after_telemetry["custody_media_bytes_served"]
+                .as_u64()
+                .unwrap()
+                >= before_bytes + total_sealed_bytes
+        );
 
         let close_answer = self
             .ok(

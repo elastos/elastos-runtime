@@ -10,6 +10,7 @@
 mod creator_finality_watcher;
 mod creator_recovery_escrow;
 pub(crate) mod pending_terms;
+pub(crate) mod playback_telemetry;
 #[cfg(test)]
 mod pool_mint_tests;
 pub mod remote_dash_source;
@@ -292,6 +293,8 @@ pub(crate) use self::listing::*;
 pub(crate) use self::viewer::*;
 pub use self::viewer_lifecycle::*;
 pub(crate) use custody::provision_handoff_share_child;
+#[cfg(test)]
+pub(crate) use custody::register_unconfined_mock_decrypt_provider_for_tests;
 
 const PROTECTED_CONTENT_ROOT: &str = "protected-content";
 const CUSTODY_COMPOSITION_CONFIG_FILE: &str = "protected-content/custody-composition.json";

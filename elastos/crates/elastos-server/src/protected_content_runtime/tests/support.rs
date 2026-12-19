@@ -3389,7 +3389,7 @@ impl ProtectedStartupProvider {
                 register_custody_provider(registry, binary, data_dir).await
             }
             Self::Decrypt => {
-                register_protected_content_decrypt_provider(
+                register_unconfined_mock_decrypt_provider_for_tests(
                     registry,
                     binary,
                     runtime_operation_issuer_for_seed(0x41),

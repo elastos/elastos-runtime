@@ -3876,8 +3876,23 @@ impl ContentProvider {
             .get("data")
             .and_then(|data| data.get("availability"))
             .cloned();
+        let payload = provider_response_payload(&response, "availability provider", transfer)?;
+        let fetched_bytes = match &payload {
+            ContentFetchPayload::Bytes(encoded) => base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or_else(|_| (encoded.len() as u64 * 3) / 4),
+            ContentFetchPayload::Stream(stream) => stream
+                .get("size_bytes")
+                .or_else(|| stream.get("bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        };
+        crate::protected_content_runtime::playback_telemetry::record_content_remote_availability_fetch(
+            fetched_bytes,
+        );
         Ok(Some(ContentFetchResult {
-            payload: provider_response_payload(&response, "availability provider", transfer)?,
+            payload,
             availability,
             transfer: provider_transfer_value(&response),
         }))

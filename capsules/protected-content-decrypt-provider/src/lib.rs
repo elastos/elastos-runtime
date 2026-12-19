@@ -1602,7 +1602,9 @@ pub fn run_provider_loop<R: BufRead, W: Write>(
 }
 
 pub fn run_provider_process() {
-    local_pool::harden_process_memory();
+    if local_pool::harden_process_memory().is_err() {
+        std::process::exit(1);
+    }
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut stdout = io::stdout();

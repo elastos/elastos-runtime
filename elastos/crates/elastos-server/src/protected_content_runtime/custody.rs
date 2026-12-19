@@ -631,10 +631,17 @@ impl InactiveCustodyProvider {
     ) -> Result<Value, ProviderError> {
         let request = serde_json::to_value(request)
             .map_err(|_| ProviderError::Provider("custody private request is invalid".into()))?;
-        self.bridge
+        let response = self
+            .bridge
             .send_raw(&request)
             .await
-            .map_err(|error| ProviderError::Provider(error.to_string()))
+            .map_err(|error| ProviderError::Provider(error.to_string()))?;
+        if op == OP_CUSTODY_RELEASE_POOL_CONTRIBUTION
+            && response.get("status").and_then(Value::as_str) == Some("ok")
+        {
+            super::playback_telemetry::record_custody_pool_release_served();
+        }
+        Ok(response)
     }
 
     fn private_ok_data(&self, response: Value) -> Result<Value, ProviderError> {
@@ -1266,10 +1273,17 @@ impl Provider for InactiveCustodyProvider {
             let settle = PrivateCustodyRightsRequestV1::new_settle(request, chain_data);
             return self.send_private_child_request(&settle).await;
         }
-        self.bridge
+        let response = self
+            .bridge
             .send_raw(&request)
             .await
-            .map_err(|error| ProviderError::Provider(error.to_string()))
+            .map_err(|error| ProviderError::Provider(error.to_string()))?;
+        if op == OP_CUSTODY_RELEASE_POOL_CONTRIBUTION
+            && response.get("status").and_then(Value::as_str) == Some("ok")
+        {
+            super::playback_telemetry::record_custody_pool_release_served();
+        }
+        Ok(response)
     }
 
     async fn shutdown(&self) -> Result<(), ProviderError> {
@@ -1784,6 +1798,39 @@ pub async fn register_protected_content_decrypt_provider(
     runtime_operation_issuer: RuntimeOperationIssuerKeyV1,
 ) -> anyhow::Result<()> {
     let bridge = Arc::new(
+        ProviderBridge::spawn_confined_decrypt(
+            binary_path,
+            ProviderConfig {
+                extra: json!({
+                    "trusted_runtime_issuer": format!(
+                        "0x{}",
+                        hex::encode(runtime_operation_issuer.as_bytes())
+                    ),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("failed to spawn confined protected-content decrypt provider: {error}")
+        })?,
+    );
+    anyhow::ensure!(
+        bridge.is_confined_decrypt(),
+        "protected-content decrypt provider must run under OS confinement"
+    );
+    register_protected_content_decrypt_provider_with_bridge(registry, bridge).await?;
+    super::playback_telemetry::set_decrypt_provider_confined(true);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn register_unconfined_mock_decrypt_provider_for_tests(
+    registry: &Arc<ProviderRegistry>,
+    binary_path: &Path,
+    runtime_operation_issuer: RuntimeOperationIssuerKeyV1,
+) -> anyhow::Result<()> {
+    let bridge = Arc::new(
         ProviderBridge::spawn(
             binary_path,
             ProviderConfig {
@@ -1798,9 +1845,16 @@ pub async fn register_protected_content_decrypt_provider(
         )
         .await
         .map_err(|error| {
-            anyhow::anyhow!("failed to spawn protected-content decrypt provider: {error}")
+            anyhow::anyhow!("failed to spawn mock protected-content decrypt provider: {error}")
         })?,
     );
+    register_protected_content_decrypt_provider_with_bridge(registry, bridge).await
+}
+
+async fn register_protected_content_decrypt_provider_with_bridge(
+    registry: &Arc<ProviderRegistry>,
+    bridge: Arc<ProviderBridge>,
+) -> anyhow::Result<()> {
     let startup = async {
         let status = request_protected_provider_startup_status(
             &bridge,

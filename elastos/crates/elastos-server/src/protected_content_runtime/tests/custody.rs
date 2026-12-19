@@ -2200,6 +2200,10 @@ async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_reci
     )
     .await
     .unwrap();
+    assert_eq!(
+        super::super::playback_telemetry::snapshot_json()["decrypt_provider_confined"],
+        json!(true)
+    );
     let decrypt = RuntimeDecryptRegistryAdapter::new(decrypt_registry.clone());
 
     let flow_now = crate::auth::now_ts();
@@ -2859,7 +2863,7 @@ async fn protected_content_decrypt_startup_rejects_invalid_status_and_settles_ch
             write_mock_protected_content_decrypt_provider(&case_root, issuer, &status);
         let registry = Arc::new(ProviderRegistry::new());
 
-        register_protected_content_decrypt_provider(&registry, &binary, issuer)
+        register_unconfined_mock_decrypt_provider_for_tests(&registry, &binary, issuer)
             .await
             .expect_err("invalid protected-content decrypt status must fail closed");
 
@@ -2899,7 +2903,7 @@ async fn protected_content_decrypt_startup_rejects_wrong_issuer_and_settles_chil
     );
     let registry = Arc::new(ProviderRegistry::new());
 
-    register_protected_content_decrypt_provider(&registry, &binary, supplied_issuer)
+    register_unconfined_mock_decrypt_provider_for_tests(&registry, &binary, supplied_issuer)
         .await
         .expect_err("a provider that rejects the Runtime issuer must fail closed");
 
@@ -2925,13 +2929,13 @@ async fn protected_content_decrypt_duplicate_and_restart_settle_exact_processes(
     );
     let registry = Arc::new(ProviderRegistry::new());
 
-    register_protected_content_decrypt_provider(&registry, &binary, issuer)
+    register_unconfined_mock_decrypt_provider_for_tests(&registry, &binary, issuer)
         .await
         .unwrap();
     let first_pid = read_pid(&pid_file);
     assert!(process_is_running(first_pid));
 
-    let duplicate = register_protected_content_decrypt_provider(&registry, &binary, issuer)
+    let duplicate = register_unconfined_mock_decrypt_provider_for_tests(&registry, &binary, issuer)
         .await
         .unwrap_err();
     assert!(duplicate.to_string().contains("already registered"));
@@ -2947,7 +2951,7 @@ async fn protected_content_decrypt_duplicate_and_restart_settle_exact_processes(
         .unwrap();
     assert!(!process_is_running(first_pid));
 
-    register_protected_content_decrypt_provider(&registry, &binary, issuer)
+    register_unconfined_mock_decrypt_provider_for_tests(&registry, &binary, issuer)
         .await
         .unwrap();
     let replacement_pid = read_pid(&pid_file);

@@ -197,6 +197,7 @@ where
                 expected_leaf,
             ) =>
         {
+            super::super::playback_telemetry::record_segcache_hit(cached.len() as u64);
             return Ok((cached, SegmentCacheOutcome::Hit));
         }
         Ok(_) => {
@@ -212,7 +213,8 @@ where
     }
 
     let fetched = fetch_segment().await?;
-    verify_and_cache_fetched_segment(
+    let fetched_len = fetched.len() as u64;
+    let verified = verify_and_cache_fetched_segment(
         &cache_path,
         fetched,
         rendition_index,
@@ -220,7 +222,12 @@ where
         segment,
         expected_leaf,
         repaired,
-    )
+    )?;
+    super::super::playback_telemetry::record_segcache_remote_fetch(
+        fetched_len,
+        verified.1 == SegmentCacheOutcome::Repaired,
+    );
+    Ok(verified)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -270,6 +277,7 @@ where
     // Cold miss: fetch the segment before falling back to the remote manifest so
     // uncached fallback order stays `[segment, manifest]` when leaves aren't staged.
     let fetched = fetch_segment().await?;
+    let fetched_len = fetched.len() as u64;
     check_segment_size_cap(&fetched, rendition_index, segment)?;
     let (expected_leaf, proof) = load_or_fetch_media_dash_part_verification(
         data_dir,
@@ -291,6 +299,7 @@ where
         expected_leaf,
         false,
     )?;
+    super::super::playback_telemetry::record_segcache_remote_fetch(fetched_len, false);
     Ok((encrypted, proof, outcome))
 }
 
