@@ -2,6 +2,8 @@
 //!
 //! CLI and operator entry points share signed head discovery and admission.
 
+mod rescue;
+
 use anyhow::Context as _;
 use std::cmp::Ordering;
 use std::future::Future;
@@ -552,9 +554,17 @@ pub fn install_release(
         ensure_recorded_install_path(&current, binary)?;
     }
     let mut transaction = InstallTransaction::acquire(data_dir, binary)?;
-    if transaction.restart_record_if_any()?.is_some()
-        || crate::update_controller::has_queued_update(transaction.data_dir())?
-    {
+    if transaction.restart_record_if_any()?.is_some() {
+        let rescued = match transaction.pre_activation_restart_request_id()? {
+            Some(id) => rescue::rescue_abandoned_pre_activation_restart(&transaction, source, &id)?,
+            None => false,
+        };
+        if !rescued {
+            anyhow::bail!("A Home update is still in progress. Open Home to let it finish, then run the installer again; this installation was not changed.");
+        }
+        drop(transaction);
+        transaction = InstallTransaction::acquire(data_dir, binary)?;
+    } else if crate::update_controller::has_queued_update(transaction.data_dir())? {
         anyhow::bail!("A Home update is still in progress. Open Home to let it finish, then run the installer again; this installation was not changed.");
     }
     if InstallTransaction::has_pending_recovery(transaction.binary_path()) {
@@ -569,24 +579,7 @@ pub fn install_release(
         // Recovery keeps its journal's layout; the next writer selects the current one.
         transaction = InstallTransaction::acquire(data_dir, binary)?;
     }
-    if let Some(current) = installed_source(transaction.data_dir()) {
-        ensure_recorded_install_path(&current, transaction.binary_path())?;
-        anyhow::ensure!(
-            compare_release_versions(&current.installed_version, &source.installed_version)?
-                != Ordering::Less,
-            "Release {} is older than the installed release {}; this installation was not changed.",
-            source.installed_version,
-            current.installed_version
-        );
-        verify_installer_channel(&current, &source.channel)?;
-    } else {
-        // Without a release record an existing Runtime could be newer than this one.
-        anyhow::ensure!(
-            std::fs::symlink_metadata(transaction.binary_path()).is_err(),
-            "{} is installed, but this Home's release record (sources.json) is missing or unreadable, so the installer cannot tell whether this release is older. Move that Runtime aside, then run the installer again; this installation was not changed.",
-            binary.display()
-        );
-    }
+    verify_install_target(transaction.data_dir(), transaction.binary_path(), source)?;
     if check {
         return Ok(());
     }
@@ -599,6 +592,32 @@ pub fn install_release(
         (ReleaseFile::ReleaseManifest, release.as_slice()),
     ])?;
     transaction.commit_checked(|| Ok(()))
+}
+
+fn verify_install_target(
+    data_dir: &Path,
+    binary: &Path,
+    source: &crate::sources::TrustedSource,
+) -> anyhow::Result<()> {
+    if let Some(current) = installed_source(data_dir) {
+        ensure_recorded_install_path(&current, binary)?;
+        anyhow::ensure!(
+            compare_release_versions(&current.installed_version, &source.installed_version)?
+                != Ordering::Less,
+            "Release {} is older than the installed release {}; this installation was not changed.",
+            source.installed_version,
+            current.installed_version
+        );
+        verify_installer_channel(&current, &source.channel)?;
+    } else {
+        // Without a release record an existing Runtime could be newer than this one.
+        anyhow::ensure!(
+            std::fs::symlink_metadata(binary).is_err(),
+            "{} is installed, but this Home's release record (sources.json) is missing or unreadable, so the installer cannot tell whether this release is older. Move that Runtime aside, then run the installer again; this installation was not changed.",
+            binary.display()
+        );
+    }
+    Ok(())
 }
 
 fn installed_source(data_dir: &Path) -> Option<crate::sources::TrustedSource> {
@@ -853,6 +872,9 @@ pub(crate) const DOWNLOAD_MESSAGE: &str =
     "Downloading the update. Home restarts when the update is ready.";
 
 pub(crate) trait RestartOwner: Send {
+    fn check_ready_to_stop(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn progress(&self, phase: &str, message: &str) -> anyhow::Result<()>;
     /// The signed payload count and its fixed total, when known.
     fn download_plan(&self, completed: u64, total: Option<u64>) -> anyhow::Result<()>;
@@ -1984,9 +2006,9 @@ async fn run_upgrade_with_restart(
     // All downloads, executable checks and rollback preparation finish while the
     // current Home owns its host lock. The offline fence starts at activation.
     if let Some(owner) = restart_owner.as_mut() {
-        if let Err(error) =
+        if let Err(error) = owner.check_ready_to_stop().and_then(|()| {
             owner.progress("restarting", "Installing the update and restarting Home.")
-        {
+        }) {
             transaction.abort_pre_activation_restart()?;
             return Err(error);
         }
@@ -5897,6 +5919,472 @@ mod tests {
                     );
                     assert_eq!(files(fixture.path(), false), before, "{pending}");
                 }
+            }
+        }
+
+        #[tokio::test]
+        async fn installer_rescues_abandoned_pre_activation_home_update_with_stale_gateway_record()
+        {
+            use sha2::Digest;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let (fixture, data, binary) = migrated().await;
+            let identity_dir = data.join("identity");
+            std::fs::create_dir_all(&identity_dir).unwrap();
+            let device_key = identity_dir.join("device.key");
+            let auth_state = data.join("auth-state.json");
+            std::fs::write(&device_key, b"device-key-preserved").unwrap();
+            std::fs::write(&auth_state, b"{\"owner\":\"preserved\"}").unwrap();
+
+            let request_id = "a".repeat(32);
+            let transaction = InstallTransaction::acquire(&data, &binary).unwrap();
+            transaction
+                .prepare(
+                    &[
+                        ReleaseFile::RuntimeBinary,
+                        ReleaseFile::Components,
+                        ReleaseFile::Sources,
+                        ReleaseFile::ReleaseHead,
+                        ReleaseFile::ReleaseManifest,
+                    ]
+                    .map(|id| (id, b"candidate".as_slice())),
+                )
+                .unwrap();
+            transaction
+                .prepare_restart(RestartPlan {
+                    request_id: request_id.clone(),
+                    controller_sha256: "b".repeat(64),
+                    launch_plan_sha256: "c".repeat(64),
+                    support_sha256: "d".repeat(64),
+                    previous_version: "0.7.1".into(),
+                    candidate_version: "0.7.2".into(),
+                    previous_binary_sha256: hex::encode(sha2::Sha256::digest(
+                        std::fs::read(&binary).unwrap(),
+                    )),
+                    support_paths: Default::default(),
+                })
+                .unwrap();
+            drop(transaction);
+
+            let controller_dir = data.join("update-controller");
+            std::fs::create_dir_all(&controller_dir).unwrap();
+            std::fs::set_permissions(&controller_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let active_request_path = controller_dir.join("active-request.json");
+            let active_request = crate::update_controller::UpdateRequest {
+                id: request_id,
+                source_name: "fixture".into(),
+                channel: "stable".into(),
+                publisher_did: did(7),
+                current_version: "0.7.1".into(),
+                new_version: "0.7.2".into(),
+                head_cid: "head".into(),
+                release_cid: "release".into(),
+            };
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&active_request_path)
+                .unwrap();
+            serde_json::to_writer(file, &active_request).unwrap();
+
+            // Simulate an old crashed Home generation record + two empty group dirs
+            // (matching the real-world 2.0.2 -> 2.1.0-rc.4 stuck upgrade state).
+            let mut dead = std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let dead_pid = dead.id();
+            let dead_start = elastos_common::process_identity::process_identity(dead_pid)
+                .unwrap()
+                .unwrap();
+            dead.kill().unwrap();
+            dead.wait().unwrap();
+
+            let gw_root = data.join("gateway-owned-runtimes");
+            let stale_gen = gw_root.join("dead-generation-dec2");
+            std::fs::create_dir_all(&stale_gen).unwrap();
+            for empty_name in ["empty-gen-1", "empty-gen-2"] {
+                let empty_dir = gw_root.join(empty_name);
+                std::fs::create_dir_all(&empty_dir).unwrap();
+                std::fs::set_permissions(&empty_dir, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            std::fs::set_permissions(&gw_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&stale_gen, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let stale_record = stale_gen.join(format!("{dead_pid}.json"));
+            let record_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&stale_record)
+                .unwrap();
+            serde_json::to_writer(
+                record_file,
+                &serde_json::json!({
+                    "pid": dead_pid,
+                    "process_start": dead_start,
+                    "coords_path": std::fs::canonicalize(&data)
+                        .unwrap()
+                        .join("home-runtime-coords.json"),
+                }),
+            )
+            .unwrap();
+
+            let candidates = tempfile::tempdir().unwrap();
+            let newer = candidate(candidates.path(), &binary, "0.7.2", 7);
+            install(&data, &binary, &newer).unwrap();
+
+            assert_eq!(std::fs::read(&binary).unwrap(), runtime("0.7.2"));
+            assert_eq!(
+                std::fs::read(data.join("user-data.txt")).unwrap(),
+                b"owner data\n"
+            );
+            assert_eq!(std::fs::read(&device_key).unwrap(), b"device-key-preserved");
+            assert_eq!(
+                std::fs::read(&auth_state).unwrap(),
+                b"{\"owner\":\"preserved\"}"
+            );
+            assert!(!InstallTransaction::has_pending_recovery(&binary));
+            assert!(!active_request_path.exists());
+            assert!(!stale_record.exists());
+            assert!(!stale_gen.exists());
+            assert!(!gw_root.join("empty-gen-1").exists());
+            assert!(!gw_root.join("empty-gen-2").exists());
+            let _ = fixture;
+        }
+
+        #[tokio::test]
+        async fn installer_refuses_abandoned_pre_activation_rescue_when_live_child_or_post_activation_or_older(
+        ) {
+            use sha2::Digest;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            // Case 1: live unreconciled child must refuse rescue and leave state intact.
+            {
+                let (fixture, data, binary) = migrated().await;
+                let request_id = "a".repeat(32);
+                let transaction = InstallTransaction::acquire(&data, &binary).unwrap();
+                transaction
+                    .prepare(
+                        &[
+                            ReleaseFile::RuntimeBinary,
+                            ReleaseFile::Components,
+                            ReleaseFile::Sources,
+                            ReleaseFile::ReleaseHead,
+                            ReleaseFile::ReleaseManifest,
+                        ]
+                        .map(|id| (id, b"candidate".as_slice())),
+                    )
+                    .unwrap();
+                transaction
+                    .prepare_restart(RestartPlan {
+                        request_id: request_id.clone(),
+                        controller_sha256: "b".repeat(64),
+                        launch_plan_sha256: "c".repeat(64),
+                        support_sha256: "d".repeat(64),
+                        previous_version: "0.7.1".into(),
+                        candidate_version: "0.7.2".into(),
+                        previous_binary_sha256: hex::encode(sha2::Sha256::digest(
+                            std::fs::read(&binary).unwrap(),
+                        )),
+                        support_paths: Default::default(),
+                    })
+                    .unwrap();
+                drop(transaction);
+
+                let controller_dir = data.join("update-controller");
+                std::fs::create_dir_all(&controller_dir).unwrap();
+                std::fs::set_permissions(&controller_dir, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                let active_path = controller_dir.join("active-request.json");
+                let req = crate::update_controller::UpdateRequest {
+                    id: request_id,
+                    source_name: "fixture".into(),
+                    channel: "stable".into(),
+                    publisher_did: did(7),
+                    current_version: "0.7.1".into(),
+                    new_version: "0.7.2".into(),
+                    head_cid: "head".into(),
+                    release_cid: "release".into(),
+                };
+                serde_json::to_writer(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&active_path)
+                        .unwrap(),
+                    &req,
+                )
+                .unwrap();
+
+                let mut live = std::process::Command::new("/bin/sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap();
+                let live_pid = live.id();
+                let live_start = elastos_common::process_identity::process_identity(live_pid)
+                    .unwrap()
+                    .unwrap();
+                let gw_root = data.join("gateway-owned-runtimes");
+                let live_gen = gw_root.join("live-gen");
+                std::fs::create_dir_all(&live_gen).unwrap();
+                std::fs::set_permissions(&gw_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::fs::set_permissions(&live_gen, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                serde_json::to_writer(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(live_gen.join(format!("{live_pid}.json")))
+                        .unwrap(),
+                    &serde_json::json!({
+                        "pid": live_pid,
+                        "process_start": live_start,
+                        "coords_path": std::fs::canonicalize(&data)
+                        .unwrap()
+                        .join("home-runtime-coords.json"),
+                    }),
+                )
+                .unwrap();
+
+                let candidates = tempfile::tempdir().unwrap();
+                let newer = candidate(candidates.path(), &binary, "0.7.2", 7);
+                let paths = newer.each_ref().map(PathBuf::as_path);
+                let err = install_release(&data, &binary, paths, false).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("still need reconciliation"),
+                    "live child: {err:#}"
+                );
+                assert!(InstallTransaction::has_pending_recovery(&binary));
+                assert!(active_path.exists());
+                let _ = live.kill();
+                let _ = live.wait();
+                let _ = fixture;
+            }
+
+            // Case 2: older installer release is refused BEFORE aborting pre-activation journal.
+            {
+                let (fixture, data, binary) = migrated().await;
+                let request_id = "c".repeat(32);
+                let transaction = InstallTransaction::acquire(&data, &binary).unwrap();
+                transaction
+                    .prepare(
+                        &[
+                            ReleaseFile::RuntimeBinary,
+                            ReleaseFile::Components,
+                            ReleaseFile::Sources,
+                            ReleaseFile::ReleaseHead,
+                            ReleaseFile::ReleaseManifest,
+                        ]
+                        .map(|id| (id, b"candidate".as_slice())),
+                    )
+                    .unwrap();
+                transaction
+                    .prepare_restart(RestartPlan {
+                        request_id: request_id.clone(),
+                        controller_sha256: "b".repeat(64),
+                        launch_plan_sha256: "c".repeat(64),
+                        support_sha256: "d".repeat(64),
+                        previous_version: "0.7.1".into(),
+                        candidate_version: "0.7.2".into(),
+                        previous_binary_sha256: hex::encode(sha2::Sha256::digest(
+                            std::fs::read(&binary).unwrap(),
+                        )),
+                        support_paths: Default::default(),
+                    })
+                    .unwrap();
+                drop(transaction);
+
+                let controller_dir = data.join("update-controller");
+                std::fs::create_dir_all(&controller_dir).unwrap();
+                std::fs::set_permissions(&controller_dir, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                let active_path = controller_dir.join("active-request.json");
+                let req = crate::update_controller::UpdateRequest {
+                    id: request_id,
+                    source_name: "fixture".into(),
+                    channel: "stable".into(),
+                    publisher_did: did(7),
+                    current_version: "0.7.1".into(),
+                    new_version: "0.7.2".into(),
+                    head_cid: "head".into(),
+                    release_cid: "release".into(),
+                };
+                serde_json::to_writer(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&active_path)
+                        .unwrap(),
+                    &req,
+                )
+                .unwrap();
+
+                let candidates = tempfile::tempdir().unwrap();
+                let older = candidate(candidates.path(), &binary, "0.7.0", 7);
+                let paths = older.each_ref().map(PathBuf::as_path);
+                let err = install_release(&data, &binary, paths, false).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("is older than"),
+                    "older: {err:#}"
+                );
+                assert!(InstallTransaction::has_pending_recovery(&binary));
+                assert!(active_path.exists());
+                let _ = fixture;
+            }
+
+            // Case 3: post-activation phase (committing + restart claim) refuses rescue.
+            {
+                let (fixture, data, binary) = migrated().await;
+                let request_id = "e".repeat(32);
+                let transaction = InstallTransaction::acquire(&data, &binary).unwrap();
+                transaction
+                    .prepare(
+                        &[
+                            ReleaseFile::RuntimeBinary,
+                            ReleaseFile::Components,
+                            ReleaseFile::Sources,
+                            ReleaseFile::ReleaseHead,
+                            ReleaseFile::ReleaseManifest,
+                        ]
+                        .map(|id| (id, b"candidate".as_slice())),
+                    )
+                    .unwrap();
+                transaction
+                    .prepare_restart(RestartPlan {
+                        request_id: request_id.clone(),
+                        controller_sha256: "b".repeat(64),
+                        launch_plan_sha256: "c".repeat(64),
+                        support_sha256: "d".repeat(64),
+                        previous_version: "0.7.1".into(),
+                        candidate_version: "0.7.2".into(),
+                        previous_binary_sha256: hex::encode(sha2::Sha256::digest(
+                            std::fs::read(&binary).unwrap(),
+                        )),
+                        support_paths: Default::default(),
+                    })
+                    .unwrap();
+                transaction.commit_checked(|| Ok(())).unwrap();
+                drop(transaction);
+
+                let controller_dir = data.join("update-controller");
+                std::fs::create_dir_all(&controller_dir).unwrap();
+                std::fs::set_permissions(&controller_dir, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                let active_path = controller_dir.join("active-request.json");
+                let req = crate::update_controller::UpdateRequest {
+                    id: request_id,
+                    source_name: "fixture".into(),
+                    channel: "stable".into(),
+                    publisher_did: did(7),
+                    current_version: "0.7.1".into(),
+                    new_version: "0.7.2".into(),
+                    head_cid: "head".into(),
+                    release_cid: "release".into(),
+                };
+                serde_json::to_writer(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&active_path)
+                        .unwrap(),
+                    &req,
+                )
+                .unwrap();
+
+                let candidates = tempfile::tempdir().unwrap();
+                let newer = candidate(candidates.path(), &binary, "0.7.2", 7);
+                let paths = newer.each_ref().map(PathBuf::as_path);
+                let err = install_release(&data, &binary, paths, false).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("Home update is still in progress"),
+                    "post-activation: {err:#}"
+                );
+                assert!(InstallTransaction::has_pending_recovery(&binary));
+                assert!(active_path.exists());
+                let _ = fixture;
+            }
+
+            // Case 4: live controller lease (`controller.lock`) without `status.json` refuses rescue.
+            {
+                let (fixture, data, binary) = migrated().await;
+                let request_id = "f".repeat(32);
+                let transaction = InstallTransaction::acquire(&data, &binary).unwrap();
+                transaction
+                    .prepare(
+                        &[
+                            ReleaseFile::RuntimeBinary,
+                            ReleaseFile::Components,
+                            ReleaseFile::Sources,
+                            ReleaseFile::ReleaseHead,
+                            ReleaseFile::ReleaseManifest,
+                        ]
+                        .map(|id| (id, b"candidate".as_slice())),
+                    )
+                    .unwrap();
+                transaction
+                    .prepare_restart(RestartPlan {
+                        request_id: request_id.clone(),
+                        controller_sha256: "b".repeat(64),
+                        launch_plan_sha256: "c".repeat(64),
+                        support_sha256: "d".repeat(64),
+                        previous_version: "0.7.1".into(),
+                        candidate_version: "0.7.2".into(),
+                        previous_binary_sha256: hex::encode(sha2::Sha256::digest(
+                            std::fs::read(&binary).unwrap(),
+                        )),
+                        support_paths: Default::default(),
+                    })
+                    .unwrap();
+                drop(transaction);
+
+                let controller_dir = data.join("update-controller");
+                std::fs::create_dir_all(&controller_dir).unwrap();
+                std::fs::set_permissions(&controller_dir, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                let active_path = controller_dir.join("active-request.json");
+                let req = crate::update_controller::UpdateRequest {
+                    id: request_id,
+                    source_name: "fixture".into(),
+                    channel: "stable".into(),
+                    publisher_did: did(7),
+                    current_version: "0.7.1".into(),
+                    new_version: "0.7.2".into(),
+                    head_cid: "head".into(),
+                    release_cid: "release".into(),
+                };
+                serde_json::to_writer(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&active_path)
+                        .unwrap(),
+                    &req,
+                )
+                .unwrap();
+
+                let _lease =
+                    crate::update_controller::acquire_controller_lease_for_test(&data).unwrap();
+                assert!(!controller_dir.join("status.json").exists());
+
+                let candidates = tempfile::tempdir().unwrap();
+                let newer = candidate(candidates.path(), &binary, "0.7.2", 7);
+                let paths = newer.each_ref().map(PathBuf::as_path);
+                let err = install_release(&data, &binary, paths, false).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("A Home update is still in progress"),
+                    "controller lease held: {err:#}"
+                );
+                assert!(InstallTransaction::has_pending_recovery(&binary));
+                assert!(active_path.exists());
+                let _ = fixture;
             }
         }
 
