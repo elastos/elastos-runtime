@@ -504,7 +504,8 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 0);
+            // execve() resets PR_SET_DUMPABLE; the provider's post-exec
+            // harden_process_memory() re-enforces PR_SET_DUMPABLE=0 and tests it.
             assert_eq!(
                 unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) },
                 1
