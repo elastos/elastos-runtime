@@ -199,14 +199,19 @@ for (const engine of ['chromium','webkit']) {
     const f=await setup(engine,1440);
     try {
       await f.system.getByRole('heading',{name:'Wallets for sign-in',exact:true}).waitFor();
+      const homeChips=f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-chip');
+      await homeChips.filter({hasText:/0\.5 ETH$/}).waitFor({state:'attached'});
       await f.system.getByRole('button',{name:'Add wallet',exact:true}).click();
       const dialog=f.page.locator('.signin-dialog');
       await dialog.locator('.connection-option').filter({hasText:'MetaMask'}).click();
       await dialog.getByRole('button',{name:'Sign message',exact:true}).click();
+      // Open Wallet replaces the hidden frame. Verify its post-add refresh before navigating.
+      f.fixture.state.balanceValues[homeAddress]['base-mainnet']=String(75n*10n**16n);
       await dialog.getByRole('button',{name:'Approve with passkey',exact:true}).click();
       await f.system.getByText('MetaMask added for sign-in.',{exact:true}).waitFor();
       assert.equal(f.fixture.state.methods.length,3);
       assert.equal(f.fixture.state.calls.filter(call=>call.path==='/api/auth/passkey-step-up/complete').length,1);
+      await homeChips.filter({hasText:/0\.75 ETH$/}).waitFor({state:'attached'});
       await f.system.locator('[data-wallet-method]').filter({hasText:'MetaMask'}).getByRole('link',{name:'Open Wallet',exact:true}).click();
       await f.wallet.locator('#wallet-account-card-address').filter({hasText:'0x1212'}).waitFor();
       const metamaskRow=f.wallet.locator('#wallet-methods [data-wallet-inventory-id]').filter({hasText:'0x1212'});
