@@ -189,8 +189,10 @@ pub(crate) fn public_daemon_args(api_port: u16) -> [String; 3] {
 
 /// Sets the repo config of the public store: no gateway and no fetch, a
 /// loopback API, a swarm on the Init port, the Init bootstrap and preferred
-/// peers, DHT client routing, and an awaited provide of pinned roots only.
-/// AutoConf is off, so every `auto` placeholder is replaced or dropped.
+/// peers, DHT client routing, awaited provide of pinned roots only, bounded
+/// connections/resources, and no WebRTC/WebTransport/NAT-PMP/AutoNAT/AutoTLS/Relay
+/// background chatter. AutoConf is off, so every `auto` placeholder is replaced
+/// or dropped.
 pub(crate) fn apply_public_store_config(
     config: &mut Value,
     settings: &PublicInit,
@@ -217,7 +219,7 @@ pub(crate) fn apply_public_store_config(
         .into_iter()
         .map(|(id, addrs)| json!({"ID": id, "Addrs": addrs}))
         .collect();
-    let settings: [(&[&str], Value); 20] = [
+    let settings: &[(&[&str], Value)] = &[
         (&["Addresses", "Gateway"], json!([])),
         (
             &["Addresses", "API"],
@@ -245,18 +247,32 @@ pub(crate) fn apply_public_store_config(
         (&["Gateway", "PublicGateways"], json!({})),
         (&["Discovery", "MDNS", "Enabled"], json!(false)),
         (&["AutoConf", "Enabled"], json!(false)),
+        (&["AutoNAT", "ServiceMode"], json!("disabled")),
+        (&["AutoTLS", "Enabled"], json!(false)),
         (
             &["Plugins", "Plugins", "telemetry", "Config", "Mode"],
             json!("off"),
         ),
+        (&["Swarm", "DisableNatPortMap"], json!(true)),
+        (&["Swarm", "RelayService", "Enabled"], json!(false)),
+        (
+            &["Swarm", "Transports", "Network", "WebRTCDirect"],
+            json!(false),
+        ),
+        (
+            &["Swarm", "Transports", "Network", "WebTransport"],
+            json!(false),
+        ),
         (&["Swarm", "ConnMgr", "Type"], json!("basic")),
-        (&["Swarm", "ConnMgr", "LowWater"], json!(20)),
-        (&["Swarm", "ConnMgr", "HighWater"], json!(40)),
+        (&["Swarm", "ConnMgr", "LowWater"], json!(10)),
+        (&["Swarm", "ConnMgr", "HighWater"], json!(25)),
+        (&["Swarm", "ConnMgr", "GracePeriod"], json!("30s")),
+        (&["Swarm", "ResourceMgr", "MaxMemory"], json!("256MB")),
+        (&["Swarm", "ResourceMgr", "MaxFileDescriptors"], json!(1024)),
     ];
     for (path, value) in settings {
-        *super::kubo_config_entry(config, path)? = value;
+        *super::kubo_config_entry(config, path)? = value.clone();
     }
-    *super::kubo_config_entry(config, &["Swarm", "ConnMgr", "GracePeriod"])? = json!("30s");
     let resolvers = super::kubo_config_entry(config, &["DNS", "Resolvers"])?;
     match resolvers.as_object_mut() {
         Some(resolvers) => resolvers.retain(|_, resolver| resolver.as_str() != Some("auto")),
@@ -1505,8 +1521,6 @@ mod tests {
                 "/ip6/::/ipcidr/0",
             ]);
             config["DNS"]["Resolvers"] = serde_json::json!({".": "https://127.0.0.1:9/dns-query"});
-            config["Swarm"]["DisableNatPortMap"] = serde_json::json!(true);
-            config["AutoTLS"]["Enabled"] = serde_json::json!(false);
         }
 
         let kubo = PathBuf::from(std::env::var("ELASTOS_TEST_KUBO").expect("ELASTOS_TEST_KUBO"));
