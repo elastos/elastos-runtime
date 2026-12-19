@@ -562,13 +562,9 @@ impl DurableReplayClaimStoreV1 {
 
         let rights_claim = ReplayClaimEntryV1::new(
             operation.rights_request_replay_claim_key(),
-            operation
-                .statement()
-                .rights_request()
-                .request()
-                .expires_at(),
+            operation.rights_request().request().expires_at(),
         );
-        let audit_request_id = operation.statement().audit_request_id();
+        let audit_request_id = operation.audit_request_id();
         let operation_hash = operation.operation_hash();
         let decision_bytes = signed_rights_decision.canonical_bytes()?;
 
@@ -1325,11 +1321,7 @@ fn replay_exact_pool_contributions(
     let stored = record
         .pool_contribution_bytes()
         .ok_or(CustodyError::Replay(ReplayClaimError::Unavailable))?;
-    let recipients = operation
-        .statement()
-        .rights_request()
-        .request()
-        .recipients();
+    let recipients = operation.rights_request().request().recipients();
     if stored.len() != recipients.len() {
         return Err(CustodyError::Replay(ReplayClaimError::Unavailable));
     }
@@ -2317,12 +2309,7 @@ mod tests {
         let contributions =
             claim_pool(&mut store, &test, &mut StdRng::from_seed([0x61; 32])).unwrap();
         let operation = test.fixture.authenticated();
-        let recipients = operation
-            .statement()
-            .rights_request()
-            .request()
-            .recipients()
-            .to_vec();
+        let recipients = operation.rights_request().request().recipients().to_vec();
         assert_eq!(contributions.len(), 2);
         for (contribution, recipient) in contributions.iter().zip(&recipients) {
             assert_eq!(
@@ -2563,10 +2550,7 @@ mod tests {
             first_op.rights_request_replay_claim_key(),
             second_op.rights_request_replay_claim_key()
         );
-        assert_eq!(
-            first_op.statement().audit_request_id(),
-            second_op.statement().audit_request_id()
-        );
+        assert_eq!(first_op.audit_request_id(), second_op.audit_request_id());
         let temp = owner_only_tempdir();
         let mut store = durable_store(1, &temp);
         claim_pool(&mut store, &first, &mut StdRng::from_seed([0x63; 32])).unwrap();
@@ -2697,7 +2681,6 @@ mod tests {
         operation: &elastos_protected_content_contracts::AuthenticatedRuntimeReleaseOperationV2,
     ) -> Vec<(u8, u8)> {
         operation
-            .statement()
             .rights_request()
             .request()
             .recipients()

@@ -1696,7 +1696,9 @@ mod tests {
     fn v1_operation(draft: &RuntimeReleaseOperationDraft) -> &SignedRuntimeReleaseOperationV1 {
         match draft.signed_runtime_release_operation() {
             RuntimeReleaseOperationAnyV1::V1(operation) => operation,
-            RuntimeReleaseOperationAnyV1::V2(_) => panic!("a V1 test draft"),
+            RuntimeReleaseOperationAnyV1::V2(_) | RuntimeReleaseOperationAnyV1::V2Direct(_) => {
+                panic!("a V1 test draft")
+            }
         }
     }
 

@@ -619,10 +619,7 @@ impl RightsEvaluationEvidenceV1 {
         operation: &AuthenticatedRuntimeReleaseOperationV2,
         now: u64,
     ) -> Result<(), ContractError> {
-        self.validate_against_request(
-            operation.statement().evidence_request(),
-            operation.statement().policy_body(),
-        )?;
+        self.validate_against_request(operation.evidence_request(), operation.policy_body())?;
         if self.runtime_operation_hash != operation.operation_hash() {
             return Err(ContractError::InvalidField(
                 "evidence.runtime_operation_hash",
@@ -631,9 +628,7 @@ impl RightsEvaluationEvidenceV1 {
         if self.release_request_hash != operation.operation_hash() {
             return Err(ContractError::InvalidField("evidence.release_request_hash"));
         }
-        if self.acquired_at < operation.statement().issued_at()
-            || self.expires_at > operation.statement().expires_at()
-        {
+        if self.acquired_at < operation.issued_at() || self.expires_at > operation.expires_at() {
             return Err(ContractError::InvalidField("evidence.window"));
         }
         validate_active(self.acquired_at, self.expires_at, now)

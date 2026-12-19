@@ -555,10 +555,7 @@ mod tests {
                 operation.statement().policy_body(),
                 operation.statement().evidence_request(),
             ),
-            Any::V2(operation) => (
-                operation.statement().policy_body(),
-                operation.statement().evidence_request(),
-            ),
+            Any::V2(operation) => (operation.policy_body(), operation.evidence_request()),
         }
     }
 

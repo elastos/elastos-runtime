@@ -1108,6 +1108,11 @@ fn release_operation_ended(request: &Value, now: u64) -> bool {
             now >= statement.expires_at()
                 || now >= statement.rights_request().request().expires_at()
         }
+        RuntimeReleaseOperationAnyV1::V2Direct(operation) => {
+            let statement = operation.statement();
+            now >= statement.expires_at()
+                || now >= statement.rights_request().request().expires_at()
+        }
     }
 }
 

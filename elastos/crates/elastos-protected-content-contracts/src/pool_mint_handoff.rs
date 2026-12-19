@@ -6,8 +6,8 @@ use crate::canonical::{CanonicalBody, Decoder, Encoder};
 use crate::rights::validate_time_window;
 use crate::{
     CanonicalContract, ContractError, CustodyNodeProvisioningRecordV1, NodePublicKey,
-    PoolContractError, RuntimeCustodyProvisioningIdV1, SignedPoolMintShareV2,
-    SignedRuntimeCustodyProvisioningV1,
+    PoolContractError, RuntimeCustodyProvisioningIdV1, SignedPoolMintShareAnyV1,
+    SignedPoolMintShareV2, SignedRuntimeCustodyProvisioningV1,
 };
 
 pub const MAX_POOL_MINT_HANDOFF_LIFETIME_SECS: u64 = 7 * 24 * 60 * 60;
@@ -205,6 +205,289 @@ impl CanonicalBody for SignedPoolMintHandoffV1 {
             decoder.nested("statement")?,
             decoder.bytes("handoff_signature", 64)?,
         )
+    }
+}
+
+/// Version 2 pool mint handoff statement carrying any signed pool mint share
+/// (`V2` or `V3`), preserving [`crate::ProtectionExecutionPolicyV1`] across
+/// offline member catchup.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PoolMintHandoffStatementV2 {
+    mint_share: SignedPoolMintShareAnyV1,
+    record: CustodyNodeProvisioningRecordV1,
+    original_provisioning: SignedRuntimeCustodyProvisioningV1,
+    holder: NodePublicKey,
+    issued_at: u64,
+    expires_at: u64,
+}
+
+impl std::fmt::Debug for PoolMintHandoffStatementV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolMintHandoffStatementV2")
+            .field("mint_share", &self.mint_share)
+            .field("record", &"[sealed record redacted]")
+            .field("original_provisioning", &self.original_provisioning)
+            .field("holder", &self.holder)
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl PoolMintHandoffStatementV2 {
+    pub fn new(
+        mint_share: SignedPoolMintShareAnyV1,
+        record: CustodyNodeProvisioningRecordV1,
+        original_provisioning: SignedRuntimeCustodyProvisioningV1,
+        holder: NodePublicKey,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> Result<Self, ContractError> {
+        let value = Self {
+            mint_share,
+            record,
+            original_provisioning,
+            holder,
+            issued_at,
+            expires_at,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    pub fn record(&self) -> &CustodyNodeProvisioningRecordV1 {
+        &self.record
+    }
+
+    pub fn mint_share(&self) -> &SignedPoolMintShareAnyV1 {
+        &self.mint_share
+    }
+
+    pub fn provisioning_id(&self) -> RuntimeCustodyProvisioningIdV1 {
+        self.original_provisioning.statement().provisioning_id()
+    }
+
+    pub fn original_provisioning(&self) -> &SignedRuntimeCustodyProvisioningV1 {
+        &self.original_provisioning
+    }
+
+    pub const fn holder(&self) -> NodePublicKey {
+        self.holder
+    }
+
+    pub const fn issued_at(&self) -> u64 {
+        self.issued_at
+    }
+
+    pub const fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+impl CanonicalBody for PoolMintHandoffStatementV2 {
+    const DOMAIN: &'static str = "elastos.protected-content.pool-mint-handoff-statement/v2";
+
+    fn validate(&self) -> Result<(), ContractError> {
+        self.mint_share.canonical_bytes()?;
+        self.record.canonical_bytes()?;
+        self.original_provisioning.canonical_bytes()?;
+        let original = self.original_provisioning.statement();
+        if original
+            .issued_at()
+            .checked_add(crate::rights::RIGHTS_CLOCK_SKEW_SECS)
+            .is_none()
+        {
+            return Err(ContractError::InvalidField(
+                "pool_mint_handoff.original_window",
+            ));
+        }
+        if self.issued_at < original.issued_at() || self.issued_at >= original.expires_at() {
+            return Err(ContractError::InvalidField(
+                "pool_mint_handoff.original_window",
+            ));
+        }
+        NodePublicKey::new(*self.holder.as_bytes())?;
+        if self.holder == self.record.selected_node_public_key() {
+            return Err(ContractError::InvalidField("pool_mint_handoff.holder"));
+        }
+        if self.mint_share.key_envelope() != self.record.key_envelope_identity() {
+            return Err(ContractError::InvalidField(
+                "pool_mint_handoff.key_envelope",
+            ));
+        }
+        validate_time_window(
+            self.issued_at,
+            self.expires_at,
+            MAX_POOL_MINT_HANDOFF_LIFETIME_SECS,
+            "pool_mint_handoff.time_window",
+        )
+    }
+
+    fn encode_fields(&self, encoder: &mut Encoder) -> Result<(), ContractError> {
+        encoder.nested(&self.mint_share)?;
+        encoder.nested(&self.record)?;
+        encoder.nested(&self.original_provisioning)?;
+        encoder.fixed(self.holder.as_bytes());
+        encoder.u64(self.issued_at);
+        encoder.u64(self.expires_at);
+        Ok(())
+    }
+
+    fn decode_fields(decoder: &mut Decoder<'_>) -> Result<Self, ContractError> {
+        Self::new(
+            decoder.nested("mint_share")?,
+            decoder.nested("record")?,
+            decoder.nested("original_provisioning")?,
+            NodePublicKey::new(decoder.fixed()?)?,
+            decoder.u64()?,
+            decoder.u64()?,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedPoolMintHandoffV2 {
+    statement: PoolMintHandoffStatementV2,
+    signature: Vec<u8>,
+}
+
+impl SignedPoolMintHandoffV2 {
+    pub fn new(
+        statement: PoolMintHandoffStatementV2,
+        signature: Vec<u8>,
+    ) -> Result<Self, ContractError> {
+        let value = Self {
+            statement,
+            signature,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    pub fn statement(&self) -> &PoolMintHandoffStatementV2 {
+        &self.statement
+    }
+
+    pub fn verify_at(&self, now: u64) -> Result<&PoolMintHandoffStatementV2, PoolContractError> {
+        self.canonical_bytes()?;
+        let statement = &self.statement;
+        if now < statement.issued_at {
+            return Err(PoolContractError::NotYetValid);
+        }
+        if now >= statement.expires_at {
+            return Err(PoolContractError::Expired);
+        }
+        statement.mint_share.verify_signature()?;
+        let issuer = statement.mint_share.minter_runtime_issuer();
+        statement
+            .original_provisioning
+            .verify_for_record(
+                &statement.record,
+                issuer,
+                statement.original_provisioning.statement().issued_at(),
+            )
+            .map_err(|_| PoolContractError::Signature)?;
+        let key = crate::identity::validate_ed25519_public_key(
+            *issuer.as_bytes(),
+            "minter_runtime_issuer",
+        )
+        .map_err(|_| PoolContractError::Signature)?;
+        let signature =
+            Signature::from_slice(&self.signature).map_err(|_| PoolContractError::Signature)?;
+        key.verify_strict(&statement.canonical_bytes()?, &signature)
+            .map_err(|_| PoolContractError::Signature)?;
+        Ok(statement)
+    }
+}
+
+impl CanonicalBody for SignedPoolMintHandoffV2 {
+    const DOMAIN: &'static str = "elastos.protected-content.pool-mint-handoff/v2";
+
+    fn validate(&self) -> Result<(), ContractError> {
+        self.statement.canonical_bytes()?;
+        if self.signature.len() != 64 {
+            return Err(ContractError::InvalidField("handoff_signature"));
+        }
+        Ok(())
+    }
+
+    fn encode_fields(&self, encoder: &mut Encoder) -> Result<(), ContractError> {
+        encoder.nested(&self.statement)?;
+        encoder.bytes(&self.signature)
+    }
+
+    fn decode_fields(decoder: &mut Decoder<'_>) -> Result<Self, ContractError> {
+        Self::new(
+            decoder.nested("statement")?,
+            decoder.bytes("handoff_signature", 64)?,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum SignedPoolMintHandoffAnyV1 {
+    V1(SignedPoolMintHandoffV1),
+    V2(SignedPoolMintHandoffV2),
+}
+
+impl SignedPoolMintHandoffAnyV1 {
+    pub fn record(&self) -> &CustodyNodeProvisioningRecordV1 {
+        match self {
+            Self::V1(handoff) => handoff.statement().record(),
+            Self::V2(handoff) => handoff.statement().record(),
+        }
+    }
+
+    pub fn original_provisioning(&self) -> &SignedRuntimeCustodyProvisioningV1 {
+        match self {
+            Self::V1(handoff) => handoff.statement().original_provisioning(),
+            Self::V2(handoff) => handoff.statement().original_provisioning(),
+        }
+    }
+
+    pub fn mint_share_any(&self) -> SignedPoolMintShareAnyV1 {
+        match self {
+            Self::V1(handoff) => handoff.statement().mint_share().clone().into(),
+            Self::V2(handoff) => handoff.statement().mint_share().clone(),
+        }
+    }
+
+    pub fn verify_at(&self, now: u64) -> Result<(), PoolContractError> {
+        match self {
+            Self::V1(handoff) => handoff.verify_at(now).map(|_| ()),
+            Self::V2(handoff) => handoff.verify_at(now).map(|_| ()),
+        }
+    }
+}
+
+impl CanonicalContract for SignedPoolMintHandoffAnyV1 {
+    fn canonical_bytes(&self) -> Result<Vec<u8>, ContractError> {
+        match self {
+            Self::V1(handoff) => handoff.canonical_bytes(),
+            Self::V2(handoff) => handoff.canonical_bytes(),
+        }
+    }
+
+    fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ContractError> {
+        match SignedPoolMintHandoffV1::from_canonical_bytes(bytes) {
+            Err(ContractError::WrongDomain) => {
+                SignedPoolMintHandoffV2::from_canonical_bytes(bytes).map(Self::V2)
+            }
+            other => other.map(Self::V1),
+        }
+    }
+}
+
+impl From<SignedPoolMintHandoffV1> for SignedPoolMintHandoffAnyV1 {
+    fn from(handoff: SignedPoolMintHandoffV1) -> Self {
+        Self::V1(handoff)
+    }
+}
+
+impl From<SignedPoolMintHandoffV2> for SignedPoolMintHandoffAnyV1 {
+    fn from(handoff: SignedPoolMintHandoffV2) -> Self {
+        Self::V2(handoff)
     }
 }
 

@@ -210,7 +210,6 @@ pub(super) fn open_pool_session(
         .iter()
         .any(|recipient| recipient.public_key() == prepared.recipient_public_key)
         && operation
-            .statement()
             .rights_request()
             .request()
             .recipients()
@@ -229,13 +228,13 @@ pub(super) fn open_pool_session(
     let delivery_public_key = *request
         .delivery_public_key()
         .map_err(|_| Refusal::Invalid)?;
-    if delivery_public_key.identity() != operation.delivery_key() {
+    if Some(delivery_public_key.identity()) != operation.delivery_key() {
         return Err(Refusal::Typed(ProviderFailureCodeV1::BindingMismatch));
     }
     let content = open_session_content(
         request,
         operation.binding(),
-        operation.statement().policy_body().content_access_id(),
+        operation.policy_body().content_access_id(),
         || {
             reconstruct_content_key_for_object_session_v2(
                 operation,

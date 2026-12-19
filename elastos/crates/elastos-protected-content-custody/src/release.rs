@@ -187,9 +187,9 @@ pub(crate) fn produce_pool_contributions_with_rng<R: HpkeCryptoRng + HpkeRngCore
         elastos_protected_content_contracts::STORED_SHARE_HPKE_INFO_V1,
         &stored_aad,
     )?;
-    let mut contributions = Vec::with_capacity(operation.recipients().len());
-    for recipient in operation.recipients() {
-        let identity = recipient.identity();
+    let target_recipients = operation.target_recipient_pairs();
+    let mut contributions = Vec::with_capacity(target_recipients.len());
+    for (identity, recipient_public_key_bytes) in target_recipients {
         if identity.encryption_suite_id()
             != elastos_protected_content_contracts::CUSTODY_X_WING_AES256GCM_SUITE_ID_V1
         {
@@ -197,15 +197,16 @@ pub(crate) fn produce_pool_contributions_with_rng<R: HpkeCryptoRng + HpkeRngCore
                 "recipient_encryption_suite_id",
             ));
         }
-        let recipient_public_key = RecipientPublicKeyV1::new(*recipient.public_key().as_bytes())?;
-        if recipient_public_key.identity()? != *identity {
+        let recipient_public_key =
+            RecipientPublicKeyV1::new(*recipient_public_key_bytes.as_bytes())?;
+        if recipient_public_key.identity()? != identity {
             return Err(CustodyError::BindingMismatch("recipient_key_identity"));
         }
         let released_aad = node_entry.released_share_aad_bytes(
             operation.operation_hash(),
             operation.binding(),
             decision.decision_hash(),
-            identity,
+            &identity,
         )?;
         let released_ciphertext = seal_share(
             recipient_public_key.as_bytes(),
@@ -230,7 +231,7 @@ pub(crate) fn produce_pool_contributions_with_rng<R: HpkeCryptoRng + HpkeRngCore
             .to_bytes()
             .to_vec();
         let signed = SignedNodeContributionV1::new(statement, signature)?;
-        operation.verify_node_contribution(&signed, &node_set, identity, now)?;
+        operation.verify_node_contribution(&signed, &node_set, &identity, now)?;
         contributions.push(signed);
     }
     Ok(contributions)

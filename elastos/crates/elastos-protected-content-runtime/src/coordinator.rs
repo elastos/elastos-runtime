@@ -595,7 +595,8 @@ impl<'a> RuntimeReleaseCoordinator<'a> {
                     RuntimeReleaseOperationAnyV1::V1(operation) => {
                         RightsProviderRequestV1::new_evaluate(provider.node_public_key, operation)
                     }
-                    RuntimeReleaseOperationAnyV1::V2(_) => {
+                    RuntimeReleaseOperationAnyV1::V2(_)
+                    | RuntimeReleaseOperationAnyV1::V2Direct(_) => {
                         RightsProviderRequestV1::new_evaluate_any(
                             provider.node_public_key,
                             context.signed_runtime_release_operation,
@@ -1167,6 +1168,17 @@ fn validate_wallet_release_binding(
                 return Err(RuntimeReleaseCoordinatorError::WalletAuthority);
             }
         }
+        RuntimeReleaseOperationAnyV1::V2Direct(operation) => {
+            let signed_rights = operation.statement().rights_request();
+            let result_signed_rights = validate_wallet_rights_signature_v2(
+                wallet_request,
+                wallet_response,
+                signed_rights.request(),
+            )?;
+            if &result_signed_rights != signed_rights {
+                return Err(RuntimeReleaseCoordinatorError::WalletAuthority);
+            }
+        }
     }
     Ok(())
 }
@@ -1213,11 +1225,7 @@ fn exact_pool_contributions(
     now_unix_seconds: u64,
 ) -> Result<Vec<SignedNodeContributionV1>, RuntimeReleaseCoordinatorError> {
     let required = usize::from(node_set.threshold().required());
-    let recipients = authenticated
-        .statement()
-        .rights_request()
-        .request()
-        .recipients();
+    let recipients = authenticated.rights_request().request().recipients();
     if recipients.is_empty() || contributions.len() != required.saturating_mul(recipients.len()) {
         return Err(RuntimeReleaseCoordinatorError::ProviderResult);
     }
@@ -1257,11 +1265,7 @@ fn validate_pool_contribution_group(
     expected_node: Option<NodePublicKey>,
     now_unix_seconds: u64,
 ) -> Result<NodePublicKey, RuntimeReleaseCoordinatorError> {
-    let recipients = authenticated
-        .statement()
-        .rights_request()
-        .request()
-        .recipients();
+    let recipients = authenticated.rights_request().request().recipients();
     if recipients.is_empty() || contributions.len() != recipients.len() {
         return Err(RuntimeReleaseCoordinatorError::ProviderResult);
     }
@@ -4359,12 +4363,7 @@ mod tests {
     fn pool_recipients(
         operation: &AuthenticatedRuntimeReleaseOperationV2,
     ) -> Vec<RecipientKeyIdentityV1> {
-        operation
-            .statement()
-            .rights_request()
-            .request()
-            .recipients()
-            .to_vec()
+        operation.rights_request().request().recipients().to_vec()
     }
 
     fn pool_wallet_bytes(operation: &SignedRuntimeReleaseOperationV2) -> (Vec<u8>, Vec<u8>) {

@@ -12,9 +12,13 @@ use elastos_protected_content_contracts::test_fixtures::{
 };
 use elastos_protected_content_contracts::{
     CanonicalContract, ContentAccessIdV1, CustodyEnvelopeV1, CustodyNodeProvisioningRecordV1,
-    PoolMintHandoffStatementV1, PoolMintShareStatementV2, RightsDecisionV1,
-    RuntimeCustodyProvisioningIdV1, RuntimeCustodyProvisioningStatementV1, SignedPoolMintHandoffV1,
-    SignedPoolMintShareAnyV1, SignedPoolMintShareV2, SignedRuntimeCustodyProvisioningV1,
+    LocalPlaybackRecipientV1, PlaybackIsolationTierV1, PoolMintHandoffStatementV1,
+    PoolMintShareStatementV2, PoolMintShareStatementV3, ProtectionExecutionPolicyV1, ReplayNonce16,
+    RightsActionV1, RightsDecisionV1, RightsRequestV2, RuntimeCustodyProvisioningIdV1,
+    RuntimeCustodyProvisioningStatementV1, RuntimeIssuerPolicyV1, RuntimeReleaseAuditIdV1,
+    RuntimeReleaseOperationStatementV2Direct, SignedPoolMintHandoffV1, SignedPoolMintShareAnyV1,
+    SignedPoolMintShareV2, SignedPoolMintShareV3, SignedRuntimeCustodyProvisioningV1,
+    SignedRuntimeReleaseOperationV2Direct, TerminalReceiptIssuerKey, WalletSignedRightsRequestV2,
 };
 
 use crate::replay_store::DurableReplayClaimStoreV1;
@@ -56,7 +60,6 @@ fn record(envelope: &CustodyEnvelopeV1) -> CustodyNodeProvisioningRecordV1 {
 fn item_kid(test: &PoolReleaseTestV1) -> ContentAccessIdV1 {
     test.fixture
         .authenticated()
-        .statement()
         .policy_body()
         .content_access_id()
 }
@@ -1001,4 +1004,267 @@ fn handoff_wrong_recipient_expiry_and_slot_conflict_preserve_store() {
         )
         .unwrap();
     assert_eq!(loaded.receipt(), first.provisioned().receipt());
+}
+
+fn direct_operation_for(
+    test: &PoolReleaseTestV1,
+    recipient_secret: &crate::RecipientSecretKeyV1,
+) -> elastos_protected_content_contracts::AuthenticatedRuntimeReleaseOperationV2 {
+    let pool_stmt = test.fixture.operation.statement();
+    let policy = pool_stmt.policy_body().clone();
+    let binding = pool_stmt.rights_request().request().binding().clone();
+    let evidence_request = pool_stmt.evidence_request().clone();
+    let descriptor = pool_stmt.pool_descriptor().clone();
+    let recipient_identity = recipient_secret.identity().unwrap();
+    let recipient_public = recipient_secret.public_key().unwrap();
+    let local_recipient = LocalPlaybackRecipientV1::new(
+        elastos_protected_content_contracts::RecipientPublicKeyBytesV1::new(
+            *recipient_public.as_bytes(),
+        )
+        .unwrap(),
+        recipient_identity.clone(),
+        PlaybackIsolationTierV1::NativeSandboxed,
+        Vec::new(),
+    )
+    .unwrap();
+    let rights = RightsRequestV2::new_direct(
+        binding,
+        RightsActionV1::View,
+        recipient_identity,
+        NOW,
+        NOW + 600,
+        ReplayNonce16::new([0x33; 16]),
+        policy.chain_id(),
+    )
+    .unwrap();
+    let (sig, rec) = elastos_protected_content_contracts::test_fixtures::wallet_signing_key(7)
+        .sign_prehash_recoverable(&rights.signing_hash().unwrap())
+        .unwrap();
+    let mut sig_bytes = sig.to_bytes().to_vec();
+    sig_bytes.push(rec.to_byte());
+    let signed_rights = WalletSignedRightsRequestV2::new(rights, sig_bytes).unwrap();
+    let stmt = RuntimeReleaseOperationStatementV2Direct::new(
+        pool_stmt.runtime_operation_issuer(),
+        signed_rights,
+        local_recipient,
+        policy,
+        evidence_request,
+        descriptor,
+        RuntimeReleaseAuditIdV1::new(digest(0x79)).unwrap(),
+        NOW,
+        NOW + 40,
+    )
+    .unwrap();
+    let op = SignedRuntimeReleaseOperationV2Direct::new(
+        stmt.clone(),
+        signing_key(0x43)
+            .sign(&stmt.canonical_bytes().unwrap())
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    op.verify(RuntimeIssuerPolicyV1::Declared, NOW + 6).unwrap()
+}
+
+#[test]
+fn legacy_pool_served_v2_share_refuses_local_provider_direct_release() {
+    let temp = temp_root();
+    let test = pool_release_test(vec![(9, 1)], 1, 0x43);
+    let record = record(&test.envelope);
+    let share = mint_share_v2_of(&record, item_kid(&test), 8453, 0x11);
+    let statement = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW);
+    let provisioned = provision(&store(temp.path()), &record, &statement, &share, NOW + 1).unwrap();
+    assert_eq!(
+        provisioned.provisioned().node_share().execution_policy(),
+        ProtectionExecutionPolicyV1::PoolServedV2
+    );
+
+    let recipient_secret = crate::test_support::recipient_secret(9);
+    let direct_op = direct_operation_for(&test, &recipient_secret);
+    let decision = signed_node_rights_decision(&direct_op, 1, RightsDecisionV1::Allowed, NOW);
+    let mut replay = DurableReplayClaimStoreV1::new(node_public_key(1), temp.path().join("replay"));
+    let err = replay
+        .claim_or_replay_pool_contributions(
+            direct_op,
+            &decision,
+            provisioned.provisioned().node_share(),
+            &crate::test_support::node_signing_key(1),
+            &pool_node_custody_secret(1),
+            NOW + 5,
+            NOW + 30,
+            NOW + 6,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, CustodyError::BindingMismatch("execution_policy")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn local_provider_v1_share_persists_and_releases_without_delivery_key() {
+    let temp = temp_root();
+    let test = pool_release_test(vec![(9, 1)], 1, 0x43);
+    let key = signing_key(MINTER);
+    let record = record(&test.envelope);
+    let policy = test.fixture.operation.statement().policy_body();
+    let share_stmt = PoolMintShareStatementV3::new(
+        pool_did(),
+        runtime_issuer(MINTER),
+        record.key_envelope_identity().clone(),
+        item_kid(&test),
+        policy.chain_id(),
+        *policy.contract_address().as_bytes(),
+        ProtectionExecutionPolicyV1::LocalProviderV1,
+    )
+    .unwrap();
+    let share: SignedPoolMintShareAnyV1 = SignedPoolMintShareV3::new(
+        share_stmt.clone(),
+        key.sign(&share_stmt.canonical_bytes().unwrap())
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
+    .into();
+    let statement = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW);
+    provision(&store(temp.path()), &record, &statement, &share, NOW + 1).unwrap();
+    let loaded = store(temp.path())
+        .load_node_share(
+            record.key_envelope_identity(),
+            runtime_issuer(OWNER),
+            &pool_node_custody_secret(1),
+        )
+        .unwrap();
+    assert_eq!(
+        loaded.node_share().execution_policy(),
+        ProtectionExecutionPolicyV1::LocalProviderV1
+    );
+
+    let recipient_secret = crate::test_support::recipient_secret(9);
+    let direct_op = direct_operation_for(&test, &recipient_secret);
+    assert_eq!(direct_op.delivery_key(), None);
+    let contributions_1 = {
+        let decision = signed_node_rights_decision(&direct_op, 1, RightsDecisionV1::Allowed, NOW);
+        let mut replay =
+            DurableReplayClaimStoreV1::new(node_public_key(1), temp.path().join("replay1"));
+        replay
+            .claim_or_replay_pool_contributions(
+                direct_op.clone(),
+                &decision,
+                loaded.node_share(),
+                &crate::test_support::node_signing_key(1),
+                &pool_node_custody_secret(1),
+                NOW + 5,
+                NOW + 30,
+                NOW + 6,
+            )
+            .unwrap()
+    };
+    let record_2 = CustodyNodeProvisioningRecordV1::new(
+        test.envelope.key_envelope_identity().unwrap(),
+        test.envelope.manifest().clone(),
+        node_public_key(2),
+        test.envelope
+            .stored_share_for_node(node_public_key(2))
+            .unwrap()
+            .clone(),
+    )
+    .unwrap();
+    let share_2_stmt = PoolMintShareStatementV3::new(
+        pool_did(),
+        runtime_issuer(MINTER),
+        record_2.key_envelope_identity().clone(),
+        item_kid(&test),
+        policy.chain_id(),
+        *policy.contract_address().as_bytes(),
+        ProtectionExecutionPolicyV1::LocalProviderV1,
+    )
+    .unwrap();
+    let share_2: SignedPoolMintShareAnyV1 = SignedPoolMintShareV3::new(
+        share_2_stmt.clone(),
+        key.sign(&share_2_stmt.canonical_bytes().unwrap())
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
+    .into();
+    let store_2 = NodeLocalShareStoreV1::new(node_public_key(2), temp.path().join("node2"));
+    let prov_2 = store_2
+        .provision_pool_node_share_classified(
+            &record_2,
+            &runtime_custody_provisioning(&record_2, MINTER, 0xf2, NOW),
+            &share_2,
+            &pool_node_custody_secret(2),
+            NOW + 1,
+        )
+        .unwrap();
+    let contributions_2 = {
+        let decision = signed_node_rights_decision(&direct_op, 2, RightsDecisionV1::Allowed, NOW);
+        let mut replay =
+            DurableReplayClaimStoreV1::new(node_public_key(2), temp.path().join("replay2"));
+        replay
+            .claim_or_replay_pool_contributions(
+                direct_op.clone(),
+                &decision,
+                prov_2.provisioned().node_share(),
+                &crate::test_support::node_signing_key(2),
+                &pool_node_custody_secret(2),
+                NOW + 5,
+                NOW + 30,
+                NOW + 6,
+            )
+            .unwrap()
+    };
+    let all_contributions = vec![contributions_1[0].clone(), contributions_2[0].clone()];
+    let verified_contribs = {
+        let node_set = direct_op
+            .epoch_bundle()
+            .signed_epoch()
+            .statement()
+            .node_set()
+            .unwrap();
+        let rec_id = recipient_secret.identity().unwrap();
+        all_contributions
+            .iter()
+            .map(|c| {
+                direct_op
+                    .verify_node_contribution(c, &node_set, &rec_id, NOW + 6)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let terminal_issuer =
+        TerminalReceiptIssuerKey::new(signing_key(0x43).verifying_key().to_bytes()).unwrap();
+    let receipt_stmt = elastos_protected_content_contracts::TerminalReceiptStatementV1::new(
+        direct_op.operation_hash(),
+        direct_op.binding().clone(),
+        terminal_issuer,
+        elastos_protected_content_contracts::KeyReleaseOutcomeV1::Released,
+        verified_contribs
+            .iter()
+            .map(elastos_protected_content_contracts::NodeContributionRefV1::from)
+            .collect(),
+        NOW + 5,
+        NOW + 30,
+    )
+    .unwrap();
+    let terminal_receipt = elastos_protected_content_contracts::SignedTerminalReceiptV1::new(
+        receipt_stmt.clone(),
+        signing_key(0x43)
+            .sign(&receipt_stmt.canonical_bytes().unwrap())
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let cek = crate::reconstruct::reconstruct_content_key_from_authenticated_operation_v2(
+        &direct_op,
+        test.envelope.manifest().content_key_commitment(),
+        &all_contributions,
+        &terminal_receipt,
+        terminal_issuer,
+        &recipient_secret,
+        NOW + 6,
+    )
+    .unwrap();
+    assert!(cek.matches_commitment(test.envelope.manifest().content_key_commitment()));
 }

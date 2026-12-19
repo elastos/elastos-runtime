@@ -1847,9 +1847,7 @@ impl ValidatedDecryptProviderRequestV1 {
             ValidatedDecryptProviderRequestKindV1::OpenViewerSessionV2 {
                 authenticated_runtime_release_operation,
                 ..
-            } => authenticated_runtime_release_operation
-                .statement()
-                .audit_request_id(),
+            } => authenticated_runtime_release_operation.audit_request_id(),
         }
     }
 

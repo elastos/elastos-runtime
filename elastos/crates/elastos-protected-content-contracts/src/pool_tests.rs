@@ -1282,7 +1282,7 @@ fn operation_v2_declared_issuer_verifies() {
     assert_eq!(declared.runtime_operation_issuer(), runtime_issuer());
     assert_eq!(declared.pool(), &pool_did());
     assert_eq!(declared.descriptor_sequence(), 1);
-    assert_eq!(declared.delivery_key(), delivery_key());
+    assert_eq!(declared.delivery_key(), Some(delivery_key()));
     assert_eq!(declared.recipients().len(), 1);
     assert_eq!(declared.epoch_bundle(), &spec.item_bundle);
     assert_eq!(
@@ -2053,10 +2053,10 @@ fn operation_v2_authenticated_delivery_key_is_the_signed_one() {
         .verify(RuntimeIssuerPolicyV1::Declared, NOW + 3)
         .unwrap();
     assert_eq!(
-        Some(operation.delivery_key()),
+        operation.delivery_key(),
         signed.statement().rights_request().request().delivery_key()
     );
-    assert_eq!(operation.delivery_key(), delivery_key());
+    assert_eq!(operation.delivery_key(), Some(delivery_key()));
 }
 
 /// AD01-F7 test 1: two VALID requests whose policies differ only in their
@@ -2166,7 +2166,7 @@ fn release_spec() -> crate::test_fixtures::PoolReleaseSpecV1 {
 fn session_expires_at_is_rights_expiry_capped_by_attestation() {
     let fixture = crate::test_fixtures::pool_release_fixture(&release_spec());
     let operation = fixture.authenticated();
-    assert_eq!(operation.statement().expires_at(), NOW + 40);
+    assert_eq!(operation.expires_at(), NOW + 40);
     assert_eq!(operation.session_expires_at(), NOW + 180);
     // The signed statement says the same before it is verified (the buyer's
     // client checks a server's answer against it).
