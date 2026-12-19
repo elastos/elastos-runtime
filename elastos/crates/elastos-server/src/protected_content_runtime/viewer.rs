@@ -3266,6 +3266,7 @@ pub(crate) async fn read_runtime_custody_viewer(
                         principal_id,
                         mint_id,
                         rendition_index,
+                        rendition.kind(),
                         segment,
                         expected_leaf,
                         || async move {

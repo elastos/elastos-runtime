@@ -470,7 +470,7 @@ pub(crate) mod test_seams {
         registry: &elastos_runtime::provider::ProviderRegistry,
         package: &crate::protected_content_runtime::RuntimePortableListingPackage,
     ) {
-        super::materialize_runtime_custody_artifacts(registry, package).await;
+        super::materialize_runtime_custody_artifacts(None, registry, package).await;
     }
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -583,11 +583,13 @@ pub(super) async fn write_runtime_custody_owned_capsule(
     // media package.
     if let Some(bg_registry) = state.provider_registry.clone() {
         let bg_package = package.clone();
+        let bg_data_dir = state.data_dir.clone();
         tokio::spawn(async move {
-            materialize_runtime_custody_artifacts(&bg_registry, &bg_package).await;
+            materialize_runtime_custody_artifacts(Some(&bg_data_dir), &bg_registry, &bg_package)
+                .await;
         });
     } else {
-        materialize_runtime_custody_artifacts(registry, package).await;
+        materialize_runtime_custody_artifacts(Some(&state.data_dir), registry, package).await;
     }
     let content_type =
         crate::protected_content_runtime::runtime_custody_capsule_content_type(&metadata);
@@ -616,6 +618,7 @@ pub(super) async fn write_runtime_custody_owned_capsule(
 /// asset whose material could not be kept is still owned and still readable --
 /// just over the network until the next attempt.
 async fn materialize_runtime_custody_artifacts(
+    data_dir: Option<&Path>,
     registry: &ProviderRegistry,
     package: &crate::protected_content_runtime::RuntimePortableListingPackage,
 ) {
@@ -623,7 +626,13 @@ async fn materialize_runtime_custody_artifacts(
         if cid.trim().is_empty() {
             continue;
         }
-        if let Err(error) = crate::content::retain_local_via_provider(registry, cid).await {
+        let result = match data_dir {
+            Some(data_dir) => {
+                crate::content::retain_local_via_provider_in_data_dir(data_dir, registry, cid).await
+            }
+            None => crate::content::retain_local_via_provider(registry, cid).await,
+        };
+        if let Err(error) = result {
             tracing::debug!(
                 error = %error,
                 "runtime custody: owned material was not kept locally"

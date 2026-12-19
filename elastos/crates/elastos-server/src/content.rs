@@ -3025,6 +3025,14 @@ pub(crate) async fn retain_local_via_provider(
     local_retain::retain_local_via_provider(registry, cid).await
 }
 
+pub(crate) async fn retain_local_via_provider_in_data_dir(
+    data_dir: &Path,
+    registry: &ProviderRegistry,
+    cid: &str,
+) -> Result<(), ProviderError> {
+    local_retain::retain_local_via_provider_in(Some(data_dir), registry, cid).await
+}
+
 /// Read from this node's IPFS repo only, refused once the file passes
 /// `max_bytes`; a local miss never searches the network or reaches
 /// availability holders.

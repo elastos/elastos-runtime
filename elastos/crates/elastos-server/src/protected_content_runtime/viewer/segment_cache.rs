@@ -9,16 +9,18 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use elastos_protected_content_contracts::{
-    cenc_dash_merkle_audit_path, verify_protected_content_dash_manifest, CencDashMediaIdentityV2,
-    Digest32, MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2,
+use elastos_protected_content_contracts::Digest32;
+use elastos_protected_content_provider_contracts::{
+    cenc_dash_merkle_audit_path, cenc_dash_segment_leaf_hash, CencDashMediaIdentityV2,
+    CencDashRenditionKindV2, MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2,
 };
 use elastos_runtime::provider::ProviderRegistry;
 use sha2::{Digest as _, Sha256};
 
 use super::{
     runtime_viewer_leaves_path, runtime_viewer_path, stage_runtime_custody_media_dash_leaves,
-    RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE, RUNTIME_VIEWER_LEAVES_MAGIC,
+    verify_protected_content_dash_manifest, RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE,
+    RUNTIME_VIEWER_LEAVES_MAGIC,
 };
 use crate::protected_content_runtime::write_owner_only_bytes;
 
@@ -71,6 +73,7 @@ fn read_staged_leaves(
     rest.is_empty().then_some(all)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn load_or_fetch_media_dash_part_verification(
     data_dir: &Path,
     principal_id: &str,
@@ -112,16 +115,26 @@ pub(super) async fn load_or_fetch_media_dash_part_verification(
     Ok((expected_leaf, proof))
 }
 
-fn verify_ciphertext_segment_against_leaf(bytes: &[u8], expected_leaf: Digest32) -> bool {
-    bytes.len() <= MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2
-        && Digest32::new(Sha256::digest(bytes).into()) == expected_leaf
+fn verify_ciphertext_segment_against_leaf(
+    bytes: &[u8],
+    rendition_kind: CencDashRenditionKindV2,
+    segment: u32,
+    expected_leaf: Digest32,
+) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2 {
+        return false;
+    }
+    let sha = Digest32::new(Sha256::digest(bytes).into());
+    cenc_dash_segment_leaf_hash(rendition_kind, segment, sha, bytes.len() as u64) == expected_leaf
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn read_or_fetch_verified_dash_segment<F, Fut>(
     data_dir: &Path,
     principal_id: &str,
     mint_id: Digest32,
     rendition_index: u8,
+    rendition_kind: CencDashRenditionKindV2,
     segment: u32,
     expected_leaf: Digest32,
     fetch_segment: F,
@@ -133,7 +146,14 @@ where
     let cache_path = segment_cache_path(data_dir, principal_id, mint_id, rendition_index, segment);
     let mut repaired = false;
     match fs::read(&cache_path) {
-        Ok(cached) if verify_ciphertext_segment_against_leaf(&cached, expected_leaf) => {
+        Ok(cached)
+            if verify_ciphertext_segment_against_leaf(
+                &cached,
+                rendition_kind,
+                segment,
+                expected_leaf,
+            ) =>
+        {
             return Ok((cached, SegmentCacheOutcome::Hit));
         }
         Ok(_) => {
@@ -157,7 +177,7 @@ where
         );
         anyhow::bail!("Runtime custody viewer media part is invalid");
     }
-    if Digest32::new(Sha256::digest(&fetched).into()) != expected_leaf {
+    if !verify_ciphertext_segment_against_leaf(&fetched, rendition_kind, segment, expected_leaf) {
         anyhow::bail!(RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE);
     }
     if let Err(error) = write_owner_only_bytes(&cache_path, &fetched) {
@@ -194,6 +214,11 @@ mod tests {
         temp
     }
 
+    fn test_leaf(kind: CencDashRenditionKindV2, segment: u32, payload: &[u8]) -> Digest32 {
+        let sha = Digest32::new(Sha256::digest(payload).into());
+        cenc_dash_segment_leaf_hash(kind, segment, sha, payload.len() as u64)
+    }
+
     #[tokio::test]
     async fn warm_replay_transfers_zero_remote_bytes_and_corrupt_segment_repairs() {
         let temp = temp_root();
@@ -201,30 +226,46 @@ mod tests {
         let principal = "default";
         let mint_id = Digest32::new([0xab; 32]);
         let payload = b"encrypted-dash-segment-0001".to_vec();
-        let leaf = Digest32::new(Sha256::digest(&payload).into());
+        let leaf = test_leaf(CencDashRenditionKindV2::Video, 1, &payload);
         let fetches = AtomicUsize::new(0);
 
         // Cold miss: fetches once and writes verified cache file.
-        let (first, outcome) =
-            read_or_fetch_verified_dash_segment(data_dir, principal, mint_id, 0, 1, leaf, || {
+        let (first, outcome) = read_or_fetch_verified_dash_segment(
+            data_dir,
+            principal,
+            mint_id,
+            0,
+            CencDashRenditionKindV2::Video,
+            1,
+            leaf,
+            || {
                 fetches.fetch_add(1, Ordering::SeqCst);
                 let bytes = payload.clone();
                 async move { Ok(bytes) }
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, SegmentCacheOutcome::Miss);
         assert_eq!(first, payload);
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
 
         // Warm replay: 0 remote fetches.
-        let (second, outcome) =
-            read_or_fetch_verified_dash_segment(data_dir, principal, mint_id, 0, 1, leaf, || {
+        let (second, outcome) = read_or_fetch_verified_dash_segment(
+            data_dir,
+            principal,
+            mint_id,
+            0,
+            CencDashRenditionKindV2::Video,
+            1,
+            leaf,
+            || {
                 fetches.fetch_add(1, Ordering::SeqCst);
                 async { anyhow::bail!("must not fetch on warm cache hit") }
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, SegmentCacheOutcome::Hit);
         assert_eq!(second, payload);
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
@@ -232,27 +273,43 @@ mod tests {
         // Corrupt cached segment on disk -> deleted, repaired from holder, then cached again.
         let cache_path = segment_cache_path(data_dir, principal, mint_id, 0, 1);
         write_owner_only_bytes(&cache_path, b"corrupted-ciphertext").unwrap();
-        let (repaired, outcome) =
-            read_or_fetch_verified_dash_segment(data_dir, principal, mint_id, 0, 1, leaf, || {
+        let (repaired, outcome) = read_or_fetch_verified_dash_segment(
+            data_dir,
+            principal,
+            mint_id,
+            0,
+            CencDashRenditionKindV2::Video,
+            1,
+            leaf,
+            || {
                 fetches.fetch_add(1, Ordering::SeqCst);
                 let bytes = payload.clone();
                 async move { Ok(bytes) }
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, SegmentCacheOutcome::Repaired);
         assert_eq!(repaired, payload);
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
         assert_eq!(fs::read(&cache_path).unwrap(), payload);
 
         // Post-repair replay hits cache with 0 remote fetches.
-        let (_, outcome) =
-            read_or_fetch_verified_dash_segment(data_dir, principal, mint_id, 0, 1, leaf, || {
+        let (_, outcome) = read_or_fetch_verified_dash_segment(
+            data_dir,
+            principal,
+            mint_id,
+            0,
+            CencDashRenditionKindV2::Video,
+            1,
+            leaf,
+            || {
                 fetches.fetch_add(1, Ordering::SeqCst);
                 async { anyhow::bail!("must not fetch after repair") }
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, SegmentCacheOutcome::Hit);
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
     }
@@ -268,6 +325,7 @@ mod tests {
             "default",
             mint_id,
             0,
+            CencDashRenditionKindV2::Video,
             2,
             expected_leaf,
             || async { Ok(b"wrong-segment".to_vec()) },

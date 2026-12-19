@@ -28,18 +28,26 @@ pub(crate) async fn retain_local_via_provider(
     registry: &ProviderRegistry,
     cid: &str,
 ) -> Result<(), ProviderError> {
+    retain_local_via_provider_in(None, registry, cid).await
+}
+
+pub(crate) async fn retain_local_via_provider_in(
+    data_dir: Option<&Path>,
+    registry: &ProviderRegistry,
+    cid: &str,
+) -> Result<(), ProviderError> {
     if !is_valid_cid(cid) {
         return Err(ProviderError::Provider(
             "local content retention requires a valid CID".into(),
         ));
     }
     match pin_local_cid(registry, cid).await {
-        Ok(()) => return Ok(()),
+        Ok(()) => Ok(()),
         Err(pin_error) => {
             if !registry.has_provider("content").await {
                 return Err(pin_error);
             }
-            if pull_verify_and_pin(registry, cid).await.is_ok() {
+            if pull_verify_and_pin(data_dir, registry, cid).await.is_ok() {
                 return Ok(());
             }
             Err(pin_error)
@@ -72,7 +80,11 @@ async fn pin_local_cid(registry: &ProviderRegistry, cid: &str) -> Result<(), Pro
     Ok(())
 }
 
-async fn pull_verify_and_pin(registry: &ProviderRegistry, cid: &str) -> anyhow::Result<()> {
+async fn pull_verify_and_pin(
+    data_dir: Option<&Path>,
+    registry: &ProviderRegistry,
+    cid: &str,
+) -> anyhow::Result<()> {
     let manifest_limit = usize::try_from(MAX_LOCAL_OBJECT_MANIFEST_BYTES)
         .unwrap_or(usize::MAX)
         .saturating_add(1);
@@ -86,7 +98,14 @@ async fn pull_verify_and_pin(registry: &ProviderRegistry, cid: &str) -> anyhow::
     {
         if manifest_bytes.len() as u64 <= MAX_LOCAL_OBJECT_MANIFEST_BYTES {
             if let Ok(manifest) = parse_content_object_manifest(cid, &manifest_bytes) {
-                return pull_verify_and_pin_object(registry, cid, &manifest_bytes, &manifest).await;
+                return pull_verify_and_pin_object(
+                    data_dir,
+                    registry,
+                    cid,
+                    &manifest_bytes,
+                    &manifest,
+                )
+                .await;
             }
         }
     }
@@ -94,7 +113,28 @@ async fn pull_verify_and_pin(registry: &ProviderRegistry, cid: &str) -> anyhow::
     pull_verify_and_pin_plain_file(registry, cid).await
 }
 
+fn staging_dir(data_dir: Option<&Path>) -> anyhow::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("elastos-local-retain-");
+    match data_dir {
+        Some(data_dir) => {
+            let parent = data_dir
+                .join("protected-content")
+                .join("local-retain-staging");
+            std::fs::create_dir_all(&parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(builder.tempdir_in(parent)?)
+        }
+        None => Ok(builder.tempdir()?),
+    }
+}
+
 async fn pull_verify_and_pin_object(
+    data_dir: Option<&Path>,
     registry: &ProviderRegistry,
     cid: &str,
     manifest_bytes: &[u8],
@@ -109,9 +149,7 @@ async fn pull_verify_and_pin_object(
             .ok_or_else(|| anyhow::anyhow!("retained object exceeds local retention limit"))?;
     }
 
-    let staging = tempfile::Builder::new()
-        .prefix("elastos-local-retain-")
-        .tempdir()?;
+    let staging = staging_dir(data_dir)?;
     write_staged_file(staging.path(), CONTENT_OBJECT_MANIFEST_PATH, manifest_bytes)?;
 
     for file in &manifest.files {
@@ -255,17 +293,22 @@ mod tests {
                         Err(ProviderError::Provider("not held locally".into()))
                     }
                 }
-                Some("add_directory") => {
-                    let files = request["files"]
+                Some("runtime_add_local_object") => {
+                    let root = Path::new(
+                        request["object"]["root"]
+                            .as_str()
+                            .ok_or_else(|| ProviderError::Provider("missing root".into()))?,
+                    );
+                    let files = request["object"]["files"]
                         .as_array()
                         .ok_or_else(|| ProviderError::Provider("missing files".into()))?;
                     let mut recorded = Vec::with_capacity(files.len());
                     for entry in files {
-                        let path = entry["path"].as_str().unwrap_or_default().to_string();
-                        let raw = base64::engine::general_purpose::STANDARD
-                            .decode(entry["data"].as_str().unwrap_or_default())
-                            .map_err(|_| ProviderError::Provider("bad base64".into()))?;
-                        recorded.push((path, raw));
+                        let rel = entry["path"].as_str().unwrap_or_default().to_string();
+                        let raw = std::fs::read(root.join(&rel)).map_err(|err| {
+                            ProviderError::Provider(format!("missing staged file: {err}"))
+                        })?;
+                        recorded.push((rel, raw));
                     }
                     self.imported_dirs.lock().unwrap().push(recorded);
                     Ok(json!({ "status": "ok", "data": { "cid": REMOTE_CID } }))
@@ -331,24 +374,37 @@ mod tests {
 
     fn manifest_for_segment(segment: &[u8]) -> Vec<u8> {
         let sha = format!("{:x}", sha2::Sha256::digest(segment));
-        serde_json::to_vec(&json!({
-            "schema": "elastos.content.object.manifest/v1",
-            "kind": "protected-content",
-            "content_digest": sha,
-            "files": [
-                {
-                    "path": "video/seg_0001.m4s",
-                    "sha256": sha,
-                    "size": segment.len() as u64,
-                }
-            ],
-            "links": []
-        }))
-        .unwrap()
+        let manifest = super::super::manifest_from_files(
+            vec![super::super::ContentObjectFile {
+                path: "video/seg_0001.m4s".to_string(),
+                sha256: sha,
+                size: segment.len() as u64,
+            }],
+            "protected-content".to_string(),
+            None,
+            None,
+            Vec::new(),
+        );
+        serde_json::to_vec(&manifest).unwrap()
+    }
+
+    async fn register_test_providers(
+        registry: &ProviderRegistry,
+        ipfs: Arc<FakeLocalIpfs>,
+        content: Arc<FakeHolderContent>,
+    ) {
+        registry.register(ipfs.clone()).await;
+        registry.register_sub_provider("ipfs", ipfs).await.unwrap();
+        registry.register(content.clone()).await;
+        registry
+            .register_sub_provider("content", content)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn retain_local_fetches_verifies_and_pins_missing_object_without_announcing() {
+        let data_dir = tempfile::tempdir().unwrap();
         let segment = b"verified-encrypted-segment-payload".to_vec();
         let manifest_bytes = manifest_for_segment(&segment);
         let registry = ProviderRegistry::new();
@@ -359,10 +415,9 @@ mod tests {
             corrupt_segment: false,
             availability_calls: Mutex::new(0),
         });
-        registry.register(ipfs.clone()).await;
-        registry.register(content.clone()).await;
+        register_test_providers(&registry, ipfs.clone(), content.clone()).await;
 
-        retain_local_via_provider(&registry, REMOTE_CID)
+        retain_local_via_provider_in(Some(data_dir.path()), &registry, REMOTE_CID)
             .await
             .unwrap();
         assert!(ipfs.pinned.lock().unwrap().contains(REMOTE_CID));
@@ -386,8 +441,7 @@ mod tests {
             corrupt_segment: true,
             availability_calls: Mutex::new(0),
         });
-        registry.register(ipfs.clone()).await;
-        registry.register(content).await;
+        register_test_providers(&registry, ipfs.clone(), content).await;
 
         assert!(retain_local_via_provider(&registry, REMOTE_CID)
             .await
