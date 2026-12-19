@@ -515,8 +515,8 @@ mod tests {
         std::process::exit(0);
     }
 
-    #[tokio::test]
-    async fn decrypt_provider_sandbox_blocks_network_fs_writes_and_core_dumps() {
+    #[test]
+    fn decrypt_provider_sandbox_blocks_network_fs_writes_and_core_dumps() {
         let test_name = "provider::decrypt_sandbox::tests::decrypt_provider_sandbox_blocks_network_fs_writes_and_core_dumps";
         if std::env::var("ELASTOS_DECRYPT_SANDBOX_PROBE").as_deref() == Ok("1") {
             run_probe();
@@ -528,7 +528,7 @@ mod tests {
         std::fs::write(&secret_path, b"super-secret-wallet").unwrap();
 
         let executable = std::env::current_exe().unwrap();
-        let mut command = build_confined_command(&executable).unwrap();
+        let mut command = build_confined_command(&executable).unwrap().into_std();
         command
             .arg("--exact")
             .arg(test_name)
@@ -537,7 +537,7 @@ mod tests {
             .env("ELASTOS_DECRYPT_SANDBOX_SECRET", &secret_path)
             .env("ELASTOS_DECRYPT_SANDBOX_WRITE", &write_path);
 
-        let output = command.output().await.unwrap();
+        let output = command.output().unwrap();
         assert!(
             output.status.success(),
             "decrypt sandbox probe failed: status={:?}\nstdout={}\nstderr={}",
