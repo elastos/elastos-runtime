@@ -347,3 +347,52 @@ test("hidden Explore no_holder item stays watched and reappears after 10 simulat
   assert.deepEqual(rendered, ["Recovering Video"]);
   assert.deepEqual(state.hiddenExploreAccessKeys, []);
 });
+
+test("Marketplace categorizes parameterized or plural videos under Videos and preserves category and order on open", () => {
+  const functions = ["catalogMimeType", "exploreGroupFor", "exploreSourceItems"].map(pageFunction).join("\n");
+  const groupsStart = page.indexOf("const EXPLORE_GROUPS = [");
+  const groupsEnd = page.indexOf("];", groupsStart);
+  const groupsDecl = page.slice(groupsStart, groupsEnd + 2);
+  const state = {
+    mediaTab: "explore",
+    catalog: [
+      {
+        catalogOnly: true,
+        ledger: "0xabc",
+        tokenId: "0x9",
+        mimeType: "video/mp4",
+        contentKind: "media",
+        publishedAt: 1700000500,
+        views: 12,
+      },
+    ],
+    mediaListings: [
+      {
+        mintId: "ee".repeat(32),
+        catalogOnly: false,
+        ledger: "0xabc",
+        tokenId: "0x9",
+        mimeType: "application/octet-stream",
+        contentKind: "media",
+        publishedAt: null,
+        views: 0,
+      },
+    ],
+  };
+  const { catalogMimeType, exploreGroupFor, exploreSourceItems } = new Function(
+    "state",
+    `${groupsDecl}\n${functions}\nreturn { catalogMimeType, exploreGroupFor, exploreSourceItems };`,
+  )(state);
+
+  assert.equal(catalogMimeType('video/mp4; codecs="avc1.640028"'), "video/mp4");
+  assert.equal(catalogMimeType("Videos"), "video/*");
+  assert.equal(catalogMimeType("Audio"), "audio/*");
+  assert.equal(exploreGroupFor({ mimeType: 'video/mp4; codecs="avc1.640028"' }).id, "videos");
+  assert.equal(exploreGroupFor({ mimeType: "application/octet-stream", contentKind: "media" }).id, "videos");
+
+  const merged = exploreSourceItems();
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].mimeType, "video/mp4");
+  assert.equal(merged[0].publishedAt, 1700000500);
+  assert.equal(merged[0].views, 12);
+});

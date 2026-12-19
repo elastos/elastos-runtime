@@ -937,14 +937,33 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(value)) {
       return value;
     }
+    const codecsMatch = value.match(/^([a-z0-9.+-]+\/[a-z0-9.+-]+)\s*;\s*codecs=["']?[a-z0-9.,\s_-]+["']?$/);
+    if (codecsMatch) {
+      return codecsMatch[1];
+    }
     const known = {
       video: "video/*",
+      videos: "video/*",
+      film: "video/*",
+      movie: "video/*",
       audio: "audio/*",
+      audios: "audio/*",
+      music: "audio/*",
       image: "image/*",
+      images: "image/*",
+      photo: "image/*",
+      photos: "image/*",
       document: "application/pdf",
+      documents: "application/pdf",
+      pdf: "application/pdf",
       ebook: "application/epub+zip",
+      ebooks: "application/epub+zip",
+      book: "application/epub+zip",
+      books: "application/epub+zip",
       comic: "application/pdf",
+      comics: "application/pdf",
       article: "text/plain",
+      articles: "text/plain",
     }[value];
     return known || "application/octet-stream";
   }
@@ -2254,8 +2273,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // matches everything and is last, so it only ever gets what nothing else
   // wanted.
   function exploreGroupFor(listing) {
-    const mime = String(listing.mimeType || "").toLowerCase();
-    return EXPLORE_GROUPS.find((group) => group.matches(mime)) || EXPLORE_GROUPS[EXPLORE_GROUPS.length - 1];
+    const mime = String(listing.mimeType || "").trim().toLowerCase().split(";")[0].trim();
+    const matched = EXPLORE_GROUPS.find((group) => group.matches(mime));
+    if (matched && matched.id !== "other") {
+      return matched;
+    }
+    if (listing.contentKind === "media") {
+      return EXPLORE_GROUPS.find((group) => group.id === "videos")
+        || EXPLORE_GROUPS[EXPLORE_GROUPS.length - 1];
+    }
+    return EXPLORE_GROUPS[EXPLORE_GROUPS.length - 1];
   }
 
   function exploreGroupId(listing) {
@@ -2769,24 +2796,49 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
     }
     const mergedLocal = state.mediaListings.map((listing) => {
-      if (listing.publishedAt !== null && listing.publishedAt !== 0) {
-        return listing;
-      }
       const match = (listing.mintId && byMint.get(listing.mintId))
         || (listing.ledger && listing.tokenId
           && byItem.get(`${String(listing.ledger).toLowerCase()}|${listing.tokenId}`));
-      if (!match || !(match.publishedAt > 0)) {
+      if (!match) {
+        return listing;
+      }
+      const nextPublishedAt = (listing.publishedAt === null || listing.publishedAt === 0) && match.publishedAt > 0
+        ? match.publishedAt
+        : listing.publishedAt;
+      const localMime = String(listing.mimeType || "").trim().toLowerCase();
+      const matchMime = String(match.mimeType || "").trim().toLowerCase();
+      const nextMimeType = (!localMime || localMime === "application/octet-stream")
+        && matchMime && matchMime !== "application/octet-stream"
+        ? match.mimeType
+        : listing.mimeType;
+      if (nextPublishedAt === listing.publishedAt && nextMimeType === listing.mimeType) {
         return listing;
       }
       return {
         ...listing,
-        publishedAt: match.publishedAt,
+        publishedAt: nextPublishedAt,
+        mimeType: nextMimeType,
         views: listing.views || match.views || 0,
       };
     });
-    const held = new Set(state.mediaListings.map((listing) => listing.mintId));
+    const heldMints = new Set(state.mediaListings.map((listing) => listing.mintId).filter(Boolean));
+    const heldKeys = new Set(
+      state.mediaListings
+        .filter((listing) => listing.ledger && listing.tokenId)
+        .map((listing) => `${String(listing.ledger).toLowerCase()}|${listing.tokenId}`),
+    );
     return mergedLocal.concat(
-      state.catalog.filter((item) => !item.mintId || !held.has(item.mintId)),
+      state.catalog.filter((item) => {
+        if (item.mintId && heldMints.has(item.mintId)) return false;
+        if (
+          item.ledger
+          && item.tokenId
+          && heldKeys.has(`${String(item.ledger).toLowerCase()}|${item.tokenId}`)
+        ) {
+          return false;
+        }
+        return true;
+      }),
     );
   }
 
