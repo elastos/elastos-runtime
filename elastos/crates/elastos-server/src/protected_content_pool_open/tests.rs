@@ -1400,7 +1400,9 @@ async fn open_sends_the_delivery_key_the_wallet_signed() {
         // F3: the key whose identity the Wallet signed.
         assert_eq!(
             open.delivery_public_key.identity(),
-            authenticated.delivery_key()
+            authenticated
+                .delivery_key()
+                .expect("v2 pool open carries delivery key")
         );
         // Only this server's contributions, under a receipt over the
         // operation hash (L1) that this Runtime signed.

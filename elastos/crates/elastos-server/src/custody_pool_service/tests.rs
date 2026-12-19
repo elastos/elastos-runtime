@@ -335,7 +335,8 @@ fn release_for(
         .verify(RuntimeIssuerPolicyV1::Declared, fixture.now + 3)
         .unwrap();
     let recipient = operation
-        .statement()
+        .pool_statement()
+        .expect("pool release test uses PoolServed operation")
         .rights_request()
         .request()
         .recipients()[0]

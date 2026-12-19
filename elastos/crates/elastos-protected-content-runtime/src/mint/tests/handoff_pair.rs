@@ -130,20 +130,20 @@ fn prepares_exact_pair_and_keeps_partial_journal_unchanged() {
     assert_eq!(pair.mint_id(), draft.mint_id());
     let [first, second] = pair.tickets();
     for ticket in pair.tickets() {
-        let statement = ticket.verify_at(NOW).unwrap();
+        ticket.verify_at(NOW).unwrap();
         assert_eq!(
-            statement.record().selected_node_public_key(),
+            ticket.record().selected_node_public_key(),
             absent.node_public_key()
         );
-        assert_eq!(statement.original_provisioning(), &original);
-        assert_eq!(statement.expires_at(), NOW + 600);
+        assert_eq!(ticket.original_provisioning(), &original);
+        assert_eq!(ticket.expires_at(), NOW + 600);
         assert_eq!(
-            statement.provisioning_id(),
+            ticket.provisioning_id(),
             mint_node_provisioning_id(draft.mint_id(), absent.node_public_key()).unwrap()
         );
     }
-    assert_ne!(first.statement().holder(), second.statement().holder());
-    assert_eq!(first.statement().record(), second.statement().record());
+    assert_ne!(first.holder(), second.holder());
+    assert_eq!(first.record(), second.record());
     assert_eq!(
         journal.load(draft.mint_id()).unwrap().custody_terminal(),
         None
@@ -188,7 +188,7 @@ fn prepares_exact_pair_and_keeps_partial_journal_unchanged() {
         .prepare_pool_mint_handoff_pair(&draft, &envelope, &original, NOW, u64::MAX)
         .unwrap();
     assert_eq!(
-        capped.tickets()[0].statement().expires_at(),
+        capped.tickets()[0].expires_at(),
         coordinator.pool.as_ref().unwrap().descriptor.expires_at()
     );
     journal
@@ -358,21 +358,21 @@ async fn deferred_fanout_keeps_a_pending_attempt_and_retries_only_missing_shares
             assert_eq!(persisted.custody_terminal(), None);
             assert_eq!(persisted.accepted_orphans().len(), 2);
             for ticket in pair.tickets() {
-                let statement = ticket.verify_at(NOW).unwrap();
+                ticket.verify_at(NOW).unwrap();
                 let index = failed.iter().position(|failed| *failed).unwrap();
                 assert_eq!(
-                    statement.record().selected_node_public_key(),
+                    ticket.record().selected_node_public_key(),
                     nodes[index].inner.node
                 );
                 let requests = nodes[index].inner.requests();
                 let (record, original, _) = requests[0].provision_contents().unwrap();
-                assert_eq!(&record, statement.record());
+                assert_eq!(&record, ticket.record());
                 assert_eq!(
                     original.statement().provisioning_id(),
-                    statement.provisioning_id()
+                    ticket.provisioning_id()
                 );
                 assert_eq!(
-                    statement.original_provisioning().statement().issued_at(),
+                    ticket.original_provisioning().statement().issued_at(),
                     NOW
                 );
             }
@@ -515,16 +515,16 @@ async fn member_drops_after_all_shares_before_copy_and_resumes_same_mint() {
     assert_eq!(before.accepted_orphans(), after.accepted_orphans());
     assert!(after.content_availability().is_none());
     for ticket in pair.tickets() {
-        let statement = ticket.verify_at(NOW + 120).unwrap();
-        let recipient = statement.record().selected_node_public_key();
+        ticket.verify_at(NOW + 120).unwrap();
+        let recipient = ticket.record().selected_node_public_key();
         let retained = before
             .accepted_orphans()
             .into_iter()
             .find(|r| r.node_public_key() == recipient)
             .unwrap();
-        assert_eq!(statement.provisioning_id(), retained.provisioning_id());
+        assert_eq!(ticket.provisioning_id(), retained.provisioning_id());
         assert_eq!(
-            statement.record().record_identity().unwrap(),
+            ticket.record().record_identity().unwrap(),
             retained.record_identity()
         );
     }

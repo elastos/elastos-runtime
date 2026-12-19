@@ -1,12 +1,12 @@
 use elastos_protected_content_contracts::{
     AuthenticatedRuntimeReleaseOperationV1, AuthenticatedRuntimeReleaseOperationV2,
-    CanonicalContract, ContractError, DeliveryPublicKeyBytesV1, Digest32,
-    EncryptedContentIdentityV1, KeyReleaseOutcomeV1, ProtectedContentBindingV1,
-    RecipientKeyIdentityV1, RecipientPublicKeyBytesV1, RightsActionV1, RuntimeIssuerPolicyV1,
-    RuntimeOperationIssuerKeyV1, RuntimeReleaseAuditIdV1, SignedNodeContributionV1,
-    SignedRuntimeReleaseOperationV1, SignedRuntimeReleaseOperationV2, SignedTerminalReceiptV1,
-    TerminalReceiptIssuerKey, MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS,
-    PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES, X_WING_DRAFT06_CIPHERTEXT_BYTES,
+    CanonicalContract, ContractError, DeliveryPublicKeyBytesV1, Digest32, KeyReleaseOutcomeV1,
+    ProtectedContentBindingV1, RecipientKeyIdentityV1, RecipientPublicKeyBytesV1, RightsActionV1,
+    RuntimeIssuerPolicyV1, RuntimeOperationIssuerKeyV1, RuntimeReleaseAuditIdV1,
+    SignedNodeContributionV1, SignedRuntimeReleaseOperationV1, SignedRuntimeReleaseOperationV2,
+    SignedRuntimeReleaseOperationV2Direct, SignedTerminalReceiptV1, TerminalReceiptIssuerKey,
+    MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+    X_WING_DRAFT06_CIPHERTEXT_BYTES,
 };
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 
@@ -32,7 +32,13 @@ use crate::wire::{
     MAX_SIGNED_RUNTIME_RELEASE_OPERATION_BYTES_V2, MAX_SIGNED_TERMINAL_RECEIPT_BYTES_V1,
 };
 
+mod local_pool;
+mod open_content;
 mod pool_v2;
+use open_content::{
+    open_content_blobs, validate_open_content, validate_open_content_shape, OpenContentBlobsV1,
+    OpenContentFieldsV1, ValidatedMediaDashOpenV2, ValidatedOpenContentV1,
+};
 
 pub const DECRYPT_PROVIDER_REQUEST_SCHEMA_V1: &str =
     "elastos.protected-content.decrypt-provider.request/v1";
@@ -109,6 +115,9 @@ pub enum DecryptProviderRequestOpV1 {
     OpenViewerSessionV2,
     ReadViewerMediaPartSealed,
     ReadViewerObjectChunkSealed,
+    /// Localhost-first #776: direct V2 pool release decrypted locally inside
+    /// the sandboxed decrypt provider under the trusted local Runtime issuer.
+    OpenLocalPoolViewerSession,
 }
 
 impl DecryptProviderRequestOpV1 {
@@ -400,209 +409,27 @@ enum DecryptProviderRequestKindV1 {
         framed_chunk: ObjectFramedChunkBlobV1,
         session_id: [u8; VIEWER_SESSION_ID_BYTES_V1],
     },
-}
-
-/// The content fields both opens share, by reference.
-struct OpenContentFieldsV1<'a> {
-    media_identity: &'a Option<MediaIdentityBlobV1>,
-    protected_init_segment: &'a Option<MediaPartBlobV1>,
-    object_identity: &'a Option<ObjectIdentityBlobV1>,
-    framed_header: &'a Option<ObjectFramedHeaderBlobV1>,
-    media_identity_v2: &'a Option<DashMediaIdentityBlobV2>,
-    protected_init_segments: &'a Option<DashInitSegmentBlobListV2>,
-}
-
-/// The wire content fields of a content pair.
-type OpenContentBlobsV1 = (
-    Option<MediaIdentityBlobV1>,
-    Option<MediaPartBlobV1>,
-    Option<ObjectIdentityBlobV1>,
-    Option<ObjectFramedHeaderBlobV1>,
-    Option<DashMediaIdentityBlobV2>,
-    Option<DashInitSegmentBlobListV2>,
-);
-
-fn open_content_blobs(
-    content: DecryptViewerContentV1<'_>,
-) -> Result<OpenContentBlobsV1, ContractError> {
-    Ok(match content {
-        DecryptViewerContentV1::MediaV1 {
-            identity,
-            protected_init_segment,
-        } => (
-            Some(CanonicalBlob::from_contract(identity)?),
-            Some(MediaPartBlobV1::new(protected_init_segment.to_vec())?),
-            None,
-            None,
-            None,
-            None,
-        ),
-        DecryptViewerContentV1::DashV2 {
-            identity,
-            protected_init_segments,
-        } => {
-            let inits = protected_init_segments
-                .iter()
-                .map(|init| MediaPartBlobV1::new(init.clone()))
-                .collect::<Result<Vec<_>, _>>()?;
-            (
-                None,
-                None,
-                None,
-                None,
-                Some(CanonicalBlob::from_contract(identity)?),
-                Some(CanonicalBlobList::new(inits)?),
-            )
-        }
-        DecryptViewerContentV1::Object {
-            identity,
-            framed_header,
-        } => (
-            None,
-            None,
-            Some(CanonicalBlob::from_contract(identity)?),
-            Some(ObjectFramedHeaderBlobV1::new(framed_header.to_vec())?),
-            None,
-            None,
-        ),
-    })
-}
-
-/// The shape both opens require: exactly one content pair, each part of the
-/// pair present with it, and an object header of the identity's length.
-fn validate_open_content_shape(fields: &OpenContentFieldsV1<'_>) -> Result<(), ContractError> {
-    let is_media = fields.media_identity.is_some();
-    let is_media_v2 = fields.media_identity_v2.is_some();
-    let is_object = fields.object_identity.is_some();
-    if is_media_v2 != fields.protected_init_segments.is_some() {
-        return Err(ContractError::InvalidField("protected_init_segments"));
-    }
-    if usize::from(is_media) + usize::from(is_media_v2) + usize::from(is_object) != 1 {
-        return Err(ContractError::InvalidField("content"));
-    }
-    if is_media != fields.protected_init_segment.is_some() {
-        return Err(ContractError::InvalidField("protected_init_segment"));
-    }
-    if is_object != fields.framed_header.is_some() {
-        return Err(ContractError::InvalidField("framed_header"));
-    }
-    if let Some(media_identity_v2) = fields.media_identity_v2 {
-        let _: CencDashMediaIdentityV2 = media_identity_v2.decode()?;
-    } else if let Some(media_identity) = fields.media_identity {
-        let _: CencFmp4MediaIdentityV1 = media_identity.decode()?;
-        let _ = fields
-            .protected_init_segment
-            .as_ref()
-            .ok_or(ContractError::InvalidField("protected_init_segment"))?
-            .as_slice();
-    } else {
-        let decoded_object_identity: ChunkedPayloadObjectIdentityV1 = fields
-            .object_identity
-            .as_ref()
-            .ok_or(ContractError::InvalidField("object_identity"))?
-            .decode()?;
-        let framed_header_bytes = fields
-            .framed_header
-            .as_ref()
-            .ok_or(ContractError::InvalidField("framed_header"))?
-            .as_slice();
-        if framed_header_bytes.len() as u32 != decoded_object_identity.framed_header_bytes() {
-            return Err(ContractError::InvalidField("framed_header"));
-        }
-    }
-    Ok(())
-}
-
-/// The content of an open after its identity was bound to the release's
-/// encrypted content and its inits or header were checked against the
-/// identity. Both opens build it the same way.
-fn validate_open_content(
-    bound_encrypted_content: &EncryptedContentIdentityV1,
-    blobs: OpenContentBlobsV1,
-) -> Result<ValidatedOpenContentV1, ContractError> {
-    let (
-        media_identity,
-        protected_init_segment,
-        object_identity,
-        framed_header,
-        media_identity_v2,
-        protected_init_segments,
-    ) = blobs;
-    Ok(
-        match (
-            media_identity,
-            protected_init_segment,
-            object_identity,
-            framed_header,
-            media_identity_v2,
-            protected_init_segments,
-        ) {
-            (None, None, None, None, Some(media_identity_v2), Some(inits)) => {
-                let head: CencDashMediaIdentityV2 = media_identity_v2.decode()?;
-                if head.encrypted_content() != bound_encrypted_content {
-                    return Err(ContractError::InvalidField("media_identity_v2"));
-                }
-                let inits: Vec<Vec<u8>> = inits.iter().map(<[u8]>::to_vec).collect();
-                if inits.len() != head.renditions().len() {
-                    return Err(ContractError::InvalidField("protected_init_segments"));
-                }
-                let sessions = inits
-                    .iter()
-                    .enumerate()
-                    .map(|(index, init)| {
-                        ValidatedCencDashRenditionSessionV2::new(&head, index, init)
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| ContractError::InvalidField("protected_init_segments"))?;
-                ValidatedOpenContentV1 {
-                    media_session_layout: None,
-                    protected_init_segment: None,
-                    object_identity: None,
-                    framed_header: None,
-                    media_dash: Some(Box::new(ValidatedMediaDashOpenV2 {
-                        head,
-                        sessions,
-                        inits,
-                    })),
-                }
-            }
-            (Some(media_identity), Some(protected_init_segment), None, None, None, None) => {
-                let media_identity: CencFmp4MediaIdentityV1 = media_identity.decode()?;
-                if media_identity.encrypted_content() != bound_encrypted_content {
-                    return Err(ContractError::InvalidField("media_identity"));
-                }
-                let media_session_layout = ValidatedCencFmp4MediaSessionLayoutV1::new(
-                    &media_identity,
-                    protected_init_segment.as_slice(),
-                )
-                .map_err(|_| ContractError::InvalidField("protected_init_segment"))?;
-                ValidatedOpenContentV1 {
-                    media_session_layout: Some(Box::new(media_session_layout)),
-                    protected_init_segment: Some(protected_init_segment),
-                    object_identity: None,
-                    framed_header: None,
-                    media_dash: None,
-                }
-            }
-            (None, None, Some(object_identity), Some(framed_header), None, None) => {
-                let object_identity: ChunkedPayloadObjectIdentityV1 = object_identity.decode()?;
-                if object_identity.encrypted_content() != bound_encrypted_content {
-                    return Err(ContractError::InvalidField("object_identity"));
-                }
-                if framed_header.as_slice().len() as u32 != object_identity.framed_header_bytes() {
-                    return Err(ContractError::InvalidField("framed_header"));
-                }
-                ValidatedOpenContentV1 {
-                    media_session_layout: None,
-                    protected_init_segment: None,
-                    object_identity: Some(Box::new(object_identity)),
-                    framed_header: Some(framed_header),
-                    media_dash: None,
-                }
-            }
-            _ => return Err(ContractError::InvalidField("content")),
-        },
-    )
+    OpenLocalPoolViewerSession {
+        schema: String,
+        prepared_recipient_handle: OpaqueHandleV1,
+        signed_runtime_release_operation: SignedRuntimeReleaseOperationV2BlobV1,
+        expected_terminal_issuer: [u8; 32],
+        content_key_commitment: [u8; 32],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_identity: Option<MediaIdentityBlobV1>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protected_init_segment: Option<MediaPartBlobV1>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        object_identity: Option<ObjectIdentityBlobV1>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        framed_header: Option<ObjectFramedHeaderBlobV1>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_identity_v2: Option<DashMediaIdentityBlobV2>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protected_init_segments: Option<DashInitSegmentBlobListV2>,
+        signed_node_contributions: SignedNodeContributionBlobListV1,
+        signed_terminal_receipt: SignedTerminalReceiptBlobV1,
+    },
 }
 
 fn delivery_public_key_from_bytes(bytes: &[u8]) -> Result<DeliveryPublicKeyBytesV1, ContractError> {
@@ -644,6 +471,9 @@ impl DecryptProviderRequestV1 {
             }
             DecryptProviderRequestKindV1::ReadViewerObjectChunkSealed { .. } => {
                 DecryptProviderRequestOpV1::ReadViewerObjectChunkSealed
+            }
+            DecryptProviderRequestKindV1::OpenLocalPoolViewerSession { .. } => {
+                DecryptProviderRequestOpV1::OpenLocalPoolViewerSession
             }
         }
     }
@@ -934,6 +764,14 @@ impl DecryptProviderRequestV1 {
                     signed_runtime_release_operation.decode()?;
                 Ok(operation.statement().audit_request_id())
             }
+            DecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
+                signed_runtime_release_operation,
+                ..
+            } => {
+                let operation: SignedRuntimeReleaseOperationV2Direct =
+                    signed_runtime_release_operation.decode()?;
+                Ok(operation.statement().audit_request_id())
+            }
         }
     }
 
@@ -1004,6 +842,10 @@ impl DecryptProviderRequestV1 {
                 prepared_recipient_handle,
                 ..
             }
+            | DecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
+                prepared_recipient_handle,
+                ..
+            }
             | DecryptProviderRequestKindV1::CancelPreparedRecipient {
                 prepared_recipient_handle,
                 ..
@@ -1025,6 +867,15 @@ impl DecryptProviderRequestV1 {
                 ..
             }
             | DecryptProviderRequestKindV1::OpenViewerSessionV2 {
+                media_identity,
+                protected_init_segment,
+                object_identity,
+                framed_header,
+                media_identity_v2,
+                protected_init_segments,
+                ..
+            }
+            | DecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
                 media_identity,
                 protected_init_segment,
                 object_identity,
@@ -1063,6 +914,10 @@ impl DecryptProviderRequestV1 {
             DecryptProviderRequestKindV1::OpenViewerSession {
                 expected_terminal_issuer,
                 ..
+            }
+            | DecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
+                expected_terminal_issuer,
+                ..
             } => TerminalReceiptIssuerKey::new(*expected_terminal_issuer),
             _ => Err(ContractError::InvalidField("expected_terminal_issuer")),
         }
@@ -1077,6 +932,10 @@ impl DecryptProviderRequestV1 {
             | DecryptProviderRequestKindV1::OpenViewerSessionV2 {
                 content_key_commitment,
                 ..
+            }
+            | DecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
+                content_key_commitment,
+                ..
             } => Ok(Digest32::new(*content_key_commitment)),
             _ => Err(ContractError::InvalidField("content_key_commitment")),
         }
@@ -1089,6 +948,10 @@ impl DecryptProviderRequestV1 {
                 ..
             }
             | DecryptProviderRequestKindV1::OpenViewerSessionV2 {
+                signed_node_contributions,
+                ..
+            }
+            | DecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
                 signed_node_contributions,
                 ..
             } => signed_node_contributions
@@ -1106,6 +969,10 @@ impl DecryptProviderRequestV1 {
                 ..
             }
             | DecryptProviderRequestKindV1::OpenViewerSessionV2 {
+                signed_terminal_receipt,
+                ..
+            }
+            | DecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
                 signed_terminal_receipt,
                 ..
             } => signed_terminal_receipt.decode(),
@@ -1204,6 +1071,30 @@ impl DecryptProviderRequestV1 {
                 let _: SignedRuntimeReleaseOperationV2 =
                     signed_runtime_release_operation.decode()?;
                 delivery_public_key_from_bytes(delivery_public_key)?;
+                validate_open_content_shape(
+                    &self
+                        .open_content_fields()
+                        .ok_or(ContractError::InvalidField("content"))?,
+                )?;
+                let _ = self.signed_node_contributions()?;
+                let _ = self.signed_terminal_receipt()?;
+                Ok(())
+            }
+            DecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
+                schema,
+                signed_runtime_release_operation,
+                ..
+            } => {
+                validate_schema(
+                    schema,
+                    DECRYPT_PROVIDER_REQUEST_SCHEMA_V1,
+                    "decrypt_provider_request.schema",
+                )?;
+                self.prepared_recipient_handle()?;
+                let _: SignedRuntimeReleaseOperationV2Direct =
+                    signed_runtime_release_operation.decode()?;
+                let _ = self.expected_terminal_issuer()?;
+                let _ = self.content_key_commitment()?;
                 validate_open_content_shape(
                     &self
                         .open_content_fields()
@@ -1446,6 +1337,38 @@ impl DecryptProviderRequestV1 {
                     framed_chunk,
                 },
             )),
+            DecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
+                prepared_recipient_handle,
+                signed_runtime_release_operation,
+                expected_terminal_issuer,
+                content_key_commitment,
+                media_identity,
+                protected_init_segment,
+                object_identity,
+                framed_header,
+                media_identity_v2,
+                protected_init_segments,
+                signed_node_contributions,
+                signed_terminal_receipt,
+                ..
+            } => local_pool::validate_open_local_pool_viewer_session(
+                expected_runtime_issuer,
+                now_unix_seconds,
+                prepared_recipient_handle,
+                signed_runtime_release_operation,
+                expected_terminal_issuer,
+                content_key_commitment,
+                (
+                    media_identity,
+                    protected_init_segment,
+                    object_identity,
+                    framed_header,
+                    media_identity_v2,
+                    protected_init_segments,
+                ),
+                signed_node_contributions,
+                signed_terminal_receipt,
+            ),
             // A V2 op validates only under the issuer it declares.
             DecryptProviderRequestKindV1::PrepareRecipientV2 { .. }
             | DecryptProviderRequestKindV1::OpenViewerSessionV2 { .. }
@@ -1644,27 +1567,6 @@ impl Serialize for DecryptProviderRequestV1 {
     }
 }
 
-/// A v2 open after the head, the release binding and every rendition init
-/// were checked together.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ValidatedMediaDashOpenV2 {
-    head: CencDashMediaIdentityV2,
-    sessions: Vec<ValidatedCencDashRenditionSessionV2>,
-    inits: Vec<Vec<u8>>,
-}
-
-/// The content of an open after it was checked against the release: exactly
-/// one of the V1 media layout with its init, the DASH v2 open, or the object
-/// identity with its header.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ValidatedOpenContentV1 {
-    media_session_layout: Option<Box<ValidatedCencFmp4MediaSessionLayoutV1>>,
-    protected_init_segment: Option<MediaPartBlobV1>,
-    object_identity: Option<Box<ChunkedPayloadObjectIdentityV1>>,
-    framed_header: Option<ObjectFramedHeaderBlobV1>,
-    media_dash: Option<Box<ValidatedMediaDashOpenV2>>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ValidatedDecryptProviderRequestKindV1 {
     PrepareRecipient {
@@ -1738,6 +1640,15 @@ enum ValidatedDecryptProviderRequestKindV1 {
         framed_chunk: ObjectFramedChunkBlobV1,
         session_id: [u8; VIEWER_SESSION_ID_BYTES_V1],
     },
+    OpenLocalPoolViewerSession {
+        prepared_recipient_handle: OpaqueHandleV1,
+        authenticated_runtime_release_operation: Box<AuthenticatedRuntimeReleaseOperationV2>,
+        expected_terminal_issuer: TerminalReceiptIssuerKey,
+        content_key_commitment: Digest32,
+        content: ValidatedOpenContentV1,
+        signed_node_contributions: Vec<SignedNodeContributionV1>,
+        signed_terminal_receipt: Box<SignedTerminalReceiptV1>,
+    },
 }
 
 /// Provider-authoritative decrypt request. Construct only through
@@ -1805,6 +1716,9 @@ impl ValidatedDecryptProviderRequestV1 {
             ValidatedDecryptProviderRequestKindV1::ReadViewerObjectChunkSealed { .. } => {
                 DecryptProviderRequestOpV1::ReadViewerObjectChunkSealed
             }
+            ValidatedDecryptProviderRequestKindV1::OpenLocalPoolViewerSession { .. } => {
+                DecryptProviderRequestOpV1::OpenLocalPoolViewerSession
+            }
         }
     }
 
@@ -1845,6 +1759,10 @@ impl ValidatedDecryptProviderRequestV1 {
                 .statement()
                 .audit_request_id(),
             ValidatedDecryptProviderRequestKindV1::OpenViewerSessionV2 {
+                authenticated_runtime_release_operation,
+                ..
+            }
+            | ValidatedDecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
                 authenticated_runtime_release_operation,
                 ..
             } => authenticated_runtime_release_operation.audit_request_id(),
@@ -1934,6 +1852,10 @@ impl ValidatedDecryptProviderRequestV1 {
                 prepared_recipient_handle,
                 ..
             }
+            | ValidatedDecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
+                prepared_recipient_handle,
+                ..
+            }
             | ValidatedDecryptProviderRequestKindV1::CancelPreparedRecipient {
                 prepared_recipient_handle,
                 ..
@@ -1962,6 +1884,10 @@ impl ValidatedDecryptProviderRequestV1 {
     ) -> Result<&AuthenticatedRuntimeReleaseOperationV2, ContractError> {
         match &self.0 {
             ValidatedDecryptProviderRequestKindV1::OpenViewerSessionV2 {
+                authenticated_runtime_release_operation,
+                ..
+            }
+            | ValidatedDecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
                 authenticated_runtime_release_operation,
                 ..
             } => Ok(authenticated_runtime_release_operation.as_ref()),
@@ -2013,9 +1939,10 @@ impl ValidatedDecryptProviderRequestV1 {
     fn open_content(&self) -> Option<&ValidatedOpenContentV1> {
         match &self.0 {
             ValidatedDecryptProviderRequestKindV1::OpenViewerSession { content, .. }
-            | ValidatedDecryptProviderRequestKindV1::OpenViewerSessionV2 { content, .. } => {
-                Some(content)
-            }
+            | ValidatedDecryptProviderRequestKindV1::OpenViewerSessionV2 { content, .. }
+            | ValidatedDecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
+                content, ..
+            } => Some(content),
             _ => None,
         }
     }
@@ -2030,6 +1957,10 @@ impl ValidatedDecryptProviderRequestV1 {
             | ValidatedDecryptProviderRequestKindV1::OpenViewerSessionV2 {
                 expected_terminal_issuer,
                 ..
+            }
+            | ValidatedDecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
+                expected_terminal_issuer,
+                ..
             } => Ok(*expected_terminal_issuer),
             _ => Err(ContractError::InvalidField("expected_terminal_issuer")),
         }
@@ -2042,6 +1973,10 @@ impl ValidatedDecryptProviderRequestV1 {
                 ..
             }
             | ValidatedDecryptProviderRequestKindV1::OpenViewerSessionV2 {
+                content_key_commitment,
+                ..
+            }
+            | ValidatedDecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
                 content_key_commitment,
                 ..
             } => Ok(*content_key_commitment),
@@ -2144,6 +2079,10 @@ impl ValidatedDecryptProviderRequestV1 {
             | ValidatedDecryptProviderRequestKindV1::OpenViewerSessionV2 {
                 signed_node_contributions,
                 ..
+            }
+            | ValidatedDecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
+                signed_node_contributions,
+                ..
             } => Ok(signed_node_contributions),
             _ => Err(ContractError::InvalidField("signed_node_contributions")),
         }
@@ -2156,6 +2095,10 @@ impl ValidatedDecryptProviderRequestV1 {
                 ..
             }
             | ValidatedDecryptProviderRequestKindV1::OpenViewerSessionV2 {
+                signed_terminal_receipt,
+                ..
+            }
+            | ValidatedDecryptProviderRequestKindV1::OpenLocalPoolViewerSession {
                 signed_terminal_receipt,
                 ..
             } => Ok(signed_terminal_receipt.as_ref()),

@@ -1281,6 +1281,7 @@ dependencies = [
  "hex",
  "hkdf",
  "k256",
+ "libc",
  "rand 0.9.5",
  "serde",
  "serde_json",

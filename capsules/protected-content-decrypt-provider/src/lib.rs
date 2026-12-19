@@ -4,9 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use elastos_protected_content_contracts::{
     AuthenticatedRuntimeReleaseOperationV1, AuthenticatedRuntimeReleaseOperationV2,
-    ContentAccessIdV1, DeliveryPublicKeyBytesV1, Digest32, ProtectedContentBindingV1,
-    RuntimeOperationIssuerKeyV1, RuntimeReleaseAuditIdV1, ViewerPartAadV1, ViewerPartIndexV1,
-    WalletAddress, MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS,
+    ContentAccessIdV1, DeliveryPublicKeyBytesV1, Digest32, PlaybackIsolationTierV1,
+    ProtectedContentBindingV1, RuntimeOperationIssuerKeyV1, RuntimeReleaseAuditIdV1,
+    ViewerPartAadV1, ViewerPartIndexV1, WalletAddress,
+    MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS, MAX_TRUST_ATTESTATION_BYTES_V1,
 };
 use elastos_protected_content_custody::{
     decrypt_validated_cenc_dash_segment_to_clear_v2,
@@ -39,6 +40,7 @@ mod support;
 #[cfg(test)]
 mod pool_session_tests;
 
+mod local_pool;
 mod stateless;
 use stateless::{open_pool_session, STATELESS_KEY_EPOCH_SECS};
 
@@ -281,7 +283,8 @@ impl DecryptProvider {
                 | "prepare_recipient_v2"
                 | "open_viewer_session_v2"
                 | "read_viewer_media_part_sealed"
-                | "read_viewer_object_chunk_sealed",
+                | "read_viewer_object_chunk_sealed"
+                | "open_local_pool_viewer_session",
             ) => {
                 if !matches!(envelope, EnvelopeState::Present) {
                     return (invalid_request(), false);
@@ -347,10 +350,14 @@ impl DecryptProvider {
                 "open_viewer_session_v2",
                 "read_viewer_media_part_sealed",
                 "read_viewer_object_chunk_sealed",
+                "open_local_pool_viewer_session",
                 "shutdown"
             ],
             "request_schema": DECRYPT_PROVIDER_REQUEST_SCHEMA_V1,
             "response_schema": DECRYPT_PROVIDER_RESPONSE_SCHEMA_V1,
+            "isolation_tier": PlaybackIsolationTierV1::NativeSandboxed.as_str(),
+            "max_attestation_bytes": MAX_TRUST_ATTESTATION_BYTES_V1,
+            "attestation_supported": false,
         }))
     }
 
@@ -529,7 +536,8 @@ impl DecryptProvider {
                 typed_ok(response)
             }
             DecryptProviderRequestOpV1::OpenViewerSession
-            | DecryptProviderRequestOpV1::OpenViewerSessionV2 => {
+            | DecryptProviderRequestOpV1::OpenViewerSessionV2
+            | DecryptProviderRequestOpV1::OpenLocalPoolViewerSession => {
                 let audit_key = audit_digest(request.audit_request_id());
                 if let Some(replay) = state.open_replays.get(&audit_key) {
                     return if replay.request_digest == request_digest {
@@ -549,7 +557,11 @@ impl DecryptProvider {
                         ProviderFailureCodeV1::BackendUnavailable,
                     ));
                 }
-                let wallet = if request.op() == DecryptProviderRequestOpV1::OpenViewerSessionV2 {
+                let wallet = if matches!(
+                    request.op(),
+                    DecryptProviderRequestOpV1::OpenViewerSessionV2
+                        | DecryptProviderRequestOpV1::OpenLocalPoolViewerSession
+                ) {
                     request
                         .authenticated_runtime_release_operation_v2()
                         .map(|op| op.binding().wallet())
@@ -585,10 +597,18 @@ impl DecryptProvider {
                             ProviderFailureCodeV1::HandleAbsent,
                         ));
                     };
-                    if request.op() == DecryptProviderRequestOpV1::OpenViewerSessionV2 {
-                        open_pool_session(&request, prepared, now_unix_seconds)
-                    } else {
-                        open_v1_session(&request, prepared, now_unix_seconds)
+                    match request.op() {
+                        DecryptProviderRequestOpV1::OpenViewerSessionV2 => {
+                            open_pool_session(&request, prepared, now_unix_seconds)
+                        }
+                        DecryptProviderRequestOpV1::OpenLocalPoolViewerSession => {
+                            local_pool::open_local_pool_session(
+                                &request,
+                                prepared,
+                                now_unix_seconds,
+                            )
+                        }
+                        _ => open_v1_session(&request, prepared, now_unix_seconds),
                     }
                 };
                 // A refusal consumes nothing: the prepared recipient stays.
@@ -1582,6 +1602,7 @@ pub fn run_provider_loop<R: BufRead, W: Write>(
 }
 
 pub fn run_provider_process() {
+    local_pool::harden_process_memory();
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut stdout = io::stdout();

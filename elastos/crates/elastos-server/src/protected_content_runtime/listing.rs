@@ -965,7 +965,8 @@ pub(super) fn verify_pool_mint_share(
         elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V1(_) => {
             mint_share.verify_for_item(key_envelope, content_access_id)
         }
-        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V2(_) => {
+        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V2(_)
+        | elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V3(_) => {
             let policy = rights_policy
                 .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
             mint_share.verify_for_item_on_origin(

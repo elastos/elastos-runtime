@@ -453,6 +453,34 @@ impl SignedPoolMintHandoffAnyV1 {
         }
     }
 
+    pub fn holder(&self) -> NodePublicKey {
+        match self {
+            Self::V1(handoff) => handoff.statement().holder(),
+            Self::V2(handoff) => handoff.statement().holder(),
+        }
+    }
+
+    pub fn provisioning_id(&self) -> RuntimeCustodyProvisioningIdV1 {
+        match self {
+            Self::V1(handoff) => handoff.statement().provisioning_id(),
+            Self::V2(handoff) => handoff.statement().provisioning_id(),
+        }
+    }
+
+    pub fn issued_at(&self) -> u64 {
+        match self {
+            Self::V1(handoff) => handoff.statement().issued_at(),
+            Self::V2(handoff) => handoff.statement().issued_at(),
+        }
+    }
+
+    pub fn expires_at(&self) -> u64 {
+        match self {
+            Self::V1(handoff) => handoff.statement().expires_at(),
+            Self::V2(handoff) => handoff.statement().expires_at(),
+        }
+    }
+
     pub fn verify_at(&self, now: u64) -> Result<(), PoolContractError> {
         match self {
             Self::V1(handoff) => handoff.verify_at(now).map(|_| ()),

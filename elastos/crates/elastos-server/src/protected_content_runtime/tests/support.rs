@@ -2410,17 +2410,20 @@ pub(super) fn chain_evidence_for_request_at(
         ),
         elastos_protected_content_contracts::AuthenticatedRuntimeReleaseOperationAnyV1::V2(
             operation,
-        ) => (
-            operation.statement().policy_body(),
-            operation.statement().evidence_request(),
-        ),
+        ) => {
+            let stmt = operation
+                .pool_statement()
+                .expect("test mock rights fixture uses PoolServed operation");
+            (stmt.policy_body(), stmt.evidence_request())
+        }
     };
     // A pool can prepare and release in the same second. Its evidence window
     // starts at or after the release, even when the clock has yet to tick.
     let evidence_issued_at = evidence_now.saturating_sub(1).max(
         authenticated
             .as_v2()
-            .map_or(0, |operation| operation.statement().issued_at()),
+            .and_then(|operation| operation.pool_statement())
+            .map_or(0, |stmt| stmt.issued_at()),
     );
     let evidence = RightsEvaluationEvidenceV1::new(
         authenticated.operation_hash(),
@@ -3571,6 +3574,9 @@ pub(super) fn protected_content_decrypt_provider_status() -> Value {
             "supported_operations": PROTECTED_CONTENT_DECRYPT_PROVIDER_OPERATIONS,
             "request_schema": DECRYPT_PROVIDER_REQUEST_SCHEMA_V1,
             "response_schema": DECRYPT_PROVIDER_RESPONSE_SCHEMA_V1,
+            "isolation_tier": elastos_protected_content_contracts::PlaybackIsolationTierV1::NativeSandboxed.as_str(),
+            "max_attestation_bytes": elastos_protected_content_contracts::MAX_TRUST_ATTESTATION_BYTES_V1,
+            "attestation_supported": false,
         }
     })
 }

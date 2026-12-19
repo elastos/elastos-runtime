@@ -371,10 +371,16 @@ impl NodeLocalShareStoreV1 {
     pub fn handoff_storage_bytes(
         handoff: &SignedPoolMintHandoffV1,
     ) -> Result<u64, crate::CustodyError> {
-        let statement = handoff.statement();
-        let record_bytes = canonical_record_bytes(statement.record())?.len();
+        Self::handoff_any_storage_bytes(&SignedPoolMintHandoffAnyV1::V1(handoff.clone()))
+    }
+
+    /// The full encoded share file charge for any versioned pool mint handoff.
+    pub fn handoff_any_storage_bytes(
+        handoff: &SignedPoolMintHandoffAnyV1,
+    ) -> Result<u64, crate::CustodyError> {
+        let record_bytes = canonical_record_bytes(handoff.record())?.len();
         let provisioning_bytes =
-            canonical_signed_provisioning_bytes(statement.original_provisioning())?.len();
+            canonical_signed_provisioning_bytes(handoff.original_provisioning())?.len();
         let proof_bytes = handoff.canonical_bytes()?.len();
         let total = POOL_STORE_HEADER_BYTES
             + STORE_DIGEST_BYTES

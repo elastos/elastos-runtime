@@ -17,6 +17,7 @@
 //! policy, device signing, release coordinator, chain and record store
 //! ([`PoolOpenPorts`]).
 
+pub(crate) mod local_open;
 mod session_close;
 use session_close::close_entry_sessions;
 pub(crate) use session_close::{
@@ -62,6 +63,8 @@ use crate::protected_content_runtime::{
 };
 
 // Unix only, like the composition journal fixture the tests use.
+#[cfg(all(test, unix))]
+mod local_open_tests;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -526,20 +529,19 @@ pub(crate) fn sign_terminal_receipt_v2_with(
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| anyhow::anyhow!("a pool contribution does not verify: {error:?}"))?;
-    let statement = operation.statement();
     let issued_at = server_contributions
         .iter()
         .map(|contribution| contribution.statement().issued_at())
         .max()
         .unwrap_or(now)
         .max(now)
-        .max(statement.issued_at());
+        .max(operation.issued_at());
     let expires_at = server_contributions
         .iter()
         .map(|contribution| contribution.statement().expires_at())
         .min()
-        .unwrap_or(statement.expires_at())
-        .min(statement.expires_at())
+        .unwrap_or(operation.expires_at())
+        .min(operation.expires_at())
         .min(issued_at.saturating_add(POOL_TERMINAL_RECEIPT_LIFETIME_SECS));
     if expires_at <= issued_at {
         return Err(PoolOperationExpired.into());
@@ -601,7 +603,7 @@ pub(crate) enum RightsDeniedVerdict {
     Unavailable,
 }
 
-fn rights_denied_error(verdict: RightsDeniedVerdict) -> anyhow::Error {
+pub(crate) fn rights_denied_error(verdict: RightsDeniedVerdict) -> anyhow::Error {
     match verdict {
         RightsDeniedVerdict::Denied => runtime_custody_open_denied(),
         RightsDeniedVerdict::Unavailable => runtime_custody_open_unavailable(
