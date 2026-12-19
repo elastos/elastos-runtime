@@ -1,3 +1,5 @@
+#[path = "creator_publish/mint_source.rs"]
+mod mint_source;
 #[path = "creator_publish/preview.rs"]
 mod preview;
 #[path = "creator_publish/quorum_listing.rs"]
@@ -1162,14 +1164,9 @@ pub(super) async fn resolve_runtime_custody_creator_account(
 pub(in crate::api::gateway) async fn resolve_runtime_custody_creator_mint_source(
     state: &GatewayState,
 ) -> anyhow::Result<ResolvedProtectedContentCreatorMintSource> {
-    let response = wallet_chain_provider_data(
-        state,
-        serde_json::json!({
-            "op": "describe_protected_content_creator_mint_source",
-        }),
-    )
-    .await
-    .map_err(creator_mint_unavailable!())?;
+    let response = mint_source::in_flight(state)
+        .await
+        .map_err(creator_mint_unavailable!())?;
     let source: ResolvedProtectedContentCreatorMintSource =
         serde_json::from_value(response).map_err(creator_mint_unavailable!())?;
     if source.schema != "elastos.chain.protected-content-creator-mint-source/v1"

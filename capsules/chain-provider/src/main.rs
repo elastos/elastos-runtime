@@ -282,6 +282,7 @@ struct ChainProvider {
     rpc_telemetry: RpcTelemetry,
     /// Positive, corroborated finalized/head rights observations (short TTL).
     rights_cache: Mutex<RightsCache>,
+    market_deadline: Option<RpcReadDeadline>,
     /// The bounds of a corroborated rights read. Fields, like the clock, so
     /// tests can shorten them.
     rights_read_budget: Duration,
@@ -322,6 +323,7 @@ impl ChainProvider {
             rpc_health: Mutex::new(RpcHealthState::default()),
             rpc_telemetry: RpcTelemetry::default(),
             rights_cache: Mutex::new(RightsCache::default()),
+            market_deadline: None,
             rights_read_budget: RIGHTS_READ_BUDGET,
             rights_read_request_timeout: RIGHTS_READ_REQUEST_TIMEOUT,
             protected_content_max_finalized_block_age_secs:
@@ -391,6 +393,14 @@ impl ChainProvider {
                 cached_at: now,
             },
         ));
+    }
+
+    // Stdio serves one frame at a time. All scoped source threads join before return.
+    fn handle_frame(&mut self, request: Request, deadline: Option<RpcReadDeadline>) -> Response {
+        self.market_deadline = deadline;
+        let response = self.handle(request);
+        self.market_deadline = None;
+        response
     }
 
     fn handle(&mut self, req: Request) -> Response {
@@ -4986,30 +4996,9 @@ impl ChainProvider {
         // verified canonical by hash before re-evaluating the rights call so corroboration
         // never races across block heights. R32 reuses this same algorithm for
         // the item / kid-binding / item-offers reads.
-        let successful = match lowest_finalized_pin(&observed) {
-            None => observed
-                .iter()
-                .map(|(_, observation)| *observation)
-                .collect::<Vec<_>>(),
-            // Each source is re-observed on its own, so they are asked
-            // together; the results keep the observation order.
-            Some(pin) => std::thread::scope(|scope| {
-                let pinned = observed
-                    .iter()
-                    .map(|(rpc_url, _)| {
-                        scope.spawn(move || {
-                            self.observe_protected_content_rights_source_at(
-                                network, rpc_url, call, &pin, deadline,
-                            )
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                pinned
-                    .into_iter()
-                    .filter_map(|handle| handle.join().ok().flatten())
-                    .collect::<Vec<_>>()
-            }),
-        };
+        let successful = pin_to_lowest_finalized(&observed, |rpc_url, pin| {
+            self.observe_protected_content_rights_source_at(network, rpc_url, call, pin, deadline)
+        });
         if successful.len() < 2 {
             return Err(Response::error(
                 "insufficient_rights_observations",
@@ -5763,10 +5752,10 @@ where
 ///
 /// Shared by the rights read and by the item / kid-binding / item-offers
 /// reads so the algorithm exists exactly once.
-fn pin_to_lowest_finalized<T, F>(observed: &[(String, T)], mut refetch_at: F) -> Vec<T>
+fn pin_to_lowest_finalized<T, F>(observed: &[(String, T)], refetch_at: F) -> Vec<T>
 where
-    T: FinalizedObservation + Clone,
-    F: FnMut(&str, &T) -> Option<T>,
+    T: FinalizedObservation + Clone + Send + Sync,
+    F: Fn(&str, &T) -> Option<T> + Sync,
 {
     let Some(pin) = lowest_finalized_pin(observed) else {
         return observed
@@ -5774,19 +5763,22 @@ where
             .map(|(_, observation)| observation.clone())
             .collect();
     };
-    let mut pinned = Vec::with_capacity(observed.len());
-    for (rpc_url, _) in observed {
-        if let Some(repinned) = refetch_at(rpc_url, &pin) {
-            pinned.push(repinned);
-        }
-    }
-    pinned
+    // As for rights, join in source order and count only successful replies.
+    std::thread::scope(|scope| {
+        let pinned = observed
+            .iter()
+            .map(|(url, _)| scope.spawn(|| refetch_at(url, &pin)))
+            .collect::<Vec<_>>();
+        pinned
+            .into_iter()
+            .filter_map(|call| call.join().ok().flatten())
+            .collect()
+    })
 }
 
 /// The block [`pin_to_lowest_finalized`] re-observes every source at, or
 /// `None` when the observations stand as they are: fewer than two, or
-/// finalized heads that already agree. The rights read, which re-observes its
-/// sources together, decides with this same rule.
+/// finalized heads that already agree.
 fn lowest_finalized_pin<T>(observed: &[(String, T)]) -> Option<T>
 where
     T: FinalizedObservation + Clone,
@@ -6146,7 +6138,7 @@ fn main() {
             continue;
         }
 
-        let request = match decode_request_frame(&line) {
+        let (request, deadline) = match decode_request_frame(&line) {
             Ok(request) => request,
             Err(response) => {
                 writeln!(stdout, "{}", serde_json::to_string(&response).unwrap()).unwrap();
@@ -6155,7 +6147,7 @@ fn main() {
             }
         };
         let is_shutdown = matches!(request, Request::Shutdown);
-        let response = provider.handle(request);
+        let response = provider.handle_frame(request, deadline);
         writeln!(stdout, "{}", serde_json::to_string(&response).unwrap()).unwrap();
         stdout.flush().unwrap();
         if is_shutdown {
