@@ -371,24 +371,32 @@ class RecipientTest(unittest.TestCase):
 
     def test_playback_requires_new_open_and_read(self):
         play = dict(same_mint='mint', viewer_handle_sha256='ab'*32, presented_frames=4, successful_reads=1,
-                    open_requested_at=101, first_read_requested_at=102)
+                    open_requested_at=101, first_read_requested_at=102,
+                    audio_muted=False, audio_volume=1.0, audio_decoded_bytes=1200,
+                    audio_peak=0.25, audio_max_peak=0.25, audio_context_state='running')
         fresh_playback(play, 'mint', 100)
-        for fields in [dict(open_requested_at=99), dict(first_read_requested_at=98), dict(same_mint='other')]:
+        for fields in [dict(open_requested_at=99), dict(first_read_requested_at=98), dict(same_mint='other'),
+                       dict(audio_decoded_bytes=0, audio_peak=0.0, audio_max_peak=0.0),
+                       dict(audio_muted=True), dict(audio_peak=0.0, audio_max_peak=0.0, audio_context_state='running')]:
             with self.subTest(fields=fields), self.assertRaises(AssertionError):
                 fresh_playback({**play, **fields}, 'mint', 100)
 
     def test_failover_requires_post_shutdown_read_beyond_old_buffer(self):
         scope = dict(same_mint='mint', viewer_handle_sha256='handle')
-        before = dict(**scope, old_buffer_end=7.0, prior_max_segment=2, presented_frames=22)
+        before = dict(**scope, old_buffer_end=7.0, prior_max_segment=2, presented_frames=22, audio_decoded_bytes=600)
         part = dict(app='elacity-player', mint_id='mint', viewer_handle_sha256='handle',
                     session_matches_request=True, read_bytes=50, requested_at=103, status=200, segment_index=3)
-        result = dict(**scope, after=dict(time=7.5, presented_frames=101, error=0), fresh_successful_reads=[part])
+        after = dict(time=7.5, presented_frames=101, error=0, audio_muted=False, audio_volume=1.0,
+                     audio_decoded_bytes=2400, audio_peak=0.3, audio_max_peak=0.3, audio_context_state='running')
+        result = dict(**scope, after=after, fresh_successful_reads=[part])
         self.assertEqual(failover_read(before, result, 'mint', 'handle', 102), part)
         for fields in [dict(requested_at=100), dict(segment_index=2), dict(viewer_handle_sha256='other')]:
             with self.subTest(fields=fields), self.assertRaises(AssertionError):
                 failover_read(before, {**result, 'fresh_successful_reads':[{**part, **fields}]}, 'mint', 'handle', 102)
         with self.assertRaises(AssertionError):
-            failover_read(before, {**result, 'after':dict(time=7.0, presented_frames=101, error=0)}, 'mint', 'handle', 102)
+            failover_read(before, {**result, 'after':dict(**{**after, 'time': 7.0})}, 'mint', 'handle', 102)
+        with self.assertRaises(AssertionError):
+            failover_read(before, {**result, 'after':dict(**{**after, 'audio_decoded_bytes': 600, 'audio_peak': 0.0, 'audio_max_peak': 0.0})}, 'mint', 'handle', 102)
 
     def test_manifest_defaults_and_integrity(self):
         def manifest(runtime, platform):
