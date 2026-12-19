@@ -825,6 +825,22 @@ mod tests {
             let secret_path = std::env::var("ELASTOS_DECRYPT_PROBE_SECRET").expect("secret");
             let write_path = std::env::var("ELASTOS_DECRYPT_PROBE_WRITE").expect("write");
 
+            let mut provider = configured_provider();
+            let dash_item = make_dash_item();
+            let audit = RuntimeReleaseAuditIdV1::new(Digest32::new([0x65; 32])).unwrap();
+            let (handle, pub_key, id) = prepare_local(&mut provider, &dash_item.binding(), audit);
+            let (signed_op, contributions, receipt) = build_direct_release(
+                &dash_item,
+                TRUSTED_RUNTIME_SEED,
+                pub_key,
+                id,
+                audit,
+                NOW + 50,
+            );
+            let dash = dash_item.dash.as_ref().unwrap();
+
+            // Enforce post-exec seccomp + dump protection, verify fs opens are
+            // completely blocked, then exercise prepare + open + decrypt + shutdown.
             super::harden_process_memory().unwrap();
 
             let mut rl = libc::rlimit {
@@ -847,20 +863,10 @@ mod tests {
                 std::fs::write(&write_path, b"escape").expect_err("post-init write must fail");
             assert_eq!(write_err.raw_os_error(), Some(libc::EPERM), "{write_err}");
 
-            // Full local-pool DecryptProvider session must succeed with fs opens blocked.
-            let mut provider = configured_provider();
-            let dash_item = make_dash_item();
-            let audit = RuntimeReleaseAuditIdV1::new(Digest32::new([0x65; 32])).unwrap();
-            let (handle, pub_key, id) = prepare_local(&mut provider, &dash_item.binding(), audit);
-            let (signed_op, contributions, receipt) = build_direct_release(
-                &dash_item,
-                TRUSTED_RUNTIME_SEED,
-                pub_key,
-                id,
-                audit,
-                NOW + 50,
-            );
-            let dash = dash_item.dash.as_ref().unwrap();
+            // Fresh recipient preparation (uses CSPRNG) still works without fs opens.
+            let fresh_audit = RuntimeReleaseAuditIdV1::new(Digest32::new([0x66; 32])).unwrap();
+            let _ = prepare_local(&mut provider, &dash_item.binding(), fresh_audit);
+
             let open_req = DecryptProviderRequestV1::new_open_local_pool_viewer_session(
                 handle,
                 &signed_op,
