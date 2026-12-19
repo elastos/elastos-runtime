@@ -4557,6 +4557,7 @@ pub(super) fn stage_runtime_custody_media_dash_leaves(
 /// The staged leaves, or `None` unless the file's magic, root, counts and
 /// length all agree with the head (the case for a session that outlived its
 /// file, or for a stale one).
+#[cfg(test)]
 fn runtime_custody_staged_media_dash_leaves(
     data_dir: &Path,
     principal_id: &str,
@@ -4591,6 +4592,7 @@ fn runtime_custody_staged_media_dash_leaves(
 /// from the staged leaves when they check out and otherwise from the manifest
 /// fetched again and verified against the head. A one-segment rendition has an
 /// empty path.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn runtime_custody_media_dash_proof(
     data_dir: &Path,

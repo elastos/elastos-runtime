@@ -23,9 +23,10 @@ struct LibraryProjectionKey {
 const MAX_LIBRARY_PROJECTION_CACHE_ENTRIES: usize = 4096;
 
 #[cfg(unix)]
-static LIBRARY_PROJECTION_CACHE: OnceLock<
-    Mutex<HashMap<LibraryProjectionKey, (u64, String, String)>>,
-> = OnceLock::new();
+type LibraryProjectionCacheMap = HashMap<LibraryProjectionKey, (u64, String, String)>;
+
+#[cfg(unix)]
+static LIBRARY_PROJECTION_CACHE: OnceLock<Mutex<LibraryProjectionCacheMap>> = OnceLock::new();
 
 #[cfg(unix)]
 fn auth_state_fingerprint(data_dir: &Path) -> Option<Option<[u8; 32]>> {

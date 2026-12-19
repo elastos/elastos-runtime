@@ -249,9 +249,11 @@ mod tests {
 
     const REMOTE_CID: &str = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
 
+    type ImportedDirEntries = Vec<(String, Vec<u8>)>;
+
     struct FakeLocalIpfs {
         pinned: Mutex<std::collections::BTreeSet<String>>,
-        imported_dirs: Mutex<Vec<Vec<(String, Vec<u8>)>>>,
+        imported_dirs: Mutex<Vec<ImportedDirEntries>>,
     }
 
     impl FakeLocalIpfs {
