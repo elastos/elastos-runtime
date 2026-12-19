@@ -255,10 +255,26 @@ def local_pins(data_dir, cids):
     return True
 
 
+def has_verified_audio(sample):
+    if sample.get('audio_muted'):
+        return False
+    if float(sample.get('audio_volume', 0) or 0) <= 0:
+        return False
+    decoded = int(sample.get('audio_decoded_bytes', 0) or 0)
+    peak = max(
+        float(sample.get('audio_max_peak', 0) or 0),
+        float(sample.get('audio_peak', 0) or 0),
+    )
+    if sample.get('audio_context_state') == 'running' and peak <= 0.001:
+        return False
+    return decoded > 0 or peak > 0.001
+
+
 def fresh_playback(play, mint, started_ms):
     assert play['same_mint'] == mint and HEX_ID.fullmatch(play['viewer_handle_sha256'])
     assert started_ms <= play['open_requested_at'] <= play['first_read_requested_at']
     assert play['presented_frames'] > 2 and play['successful_reads'] > 0
+    assert has_verified_audio(play), 'Playback proof missing genuine non-silent decoded audio'
 
 
 def failover_read(before, result, mint, handle, stopped_ms):
@@ -266,6 +282,13 @@ def failover_read(before, result, mint, handle, stopped_ms):
     assert before['viewer_handle_sha256'] == result['viewer_handle_sha256'] == handle
     assert result['after']['time'] > before['old_buffer_end'] and not result['after']['error']
     assert result['after']['presented_frames'] > before['presented_frames'] > 2
+    assert has_verified_audio(result['after']), 'Failover proof missing genuine non-silent decoded audio'
+    assert (
+        int(result['after'].get('audio_decoded_bytes', 0) or 0)
+        > int(before.get('audio_decoded_bytes', 0) or 0)
+        or float(result['after'].get('audio_peak', 0) or 0) > 0.001
+        or float(result['after'].get('audio_max_peak', 0) or 0) > 0.001
+    ), 'Failover proof did not advance decoded audio'
     matches = [row for row in result['fresh_successful_reads']
                if row['requested_at'] >= stopped_ms and row['app'] == 'elacity-player'
                and row['mint_id'] == mint and row['viewer_handle_sha256'] == handle
