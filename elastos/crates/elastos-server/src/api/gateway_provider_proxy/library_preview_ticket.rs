@@ -76,7 +76,7 @@ pub(super) fn resolve_library_preview_ticket(
     }
     if let Some(proof_binding_id) = entry.context.proof_binding_id.as_deref() {
         let grant = crate::auth::load_active_session_grant(
-            &crate::api::gateway_home_token::home_launch_auth_data_dir(data_dir),
+            &crate::api::gateway::gateway_home_token::home_launch_auth_data_dir(data_dir),
             &entry.context.session_id,
             now,
         )
