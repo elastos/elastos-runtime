@@ -260,26 +260,6 @@ struct RightsCache {
     entries: VecDeque<(RightsCacheKey, RightsCacheEntry)>,
 }
 
-#[derive(Default)]
-struct RpcOriginHealth {
-    cooldown_until: u64,
-}
-
-#[derive(Default)]
-struct RpcHealthState {
-    origins: HashMap<String, RpcOriginHealth>,
-    next_healthy_start: usize,
-}
-
-fn deterministic_rpc_retry_jitter(rpc_url: &str, retry: usize) -> Duration {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in rpc_url.bytes().chain((retry as u64).to_le_bytes()) {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    Duration::from_millis(hash % 101)
-}
-
 struct ChainProvider {
     networks: Vec<ChainNetwork>,
     protected_content_network_id: Option<String>,
@@ -298,7 +278,9 @@ struct ChainProvider {
     retry_jitter: fn(&str, usize) -> Duration,
     /// Per-origin cooldowns and the next healthy origin to ask first.
     rpc_health: Mutex<RpcHealthState>,
-    /// Positive, corroborated `Finalized` rights observations only (`Head` reads bypass the cache).
+    /// EVM RPC request and corroborated rights-cache counters.
+    rpc_telemetry: RpcTelemetry,
+    /// Positive, corroborated finalized/head rights observations (short TTL).
     rights_cache: Mutex<RightsCache>,
     /// The bounds of a corroborated rights read. Fields, like the clock, so
     /// tests can shorten them.
@@ -338,6 +320,7 @@ impl ChainProvider {
             sleep: std::thread::sleep,
             retry_jitter: deterministic_rpc_retry_jitter,
             rpc_health: Mutex::new(RpcHealthState::default()),
+            rpc_telemetry: RpcTelemetry::default(),
             rights_cache: Mutex::new(RightsCache::default()),
             rights_read_budget: RIGHTS_READ_BUDGET,
             rights_read_request_timeout: RIGHTS_READ_REQUEST_TIMEOUT,
@@ -830,6 +813,7 @@ impl ChainProvider {
             "chain_id_hex": chain_id,
             "block_number_hex": block_number,
             "block_number": block_number.as_str().and_then(|value| parse_hex_u64(value).ok()),
+            "rpc_telemetry": self.rpc_telemetry.snapshot_json(),
         }))
     }
 
@@ -1396,12 +1380,17 @@ impl ChainProvider {
                 }
             }
         };
+        let block = ProtectedContentRightsBlock::Head;
+        let query_kind = match block {
+            ProtectedContentRightsBlock::Finalized => "finalized_rights",
+            ProtectedContentRightsBlock::Head => "corroborated_head_rights",
+        };
         let cache_key = RightsCacheKey {
             network_id: network.id.clone(),
             chain_id: policy.chain_id(),
             contract: method.contract.clone(),
             data: data.clone(),
-            query_kind: "finalized_rights",
+            query_kind,
         };
         let call = ProtectedContentRightsCall {
             contract: &method.contract,
@@ -1410,23 +1399,29 @@ impl ChainProvider {
             // Evidence that authorizes releasing a content key: corroborated
             // `Head` (`"latest"`) pinned across >= 2 independent RPC sources
             // with `requireCanonical: true`.
-            block: ProtectedContentRightsBlock::Head,
+            block,
         };
-        let use_cache = matches!(call.block, ProtectedContentRightsBlock::Finalized);
+        let use_cache = true;
         let (observation, observation_acquired_at, cache_hit) = match use_cache
             .then(|| self.cached_rights_observation(&cache_key, now, operation_expires_at))
             .flatten()
         {
-            Some(entry) => (entry.observation, entry.cached_at, true),
-            None => match self.observe_protected_content_rights(
-                network,
-                &policy_source.evidence_rpc_urls,
-                policy.chain_id(),
-                call,
-            ) {
-                Ok(observation) => (observation, 0, false),
-                Err(response) => return response,
-            },
+            Some(entry) => {
+                self.rpc_telemetry.record_rights_cache_hit();
+                (entry.observation, entry.cached_at, true)
+            }
+            None => {
+                self.rpc_telemetry.record_rights_cache_miss();
+                match self.observe_protected_content_rights(
+                    network,
+                    &policy_source.evidence_rpc_urls,
+                    policy.chain_id(),
+                    call,
+                ) {
+                    Ok(observation) => (observation, 0, false),
+                    Err(response) => return response,
+                }
+            }
         };
         let checked_at = (self.now_unix_seconds)().max(now);
         if let Err(err) = validate_finalized_observation_freshness(

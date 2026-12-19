@@ -83,7 +83,7 @@ fn cache_hit_now() -> u64 {
 }
 
 #[test]
-fn head_rights_evidence_is_never_served_from_cache() {
+fn positive_head_rights_evidence_uses_15s_cache_and_expires_after_ttl() {
     CACHE_HIT_NOW.store(RIGHTS_EVIDENCE_NOW, Ordering::SeqCst);
     let operation = protected_content_signed_operation();
     let (first, first_counter) =
@@ -95,12 +95,50 @@ fn head_rights_evidence_is_never_served_from_cache() {
 
     let first_evidence = evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation)));
     CACHE_HIT_NOW.store(RIGHTS_EVIDENCE_NOW + 10, Ordering::SeqCst);
-    let second_evidence = evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation)));
+    let cached_evidence = evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation)));
     assert!(first_evidence.has_access());
-    assert!(second_evidence.has_access());
+    assert!(cached_evidence.has_access());
+    assert_eq!(cached_evidence.acquired_at(), RIGHTS_EVIDENCE_NOW);
+    assert_eq!(requests(&first_counter), 3);
+    assert_eq!(requests(&second_counter), 3);
+    assert_eq!(provider.rights_cache.lock().unwrap().entries.len(), 1);
+    let entry_key = &provider.rights_cache.lock().unwrap().entries[0].0;
+    assert_eq!(entry_key.query_kind, "corroborated_head_rights");
+
+    // Advancing past the 15s TTL evicts the cache entry and triggers a fresh corroborated read.
+    CACHE_HIT_NOW.store(RIGHTS_EVIDENCE_NOW + 16, Ordering::SeqCst);
+    let refreshed_evidence = evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation)));
+    assert!(refreshed_evidence.has_access());
+    assert_eq!(refreshed_evidence.acquired_at(), RIGHTS_EVIDENCE_NOW + 16);
     assert_eq!(requests(&first_counter), 6);
     assert_eq!(requests(&second_counter), 6);
-    assert!(provider.rights_cache.lock().unwrap().entries.is_empty());
+
+    let telemetry = provider.rpc_telemetry.snapshot_json();
+    assert_eq!(telemetry["evm_rpc_requests_attempted"], 12);
+    assert_eq!(telemetry["evm_rpc_requests_succeeded"], 12);
+    assert_eq!(telemetry["evm_rpc_requests_failed"], 0);
+    assert_eq!(telemetry["rights_cache_hits"], 1);
+    assert_eq!(telemetry["rights_cache_misses"], 2);
+}
+
+#[test]
+fn evm_status_exposes_rpc_telemetry_snapshot() {
+    let mut provider = provider_with_rights_rpc_and_policies(
+        spawn_scripted_rpc_server(vec![
+            ScriptedReply::rpc("eth_chainId", json!([]), json!("0x14")),
+            ScriptedReply::rpc("eth_blockNumber", json!([]), json!("0x2a")),
+        ])
+        .0,
+        "0x12345678",
+        Vec::new(),
+    );
+    let status = ok_data(provider.handle(Request::Status {
+        network: "esc-local".to_string(),
+    }));
+    assert_eq!(status["block_number"], 42);
+    assert_eq!(status["rpc_telemetry"]["evm_rpc_requests_attempted"], 2);
+    assert_eq!(status["rpc_telemetry"]["evm_rpc_requests_succeeded"], 2);
+    assert_eq!(status["rpc_telemetry"]["evm_rpc_requests_failed"], 0);
 }
 
 #[test]

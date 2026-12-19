@@ -283,9 +283,11 @@ impl ChainProvider {
                 };
                 request = request.timeout(timeout);
             }
+            self.rpc_telemetry.record_attempt();
             let response = match request.send() {
                 Ok(response) => response,
                 Err(err) => {
+                    self.rpc_telemetry.record_failure();
                     let transient = err.is_timeout() || err.is_connect();
                     if transient && retry < EVM_RPC_TRANSIENT_RETRIES {
                         let wait = transient_wait(None, retry, (self.retry_jitter)(rpc_url, retry));
@@ -306,6 +308,7 @@ impl ChainProvider {
             };
             let status = response.status();
             if transient_http_status(status) {
+                self.rpc_telemetry.record_failure();
                 let reason = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     "http_429"
                 } else {
@@ -337,6 +340,7 @@ impl ChainProvider {
             }
             if !status.is_success() {
                 if !transient_http_status(status) {
+                    self.rpc_telemetry.record_failure();
                     self.record_rpc_origin_healthy(rpc_url);
                 }
                 return Err(Response::error(
@@ -344,6 +348,7 @@ impl ChainProvider {
                     &format!("upstream returned HTTP {}", status.as_u16()),
                 ));
             }
+            self.rpc_telemetry.record_success();
             self.record_rpc_origin_healthy(rpc_url);
             return Ok(response);
         }
