@@ -11,8 +11,67 @@ use super::{
     PreparedRecipientEntry, Refusal,
 };
 
-/// Process memory-dump hardening for the sandboxed decrypt provider boundary.
-/// Fails closed if core dumps or attach/dump protection cannot be enforced.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn install_linux_fs_open_seccomp() -> Result<(), &'static str> {
+    const LD_W_ABS: u16 = 0x20;
+    const JEQ_K: u16 = 0x15;
+    const JGE_K: u16 = 0x35;
+    const RET_K: u16 = 0x06;
+    const RET_ALLOW: u32 = 0x7fff_0000;
+    const RET_KILL_PROCESS: u32 = 0x8000_0000;
+    const RET_ERRNO: u32 = 0x0005_0000 | libc::EPERM as u32;
+
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xc000_003e;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xc000_00b7;
+
+    let stmt = |code: u16, k: u32| libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let jump = |code: u16, k: u32, jt: u8, jf: u8| libc::sock_filter { code, jt, jf, k };
+
+    let mut code = vec![
+        stmt(LD_W_ABS, 4),
+        jump(JEQ_K, AUDIT_ARCH, 1, 0),
+        stmt(RET_K, RET_KILL_PROCESS),
+        stmt(LD_W_ABS, 0),
+        jump(JGE_K, 0x4000_0000, 0, 1),
+        stmt(RET_K, RET_KILL_PROCESS),
+    ];
+    let mut blocked = vec![libc::SYS_openat, libc::SYS_openat2];
+    #[cfg(target_arch = "x86_64")]
+    blocked.extend([libc::SYS_open, libc::SYS_creat]);
+    for syscall in blocked {
+        code.extend([jump(JEQ_K, syscall as u32, 0, 1), stmt(RET_K, RET_ERRNO)]);
+    }
+    code.push(stmt(RET_K, RET_ALLOW));
+
+    let len = u16::try_from(code.len()).map_err(|_| "seccomp_fs_lock_failed")?;
+    let program = libc::sock_fprog {
+        len,
+        filter: code.as_mut_ptr(),
+    };
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err("no_new_privs_failed");
+        }
+        if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) != 0 {
+            return Err("seccomp_fs_lock_failed");
+        }
+    }
+    Ok(())
+}
+
+/// Process memory-dump hardening and post-init filesystem lock for the sandboxed
+/// decrypt provider boundary. Fails closed if core dumps, attach/dump
+/// protection, or Linux post-init seccomp confinement cannot be enforced.
 /// Deliberately silent on stderr because strict JSON-line protocol callers
 /// and tests assert empty stderr.
 pub fn harden_process_memory() -> Result<(), &'static str> {
@@ -31,6 +90,13 @@ pub fn harden_process_memory() -> Result<(), &'static str> {
         if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
             return Err("pr_set_dumpable_failed");
         }
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        install_linux_fs_open_seccomp()?;
     }
     #[cfg(target_os = "macos")]
     unsafe {
@@ -746,5 +812,117 @@ mod tests {
         assert!(state.prepared_by_handle.is_empty());
         assert!(state.viewer_by_handle.is_empty());
         assert!(state.open_replays.is_empty());
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn post_exec_hardening_blocks_all_fs_opens_and_keeps_local_pool_decrypt_working() {
+        let test_name = "local_pool::tests::post_exec_hardening_blocks_all_fs_opens_and_keeps_local_pool_decrypt_working";
+        if std::env::var("ELASTOS_DECRYPT_POST_EXEC_PROBE").as_deref() == Ok("1") {
+            let secret_path = std::env::var("ELASTOS_DECRYPT_PROBE_SECRET").expect("secret");
+            let write_path = std::env::var("ELASTOS_DECRYPT_PROBE_WRITE").expect("write");
+
+            harden_process_memory().unwrap();
+
+            let mut rl = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut rl) }, 0);
+            assert_eq!(rl.rlim_cur, 0);
+            assert_eq!(rl.rlim_max, 0);
+            assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 0);
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) },
+                1
+            );
+            assert_eq!(unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) }, 2);
+
+            let read_err = std::fs::read(&secret_path).expect_err("post-init read must fail");
+            assert_eq!(read_err.raw_os_error(), Some(libc::EPERM), "{read_err}");
+            let write_err =
+                std::fs::write(&write_path, b"escape").expect_err("post-init write must fail");
+            assert_eq!(write_err.raw_os_error(), Some(libc::EPERM), "{write_err}");
+
+            // Full local-pool DecryptProvider session must succeed with fs opens blocked.
+            let mut provider = configured_provider();
+            let dash_item = make_dash_item();
+            let audit = RuntimeReleaseAuditIdV1::new(Digest32::new([0x65; 32])).unwrap();
+            let (handle, pub_key, id) = prepare_local(&mut provider, &dash_item.binding(), audit);
+            let (signed_op, contributions, receipt) = build_direct_release(
+                &dash_item,
+                TRUSTED_RUNTIME_SEED,
+                pub_key,
+                id,
+                audit,
+                NOW + 50,
+            );
+            let dash = dash_item.dash.as_ref().unwrap();
+            let open_req = DecryptProviderRequestV1::new_open_local_pool_viewer_session(
+                handle,
+                &signed_op,
+                TerminalReceiptIssuerKey::new(
+                    signing_key(TRUSTED_RUNTIME_SEED).verifying_key().to_bytes(),
+                )
+                .unwrap(),
+                dash_item.envelope.manifest().content_key_commitment(),
+                DecryptViewerContentV1::DashV2 {
+                    identity: &dash.head,
+                    protected_init_segments: &dash.protected_inits,
+                },
+                &contributions,
+                &receipt,
+            )
+            .unwrap();
+            let opened = typed(send(&mut provider, &open_req, OPEN_AT));
+            let session_handle = *opened.viewer_session_handle().unwrap();
+            let seg_req = DecryptProviderRequestV1::new_read_viewer_media_part(
+                audit,
+                session_handle,
+                ViewerMediaPartSelectorV1::segment_v2(
+                    0,
+                    0,
+                    dash.protected_segments[0][0].clone(),
+                    dash_proof(V, &dash.protected_segments[0], 0),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let seg_resp = typed(send(&mut provider, &seg_req, READ_AT));
+            assert_eq!(
+                seg_resp.clear_media_part().unwrap(),
+                dash.clear_segments[0][0].as_slice()
+            );
+            let shutdown = provider.handle_value(json!({"op": "shutdown"}));
+            assert_eq!(shutdown["status"], "ok");
+            std::process::exit(0);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret_path = dir.path().join("wallet-secret.txt");
+        let write_path = dir.path().join("escaped.txt");
+        std::fs::write(&secret_path, b"secret").unwrap();
+
+        let executable = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(executable)
+            .arg("--exact")
+            .arg(test_name)
+            .arg("--nocapture")
+            .env("ELASTOS_DECRYPT_POST_EXEC_PROBE", "1")
+            .env("ELASTOS_DECRYPT_PROBE_SECRET", &secret_path)
+            .env("ELASTOS_DECRYPT_PROBE_WRITE", &write_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "post-exec probe failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!write_path.exists());
     }
 }

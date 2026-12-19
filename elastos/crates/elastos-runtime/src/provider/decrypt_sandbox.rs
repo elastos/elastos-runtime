@@ -108,11 +108,14 @@ mod linux_impl {
     const LD_W_ABS: u16 = 0x20;
     const JEQ_K: u16 = 0x15;
     const JGE_K: u16 = 0x35;
+    const JSET_K: u16 = 0x45;
     const RET_K: u16 = 0x06;
     const RET_ALLOW: u32 = 0x7fff_0000;
     const RET_KILL_PROCESS: u32 = 0x8000_0000;
     const RET_ERRNO: u32 = 0x0005_0000 | libc::EPERM as u32;
     const CLOSE_RANGE_CLOEXEC: u32 = 4;
+    const WRITE_OPEN_FLAGS: u32 =
+        (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND) as u32;
 
     #[cfg(target_arch = "x86_64")]
     const AUDIT_ARCH: u32 = 0xc000_003e;
@@ -194,7 +197,24 @@ mod linux_impl {
             jump(JGE_K, 0x4000_0000, 0, 1),
             stmt(RET_K, RET_KILL_PROCESS),
         ];
+        // Allow read-only openat (for dynamic linker), deny any write/create flags.
+        code.extend([
+            jump(JEQ_K, libc::SYS_openat as u32, 0, 4),
+            stmt(LD_W_ABS, 32), // low 32 bits of flags (args[2])
+            jump(JSET_K, WRITE_OPEN_FLAGS, 0, 1),
+            stmt(RET_K, RET_ERRNO),
+            stmt(RET_K, RET_ALLOW),
+        ]);
+        #[cfg(target_arch = "x86_64")]
+        code.extend([
+            jump(JEQ_K, libc::SYS_open as u32, 0, 4),
+            stmt(LD_W_ABS, 24), // low 32 bits of flags (args[1])
+            jump(JSET_K, WRITE_OPEN_FLAGS, 0, 1),
+            stmt(RET_K, RET_ERRNO),
+            stmt(RET_K, RET_ALLOW),
+        ]);
         let mut blocked = vec![
+            libc::SYS_openat2,
             libc::SYS_socket,
             libc::SYS_socketpair,
             libc::SYS_io_uring_setup,
@@ -207,9 +227,35 @@ mod linux_impl {
             libc::SYS_process_vm_readv,
             libc::SYS_process_vm_writev,
             libc::SYS_execveat,
+            libc::SYS_unlinkat,
+            libc::SYS_renameat,
+            libc::SYS_renameat2,
+            libc::SYS_mkdirat,
+            libc::SYS_fchmodat,
+            libc::SYS_fchownat,
+            libc::SYS_linkat,
+            libc::SYS_symlinkat,
+            libc::SYS_ftruncate,
+            libc::SYS_mknodat,
+            libc::SYS_mount,
+            libc::SYS_umount2,
         ];
         #[cfg(target_arch = "x86_64")]
-        blocked.extend([libc::SYS_fork, libc::SYS_vfork]);
+        blocked.extend([
+            libc::SYS_fork,
+            libc::SYS_vfork,
+            libc::SYS_creat,
+            libc::SYS_unlink,
+            libc::SYS_rename,
+            libc::SYS_mkdir,
+            libc::SYS_rmdir,
+            libc::SYS_chmod,
+            libc::SYS_chown,
+            libc::SYS_lchown,
+            libc::SYS_link,
+            libc::SYS_symlink,
+            libc::SYS_truncate,
+        ]);
 
         for syscall in blocked {
             code.extend([jump(JEQ_K, syscall as u32, 0, 1), stmt(RET_K, RET_ERRNO)]);
@@ -246,6 +292,8 @@ mod linux_impl {
                     return Err(io::Error::last_os_error());
                 }
 
+                // Defense-in-depth Landlock when the host kernel supports it;
+                // pre-exec and post-exec Seccomp-BPF remain mandatory everywhere.
                 let attr = LandlockRulesetAttr {
                     handled_access_fs: HANDLED_FS_V1,
                 };
@@ -256,49 +304,56 @@ mod linux_impl {
                     0u32,
                 ) as libc::c_int;
                 if ruleset_fd < 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                    let err = io::Error::last_os_error();
+                    if !matches!(
+                        err.raw_os_error(),
+                        Some(e) if e == libc::ENOSYS || e == libc::EOPNOTSUPP
+                    ) {
+                        return Err(err);
+                    }
+                } else {
+                    for (path_cstr, is_dir) in &allowed_paths {
+                        let path_fd =
+                            libc::open(path_cstr.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+                        if path_fd < 0 {
+                            let err = io::Error::last_os_error();
+                            libc::close(ruleset_fd);
+                            return Err(err);
+                        }
+                        let path_attr = LandlockPathBeneathAttr {
+                            allowed_access: if *is_dir {
+                                ALLOWED_DIR_V1
+                            } else {
+                                ALLOWED_FILE_V1
+                            },
+                            parent_fd: path_fd,
+                        };
+                        let add_res = libc::syscall(
+                            libc::SYS_landlock_add_rule,
+                            ruleset_fd,
+                            LANDLOCK_RULE_PATH_BENEATH,
+                            &path_attr as *const LandlockPathBeneathAttr,
+                            0u32,
+                        );
+                        let add_err = if add_res != 0 {
+                            Some(io::Error::last_os_error())
+                        } else {
+                            None
+                        };
+                        libc::close(path_fd);
+                        if let Some(err) = add_err {
+                            libc::close(ruleset_fd);
+                            return Err(err);
+                        }
+                    }
 
-                for (path_cstr, is_dir) in &allowed_paths {
-                    let path_fd = libc::open(path_cstr.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
-                    if path_fd < 0 {
+                    if libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) != 0 {
                         let err = io::Error::last_os_error();
                         libc::close(ruleset_fd);
                         return Err(err);
                     }
-                    let path_attr = LandlockPathBeneathAttr {
-                        allowed_access: if *is_dir {
-                            ALLOWED_DIR_V1
-                        } else {
-                            ALLOWED_FILE_V1
-                        },
-                        parent_fd: path_fd,
-                    };
-                    let add_res = libc::syscall(
-                        libc::SYS_landlock_add_rule,
-                        ruleset_fd,
-                        LANDLOCK_RULE_PATH_BENEATH,
-                        &path_attr as *const LandlockPathBeneathAttr,
-                        0u32,
-                    );
-                    let add_err = if add_res != 0 {
-                        Some(io::Error::last_os_error())
-                    } else {
-                        None
-                    };
-                    libc::close(path_fd);
-                    if let Some(err) = add_err {
-                        libc::close(ruleset_fd);
-                        return Err(err);
-                    }
-                }
-
-                if libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) != 0 {
-                    let err = io::Error::last_os_error();
                     libc::close(ruleset_fd);
-                    return Err(err);
                 }
-                libc::close(ruleset_fd);
 
                 let program = libc::sock_fprog {
                     len: filter_len,
@@ -392,15 +447,41 @@ mod tests {
             assert_eq!(exec_err.raw_os_error(), Some(libc::EPERM), "{exec_err}");
         }
 
-        // 2. Arbitrary filesystem reads outside the allowed paths must fail.
-        let read_err = std::fs::read(&secret_path).expect_err("secret read must fail");
-        assert!(
-            matches!(
-                read_err.raw_os_error(),
-                Some(e) if e == libc::EPERM || e == libc::EACCES
-            ),
-            "unexpected secret read error: {read_err}"
-        );
+        // 2. Arbitrary filesystem reads outside allowed paths must fail on macOS and
+        // on Linux when kernel Landlock is active; full post-exec read blocking on
+        // all Linux kernels is enforced and tested by `local_pool::harden_process_memory`.
+        #[cfg(target_os = "macos")]
+        {
+            let read_err = std::fs::read(&secret_path).expect_err("secret read must fail");
+            assert!(
+                matches!(
+                    read_err.raw_os_error(),
+                    Some(e) if e == libc::EPERM || e == libc::EACCES
+                ),
+                "unexpected secret read error: {read_err}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let landlock_abi = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_create_ruleset,
+                    std::ptr::null::<libc::c_void>(),
+                    0usize,
+                    1u32,
+                )
+            };
+            if landlock_abi >= 1 {
+                let read_err = std::fs::read(&secret_path).expect_err("secret read must fail");
+                assert!(
+                    matches!(
+                        read_err.raw_os_error(),
+                        Some(e) if e == libc::EPERM || e == libc::EACCES
+                    ),
+                    "unexpected secret read error: {read_err}"
+                );
+            }
+        }
 
         // 3. Filesystem writes outside /dev/null must fail.
         let write_err = std::fs::write(&write_path, b"escape").expect_err("temp write must fail");
