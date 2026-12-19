@@ -618,7 +618,7 @@ pub(super) async fn write_runtime_custody_owned_capsule(
 /// asset whose material could not be kept is still owned and still readable --
 /// just over the network until the next attempt.
 async fn materialize_runtime_custody_artifacts(
-    data_dir: Option<&Path>,
+    data_dir: Option<&std::path::Path>,
     registry: &ProviderRegistry,
     package: &crate::protected_content_runtime::RuntimePortableListingPackage,
 ) {

@@ -2128,7 +2128,7 @@ async fn holder_lookups_exclude_non_holding_members_and_preserve_release_continu
                     serve: true,
                     seal: true,
                 },
-                PoolMemberRouteV2::new(did.as_str()).unwrap(),
+                PoolMemberRouteV2::new(did.as_str().to_string()).unwrap(),
             )
             .unwrap();
             PoolMemberV3::new(member, Vec::new()).unwrap()
@@ -2155,7 +2155,7 @@ async fn holder_lookups_exclude_non_holding_members_and_preserve_release_continu
     let address = encode_pool_address(
         &PoolAddressV2::new(
             pool_did(),
-            PoolMemberRouteV2::new(holder_a.as_str()).unwrap(),
+            PoolMemberRouteV2::new(holder_a.clone()).unwrap(),
         )
         .unwrap(),
     )
