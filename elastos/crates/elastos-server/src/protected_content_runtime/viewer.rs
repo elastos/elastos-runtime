@@ -1690,24 +1690,26 @@ pub(crate) async fn open_runtime_custody_viewer(
             .await;
         match resolved {
             Ok(resolved) => {
-                return open_runtime_custody_local_pool_viewer(RuntimeCustodyLocalPoolOpenInput {
-                    data_dir,
-                    registry: registry.clone(),
-                    listing: &listing,
-                    principal_id: &input.principal_id,
-                    profile_did: &profile_did,
-                    mint_id,
-                    purchase: &purchase,
-                    proof_binding_id,
-                    session_id,
-                    grant_id,
-                    runtime_session_binding,
-                    buy: &buy,
-                    draft: &draft,
-                    sealed_policy,
-                    resolved,
-                    resumed: resumed_pending_release,
-                })
+                return Box::pin(open_runtime_custody_local_pool_viewer(
+                    RuntimeCustodyLocalPoolOpenInput {
+                        data_dir,
+                        registry: registry.clone(),
+                        listing: &listing,
+                        principal_id: &input.principal_id,
+                        profile_did: &profile_did,
+                        mint_id,
+                        purchase: &purchase,
+                        proof_binding_id,
+                        session_id,
+                        grant_id,
+                        runtime_session_binding,
+                        buy: &buy,
+                        draft: &draft,
+                        sealed_policy,
+                        resolved,
+                        resumed: resumed_pending_release,
+                    },
+                ))
                 .await;
             }
             Err(error) => {
@@ -1767,7 +1769,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                     == elastos_protected_content_contracts::ProtectionExecutionPolicyV1::LocalProviderV1
                     && !resumed_is_pool
                 {
-                    return open_runtime_custody_local_pool_viewer(
+                    return Box::pin(open_runtime_custody_local_pool_viewer(
                         RuntimeCustodyLocalPoolOpenInput {
                             data_dir,
                             registry: registry.clone(),
@@ -1786,28 +1788,30 @@ pub(crate) async fn open_runtime_custody_viewer(
                             resolved,
                             resumed: resumed_pending_release,
                         },
-                    )
+                    ))
                     .await;
                 }
-                return open_runtime_custody_pool_viewer(RuntimeCustodyPoolOpenInput {
-                    data_dir,
-                    registry: registry.clone(),
-                    listing: &listing,
-                    principal_id: &input.principal_id,
-                    profile_did: &profile_did,
-                    mint_id,
-                    purchase: &purchase,
-                    proof_binding_id,
-                    session_id,
-                    grant_id,
-                    runtime_session_binding,
-                    buy: &buy,
-                    draft: &draft,
-                    sealed_policy,
-                    resolved,
-                    own_node_keys,
-                    resumed: resumed_pending_release,
-                })
+                return Box::pin(open_runtime_custody_pool_viewer(
+                    RuntimeCustodyPoolOpenInput {
+                        data_dir,
+                        registry: registry.clone(),
+                        listing: &listing,
+                        principal_id: &input.principal_id,
+                        profile_did: &profile_did,
+                        mint_id,
+                        purchase: &purchase,
+                        proof_binding_id,
+                        session_id,
+                        grant_id,
+                        runtime_session_binding,
+                        buy: &buy,
+                        draft: &draft,
+                        sealed_policy,
+                        resolved,
+                        own_node_keys,
+                        resumed: resumed_pending_release,
+                    },
+                ))
                 .await;
             }
             Err(error) if !local_holder => {
@@ -3249,7 +3253,7 @@ pub(crate) async fn read_runtime_custody_viewer(
                     let cid = &purchase.cid;
                     let path_ref = &path;
                     let registry_ref = registry.as_ref();
-                    let (encrypted, proof, _) =
+                    let (encrypted, proof, _) = Box::pin(
                         segment_cache::read_or_fetch_verified_dash_segment_with_proof(
                             data_dir,
                             principal_id,
@@ -3274,8 +3278,9 @@ pub(crate) async fn read_runtime_custody_viewer(
                                     )
                                 })
                             },
-                        )
-                        .await?;
+                        ),
+                    )
+                    .await?;
                     ViewerMediaPartSelectorV1::segment_v2(
                         rendition_index,
                         segment,

@@ -2135,18 +2135,20 @@ async fn handle_runtime_custody_library_request(
             session_id,
             grant_id,
         } => {
-            crate::protected_content_runtime::open_runtime_custody_viewer(
-                &data_dir,
-                registry,
-                crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
-                    principal_id,
-                    mint_id,
-                    executable_actor: executable_actor.unwrap_or_default(),
-                    launch_id,
-                    proof_binding_id,
-                    session_id,
-                    grant_id,
-                },
+            Box::pin(
+                crate::protected_content_runtime::open_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
+                        principal_id,
+                        mint_id,
+                        executable_actor: executable_actor.unwrap_or_default(),
+                        launch_id,
+                        proof_binding_id,
+                        session_id,
+                        grant_id,
+                    },
+                ),
             )
             .await
         }
@@ -2162,19 +2164,21 @@ async fn handle_runtime_custody_library_request(
             segment_index,
             chunk_index,
         } => {
-            crate::protected_content_runtime::read_runtime_custody_viewer(
-                &data_dir,
-                registry,
-                &principal_id,
-                &mint_id,
-                &viewer_session_handle,
-                executable_actor.as_deref().unwrap_or_default(),
-                launch_id.as_deref(),
-                proof_binding_id.as_deref(),
-                session_id.as_deref(),
-                grant_id.as_deref(),
-                segment_index,
-                chunk_index,
+            Box::pin(
+                crate::protected_content_runtime::read_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    &principal_id,
+                    &mint_id,
+                    &viewer_session_handle,
+                    executable_actor.as_deref().unwrap_or_default(),
+                    launch_id.as_deref(),
+                    proof_binding_id.as_deref(),
+                    session_id.as_deref(),
+                    grant_id.as_deref(),
+                    segment_index,
+                    chunk_index,
+                ),
             )
             .await
         }
