@@ -4894,11 +4894,6 @@ fn raw_sha256_cid_from_digest(digest: &[u8]) -> anyhow::Result<String> {
     Ok(cid::Cid::new_v1(0x55, multihash).to_string())
 }
 
-fn raw_sha256_cid(bytes: &[u8]) -> anyhow::Result<String> {
-    let digest = Sha256::digest(bytes);
-    raw_sha256_cid_from_digest(&digest)
-}
-
 fn is_unencrypted_principal_root_object(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
@@ -5024,8 +5019,8 @@ pub(crate) fn test_write_library_file_bytes(
     principal_id: &str,
     uri: &str,
     bytes: &[u8],
-) -> anyhow::Result<LibraryObject> {
-    write_library_file_bytes(data_dir, principal_id, uri, None, None, false, bytes)
+) -> anyhow::Result<()> {
+    write_library_file_bytes(data_dir, principal_id, uri, None, None, false, bytes).map(|_| ())
 }
 
 fn library_download_object(
