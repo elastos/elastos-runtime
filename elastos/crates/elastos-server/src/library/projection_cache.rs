@@ -1,3 +1,4 @@
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 struct LibraryProjectionKey {
     path: PathBuf,
     principal_id: String,
+    auth_state_sha256: Option<[u8; 32]>,
     dev: u64,
     ino: u64,
     file_len: u64,
@@ -26,7 +28,18 @@ static LIBRARY_PROJECTION_CACHE: OnceLock<
 > = OnceLock::new();
 
 #[cfg(unix)]
+fn auth_state_fingerprint(data_dir: &Path) -> Option<Option<[u8; 32]>> {
+    let auth_path = crate::auth::auth_state_path(data_dir).ok()?;
+    match fs::read(&auth_path) {
+        Ok(bytes) => Some(Some(Sha256::digest(&bytes).into())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+#[cfg(unix)]
 fn library_projection_key(
+    data_dir: &Path,
     path: &Path,
     principal_id: &str,
     metadata: Option<&fs::Metadata>,
@@ -36,9 +49,11 @@ fn library_projection_key(
     if !metadata.is_file() {
         return None;
     }
+    let auth_state_sha256 = auth_state_fingerprint(data_dir)?;
     Some(LibraryProjectionKey {
         path: path.to_path_buf(),
         principal_id: principal_id.to_string(),
+        auth_state_sha256,
         dev: metadata.dev(),
         ino: metadata.ino(),
         file_len: metadata.len(),
@@ -50,24 +65,26 @@ fn library_projection_key(
 }
 
 pub(super) fn cached_library_file_projection(
+    data_dir: &Path,
     path: &Path,
     principal_id: &str,
     metadata: Option<&fs::Metadata>,
 ) -> Option<(u64, String, String)> {
     #[cfg(unix)]
     {
-        let key = library_projection_key(path, principal_id, metadata)?;
+        let key = library_projection_key(data_dir, path, principal_id, metadata)?;
         let cache = LIBRARY_PROJECTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock() {
             return guard.get(&key).cloned();
         }
     }
     #[cfg(not(unix))]
-    let _ = (path, principal_id, metadata);
+    let _ = (data_dir, path, principal_id, metadata);
     None
 }
 
 pub(super) fn store_library_file_projection(
+    data_dir: &Path,
     path: &Path,
     principal_id: &str,
     metadata: Option<&fs::Metadata>,
@@ -77,7 +94,7 @@ pub(super) fn store_library_file_projection(
 ) {
     #[cfg(unix)]
     {
-        let Some(key) = library_projection_key(path, principal_id, metadata) else {
+        let Some(key) = library_projection_key(data_dir, path, principal_id, metadata) else {
             return;
         };
         let cache = LIBRARY_PROJECTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -97,6 +114,7 @@ pub(super) fn store_library_file_projection(
     }
     #[cfg(not(unix))]
     let _ = (
+        data_dir,
         path,
         principal_id,
         metadata,

@@ -4657,7 +4657,7 @@ fn library_object(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Res
     let (size, revision, content_cid) = if is_dir {
         (0, directory_revision(&target.path, &target.uri)?, None)
     } else if let Some(cached) =
-        cached_library_file_projection(&target.path, principal_id, metadata.as_ref())
+        cached_library_file_projection(data_dir, &target.path, principal_id, metadata.as_ref())
     {
         (cached.0, cached.1, Some(cached.2))
     } else {
@@ -4668,6 +4668,7 @@ fn library_object(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Res
                 let content_cid = raw_sha256_cid_from_digest(&digest)?;
                 let plaintext_size = bytes.len() as u64;
                 store_library_file_projection(
+                    data_dir,
                     &target.path,
                     principal_id,
                     metadata.as_ref(),
