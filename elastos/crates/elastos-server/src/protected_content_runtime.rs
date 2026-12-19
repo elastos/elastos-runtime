@@ -70,17 +70,18 @@ use elastos_protected_content_contracts::{
     SignedTerminalReceiptV1, TerminalReceiptIssuerKey, TerminalReceiptStatementV1,
     ViewerPartIndexV1, WalletAddress, WalletSignedRightsRequestAnyV1, WalletSignedRightsRequestV1,
 };
+#[cfg(test)]
+use elastos_protected_content_provider_contracts::cenc_dash_merkle_audit_path;
 use elastos_protected_content_provider_contracts::{
-    build_cenc_dash_mpd_v2, cenc_dash_merkle_audit_path, cenc_dash_merkle_audit_paths,
-    cenc_dash_merkle_root, cenc_dash_segment_leaf_hash, pinned_declaration_v2,
-    CencDashIdentityBuilderV2, CencDashMediaIdentityV2, CencDashMpdRenditionV2,
-    CencDashMpdSegmentV2, CencDashRenditionDeclV2, CencDashRenditionKindV2,
-    CencFmp4MediaIdentityV1, CencLayoutProfile, CencMediaSuite, ChunkedPayloadObjectIdentityV1,
-    CustodyProtectionHeader, DecryptProviderRequestOpV1, DecryptProviderRequestV1,
-    DecryptProviderResponseV1, Fmp4SegmentTimelineV2, ProtectFailureReasonV2,
-    ProtectProviderRequestV1, ProtectProviderResponseStatusV1, ProtectProviderResponseV1,
-    ProtectionRepresentationV2, ProtectionSessionNodeV1, RightsProviderRequestV1,
-    RightsProviderResponseV1, ValidatedCencDashRenditionSessionV2,
+    build_cenc_dash_mpd_v2, cenc_dash_merkle_audit_paths, cenc_dash_merkle_root,
+    cenc_dash_segment_leaf_hash, pinned_declaration_v2, CencDashIdentityBuilderV2,
+    CencDashMediaIdentityV2, CencDashMpdRenditionV2, CencDashMpdSegmentV2, CencDashRenditionDeclV2,
+    CencDashRenditionKindV2, CencFmp4MediaIdentityV1, CencLayoutProfile, CencMediaSuite,
+    ChunkedPayloadObjectIdentityV1, CustodyProtectionHeader, DecryptProviderRequestOpV1,
+    DecryptProviderRequestV1, DecryptProviderResponseV1, Fmp4SegmentTimelineV2,
+    ProtectFailureReasonV2, ProtectProviderRequestV1, ProtectProviderResponseStatusV1,
+    ProtectProviderResponseV1, ProtectionRepresentationV2, ProtectionSessionNodeV1,
+    RightsProviderRequestV1, RightsProviderResponseV1, ValidatedCencDashRenditionSessionV2,
     ValidatedClearFmp4MediaSessionLayoutV1, ViewerMediaPartSelectorV1,
     ATTEST_REMOTE_SEAL_UPLOAD_OP, AUTHORIZE_REMOTE_SEAL_SHARE_OP,
     CUSTODY_PROVIDER_REQUEST_SCHEMA_V1, CUSTODY_PROVIDER_RESPONSE_SCHEMA_V1,
