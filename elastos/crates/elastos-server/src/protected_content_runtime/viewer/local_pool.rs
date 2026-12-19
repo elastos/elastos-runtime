@@ -359,10 +359,10 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
         Ok(outcome) => outcome,
         Err(error) => {
             let _ = cleanup(open_pending).await;
-            return Err(release_unavailable!()(format!(
-                "local pool release failed: {error:?}{}",
-                runtime_custody_reported_by_nodes(&diagnostics)
-            )));
+            return Err(local_pool_release_unavailable_error(
+                &format!("local pool release failed: {error:?}"),
+                &diagnostics,
+            ));
         }
     };
     let outcome = match outcome {
@@ -390,10 +390,10 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
                                 Ok(resumed) => resumed,
                                 Err(error) => {
                                     let _ = cleanup(open_pending).await;
-                                    return Err(release_unavailable!()(format!(
-                                        "local pool release retry failed: {error:?}{}",
-                                        runtime_custody_reported_by_nodes(&diagnostics)
-                                    )));
+                                    return Err(local_pool_release_unavailable_error(
+                                        &format!("local pool release retry failed: {error:?}"),
+                                        &diagnostics,
+                                    ));
                                 }
                             }
                         }
@@ -414,10 +414,10 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
                     Ok(resumed) => resumed,
                     Err(error) => {
                         let _ = cleanup(open_pending).await;
-                        return Err(release_unavailable!()(format!(
-                            "local pool release resume failed: {error:?}{}",
-                            runtime_custody_reported_by_nodes(&diagnostics)
-                        )));
+                        return Err(local_pool_release_unavailable_error(
+                            &format!("local pool release resume failed: {error:?}"),
+                            &diagnostics,
+                        ));
                     }
                 }
             }
@@ -455,10 +455,10 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
         }
         other => {
             let _ = cleanup(open_pending).await;
-            return Err(release_unavailable!()(format!(
-                "local pool release did not yield contributions: {other:?}{}",
-                runtime_custody_reported_by_nodes(&diagnostics)
-            )));
+            return Err(local_pool_release_unavailable_error(
+                &format!("local pool release did not yield contributions: {other:?}"),
+                &diagnostics,
+            ));
         }
     };
     let receipt_now = crate::auth::now_ts().max(release_now);
@@ -600,4 +600,39 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
         &handle,
         session_expires_at,
     )
+}
+
+fn local_pool_release_unavailable_error(
+    summary: &str,
+    diagnostics: &RuntimeCustodyCallDiagnostics,
+) -> anyhow::Error {
+    let cause = anyhow::anyhow!(
+        "{summary}{}",
+        runtime_custody_reported_by_nodes(diagnostics)
+    );
+    tracing::warn!(
+        error = ?cause,
+        "Runtime custody local pool release failed closed"
+    );
+    runtime_custody_open_unavailable(RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE, &cause)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_pool_release_unavailable_carries_open_progress_unavailable() {
+        let diagnostics = RuntimeCustodyCallDiagnostics::default();
+        let err = local_pool_release_unavailable_error("below quorum", &diagnostics);
+        assert_eq!(
+            err.to_string(),
+            RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE
+        );
+        let progress = err
+            .downcast_ref::<RuntimeCustodyOpenProgress>()
+            .expect("must carry typed RuntimeCustodyOpenProgress");
+        assert_eq!(progress.stage_label(), "unavailable");
+        assert!(progress.resumable());
+    }
 }
