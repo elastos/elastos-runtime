@@ -91,10 +91,10 @@ test("audit_j2_f1 a catalog item the index grants this account is an Open card",
   assert.equal(shown[0].catalogOnly, true);
   assert.match(page.api.mediaActionButton(shown[0]), /data-action="catalog"/);
   const catalogActionButton = new Function("cardOverrides", "effectiveCardAction", "catalogCardControl", "catalogLedgerKey",
-    "isFreeChannelListing", "pendingMarketDownloads", "catalogListingLoading",
+    "pendingMarketDownloads", "catalogListingLoading",
     `${pageFunction("catalogActionButton")}\nreturn catalogActionButton;`,
   )(createCardOverrides(), effectiveCardAction, catalogCardControl, (item) => `${item.ledger}|${item.tokenId}`,
-    () => false, new Set(), new Set());
+    new Set(), new Set());
   assert.match(catalogActionButton(shown[0], ""), /data-action="open-catalog-item"[^>]*>Open</);
 });
 

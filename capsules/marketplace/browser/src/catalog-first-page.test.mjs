@@ -300,6 +300,62 @@ test("the More actions trigger is found again by mint or by catalog key", () => 
   assert.match(pageFunction("closeDetail"), /cardMenuTrigger\(detailPreviousFocus\.dataset\.mint, detailPreviousFocus\.dataset\.catalogKey\)/);
 });
 
+test("a catalog card's menu reads what this person holds and what this card is doing now", async () => {
+  const { catalogSecondaryActions, cardMenuMarkup } = await import("./market-card.js");
+  const { effectiveCardAction } = await import("./card-overrides.js");
+  const overrides = createCardOverrides();
+  const copies = new Map();
+  const downloads = new Set();
+  const loading = new Set();
+  const catalogCardMenu = new Function("cardOverrides", "catalogSecondaryActions", "effectiveCardAction", "localCopyFor",
+    "pendingMarketDownloads", "catalogListingLoading", "catalogLedgerKey", "cardMenuMarkup", "escapeAttr",
+    `${pageFunction("catalogCardMenu")}\nreturn catalogCardMenu;`,
+  )(overrides, catalogSecondaryActions, effectiveCardAction, (item) => copies.get(catalogLedgerKey(item)), downloads, loading,
+    catalogLedgerKey, cardMenuMarkup, String);
+  const item = row();
+  const key = catalogLedgerKey(item);
+  const actions = (markup) => [...markup.matchAll(/role="menuitem" type="button"(?: data-action="([^"]+)")?/g)].map((m) => m[1] || "-");
+
+  loading.add(key);
+  assert.match(catalogCardMenu(item, ""), /data-action="buy-listing"[^>]*disabled aria-busy="true"/);
+  loading.clear();
+  assert.deepEqual(actions(catalogCardMenu(item, "")), ["buy-listing"]);
+
+  overrides.set(item, "already_owned");
+  assert.deepEqual(actions(catalogCardMenu(item, "")), ["open-catalog-item", "download-catalog-copy", "-"]);
+  copies.set(key, { mintId: MINT });
+  const held = catalogCardMenu(item, "");
+  assert.deepEqual(actions(held), ["open-catalog-item", "-", "-"]);
+  assert.match(held, /aria-disabled="true" title="Already in this Home">/);
+  assert.match(held, /aria-disabled="true" title="Listing is coming soon">/);
+
+  overrides.set(item, "unavailable");
+  assert.equal(catalogCardMenu(item, ""), "", "an unavailable card has no More actions button");
+});
+
+test("choosing Open, Download or Buy in a card menu closes it and returns focus to its button", () => {
+  const events = [];
+  const trigger = { focus: () => events.push("focus") };
+  const menu = { querySelector: (selector) => (selector === '[data-action="card-menu"]' ? trigger : null) };
+  const leaveCardMenu = new Function("closeCardMenus", `${pageFunction("leaveCardMenu")}\nreturn leaveCardMenu;`)(() => events.push("close"));
+  leaveCardMenu({ closest: (selector) => (selector === ".menu" ? menu : null) });
+  assert.deepEqual(events, ["close", "focus"]);
+  events.length = 0;
+  leaveCardMenu({ closest: () => null });
+  assert.deepEqual(events, [], "a card's own Open or Buy button is not in a menu");
+  for (const action of ["open-catalog-item", "buy-listing", "download-catalog-copy"]) {
+    assert.match(PAGE_JS, new RegExp(`action === "${action}"[^\\n]*\\) \\{\\n\\s+leaveCardMenu\\(target\\);`), action);
+  }
+});
+
+test("a free item has no Get: no card click asks a channel", () => {
+  for (const removed of ['"channel-access"', "/channel-access", "claimFreeCatalogItem", "loadShopAccess", "shopAccess",
+    "SHOP_ACCESS_STATES", "isFreeChannelListing", "item-details"]) {
+    assert.equal(PAGE_JS.includes(removed), false, `marketplace.js still names ${removed}`);
+  }
+  assert.doesNotMatch(pageFunction("catalogActionButton"), /free/);
+});
+
 // --- Step 9b: Shops ---------------------------------------------------------
 
 test("Subscribe opens the channel on ela.city through Home's link sheet", () => {

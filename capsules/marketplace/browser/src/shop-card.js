@@ -38,7 +38,8 @@ function shopPlans(value) {
     return [];
   }
   return value.slice(0, MAX_PLANS)
-    .filter((plan) => typeof plan?.planId === "string" && plan.planId
+    // The gateway sends a plan id as a number, the channel's u8 index.
+    .filter((plan) => Number.isSafeInteger(plan?.planId) && plan.planId >= 0 && plan.planId <= 255
       && UINT256_HEX.test(String(plan.price || ""))
       && ADDRESS_HEX.test(String(plan.payToken || "")))
     .map((plan) => {

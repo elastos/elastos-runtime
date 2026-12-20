@@ -188,45 +188,63 @@ test("what a click learned decides the card next", () => {
   assert.match(card("", { busy: true }), /data-action="buy-listing"[^>]*aria-busy="true"/);
 });
 
-test("a free channel item asks for channel access only when pressed", () => {
-  const markup = catalogCardControl({ ledger: LEDGER, tokenId: "0x2a" }, { action: "buy", free: true });
-  assert.match(markup, new RegExp(`data-action="channel-access" ${KEY}`));
-  assert.doesNotMatch(markup, /disabled|Checking…/);
-  assert.match(catalogCardControl({ ledger: LEDGER, tokenId: "0x2a" }, { action: "open", free: true }), /open-catalog-item/);
+test("a free item shows Buy or Open from its cardAction, like every card", () => {
+  const free = { ledger: LEDGER, tokenId: "0x2a", price: "0x0", quantity: "0x0" };
+  const buy = catalogCardControl(free, { action: "buy" });
+  assert.match(buy, new RegExp(`data-action="buy-listing" ${KEY}[^>]*>Buy<`));
+  assert.doesNotMatch(buy, /channel-access|>Get</);
+  assert.match(catalogCardControl(free, { action: "open" }), /data-action="open-catalog-item"[^>]*>Open</);
 });
 
-// --- Step 8: the More actions menu ----------------------------------------
+// --- Step 8: the More actions menu, by what this person holds -------------
 
-test("Download is offered for an item this person may open and this Home has no copy of", () => {
-  const downloads = (ctx) => catalogSecondaryActions(ctx).map((entry) => entry.action)
-    .filter((action) => action === "download-catalog-copy");
-  assert.deepEqual(downloads({ action: "open", hasLocalCopy: false }), ["download-catalog-copy"]);
-  assert.deepEqual(downloads({ action: "buy", override: "already_owned", hasLocalCopy: false }), ["download-catalog-copy"]);
-  assert.deepEqual(downloads({ action: "open", hasLocalCopy: true }), []);
-  assert.deepEqual(downloads({ action: "buy", hasLocalCopy: false }), []);
-  assert.deepEqual(downloads({ action: "open", override: "custody_elsewhere", hasLocalCopy: false }), []);
+const menuIds = (ctx) => catalogSecondaryActions(ctx).map((entry) => entry.action);
+
+test("an owned item's menu offers Open, Download and List, in that order", () => {
+  assert.deepEqual(menuIds({ action: "open", hasLocalCopy: false }), ["open-catalog-item", "download-catalog-copy", "list-catalog-item"]);
+  assert.deepEqual(menuIds({ action: "buy", override: "already_owned", hasLocalCopy: false }),
+    ["open-catalog-item", "download-catalog-copy", "list-catalog-item"]);
+  const [open, download, list] = catalogSecondaryActions({ action: "open", hasLocalCopy: false });
+  assert.deepEqual([open.label, download.label, list.label], ["Open", "Download", "List"]);
+  assert.equal(Boolean(open.disabled || download.disabled), false);
+  // Listing from a card is not built yet: List shows, and does nothing.
+  assert.equal(list.disabled, true);
+  assert.equal(list.title, "Listing is coming soon");
+});
+
+test("Download is busy while it runs, and disabled once this Home holds a copy", () => {
   const busy = catalogSecondaryActions({ action: "open", hasLocalCopy: false, downloading: true });
-  assert.equal(busy[0].busy, true);
+  assert.equal(busy.find((entry) => entry.action === "download-catalog-copy").busy, true);
+  const held = catalogSecondaryActions({ action: "open", hasLocalCopy: true })
+    .find((entry) => entry.action === "download-catalog-copy");
+  assert.equal(held.disabled, true);
+  assert.equal(held.title, "Already in this Home");
 });
 
-// Step 6 keeps item details on `/listing`: an item this person may open (or
-// that opens on ela.city) offers its properties through Details, whatever
-// this Home holds or can reach. An item on sale to them has the offer sheet
-// instead, so its menu offers nothing.
-test("Details is offered for an item this person may open, and never for one on sale to them", () => {
-  const ids = (ctx) => catalogSecondaryActions(ctx).map((entry) => entry.action);
-  assert.deepEqual(ids({ action: "open", hasLocalCopy: false }), ["download-catalog-copy", "item-details"]);
-  assert.deepEqual(ids({ action: "open", hasLocalCopy: true }), ["item-details"]);
-  assert.deepEqual(ids({ action: "buy", override: "already_owned", hasLocalCopy: true }), ["item-details"]);
-  assert.deepEqual(ids({ action: "open", override: "custody_elsewhere", hasLocalCopy: false }), ["item-details"]);
-  assert.deepEqual(ids({ action: "buy", override: "foreign", hasLocalCopy: false }), ["item-details"]);
-  assert.deepEqual(ids({ action: "buy", hasLocalCopy: false }), []);
-  assert.deepEqual(ids({ action: "buy", override: "no_access", hasLocalCopy: false }), []);
-  const details = catalogSecondaryActions({ action: "open", hasLocalCopy: true })[0];
-  assert.equal(details.label, "Details");
-  assert.equal(Boolean(details.busy), false);
-  const reading = catalogSecondaryActions({ action: "open", hasLocalCopy: true, detailsLoading: true })[0];
-  assert.equal(reading.busy, true);
+test("an item this person does not own offers Buy only, and never Details", () => {
+  assert.deepEqual(menuIds({ action: "buy", hasLocalCopy: false }), ["buy-listing"]);
+  assert.deepEqual(menuIds({ action: "open", override: "no_access", hasLocalCopy: false }), ["buy-listing"]);
+  assert.equal(catalogSecondaryActions({ action: "buy", hasLocalCopy: false })[0].label, "Buy");
+  assert.equal(catalogSecondaryActions({ action: "buy", hasLocalCopy: false, buying: true })[0].busy, true);
+  for (const ctx of [{ action: "open" }, { action: "open", hasLocalCopy: true }, { action: "buy" }]) {
+    assert.equal(menuIds(ctx).includes("item-details"), false);
+  }
+});
+
+test("a card a click found out of reach has no menu", () => {
+  for (const override of ["custody_elsewhere", "unavailable", "foreign", "no_wallet"]) {
+    assert.deepEqual(menuIds({ action: "open", override, hasLocalCopy: false }), [], override);
+    assert.deepEqual(menuIds({ action: "buy", override, hasLocalCopy: false }), [], override);
+  }
+});
+
+test("a disabled menu entry says why and carries no action", () => {
+  const markup = cardMenuMarkup([
+    { action: "list-catalog-item", label: "List", icon: "i-plus", attrs: KEY, disabled: true, title: "Listing is coming soon" },
+  ], { trigger: `data-catalog-key="${LEDGER}|0x2a"` });
+  assert.match(markup, /role="menuitem" type="button" aria-disabled="true" title="Listing is coming soon">/);
+  assert.doesNotMatch(markup, /data-action="list-catalog-item"/);
+  assert.doesNotMatch(markup, new RegExp(`menuitem[^>]*${KEY}`));
 });
 
 test("the menu is left out when a card has nothing to put in it", () => {
@@ -250,24 +268,31 @@ test("a channel keeps its state and plans, and never a creator address", () => {
   const shop = shopFromAnswer({
     address: CHANNEL, name: "Docs", itemsCount: 2, state: "subscribed", creator: SELLER,
     plans: [
-      { planId: "1", label: "Month", price: "0x4c4b40", payToken: USDC, duration: { value: 1, unit: "month" } },
-      { planId: "2", label: "bad", price: "5", payToken: USDC },
+      { planId: 1, label: "Month", price: "0x4c4b40", payToken: USDC, duration: { value: 1, unit: "month" } },
+      { planId: 0, label: "Free week", price: "0x0", payToken: USDC },
+      { planId: 2, label: "bad", price: "5", payToken: USDC },
+      { planId: "3", label: "string id", price: "0x1", payToken: USDC },
+      { planId: 256, label: "too big", price: "0x1", payToken: USDC },
+      { planId: -1, label: "negative", price: "0x1", payToken: USDC },
+      { planId: 1.5, label: "fraction", price: "0x1", payToken: USDC },
     ],
   });
   assert.equal(shop.state, "subscribed");
   assert.equal("creator" in shop, false);
+  // The gateway sends a plan id as a number (a u8).
   assert.deepEqual(shop.plans, [
-    { planId: "1", label: "Month", price: "0x4c4b40", payToken: USDC, duration: { value: 1, unit: "month" } },
+    { planId: 1, label: "Month", price: "0x4c4b40", payToken: USDC, duration: { value: 1, unit: "month" } },
+    { planId: 0, label: "Free week", price: "0x0", payToken: USDC },
   ]);
   assert.equal(shopFromAnswer({ address: CHANNEL, state: "admin" }).state, "none");
 });
 
 test("a channel card says Yours, Subscribed, or offers Subscribe at its cheapest plan", () => {
   const plans = [
-    { planId: "1", label: "Year", price: "0x2faf080", payToken: USDC },
-    { planId: "2", label: "Month", price: "0x4c4b40", payToken: USDC },
+    { planId: 1, label: "Year", price: "0x2faf080", payToken: USDC },
+    { planId: 2, label: "Month", price: "0x4c4b40", payToken: USDC },
   ];
-  assert.equal(cheapestPlan(plans).planId, "2");
+  assert.equal(cheapestPlan(plans).planId, 2);
   assert.equal(cheapestPlan([]), null);
   assert.match(shopActionMarkup({ address: CHANNEL, state: "owned", plans }, money), /store-row-state">Yours</);
   assert.match(shopActionMarkup({ address: CHANNEL, state: "subscribed", plans }, money), /store-row-state">Subscribed</);

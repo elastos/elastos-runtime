@@ -48,7 +48,6 @@ export function formatBadge(listing) {
  * - `action`: "buy" or "open" -- the catalog's `cardAction`, after any
  *   override (`effectiveCardAction`);
  * - `override`: what a click on this card learned (`card-overrides.js`);
- * - `free`: a free channel listing, which asks for channel access on click;
  * - `downloading`: a copy of it is being built now;
  * - `busy`: a Buy click is reading its listing;
  * - `size`: the button size class.
@@ -78,47 +77,61 @@ export function catalogCardControl(listing, ctx = {}) {
     return `<button class="btn btn-primary ${size}" type="button" data-action="open-catalog-item" ${item}${busy}>${ctx.downloading ? "Opening…" : "Open"}</button>`;
   }
   const busy = ctx.busy ? ' aria-busy="true" aria-disabled="true"' : "";
-  if (ctx.free) {
-    // Included with a channel subscription: the click asks the chain.
-    return `<button class="btn btn-primary ${size}" type="button" data-action="channel-access" ${item}${busy} title="Included with a channel subscription.">Get</button>`;
-  }
   return `<button class="btn btn-primary ${size}" type="button" data-action="buy-listing" ${item}${busy}>Buy</button>`;
 }
 
+// A card whose click found the item out of reach has its own main control
+// for that state (Connect, Unavailable, Opens on ela.city, Add a Wallet
+// account) and no "More actions".
+const OUT_OF_REACH_OVERRIDES = ["custody_elsewhere", "unavailable", "foreign", "no_wallet"];
+
 /**
  * The secondary actions of a catalog card, in menu order. Each entry is
- * `{action, label, icon, busy}`. Download saves a copy to this Home without
- * opening it: offered when this person may open the item and this Home has
- * no copy, and never while a click found the item out of reach. Details
- * shows the item's properties, read from its own listing: offered for an
- * item this person may open, or one that opens on ela.city, whatever this
- * Home holds. An item on sale to them has the offer sheet instead.
+ * `{action, label, icon, busy, disabled, title}`; a `disabled` entry is
+ * shown with its `title` and does nothing.
+ *
+ * The menu follows what this person holds. An item they own (the catalog
+ * says Open, or a click found it `already_owned`) offers Open, Download and
+ * List: Download is disabled once this Home holds a copy, and List stays
+ * disabled until listing from a card exists. An item they do not own offers
+ * Buy only.
  */
-export function catalogSecondaryActions({ action, override = "", hasLocalCopy, downloading = false, detailsLoading = false }) {
-  const actions = [];
-  const mayOpen = action === "open" || override === "already_owned";
-  if (mayOpen && !hasLocalCopy && !["custody_elsewhere", "unavailable", "foreign", "no_access"].includes(override)) {
-    actions.push({ action: "download-catalog-copy", label: "Download", icon: "i-download", busy: downloading });
+export function catalogSecondaryActions({ action, override = "", hasLocalCopy = false, downloading = false, buying = false }) {
+  if (OUT_OF_REACH_OVERRIDES.includes(override)) {
+    return [];
   }
-  if ((mayOpen || override === "foreign") && override !== "no_access") {
-    actions.push({ action: "item-details", label: "Details", icon: "i-eye", busy: detailsLoading });
+  const owned = override === "already_owned" || (action === "open" && override !== "no_access");
+  if (!owned) {
+    return [{ action: "buy-listing", label: "Buy", icon: "i-shop", busy: buying }];
   }
-  return actions;
+  return [
+    { action: "open-catalog-item", label: "Open", icon: "i-viewer", busy: downloading },
+    hasLocalCopy
+      ? { action: "download-catalog-copy", label: "Download", icon: "i-download", disabled: true, title: "Already in this Home" }
+      : { action: "download-catalog-copy", label: "Download", icon: "i-download", busy: downloading },
+    { action: "list-catalog-item", label: "List", icon: "i-plus", disabled: true, title: "Listing is coming soon" },
+  ];
 }
 
 /**
  * The "More actions" menu for a card, or "" when it has nothing to offer.
- * `actions` are `{action, label, icon, attrs, busy}`: `attrs` names the item
- * each entry acts on. `trigger` names the card on the menu button, so focus
- * can return to it after a repaint.
+ * `actions` are `{action, label, icon, attrs, busy, disabled, title}`:
+ * `attrs` names the item each entry acts on. A `disabled` entry stays in
+ * the menu's focus order (`aria-disabled`) with its `title`, and carries no
+ * action, so a click on it does nothing. `trigger` names the card on the
+ * menu button, so focus can return to it after a repaint.
  */
 export function cardMenuMarkup(actions, { trigger, size = "" }) {
   if (!actions.length) {
     return "";
   }
   const entries = actions.map((entry) => {
+    const icon = spriteIcon(entry.icon, "", "width:15px;height:15px");
+    if (entry.disabled) {
+      return `<li><button role="menuitem" type="button" aria-disabled="true" title="${escapeAttr(entry.title)}">${icon}${escapeHtml(entry.label)}</button></li>`;
+    }
     const busy = entry.busy ? " disabled aria-busy=\"true\"" : "";
-    return `<li><button role="menuitem" type="button" data-action="${escapeAttr(entry.action)}" ${entry.attrs || ""}${busy}>${spriteIcon(entry.icon, "", "width:15px;height:15px")}${escapeHtml(entry.label)}</button></li>`;
+    return `<li><button role="menuitem" type="button" data-action="${escapeAttr(entry.action)}" ${entry.attrs || ""}${busy}>${icon}${escapeHtml(entry.label)}</button></li>`;
   }).join("");
   return `
       <div class="menu">

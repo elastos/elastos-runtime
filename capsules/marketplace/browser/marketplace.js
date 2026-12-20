@@ -107,10 +107,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     shopsNeedsApproval: false,
     shopsUnavailable: false,
     shopsAwaitingApproval: false,
-    // What a click on a free Explore item learned about its channel, keyed
-    // by address: "administrator", "subscribed", "none", or "unknown" when
-    // the chain could not be read. Asked only on that click.
-    shopAccess: new Map(),
     // The group a person opened from a "See all" link, or "" for the shelf.
     exploreGroup: "",
     // What anyone has minted, as the index reports it, each with the
@@ -264,7 +260,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   const CAPSULE_ICON_ROUTE = /^\/apps\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+\.png$/;
   const MEDIA_TABS = ["explore", "shops", "mine"];
-  const SHOP_ACCESS_STATES = ["administrator", "subscribed", "none", "unknown"];
   // The shelf's sections, in the order a person sees them, each matched by the
   // MIME Runtime published. The kind comes from Runtime rather than from the
   // creator's chosen category: a category is a label on a document this app
@@ -847,56 +842,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  // One channel-access read, for a click on a free Explore item.
-  async function loadShopAccess(addresses, actionId = newActionId()) {
-    if (!addresses.length) {
-      return;
-    }
-    const answered = new Set();
-    try {
-      const response = await fetchWithTimeout("/api/apps/marketplace/channel-access", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-          "x-elastos-home-token": homeToken,
-          "x-elastos-action-id": actionId,
-        },
-        body: JSON.stringify({ channels: addresses }),
-      });
-      if (response.ok) {
-        const answer = await response.json().catch(() => ({}));
-        if (answer?.unavailable !== true) {
-          for (const entry of Array.isArray(answer.channels) ? answer.channels : []) {
-            const channel = String(entry && entry.channel || "");
-            const access = String(entry && entry.state || "");
-            if (channel && SHOP_ACCESS_STATES.includes(access)) {
-              state.shopAccess.set(channel, access);
-              const lower = channel.toLowerCase();
-              if (lower !== channel) {
-                state.shopAccess.set(lower, access);
-              }
-              answered.add(channel);
-              answered.add(lower);
-            }
-          }
-        }
-      }
-    } catch {
-      // A channel the read did not answer settles below to "unknown", which
-      // the click reports instead of guessing.
-    }
-    for (const address of addresses) {
-      const lower = String(address || "").toLowerCase();
-      if (!answered.has(address) && !answered.has(lower)) {
-        state.shopAccess.set(address, "unknown");
-        if (lower && lower !== address) {
-          state.shopAccess.set(lower, "unknown");
-        }
-      }
-    }
-  }
-
   function skeletonRows(count) {
     return `<div class="store-row-grid store-skeleton-grid">${Array.from({ length: count }, () => `
       <div class="store-row store-row-skeleton" aria-hidden="true">
@@ -1203,7 +1148,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     try {
       state.catalogLoaded = false;
       state.shopsLoaded = false;
-      state.shopAccess?.clear();
       // What clicks learned about reach and setup goes with the refresh, so
       // a card on Unavailable or Pool not connected is asked again on its
       // next click. A purchase stays Open until the index says the same.
@@ -2291,7 +2235,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       override,
       hasLocalCopy: Boolean(localCopyFor(listing)),
       downloading: pendingMarketDownloads.has(catalogLedgerKey(listing)),
-      detailsLoading: catalogListingLoading.has(catalogLedgerKey(listing)),
+      buying: catalogListingLoading.has(catalogLedgerKey(listing)),
     }).map((entry) => ({ ...entry, attrs: item }));
     return cardMenuMarkup(actions, { trigger: `data-catalog-key="${escapeAttr(catalogLedgerKey(listing))}"`, size });
   }
@@ -2530,7 +2474,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       size,
       override,
       action: effectiveCardAction(listing, override),
-      free: isFreeChannelListing(listing),
       downloading: pendingMarketDownloads.has(key),
       busy: catalogListingLoading.has(key),
     });
@@ -2539,15 +2482,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // Open or Buy for a catalog card, as it shows now.
   function catalogCardAction(listing) {
     return effectiveCardAction(listing, cardOverrides.get(listing));
-  }
-
-  // Free (no-sale) listings are minted with 0 copies and 0 price: they come
-  // with a channel subscription.
-  function isFreeChannelListing(listing) {
-    return listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
-      && uint256Decimal(listing.quantity) === "0"
-      && listing.price !== undefined && listing.price !== null && listing.price !== ""
-      && uint256Decimal(listing.price) === "0";
   }
 
   // A click learned something about this item: its card shows it from now
@@ -3731,34 +3665,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  // A free channel item on Explore: the click asks whether this person's
-  // channel subscription covers it, and then opens it the usual way.
-  async function claimFreeCatalogItem(ledger, tokenId) {
-    const key = catalogLedgerKey({ ledger, tokenId });
-    if (catalogListingLoading.has(key)) {
-      return;
-    }
-    const channel = String(ledger || "").toLowerCase();
-    const actionId = newActionId();
-    catalogListingLoading.add(key);
-    render();
-    let access = "unknown";
-    try {
-      await loadShopAccess([channel], actionId);
-      access = state.shopAccess.get(channel) || "unknown";
-    } finally {
-      catalogListingLoading.delete(key);
-    }
-    if (access === "subscribed" || access === "administrator") {
-      await openCatalogItem(ledger, tokenId, actionId);
-    } else if (access === "none") {
-      showToast("This item comes with a channel subscription. Subscribe to its channel in Shops.", false);
-    } else {
-      showToast("We couldn’t check your channel access. Try again.", true);
-    }
-    render();
-  }
-
   // Both Explore controls show when they are reading the listing. The flag is
   // set on whatever card controls are on screen now; `catalogActionButton`
   // reads `catalogListingLoading` so a repaint in between keeps it.
@@ -4540,28 +4446,23 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           }
         }
         if (action === "download-catalog-copy") {
-          closeCardMenus();
+          leaveCardMenu(target);
           downloadCatalogItem(target.dataset.ledger, target.dataset.token);
         }
         if (action === "open-media") {
           openMedia(target.dataset.mint);
         }
         if (action === "buy-listing" || action === "view-offers") {
+          leaveCardMenu(target);
           if (els.detailContent.contains(target)) closeDetail();
           buyCatalogItem(target.dataset.ledger, target.dataset.token);
         }
         if (action === "open-catalog-item") {
+          leaveCardMenu(target);
           openCatalogItem(target.dataset.ledger, target.dataset.token);
-        }
-        if (action === "channel-access") {
-          claimFreeCatalogItem(target.dataset.ledger, target.dataset.token);
         }
         if (action === "subscribe-channel") {
           openChannelOnElaCity(target.dataset.shop);
-        }
-        if (action === "item-details") {
-          closeCardMenus();
-          showCatalogDetails(target.dataset.ledger, target.dataset.token);
         }
         if (action === "buy-offer" && currentOfferListing) {
           const seller = target.dataset.seller;
@@ -4610,6 +4511,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const menu = trigger.parentElement.querySelector(".menu-list");
     menu.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
+  }
+
+  // An entry chosen in a card's menu closes it and returns focus to its
+  // button, so a sheet the entry opens hands focus back there on Close.
+  // A card's own main control is outside any menu and is left alone.
+  function leaveCardMenu(target) {
+    const trigger = target.closest?.(".menu")?.querySelector('[data-action="card-menu"]');
+    if (!trigger) {
+      return;
+    }
+    closeCardMenus();
+    trigger.focus({ preventScroll: true });
   }
 
   function closeCardMenus() {

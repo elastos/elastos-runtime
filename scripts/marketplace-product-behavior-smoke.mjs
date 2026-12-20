@@ -245,18 +245,19 @@ assert(
   // Home holds is "In your library"; a catalog item this person may open
   // without a copy here says "You have access" (#781: the card state comes
   // from the catalog, so "Purchased" from this Home's own records is gone).
-  // Every item this person may open offers Details -- its properties read
-  // from its own listing -- in the card's More actions menu.
+  // A catalog card's More actions menu follows what this person holds: an
+  // owned item offers Open, Download and List (List disabled until listing
+  // from a card exists); an item they do not own offers Buy only.
   js.includes("function ownedLabel(listing) {\n    if (listing.catalogOnly && !localCopyFor(listing)) {\n      return \"You have access\";\n    }\n    return \"In your library\";")
-    && cardJs.includes('actions.push({ action: "item-details", label: "Details", icon: "i-eye", busy: detailsLoading });')
-    && catalogFirstTests.includes("Details is offered for an item this person may open, and never for one on sale to them")
-    && js.includes('if (action === "item-details") {\n          closeCardMenus();\n          showCatalogDetails(target.dataset.ledger, target.dataset.token);')
-    && js.includes("async function showCatalogDetails(ledger, tokenId) {")
+    && cardJs.includes('{ action: "list-catalog-item", label: "List", icon: "i-plus", disabled: true, title: "Listing is coming soon" },')
+    && cardJs.includes('return [{ action: "buy-listing", label: "Buy", icon: "i-shop", busy: buying }];')
+    && catalogFirstTests.includes("an owned item's menu offers Open, Download and List, in that order")
+    && catalogFirstTests.includes("an item this person does not own offers Buy only, and never Details")
+    && !js.includes('action === "item-details"')
+    && !cardJs.includes('data-action="channel-access"')
     && js.includes("function itemPropertiesSection(listing) {")
-    && !js.includes("Owned — preparing")
-    && layoutSmoke.includes("Details on a foreign bought item shows its properties and where it opens, with no offers, no download and no full address")
-    && layoutSmoke.includes("A bought market item with no copy here yet says Purchased, keeps its seller, and offers Download copy and Details -- never Buy"),
-  "Marketplace must label a bought item by what this Home holds and offer its properties through Details.",
+    && !js.includes("Owned — preparing"),
+  "Marketplace must label a bought item by what this Home holds and offer Open, Download and List, or Buy, in a catalog card's menu.",
 );
 assert(
   // What the offer sheet says is decided by typed answers, never by guesses:
