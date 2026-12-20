@@ -531,7 +531,14 @@ enum Commands {
         /// `--host-trust wci-operated`.
         #[arg(long, hide = true, requires = "host_trust")]
         max_storage_bytes: Option<u64>,
+
+        /// Read the release from this folder (artifacts named by CID) instead of the network
+        #[arg(long, value_name = "DIR")]
+        from: Option<PathBuf>,
     },
+
+    /// Install ElastOS from a signed release folder on this computer
+    Install(setup::release_dir::InstallArgs),
 
     /// Manage trusted release sources
     #[command(subcommand)]
@@ -1660,6 +1667,7 @@ async fn run() -> anyhow::Result<()> {
             isolated,
             host_trust,
             max_storage_bytes,
+            from,
         } => {
             if browser {
                 setup::enable_browser_for_data_dir(&data_dir).await?;
@@ -1678,6 +1686,9 @@ async fn run() -> anyhow::Result<()> {
             if isolated {
                 setup::choose_isolated_collaboration_for_data_dir(&data_dir)?;
             }
+            if let Some(from) = from {
+                setup::release_dir::select(&from)?;
+            }
             setup::run_with_data_dir(
                 data_dir,
                 profile,
@@ -1688,6 +1699,10 @@ async fn run() -> anyhow::Result<()> {
                 media_tools_dir,
             )
             .await?;
+        }
+
+        Commands::Install(args) => {
+            setup::release_dir::run_install_command(&data_dir, args)?;
         }
 
         Commands::Source(cmd) => {
