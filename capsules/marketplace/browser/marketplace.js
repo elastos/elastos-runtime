@@ -2291,6 +2291,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       override,
       hasLocalCopy: Boolean(localCopyFor(listing)),
       downloading: pendingMarketDownloads.has(catalogLedgerKey(listing)),
+      detailsLoading: catalogListingLoading.has(catalogLedgerKey(listing)),
     }).map((entry) => ({ ...entry, attrs: item }));
     return cardMenuMarkup(actions, { trigger: `data-catalog-key="${escapeAttr(catalogLedgerKey(listing))}"`, size });
   }
@@ -3800,8 +3801,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (els.detailModal.classList.contains("active")) {
         return;
       }
-      const successor = [...document.querySelectorAll('[data-action="item-details"]')]
-        .find((node) => node.dataset.ledger === ledger && node.dataset.token === tokenId);
+      // Details lives in the card's More actions menu, which the repaint
+      // closed: focus returns to that menu's button.
+      const successor = cardMenuTrigger("", key);
       openOfferSheet(result.listing, { properties: true, returnFocus: successor || null });
     } catch (error) {
       if (!notePendingFinality(error)) {
@@ -4558,6 +4560,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           openChannelOnElaCity(target.dataset.shop);
         }
         if (action === "item-details") {
+          closeCardMenus();
           showCatalogDetails(target.dataset.ledger, target.dataset.token);
         }
         if (action === "buy-offer" && currentOfferListing) {

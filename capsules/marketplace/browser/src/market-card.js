@@ -89,13 +89,19 @@ export function catalogCardControl(listing, ctx = {}) {
  * The secondary actions of a catalog card, in menu order. Each entry is
  * `{action, label, icon, busy}`. Download saves a copy to this Home without
  * opening it: offered when this person may open the item and this Home has
- * no copy, and never while a click found the item out of reach.
+ * no copy, and never while a click found the item out of reach. Details
+ * shows the item's properties, read from its own listing: offered for an
+ * item this person may open, or one that opens on ela.city, whatever this
+ * Home holds. An item on sale to them has the offer sheet instead.
  */
-export function catalogSecondaryActions({ action, override = "", hasLocalCopy, downloading = false }) {
+export function catalogSecondaryActions({ action, override = "", hasLocalCopy, downloading = false, detailsLoading = false }) {
   const actions = [];
   const mayOpen = action === "open" || override === "already_owned";
   if (mayOpen && !hasLocalCopy && !["custody_elsewhere", "unavailable", "foreign", "no_access"].includes(override)) {
     actions.push({ action: "download-catalog-copy", label: "Download", icon: "i-download", busy: downloading });
+  }
+  if ((mayOpen || override === "foreign") && override !== "no_access") {
+    actions.push({ action: "item-details", label: "Details", icon: "i-eye", busy: detailsLoading });
   }
   return actions;
 }

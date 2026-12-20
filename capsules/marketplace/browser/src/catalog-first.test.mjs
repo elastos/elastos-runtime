@@ -198,14 +198,35 @@ test("a free channel item asks for channel access only when pressed", () => {
 // --- Step 8: the More actions menu ----------------------------------------
 
 test("Download is offered for an item this person may open and this Home has no copy of", () => {
-  const ids = (ctx) => catalogSecondaryActions(ctx).map((entry) => entry.action);
-  assert.deepEqual(ids({ action: "open", hasLocalCopy: false }), ["download-catalog-copy"]);
-  assert.deepEqual(ids({ action: "buy", override: "already_owned", hasLocalCopy: false }), ["download-catalog-copy"]);
-  assert.deepEqual(ids({ action: "open", hasLocalCopy: true }), []);
-  assert.deepEqual(ids({ action: "buy", hasLocalCopy: false }), []);
-  assert.deepEqual(ids({ action: "open", override: "custody_elsewhere", hasLocalCopy: false }), []);
+  const downloads = (ctx) => catalogSecondaryActions(ctx).map((entry) => entry.action)
+    .filter((action) => action === "download-catalog-copy");
+  assert.deepEqual(downloads({ action: "open", hasLocalCopy: false }), ["download-catalog-copy"]);
+  assert.deepEqual(downloads({ action: "buy", override: "already_owned", hasLocalCopy: false }), ["download-catalog-copy"]);
+  assert.deepEqual(downloads({ action: "open", hasLocalCopy: true }), []);
+  assert.deepEqual(downloads({ action: "buy", hasLocalCopy: false }), []);
+  assert.deepEqual(downloads({ action: "open", override: "custody_elsewhere", hasLocalCopy: false }), []);
   const busy = catalogSecondaryActions({ action: "open", hasLocalCopy: false, downloading: true });
   assert.equal(busy[0].busy, true);
+});
+
+// Step 6 keeps item details on `/listing`: an item this person may open (or
+// that opens on ela.city) offers its properties through Details, whatever
+// this Home holds or can reach. An item on sale to them has the offer sheet
+// instead, so its menu offers nothing.
+test("Details is offered for an item this person may open, and never for one on sale to them", () => {
+  const ids = (ctx) => catalogSecondaryActions(ctx).map((entry) => entry.action);
+  assert.deepEqual(ids({ action: "open", hasLocalCopy: false }), ["download-catalog-copy", "item-details"]);
+  assert.deepEqual(ids({ action: "open", hasLocalCopy: true }), ["item-details"]);
+  assert.deepEqual(ids({ action: "buy", override: "already_owned", hasLocalCopy: true }), ["item-details"]);
+  assert.deepEqual(ids({ action: "open", override: "custody_elsewhere", hasLocalCopy: false }), ["item-details"]);
+  assert.deepEqual(ids({ action: "buy", override: "foreign", hasLocalCopy: false }), ["item-details"]);
+  assert.deepEqual(ids({ action: "buy", hasLocalCopy: false }), []);
+  assert.deepEqual(ids({ action: "buy", override: "no_access", hasLocalCopy: false }), []);
+  const details = catalogSecondaryActions({ action: "open", hasLocalCopy: true })[0];
+  assert.equal(details.label, "Details");
+  assert.equal(Boolean(details.busy), false);
+  const reading = catalogSecondaryActions({ action: "open", hasLocalCopy: true, detailsLoading: true })[0];
+  assert.equal(reading.busy, true);
 });
 
 test("the menu is left out when a card has nothing to put in it", () => {
