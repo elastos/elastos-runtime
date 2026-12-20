@@ -3083,3 +3083,47 @@ async fn update_repair_details_go_only_to_home_log() {
     assert!(!output.contains("private-path-sentinel"));
     assert!(!output.contains("private-content-sentinel"));
 }
+
+#[tokio::test]
+async fn stable_home_channel_mismatch_reports_up_to_date_not_carrier_error() {
+    let (_dir, owner, _cache, source) = test_home("2.0.2", "stable").await;
+    let err = crate::update::verify_source_channel(&source, "canary").unwrap_err();
+    let outcome = super::checked_outcome(&source, Err(err));
+    assert!(matches!(
+        outcome,
+        CheckOutcome::ChannelMismatch { ref subscribed, ref offered }
+            if subscribed == "stable" && offered == "canary"
+    ));
+
+    let cache = std::sync::Arc::new(tokio::sync::Mutex::new(super::UpdateCheckCache::default()));
+    let context = HomeLaunchTokenContext {
+        principal_id: owner.principal_id.clone(),
+        session_id: owner.session_id.clone(),
+        proof_binding_id: Some(owner.proof_binding_id.clone()),
+        grant_id: owner.grant_id.clone(),
+    };
+    let work_source = source.clone();
+    let _ = system_runtime_update_summary_with_cache(
+        owner.data_dir(),
+        &context,
+        &cache,
+        move |_, _, _| async move {
+            let err = crate::update::verify_source_channel(&work_source, "canary").unwrap_err();
+            super::checked_outcome(&work_source, Err(err))
+        },
+    )
+    .await;
+    // Wait briefly for the worker task to complete cleanly.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let summary = system_runtime_update_summary_with_cache(
+        owner.data_dir(),
+        &context,
+        &cache,
+        |_, _, _| async { CheckOutcome::Unavailable },
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary["available"], false);
+    assert_eq!(summary["can_apply"], false);
+    assert_eq!(summary["message"], "You are up to date on Stable.");
+}

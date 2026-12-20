@@ -1948,9 +1948,23 @@ async fn handle_file_stream(
 
     match msg.op.as_str() {
         "release_head" => {
-            // Serve release announcement from release-head.json + publish state.
-            let head_path = publisher_release_head_path(data_dir);
-            let state_path = publisher_publish_state_path(data_dir);
+            // Serve per-channel announcement when requested and present; fall back to root head.
+            let channel_head = publisher_channel_file(data_dir, &msg.path)
+                .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("release-head.json")))
+                .filter(|p| p.is_file());
+            let (head_path, state_path) = match channel_head {
+                Some(ch_head) => (
+                    ch_head.clone(),
+                    ch_head
+                        .parent()
+                        .unwrap_or(data_dir)
+                        .join("publish-state.json"),
+                ),
+                None => (
+                    publisher_release_head_path(data_dir),
+                    publisher_publish_state_path(data_dir),
+                ),
+            };
             if head_path.is_file() {
                 let content = tokio::fs::read(&head_path).await?;
                 let head: serde_json::Value = serde_json::from_slice(&content)?;
@@ -1979,7 +1993,9 @@ async fn handle_file_stream(
                 .await?;
                 return Ok(());
             }
-            let file_path = if path == "release.json" || path == "release-head.json" {
+            let file_path = if let Some(ch_file) = publisher_channel_file(data_dir, path) {
+                ch_file
+            } else if path == "release.json" || path == "release-head.json" {
                 if path == "release.json" {
                     publisher_release_manifest_path(data_dir)
                 } else {
@@ -2188,6 +2204,20 @@ async fn handle_file_stream(
         }
     }
     Ok(())
+}
+
+fn publisher_channel_file(data_dir: &Path, path: &str) -> Option<PathBuf> {
+    let rest = path.strip_prefix("channels/")?;
+    let (channel, file) = rest.split_once('/')?;
+    if !matches!(channel, "stable" | "canary")
+        || !matches!(file, "release-head.json" | "release.json")
+    {
+        return None;
+    }
+    let root = publisher_release_head_path(data_dir)
+        .parent()?
+        .to_path_buf();
+    Some(root.join("channels").join(channel).join(file))
 }
 
 fn release_head_announcement(
@@ -9790,8 +9820,19 @@ impl CarrierClient {
     }
 
     pub async fn release_head(&self) -> Result<Option<serde_json::Value>> {
+        self.release_head_for_channel(None).await
+    }
+
+    pub async fn release_head_for_channel(
+        &self,
+        channel: Option<&str>,
+    ) -> Result<Option<serde_json::Value>> {
+        let path = channel
+            .filter(|ch| matches!(*ch, "stable" | "canary"))
+            .map(|ch| format!("channels/{ch}/release-head.json"))
+            .unwrap_or_default();
         let (mut send, recv) = self.conn.open_bi().await?;
-        let msg = serde_json::json!({"op":"release_head","path":""});
+        let msg = serde_json::json!({"op":"release_head","path":path});
         let mut bytes = serde_json::to_vec(&msg)?;
         bytes.push(b'\n');
         send.write_all(&bytes).await?;

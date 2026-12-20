@@ -1560,6 +1560,7 @@ main() {
 ISOLATED=false
 INSTALL_DIR="${HOME}/.local/bin"
 INSTALL_ONLY="${ELASTOS_INSTALL_ONLY:-false}"
+REQUESTED_CHANNEL="${ELASTOS_CHANNEL:-}"
 UNINSTALL=false
 REMOVE_DATA=false
 INSTALL_STARTED_AT=$SECONDS
@@ -1575,6 +1576,9 @@ while [[ $# -gt 0 ]]; do
         --publisher-gateway)
             [[ -z "${2:-}" ]] && die "Usage: --publisher-gateway https://<url>"
             PUBLISHER_GATEWAY="${2%/}"; shift 2 ;;
+        --channel)
+            [[ -z "${2:-}" ]] && die "Usage: --channel stable|canary"
+            REQUESTED_CHANNEL="$2"; shift 2 ;;
         --install-only) INSTALL_ONLY=true; shift ;;
         --isolated) ISOLATED=true; shift ;;
         --uninstall) UNINSTALL=true; shift ;;
@@ -1724,9 +1728,23 @@ info "Maintainer DID: ${MAINTAINER_DID}"
 INSTALL_SCRATCH=$(mktemp -d)
 trap 'rm -rf "$INSTALL_SCRATCH"' EXIT
 
+if [[ -n "$REQUESTED_CHANNEL" ]] && [[ "$REQUESTED_CHANNEL" != "stable" && "$REQUESTED_CHANNEL" != "canary" ]]; then
+    die "Unsupported --channel '${REQUESTED_CHANNEL}'. Use stable or canary."
+fi
+
 info "Fetching release head from ${PG}"
-fetch_url -fsSL --max-time 30 -o "${INSTALL_SCRATCH}/release-head.json" "${PG}/release-head.json" \
-    || die "Publisher gateway unreachable: ${PG}/release-head.json"
+CHANNEL_PREFIX=""
+if [[ -n "$REQUESTED_CHANNEL" ]]; then
+    if fetch_url -fsSL --max-time 30 -o "${INSTALL_SCRATCH}/release-head.json" "${PG}/channels/${REQUESTED_CHANNEL}/release-head.json" 2>/dev/null; then
+        CHANNEL_PREFIX="channels/${REQUESTED_CHANNEL}/"
+    else
+        fetch_url -fsSL --max-time 30 -o "${INSTALL_SCRATCH}/release-head.json" "${PG}/release-head.json" \
+            || die "Publisher gateway unreachable: ${PG}/release-head.json"
+    fi
+else
+    fetch_url -fsSL --max-time 30 -o "${INSTALL_SCRATCH}/release-head.json" "${PG}/release-head.json" \
+        || die "Publisher gateway unreachable: ${PG}/release-head.json"
+fi
 
 HEAD_SCHEMA=$(json_get "${INSTALL_SCRATCH}/release-head.json" 'd["payload"]["schema"]') \
     || die "Invalid release-head.json format"
@@ -1742,6 +1760,9 @@ RELEASE_CHANNEL=$(json_get "${INSTALL_SCRATCH}/release-head.json" 'd["payload"].
 if ! is_allowed_channel "$RELEASE_CHANNEL"; then
     die "Unsupported release channel '${RELEASE_CHANNEL}' in release-head.json. Allowed channels: ${ALLOWED_CHANNELS[*]}"
 fi
+if [[ -n "$REQUESTED_CHANNEL" && "$RELEASE_CHANNEL" != "$REQUESTED_CHANNEL" ]]; then
+    die "Publisher release-head channel is '${RELEASE_CHANNEL}', not requested channel '${REQUESTED_CHANNEL}'"
+fi
 ok "Release: ElastOS ${RELEASE_VERSION} (${RELEASE_CHANNEL}), signed by $(short_did "$MAINTAINER_DID")"
 if [[ "$PREVIOUS_VERSION" == "$RELEASE_VERSION" ]]; then
     info "Reinstalling the installed version"
@@ -1752,8 +1773,15 @@ fi
 # ── Fetch + verify release.json ──────────────────────────────────────
 
 info "Fetching release bootstrap metadata from publisher URL"
-fetch_url -fsSL --max-time 30 -o "${INSTALL_SCRATCH}/release.json" "${PG}/release.json" \
-    || die "Publisher gateway unreachable: ${PG}/release.json"
+if [[ -n "$CHANNEL_PREFIX" ]]; then
+    if ! fetch_url -fsSL --max-time 30 -o "${INSTALL_SCRATCH}/release.json" "${PG}/${CHANNEL_PREFIX}release.json" 2>/dev/null; then
+        fetch_url -fsSL --max-time 30 -o "${INSTALL_SCRATCH}/release.json" "${PG}/release.json" \
+            || die "Publisher gateway unreachable: ${PG}/release.json"
+    fi
+else
+    fetch_url -fsSL --max-time 30 -o "${INSTALL_SCRATCH}/release.json" "${PG}/release.json" \
+        || die "Publisher gateway unreachable: ${PG}/release.json"
+fi
 
 RELEASE_SCHEMA=$(json_get "${INSTALL_SCRATCH}/release.json" 'd["payload"]["schema"]') \
     || die "Invalid release.json format"

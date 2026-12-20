@@ -2,7 +2,10 @@
 //!
 //! CLI and operator entry points share signed head discovery and admission.
 
+mod channel;
 mod rescue;
+
+pub use channel::{find_channel_mismatch, verify_source_channel, ReleaseChannelMismatch};
 
 use anyhow::Context as _;
 use std::cmp::Ordering;
@@ -59,8 +62,9 @@ pub async fn discover_carrier_release_head(
     client: &crate::carrier::CarrierClient,
     source: &TrustedSource,
 ) -> anyhow::Result<DiscoveredHead> {
+    let subscribed = channel::subscribed_channel(source);
     let announcement = client
-        .release_head()
+        .release_head_for_channel(Some(subscribed))
         .await
         .context(UpdateSourceUnavailable)?
         .ok_or_else(|| anyhow::anyhow!("Trusted source returned no release head"))?;
@@ -70,10 +74,17 @@ pub async fn discover_carrier_release_head(
                 .fetch_content(&cid, None)
                 .await
                 .context(UpdateSourceUnavailable),
-            None => client
-                .fetch_file("release-head.json")
-                .await
-                .context(UpdateSourceUnavailable),
+            None => {
+                if let Some(ch_path) = channel::channel_head_path(source) {
+                    if let Ok(bytes) = client.fetch_file(&ch_path).await {
+                        return Ok(bytes);
+                    }
+                }
+                client
+                    .fetch_file("release-head.json")
+                    .await
+                    .context(UpdateSourceUnavailable)
+            }
         }
     })
     .await
@@ -198,23 +209,7 @@ pub fn compare_release_versions(installed: &str, offered: &str) -> anyhow::Resul
     Ok(offered.cmp_precedence(&installed))
 }
 
-/// A canary subscription also follows the same publisher's stable releases, so
-/// canary Homes reach each final release; every other subscription is exact.
-pub fn verify_source_channel(source: &TrustedSource, signed_channel: &str) -> anyhow::Result<()> {
-    let subscribed = if source.channel.trim().is_empty() {
-        "stable"
-    } else {
-        source.channel.trim()
-    };
-    anyhow::ensure!(
-        subscribed == signed_channel || (subscribed == "canary" && signed_channel == "stable"),
-        "Signed release channel '{signed_channel}' differs from trusted source '{name}' subscription '{subscribed}'. To follow '{signed_channel}' releases on this Home, run: elastos source switch-channel {quoted_name} {quoted_channel}, then try again.",
-        name = source.name,
-        quoted_name = crate::install_transaction::shell_quote(&source.name),
-        quoted_channel = crate::install_transaction::shell_quote(signed_channel)
-    );
-    Ok(())
-}
+/// Compare offered release version against installed version.
 
 /// Installed files keep their signed channel when the subscription changes.
 /// Callers separately verify their exact version, head CID and publisher pins.
