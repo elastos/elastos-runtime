@@ -332,7 +332,10 @@ assert(
     && marketListingTests.includes("any other download refusal says the copy could not be downloaded, never that items could not load")
     && (js.match(/showToast\(downloadRefusalCopy\(error\), true\);/g) || []).length === 2
     && !js.includes('publicError(error.message, "That copy could not be downloaded.")')
-    && layoutSmoke.includes("A bought market item with no copy here yet says Purchased, keeps its seller, and offers Download copy and Details -- never Buy"),
+    // #781: a card's state comes from the index; an item this person can
+    // open with no copy here says so, offers Open, and its menu downloads.
+    && layoutSmoke.includes("An item the index lets this person open, with no copy here, says You have access and offers Open -- never Buy, Purchased or Details")
+    && layoutSmoke.includes("An owned card's menu offers Open, Download and a disabled List"),
   "Marketplace must keep a recorded purchase resumable, give a pending adoption a Download copy that never pays, word a refused download by its code, and its browser smoke must drive all three.",
 );
 assert(
@@ -543,7 +546,7 @@ assert(
 
 // A download takes minutes. Its control says so -- disabled, "Downloading…",
 // with a status line -- for as long as it runs, across closing and reopening
-// the sheet, and it ends on "Saved to your Library" or the honest refusal.
+// the sheet, and it ends on "Saved to this Home." or the honest refusal.
 assert(
   marketListingJs.includes("export function downloadControl(downloading) {")
     && marketListingTests.includes("a download in flight is a disabled Downloading… control with a status line")
