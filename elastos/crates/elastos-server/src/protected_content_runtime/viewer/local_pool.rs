@@ -359,7 +359,7 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
             return Err(release_unavailable!()(error));
         }
     };
-    let mut operation_auth =
+    let operation_auth =
         match operation.verify(RuntimeIssuerPolicyV1::Expected(runtime_issuer), release_now) {
             Ok(auth) => auth,
             Err(error) => {
@@ -369,83 +369,96 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
                 )));
             }
         };
-    let release_start = std::time::Instant::now();
-    let outcome = match coordinator
-        .release(
-            &wallet_request,
-            &wallet_response,
-            operation.clone().into(),
-            release_now,
-        )
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let _ = cleanup(open_pending).await;
-            return Err(local_pool_release_unavailable_error(
-                &format!("local pool release failed: {error:?}"),
-                &diagnostics,
-            ));
-        }
-    };
-    let outcome = match outcome {
-        RuntimeReleaseCoordinatorOutcome::Nonterminal { operation_hash, .. } => {
-            let resume_now = crate::auth::now_ts().max(release_now);
-            let seconds_left = operation_auth.expires_at().saturating_sub(resume_now);
-            if seconds_left < RUNTIME_CUSTODY_RELEASE_RESUME_MIN_SECS
-                && !coordinator.custody_contribution_possibly_requested(operation_hash)
-            {
-                match build_op(resume_now) {
-                    Ok(fresh) => match fresh
+    let release_operation_for_task = operation.clone();
+    let release_fut = async {
+        let release_start = std::time::Instant::now();
+        let initial = match coordinator
+            .release(
+                &wallet_request,
+                &wallet_response,
+                release_operation_for_task.into(),
+                release_now,
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(local_pool_release_unavailable_error(
+                    &format!("local pool release failed: {error:?}"),
+                    &diagnostics,
+                ));
+            }
+        };
+        let mut active_auth = operation_auth;
+        let outcome = match initial {
+            RuntimeReleaseCoordinatorOutcome::Nonterminal { operation_hash, .. } => {
+                let resume_now = crate::auth::now_ts().max(release_now);
+                let seconds_left = active_auth.expires_at().saturating_sub(resume_now);
+                if seconds_left < RUNTIME_CUSTODY_RELEASE_RESUME_MIN_SECS
+                    && !coordinator.custody_contribution_possibly_requested(operation_hash)
+                {
+                    let fresh = build_op(resume_now).map_err(release_unavailable!())?;
+                    active_auth = fresh
                         .verify(RuntimeIssuerPolicyV1::Expected(runtime_issuer), resume_now)
-                    {
-                        Ok(auth) => {
-                            operation_auth = auth;
-                            match coordinator
-                                .release(
-                                    &wallet_request,
-                                    &wallet_response,
-                                    fresh.into(),
-                                    resume_now,
-                                )
-                                .await
-                            {
-                                Ok(resumed) => resumed,
-                                Err(error) => {
-                                    let _ = cleanup(open_pending).await;
-                                    return Err(local_pool_release_unavailable_error(
-                                        &format!("local pool release retry failed: {error:?}"),
-                                        &diagnostics,
-                                    ));
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            let _ = cleanup(open_pending).await;
-                            return Err(release_unavailable!()(format!(
+                        .map_err(|error| {
+                            release_unavailable!()(format!(
                                 "fresh local pool release verification failed: {error:?}"
-                            )));
-                        }
-                    },
-                    Err(error) => {
-                        let _ = cleanup(open_pending).await;
-                        return Err(release_unavailable!()(error));
-                    }
-                }
-            } else {
-                match coordinator.resume_exact(operation_hash, resume_now).await {
-                    Ok(resumed) => resumed,
-                    Err(error) => {
-                        let _ = cleanup(open_pending).await;
-                        return Err(local_pool_release_unavailable_error(
-                            &format!("local pool release resume failed: {error:?}"),
-                            &diagnostics,
-                        ));
-                    }
+                            ))
+                        })?;
+                    coordinator
+                        .release(&wallet_request, &wallet_response, fresh.into(), resume_now)
+                        .await
+                        .map_err(|error| {
+                            local_pool_release_unavailable_error(
+                                &format!("local pool release retry failed: {error:?}"),
+                                &diagnostics,
+                            )
+                        })?
+                } else {
+                    coordinator
+                        .resume_exact(operation_hash, resume_now)
+                        .await
+                        .map_err(|error| {
+                            local_pool_release_unavailable_error(
+                                &format!("local pool release resume failed: {error:?}"),
+                                &diagnostics,
+                            )
+                        })?
                 }
             }
+            terminal => terminal,
+        };
+        Ok((
+            outcome,
+            active_auth,
+            release_start.elapsed().as_millis() as u64,
+        ))
+    };
+    let staging_fut = async {
+        let staging_start = std::time::Instant::now();
+        let res = fetch_and_stage_open_content(
+            input.data_dir,
+            &input.registry,
+            input.principal_id,
+            input.mint_id,
+            &input.purchase.cid,
+            input.draft.content_identity(),
+        )
+        .await;
+        (res, staging_start.elapsed().as_millis() as u64)
+    };
+    let (release_res, (staging_res, media_staging_ms)) = tokio::join!(release_fut, staging_fut);
+    let (outcome, operation_auth, release_coordination_ms) = match release_res {
+        Ok(tuple) => tuple,
+        Err(error) => {
+            let _ = fs::remove_file(runtime_viewer_leaves_path(
+                input.data_dir,
+                input.principal_id,
+                input.mint_id,
+            ));
+            let _ = cleanup(open_pending).await;
+            return Err(error);
         }
-        terminal => terminal,
     };
     let contributions = match outcome {
         RuntimeReleaseCoordinatorOutcome::Terminal(
@@ -456,6 +469,11 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
         RuntimeReleaseCoordinatorOutcome::Terminal(
             RuntimeReleaseTerminalResult::RightsDenied { .. },
         ) => {
+            let _ = fs::remove_file(runtime_viewer_leaves_path(
+                input.data_dir,
+                input.principal_id,
+                input.mint_id,
+            ));
             let _ = cleanup(open_pending).await;
             let request_id = format!(
                 "open-local-pool-denied:{}",
@@ -477,6 +495,11 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
             return Err(rights_denied_error(verdict));
         }
         other => {
+            let _ = fs::remove_file(runtime_viewer_leaves_path(
+                input.data_dir,
+                input.principal_id,
+                input.mint_id,
+            ));
             let _ = cleanup(open_pending).await;
             return Err(local_pool_release_unavailable_error(
                 &format!("local pool release did not yield contributions: {other:?}"),
@@ -498,6 +521,11 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
     ) {
         Ok(receipt) => receipt,
         Err(_) => {
+            let _ = fs::remove_file(runtime_viewer_leaves_path(
+                input.data_dir,
+                input.principal_id,
+                input.mint_id,
+            ));
             let _ = cleanup(open_pending).await;
             return Err(release_unavailable_missing!()());
         }
@@ -506,21 +534,11 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
     tracing::info!(
         mint_id = %mint_hex,
         resumed = is_resumed,
-        release_coordination_ms = release_start.elapsed().as_millis() as u64,
+        release_coordination_ms,
         contributions_count = contributions.len(),
         "runtime custody open stage: release_coordination"
     );
-    let staging_start = std::time::Instant::now();
-    let open_content = match fetch_and_stage_open_content(
-        input.data_dir,
-        &input.registry,
-        input.principal_id,
-        input.mint_id,
-        &input.purchase.cid,
-        input.draft.content_identity(),
-    )
-    .await
-    {
+    let open_content = match staging_res {
         Ok(content) => content,
         Err(error) => {
             let _ = cleanup(open_pending).await;
@@ -530,7 +548,7 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
     tracing::info!(
         mint_id = %mint_hex,
         resumed = is_resumed,
-        media_staging_ms = staging_start.elapsed().as_millis() as u64,
+        media_staging_ms,
         "runtime custody open stage: media_staging"
     );
     // Reconstruct active release operation under its signed issuer/recipient
