@@ -186,6 +186,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // runs through another path and names no seller here. It lasts for this
   // page's life, and clears on any other answer for the item.
   const recordedOfferAttempts = new Map();
+  // The last account each chain's listing answer named (chainNamespace ->
+  // opaque access subject). A sheet opened from the catalog has no answer
+  // yet, so its purchase belongs to this account.
+  const knownAccessSubjects = new Map();
   // Which items a click is reading now, keyed by `catalogLedgerKey`, so a
   // second press on the same Explore card cannot start a second read.
   const catalogListingLoading = new Set();
@@ -2891,6 +2895,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (start.item && catalogLedgerKey(parsed.listing.item) !== catalogLedgerKey(start.item)) {
       throw Object.assign(new Error(marketListingErrorMessage("asset_mismatch")), { code: "asset_mismatch" });
     }
+    noteAccessSubject(parsed.listing);
     return { legacy: false, listing: parsed.listing };
   }
 
@@ -2953,10 +2958,20 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  // One purchase per buyer and asset. The account is Runtime's to know: a
-  // sheet opened from the catalog names none, and keys the same purchase.
+  function noteAccessSubject(listing) {
+    if (listing.accessSubject) knownAccessSubjects.set(listing.item.chainNamespace, listing.accessSubject);
+  }
+
+  // The account a purchase belongs to: the one the listing names, else the
+  // last one this chain answered with.
+  function purchaseSubject(listing) {
+    return listing.accessSubject || knownAccessSubjects.get(listing.item.chainNamespace) || "";
+  }
+
+  // One purchase per account and asset. A sheet opened from the catalog keys
+  // the same purchase as the listing read for that account.
   function offerPurchaseKey(listing) {
-    return JSON.stringify([marketItemKey(listing.item), listing.item.kid, listing.asset.uri]);
+    return JSON.stringify([marketItemKey(listing.item), listing.item.kid, listing.asset.uri, purchaseSubject(listing)]);
   }
 
   function openOfferSheet(listing, { properties = false, returnFocus = null } = {}) {
@@ -2969,11 +2984,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     // A new account or a different asset on this row stops the old poll.
     // Returning to the original listing offers an explicit status check.
+    const subject = purchaseSubject(listing);
     for (const [other, pending] of pendingOfferBuys) {
       const item = pending.body.item;
-      const otherAccount = Boolean(pending.subject && listing.accessSubject && pending.subject !== listing.accessSubject);
       if (!pending.paused && other !== key && item.chain_namespace === listing.item.chainNamespace
-          && (otherAccount || marketItemKey(item) === marketItemKey(listing.item))) {
+          && (pending.subject !== subject || marketItemKey(item) === marketItemKey(listing.item))) {
         pendingOfferBuys.set(other, { ...pending, paused: true });
       }
     }
@@ -3361,7 +3376,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     // A reopened sheet may have fresh terms. Keep the original request.
     const body = pending?.body || buyOfferRequestBody(listing, offer);
-    const purchase = { seller: offer.seller, offer, body, subject: listing.accessSubject };
+    const purchase = { seller: offer.seller, offer, body, subject: purchaseSubject(listing) };
     const actionId = newActionId();
     let active = { ...purchase, kind: "wait", stage: "", awaitsPerson: false, connectorId: "" };
     pendingOfferBuys.set(key, active);

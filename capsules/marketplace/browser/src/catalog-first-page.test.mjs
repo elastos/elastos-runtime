@@ -264,10 +264,33 @@ test("buyOffer leaves its outcome on the card and sends one action id per Confir
   assert.doesNotMatch(source, /checkBalance|buyerBalances/);
 });
 
-test("pending buys key the same way with or without an access subject", () => {
-  const offerPurchaseKey = new Function("marketItemKey", `${pageFunction("offerPurchaseKey")}\nreturn offerPurchaseKey;`)(marketItemKey);
-  const listing = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a", kid: null }, asset: { uri: `elastos://${CID}` } };
-  assert.equal(offerPurchaseKey(listing), offerPurchaseKey({ ...listing, accessSubject: "a".repeat(32) }));
+test("pending buys are one per account: a catalog sheet keys the last account its chain answered", () => {
+  const knownAccessSubjects = new Map();
+  const { noteAccessSubject, offerPurchaseKey, purchaseSubject } = new Function("marketItemKey", "knownAccessSubjects",
+    `${pageFunction("noteAccessSubject")}\n${pageFunction("purchaseSubject")}\n${pageFunction("offerPurchaseKey")}\n`
+    + "return { noteAccessSubject, offerPurchaseKey, purchaseSubject };")(marketItemKey, knownAccessSubjects);
+  const fromCatalog = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a", kid: null }, asset: { uri: `elastos://${CID}` } };
+  const a = { ...fromCatalog, accessSubject: "ab".repeat(16) };
+  const b = { ...fromCatalog, accessSubject: "bc".repeat(16) };
+  assert.notEqual(offerPurchaseKey(a), offerPurchaseKey(b), "two accounts on one asset are two purchases");
+  assert.equal(purchaseSubject(fromCatalog), "", "no account is known before any listing answer");
+
+  noteAccessSubject(a);
+  assert.equal(offerPurchaseKey(fromCatalog), offerPurchaseKey(a), "a catalog sheet keys the account its chain last answered");
+  noteAccessSubject(b);
+  assert.equal(offerPurchaseKey(fromCatalog), offerPurchaseKey(b), "a new account takes over the catalog sheet");
+  assert.notEqual(offerPurchaseKey(fromCatalog), offerPurchaseKey(a));
+
+  const otherChain = { ...fromCatalog, item: { ...fromCatalog.item, chainNamespace: "eip155:1" } };
+  assert.equal(purchaseSubject(otherChain), "", "an account is known per chain");
+  noteAccessSubject({ ...b, accessSubject: null });
+  assert.equal(purchaseSubject(fromCatalog), b.accessSubject, "an answer without an account keeps the known one");
+});
+
+test("the account a purchase belongs to is learned from listing answers and used by every buy", () => {
+  assert.match(pageFunction("readMarketListing"), /noteAccessSubject\(parsed\.listing\)/);
+  assert.match(pageFunction("buyOffer"), /subject: purchaseSubject\(listing\)/);
+  assert.match(pageFunction("openOfferSheet"), /pending\.subject !== subject/);
 });
 
 test("every listing read carries an action id", async () => {
