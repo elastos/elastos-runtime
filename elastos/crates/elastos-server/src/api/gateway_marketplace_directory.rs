@@ -31,6 +31,14 @@ struct MarketChannelsCache {
     channels: Vec<MarketChannelEntry>,
 }
 
+/// Empties the shared Shops cache, so a test starts from a known state.
+#[cfg(test)]
+pub(in crate::api::gateway) async fn reset_market_channels_cache() {
+    if let Some(cache) = MARKET_CHANNELS_CACHE.get() {
+        *cache.lock().await = None;
+    }
+}
+
 /// The Marketplace's view of the shared read-only public directory grant.
 pub(in crate::api::gateway) const MARKET_DIRECTORY: OnchainDirectory = OnchainDirectory {
     capsule_id: MARKETPLACE_CAPSULE_ID,
@@ -67,6 +75,23 @@ pub(in crate::api::gateway) async fn marketplace_channels(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    use tracing::Instrument as _;
+    let mut trace = crate::action_trace::ActionTrace::new(
+        headers
+            .get("x-elastos-action-id")
+            .and_then(|value| value.to_str().ok()),
+        "marketplace_channels",
+        "",
+        "",
+    );
+    let mut response = marketplace_channels_inner(state, headers)
+        .instrument(trace.span())
+        .await;
+    trace.complete(&mut response);
+    response
+}
+
+async fn marketplace_channels_inner(state: GatewayState, headers: HeaderMap) -> Response {
     if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
         return super::gateway_custody::custody_refusal_response("protected_content_off", None);
     }
@@ -125,6 +150,24 @@ pub(in crate::api::gateway) async fn market_channels_response(
     viewer: Option<&DirectorySigner>,
     pay_tokens: &[(String, u8)],
 ) -> anyhow::Result<MarketChannelsResponse> {
+    market_channels_response_at(
+        data_dir,
+        context,
+        viewer,
+        pay_tokens,
+        &MARKET_DIRECTORY.endpoint(),
+    )
+    .await
+}
+
+/// `market_channels_response` against `endpoint`.
+pub(in crate::api::gateway) async fn market_channels_response_at(
+    data_dir: &FsPath,
+    context: Option<&HomeLaunchTokenContext>,
+    viewer: Option<&DirectorySigner>,
+    pay_tokens: &[(String, u8)],
+    endpoint: &str,
+) -> anyhow::Result<MarketChannelsResponse> {
     let now = now_ts();
     let cache = MARKET_CHANNELS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
     // The cache is shared by every viewer, so a signed answer, which says
@@ -156,7 +199,7 @@ pub(in crate::api::gateway) async fn market_channels_response(
             "Marketplace requested approved external HTTP channel-directory fetch",
         );
     }
-    match fetch_market_channels(data_dir, viewer, pay_tokens, now).await {
+    match fetch_market_channels(data_dir, endpoint, viewer, pay_tokens, now).await {
         Ok(channels) => {
             if let Some(context) = context {
                 let _ = MARKET_DIRECTORY.append_fetch_audit(
@@ -901,7 +944,9 @@ fn market_catalog_offer(listing: &serde_json::Value) -> Option<MarketCatalogOffe
         seller: evm_address(listing.get("seller"))?,
         price: decimal_to_hex_quantity(&whole_digits(listing.get("price")?)?)?,
         pay_token: evm_address(listing.get("payToken"))?,
-        quantity: decimal_to_hex_quantity(&listing.get("quantity").and_then(whole_number)?.to_string())?,
+        quantity: decimal_to_hex_quantity(
+            &listing.get("quantity").and_then(whole_number)?.to_string(),
+        )?,
     })
 }
 
@@ -930,7 +975,10 @@ pub(in crate::api::gateway) fn decimal_to_hex_quantity(decimal: &str) -> Option<
     }
     let hex = hex::encode(&bytes);
     let trimmed = hex.trim_start_matches('0');
-    Some(format!("0x{}", if trimmed.is_empty() { "0" } else { trimmed }))
+    Some(format!(
+        "0x{}",
+        if trimmed.is_empty() { "0" } else { trimmed }
+    ))
 }
 
 /// A token amount the index states in token units, as the base units every
@@ -1204,6 +1252,7 @@ pub(in crate::api::gateway) struct MarketCatalogOffer {
 /// same call answers both.
 pub(in crate::api::gateway) async fn fetch_market_channels(
     data_dir: &FsPath,
+    endpoint: &str,
     viewer: Option<&DirectorySigner>,
     pay_tokens: &[(String, u8)],
     now: u64,
@@ -1211,7 +1260,7 @@ pub(in crate::api::gateway) async fn fetch_market_channels(
     MARKET_DIRECTORY.validate_source(data_dir)?;
     let payload = MARKET_DIRECTORY
         .post_graphql_signed_at(
-            &MARKET_DIRECTORY.endpoint(),
+            endpoint,
             MARKET_CHANNELS_QUERY,
             serde_json::json!({
                 "query": {},
@@ -1364,7 +1413,11 @@ impl ChannelState {
         let Some(viewer) = viewer else {
             return Self::None;
         };
-        let creator = evm_address(entry.get("creator").and_then(|creator| creator.get("address")));
+        let creator = evm_address(
+            entry
+                .get("creator")
+                .and_then(|creator| creator.get("address")),
+        );
         if creator.as_deref() == Some(viewer.address()) {
             return Self::Owned;
         }

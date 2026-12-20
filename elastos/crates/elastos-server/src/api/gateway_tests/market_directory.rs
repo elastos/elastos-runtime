@@ -399,9 +399,11 @@ fn test_market_directory_errors_are_not_an_empty_market() {
             { "name": "No address at all" }
         ] } }
     });
-    assert!(market_channels_from_directory_payload(&malformed, None, &[], 0)
-        .unwrap()
-        .is_empty());
+    assert!(
+        market_channels_from_directory_payload(&malformed, None, &[], 0)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A directory is free to answer with a megabyte of prose. The half that
@@ -747,8 +749,11 @@ fn test_market_catalog_refuses_a_price_it_cannot_scale() {
 
     // More precision than the token has is refused rather than rounded:
     // rounding a price is changing it.
-    let too_precise =
-        market_catalog_from_payload(&row(json!(0.123_456_789), usdc_address), &usdc_source(&usdc)).unwrap();
+    let too_precise = market_catalog_from_payload(
+        &row(json!(0.123_456_789), usdc_address),
+        &usdc_source(&usdc),
+    )
+    .unwrap();
     assert_eq!(too_precise[0].price, "");
 
     // Whole numbers, strings and zero all convert exactly.
@@ -758,7 +763,9 @@ fn test_market_catalog_refuses_a_price_it_cannot_scale() {
         (json!(0.000001), "1"),
         (json!(0), "0"),
     ] {
-        let items = market_catalog_from_payload(&row(given.clone(), usdc_address), &usdc_source(&usdc)).unwrap();
+        let items =
+            market_catalog_from_payload(&row(given.clone(), usdc_address), &usdc_source(&usdc))
+                .unwrap();
         assert_eq!(items[0].price, expected, "price {given}");
     }
 }
@@ -974,7 +981,8 @@ fn test_market_catalog_reads_each_price_in_its_own_scale() {
     assert_eq!(items[0].quantity, 10);
 
     // With no listing, the headline price is in token units and is scaled.
-    let items = market_catalog_from_payload(&row(json!([]), json!(0.2)), &usdc_source(&usdc)).unwrap();
+    let items =
+        market_catalog_from_payload(&row(json!([]), json!(0.2)), &usdc_source(&usdc)).unwrap();
     assert_eq!(items[0].price, "200000");
 
     // A listing price with a fraction is not base units, whatever it claims.
@@ -986,7 +994,9 @@ fn test_market_catalog_reads_each_price_in_its_own_scale() {
 
     // And when neither can be read, the card shows no price rather than a
     // number arrived at by guessing.
-    let items = market_catalog_from_payload(&row(json!([]), json!("not a price")), &usdc_source(&usdc)).unwrap();
+    let items =
+        market_catalog_from_payload(&row(json!([]), json!("not a price")), &usdc_source(&usdc))
+            .unwrap();
     assert_eq!(items[0].price, "");
 }
 
@@ -1080,9 +1090,15 @@ async fn test_directory_retries_once_after_a_transport_error() {
     ])
     .await;
     let dir = approved_market_directory();
-    let items = fetch_market_catalog_at(dir.path(), &MarketCatalogSource::default(), &endpoint, short_directory_timeouts(), None)
-        .await
-        .expect("the retry answers");
+    let items = fetch_market_catalog_at(
+        dir.path(),
+        &MarketCatalogSource::default(),
+        &endpoint,
+        short_directory_timeouts(),
+        None,
+    )
+    .await
+    .expect("the retry answers");
     assert!(items.is_empty());
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
@@ -1095,15 +1111,22 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
     let (endpoint, accepted) =
         spawn_directory_server(vec![DirectoryReply::Stall, DirectoryReply::Stall]).await;
     let dir = approved_market_directory();
-    let error = fetch_market_catalog_at(dir.path(), &MarketCatalogSource::default(), &endpoint, short_directory_timeouts(), None)
-        .await
-        .expect_err("two transport errors");
+    let error = fetch_market_catalog_at(
+        dir.path(),
+        &MarketCatalogSource::default(),
+        &endpoint,
+        short_directory_timeouts(),
+        None,
+    )
+    .await
+    .expect_err("two transport errors");
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
     let note = error.to_string();
     let answer = market_catalog_unavailable_answer(
         7,
         MARKET_DIRECTORY.note_should_request_approval(&note),
         &note,
+        false,
     );
     assert_eq!(
         answer,
@@ -1111,6 +1134,7 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
             "asOf": 7,
             "unavailable": true,
             "needsApproval": false,
+            "hasWalletAccount": false,
             "items": [],
             "note": note,
             "finalityLagSecs": 0,
@@ -1120,11 +1144,15 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let refused = format!("http://{}/graphql", closed.local_addr().unwrap());
     drop(closed);
-    assert!(
-        fetch_market_catalog_at(dir.path(), &MarketCatalogSource::default(), &refused, short_directory_timeouts(), None)
-            .await
-            .is_err()
-    );
+    assert!(fetch_market_catalog_at(
+        dir.path(),
+        &MarketCatalogSource::default(),
+        &refused,
+        short_directory_timeouts(),
+        None
+    )
+    .await
+    .is_err());
 }
 
 /// R49: an HTTP answer is an answer. A 4xx or 5xx is reported as it came,
@@ -1138,9 +1166,15 @@ async fn test_directory_does_not_retry_an_http_error_status() {
         ])
         .await;
         let dir = approved_market_directory();
-        let error = fetch_market_catalog_at(dir.path(), &MarketCatalogSource::default(), &endpoint, short_directory_timeouts(), None)
-            .await
-            .expect_err("an error status is not retried into a success");
+        let error = fetch_market_catalog_at(
+            dir.path(),
+            &MarketCatalogSource::default(),
+            &endpoint,
+            short_directory_timeouts(),
+            None,
+        )
+        .await
+        .expect_err("an error status is not retried into a success");
         assert!(error.to_string().contains(&status.to_string()), "{error}");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1202,17 +1236,18 @@ fn a_balance_below_the_price_is_told_apart_from_one_that_covers_it() {
 #[test]
 fn test_catalog_answer_carries_runtime_finality_lag() {
     assert_eq!(
-        market_catalog_items_answer(9, &[]),
+        market_catalog_items_answer(9, &[], true),
         json!({
             "asOf": 9,
             "unavailable": false,
             "needsApproval": false,
+            "hasWalletAccount": true,
             "items": [],
             "finalityLagSecs": 0,
         })
     );
     assert_eq!(
-        market_catalog_unavailable_answer(9, true, "x")["finalityLagSecs"],
+        market_catalog_unavailable_answer(9, true, "x", false)["finalityLagSecs"],
         json!(0)
     );
 }

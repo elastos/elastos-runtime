@@ -55,8 +55,8 @@ fn catalog_card_action_is_open_only_when_the_index_grants_access() {
             CardAction::Open,
         ),
     ] {
-        let items = market_catalog_from_payload(&row_with_access(access.clone()), &base_source())
-            .unwrap();
+        let items =
+            market_catalog_from_payload(&row_with_access(access.clone()), &base_source()).unwrap();
         assert_eq!(items[0].card_action, expected, "access {access}");
     }
 }
@@ -76,8 +76,7 @@ fn catalog_query_asks_the_item_s_own_access() {
 /// folder it checks, and every offer in the units it compares.
 #[test]
 fn catalog_item_carries_the_buy_claim_the_asset_uri_and_every_offer() {
-    let items =
-        market_catalog_from_payload(&row_with_access(json!([])), &base_source()).unwrap();
+    let items = market_catalog_from_payload(&row_with_access(json!([])), &base_source()).unwrap();
     let item = serde_json::to_value(&items[0]).unwrap();
     assert_eq!(
         item["item"],
@@ -301,7 +300,11 @@ async fn signed_catalog_read_refuses_a_redirect() {
 #[tokio::test]
 async fn catalog_without_a_wallet_account_still_answers() {
     let data = tempfile::tempdir().unwrap();
-    std::fs::write(data.path().join("config.toml"), "protected_content = true\n").unwrap();
+    std::fs::write(
+        data.path().join("config.toml"),
+        "protected_content = true\n",
+    )
+    .unwrap();
     let app = gateway_router(test_state(data.path()));
     let token = issue_home_launch_token(data.path(), MARKETPLACE_CAPSULE_ID).unwrap();
     let request = test_browser_request("localhost:61180", "null")
