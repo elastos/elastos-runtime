@@ -897,6 +897,20 @@ fn library_download_response(
         ))
         .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"download\"")),
     );
+    if inline_disposition {
+        // Sandboxed Library frames run under `Cross-Origin-Embedder-Policy: require-corp`
+        // in an opaque `"null"` origin, so inline `<video>`/`<audio>` preview streams need
+        // `Cross-Origin-Resource-Policy: cross-origin` to be embedded. Access remains gated
+        // by the Library launch token or URI-bound preview ticket verified above.
+        headers.insert(
+            axum::http::HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("cross-origin"),
+        );
+        headers.insert(
+            axum::http::HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        );
+    }
     let served_bytes = byte_range
         .map(|(start, end)| end - start + 1)
         .unwrap_or(total_bytes);

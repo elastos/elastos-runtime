@@ -1366,6 +1366,20 @@ async fn test_library_preview_stream_ticket_and_real_ffmpeg_mp4_over_100mib_rang
     assert_eq!(
         init_res
             .headers()
+            .get("cross-origin-resource-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("cross-origin")
+    );
+    assert_eq!(
+        init_res
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        init_res
+            .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok()),
         Some("video/mp4")
