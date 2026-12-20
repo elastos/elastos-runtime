@@ -738,8 +738,10 @@ pub(crate) fn retire_runtime_market_purchase(
 }
 
 /// Every completed market purchase this principal holds. Unreadable records
-/// are skipped: this answers a display question (the catalog's access state),
-/// and a record that cannot be read is not one this Home can stand behind.
+/// are skipped: a record that cannot be read is not one this Home can stand
+/// behind. Test-only since the catalog takes its card state from the index
+/// (#781); kept for the by-key lookup below until the owner decides.
+#[cfg(test)]
 pub(crate) fn completed_runtime_market_purchases(
     data_dir: &Path,
     principal_id: &str,
