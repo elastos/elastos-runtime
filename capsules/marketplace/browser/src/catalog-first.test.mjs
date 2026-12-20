@@ -1,0 +1,268 @@
+// Catalog-first Explore (#781): a card's state comes only from the catalog's
+// `cardAction` and this page's own click results. Nothing here reads the
+// chain for a card; every check runs after a click, in Buy or Open.
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  CARD_OVERRIDES,
+  cardIdentityKey,
+  createCardOverrides,
+  effectiveCardAction,
+  overrideFromBuyOutcome,
+  overrideFromOpenRefusal,
+} from "./card-overrides.js";
+import {
+  catalogItemFromAnswer,
+  catalogNeedsListingRead,
+  offerListingFromCatalogRow,
+} from "./catalog-item.js";
+import { catalogCardControl, catalogSecondaryActions, cardMenuMarkup } from "./market-card.js";
+import { NO_REACHABLE_HOLDER_COPY, downloadRefusalCopy, marketItemClaim, parseBuyOfferAnswer } from "./market-listing.js";
+import { cheapestPlan, elaCityChannelUrl, shopActionMarkup, shopFromAnswer } from "./shop-card.js";
+
+const LEDGER = `0x${"ab".repeat(20)}`;
+const SELLER = `0x${"cd".repeat(20)}`;
+const USDC = `0x${"ef".repeat(20)}`;
+const CID = "bafybeigvnnulsmbnexrvyspkzpem6qjcgsbu4zjkefisghju6vuo7c7rs4";
+const CHAIN = "eip155:8453";
+
+function answerRow(overrides = {}) {
+  return {
+    ledger: LEDGER,
+    tokenId: "0x2a",
+    operative: `0x${"12".repeat(20)}`,
+    sellerAddress: SELLER,
+    metadataCid: CID,
+    displayName: "Field notes",
+    contentCategory: "video",
+    price: "1000000",
+    payToken: USDC,
+    quantity: 3,
+    opType: "sale",
+    views: 7,
+    publishedAt: 1800000000,
+    item: { chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: "0x2a", kid: `0x${"9".repeat(32)}` },
+    assetUri: `elastos://${CID}`,
+    offers: [{ seller: SELLER, price: "0xf4240", payToken: USDC, quantity: "0x3" }],
+    cardAction: "buy",
+    ...overrides,
+  };
+}
+
+// --- Step 2: the local card-override map ----------------------------------
+
+test("card identity is (chain, ledger, token), the same for a catalog row and a listing item", () => {
+  const row = catalogItemFromAnswer(answerRow());
+  assert.equal(cardIdentityKey(row), `${CHAIN}|${LEDGER}|0x2a`);
+  assert.equal(
+    cardIdentityKey({ chainNamespace: CHAIN, ledger: LEDGER.toUpperCase().replace("0X", "0x"), tokenId: "0x02A" }),
+    cardIdentityKey(row),
+  );
+  assert.equal(cardIdentityKey({ chain_namespace: CHAIN, ledger: LEDGER, token_id: "0x2a" }), cardIdentityKey(row));
+});
+
+test("an override replaces the catalog's answer for one card, and only its own values are kept", () => {
+  const overrides = createCardOverrides();
+  const row = catalogItemFromAnswer(answerRow());
+  assert.equal(effectiveCardAction(row, overrides.get(row)), "buy");
+  overrides.set(row, "already_owned");
+  assert.equal(effectiveCardAction(row, overrides.get(row)), "open");
+  const open = catalogItemFromAnswer(answerRow({ cardAction: "open" }));
+  overrides.set(open, "no_access");
+  assert.equal(effectiveCardAction(open, overrides.get(open)), "buy");
+  assert.throws(() => overrides.set(row, "checking"));
+  assert.deepEqual(
+    [...CARD_OVERRIDES].sort(),
+    ["already_owned", "custody_elsewhere", "foreign", "no_access", "no_wallet", "unavailable"],
+  );
+});
+
+test("Refresh forgets what a click learned about reach, but a purchase stays Open", () => {
+  const overrides = createCardOverrides();
+  const bought = { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x1" };
+  const elsewhere = { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2" };
+  overrides.set(bought, "already_owned");
+  overrides.set(elsewhere, "custody_elsewhere");
+  overrides.clearTransient();
+  assert.equal(overrides.get(bought), "already_owned");
+  assert.equal(overrides.get(elsewhere), "");
+});
+
+test("Buy and Open answers name the override the card shows next", () => {
+  assert.equal(overrideFromBuyOutcome("already_owned"), "already_owned");
+  assert.equal(overrideFromBuyOutcome("complete"), "already_owned");
+  assert.equal(overrideFromBuyOutcome("custody_elsewhere"), "custody_elsewhere");
+  assert.equal(overrideFromBuyOutcome("wallet_default"), "no_wallet");
+  assert.equal(overrideFromBuyOutcome("insufficient_balance"), "");
+  assert.equal(overrideFromOpenRefusal("no_access"), "no_access");
+  assert.equal(overrideFromOpenRefusal("custody_elsewhere"), "custody_elsewhere");
+  assert.equal(overrideFromOpenRefusal("no_holder"), "unavailable");
+  assert.equal(overrideFromOpenRefusal("foreign"), "foreign");
+  assert.equal(overrideFromOpenRefusal("access_confirming"), "");
+});
+
+// --- Step 2: the catalog row ---------------------------------------------
+
+test("a catalog row keeps the gateway's claim, offers and cardAction, and no mint or access state", () => {
+  const row = catalogItemFromAnswer(answerRow({ mintId: "f".repeat(64), accessState: "purchased" }));
+  assert.equal(row.mintId, "");
+  assert.equal("accessState" in row, false);
+  assert.equal(row.catalogOnly, true);
+  assert.equal(row.cardAction, "buy");
+  assert.equal(row.chainNamespace, CHAIN);
+  assert.equal(row.price, "0xf4240");
+  assert.equal(row.quantity, "0x3");
+  assert.equal(row.assetUri, `elastos://${CID}`);
+  assert.deepEqual(row.offers, [{ seller: SELLER, price: "0xf4240", payToken: USDC, quantity: "0x3" }]);
+  assert.deepEqual(marketItemClaim(row.item), {
+    chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: "0x2a", kid: `0x${"9".repeat(32)}`,
+  });
+  assert.equal(catalogItemFromAnswer(answerRow({ cardAction: "open" })).cardAction, "open");
+  assert.equal(catalogItemFromAnswer(answerRow({ cardAction: "maybe" })).cardAction, "buy");
+  assert.equal(catalogItemFromAnswer(answerRow({ ledger: "nope" })), null);
+});
+
+test("a claim, offer or asset the row cannot vouch for is dropped, never trusted", () => {
+  const row = catalogItemFromAnswer(answerRow({
+    item: { chain_namespace: CHAIN, network: "base", ledger: `0x${"00".repeat(20)}`, token_id: "0x2a" },
+    assetUri: "https://evil.example/x",
+    offers: [{ seller: "bad", price: "0x1", payToken: USDC, quantity: "0x1" }, { seller: SELLER, price: "12", payToken: USDC, quantity: "0x1" }],
+  }));
+  assert.equal(row.item, null, "a claim for another ledger is not this row's claim");
+  assert.equal(row.chainNamespace, "");
+  assert.equal(row.assetUri, "");
+  assert.deepEqual(row.offers, []);
+});
+
+// --- Step 3: what a Buy click needs ---------------------------------------
+
+test("Buy reads the listing only when the row has no offer, no asset or no claim", () => {
+  assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow())), false);
+  assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ offers: [] }))), true);
+  assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ assetUri: "" }))), true);
+  assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ item: undefined }))), true);
+});
+
+test("the offer sheet opens from the catalog row and buys exactly the row's claim", () => {
+  const row = catalogItemFromAnswer(answerRow());
+  const listing = offerListingFromCatalogRow(row, { title: "Field notes, vol. 1", coverCid: CID });
+  assert.equal(listing.asset.uri, `elastos://${CID}`);
+  assert.equal(listing.asset.title, "Field notes, vol. 1");
+  assert.equal(listing.asset.coverCid, CID);
+  assert.equal(listing.asset.readability, "unknown");
+  assert.equal(listing.accessState, "available");
+  assert.equal(listing.item.operative, row.operative);
+  assert.deepEqual(listing.offers, row.offers);
+  assert.notEqual(listing.offers, row.offers, "the sheet may rewrite its offers; the row keeps its own");
+  assert.equal("buyerBalances" in listing, false, "no balance is shown before Confirm");
+  assert.equal(offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ offers: [] })), {}), null);
+});
+
+test("Confirm names an item the market cannot sell as its own refusal", () => {
+  assert.deepEqual(parseBuyOfferAnswer({ code: "unbound" }), { kind: "unbound" });
+  assert.deepEqual(parseBuyOfferAnswer({ code: "asset_mismatch" }), { kind: "asset_mismatch" });
+});
+
+// --- Step 2/4/5: the card's control ---------------------------------------
+
+const KEY = `data-ledger="${LEDGER}" data-token="0x2a"`;
+
+test("a card shows Buy or Open from the catalog alone, with no Checking… and no Try again", () => {
+  const buy = catalogCardControl({ ledger: LEDGER, tokenId: "0x2a" }, { action: "buy" });
+  assert.match(buy, new RegExp(`data-action="buy-listing" ${KEY}[^>]*>Buy<`));
+  const open = catalogCardControl({ ledger: LEDGER, tokenId: "0x2a" }, { action: "open" });
+  assert.match(open, new RegExp(`data-action="open-catalog-item" ${KEY}[^>]*>Open<`));
+  for (const markup of [buy, open]) {
+    assert.doesNotMatch(markup, /Checking…|Try again|data-access-key|data-finality-key|retry-access/);
+  }
+});
+
+test("what a click learned decides the card next", () => {
+  const card = (override, extra = {}) => catalogCardControl({ ledger: LEDGER, tokenId: "0x2a" }, { action: "buy", override, ...extra });
+  assert.match(card("custody_elsewhere"), /data-action="connect-default-pool"[^>]*>Connect default hosting pool</);
+  assert.match(card("unavailable"), /disabled[^>]*>Unavailable</);
+  assert.match(card("foreign"), />Opens on ela\.city</);
+  assert.match(card("no_wallet"), /data-action="open-wallet"[^>]*>Add a Wallet account</);
+  assert.match(card("", { action: "open", downloading: true }), /disabled aria-busy="true"[^>]*>Opening…</);
+  assert.match(card("", { busy: true }), /data-action="buy-listing"[^>]*aria-busy="true"/);
+});
+
+test("a free channel item asks for channel access only when pressed", () => {
+  const markup = catalogCardControl({ ledger: LEDGER, tokenId: "0x2a" }, { action: "buy", free: true });
+  assert.match(markup, new RegExp(`data-action="channel-access" ${KEY}`));
+  assert.doesNotMatch(markup, /disabled|Checking…/);
+  assert.match(catalogCardControl({ ledger: LEDGER, tokenId: "0x2a" }, { action: "open", free: true }), /open-catalog-item/);
+});
+
+// --- Step 8: the More actions menu ----------------------------------------
+
+test("Download is offered for an item this person may open and this Home has no copy of", () => {
+  const ids = (ctx) => catalogSecondaryActions(ctx).map((entry) => entry.action);
+  assert.deepEqual(ids({ action: "open", hasLocalCopy: false }), ["download-catalog-copy"]);
+  assert.deepEqual(ids({ action: "buy", override: "already_owned", hasLocalCopy: false }), ["download-catalog-copy"]);
+  assert.deepEqual(ids({ action: "open", hasLocalCopy: true }), []);
+  assert.deepEqual(ids({ action: "buy", hasLocalCopy: false }), []);
+  assert.deepEqual(ids({ action: "open", override: "custody_elsewhere", hasLocalCopy: false }), []);
+  const busy = catalogSecondaryActions({ action: "open", hasLocalCopy: false, downloading: true });
+  assert.equal(busy[0].busy, true);
+});
+
+test("the menu is left out when a card has nothing to put in it", () => {
+  assert.equal(cardMenuMarkup([], { trigger: 'data-catalog-key="k"' }), "");
+  const markup = cardMenuMarkup([
+    { action: "download-catalog-copy", label: "Download", icon: "i-download", attrs: KEY, busy: true },
+  ], { trigger: `data-catalog-key="${LEDGER}|0x2a"` });
+  assert.match(markup, new RegExp(`data-action="card-menu" data-catalog-key="${LEDGER}\\|0x2a"`));
+  assert.match(markup, /aria-haspopup="menu" aria-expanded="false"/);
+  assert.match(markup, /<ul class="menu-list" role="menu" hidden>/);
+  assert.match(markup, new RegExp(`role="menuitem" type="button" data-action="download-catalog-copy" ${KEY} disabled aria-busy="true"`));
+});
+
+// --- Step 9b: Shops from the channel list alone ---------------------------
+
+
+const CHANNEL = `0x${"5a".repeat(20)}`;
+const money = (terms) => ({ value: `$${BigInt(terms.price) / 1000000n}`, unit: "" });
+
+test("a channel keeps its state and plans, and never a creator address", () => {
+  const shop = shopFromAnswer({
+    address: CHANNEL, name: "Docs", itemsCount: 2, state: "subscribed", creator: SELLER,
+    plans: [
+      { planId: "1", label: "Month", price: "0x4c4b40", payToken: USDC, duration: { value: 1, unit: "month" } },
+      { planId: "2", label: "bad", price: "5", payToken: USDC },
+    ],
+  });
+  assert.equal(shop.state, "subscribed");
+  assert.equal("creator" in shop, false);
+  assert.deepEqual(shop.plans, [
+    { planId: "1", label: "Month", price: "0x4c4b40", payToken: USDC, duration: { value: 1, unit: "month" } },
+  ]);
+  assert.equal(shopFromAnswer({ address: CHANNEL, state: "admin" }).state, "none");
+});
+
+test("a channel card says Yours, Subscribed, or offers Subscribe at its cheapest plan", () => {
+  const plans = [
+    { planId: "1", label: "Year", price: "0x2faf080", payToken: USDC },
+    { planId: "2", label: "Month", price: "0x4c4b40", payToken: USDC },
+  ];
+  assert.equal(cheapestPlan(plans).planId, "2");
+  assert.equal(cheapestPlan([]), null);
+  assert.match(shopActionMarkup({ address: CHANNEL, state: "owned", plans }, money), /store-row-state">Yours</);
+  assert.match(shopActionMarkup({ address: CHANNEL, state: "subscribed", plans }, money), /store-row-state">Subscribed</);
+  const subscribe = shopActionMarkup({ address: CHANNEL, state: "none", plans }, money);
+  assert.match(subscribe, new RegExp(`data-action="subscribe-channel" data-shop="${CHANNEL}"`));
+  assert.match(subscribe, />Subscribe · \$5</);
+  assert.doesNotMatch(subscribe, /disabled|Checking…|Access unknown/);
+  assert.match(shopActionMarkup({ address: CHANNEL, state: "none", plans: [] }, money), />Subscribe</);
+});
+
+test("Subscribe opens the channel's own page on ela.city", () => {
+  assert.equal(elaCityChannelUrl(CHANNEL), `https://base.ela.city/channel/${CHANNEL}`);
+  assert.equal(elaCityChannelUrl("javascript:alert(1)"), "");
+});
+
+test("Open and Download say why a copy could not be built", () => {
+  assert.equal(downloadRefusalCopy({ answer: { code: "no_holder" } }), NO_REACHABLE_HOLDER_COPY);
+  assert.equal(downloadRefusalCopy({ answer: { code: "foreign" } }), "This item opens on ela.city.");
+});

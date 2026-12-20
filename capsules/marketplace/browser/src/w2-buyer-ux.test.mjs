@@ -54,6 +54,7 @@ function requestMarketListingHarness(response) {
     "PENDING_FINALITY_CODE",
     `
     const homeToken = "fixture-home-token";
+    const newActionId = () => "fixture-action";
     const MARKET_UNREACHABLE_COPY = ${unreachable};
     ${functions}
     return { requestMarketListing };

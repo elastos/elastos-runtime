@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { catalogCardControl } from "./market-card.js";
-import { ACCESS_STATES, uint256Decimal } from "./listing.js";
+import { uint256Decimal } from "./listing.js";
+import { catalogItemFromAnswer } from "./catalog-item.js";
+import { cardIdentityKey } from "./card-overrides.js";
 
 const page = readFileSync(new URL("../marketplace.js", import.meta.url), "utf8");
 
@@ -18,7 +20,10 @@ function pageFunction(name) {
   throw new Error(`unbalanced ${name}`);
 }
 
-test("unknown market prices render as unavailable and cannot be bought", () => {
+// #781: a missing price is not a card state. The card says the price is
+// unavailable and still offers Buy, whose click explains (a listing read,
+// then "not for sale" when no offer exists).
+test("unknown market prices render as unavailable, and Buy explains on click", () => {
   const source = `${pageFunction("cardStateName")}\n${pageFunction("priceBlock")}`;
   const run = new Function("formatMoney", "escapeHtml", "escapeAttr", "isSoldOut", `${source}; return { cardStateName, priceBlock };`)(
     () => ({ value: "0", unit: "", title: "0" }),
@@ -26,74 +31,53 @@ test("unknown market prices render as unavailable and cannot be bought", () => {
     String,
     () => false,
   );
-  const listing = { price: "", accessState: "price_unavailable" };
+  const listing = { price: "" };
   assert.equal(run.cardStateName(listing), "unavailable");
   assert.match(run.priceBlock(listing, "unavailable"), /Price unavailable/);
-  const control = catalogCardControl(
-    { ledger: "eip155:8453", tokenId: "0x1", price: "", accessState: "price_unavailable" },
-    { key: "k", access: "available" },
-  );
-  assert.match(control, /disabled/);
-  assert.match(control, /Price unavailable/);
-  assert.doesNotMatch(control, /data-action="buy-/);
-});
-
-test("an unpriced catalog card keeps verified access and opens current offers for review", () => {
-  const listing = { ledger: "0x" + "ab".repeat(20), tokenId: "0x1", price: "", accessState: "price_unavailable" };
-  const render = (ctx) => catalogCardControl(listing, { key: "asset", ...ctx });
-  const unknown = render({ access: "checking" });
-  assert.match(unknown, /data-access-key="asset"/);
-  assert.match(unknown, /disabled[^>]*>Buy unavailable/);
-  assert.doesNotMatch(unknown, /data-action=/);
-  const held = render({ access: "held", mint: "a".repeat(64) });
-  assert.match(held, /data-action="open-media"/);
-  assert.doesNotMatch(held, /data-action="buy-/);
-  const offers = render({ access: "available" });
-  assert.match(offers, /disabled[^>]*>Buy unavailable/);
-  assert.match(offers, /data-action="view-offers"[^>]*>View offers/);
-  assert.doesNotMatch(offers, /data-action="buy-/);
-  assert.doesNotMatch(render({ access: "available", finalityPending: true }), /View offers/);
+  const control = catalogCardControl({ ledger: "0x" + "ab".repeat(20), tokenId: "0x1", price: "" }, { action: "buy" });
+  assert.match(control, /data-action="buy-listing"[^>]*>Buy</);
+  assert.match(pageFunction("buyCatalogItem"), /NOT_FOR_SALE_COPY/);
 });
 
 test("Explore searches and sorts known prices without pricing an unavailable item at zero", () => {
   const state = { catalog: [], mediaListings: [], mediaTab: "explore" };
   const functions = [
-    "catalogItemFromAnswer", "catalogMimeType", "cidOrEmpty", "exploreSourceItems",
-    "filteredMediaListings", "sortExploreListings", "formatMoney", "compactUnits",
-    "cardStateName", "isSoldOut", "priceBlock", "ownedLabel", "ownedHolding",
+    "exploreSourceItems", "filteredMediaListings", "sortExploreListings", "formatMoney", "compactUnits",
+    "cardStateName", "isSoldOut", "priceBlock", "ownedLabel",
   ].map(pageFunction).join("\n");
-  const api = new Function("state", "ACCESS_STATES", "uint256Decimal", "escapeHtml", "escapeAttr", `
+  const api = new Function("state", "uint256Decimal", "escapeHtml", "escapeAttr", "cardIdentityKey", `
     const payTokens = new Map();
     const NATIVE_PAY_TOKEN = "0x0000000000000000000000000000000000000000";
+    const catalogCardAction = (listing) => listing.cardAction;
+    const localCopyFor = () => null;
     ${functions}
-    return { catalogItemFromAnswer, filteredMediaListings, sortExploreListings, cardStateName, priceBlock };
-  `)(state, ACCESS_STATES, uint256Decimal, String, String);
-  const wire = (displayName, tokenId, price, accessState, mintId = "") =>
-    api.catalogItemFromAnswer({ displayName, tokenId, price, accessState, mintId,
-      ledger: "0x" + "ab".repeat(20), quantity: 1 });
-  const missing = wire("Unknown", "0x1", "", "price_unavailable");
-  const free = wire("Free", "0x2", "0", "available");
-  const paid = wire("Paid", "0x3", "72", "available");
-  const owned = wire("Held", "0x4", "", "purchased", "a".repeat(64));
+    return { filteredMediaListings, sortExploreListings, cardStateName, priceBlock };
+  `)(state, uint256Decimal, String, String, cardIdentityKey);
+  const wire = (displayName, tokenId, price, cardAction = "buy") =>
+    catalogItemFromAnswer({ displayName, tokenId, price, cardAction, ledger: "0x" + "ab".repeat(20), quantity: 1 });
+  const missing = wire("Unknown", "0x1", "");
+  const free = wire("Free", "0x2", "0");
+  const paid = wire("Paid", "0x3", "72");
+  const owned = wire("Held", "0x4", "", "open");
   state.catalog = [missing, paid, owned, free];
   const search = (text) => {
     state.search = text;
     return api.filteredMediaListings().map(item => item.displayName);
   };
   assert.deepEqual(search("price unavailable"), ["Unknown"]);
-  assert.deepEqual(search("in your library"), ["Held"]);
+  assert.deepEqual(search("you have access"), ["Held"]);
   assert.deepEqual(search("price 0"), ["Free"]);
   assert.deepEqual(search("72 base units"), ["Paid"]);
   assert.deepEqual(search("held"), ["Held"]);
   assert.deepEqual(search("absent"), []);
   for (const invalid of [undefined, "broken", "-1", (1n << 256n).toString()]) {
-    assert.equal(wire("Unknown", "0x1", invalid, "available").price, "");
+    assert.equal(wire("Unknown", "0x1", invalid).price, "");
   }
-  assert.equal(wire("Largest", "0x1", ((1n << 256n) - 1n).toString(), "available").price,
+  assert.equal(wire("Largest", "0x1", ((1n << 256n) - 1n).toString()).price,
     "0x" + "f".repeat(64));
   assert.equal(owned.price, "");
   assert.equal(api.cardStateName(owned), "owned");
-  assert.match(api.priceBlock(owned, "owned"), /In your library/);
+  assert.match(api.priceBlock(owned, "owned"), /You have access/);
   for (const [order, known] of [["price-asc", [free, paid]], ["price-desc", [paid, free]]]) {
     state.exploreSort = order;
     assert.deepEqual(api.sortExploreListings(state.catalog), [...known, missing, owned]);
