@@ -642,6 +642,7 @@ export function createPlayerController({
   const overlayText = documentObject.getElementById("player-overlay-text");
   const openLibraryButton = documentObject.getElementById("player-open-library");
   const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
+  const homeOrigin = readSearchParam(locationObject, "home_origin").trim();
   // Home renews this frame's launch authority before it expires; every
   // request reads the current token.
   let homeToken = launchHomeToken;
@@ -1465,15 +1466,51 @@ export function createPlayerController({
    * place the timer, the MediaSource, the object URL and the session are
    * released together.
    */
+  function onHomeRuntimeMessage(event) {
+    if (
+      disposed ||
+      failed ||
+      !homeOrigin ||
+      event?.source !== windowObject.top ||
+      event?.origin !== homeOrigin
+    ) {
+      return;
+    }
+    const message = event.data;
+    if (
+      message?.type !== "elastos:runtime-events" ||
+      message?.schema !== "elastos.home.runtime-events/v1" ||
+      !Array.isArray(message.events)
+    ) {
+      return;
+    }
+    const relevant = message.events.some(
+      (entry) =>
+        entry?.kind === "wallet.approvals.changed" || entry?.kind === "wallet.accounts.changed",
+    );
+    if (!relevant || resumeStage !== "rights_approval" || resumeTimer === null) {
+      return;
+    }
+    cancelResume();
+    if (reopenWake) {
+      wakeReopen();
+    } else {
+      void attemptPlayback();
+    }
+  }
+
   function dispose() {
     if (disposed) return;
     disposed = true;
+    windowObject.removeEventListener?.("message", onHomeRuntimeMessage);
     cancelResume();
     wakeReopen();
     releaseLookahead();
     clearMedia();
     void closeViewer({ keepalive: true, quiet: true });
   }
+
+  windowObject.addEventListener?.("message", onHomeRuntimeMessage);
 
   video.addEventListener("ended", () => {
     updatePlaybackStatus();

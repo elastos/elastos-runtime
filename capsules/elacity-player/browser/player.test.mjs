@@ -2545,3 +2545,77 @@ test("a dropped read is re-asked on its own a few times within seconds, then sta
   assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0", "seg1", "seg2"]);
   assert.equal(world.controller.getState().failed, false);
 });
+
+test("approval-triggered runtime event wakes a pending rights_approval wait immediately and ignores untrusted origins", async () => {
+  const listeners = new Map();
+  const topWindow = { name: "top" };
+  const fakeWindow = {
+    top: topWindow,
+    addEventListener(type, handler) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(handler);
+    },
+    removeEventListener(type, handler) {
+      listeners.get(type)?.delete(handler);
+    },
+  };
+  const world = harness({
+    search: `?mint_id=${MINT}&home_origin=https://home.example`,
+    windowObject: fakeWindow,
+    replies: [
+      { ok: false, payload: progressPayload() },
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      partReply("init"),
+      partReply("seg0"),
+    ],
+  });
+
+  await world.controller.startPlayback();
+  assert.equal(opensOf(world).length, 1);
+  assert.equal(world.controller.getState().waiting, true);
+  assert.equal(world.controller.getState().waitingStage, "rights_approval");
+
+  const dispatchMessage = (event) => {
+    for (const handler of listeners.get("message") || []) {
+      handler(event);
+    }
+  };
+
+  // Untrusted origin and non-top source must both be ignored.
+  dispatchMessage({
+    source: topWindow,
+    origin: "https://evil.example",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 1 }],
+    },
+  });
+  dispatchMessage({
+    source: { name: "other-frame" },
+    origin: "https://home.example",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 1 }],
+    },
+  });
+  await turns(6);
+  assert.equal(opensOf(world).length, 1, "untrusted messages do not wake rights_approval");
+  assert.equal(world.controller.getState().waiting, true);
+
+  // Trusted approval event from top window immediately resumes open_viewer without waiting for the 2000ms timer.
+  dispatchMessage({
+    source: topWindow,
+    origin: "https://home.example",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 2 }],
+    },
+  });
+  await turns(16);
+  assert.equal(opensOf(world).length, 2);
+  assert.equal(world.controller.getState().waiting, false);
+  assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0"]);
+});
