@@ -405,11 +405,12 @@ pub fn install_with_data_dir(
 ) -> anyhow::Result<InstallOutcome> {
     let dir = fs::canonicalize(from)
         .with_context(|| format!("release folder {} is not readable", from.display()))?;
-    let binary = install_dir.join("elastos");
+    let runtime_bin = data_dir.join("bin").join("elastos");
+    let command_link = install_dir.join("elastos");
 
     // Verify all signatures, digests, publisher policy, and candidate binary BEFORE
     // checking or mutating anything on disk or running any binary from the folder.
-    let verified = verify_folder(&dir, &binary, publisher, head_cid, sources_sha256)?;
+    let verified = verify_folder(&dir, &runtime_bin, publisher, head_cid, sources_sha256)?;
 
     let existing_source = if crate::sources::trusted_sources_path(data_dir).exists() {
         let current = crate::sources::load_trusted_sources(data_dir)?;
@@ -427,7 +428,11 @@ pub fn install_with_data_dir(
 
     if let Some(current) = &existing_source {
         let recorded_binary = Path::new(&current.install_path);
-        let candidate_binaries = [binary.as_path(), recorded_binary];
+        let candidate_binaries = [
+            runtime_bin.as_path(),
+            command_link.as_path(),
+            recorded_binary,
+        ];
         if let Some(existing_bin) = candidate_binaries
             .into_iter()
             .find(|p| !p.as_os_str().is_empty() && fs::symlink_metadata(p).is_ok())
@@ -447,11 +452,10 @@ pub fn install_with_data_dir(
                 return Ok(InstallOutcome::AdoptedExisting(existing_bin.to_path_buf()));
             }
         }
-    } else if fs::symlink_metadata(&binary).is_ok() {
-        anyhow::bail!(
-            "ElastOS is already installed at {}; remove or repair it before installing here",
-            binary.display()
-        );
+    } else if fs::symlink_metadata(&runtime_bin).is_ok()
+        || fs::symlink_metadata(&command_link).is_ok()
+    {
+        anyhow::bail!("ElastOS is already installed; remove or repair it before installing here");
     }
 
     // Admission passed above; stage private copies so the folder cannot change under us.
@@ -495,10 +499,22 @@ pub fn install_with_data_dir(
             .recursive(true)
             .mode(0o700)
             .create(data_dir)?;
+        let bin_dir = data_dir.join("bin");
+        if let Ok(meta) = fs::symlink_metadata(&bin_dir) {
+            anyhow::ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "{} must be a real directory inside {}",
+                bin_dir.display(),
+                data_dir.display()
+            );
+        } else {
+            fs::DirBuilder::new().mode(0o700).create(&bin_dir)?;
+        }
     }
-    crate::update::install_release(
+    crate::update::install_release_at(
         data_dir,
-        &binary,
+        &runtime_bin,
+        Some(&command_link),
         [
             staged.as_path(),
             sources_path.as_path(),
@@ -507,8 +523,24 @@ pub fn install_with_data_dir(
         ],
         false,
     )?;
+    link_runtime_command(&runtime_bin, &command_link)?;
     migrate_principal_roots(data_dir)?;
-    Ok(InstallOutcome::SetupNeeded(binary))
+    Ok(InstallOutcome::SetupNeeded(runtime_bin))
+}
+
+fn link_runtime_command(target: &Path, link: &Path) -> anyhow::Result<()> {
+    let parent = link.parent().context("command link directory missing")?;
+    let temp = parent.join(format!(".elastos.link.{}", std::process::id()));
+    let _ = fs::remove_file(&temp);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, &temp)?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(target, &temp)?;
+    if let Err(error) = fs::rename(&temp, link) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 fn migrate_principal_roots(data_dir: &Path) -> anyhow::Result<()> {
@@ -661,8 +693,10 @@ mod tests {
             &fix.sources_sha256,
         )
         .unwrap();
-        assert_eq!(out, InstallOutcome::SetupNeeded(bin.join("elastos")));
-        assert!(bin.join("elastos").is_file());
+        let expected_bin = data.join("bin/elastos");
+        assert_eq!(out, InstallOutcome::SetupNeeded(expected_bin.clone()));
+        assert!(expected_bin.is_file());
+        assert_eq!(fs::read_link(bin.join("elastos")).unwrap(), expected_bin);
         assert!(data.join("sources.json").is_file());
 
         // Interrupted before setup wrote components.json -> rerun completes cleanly without double-writing.
@@ -675,7 +709,7 @@ mod tests {
             &fix.sources_sha256,
         )
         .unwrap();
-        assert_eq!(again, InstallOutcome::SetupNeeded(bin.join("elastos")));
+        assert_eq!(again, InstallOutcome::SetupNeeded(expected_bin));
     }
 
     #[test]
@@ -708,7 +742,10 @@ mod tests {
             &new.sources_sha256,
         )
         .unwrap();
-        assert_eq!(out, InstallOutcome::AdoptedExisting(bin.join("elastos")));
+        assert_eq!(
+            out,
+            InstallOutcome::AdoptedExisting(data.join("bin/elastos"))
+        );
         assert_eq!(fs::read(data.join("identity/marker")).unwrap(), b"keep-me");
         let sources = crate::sources::load_trusted_sources(&data).unwrap();
         assert_eq!(sources.default_source().unwrap().installed_version, "2.0.2");

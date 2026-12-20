@@ -120,7 +120,8 @@ show_help() {
     echo -e "${BOLD}Options:${NC}"
     echo "  --maintainer-did DID Override maintainer DID trust anchor"
     echo "  --publisher-gateway URL  Bootstrap publisher URL (stamped for normal installs)"
-    echo "  --install-dir PATH    Binary install directory (default: ~/.local/bin)"
+    echo "  --channel CHANNEL     Release channel to install from (stable or canary)"
+    echo "  --install-dir PATH    Directory for the elastos command (default: ~/.local/bin)"
     echo "  --install-only        Install Runtime without setup or opening Home"
     echo "  --isolated            Keep this Home out of the shared Community room"
     echo "  --uninstall           Remove the Runtime and its components; keep your data"
@@ -128,14 +129,16 @@ show_help() {
     echo "  --help                Show this help"
     echo ""
     echo -e "${BOLD}What gets installed:${NC}"
-    echo "  ~/.local/bin/elastos                     Runtime binary"
+    echo "  <data directory>/bin/elastos             Runtime binary"
+    echo "  ~/.local/bin/elastos                     The elastos command, a link to the Runtime"
+    echo "  Home's background service                systemd user unit or macOS LaunchAgent"
     echo "  Verified release metadata and the trusted Carrier source in the Runtime data directory"
     echo ""
     echo -e "${BOLD}After installation:${NC}"
     echo "  Runtime setup fetches signed metadata and Home components over Carrier."
-    echo "  Setup then opens Home in your browser."
-    echo "  Keep the terminal open while using Home; Ctrl+C stops it."
-    echo "  Without an interactive terminal, the installer prints the launch command."
+    echo "  Home then runs in the background as you and opens in your browser."
+    echo "  Open it again any time with: elastos home --browser"
+    echo "  If the background service cannot start, Home runs in the terminal instead."
     echo ""
     echo -e "${BOLD}Trust model:${NC}"
     echo "  All artifacts signed with Ed25519. install.sh is the explicit"
@@ -319,6 +322,145 @@ installer_data_dir() {
     esac
 }
 
+# The Runtime path this installation records; empty when none is recorded.
+recorded_runtime() {
+    local sources="$1/sources.json" path
+    [[ -f "$sources" ]] || return 0
+    path="$(json_get "$sources" \
+        '(lambda v: v if isinstance(v, str) else None)(d["sources"][0]["install_path"])' \
+        2>/dev/null || true)"
+    if [[ "$path" == /* && "$path" != *[[:cntrl:]]* ]]; then
+        printf '%s\n' "$path"
+    fi
+}
+
+# Home's background service: a systemd user unit on Linux, a LaunchAgent on macOS.
+# The Runtime writes and starts it (`elastos service install`); the installer
+# only stops and removes it, so an older or missing Runtime cannot block that.
+home_service_definition() {
+    case "$(uname -s)" in
+        Linux)
+            local config="${XDG_CONFIG_HOME:-}"
+            [[ "$config" == /* ]] || config="${HOME%/}/.config"
+            printf '%s\n' "${config%/}/systemd/user/elastos-home.service"
+            ;;
+        Darwin) printf '%s\n' "${HOME%/}/Library/LaunchAgents/org.elastos.home.plist" ;;
+    esac
+}
+
+# The definition and the manager's loaded copy run this installation's Runtime
+# ($1). Another data folder's service of this account is never stopped or removed.
+home_service_owned() {
+    local runtime="$1" definition loaded
+    definition="$(home_service_definition)"
+    [[ -n "$definition" && -f "$definition" && ! -L "$definition" ]] || return 1
+    case "$(uname -s)" in
+        Linux)
+            loaded="$(systemctl --user show --property=LoadState,ExecStart elastos-home.service 2>/dev/null || true)"
+            [[ "$loaded" != *LoadState=loaded* || "$loaded" == *"$runtime"* ]] || return 1
+            grep -qF -- "ExecStart=\"${runtime//[%]/%%}\" home --browser" "$definition"
+            ;;
+        Darwin)
+            loaded="$(launchctl print "gui/$(id -u)/org.elastos.home" 2>/dev/null || true)"
+            [[ "$loaded" != *"program = "* || "$loaded" == *"program = $runtime"* ]] || return 1
+            # plutil decodes the property list, so XML-escaped paths compare exactly.
+            [[ "$(plutil -extract ProgramArguments.0 raw -o - "$definition" 2>/dev/null)" == "$runtime" ]]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Runs a command while holding the lock that serializes every change to Home's
+# background service; the Runtime takes the same lock. A busy lock is refused.
+with_home_service_lock() {
+    local definition
+    definition="$(home_service_definition)"
+    python3 - "$(dirname -- "$definition")/.elastos-home-service.lock" "$@" <<'PY_SERVICE_LOCK'
+import fcntl
+import os
+import subprocess
+import sys
+
+os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
+descriptor = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+try:
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("Another ElastOS installation is changing Home's background service; retry when it finishes.",
+          file=sys.stderr)
+    sys.exit(75)
+sys.exit(subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL).returncode)
+PY_SERVICE_LOCK
+}
+
+# Under the service lock: check ownership again, then act.
+home_service_stop_owned() {
+    home_service_owned "$1" || return 0
+    case "$(uname -s)" in
+        Linux) systemctl --user stop elastos-home.service >/dev/null 2>&1 || true ;;
+        Darwin) launchctl bootout "gui/$(id -u)/org.elastos.home" >/dev/null 2>&1 || true ;;
+    esac
+}
+
+home_service_remove_owned() {
+    local definition
+    home_service_owned "$1" || return 0
+    definition="$(home_service_definition)"
+    case "$(uname -s)" in
+        Linux)
+            systemctl --user disable --now elastos-home.service >/dev/null 2>&1 || true
+            rm -f -- "$definition"
+            systemctl --user daemon-reload >/dev/null 2>&1 || true
+            ;;
+        Darwin)
+            launchctl bootout "gui/$(id -u)/org.elastos.home" >/dev/null 2>&1 || true
+            rm -f -- "$definition"
+            ;;
+    esac
+}
+
+stop_home_service() {
+    home_service_owned "$1" || return 0
+    HOME_SERVICE_STOPPED=true
+    info "Stopping Home's background service..."
+    with_home_service_lock "$BASH" -c "$(declare -f home_service_definition home_service_owned home_service_stop_owned)
+home_service_stop_owned \"\$1\"" service-stop "$1"
+}
+
+remove_home_service() {
+    local definition
+    definition="$(home_service_definition)"
+    [[ -n "$definition" && -e "$definition" ]] || return 0
+    if ! home_service_owned "$1"; then
+        info "Home's background service belongs to another ElastOS data folder; left it unchanged."
+        return 0
+    fi
+    if ! with_home_service_lock "$BASH" -c "$(declare -f home_service_definition home_service_owned home_service_remove_owned)
+home_service_remove_owned \"\$1\"" service-remove "$1"; then
+        warn "Home's background service was not removed; run the uninstall again"
+        return 0
+    fi
+    ok "Removed Home's background service"
+}
+
+# Points the elastos command at the installed Runtime in one rename, replacing
+# an older Runtime file or link at that path without following it.
+link_runtime_command() {
+    python3 - "$1" "$2" <<'PY_LINK'
+import os
+import sys
+
+target, link = sys.argv[1], sys.argv[2]
+temporary = os.path.join(os.path.dirname(link), ".elastos.link.%d" % os.getpid())
+try:
+    os.unlink(temporary)
+except FileNotFoundError:
+    pass
+os.symlink(target, temporary)
+os.replace(temporary, link)
+PY_LINK
+}
+
 detect_platform() {
     OS=$(uname -s | tr '[:upper:]' '[:lower:]')
     ARCH=$(uname -m)
@@ -413,9 +555,10 @@ def repair_permissions(home, data, binary, logical_data=None):
     home, data, binary = map(os.path.abspath, (home, data, binary))
     logical_data = data if logical_data is None else os.path.abspath(logical_data)
     targets = [(os.path.dirname(binary), True, 0), (data, True, 0),
-               (binary, False, 0o022),
                (os.path.join(os.path.dirname(binary), ".elastos.install.lock"), False, 0o077),
-               (os.path.join(os.path.dirname(binary), ".elastos.update-journal.json"), False, 0o077)]
+               (os.path.join(os.path.dirname(binary), ".elastos.update-journal.json"), False, 0o077),
+               (os.path.join(data, "bin", ".elastos.install.lock"), False, 0o077),
+               (os.path.join(data, "bin", ".elastos.update-journal.json"), False, 0o077)]
     for name in ("components.json", "sources.json", "runtime-coords.json",
                  "home-runtime-coords.json", "gateway-runtime-coords.json"):
         targets.append((os.path.join(data, name), False, 0o077 if "coords" in name else 0o022))
@@ -463,6 +606,32 @@ def repair_permissions(home, data, binary, logical_data=None):
 
     try:
         descriptors["/"] = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        binary_parent_fd = open_path(os.path.dirname(binary), True)
+        canonical_targets = {os.path.join(data, "bin", "elastos")}
+        if logical_data != data and os.path.realpath(logical_data) == data:
+            canonical_targets.add(os.path.join(logical_data, "bin", "elastos"))
+        binary_is_canonical_link = False
+        if binary_parent_fd is not None:
+            binary_name = os.path.basename(binary)
+            try:
+                before = os.stat(binary_name, dir_fd=binary_parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                before = None
+            if before is not None and stat.S_ISLNK(before.st_mode):
+                if before.st_uid == 0 and os.geteuid() != 0 and os.path.commonpath((home, binary)) == home:
+                    root_owned.add(binary)
+                    binary_is_canonical_link = True
+                elif before.st_uid != os.geteuid():
+                    raise ValueError("Unsafe installation path: " + shlex.quote(binary) + "; use a regular file or directory without symlinks")
+                else:
+                    raw = os.readlink(binary_name, dir_fd=binary_parent_fd)
+                    if raw not in canonical_targets:
+                        raise ValueError("Unsafe installation path: " + shlex.quote(binary) + "; use a regular file or directory without symlinks")
+                    bindings.append((binary_parent_fd, binary_name, before, binary, raw))
+                    binary_is_canonical_link = True
+        if not binary_is_canonical_link:
+            targets.append((binary, False, 0o022))
+            target_paths.add(binary)
         component_root = os.path.join(data, "bin")
         component_fd = open_path(component_root, True)
         if component_fd is not None:
@@ -790,8 +959,30 @@ def wait_for_descendants(children):
         time.sleep(0.1)
 
 
+def runtime_names(binary):
+    """The selected path and, for the elastos command, the Runtime it links to;
+    a process can run under either path."""
+    names = [binary]
+    if os.path.islink(binary):
+        target = os.readlink(binary)
+        if os.path.isabs(target) and os.path.basename(target) == "elastos":
+            names.append(target)
+    return names
+
+
+def matching_name(snapshot, names, prefixes=PREFIXES):
+    return next((name for name in names if matches_command(snapshot, name, prefixes)), None)
+
+
+def scanned_processes(names):
+    found = {}
+    for name in names:
+        found.update(selected_processes(name))
+    return found
+
+
 def stop_installation(data_dir, binary, scan_binary):
-    binary = os.path.abspath(binary)
+    names = runtime_names(os.path.abspath(binary))
     data_dir = Path(data_dir)
     records = []
     selected = {}
@@ -805,11 +996,11 @@ def stop_installation(data_dir, binary, scan_binary):
         pid = recorded[0]
         snapshot = process_snapshot(pid, recorded_at=recorded[4])
         if snapshot is not None:
-            if not matches_command(snapshot, binary):
+            if matching_name(snapshot, names) is None:
                 raise ValueError("Recorded Runtime is foreign or ambiguous; preserved its process and state")
             selected[pid] = snapshot
     if scan_binary:
-        for pid, snapshot in selected_processes(binary).items():
+        for pid, snapshot in scanned_processes(names).items():
             if pid not in selected:
                 raise ValueError("A process using this binary has no ownership record in the selected data directory; close it and retry")
             if selected[pid] != snapshot:
@@ -818,7 +1009,7 @@ def stop_installation(data_dir, binary, scan_binary):
     # stops Home without the controller restarting it.
     controllers = {}
     for pid, snapshot in selected.items():
-        if matches_command(snapshot, binary, ("home",)):
+        if matching_name(snapshot, names, ("home",)) is not None:
             controller = home_controller(pid, data_dir)
             if controller is not None:
                 controllers[controller[0]] = controller[1:]
@@ -826,9 +1017,9 @@ def stop_installation(data_dir, binary, scan_binary):
     for pid, (snapshot, command) in controllers.items():
         stop_owned_process(pid, snapshot, *command)
     for pid, snapshot in selected.items():
-        stop_owned_process(pid, snapshot, binary)
+        stop_owned_process(pid, snapshot, matching_name(snapshot, names))
     wait_for_descendants(children)
-    if scan_binary and selected_processes(binary):
+    if scan_binary and scanned_processes(names):
         raise ValueError("A new Runtime started during cleanup; preserved its state")
     for path, recorded in records:
         remove_dead_coords(path, recorded)
@@ -1307,6 +1498,9 @@ finish_install() {
     local runtime_bin="${INSTALL_DIR}/elastos"
     if [[ "$INSTALL_ONLY" == true || "$INSTALL_ONLY" == 1 ]]; then
         info "Runtime installed: ${runtime_bin}"
+        if [[ "${HOME_SERVICE_STOPPED:-false}" == true ]]; then
+            info "Home's background service was stopped for this install. Start it with: $(runtime_command "$runtime_bin") home --browser"
+        fi
         return 0
     fi
     step 5 "Set up Home"
@@ -1324,9 +1518,15 @@ finish_install() {
         return "$status"
     fi
     show_ready "$runtime_bin"
+    info "Starting Home in the background..."
+    # The Runtime explains in one line why its service could not start.
+    if "$runtime_bin" service install --open </dev/null; then
+        info "Home keeps running after this terminal closes and starts again when you log in."
+        return 0
+    fi
     if ( : </dev/tty ) 2>/dev/null && [[ -t 1 ]]; then
         show_remote_open_hint
-        info "Opening Home..."
+        info "Opening Home in this terminal instead..."
         "$runtime_bin" home --browser </dev/tty || return $?
     else
         info "Home is installed. Open it from a terminal:"
@@ -1447,26 +1647,43 @@ def remove_tree_keeping_lock(path, lock):
             child.unlink()
 
 
-def uninstall(home, install_dir, data_dir, remove_data):
-    binary = install_dir / "elastos"
-    metadata = lstat(binary)
-    if metadata is not None and stat.S_ISDIR(metadata.st_mode):
-        raise OSError(f"{binary} is a directory, not the Runtime")
-    has_data = data_root(home, data_dir)
-    if has_data:
-        release_entries(data_dir)
-    # An orphaned data root still shares its writer with a future installation.
-    # Pin the real parent and keep the lock inode for the next writer.
-    install_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    install_dir = install_dir.resolve(strict=True)
-    lock = install_dir / ".elastos.install.lock"
-    parent = os.open(install_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def writer_lock(directory, held):
+    # The same lock as the Runtime's installation writer, beside its binary.
+    path = directory / ".elastos.install.lock"
+    directory = directory.resolve(strict=True)
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        directory = os.fstat(parent)
-        if directory.st_uid != os.geteuid() or directory.st_mode & stat.S_IWOTH:
-            raise OSError(f"{install_dir} must be a directory you own with world write disabled")
+        info = os.fstat(parent)
+        if info.st_uid != os.geteuid() or info.st_mode & stat.S_IWOTH:
+            raise OSError(f"{directory} must be a directory you own with world write disabled")
         descriptor = os.open(".elastos.install.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
                              0o600, dir_fd=parent)
+    finally:
+        os.close(parent)
+    held.append(descriptor)
+    owner = os.fstat(descriptor)
+    if (not stat.S_ISREG(owner.st_mode) or owner.st_uid != os.geteuid()
+            or owner.st_nlink != 1 or owner.st_mode & 0o022):
+        raise OSError("unsafe installation lock")
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise OSError("an install or update is running; retry after it finishes")
+    if lstat(directory / ".elastos.update-journal.json") is not None:
+        raise OSError("an install or update was interrupted; run install.sh again to restore it")
+    return path
+
+
+def precheck_writer_lock(directory):
+    """Fail closed before creating any lock file when an existing lock or journal is active."""
+    directory = directory.resolve(strict=True)
+    if lstat(directory / ".elastos.update-journal.json") is not None:
+        raise OSError("an install or update was interrupted; run install.sh again to restore it")
+    if lstat(directory / ".elastos.install.lock") is None:
+        return
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        descriptor = os.open(".elastos.install.lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent)
     finally:
         os.close(parent)
     try:
@@ -1478,18 +1695,59 @@ def uninstall(home, install_dir, data_dir, remove_data):
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise OSError("an install or update is running; retry after it finishes")
-        if lstat(install_dir / ".elastos.update-journal.json") is not None:
-            raise OSError("an install or update was interrupted; run install.sh again to restore it")
+    finally:
+        os.close(descriptor)
+
+
+def precheck_service_lock(home):
+    config = os.environ.get("XDG_CONFIG_HOME", "")
+    if not config.startswith("/"):
+        config = os.path.join(home, ".config")
+    for lock in (
+        Path(config) / "systemd/user/.elastos-home-service.lock",
+        Path(home) / "Library/LaunchAgents/.elastos-home-service.lock",
+    ):
+        info = lstat(lock)
+        if info is None or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            continue
+        descriptor = os.open(lock, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise OSError("Another ElastOS installation is changing Home's background service; retry when it finishes.")
+        finally:
+            os.close(descriptor)
+
+
+def uninstall(home, install_dir, data_dir, remove_data, stop):
+    binary = install_dir / "elastos"
+    metadata = lstat(binary)
+    if metadata is not None and stat.S_ISDIR(metadata.st_mode):
+        raise OSError(f"{binary} is a directory, not the Runtime")
+    has_data = data_root(home, data_dir)
+    entries = release_entries(data_dir) if has_data else []
+    bin_dir = data_dir / "bin"
+    precheck_service_lock(home)
+    if install_dir.exists():
+        precheck_writer_lock(install_dir)
+    if any(path == bin_dir and is_dir for path, is_dir in entries):
+        precheck_writer_lock(bin_dir)
+    # An orphaned data root still shares its writer with a future installation.
+    # Pin the real parent and keep the lock inode for the next writer.
+    install_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    install_dir = install_dir.resolve(strict=True)
+    held = []
+    lock = writer_lock(install_dir, held)
+    try:
+        entries = release_entries(data_dir) if data_root(home, data_dir) else []
+        bin_dir = data_dir / "bin"
+        if any(path == bin_dir and is_dir for path, is_dir in entries) and bin_dir.resolve(strict=True) != install_dir:
+            writer_lock(bin_dir, held)
+        stop_result = subprocess.run(stop, close_fds=True, check=False)
+        if stop_result.returncode != 0:
+            raise OSError("Close this installation's Runtime and retry; nothing was removed")
         has_data = data_root(home, data_dir)
         entries = release_entries(data_dir) if has_data else []
-        print("Stopping this installation's verified Runtime processes...", flush=True)
-        stop = subprocess.run(
-            ["bash", "-c", 'installer_runtime_control "$1" "$2" true', "uninstall-stop", str(data_dir), str(binary)],
-            close_fds=True,
-            check=False,
-        )
-        if stop.returncode != 0:
-            raise OSError("Close this installation's Runtime and retry; nothing was removed")
         if has_data:
             prepare_engine_removal(data_dir)
         if has_data and remove_data:
@@ -1505,12 +1763,13 @@ def uninstall(home, install_dir, data_dir, remove_data):
             else:
                 path.unlink()
     finally:
-        os.close(descriptor)
+        for descriptor in held:
+            os.close(descriptor)
 
 
 if __name__ == "__main__":
     try:
-        uninstall(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4] == "true")
+        uninstall(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4] == "true", sys.argv[5:])
     except OSError as error:
         print("Uninstall stopped: " + str(error), file=sys.stderr)
         sys.exit(1)
@@ -1520,11 +1779,11 @@ PY_UNINSTALL
 # The data directory (identity, wallets, recovery material, user files) stays
 # unless removal is requested, so a later install continues with the same identity.
 uninstall_installation() {
-    local install_dir="$1" remove_data="$2" data_dir binary
+    local install_dir="$1" remove_data="$2" data_dir binary recorded
     [[ "$install_dir" == /* ]] || install_dir="${PWD}/${install_dir}"
     data_dir="$(installer_data_dir "$HOME" "${XDG_DATA_HOME:-}")"
-    binary="${install_dir}/elastos"
-    if [[ ! -e "$binary" && ! -L "$binary" && ! -e "$data_dir" && ! -L "$data_dir" ]]; then
+    binary="${data_dir}/bin/elastos"
+    if [[ ! -e "${install_dir}/elastos" && ! -L "${install_dir}/elastos" && ! -e "$data_dir" && ! -L "$data_dir" ]]; then
         ok "No ElastOS installation found"
         show_login_profile_lines "$install_dir"
         return 0
@@ -1534,9 +1793,22 @@ uninstall_installation() {
         info "If you turned Browser on, close Browser and remove its host access before uninstalling:"
         printf '  sudo /usr/bin/python3 -I /usr/local/lib/elastos/browser-vm-linux-network.py remove --user %q\n' "$(id -un)"
     fi
-    export -f installer_runtime_control
+    recorded="$(recorded_runtime "$data_dir")"
+    local stop_script
+    stop_script="$(declare -f info home_service_definition home_service_owned with_home_service_lock home_service_stop_owned stop_home_service installer_runtime_control)
+$(cat <<'STOP_RUNTIME'
+    stop_home_service "$1" || exit 1
+    echo "Stopping this installation's verified Runtime processes..."
+    if [[ -n "$2" && "$2" != "$1" ]]; then
+        installer_runtime_control "$3" "$2" true || exit 1
+    fi
+    installer_runtime_control "$3" "$1" true
+STOP_RUNTIME
+)"
     uninstall_files "$install_dir" "$data_dir" "$remove_data" \
+        "$BASH" -c "$stop_script" uninstall-stop "$binary" "$recorded" "$data_dir" \
         || die "Fix the reported problem, then run uninstall again"
+    remove_home_service "$binary"
     ok "Removed the Runtime and its components"
     show_login_profile_lines "$install_dir"
     if [[ "$remove_data" == true ]]; then
@@ -1646,6 +1918,9 @@ fi
 ok "Tools: curl, python3 and SHA-256 are available"
 
 DATA_DIR="$(installer_data_dir "$HOME" "${XDG_DATA_HOME:-}")"
+# The Runtime lives in the data directory; INSTALL_DIR holds the elastos command,
+# a link to it.
+RUNTIME_BIN="${DATA_DIR}/bin/elastos"
 PREVIOUS_VERSION="$(installed_version "$DATA_DIR")"
 EXISTING_INSTALL=false
 if [[ -n "$PREVIOUS_VERSION" ]]; then
@@ -1844,7 +2119,7 @@ require_install_space "$INSTALL_DIR" "$BINARY_SIZE"
 TMP_INSTALL_BIN="$(mktemp "${INSTALL_DIR}/.elastos.install.XXXXXX")"
 trap 'rm -rf "$INSTALL_SCRATCH" "$TMP_INSTALL_BIN"' EXIT
 cp "${INSTALL_SCRATCH}/elastos" "${TMP_INSTALL_BIN}"
-chmod +x "${TMP_INSTALL_BIN}"
+chmod 0755 "${TMP_INSTALL_BIN}"
 
 # The staged executable must report the exact release version on stdout with
 # empty stderr before it can write this installation.
@@ -1870,7 +2145,7 @@ PUBLISHER_GATEWAY="${PUBLISHER_GATEWAY}" \
 INSTALLED_VERSION="${RELEASE_VERSION}" \
 INSTALLED_HEAD_CID="${HEAD_CID}" \
 INSTALLED_CHANNEL="${RELEASE_CHANNEL}" \
-INSTALLED_BINARY_PATH="${INSTALL_DIR}/elastos" \
+INSTALLED_BINARY_PATH="${RUNTIME_BIN}" \
 SOURCE_CONNECT_TICKET="${SOURCE_CONNECT_TICKET}" \
 PUBLISHER_NODE_ID="${PUBLISHER_NODE_ID}" \
 IPNS_NAME="${IPNS_NAME}" \
@@ -1922,14 +2197,28 @@ PY
 # The writer refuses an older release, a channel a stable or canary Home does
 # not follow, a pending Home update and a concurrent writer before this
 # installer stops Runtime.
+# The Runtime directory must be a real directory inside the data directory; the
+# writer would otherwise follow a link to somewhere else.
+if [[ -L "${DATA_DIR}/bin" ]] || { [[ -e "${DATA_DIR}/bin" ]] && [[ ! -d "${DATA_DIR}/bin" ]]; }; then
+    die_exact "$(printf '%q' "${DATA_DIR}/bin") is a link or a file, not the Runtime directory; move it aside, then run the installer again"
+fi
+(umask 077; mkdir -p "${DATA_DIR}/bin")
 INSTALL_RELEASE=("${TMP_INSTALL_BIN}" install-release --data-dir "$DATA_DIR"
-    --binary "${INSTALL_DIR}/elastos" --candidate "${TMP_INSTALL_BIN}" "$SOURCES_PATH"
+    --binary "$RUNTIME_BIN" --link "${INSTALL_DIR}/elastos"
+    --candidate "${TMP_INSTALL_BIN}" "$SOURCES_PATH"
     "${INSTALL_SCRATCH}/release-head.json" "${INSTALL_SCRATCH}/release.json")
 step 4 "Install"
 "${INSTALL_RELEASE[@]}" --check || die "This installation was not changed"
 
+stop_home_service "$RUNTIME_BIN" || die "This installation was not changed"
 info "Stopping verified Runtime processes for this installation so the new version can be installed..."
-installer_runtime_control "$DATA_DIR" "${INSTALL_DIR}/elastos" true \
+# An older installation runs its Runtime from the elastos command path.
+RECORDED_BIN="$(recorded_runtime "$DATA_DIR")"
+if [[ -n "$RECORDED_BIN" && "$RECORDED_BIN" != "$RUNTIME_BIN" ]]; then
+    installer_runtime_control "$DATA_DIR" "$RECORDED_BIN" true \
+        || die "Close this installation's Runtime and retry; its existing files were preserved"
+fi
+installer_runtime_control "$DATA_DIR" "$RUNTIME_BIN" true \
     || die "Close this installation's Runtime and retry; its existing files were preserved"
 if [[ "${EXISTING_INSTALL:-true}" == true ]]; then
     info "Open Home again after installation to reconnect."
@@ -1937,14 +2226,16 @@ fi
 
 # One journaled transaction replaces the Runtime, trusted sources and the
 # verified release pair; an interrupted run restores the previous set.
-info "Installing binary to $(display_path "${INSTALL_DIR}/elastos")..."
+info "Installing binary to $(display_path "$RUNTIME_BIN")..."
 "${INSTALL_RELEASE[@]}" || die "The previous installation was preserved"
-ok "Installed ElastOS ${RELEASE_VERSION} to $(display_path "${INSTALL_DIR}/elastos")"
+link_runtime_command "$RUNTIME_BIN" "${INSTALL_DIR}/elastos" \
+    || die "Could not link $(display_path "${INSTALL_DIR}/elastos") to the Runtime; run the installer again"
+ok "Installed ElastOS ${RELEASE_VERSION} to $(display_path "$RUNTIME_BIN")"
 
 PRINCIPAL_ROOT_BACKUP_DIR="${DATA_DIR}/backups/principal-root-upgrade-$(date -u +%s)-$$"
 info "Verifying and upgrading configured protected roots while Runtime is stopped..."
 # The receipt stays in the backup directory; the terminal gets one line.
-"${INSTALL_DIR}/elastos" principal-root-upgrade \
+"$RUNTIME_BIN" principal-root-upgrade \
     --data-dir "${DATA_DIR}" \
     --backup-dir "${PRINCIPAL_ROOT_BACKUP_DIR}" >/dev/null
 ok "Protected roots are ready"

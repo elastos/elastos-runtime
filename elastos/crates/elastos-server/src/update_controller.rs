@@ -93,6 +93,7 @@ const LAUNCH_ENVIRONMENT: &[&str] = &[
     "ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_PRINCIPAL_ID",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_SESSION_ID",
+    "ELASTOS_SERVICE",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_PROOF_BINDING_ID",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_GRANT_ID",
     "ELASTOS_HOME_CLI_GATEWAY_API_URL",
@@ -1293,7 +1294,9 @@ impl Controller {
         })?;
         self.publish_ready_result()?;
         println!("Home: http://localhost:{BROWSER_HOME_PORT}/home/");
-        println!("Keep this terminal open. Press Ctrl+C to stop Home.");
+        if !crate::home_service::service_mode() {
+            println!("Keep this terminal open. Press Ctrl+C to stop Home.");
+        }
         Ok(())
     }
 

@@ -4,6 +4,7 @@
 
 mod channel;
 mod rescue;
+mod runtime_location;
 
 pub use channel::{find_channel_mismatch, verify_source_channel, ReleaseChannelMismatch};
 
@@ -498,6 +499,15 @@ fn verify_installed_binary_version_output(
 /// Restore an interrupted offline installation before opening release transport.
 /// Check-only callers retain their read-only behavior by omitting this hook.
 pub fn recover_pending_installation(data_dir: &Path) -> anyhow::Result<()> {
+    recover_pending_installation_with(data_dir, |binary| {
+        crate::home_service::UpdatePause::after_recovery(data_dir, binary)
+    })
+}
+
+fn recover_pending_installation_with<'a>(
+    data_dir: &Path,
+    home_service: impl FnOnce(&Path) -> anyhow::Result<Option<crate::home_service::UpdatePause<'a>>>,
+) -> anyhow::Result<()> {
     let sources = load_trusted_sources(data_dir)?;
     let Some(source) = sources.default_source() else {
         return Ok(());
@@ -508,6 +518,9 @@ pub fn recover_pending_installation(data_dir: &Path) -> anyhow::Result<()> {
         PathBuf::from(&source.install_path)
     };
     if InstallTransaction::has_pending_recovery(&binary) {
+        // Home's service stepped aside for this journal; it starts once recovery
+        // has released the writer (dropped after the transaction below).
+        let _home_service = home_service(&binary)?;
         let transaction = InstallTransaction::acquire(data_dir, &binary)?;
         let _offline = crate::host_lock::acquire_host_process_lock(
             transaction.data_dir(),
@@ -537,114 +550,19 @@ pub fn install_release(
     candidate: [&Path; 4],
     check: bool,
 ) -> anyhow::Result<()> {
-    let [executable, sources, head, release] = candidate.map(std::fs::read);
-    let (executable, sources, head, release) = (executable?, sources?, head?, release?);
-    let config: crate::sources::TrustedSourcesConfig = serde_json::from_slice(&sources)?;
-    let source = config
-        .default_source()
-        .context("installer trusted source is missing")?;
-    crate::installed_release::admit_candidate(binary, source, &executable, &head, &release)?;
-    // A refused path must not gain an installation lock, so compare before taking it.
-    if let Some(current) = installed_source(data_dir) {
-        ensure_recorded_install_path(&current, binary)?;
-    }
-    let mut transaction = InstallTransaction::acquire(data_dir, binary)?;
-    if transaction.restart_record_if_any()?.is_some() {
-        let rescued = match transaction.pre_activation_restart_request_id()? {
-            Some(id) => rescue::rescue_abandoned_pre_activation_restart(&transaction, source, &id)?,
-            None => false,
-        };
-        if !rescued {
-            anyhow::bail!("A Home update is still in progress. Open Home to let it finish, then run the installer again; this installation was not changed.");
-        }
-        drop(transaction);
-        transaction = InstallTransaction::acquire(data_dir, binary)?;
-    } else if crate::update_controller::has_queued_update(transaction.data_dir())? {
-        anyhow::bail!("A Home update is still in progress. Open Home to let it finish, then run the installer again; this installation was not changed.");
-    }
-    if InstallTransaction::has_pending_recovery(transaction.binary_path()) {
-        // Restore an interrupted install or update before this release is admitted.
-        let offline = crate::host_lock::acquire_host_process_lock(
-            transaction.data_dir(),
-            "update",
-            "offline",
-        )?;
-        transaction.recover()?;
-        drop((offline, transaction));
-        // Recovery keeps its journal's layout; the next writer selects the current one.
-        transaction = InstallTransaction::acquire(data_dir, binary)?;
-    }
-    verify_install_target(transaction.data_dir(), transaction.binary_path(), source)?;
-    if check {
-        return Ok(());
-    }
-    let _offline =
-        crate::host_lock::acquire_host_process_lock(transaction.data_dir(), "update", "offline")?;
-    transaction.prepare(&[
-        (ReleaseFile::RuntimeBinary, executable.as_slice()),
-        (ReleaseFile::Sources, sources.as_slice()),
-        (ReleaseFile::ReleaseHead, head.as_slice()),
-        (ReleaseFile::ReleaseManifest, release.as_slice()),
-    ])?;
-    transaction.commit_checked(|| Ok(()))
+    runtime_location::install_release_at(data_dir, binary, None, candidate, check)
 }
 
-fn verify_install_target(
+/// Variant that also migrates a pre-0.8 Runtime at `link` into `binary`
+/// inside `<data_dir>/bin`.
+pub fn install_release_at(
     data_dir: &Path,
     binary: &Path,
-    source: &crate::sources::TrustedSource,
+    link: Option<&Path>,
+    candidate: [&Path; 4],
+    check: bool,
 ) -> anyhow::Result<()> {
-    if let Some(current) = installed_source(data_dir) {
-        ensure_recorded_install_path(&current, binary)?;
-        anyhow::ensure!(
-            compare_release_versions(&current.installed_version, &source.installed_version)?
-                != Ordering::Less,
-            "Release {} is older than the installed release {}; this installation was not changed.",
-            source.installed_version,
-            current.installed_version
-        );
-        verify_installer_channel(&current, &source.channel)?;
-    } else {
-        // Without a release record an existing Runtime could be newer than this one.
-        anyhow::ensure!(
-            std::fs::symlink_metadata(binary).is_err(),
-            "{} is installed, but this Home's release record (sources.json) is missing or unreadable, so the installer cannot tell whether this release is older. Move that Runtime aside, then run the installer again; this installation was not changed.",
-            binary.display()
-        );
-    }
-    Ok(())
-}
-
-fn installed_source(data_dir: &Path) -> Option<crate::sources::TrustedSource> {
-    load_trusted_sources(data_dir)
-        .ok()
-        .and_then(|config| config.default_source().cloned())
-        .filter(|current| !current.installed_version.is_empty())
-}
-
-fn ensure_recorded_install_path(
-    current: &crate::sources::TrustedSource,
-    binary: &Path,
-) -> anyhow::Result<()> {
-    let installed = Path::new(&current.install_path);
-    let requested = binary
-        .parent()
-        .and_then(|parent| std::fs::canonicalize(parent).ok())
-        .zip(binary.file_name())
-        .map(|(parent, name)| parent.join(name));
-    if let (Some(Ok(parent)), Some(name), Some(requested)) = (
-        installed.parent().map(std::fs::canonicalize),
-        installed.file_name(),
-        requested,
-    ) {
-        anyhow::ensure!(
-            parent.join(name) == requested,
-            "This Home's Runtime is installed at {}. Run the installer with --install-dir {}; this installation was not changed.",
-            installed.display(),
-            parent.display()
-        );
-    }
-    Ok(())
+    runtime_location::install_release_at(data_dir, binary, link, candidate, check)
 }
 
 /// Main update flow. Discovers the latest release, verifies signatures, and installs.
@@ -1672,6 +1590,9 @@ async fn run_upgrade_with_restart(
         } else {
             PathBuf::from(&source.install_path)
         };
+        // Home under its service stops before the swap and starts again when
+        // this returns, after the transaction below releases the lock.
+        let _home_service = crate::home_service::UpdatePause::begin(data_dir, &bin_path)?;
         let transaction = InstallTransaction::acquire(data_dir, &bin_path)?;
         transaction.recover()?;
         anyhow::ensure!(
@@ -5730,6 +5651,190 @@ mod tests {
                 assert!(!InstallTransaction::has_pending_recovery(&binary));
                 assert!(!binary.with_file_name(".elastos.install.lock").exists());
             }
+        }
+
+        #[tokio::test]
+        async fn installer_moves_a_legacy_runtime_into_the_data_folder_after_restoring_it() {
+            let (fixture, data, legacy) = migrated().await;
+            let candidates = tempfile::tempdir().unwrap();
+            let interrupted = candidate(candidates.path(), &legacy, "0.7.2", 7);
+            interrupt(&data, &legacy, &interrupted, false);
+            assert!(InstallTransaction::has_pending_recovery(&legacy));
+            let binary = data.join("bin/elastos");
+            std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            let next = candidate(candidates.path(), &binary, "0.7.2", 7);
+            let paths = next.each_ref().map(PathBuf::as_path);
+            let before = files(fixture.path(), false);
+            let error = install_release(&data, &binary, paths, true).unwrap_err();
+            assert!(error.to_string().contains("--install-dir"), "{error:#}");
+            assert_eq!(files(fixture.path(), false), before);
+
+            install_release_at(&data, &binary, Some(&legacy), paths, true).unwrap();
+            assert!(!InstallTransaction::has_pending_recovery(&legacy));
+            assert_eq!(std::fs::read(&legacy).unwrap(), runtime("0.7.1"));
+            assert!(!binary.exists());
+
+            install_release_at(&data, &binary, Some(&legacy), paths, false).unwrap();
+            assert_eq!(std::fs::read(&binary).unwrap(), runtime("0.7.2"));
+            let sources = load_trusted_sources(&data).unwrap();
+            let source = sources.default_source().unwrap();
+            assert_eq!(
+                std::fs::canonicalize(&source.install_path).unwrap(),
+                std::fs::canonicalize(&binary).unwrap()
+            );
+            assert_eq!(source.installed_version, "0.7.2");
+            assert!(!legacy.with_file_name(".elastos.install.lock").exists());
+            assert!(!InstallTransaction::has_pending_recovery(&binary));
+            assert_eq!(
+                std::fs::read(data.join("user-data.txt")).unwrap(),
+                b"owner data\n"
+            );
+            let later = candidate(candidates.path(), &binary, "0.7.3", 7);
+            install(&data, &binary, &later).unwrap();
+            assert_eq!(std::fs::read(&binary).unwrap(), runtime("0.7.3"));
+        }
+
+        #[tokio::test]
+        async fn installer_refuses_a_runtime_directory_linked_outside_the_data_folder() {
+            let (fixture, data, legacy) = migrated().await;
+            let outside = fixture.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("sentinel"), b"outside stays\n").unwrap();
+            std::os::unix::fs::symlink(&outside, data.join("bin")).unwrap();
+            let binary = data.join("bin/elastos");
+            let candidates = tempfile::tempdir().unwrap();
+            let next = candidate(candidates.path(), &binary, "0.7.2", 7);
+            let paths = next.each_ref().map(PathBuf::as_path);
+            let sources = std::fs::read(data.join("sources.json")).unwrap();
+            for check in [true, false] {
+                let error =
+                    install_release_at(&data, &binary, Some(&legacy), paths, check).unwrap_err();
+                assert!(
+                    error.to_string().contains("must be a real directory"),
+                    "{error:#}"
+                );
+                assert_eq!(std::fs::read(data.join("sources.json")).unwrap(), sources);
+                assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+                assert_eq!(std::fs::read(&legacy).unwrap(), runtime("0.7.1"));
+            }
+        }
+
+        #[tokio::test]
+        async fn a_runtime_directory_swapped_for_a_link_after_its_check_is_refused() {
+            let (fixture, data, _legacy) = migrated().await;
+            let binary = data.join("bin/elastos");
+            std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            let checked = runtime_location::require_runtime_directory(&data, &binary).unwrap();
+            let outside = fixture.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::rename(data.join("bin"), fixture.path().join("moved-bin")).unwrap();
+            std::os::unix::fs::symlink(&outside, data.join("bin")).unwrap();
+            let transaction = InstallTransaction::acquire(&data, &binary).unwrap();
+            let error =
+                runtime_location::bound_runtime_directory(&transaction, Some(checked)).unwrap_err();
+            assert!(
+                error.to_string().contains("Runtime directory changed"),
+                "{error:#}"
+            );
+            drop(transaction);
+            std::fs::remove_file(data.join("bin")).unwrap();
+            std::fs::create_dir(data.join("bin")).unwrap();
+            let restored = runtime_location::require_runtime_directory(&data, &binary).unwrap();
+            assert_ne!(restored, checked);
+        }
+
+        #[tokio::test]
+        async fn cli_recovery_starts_the_home_service_that_stepped_aside_after_releasing_the_writer(
+        ) {
+            use crate::home_service::{Manager, Platform, Spec, UpdatePause};
+            use std::os::unix::process::ExitStatusExt;
+
+            struct Recording {
+                binary: PathBuf,
+                writer: PathBuf,
+                calls: std::sync::Mutex<Vec<String>>,
+            }
+            impl Recording {
+                fn calls(&self) -> Vec<String> {
+                    self.calls
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone()
+                }
+            }
+            impl Manager for Recording {
+                fn run(
+                    &self,
+                    program: &str,
+                    args: &[&std::ffi::OsStr],
+                ) -> std::io::Result<std::process::Output> {
+                    let words: Vec<String> =
+                        args.iter().map(|a| a.to_string_lossy().into()).collect();
+                    let writer_free =
+                        crate::install_transaction::InstallationGuard::acquire(&self.writer)
+                            .is_ok();
+                    let call = format!(
+                        "{program} {} pending={} writer_free={writer_free}",
+                        words.join(" "),
+                        InstallTransaction::has_pending_recovery(&self.binary)
+                    );
+                    self.calls
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(call);
+                    let stdout = if words.get(1).map(String::as_str) == Some("show") {
+                        b"ActiveState=inactive\nSubState=dead\nNRestarts=0\nResult=success\n"
+                            .to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout,
+                        stderr: Vec::new(),
+                    })
+                }
+            }
+
+            let (fixture, data, binary) = migrated().await;
+            let candidates = tempfile::tempdir().unwrap();
+            let interrupted = candidate(candidates.path(), &binary, "0.7.2", 7);
+            interrupt(&data, &binary, &interrupted, false);
+            assert!(InstallTransaction::has_pending_recovery(&binary));
+            let spec = Spec {
+                platform: Platform::Linux,
+                home: fixture.path().join("home"),
+                data_dir: data.clone(),
+                xdg_config_home: None,
+                xdg_data_home: None,
+                path: "/usr/bin:/bin".into(),
+                lang: None,
+            };
+            std::fs::create_dir_all(spec.definition().parent().unwrap()).unwrap();
+            std::fs::write(spec.definition(), spec.render().unwrap()).unwrap();
+            let manager = Recording {
+                binary: binary.clone(),
+                writer: std::fs::canonicalize(binary.parent().unwrap()).unwrap(),
+                calls: std::sync::Mutex::new(Vec::new()),
+            };
+            recover_pending_installation_with(&data, |binary| {
+                UpdatePause::plan(spec.clone(), &manager, binary, false)
+            })
+            .unwrap();
+            assert!(!InstallTransaction::has_pending_recovery(&binary));
+            assert_eq!(std::fs::read(&binary).unwrap(), runtime("0.7.1"));
+            let calls = manager.calls();
+            assert!(
+                calls.contains(
+                    &"systemctl --user start elastos-home.service pending=false writer_free=true"
+                        .to_string()
+                ),
+                "{calls:#?}"
+            );
+            assert!(
+                !calls.iter().any(|call| call.contains(" stop ")),
+                "{calls:#?}"
+            );
         }
 
         #[tokio::test]
