@@ -78,7 +78,35 @@ pub(in crate::api::gateway) async fn marketplace_channels(
         Ok(context) => context,
         Err(err) => return system_error_response(err),
     };
-    match market_channels_response(&state.data_dir, Some(&context)).await {
+    let started = Instant::now();
+    let source = market_catalog_source(&state).await;
+    let viewer = market_catalog_signer(&state, &headers, &source.chain_namespace).await;
+    let answer = market_channels_response(
+        &state.data_dir,
+        Some(&context),
+        viewer.as_ref(),
+        &source.pay_tokens,
+    )
+    .await;
+    if let Ok(response) = &answer {
+        let count = |wanted: ChannelState| {
+            response
+                .channels
+                .iter()
+                .filter(|channel| channel.state == wanted)
+                .count()
+        };
+        tracing::info!(
+            channels = response.channels.len(),
+            owned = count(ChannelState::Owned),
+            subscribed = count(ChannelState::Subscribed),
+            unavailable = response.unavailable,
+            signer_sent = viewer.is_some(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "marketplace channels answered"
+        );
+    }
+    match answer {
         Ok(response) => {
             // Asking is what raises the approval, so a Home whose owner never
             // opened Shops is never asked about it.
@@ -94,10 +122,15 @@ pub(in crate::api::gateway) async fn marketplace_channels(
 pub(in crate::api::gateway) async fn market_channels_response(
     data_dir: &FsPath,
     context: Option<&HomeLaunchTokenContext>,
+    viewer: Option<&DirectorySigner>,
+    pay_tokens: &[(String, u8)],
 ) -> anyhow::Result<MarketChannelsResponse> {
     let now = now_ts();
     let cache = MARKET_CHANNELS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
-    {
+    // The cache is shared by every viewer, so a signed answer, which says
+    // what one person owns and subscribes to, is neither read from it nor
+    // written to it.
+    if viewer.is_none() {
         let guard = cache.lock().await;
         if let Some(current) = guard.as_ref() {
             if now.saturating_sub(current.as_of) <= MARKETPLACE_DIRECTORY_CACHE_TTL_SECS {
@@ -123,7 +156,7 @@ pub(in crate::api::gateway) async fn market_channels_response(
             "Marketplace requested approved external HTTP channel-directory fetch",
         );
     }
-    match fetch_market_channels(data_dir).await {
+    match fetch_market_channels(data_dir, viewer, pay_tokens, now).await {
         Ok(channels) => {
             if let Some(context) = context {
                 let _ = MARKET_DIRECTORY.append_fetch_audit(
@@ -134,11 +167,13 @@ pub(in crate::api::gateway) async fn market_channels_response(
                     "Marketplace completed approved external HTTP channel-directory fetch",
                 );
             }
-            let mut guard = cache.lock().await;
-            *guard = Some(MarketChannelsCache {
-                as_of: now,
-                channels: channels.clone(),
-            });
+            if viewer.is_none() {
+                let mut guard = cache.lock().await;
+                *guard = Some(MarketChannelsCache {
+                    as_of: now,
+                    channels: channels.clone(),
+                });
+            }
             Ok(MarketChannelsResponse {
                 as_of: now,
                 stale: false,
@@ -1169,29 +1204,38 @@ pub(in crate::api::gateway) struct MarketCatalogOffer {
 /// same call answers both.
 pub(in crate::api::gateway) async fn fetch_market_channels(
     data_dir: &FsPath,
+    viewer: Option<&DirectorySigner>,
+    pay_tokens: &[(String, u8)],
+    now: u64,
 ) -> anyhow::Result<Vec<MarketChannelEntry>> {
     MARKET_DIRECTORY.validate_source(data_dir)?;
     let payload = MARKET_DIRECTORY
-        .post_graphql(
+        .post_graphql_signed_at(
+            &MARKET_DIRECTORY.endpoint(),
             MARKET_CHANNELS_QUERY,
             serde_json::json!({
                 "query": {},
                 "filters": { "limit": MARKET_CHANNELS_PAGE_LIMIT, "offset": 0 },
             }),
+            OnchainDirectoryTimeouts::DEFAULT,
+            viewer,
         )
         .await?;
-    market_channels_from_directory_payload(&payload)
+    market_channels_from_directory_payload(&payload, viewer, pay_tokens, now)
 }
 
 /// What a shop card shows and nothing else. `itemsCount` and `floorPrice` are
 /// the index's own arithmetic over chain state: useful on a card, never a term
 /// of a sale, which is read from the chain when one is made.
-pub(in crate::api::gateway) const MARKET_CHANNELS_QUERY: &str = "query FetchChannels($query: ChannelQueryInput, $filters: FilterPaginationInput) { result: fetchChannels(query: $query, filters: $filters) { total data { address name description categories itemsCount image coverImage } } }";
+pub(in crate::api::gateway) const MARKET_CHANNELS_QUERY: &str = "query FetchChannels($query: ChannelQueryInput, $filters: FilterPaginationInput) { result: fetchChannels(query: $query, filters: $filters) { total data { address name description categories itemsCount image coverImage creator { address } plans { planId label price payToken duration { value unit } } subscription { planId expireAt } } } }";
 
 pub(in crate::api::gateway) const MARKET_CHANNELS_PAGE_LIMIT: u32 = 50;
 
 pub(in crate::api::gateway) fn market_channels_from_directory_payload(
     payload: &serde_json::Value,
+    viewer: Option<&DirectorySigner>,
+    pay_tokens: &[(String, u8)],
+    now: u64,
 ) -> anyhow::Result<Vec<MarketChannelEntry>> {
     let entries = MARKET_DIRECTORY.rows(payload, "result")?;
     let mut channels = Vec::with_capacity(entries.len());
@@ -1231,9 +1275,126 @@ pub(in crate::api::gateway) fn market_channels_from_directory_payload(
                 .get("itemsCount")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or_default(),
+            state: ChannelState::from_index(entry, viewer, now),
+            plans: entry
+                .get("plans")
+                .and_then(serde_json::Value::as_array)
+                .map(|plans| {
+                    plans
+                        .iter()
+                        .filter_map(|plan| market_channel_plan(plan, pay_tokens))
+                        .take(MARKET_CHANNEL_MAX_PLANS)
+                        .collect()
+                })
+                .unwrap_or_default(),
         });
     }
     Ok(channels)
+}
+
+/// A shop card shows at most this many plans; the index has no reason to
+/// send more.
+const MARKET_CHANNEL_MAX_PLANS: usize = 8;
+
+/// One subscription plan, priced as every other price on this Home: base
+/// units in canonical `0x` hex. The index states plan prices in TOKEN units
+/// (`5` for 5 USDC), so a plan whose token this Home cannot scale is left
+/// out rather than shown with a price that could be wrong.
+fn market_channel_plan(
+    plan: &serde_json::Value,
+    pay_tokens: &[(String, u8)],
+) -> Option<MarketChannelPlan> {
+    let plan_id = u8::try_from(plan.get("planId").and_then(serde_json::Value::as_u64)?).ok()?;
+    let pay_token = evm_address(plan.get("payToken"))?;
+    let decimals = pay_tokens
+        .iter()
+        .find(|(address, _)| address == &pay_token)
+        .map(|(_, decimals)| *decimals);
+    let price = decimal_to_hex_quantity(&base_units(plan.get("price")?, decimals)?)?;
+    let duration = plan.get("duration").and_then(|duration| {
+        Some(MarketChannelPlanDuration {
+            value: duration.get("value").and_then(serde_json::Value::as_u64)?,
+            unit: bounded_directory_text(duration.get("unit")).to_ascii_lowercase(),
+        })
+        .filter(|duration| !duration.unit.is_empty())
+    });
+    Some(MarketChannelPlan {
+        plan_id,
+        label: bounded_directory_text(plan.get("label")),
+        price,
+        pay_token,
+        duration,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::api::gateway) struct MarketChannelPlan {
+    #[serde(rename = "planId")]
+    pub plan_id: u8,
+    pub label: String,
+    pub price: String,
+    #[serde(rename = "payToken")]
+    pub pay_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<MarketChannelPlanDuration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::api::gateway) struct MarketChannelPlanDuration {
+    pub value: u64,
+    pub unit: String,
+}
+
+/// What a shop card says about this person and the channel (#781). The
+/// index's answer decides it; the chain decides any subscription when one
+/// is paid for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(in crate::api::gateway) enum ChannelState {
+    /// The viewer created the channel.
+    Owned,
+    /// The index reports a subscription for the viewer that has not ended.
+    Subscribed,
+    None,
+}
+
+impl ChannelState {
+    /// Compared here, so the creator's address never reaches the page.
+    fn from_index(entry: &serde_json::Value, viewer: Option<&DirectorySigner>, now: u64) -> Self {
+        let Some(viewer) = viewer else {
+            return Self::None;
+        };
+        let creator = evm_address(entry.get("creator").and_then(|creator| creator.get("address")));
+        if creator.as_deref() == Some(viewer.address()) {
+            return Self::Owned;
+        }
+        match entry.get("subscription") {
+            Some(subscription) if subscription.is_object() => {
+                if subscription_ended(subscription.get("expireAt"), now) {
+                    Self::None
+                } else {
+                    Self::Subscribed
+                }
+            }
+            _ => Self::None,
+        }
+    }
+}
+
+/// Whether a subscription's end is known and has passed. The index's unit
+/// for `expireAt` is not documented, so a value too large to be seconds is
+/// read as milliseconds (as `createdAt` is). An end it does not state, or
+/// states in another form, is not taken as an end.
+fn subscription_ended(expire_at: Option<&serde_json::Value>, now: u64) -> bool {
+    let Some(value) = expire_at.and_then(whole_number) else {
+        return false;
+    };
+    let seconds = if value > 100_000_000_000 {
+        value / 1000
+    } else {
+        value
+    };
+    seconds <= now
 }
 
 /// A channel picture, but only when the index answered with something this
@@ -1339,6 +1500,9 @@ pub(in crate::api::gateway) struct MarketChannelEntry {
     pub categories: Vec<String>,
     #[serde(rename = "itemsCount")]
     pub items_count: u64,
+    pub state: ChannelState,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<MarketChannelPlan>,
 }
 
 #[derive(Debug, Serialize)]

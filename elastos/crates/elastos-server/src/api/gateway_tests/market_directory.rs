@@ -364,7 +364,7 @@ fn test_market_directory_errors_are_not_an_empty_market() {
         "errors": [{ "message": "Field \"itemsCount\" is not defined by type \"Channel\"." }],
         "data": { "result": null }
     });
-    let err = market_channels_from_directory_payload(&refused).unwrap_err();
+    let err = market_channels_from_directory_payload(&refused, None, &[], 0).unwrap_err();
     assert!(err.to_string().contains("not defined by type"), "{err}");
 
     let answered = json!({
@@ -379,7 +379,7 @@ fn test_market_directory_errors_are_not_an_empty_market() {
             { "address": "0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0", "name": "Non-Media Sandbox" }
         ] } }
     });
-    let channels = market_channels_from_directory_payload(&answered).unwrap();
+    let channels = market_channels_from_directory_payload(&answered, None, &[], 0).unwrap();
     assert_eq!(channels.len(), 2);
     // Addresses are stored lowercase, so a directory that spells one
     // differently still matches what this Home holds.
@@ -399,7 +399,7 @@ fn test_market_directory_errors_are_not_an_empty_market() {
             { "name": "No address at all" }
         ] } }
     });
-    assert!(market_channels_from_directory_payload(&malformed)
+    assert!(market_channels_from_directory_payload(&malformed, None, &[], 0)
         .unwrap()
         .is_empty());
 }
@@ -418,7 +418,7 @@ fn test_market_directory_bounds_what_the_index_says() {
             "categories": (0..40).map(|index| format!("c{index}")).collect::<Vec<_>>(),
         }] } }
     });
-    let channels = market_channels_from_directory_payload(&answered).unwrap();
+    let channels = market_channels_from_directory_payload(&answered, None, &[], 0).unwrap();
     assert_eq!(channels[0].name.chars().count(), 256);
     assert_eq!(channels[0].description.chars().count(), 256);
     assert_eq!(channels[0].categories.len(), 8);
@@ -569,7 +569,7 @@ fn test_market_directory_takes_only_a_cid_for_a_channel_picture() {
             { "address": "0x472244761299916b1a5271fbb070b49632ef078a", "name": "AFF", "image": "" }
         ] } }
     });
-    let channels = market_channels_from_directory_payload(&answered).unwrap();
+    let channels = market_channels_from_directory_payload(&answered, None, &[], 0).unwrap();
     assert_eq!(channels.len(), 3);
     assert_eq!(
         channels[0].image_cid,
@@ -598,7 +598,7 @@ fn test_market_directory_takes_only_a_cid_for_a_channel_picture() {
                 { "address": "0x472244761299916b1a5271fbb070b49632ef078a", "image": refused }
             ] } }
         });
-        let channels = market_channels_from_directory_payload(&payload).unwrap();
+        let channels = market_channels_from_directory_payload(&payload, None, &[], 0).unwrap();
         assert!(
             channels[0].image_cid.is_empty(),
             "a channel picture must not be fetched from {refused:?}"
@@ -615,7 +615,7 @@ fn test_market_directory_takes_only_a_cid_for_a_channel_picture() {
                 { "address": "0x472244761299916b1a5271fbb070b49632ef078a", "image": accepted }
             ] } }
         });
-        let channels = market_channels_from_directory_payload(&payload).unwrap();
+        let channels = market_channels_from_directory_payload(&payload, None, &[], 0).unwrap();
         assert_eq!(channels[0].image_cid, accepted);
     }
 }
@@ -643,7 +643,7 @@ fn test_market_directory_hands_the_page_a_cid_and_never_a_url() {
             "coverImageURL": "thumbnail:1789921246918.jpg"
         }] } }
     });
-    let channels = market_channels_from_directory_payload(&answered).unwrap();
+    let channels = market_channels_from_directory_payload(&answered, None, &[], 0).unwrap();
     let serialized = serde_json::to_string(&channels[0]).unwrap();
     assert!(
         serialized.contains("\"imageCid\":\"QmYtisnG1wCaUCAGp3hi2xKKeaTzMFhvxyFf1crWaTyoRH\""),
@@ -875,7 +875,7 @@ fn test_directory_keeps_rows_that_arrived_with_complaints() {
             { "address": "0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0", "name": "Complained about" }
         ] } }
     });
-    let channels = market_channels_from_directory_payload(&payload).unwrap();
+    let channels = market_channels_from_directory_payload(&payload, None, &[], 0).unwrap();
     assert_eq!(
         channels.len(),
         2,
@@ -887,12 +887,12 @@ fn test_directory_keeps_rows_that_arrived_with_complaints() {
         "errors": [{ "message": "Field \"access\" is not defined by type \"ChannelQueryInput\"." }],
         "data": { "result": null }
     });
-    let err = market_channels_from_directory_payload(&refused).unwrap_err();
+    let err = market_channels_from_directory_payload(&refused, None, &[], 0).unwrap_err();
     assert!(err.to_string().contains("not defined by type"), "{err}");
 
     // And an answer that is neither rows nor errors is neither.
     let empty = json!({ "data": { "result": null } });
-    assert!(market_channels_from_directory_payload(&empty).is_err());
+    assert!(market_channels_from_directory_payload(&empty, None, &[], 0).is_err());
 }
 
 /// How a GraphQL answer is read is decided in one place, for every surface
