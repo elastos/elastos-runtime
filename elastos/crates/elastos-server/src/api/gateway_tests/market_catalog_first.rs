@@ -216,7 +216,18 @@ async fn spawn_recording_server(
     (format!("http://{addr}/graphql"), seen)
 }
 
-const EMPTY_CATALOG: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"data\":{\"result\":{\"total\":0,\"data\":[]}}}";
+/// An index answer with no items; its length is counted from the body, so
+/// the reply can never announce more bytes than it sends.
+fn empty_catalog() -> &'static str {
+    static REPLY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    REPLY.get_or_init(|| {
+        let body = r#"{"data":{"result":{"total":0,"data":[]}}}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    })
+}
 
 fn test_timeouts() -> OnchainDirectoryTimeouts {
     OnchainDirectoryTimeouts {
@@ -227,7 +238,7 @@ fn test_timeouts() -> OnchainDirectoryTimeouts {
 
 #[tokio::test]
 async fn signed_catalog_read_sends_the_address_as_x_eth_signer() {
-    let (endpoint, seen) = spawn_recording_server(EMPTY_CATALOG).await;
+    let (endpoint, seen) = spawn_recording_server(empty_catalog()).await;
     let signer = DirectorySigner::parse(SIGNER).unwrap();
     MARKET_DIRECTORY
         .post_graphql_signed_at(
@@ -250,7 +261,7 @@ async fn signed_catalog_read_sends_the_address_as_x_eth_signer() {
 
 #[tokio::test]
 async fn unsigned_catalog_read_sends_no_signer() {
-    let (endpoint, seen) = spawn_recording_server(EMPTY_CATALOG).await;
+    let (endpoint, seen) = spawn_recording_server(empty_catalog()).await;
     MARKET_DIRECTORY
         .post_graphql_signed_at(
             &endpoint,
@@ -270,7 +281,7 @@ async fn unsigned_catalog_read_sends_no_signer() {
 /// failed read, never a second request carrying the address.
 #[tokio::test]
 async fn signed_catalog_read_refuses_a_redirect() {
-    let (elsewhere, elsewhere_seen) = spawn_recording_server(EMPTY_CATALOG).await;
+    let (elsewhere, elsewhere_seen) = spawn_recording_server(empty_catalog()).await;
     let redirect: &'static str = Box::leak(
         format!(
             "HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
