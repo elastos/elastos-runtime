@@ -693,7 +693,7 @@ fn test_market_catalog_converts_the_index_dialect() {
         "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913".to_string(),
         6u8,
     )];
-    let items = market_catalog_from_payload(&payload, &usdc).unwrap();
+    let items = market_catalog_from_payload(&payload, &usdc_source(&usdc)).unwrap();
     assert_eq!(items.len(), 1);
     let item = &items[0];
     // Addresses are lowercased, whatever case the index used.
@@ -740,18 +740,16 @@ fn test_market_catalog_refuses_a_price_it_cannot_scale() {
     // price is not converted into a number that would look authoritative.
     let unknown = market_catalog_from_payload(
         &row(json!(0.1), "0x1111111111111111111111111111111111111111"),
-        &usdc,
+        &usdc_source(&usdc),
     )
     .unwrap();
     assert_eq!(unknown[0].price, "");
-    assert_eq!(unknown[0].access_state, "price_unavailable");
 
     // More precision than the token has is refused rather than rounded:
     // rounding a price is changing it.
     let too_precise =
-        market_catalog_from_payload(&row(json!(0.123_456_789), usdc_address), &usdc).unwrap();
+        market_catalog_from_payload(&row(json!(0.123_456_789), usdc_address), &usdc_source(&usdc)).unwrap();
     assert_eq!(too_precise[0].price, "");
-    assert_eq!(too_precise[0].access_state, "price_unavailable");
 
     // Whole numbers, strings and zero all convert exactly.
     for (given, expected) in [
@@ -760,9 +758,8 @@ fn test_market_catalog_refuses_a_price_it_cannot_scale() {
         (json!(0.000001), "1"),
         (json!(0), "0"),
     ] {
-        let items = market_catalog_from_payload(&row(given.clone(), usdc_address), &usdc).unwrap();
+        let items = market_catalog_from_payload(&row(given.clone(), usdc_address), &usdc_source(&usdc)).unwrap();
         assert_eq!(items[0].price, expected, "price {given}");
-        assert_eq!(items[0].access_state, "available", "price {given}");
     }
 }
 
@@ -791,7 +788,7 @@ fn test_market_catalog_drops_what_it_cannot_use() {
         { "contractAddress": "0x1431cf1924654df027d9d7184a9e721b42a10ce4", "hexTokenID": "0x9",
           "metadata": { "kid": "27df70c564295e2fbc1967719ffdb12e" } }
     ] } } });
-    let items = market_catalog_from_payload(&payload, &usdc).unwrap();
+    let items = market_catalog_from_payload(&payload, &usdc_source(&usdc)).unwrap();
     let kept: Vec<(&str, &str)> = items
         .iter()
         .map(|item| (item.token_id.as_str(), item.content_access_id.as_str()))
@@ -851,101 +848,12 @@ fn test_market_catalog_expands_exponent_prices() {
         ("2e1", "20000000"),
         ("1.5e3", "1500000000"),
     ] {
-        let items = market_catalog_from_payload(&row(given), &usdc).unwrap();
+        let items = market_catalog_from_payload(&row(given), &usdc_source(&usdc)).unwrap();
         assert_eq!(items[0].price, expected, "price {given}");
     }
     // A ninth decimal place cannot be expressed in a six-decimal token.
-    let items = market_catalog_from_payload(&row("1e-9"), &usdc).unwrap();
+    let items = market_catalog_from_payload(&row("1e-9"), &usdc_source(&usdc)).unwrap();
     assert_eq!(items[0].price, "");
-    assert_eq!(items[0].access_state, "price_unavailable");
-}
-
-/// An item is something to buy until this Home holds a listing for it, and
-/// the join that decides is made on the names the chain uses.
-#[test]
-fn test_market_catalog_item_is_buyable_until_this_home_holds_it() {
-    let usdc = vec![(
-        "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913".to_string(),
-        6u8,
-    )];
-    let payload = json!({ "data": { "result": { "data": [{
-        "contractAddress": "0x1431cf1924654df027d9d7184a9e721b42a10ce4",
-        "hexTokenID": "0x9",
-        "paymentToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
-        "price": "1.25",
-        "metadata": { "kid": "27df70c564295e2fbc1967719ffdb12e" }
-    }] } } });
-    let item = &market_catalog_from_payload(&payload, &usdc).unwrap()[0];
-    assert_eq!(item.access_state, "available");
-    // No listing of this Home's own, so nothing to open and nothing to name.
-    assert!(item.mint_id.is_empty());
-    // And the mint id stays out of the answer entirely rather than arriving
-    // as an empty string a surface would have to test for.
-    let serialized = serde_json::to_string(item).unwrap();
-    assert!(!serialized.contains("mintId"), "{serialized}");
-    assert!(
-        serialized.contains("\"accessState\":\"available\""),
-        "{serialized}"
-    );
-}
-
-/// STAB-04 (J2-F1). The shelf leaves Granted and Asset listings out, so for a
-/// channel-granted or bought copy the catalog row is the page's only record of
-/// it: the join names the held mint's kind, which decides its viewer, in the
-/// same two words the shelf row uses.
-#[test]
-fn stab_04_the_catalog_join_names_the_kind_of_a_held_mint() {
-    use crate::protected_content_config::tests::{owner_only_dir, safe_ancestor_tempdir};
-    let temp = safe_ancestor_tempdir();
-    let data_dir = temp.path().join("home");
-    owner_only_dir(&data_dir);
-    owner_only_dir(&data_dir.join("protected-content"));
-    let principal = "person:local:stab-04-viewer";
-    let record = crate::protected_content_runtime::tests::runtime_custody_listing_record_for_test(
-        elastos_protected_content_contracts::Digest32::new([0x04; 32]),
-        principal,
-        "Film",
-        1,
-    );
-    crate::protected_content_runtime::persist_runtime_custody_listing(&data_dir, &record).unwrap();
-    let held = |token_id: &str| MarketCatalogItem {
-        ledger: record.package.ledger.clone(),
-        token_id: token_id.to_string(),
-        operative: String::new(),
-        seller_address: String::new(),
-        content_access_id: "27df70c564295e2fbc1967719ffdb12e".to_string(),
-        content_cid: String::new(),
-        metadata_cid: String::new(),
-        display_name: "Film".to_string(),
-        content_category: "video".to_string(),
-        price: "0".to_string(),
-        pay_token: String::new(),
-        quantity: 1,
-        op_type: 1,
-        views: 0,
-        published_at: 1,
-        mint_id: String::new(),
-        content_kind: String::new(),
-        access_state: "available".to_string(),
-    };
-    let mut items = vec![held(&record.package.token_id), held("0x9")];
-    mark_held_market_catalog_items(
-        &data_dir,
-        principal,
-        Some(record.package.chain_namespace.as_str()),
-        &mut items,
-    );
-    assert_eq!(
-        items[0].mint_id, record.package.mint_id,
-        "precondition: held"
-    );
-    assert_eq!(items[0].content_kind, "media");
-    let serialized = serde_json::to_value(&items[0]).unwrap();
-    assert_eq!(serialized["contentKind"], "media", "{serialized}");
-    // An item this Home holds nothing for names no kind at all.
-    assert!(items[1].content_kind.is_empty());
-    let serialized = serde_json::to_string(&items[1]).unwrap();
-    assert!(!serialized.contains("contentKind"), "{serialized}");
 }
 
 /// Rows and errors arrive together, and the rows are still rows.
@@ -1061,26 +969,25 @@ fn test_market_catalog_reads_each_price_in_its_own_scale() {
     // A listing's price is base units already: 0.2 USDC is 200000, and 200000
     // is what must come out -- not 200000000000.
     let listed = json!([{ "price": 200000, "quantity": 10, "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913" }]);
-    let items = market_catalog_from_payload(&row(listed, json!(0.2)), &usdc).unwrap();
+    let items = market_catalog_from_payload(&row(listed, json!(0.2)), &usdc_source(&usdc)).unwrap();
     assert_eq!(items[0].price, "200000");
     assert_eq!(items[0].quantity, 10);
 
     // With no listing, the headline price is in token units and is scaled.
-    let items = market_catalog_from_payload(&row(json!([]), json!(0.2)), &usdc).unwrap();
+    let items = market_catalog_from_payload(&row(json!([]), json!(0.2)), &usdc_source(&usdc)).unwrap();
     assert_eq!(items[0].price, "200000");
 
     // A listing price with a fraction is not base units, whatever it claims.
     // It is not read at the wrong scale; the item's headline price answers
     // instead, which is in a scale this Home does know how to read.
     let odd = json!([{ "price": 0.2, "quantity": 1, "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913" }]);
-    let items = market_catalog_from_payload(&row(odd, json!(0.2)), &usdc).unwrap();
+    let items = market_catalog_from_payload(&row(odd, json!(0.2)), &usdc_source(&usdc)).unwrap();
     assert_eq!(items[0].price, "200000");
 
     // And when neither can be read, the card shows no price rather than a
     // number arrived at by guessing.
-    let items = market_catalog_from_payload(&row(json!([]), json!("not a price")), &usdc).unwrap();
+    let items = market_catalog_from_payload(&row(json!([]), json!("not a price")), &usdc_source(&usdc)).unwrap();
     assert_eq!(items[0].price, "");
-    assert_eq!(items[0].access_state, "price_unavailable");
 }
 
 /// What the directory test server does with one accepted connection.
@@ -1173,7 +1080,7 @@ async fn test_directory_retries_once_after_a_transport_error() {
     ])
     .await;
     let dir = approved_market_directory();
-    let items = fetch_market_catalog_at(dir.path(), &[], &endpoint, short_directory_timeouts())
+    let items = fetch_market_catalog_at(dir.path(), &MarketCatalogSource::default(), &endpoint, short_directory_timeouts(), None)
         .await
         .expect("the retry answers");
     assert!(items.is_empty());
@@ -1188,7 +1095,7 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
     let (endpoint, accepted) =
         spawn_directory_server(vec![DirectoryReply::Stall, DirectoryReply::Stall]).await;
     let dir = approved_market_directory();
-    let error = fetch_market_catalog_at(dir.path(), &[], &endpoint, short_directory_timeouts())
+    let error = fetch_market_catalog_at(dir.path(), &MarketCatalogSource::default(), &endpoint, short_directory_timeouts(), None)
         .await
         .expect_err("two transport errors");
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -1214,7 +1121,7 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
     let refused = format!("http://{}/graphql", closed.local_addr().unwrap());
     drop(closed);
     assert!(
-        fetch_market_catalog_at(dir.path(), &[], &refused, short_directory_timeouts())
+        fetch_market_catalog_at(dir.path(), &MarketCatalogSource::default(), &refused, short_directory_timeouts(), None)
             .await
             .is_err()
     );
@@ -1231,7 +1138,7 @@ async fn test_directory_does_not_retry_an_http_error_status() {
         ])
         .await;
         let dir = approved_market_directory();
-        let error = fetch_market_catalog_at(dir.path(), &[], &endpoint, short_directory_timeouts())
+        let error = fetch_market_catalog_at(dir.path(), &MarketCatalogSource::default(), &endpoint, short_directory_timeouts(), None)
             .await
             .expect_err("an error status is not retried into a success");
         assert!(error.to_string().contains(&status.to_string()), "{error}");
@@ -1308,4 +1215,12 @@ fn test_catalog_answer_carries_runtime_finality_lag() {
         market_catalog_unavailable_answer(9, true, "x")["finalityLagSecs"],
         json!(0)
     );
+}
+
+/// Pay tokens alone, on no chain: these tests read prices, not claims.
+fn usdc_source(pay_tokens: &[(String, u8)]) -> MarketCatalogSource {
+    MarketCatalogSource {
+        pay_tokens: pay_tokens.to_vec(),
+        ..MarketCatalogSource::default()
+    }
 }

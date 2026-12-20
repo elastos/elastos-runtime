@@ -25,7 +25,14 @@ fn audit_j2_f2_a_minted_row_the_index_has_not_read_yet_still_reaches_explore() {
         "name": "1717998-uhd_3840_2160_25fps",
         "metadata": null
     }] } } });
-    let items = market_catalog_from_payload(&payload, &usdc).unwrap();
+    let items = market_catalog_from_payload(
+        &payload,
+        &MarketCatalogSource {
+            pay_tokens: usdc,
+            ..MarketCatalogSource::default()
+        },
+    )
+    .unwrap();
     assert_eq!(
         items.len(),
         1,

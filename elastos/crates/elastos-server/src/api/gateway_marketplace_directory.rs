@@ -12,6 +12,12 @@
 //! authority and is never returned to the page. A capsule that never had to
 //! learn this Home's address should not learn it to decide which button to
 //! draw.
+//!
+//! The catalog names that address to the approved index, as `x-eth-signer`,
+//! so the index can say which items the address may open (#781). The address
+//! goes to that one host: the request follows no redirect, and the address is
+//! neither logged nor returned. The index's answer decides only which button
+//! a card shows; the chain still decides every open and every payment.
 
 use super::*;
 use elastos_runtime::provider::dispatch::DispatchFence;
@@ -52,7 +58,7 @@ pub(in crate::api::gateway) const MARKET_DIRECTORY: OnchainDirectory = OnchainDi
     ],
     audit_prefix: "marketplace.market_directory",
     request_title: "Marketplace requests the channel list",
-    request_body: "Marketplace wants approved HTTP access to an on-chain index, to show the channels publishing protected items. Buying, opening and listing all work without it.",
+    request_body: "Marketplace wants approved HTTP access to an on-chain index, to show the channels and items published on chain. It sends your active wallet address to that index so it can show which items you can open. Buying, opening and listing all work without it.",
     user_agent: "ElastOS-Marketplace/0.1",
 };
 
@@ -417,34 +423,45 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    use tracing::Instrument as _;
+    let mut trace = crate::action_trace::ActionTrace::new(
+        headers
+            .get("x-elastos-action-id")
+            .and_then(|value| value.to_str().ok()),
+        "marketplace_catalog",
+        "",
+        "",
+    );
+    let mut response = marketplace_catalog_items_inner(&state, &headers)
+        .instrument(trace.span())
+        .await;
+    trace.complete(&mut response);
+    response
+}
+
+async fn marketplace_catalog_items_inner(state: &GatewayState, headers: &HeaderMap) -> Response {
     if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
         return super::gateway_custody::custody_refusal_response("protected_content_off", None);
     }
     let context = match require_home_launch_token_for_any_context(
         &state.data_dir,
-        &headers,
+        headers,
         &[MARKETPLACE_CAPSULE_ID, SYSTEM_CAPSULE_ID],
     ) {
         Ok(context) => context,
         Err(err) => return system_error_response(err),
     };
-    // Prices arrive in token units and every other price on this Home is in
-    // base units, so the table that says how to convert is read first. It is
-    // local configuration; an index being reachable does not make it so.
-    // The same source names the chain the index answers for, which is the
-    // chain this Home's holdings are joined on.
-    let source = resolve_runtime_custody_creator_mint_source(&state)
-        .await
-        .map_err(|error| {
-            tracing::warn!(error = %format!("{error:#}"), "market catalog: market source unreadable");
-        })
-        .ok();
-    let pay_tokens: Vec<(String, u8)> = source
-        .iter()
-        .flat_map(|source| source.pay_tokens.iter())
-        .map(|token| (token.address.to_ascii_lowercase(), token.decimals))
-        .collect();
-    let chain_namespace = source.as_ref().map(|source| source.chain_namespace.clone());
+    let started = Instant::now();
+    // 1. The market source: local configuration naming the chain the index
+    // answers for and how its prices scale.
+    let source = market_catalog_source(state).await;
+    let source_ms = started.elapsed().as_millis();
+    // 2. The buyer account, when this launch has wallet authority and the
+    // Wallet has an account on that chain. Optional: without one the catalog
+    // is still read, and every card offers Buy.
+    let signer = market_catalog_signer(state, headers, &source.chain_namespace).await;
+    let account_ms = started.elapsed().as_millis() - source_ms;
+    // 3. The index, asked once.
     let now = now_ts();
     let fetch_request_id = format!("{MARKETPLACE_DIRECTORY_HTTP_REQUEST_ID}:catalog:{now}");
     let _ = MARKET_DIRECTORY.append_fetch_audit(
@@ -454,14 +471,18 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
         "requested",
         "Marketplace requested approved external HTTP catalog fetch",
     );
-    match fetch_market_catalog(&state.data_dir, &pay_tokens).await {
-        Ok(mut items) => {
-            mark_held_market_catalog_items(
-                &state.data_dir,
-                &context.principal_id,
-                chain_namespace.as_deref(),
-                &mut items,
-            );
+    let has_wallet_account = signer.is_some();
+    let fetched = fetch_market_catalog_at(
+        &state.data_dir,
+        &source,
+        &MARKET_DIRECTORY.endpoint(),
+        OnchainDirectoryTimeouts::DEFAULT,
+        signer.as_ref(),
+    )
+    .await;
+    let index_ms = started.elapsed().as_millis() - source_ms - account_ms;
+    match fetched {
+        Ok(items) => {
             let _ = MARKET_DIRECTORY.append_fetch_audit(
                 &state.data_dir,
                 &context,
@@ -469,14 +490,34 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
                 "completed",
                 "Marketplace completed approved external HTTP catalog fetch",
             );
-            Json(market_catalog_items_answer(now, &items)).into_response()
+            tracing::info!(
+                items = items.len(),
+                open = items
+                    .iter()
+                    .filter(|item| item.card_action == CardAction::Open)
+                    .count(),
+                with_claim = items.iter().filter(|item| item.item.is_some()).count(),
+                signer_sent = has_wallet_account,
+                source_ms,
+                account_ms,
+                index_ms,
+                "marketplace catalog answered"
+            );
+            Json(market_catalog_items_answer(now, &items, has_wallet_account)).into_response()
         }
         Err(error) => {
             let note = error.to_string();
             // Said in the log as well as audited. The audit chain stores an
             // event id and a hash, so a reason recorded only there cannot be
             // read back when someone asks why a shelf is empty.
-            tracing::warn!(error = %format!("{error:#}"), "marketplace catalog fetch failed");
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                signer_sent = has_wallet_account,
+                source_ms,
+                account_ms,
+                index_ms,
+                "marketplace catalog fetch failed"
+            );
             let _ = MARKET_DIRECTORY.append_fetch_audit(
                 &state.data_dir,
                 &context,
@@ -494,115 +535,89 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
                 now,
                 needs_approval,
                 &note,
+                has_wallet_account,
             ))
             .into_response()
         }
     }
 }
 
-/// What this Home already holds, joined onto the index's rows on the names
-/// the chain uses. Done here because the channel an item lives on is not
-/// published to a surface, so a surface could not make this join.
-///
-/// A listing this Home holds answers first, with its mint. An item this
-/// person completed a market purchase of is `purchased` too, even when no
-/// listing exists for it -- a foreign asset, or one whose adoption has not
-/// finished yet: they own it either way.
-///
-/// The index answers for one chain -- the market source's -- so only what this
-/// Home holds on that chain is joined (T8-M2): the same ledger and token id on
-/// another chain is another item. `None` when the market source could not be
-/// read; then the chain is not known and nothing is claimed about it.
-pub(in crate::api::gateway) fn mark_held_market_catalog_items(
-    data_dir: &std::path::Path,
-    principal_id: &str,
-    chain_namespace: Option<&str>,
-    items: &mut [MarketCatalogItem],
-) {
-    let Some(chain_namespace) = chain_namespace else {
-        tracing::warn!("market catalog: the market chain is unknown; nothing is marked held");
-        return;
-    };
-    let held = crate::protected_content_runtime::runtime_custody_listing_chain_index(
-        data_dir,
-        principal_id,
-    )
-    .unwrap_or_else(|error| {
-        tracing::warn!(%error, "market catalog could not read local listings");
-        Vec::new()
-    });
-    let bought =
-        crate::protected_content_market::completed_runtime_market_purchases(data_dir, principal_id);
-    for item in items.iter_mut() {
-        if let Some(local) = held.iter().find(|entry| {
-            entry.chain_namespace == chain_namespace
-                && entry.ledger.eq_ignore_ascii_case(&item.ledger)
-                && entry.token_id.eq_ignore_ascii_case(&item.token_id)
-        }) {
-            item.mint_id = local.mint_id.clone();
-            item.content_kind = held_listing_content_kind(data_dir, &local.mint_id);
-            item.access_state = local.access_state.clone();
-        }
-        if matches!(
-            item.access_state.as_str(),
-            "available" | "price_unavailable"
-        ) && bought.iter().any(|record| {
-            record.item.chain_namespace == chain_namespace
-                && record.item.ledger.eq_ignore_ascii_case(&item.ledger)
-                && record.item.token_id.eq_ignore_ascii_case(&item.token_id)
-        }) {
-            item.access_state = "purchased".to_string();
-        }
-    }
-}
-
-/// The kind of the listing this Home holds under `mint_id`, as its shelf row
-/// names it; empty, and logged, when its record cannot say. Read from the
-/// listing's own content identity, the rule the open path enforces.
-fn held_listing_content_kind(data_dir: &std::path::Path, mint_id: &str) -> String {
-    use crate::protected_content_runtime::{
-        load_runtime_custody_listing, parse_mint_id_hex, runtime_custody_package_content_kind,
-    };
-    let kind = parse_mint_id_hex(mint_id)
-        .and_then(|mint| load_runtime_custody_listing(data_dir, mint))
-        .and_then(|record| {
-            record
-                .map(|record| runtime_custody_package_content_kind(&record.package))
-                .transpose()
-        });
-    match kind {
-        Ok(kind) => kind.unwrap_or_default().to_string(),
+/// The market source as the catalog uses it; empty, and logged, when it
+/// cannot be read.
+async fn market_catalog_source(state: &GatewayState) -> MarketCatalogSource {
+    match resolve_runtime_custody_creator_mint_source(state).await {
+        Ok(source) => MarketCatalogSource {
+            pay_tokens: source
+                .pay_tokens
+                .iter()
+                .map(|token| (token.address.to_ascii_lowercase(), token.decimals))
+                .collect(),
+            chain_namespace: source.chain_namespace,
+            network: source.network,
+        },
         Err(error) => {
-            tracing::warn!(%mint_id, %error, "market catalog could not read a held listing's kind");
-            String::new()
+            tracing::warn!(error = %format!("{error:#}"), "market catalog: market source unreadable");
+            MarketCatalogSource::default()
         }
     }
 }
 
-pub(in crate::api::gateway) async fn fetch_market_catalog(
-    data_dir: &FsPath,
-    pay_tokens: &[(String, u8)],
-) -> anyhow::Result<Vec<MarketCatalogItem>> {
-    fetch_market_catalog_at(
-        data_dir,
-        pay_tokens,
-        &MARKET_DIRECTORY.endpoint(),
-        OnchainDirectoryTimeouts::DEFAULT,
+/// The address the catalog names to the index, when there is one. Every
+/// reason there is none is a debug line, never a refusal: the catalog is
+/// still answered, with every card offering Buy.
+async fn market_catalog_signer(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    chain_namespace: &str,
+) -> Option<DirectorySigner> {
+    if chain_namespace.is_empty() {
+        tracing::debug!("market catalog: no market chain, so no wallet account is asked");
+        return None;
+    }
+    let authority = require_app_runtime_wallet_authority(
+        &state.data_dir,
+        headers,
+        &[MARKETPLACE_CAPSULE_ID, SYSTEM_CAPSULE_ID],
     )
-    .await
+    .map_err(|error| {
+        tracing::debug!(%error, "market catalog: launch has no wallet authority");
+    })
+    .ok()?;
+    let account = resolve_runtime_custody_buyer_account(state, &authority, chain_namespace)
+        .await
+        .map_err(|error| {
+            tracing::debug!(%error, "market catalog: no buyer account on the market chain");
+        })
+        .ok()?;
+    let signer = DirectorySigner::parse(&account.address);
+    if signer.is_none() {
+        tracing::warn!("market catalog: the buyer account is not an EVM address; no signer sent");
+    }
+    signer
 }
 
-/// `fetch_market_catalog` from `endpoint`, each request bounded by
-/// `timeouts`.
-pub(in crate::api::gateway) async fn fetch_market_catalog_at(
+/// The chain the catalog's items are claimed on, and how their prices scale.
+/// Local configuration, read before the index is asked anything. Empty when
+/// the market source cannot be read: then items show without a buy claim.
+#[derive(Debug, Clone, Default)]
+pub(in crate::api::gateway) struct MarketCatalogSource {
+    pub chain_namespace: String,
+    pub network: String,
+    pub pay_tokens: Vec<(String, u8)>,
+}
+
+/// Asks the index for one page of the catalog, naming `signer` when this Home
+/// has a wallet account. Parsing is separate, so the answer can be read once
+/// the source that prices it is known.
+pub(in crate::api::gateway) async fn fetch_market_catalog_payload_at(
     data_dir: &FsPath,
-    pay_tokens: &[(String, u8)],
     endpoint: &str,
     timeouts: OnchainDirectoryTimeouts,
-) -> anyhow::Result<Vec<MarketCatalogItem>> {
+    signer: Option<&DirectorySigner>,
+) -> anyhow::Result<serde_json::Value> {
     MARKET_DIRECTORY.validate_source(data_dir)?;
-    let payload = MARKET_DIRECTORY
-        .post_graphql_at(
+    MARKET_DIRECTORY
+        .post_graphql_signed_at(
             endpoint,
             MARKET_CATALOG_QUERY,
             serde_json::json!({
@@ -610,9 +625,21 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
                 "filters": { "limit": MARKET_CATALOG_PAGE_LIMIT, "offset": 0 },
             }),
             timeouts,
+            signer,
         )
-        .await?;
-    market_catalog_from_payload(&payload, pay_tokens)
+        .await
+}
+
+/// `fetch_market_catalog_payload_at` read into items.
+pub(in crate::api::gateway) async fn fetch_market_catalog_at(
+    data_dir: &FsPath,
+    source: &MarketCatalogSource,
+    endpoint: &str,
+    timeouts: OnchainDirectoryTimeouts,
+    signer: Option<&DirectorySigner>,
+) -> anyhow::Result<Vec<MarketCatalogItem>> {
+    let payload = fetch_market_catalog_payload_at(data_dir, endpoint, timeouts, signer).await?;
+    market_catalog_from_payload(&payload, source)
 }
 
 /// The catalog's answer when the index was read.
@@ -622,11 +649,13 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
 pub(in crate::api::gateway) fn market_catalog_items_answer(
     now: u64,
     items: &[MarketCatalogItem],
+    has_wallet_account: bool,
 ) -> serde_json::Value {
     serde_json::json!({
         "asOf": now,
         "unavailable": false,
         "needsApproval": false,
+        "hasWalletAccount": has_wallet_account,
         "items": items,
         "finalityLagSecs": 0,
     })
@@ -638,11 +667,13 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
     now: u64,
     needs_approval: bool,
     note: &str,
+    has_wallet_account: bool,
 ) -> serde_json::Value {
     serde_json::json!({
         "asOf": now,
         "unavailable": true,
         "needsApproval": needs_approval,
+        "hasWalletAccount": has_wallet_account,
         "items": [],
         "note": note,
         "finalityLagSecs": 0,
@@ -667,7 +698,7 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
 /// None of it is authority. A price shown here is the index's claim; the terms
 /// of a sale are read from chain before anything is signed, exactly as they
 /// are for a listing this Home already holds.
-pub(in crate::api::gateway) const MARKET_CATALOG_QUERY: &str = "query FetchNFTItems($query: NFTItemQueryInput, $filters: FilterPaginationInput) { result: fetchNFTItems(query: $query, filters: $filters) { total data { __typename ... on ProtectedAsset { contractAddress hexTokenID name description tokenURI imageURL price paymentToken priceInUSD views createdAt unpublished metadata { kid media { uri contentType size } } operative { address opType contentId owner access { totalSupply listings { seller price quantity payToken } } } } } } }";
+pub(in crate::api::gateway) const MARKET_CATALOG_QUERY: &str = "query FetchNFTItems($query: NFTItemQueryInput, $filters: FilterPaginationInput) { result: fetchNFTItems(query: $query, filters: $filters) { total data { __typename ... on ProtectedAsset { contractAddress hexTokenID name description tokenURI imageURL price paymentToken priceInUSD views createdAt unpublished access { haveAccess entitlement } metadata { kid media { uri contentType size } } operative { address opType contentId owner access { totalSupply listings { seller price quantity payToken } } } } } } }";
 
 /// One page of the shelf. The index counts in the hundreds; a surface that
 /// shows three of each kind does not need them all at once.
@@ -683,7 +714,7 @@ pub(in crate::api::gateway) fn market_catalog_query_input() -> serde_json::Value
 
 pub(in crate::api::gateway) fn market_catalog_from_payload(
     payload: &serde_json::Value,
-    pay_tokens: &[(String, u8)],
+    source: &MarketCatalogSource,
 ) -> anyhow::Result<Vec<MarketCatalogItem>> {
     let entries = MARKET_DIRECTORY.rows(payload, "result")?;
     let mut items = Vec::with_capacity(entries.len());
@@ -696,7 +727,7 @@ pub(in crate::api::gateway) fn market_catalog_from_payload(
         {
             continue;
         }
-        let Some(item) = market_catalog_item(entry, pay_tokens) else {
+        let Some(item) = market_catalog_item(entry, source) else {
             continue;
         };
         items.push(item);
@@ -715,8 +746,9 @@ pub(in crate::api::gateway) fn market_catalog_from_payload(
 /// binding by ledger and token.
 fn market_catalog_item(
     entry: &serde_json::Value,
-    pay_tokens: &[(String, u8)],
+    source: &MarketCatalogSource,
 ) -> Option<MarketCatalogItem> {
+    let pay_tokens = source.pay_tokens.as_slice();
     let ledger = evm_address(entry.get("contractAddress"))?;
     let token_id = hex_quantity(entry.get("hexTokenID"))?;
     let metadata = entry.get("metadata");
@@ -755,12 +787,29 @@ fn market_catalog_item(
                 .and_then(|value| base_units(value, decimals))
         })
         .unwrap_or_default();
-    let access_state = if price.is_empty() {
-        "price_unavailable"
-    } else {
-        "available"
-    };
+    let metadata_cid = ipfs_directory_cid(entry.get("tokenURI")).unwrap_or_default();
+    let item = (!source.chain_namespace.is_empty()).then(|| MarketCatalogBuyClaim {
+        chain_namespace: source.chain_namespace.clone(),
+        network: source.network.clone(),
+        ledger: ledger.clone(),
+        token_id: token_id.clone(),
+        kid: (!content_access_id.is_empty()).then(|| content_access_id.clone()),
+    });
+    let offers = operative
+        .and_then(|value| value.get("access"))
+        .and_then(|value| value.get("listings"))
+        .and_then(serde_json::Value::as_array)
+        .map(|listings| listings.iter().filter_map(market_catalog_offer).collect())
+        .unwrap_or_default();
     Some(MarketCatalogItem {
+        item,
+        asset_uri: if metadata_cid.is_empty() {
+            String::new()
+        } else {
+            format!("elastos://{metadata_cid}")
+        },
+        offers,
+        card_action: CardAction::from_index_access(entry.get("access")),
         ledger,
         token_id,
         operative: evm_address(operative.and_then(|value| value.get("address")))
@@ -778,7 +827,7 @@ fn market_catalog_item(
                 .and_then(|value| value.get("uri")),
         )
         .unwrap_or_default(),
-        metadata_cid: ipfs_directory_cid(entry.get("tokenURI")).unwrap_or_default(),
+        metadata_cid,
         display_name: bounded_directory_text(entry.get("name")),
         content_category: bounded_directory_text(
             metadata
@@ -806,12 +855,47 @@ fn market_catalog_item(
             .and_then(serde_json::Value::as_u64)
             .map(|value| value / 1000)
             .unwrap_or_default(),
-        // Filled by the join against this Home's own listings. An item it
-        // holds nothing for is one to buy.
-        mint_id: String::new(),
-        content_kind: String::new(),
-        access_state: access_state.to_string(),
     })
+}
+
+/// One offer as the index lists it, in the units `buy_offer` compares:
+/// canonical `0x` hex. An offer missing a seller, a price or a pay token is
+/// one nobody could accept, so it is left out.
+fn market_catalog_offer(listing: &serde_json::Value) -> Option<MarketCatalogOffer> {
+    Some(MarketCatalogOffer {
+        seller: evm_address(listing.get("seller"))?,
+        price: decimal_to_hex_quantity(&whole_digits(listing.get("price")?)?)?,
+        pay_token: evm_address(listing.get("payToken"))?,
+        quantity: decimal_to_hex_quantity(&listing.get("quantity").and_then(whole_number)?.to_string())?,
+    })
+}
+
+/// A whole number written in decimal as a uint256 in canonical `0x` hex
+/// (`200000` -> `0x30d40`, zero -> `0x0`). `None` for anything that is not
+/// plain digits or does not fit 256 bits.
+pub(in crate::api::gateway) fn decimal_to_hex_quantity(decimal: &str) -> Option<String> {
+    if decimal.is_empty() || !decimal.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // Big-endian base-256 digits, multiplied by ten and added to per digit.
+    let mut bytes: Vec<u8> = Vec::with_capacity(33);
+    for digit in decimal.bytes().map(|byte| byte - b'0') {
+        let mut carry = u16::from(digit);
+        for byte in bytes.iter_mut().rev() {
+            let value = u16::from(*byte) * 10 + carry;
+            *byte = (value & 0xff) as u8;
+            carry = value >> 8;
+        }
+        if carry > 0 {
+            bytes.insert(0, carry as u8);
+        }
+        if bytes.len() > 32 {
+            return None;
+        }
+    }
+    let hex = hex::encode(&bytes);
+    let trimmed = hex.trim_start_matches('0');
+    Some(format!("0x{}", if trimmed.is_empty() { "0" } else { trimmed }))
 }
 
 /// A token amount the index states in token units, as the base units every
@@ -1014,19 +1098,67 @@ pub(in crate::api::gateway) struct MarketCatalogItem {
     pub views: u64,
     #[serde(rename = "publishedAt")]
     pub published_at: u64,
-    /// This Home's own listing for the same asset, when it has one. Its
-    /// absence is what makes an item something to buy rather than to open.
-    #[serde(rename = "mintId", skip_serializing_if = "String::is_empty")]
-    pub mint_id: String,
-    /// The kind of that listing, `media` or `object`, in the words its shelf
-    /// row uses: it decides the viewer an Open goes to. A Granted or bought
-    /// copy is on no shelf, so this row is the page's only record of it.
-    #[serde(rename = "contentKind", skip_serializing_if = "String::is_empty")]
-    pub content_kind: String,
-    /// `creator` and `purchased` identify this person's holdings. Other items
-    /// are `available` with a known price or `price_unavailable` without one.
-    #[serde(rename = "accessState")]
-    pub access_state: String,
+    /// The item as `buy_offer` names it. Absent when the market chain is not
+    /// known, since a claim on no chain names nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<MarketCatalogBuyClaim>,
+    /// `elastos://<folder>`, the asset `buy_offer` checks the claim against.
+    #[serde(rename = "assetUri", skip_serializing_if = "String::is_empty")]
+    pub asset_uri: String,
+    /// Every offer the index lists, in `buy_offer`'s units. The index's
+    /// claim: a purchase is signed against the chain's terms.
+    pub offers: Vec<MarketCatalogOffer>,
+    /// What the card offers. The index's `access` answer alone decides it.
+    #[serde(rename = "cardAction")]
+    pub card_action: CardAction,
+}
+
+/// The one button a catalog card shows (#781).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(in crate::api::gateway) enum CardAction {
+    Buy,
+    Open,
+}
+
+impl CardAction {
+    /// Open when any entry of the item's `access` list grants access; Buy for
+    /// a list without one, an empty list, or none at all.
+    fn from_index_access(access: Option<&serde_json::Value>) -> Self {
+        let granted = access
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry.get("haveAccess").and_then(serde_json::Value::as_bool) == Some(true)
+                })
+            });
+        if granted {
+            Self::Open
+        } else {
+            Self::Buy
+        }
+    }
+}
+
+/// The item claim `buy_offer` deserializes (`RuntimeMarketBuyItemClaim`),
+/// field for field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::api::gateway) struct MarketCatalogBuyClaim {
+    pub chain_namespace: String,
+    pub network: String,
+    pub ledger: String,
+    pub token_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::api::gateway) struct MarketCatalogOffer {
+    pub seller: String,
+    pub price: String,
+    #[serde(rename = "payToken")]
+    pub pay_token: String,
+    pub quantity: String,
 }
 
 /// Every channel the index knows, newest page first.
