@@ -221,9 +221,9 @@ struct LibraryEvent {
 /// binding is keyed on it — are refused there instead of trusting it.
 ///
 /// This is deliberately NOT the same signal as the gateway Wallet authority:
-/// the proxy passes `gateway_authority: None` for `open_viewer`/`read_viewer`/
-/// `close_viewer` (it only builds a Wallet authority for protected `publish`
-/// and `buy`), so keying off that would reject the verified route itself.
+/// the proxy omits `gateway_authority` for `read_viewer`/`close_viewer` (and only
+/// supplies it best-effort on `open_viewer` to adopt secondary-market grants), so
+/// keying admission off that would reject the verified route itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryRequestRoute {
     /// The gateway provider proxy, after home-launch-token verification.
@@ -2135,6 +2135,15 @@ async fn handle_runtime_custody_library_request(
             session_id,
             grant_id,
         } => {
+            if let Some((state, authority)) = gateway_authority {
+                crate::api::gateway::try_adopt_runtime_custody_granted_open(
+                    state,
+                    authority,
+                    &principal_id,
+                    &mint_id,
+                )
+                .await;
+            }
             Box::pin(
                 crate::protected_content_runtime::open_runtime_custody_viewer(
                     &data_dir,

@@ -492,6 +492,69 @@ fn create_runtime_custody_purchase_if_absent_never_overwrites_a_record() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn record_runtime_custody_granted_purchase_for_local_listing_is_admissible_and_non_destructive(
+) {
+    let harness = runtime_custody_prebuy_availability_harness(
+        0x62,
+        ContentAvailabilityTestConfig::accepted(),
+    )
+    .await;
+    let listing = super::super::load_runtime_custody_listing(&harness.data_dir, harness.mint_id)
+        .unwrap()
+        .unwrap();
+    let principal_id = "person:local:secondary-resale-owner";
+    install_profile_authority_keeping_device_key(&harness.data_dir, principal_id);
+    let profile_did = load_profile_did_for_test(&harness.data_dir, principal_id);
+    let wallet = "0x1111111111111111111111111111111111111111";
+    let evidence = super::super::RuntimeCustodyPurchaseAccessEvidenceRecord {
+        schema: "elastos.chain.protected-content-purchase-access/v1".to_string(),
+        request_id: "open-grant-adopt:test".to_string(),
+        network: listing.package.network.clone(),
+        chain_id: 8453,
+        wallet: wallet.to_string(),
+        content_access_id: Some(listing.package.content_access_id.clone()),
+        ledger: None,
+        token_id: None,
+        block_number: 58_457_660,
+        block_hash: "0x".to_string() + &"ab".repeat(32),
+        has_access: true,
+    };
+    assert!(
+        super::super::record_runtime_custody_granted_purchase_if_absent(
+            &harness.data_dir,
+            principal_id,
+            &profile_did,
+            &listing,
+            "wallet-account-resale",
+            wallet,
+            evidence.clone(),
+        )
+        .unwrap()
+    );
+    let stored = load_runtime_custody_purchase(&harness.data_dir, principal_id, harness.mint_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.acquisition,
+        super::super::RuntimeCustodyAcquisitionV1::Granted
+    );
+    // Repeated adoption never overwrites an already-recorded purchase/grant.
+    assert!(
+        !super::super::record_runtime_custody_granted_purchase_if_absent(
+            &harness.data_dir,
+            principal_id,
+            &profile_did,
+            &listing,
+            "wallet-account-other",
+            wallet,
+            evidence,
+        )
+        .unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn runtime_custody_viewer_open_rejects_missing_or_tampered_listing_before_effects() {
     for tamper in [false, true] {
         let harness = runtime_custody_prebuy_availability_harness(

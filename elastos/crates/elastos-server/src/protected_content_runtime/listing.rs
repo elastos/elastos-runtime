@@ -2321,8 +2321,35 @@ pub(crate) async fn adopt_runtime_granted_listing(
             expected
         }
     };
-    // Decided under the purchase lock: a purchase of this mint that lands
-    // first is never overwritten by the grant.
+    let inserted = record_runtime_custody_granted_purchase_if_absent(
+        data_dir,
+        principal_id,
+        profile_did,
+        &listing,
+        account_id,
+        address,
+        access_evidence,
+    )?;
+    if inserted {
+        tracing::debug!(
+            mint_id = %listing.package.mint_id,
+            "runtime custody: chain-granted copy recorded from the shared document"
+        );
+    }
+    Ok(listing)
+}
+
+/// Record a chain-granted copy for `principal_id` against an existing local
+/// `listing`, without overwriting any purchase or grant already stored.
+pub(crate) fn record_runtime_custody_granted_purchase_if_absent(
+    data_dir: &Path,
+    principal_id: &str,
+    profile_did: &str,
+    listing: &RuntimeCustodyListingRecord,
+    account_id: &str,
+    address: &str,
+    access_evidence: RuntimeCustodyPurchaseAccessEvidenceRecord,
+) -> anyhow::Result<bool> {
     let now = crate::auth::now_ts();
     let record = RuntimeCustodyPurchaseRecord {
         attempt_id: None,
@@ -2359,13 +2386,7 @@ pub(crate) async fn adopt_runtime_granted_listing(
         created_at: now,
         updated_at: now,
     };
-    if create_runtime_custody_purchase_if_absent(data_dir, &record)? {
-        tracing::debug!(
-            mint_id = %listing.package.mint_id,
-            "runtime custody: chain-granted copy recorded from the shared document"
-        );
-    }
-    Ok(listing)
+    create_runtime_custody_purchase_if_absent(data_dir, &record)
 }
 
 /// Adoption, steps 2-4 (D10): build the listing package a published listing

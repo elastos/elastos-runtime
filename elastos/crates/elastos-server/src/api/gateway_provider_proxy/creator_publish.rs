@@ -902,6 +902,8 @@ pub(super) async fn gateway_provider_proxy_inner(
                 Ok(authority) => Some(authority),
                 Err(err) => return gateway_provider_error_response(&scheme, err),
             }
+        } else if op == "open_viewer" {
+            runtime_wallet_authority(&required).ok()
         } else {
             None
         };

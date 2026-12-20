@@ -260,7 +260,8 @@ pub(crate) use gateway_provider_proxy::{
     place_runtime_custody_listing_copies, resolve_runtime_custody_creator_publish_binding,
     runtime_custody_buy_via_gateway, runtime_custody_download_owned_copy_via_gateway,
     runtime_custody_publish_object_via_gateway, runtime_custody_publish_via_gateway,
-    ResolvedProtectedContentMintReceipt, ResolvedProtectedContentVerifiedListing,
+    try_adopt_runtime_custody_granted_open, ResolvedProtectedContentMintReceipt,
+    ResolvedProtectedContentVerifiedListing,
 };
 #[cfg(test)]
 pub(crate) use gateway_provider_proxy::{

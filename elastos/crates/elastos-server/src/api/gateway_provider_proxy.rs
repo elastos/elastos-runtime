@@ -210,6 +210,8 @@ mod creator_publish_reconcile;
 mod custody_buy;
 #[path = "gateway_provider_proxy/custody_buy_reconcile.rs"]
 mod custody_buy_reconcile;
+#[path = "gateway_provider_proxy/granted_open.rs"]
+mod granted_open;
 #[path = "gateway_provider_proxy/library_preview_ticket.rs"]
 mod library_preview_ticket;
 #[path = "gateway_provider_proxy/library_transfer.rs"]
@@ -222,6 +224,7 @@ pub(in crate::api::gateway) use self::custody_buy_reconcile::{
     confirm_recorded_purchase_stage, purchase_receipt_has_mined_status,
     retire_runtime_listing_attempt, runtime_listing_buy_reverted,
 };
+pub(crate) use self::granted_open::try_adopt_runtime_custody_granted_open;
 pub(in crate::api::gateway) use self::library_preview_ticket::admitted_library_preview_ticket;
 pub(super) use self::library_transfer::*;
 
