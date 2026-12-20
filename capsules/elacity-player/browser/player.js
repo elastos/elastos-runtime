@@ -1413,7 +1413,9 @@ export function createPlayerController({
 
   async function attemptPlayback() {
     if (disposed) return;
-    showOverlay("Loading media...");
+    if (resumeStage !== "rights_approval") {
+      showOverlay("Loading media...");
+    }
     try {
       session = parseViewerOpen(await postProvider("open_viewer", { mint_id: mintId }), mintId);
       sessionUsed = false;
@@ -1428,6 +1430,7 @@ export function createPlayerController({
       resumeStage = "";
       attempts = 0;
       rightsApprovalWakeQueued = false;
+      showOverlay("Loading media...");
       const mimeTypes = tracks().map(({ mimeType, codecs }) => buildViewerMimeType(mimeType, codecs));
       if (!mimeTypes.every((mimeType) => mediaSourceSupported(mediaSourceClass, mimeType))) {
         await fail("This browser cannot play protected media.");
@@ -1515,7 +1518,9 @@ export function createPlayerController({
     }
     const relevant = message.events.some(
       (entry) =>
-        entry?.kind === "wallet.approvals.changed" || entry?.kind === "wallet.accounts.changed",
+        entry?.kind === "wallet.approvals.changed" ||
+        entry?.kind === "wallet.requests.changed" ||
+        entry?.kind === "wallet.accounts.changed",
     );
     if (!relevant || resumeStage !== "rights_approval") {
       return;

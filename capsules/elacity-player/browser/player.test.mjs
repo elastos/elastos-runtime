@@ -2702,3 +2702,90 @@ test("approval wake accepts sandboxed parent frame null origin and queues if pol
   assert.equal(world.controller.getState().waiting, false);
   assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0"]);
 });
+
+test("rights_approval retries keep waiting prompt steady without flickering to Loading media", async () => {
+  let releaseSecondOpen;
+  const secondOpenWait = new Promise((resolve) => {
+    releaseSecondOpen = resolve;
+  });
+  let releaseInitPart;
+  const initPartWait = new Promise((resolve) => {
+    releaseInitPart = resolve;
+  });
+  const pending = progressPayload();
+  const expectedPrompt = waitingMessage(readOpenProgress(pending), 1_000_000);
+  const world = harness({
+    replies: [
+      { ok: false, payload: pending },
+      { wait: secondOpenWait, payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      { wait: initPartWait, payload: partReply("init").payload },
+      partReply("seg0"),
+    ],
+  });
+
+  await world.controller.startPlayback();
+  assert.equal(world.overlayText(), expectedPrompt);
+  assert.equal(world.elements.get("player-status").textContent, expectedPrompt);
+
+  // While the rights_approval poll open_viewer is in flight, the status stays on the prompt.
+  await world.tick();
+  assert.equal(opensOf(world).length, 2);
+  assert.equal(world.overlayText(), expectedPrompt);
+  assert.equal(world.elements.get("player-status").textContent, expectedPrompt);
+
+  // Once open_viewer succeeds, the overlay transitions to Loading media until playback starts.
+  releaseSecondOpen();
+  await turns(8);
+  assert.equal(world.overlayText(), "Loading media...");
+  assert.equal(world.elements.get("player-status").textContent, "Loading media...");
+
+  releaseInitPart();
+  await turns(16);
+  assert.equal(world.controller.getState().waiting, false);
+  assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0"]);
+});
+
+test("wallet.requests.changed immediately wakes pending rights_approval wait", async () => {
+  const listeners = new Map();
+  const topWindow = { name: "home" };
+  const world = harness({
+    search: `?mint_id=${MINT}&home_origin=https://home.example`,
+    windowObject: {
+      top: topWindow,
+      parent: topWindow,
+      addEventListener(type, handler) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(handler);
+      },
+      removeEventListener(type, handler) {
+        listeners.get(type)?.delete(handler);
+      },
+    },
+    replies: [
+      { ok: false, payload: progressPayload() },
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      partReply("init"),
+      partReply("seg0"),
+    ],
+  });
+
+  await world.controller.startPlayback();
+  assert.equal(opensOf(world).length, 1);
+  assert.equal(world.controller.getState().waiting, true);
+
+  for (const handler of listeners.get("message") || []) {
+    handler({
+      source: topWindow,
+      origin: "https://home.example",
+      data: {
+        type: "elastos:runtime-events",
+        schema: "elastos.home.runtime-events/v1",
+        events: [{ kind: "wallet.requests.changed", scope: "wallet", at: 3 }],
+      },
+    });
+  }
+  await turns(16);
+  assert.equal(opensOf(world).length, 2);
+  assert.equal(world.controller.getState().waiting, false);
+  assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0"]);
+});

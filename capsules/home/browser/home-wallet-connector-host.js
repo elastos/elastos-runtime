@@ -88,8 +88,6 @@ export function notifyOpenWallets(context, broadcast) {
       { kind: "wallet.accounts.changed", scope: "wallet", at },
       { kind: "wallet.approvals.changed", scope: "wallet", at },
     ]);
-  } else if (target === "inbox") {
-    broadcast([{ kind: "wallet.approvals.changed", scope: "wallet", at }]);
   }
 }
 
