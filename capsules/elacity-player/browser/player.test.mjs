@@ -292,6 +292,7 @@ function harness({
   );
   if (srcObject) withSrcObject(elements.get("player-video"), srcObject);
   const timers = [];
+  const timerDelays = [];
   const requests = [];
   const revoked = [];
   const created = [];
@@ -341,8 +342,9 @@ function harness({
       revokeObjectURL: (value) => revoked.push(value),
     },
     nowSeconds: () => clock,
-    setTimeoutImpl: (handler) => {
+    setTimeoutImpl: (handler, delay) => {
       timers.push(handler);
+      timerDelays.push(delay);
       return timers.length;
     },
     clearTimeoutImpl: () => {},
@@ -381,6 +383,7 @@ function harness({
       }
     },
     pendingTimers: () => timers.length,
+    timerDelays: () => [...timerDelays],
   };
 }
 
@@ -2616,6 +2619,86 @@ test("approval-triggered runtime event wakes a pending rights_approval wait imme
   });
   await turns(16);
   assert.equal(opensOf(world).length, 2);
+  assert.equal(world.controller.getState().waiting, false);
+  assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0"]);
+});
+
+test("approval wake accepts sandboxed parent frame null origin and queues if poll is in flight", async () => {
+  const listeners = new Map();
+  const parentWindow = { name: "home-gui" };
+  const fakeWindow = {
+    top: { name: "outer-top" },
+    parent: parentWindow,
+    addEventListener(type, handler) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(handler);
+    },
+    removeEventListener(type, handler) {
+      listeners.get(type)?.delete(handler);
+    },
+  };
+  let releaseSecondOpen;
+  const secondOpenWait = new Promise((resolve) => {
+    releaseSecondOpen = resolve;
+  });
+  const world = harness({
+    search: `?mint_id=${MINT}&home_origin=https://home.example`,
+    windowObject: fakeWindow,
+    replies: [
+      { ok: false, payload: progressPayload() },
+      { ok: false, wait: secondOpenWait, payload: progressPayload() },
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      partReply("init"),
+      partReply("seg0"),
+    ],
+  });
+
+  await world.controller.startPlayback();
+  assert.equal(opensOf(world).length, 1);
+  assert.equal(world.timerDelays().at(-1), 2000);
+
+  const dispatchMessage = (event) => {
+    for (const handler of listeners.get("message") || []) {
+      handler(event);
+    }
+  };
+
+  // Untrusted origin on parent must be ignored (only "null" sandbox or homeOrigin allowed).
+  dispatchMessage({
+    source: parentWindow,
+    origin: "https://evil.example",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 1 }],
+    },
+  });
+  await turns(4);
+  assert.equal(opensOf(world).length, 1);
+
+  // Trigger poll timer -> second open_viewer starts and is in flight (resumeTimer === null).
+  await world.tick();
+  assert.equal(opensOf(world).length, 2);
+
+  // Approval arrives from sandboxed Home GUI parent (origin: "null") while second open_viewer is in flight.
+  dispatchMessage({
+    source: parentWindow,
+    origin: "null",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 2 }],
+    },
+  });
+
+  // When the in-flight second open_viewer returns pending, Player schedules an immediate 0ms retry.
+  releaseSecondOpen();
+  await turns(8);
+  assert.equal(world.timerDelays().at(-1), 0);
+
+  await world.tick();
+  await turns(16);
+  assert.equal(opensOf(world).length, 3);
   assert.equal(world.controller.getState().waiting, false);
   assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0"]);
 });

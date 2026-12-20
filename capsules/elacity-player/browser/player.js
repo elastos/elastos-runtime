@@ -659,6 +659,7 @@ export function createPlayerController({
   let resumeTimer = null;
   let resumeStage = "";
   let attempts = 0;
+  let rightsApprovalWakeQueued = false;
   let disposed = false;
   let retryButton = null;
   let overlayRevision = 0;
@@ -888,6 +889,7 @@ export function createPlayerController({
     session = null;
     attempts = 0;
     resumeStage = "";
+    rightsApprovalWakeQueued = false;
     clearRetry();
     await attemptPlayback();
   }
@@ -915,10 +917,12 @@ export function createPlayerController({
     if (progress.expiresAt && nowSeconds() >= progress.expiresAt) return false;
     showOverlay(waitingMessage(progress, nowSeconds()));
     cancelResume();
+    const delayMs = progress.stage === "rights_approval" && rightsApprovalWakeQueued ? 0 : policy.intervalMs;
+    if (progress.stage === "rights_approval") rightsApprovalWakeQueued = false;
     resumeTimer = setTimeoutImpl(() => {
       resumeTimer = null;
       void attemptPlayback();
-    }, policy.intervalMs);
+    }, delayMs);
     return true;
   }
 
@@ -1013,6 +1017,7 @@ export function createPlayerController({
         cancelResume();
         resumeStage = "";
         attempts = 0;
+        rightsApprovalWakeQueued = false;
         if (!sameShape(next, stale)) throw new Error(MEDIA_UNAVAILABLE);
         hideOverlay(playbackStatus());
         return;
@@ -1032,7 +1037,9 @@ export function createPlayerController({
         resumeStage = progress.stage;
         attempts = tries;
         showOverlay(waitingMessage(progress, nowSeconds()));
-        await waitBeforeReopen(policy.intervalMs);
+        const delayMs = progress.stage === "rights_approval" && rightsApprovalWakeQueued ? 0 : policy.intervalMs;
+        if (progress.stage === "rights_approval") rightsApprovalWakeQueued = false;
+        await waitBeforeReopen(delayMs);
       }
     }
   }
@@ -1420,6 +1427,7 @@ export function createPlayerController({
       cancelResume();
       resumeStage = "";
       attempts = 0;
+      rightsApprovalWakeQueued = false;
       const mimeTypes = tracks().map(({ mimeType, codecs }) => buildViewerMimeType(mimeType, codecs));
       if (!mimeTypes.every((mimeType) => mediaSourceSupported(mediaSourceClass, mimeType))) {
         await fail("This browser cannot play protected media.");
@@ -1466,14 +1474,35 @@ export function createPlayerController({
    * place the timer, the MediaSource, the object URL and the session are
    * released together.
    */
-  function onHomeRuntimeMessage(event) {
+  function isTrustedHomeRuntimeMessage(event) {
+    const parentWindow = windowObject?.parent;
+    const topWindow = windowObject?.top;
+    const openerWindow = windowObject?.opener;
+    const hasHomeOrigin = Boolean(homeOrigin);
+    if (topWindow && event?.source === topWindow && hasHomeOrigin && event?.origin === homeOrigin) {
+      return true;
+    }
     if (
-      disposed ||
-      failed ||
-      !homeOrigin ||
-      event?.source !== windowObject.top ||
-      event?.origin !== homeOrigin
+      parentWindow &&
+      parentWindow !== windowObject &&
+      event?.source === parentWindow &&
+      (event?.origin === "null" || (hasHomeOrigin && event?.origin === homeOrigin))
     ) {
+      return true;
+    }
+    if (
+      openerWindow &&
+      event?.source === openerWindow &&
+      hasHomeOrigin &&
+      event?.origin === homeOrigin
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function onHomeRuntimeMessage(event) {
+    if (disposed || failed || !isTrustedHomeRuntimeMessage(event)) {
       return;
     }
     const message = event.data;
@@ -1488,10 +1517,15 @@ export function createPlayerController({
       (entry) =>
         entry?.kind === "wallet.approvals.changed" || entry?.kind === "wallet.accounts.changed",
     );
-    if (!relevant || resumeStage !== "rights_approval" || resumeTimer === null) {
+    if (!relevant || resumeStage !== "rights_approval") {
+      return;
+    }
+    if (resumeTimer === null) {
+      rightsApprovalWakeQueued = true;
       return;
     }
     cancelResume();
+    rightsApprovalWakeQueued = false;
     if (reopenWake) {
       wakeReopen();
     } else {
