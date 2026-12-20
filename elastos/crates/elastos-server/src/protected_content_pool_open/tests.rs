@@ -705,7 +705,7 @@ fn pool_route_when_the_pool_resolves() {
         .find("home_pool_resolver(data_dir, registry.clone())")
         .expect("the resolve");
     let pool_branch = open
-        .find("open_runtime_custody_pool_viewer(RuntimeCustodyPoolOpenInput")
+        .find("open_runtime_custody_pool_viewer(")
         .expect("the pool branch");
     let composition = open
         .find("load_runtime_custody_composition(data_dir, registry.clone())")
@@ -840,7 +840,7 @@ async fn every_server_refusing_prepare_answers_no_eligible_server_without_local_
     // pcr returns the pool branch's answer as it is: no local fallback.
     let open = fn_body(RUNTIME_SOURCE, "open_runtime_custody_viewer");
     let pool_branch = open
-        .find("return open_runtime_custody_pool_viewer(")
+        .find("return Box::pin(open_runtime_custody_pool_viewer(")
         .expect("the pool branch returns");
     assert!(open[pool_branch..].contains(".await;"));
 }

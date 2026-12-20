@@ -19,7 +19,7 @@ pub(super) fn rescue_abandoned_pre_activation_restart(
     if crate::host_lock::active_host_process(data)?.is_some() {
         return Ok(false);
     }
-    super::verify_install_target(data, transaction.binary_path(), source)?;
+    super::runtime_location::verify_install_target(data, transaction.binary_path(), None, source)?;
     let _offline = crate::host_lock::acquire_host_process_lock(data, "update", "offline")?;
     crate::runtime_control::gateway_children::refuse_unreconciled_groups(data)?;
     transaction.abort_pre_activation_restart()?;

@@ -515,9 +515,11 @@ async fn record_runtime_custody_granted_purchase_for_local_listing_is_admissible
         content_access_id: Some(listing.package.content_access_id.clone()),
         ledger: None,
         token_id: None,
-        block_number: 58_457_660,
-        block_hash: "0x".to_string() + &"ab".repeat(32),
         has_access: true,
+        finalized_block_number: 58_457_660,
+        finalized_block_hash: "0x".to_string() + &"ab".repeat(32),
+        finalized_block_timestamp: 1_765_000_000,
+        observed_at: 1_765_000_010,
     };
     assert!(
         super::super::record_runtime_custody_granted_purchase_if_absent(

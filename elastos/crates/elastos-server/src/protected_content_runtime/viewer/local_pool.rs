@@ -53,6 +53,9 @@ pub(super) struct RuntimeCustodyLocalPoolOpenInput<'a> {
 pub(super) async fn open_runtime_custody_local_pool_viewer(
     input: RuntimeCustodyLocalPoolOpenInput<'_>,
 ) -> anyhow::Result<Value> {
+    let open_start = std::time::Instant::now();
+    let is_resumed = input.resumed.is_some();
+    let mint_hex = hex::encode(input.mint_id.as_bytes());
     let runtime_issuer = crate::protected_content_pool_open::device_issuer_of(
         &load_runtime_pool_device_signing_key(input.data_dir)?,
     )?;
@@ -152,6 +155,7 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
         mint_id: input.mint_id,
         runtime_session_binding: input.runtime_session_binding,
     };
+    let wallet_auth_start = std::time::Instant::now();
     let (wallet_request, wallet_response, signed_rights) = match invoke_runtime_release_wallet_any(
         input.registry.as_ref(),
         || {
@@ -184,29 +188,47 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
             request_bytes,
             response_bytes,
             signed_rights,
-        }) => match *signed_rights {
-            WalletSignedRightsRequestAnyV1::V2(signed) => (request_bytes, response_bytes, signed),
-            WalletSignedRightsRequestAnyV1::V1(_) => {
-                let _ = settle_runtime_custody_viewer_cleanup(
-                    input.data_dir,
-                    input.registry.clone(),
-                    input.listing,
-                    input.principal_id,
-                    input.mint_id,
-                    open_pending,
-                )
-                .await;
-                return Err(release_unavailable!()(
-                    "wallet signed a v1 rights request for a direct pool open",
-                ));
+        }) => {
+            tracing::info!(
+                mint_id = %mint_hex,
+                resumed = is_resumed,
+                wallet_auth_ms = wallet_auth_start.elapsed().as_millis() as u64,
+                outcome = "signed",
+                "runtime custody open stage: wallet_release_auth"
+            );
+            match *signed_rights {
+                WalletSignedRightsRequestAnyV1::V2(signed) => {
+                    (request_bytes, response_bytes, signed)
+                }
+                WalletSignedRightsRequestAnyV1::V1(_) => {
+                    let _ = settle_runtime_custody_viewer_cleanup(
+                        input.data_dir,
+                        input.registry.clone(),
+                        input.listing,
+                        input.principal_id,
+                        input.mint_id,
+                        open_pending,
+                    )
+                    .await;
+                    return Err(release_unavailable!()(
+                        "wallet signed a v1 rights request for a direct pool open",
+                    ));
+                }
             }
-        },
+        }
         Ok(RuntimeReleaseWalletAnyOutcome::PendingApproval {
             request_bytes,
             approval_request_id,
             external_signer,
             connector_id,
         }) => {
+            tracing::info!(
+                mint_id = %mint_hex,
+                resumed = is_resumed,
+                wallet_auth_ms = wallet_auth_start.elapsed().as_millis() as u64,
+                outcome = "pending_approval",
+                "runtime custody open stage: wallet_release_auth"
+            );
             if open_pending.pending_release.is_none() {
                 open_pending.pending_release = Some(RuntimeCustodyPendingRelease::local_pool(
                     &request_bytes,
@@ -347,6 +369,7 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
                 )));
             }
         };
+    let release_start = std::time::Instant::now();
     let outcome = match coordinator
         .release(
             &wallet_request,
@@ -480,6 +503,14 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
         }
     };
     drop(device_key);
+    tracing::info!(
+        mint_id = %mint_hex,
+        resumed = is_resumed,
+        release_coordination_ms = release_start.elapsed().as_millis() as u64,
+        contributions_count = contributions.len(),
+        "runtime custody open stage: release_coordination"
+    );
+    let staging_start = std::time::Instant::now();
     let open_content = match fetch_and_stage_open_content(
         input.data_dir,
         &input.registry,
@@ -496,6 +527,12 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
             return Err(error);
         }
     };
+    tracing::info!(
+        mint_id = %mint_hex,
+        resumed = is_resumed,
+        media_staging_ms = staging_start.elapsed().as_millis() as u64,
+        "runtime custody open stage: media_staging"
+    );
     // Reconstruct active release operation under its signed issuer/recipient
     // matching `signed_runtime_release_operation` passed to decrypt provider.
     let signed_direct_op = match operation_auth.direct_statement() {
@@ -520,6 +557,7 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
             &anyhow::anyhow!("invalid local pool decrypt open request: {error:?}"),
         )
     })?;
+    let decrypt_start = std::time::Instant::now();
     let decrypt_response =
         match invoke_decrypt_provider(input.registry.as_ref(), &decrypt_request).await {
             Ok(response)
@@ -558,6 +596,13 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
                 ));
             }
         };
+    tracing::info!(
+        mint_id = %mint_hex,
+        resumed = is_resumed,
+        decrypt_open_ms = decrypt_start.elapsed().as_millis() as u64,
+        total_local_pool_open_ms = open_start.elapsed().as_millis() as u64,
+        "runtime custody open stage: decrypt_session_open"
+    );
     let handle = *decrypt_response.viewer_session_handle()?;
     let session_expires_at = operation_auth
         .session_expires_at()

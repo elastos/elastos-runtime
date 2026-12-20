@@ -68,7 +68,7 @@ for binary in "$@"; do
     "$CODESIGN_BIN" "${args[@]}" "$binary"
     "$CODESIGN_BIN" --verify --strict --verbose=2 "$binary"
     if [[ -n "$ENTITLEMENTS" ]] && grep -q "com.apple.security.virtualization" "$ENTITLEMENTS"; then
-        if ! "$CODESIGN_BIN" -d --entitlements :- "$binary" 2>/dev/null | grep -q "com.apple.security.virtualization"; then
+        if ! "$CODESIGN_BIN" -d --entitlements :- "$binary" 2>/dev/null | grep "com.apple.security.virtualization" >/dev/null; then
             echo "signed binary lost com.apple.security.virtualization: ${binary}" >&2
             exit 1
         fi

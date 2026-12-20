@@ -1248,7 +1248,10 @@ fn home_browser_no_open_launch_plan_is_explicit_and_legacy_compatible() {
             PathBuf::from("/Home fixture"),
             no_open,
         );
-        assert!(launch.environment.is_empty());
+        assert_eq!(
+            launch.environment,
+            vec![(BASE64.encode(b"ELASTOS_SERVICE"), BASE64.encode(b"1"))]
+        );
         let bytes = serde_json::to_vec(&launch).unwrap();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         let mut expected = vec![BASE64.encode(b"home"), BASE64.encode(b"--browser")];

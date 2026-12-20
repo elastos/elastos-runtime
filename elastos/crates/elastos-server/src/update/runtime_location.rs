@@ -118,7 +118,7 @@ fn installed_source(data_dir: &Path) -> Option<crate::sources::TrustedSource> {
         .filter(|current| !current.installed_version.is_empty())
 }
 
-fn verify_install_target(
+pub(super) fn verify_install_target(
     data_dir: &Path,
     binary: &Path,
     link: Option<&Path>,

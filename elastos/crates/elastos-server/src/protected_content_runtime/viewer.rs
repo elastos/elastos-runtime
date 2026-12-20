@@ -1581,6 +1581,7 @@ pub(crate) async fn open_runtime_custody_viewer(
     }
     // J3-F5: a failed fresh check is an unavailable (resumable) answer, so a
     // Player polling a pending approval keeps polling.
+    let availability_start = std::time::Instant::now();
     let (draft, fresh_availability) = verify_fresh_runtime_custody_availability(
         data_dir,
         &registry,
@@ -1602,6 +1603,7 @@ pub(crate) async fn open_runtime_custody_viewer(
             )
         }
     })?;
+    let availability_ms = availability_start.elapsed().as_millis() as u64;
     // Session binding v3, kind <-> viewer: the launch-verified
     // `executable_actor` (already checked at the gateway proxy to be one of
     // the two admitted viewer capsules) must be the ONE admitted capsule for
@@ -1634,12 +1636,14 @@ pub(crate) async fn open_runtime_custody_viewer(
         Some(policy) => buy.with_sealed_policy(policy)?,
         None => buy,
     };
+    let mut chain_grant_check_ms = 0u64;
     if resumed_pending_release.is_none() {
         // A granted copy rests on nothing but the grant, so the grant is read
         // again, at corroborated `latest`, before anything is asked of the
         // Wallet: an admin removed from the channel is refused here, not after
         // approving.
         if let RuntimeCustodyPurchaseProgress::Granted { .. } = &purchase.progress {
+            let chain_start = std::time::Instant::now();
             match runtime_custody_access_at(
                 registry.as_ref(),
                 &purchase.network,
@@ -1651,6 +1655,14 @@ pub(crate) async fn open_runtime_custody_viewer(
             .await
             {
                 RuntimeCustodyAccessAt::NotGranted => {
+                    chain_grant_check_ms = chain_start.elapsed().as_millis() as u64;
+                    tracing::info!(
+                        mint_id = %hex::encode(mint_id.as_bytes()),
+                        resumed = false,
+                        availability_ms,
+                        chain_grant_check_ms,
+                        "runtime custody open stage: availability_and_chain_check"
+                    );
                     tracing::debug!("runtime custody open: the chain no longer grants this copy");
                     // IND F9: the copy goes back to Buy on the card and the
                     // catalog join; a later grant records it again.
@@ -1665,10 +1677,19 @@ pub(crate) async fn open_runtime_custody_viewer(
                 }
                 // A chain that cannot answer here leaves the answer to
                 // custody, which reads the same grant before any release.
-                RuntimeCustodyAccessAt::Granted | RuntimeCustodyAccessAt::Unanswered => {}
+                RuntimeCustodyAccessAt::Granted | RuntimeCustodyAccessAt::Unanswered => {
+                    chain_grant_check_ms = chain_start.elapsed().as_millis() as u64;
+                }
             }
         }
     }
+    tracing::info!(
+        mint_id = %hex::encode(mint_id.as_bytes()),
+        resumed = resumed_pending_release.is_some(),
+        availability_ms,
+        chain_grant_check_ms,
+        "runtime custody open stage: availability_and_chain_check"
+    );
     // Plan B T4.4, the route matrix (S4-A1), chosen once per open after the
     // checks above and before the composition load and any Wallet call:
     // 1. the item's pool resolves (this Home's node keys excluded; the owner
@@ -1685,9 +1706,17 @@ pub(crate) async fn open_runtime_custody_viewer(
         .as_ref()
         .is_some_and(RuntimeCustodyViewerRecord::is_local_pool);
     if resumed_is_local_pool {
+        let pool_discovery_start = std::time::Instant::now();
         let resolved = crate::custody_pool_resolver::home_pool_resolver(data_dir, registry.clone())
             .resolve_for_release(draft.key_envelope(), &[], crate::auth::now_ts())
             .await;
+        tracing::info!(
+            mint_id = %hex::encode(mint_id.as_bytes()),
+            resumed = true,
+            policy = ?listing_execution_policy,
+            pool_discovery_ms = pool_discovery_start.elapsed().as_millis() as u64,
+            "runtime custody open stage: pool_discovery"
+        );
         match resolved {
             Ok(resolved) => {
                 return Box::pin(open_runtime_custody_local_pool_viewer(
@@ -1749,6 +1778,7 @@ pub(crate) async fn open_runtime_custody_viewer(
         } else {
             &own_node_keys[..]
         };
+        let pool_discovery_start = std::time::Instant::now();
         let resolved = crate::custody_pool_resolver::home_pool_resolver(data_dir, registry.clone())
             .resolve_for_release(
                 draft.key_envelope(),
@@ -1756,6 +1786,13 @@ pub(crate) async fn open_runtime_custody_viewer(
                 crate::auth::now_ts(),
             )
             .await;
+        tracing::info!(
+            mint_id = %hex::encode(mint_id.as_bytes()),
+            resumed = resumed_pending_release.is_some(),
+            policy = ?listing_execution_policy,
+            pool_discovery_ms = pool_discovery_start.elapsed().as_millis() as u64,
+            "runtime custody open stage: pool_discovery"
+        );
         let local_holder = match &resolved {
             Ok(_) => false,
             Err(_) if resumed_is_pool => false,

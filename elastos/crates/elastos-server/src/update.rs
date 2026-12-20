@@ -210,8 +210,6 @@ pub fn compare_release_versions(installed: &str, offered: &str) -> anyhow::Resul
     Ok(offered.cmp_precedence(&installed))
 }
 
-/// Compare offered release version against installed version.
-
 /// Installed files keep their signed channel when the subscription changes.
 /// Callers separately verify their exact version, head CID and publisher pins.
 /// The retired board channel remains valid for its already installed release.

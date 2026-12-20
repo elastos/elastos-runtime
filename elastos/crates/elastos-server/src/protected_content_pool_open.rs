@@ -1143,10 +1143,17 @@ where
         let session_end = authenticated.session_expires_at();
 
         // Step 8: the release at the epoch nodes.
+        let release_start = std::time::Instant::now();
         let outcome = ports
             .release(&request_bytes, &response_bytes, &operation, ctx.now)
             .await?;
         let contributions = release_contributions(ports, outcome, ctx.now).await?;
+        tracing::info!(
+            release_coordination_ms = release_start.elapsed().as_millis() as u64,
+            contributions_count = contributions.len(),
+            mode = "pool_served_v2",
+            "runtime custody open stage: release_coordination"
+        );
 
         // Step 9: each server's receipt and session, with fresh proofs. One
         // server failing here does not discard sessions that opened cleanly.

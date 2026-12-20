@@ -3086,7 +3086,19 @@ async fn update_repair_details_go_only_to_home_log() {
 
 #[tokio::test]
 async fn stable_home_channel_mismatch_reports_up_to_date_not_carrier_error() {
-    let (_dir, owner, _cache, source) = test_home("2.0.2", "stable").await;
+    let dir = tempfile::tempdir().unwrap();
+    let _state = test_state(dir.path());
+    let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    configure_update_summary(dir.path());
+    let mut source = crate::sources::load_trusted_sources(dir.path())
+        .unwrap()
+        .default_source()
+        .unwrap()
+        .clone();
+    source.channel = "stable".into();
+    let mut config = crate::sources::load_trusted_sources(dir.path()).unwrap();
+    config.sources[0].channel = "stable".into();
+    crate::sources::save_trusted_sources(dir.path(), &config).unwrap();
     let err = crate::update::verify_source_channel(&source, "canary").unwrap_err();
     let outcome = super::checked_outcome(&source, Err(err));
     assert!(matches!(
@@ -3104,7 +3116,7 @@ async fn stable_home_channel_mismatch_reports_up_to_date_not_carrier_error() {
     };
     let work_source = source.clone();
     let _ = system_runtime_update_summary_with_cache(
-        owner.data_dir(),
+        dir.path(),
         &context,
         &cache,
         move |_, _, _| async move {
@@ -3115,14 +3127,12 @@ async fn stable_home_channel_mismatch_reports_up_to_date_not_carrier_error() {
     .await;
     // Wait briefly for the worker task to complete cleanly.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let summary = system_runtime_update_summary_with_cache(
-        owner.data_dir(),
-        &context,
-        &cache,
-        |_, _, _| async { CheckOutcome::Unavailable },
-    )
-    .await
-    .unwrap();
+    let summary =
+        system_runtime_update_summary_with_cache(dir.path(), &context, &cache, |_, _, _| async {
+            CheckOutcome::Unavailable
+        })
+        .await
+        .unwrap();
     assert_eq!(summary["available"], false);
     assert_eq!(summary["can_apply"], false);
     assert_eq!(summary["message"], "You are up to date on Stable.");

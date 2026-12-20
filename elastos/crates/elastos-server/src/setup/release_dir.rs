@@ -591,7 +591,11 @@ mod tests {
     }
 
     fn fake_runtime_script(version: &str) -> Vec<u8> {
-        format!("#!/bin/sh\necho \"elastos {version}\"\n").into_bytes()
+        format!(
+            "#!/bin/sh\n# {}\necho \"elastos {version}\"\n",
+            " ".repeat(200)
+        )
+        .into_bytes()
     }
 
     struct Fixture {
@@ -599,7 +603,6 @@ mod tests {
         publisher: String,
         head_cid: String,
         sources_sha256: String,
-        version: String,
         runtime_cid: String,
     }
 
@@ -672,7 +675,6 @@ mod tests {
             publisher,
             head_cid,
             sources_sha256,
-            version: version.to_string(),
             runtime_cid,
         }
     }

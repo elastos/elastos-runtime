@@ -815,7 +815,7 @@ async fn admit_installed_setup_metadata(
         current.head == admitted.head && current.release == admitted.release,
         "installed release inputs changed during setup"
     );
-    Ok(Some(metadata))
+    Ok(Some((manifest, metadata)))
 }
 
 #[cfg(test)]
