@@ -1,0 +1,7 @@
+{
+  "schema": "elastos.wsl-ubuntu-image/v1",
+  "runtime_platform": "x86_64-linux",
+  "distribution": "ubuntu-22.04-amd64",
+  "url": "https://cloud-images.ubuntu.com/wsl/jammy/current/ubuntu-jammy-wsl-amd64-ubuntu22.04lts.rootfs.tar.gz",
+  "sha256": "1483cc5c1dce13064f774834cbffdff226559fd522a67a381a8ea77d63fb4109"
+}

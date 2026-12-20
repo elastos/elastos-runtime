@@ -178,7 +178,7 @@ class PrepareWorkerTest(unittest.TestCase):
         scripts.mkdir(parents=True)
         (self.repo / "carrier-relay-spki-sha256.txt").write_text("ab" * 32 + "\n")
         for name in (
-            "publish-release.sh", "prepare-release-platform.sh", "release-platform-input.py",
+            "publish-release.sh", "prepare-release-platform.sh", "macos-codesign.sh", "release-platform-input.py",
             "components-release-integrity-check.py", "release-platforms.json", "release-signer.py", "check-versioning.sh", "build-media-tools.sh",
             "release-upstream-assets.py", "release-upstream-input.py", "browser-host-release.py",
             "verify-linux-engine.py", "stage-walletconnect-release.mjs",
@@ -1124,6 +1124,74 @@ class PrepareWorkerTest(unittest.TestCase):
         failed, result = self.prepare("audit-refused", env={**env, "FAIL_AUDIT": "1"})
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(failed.exists())
+
+    def test_macos_pre_hash_signing_runs_before_hashing_and_fails_closed(self):
+        # Required signing without an identity fails closed before preparing outputs.
+        out_req, req_result = self.prepare(
+            "aarch64-darwin",
+            env={**self.env, "ELASTOS_MACOS_SIGN_REQUIRED": "1"},
+        )
+        self.assertNotEqual(req_result.returncode, 0)
+        self.assertIn("ELASTOS_MACOS_SIGN_IDENTITY is empty", req_result.stderr)
+        self.assertFalse(out_req.exists())
+
+        # When signing is active, Mach-O binaries are stamped BEFORE SHA-256 hashing.
+        codesign_log = self.root / "codesign.log"
+        mock_codesign = self.root / "mock-codesign.sh"
+        mock_codesign.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "mode=sign\n"
+            'target="${@: -1}"\n'
+            'for arg in "$@"; do\n'
+            '  if [[ "$arg" == "--verify" ]]; then mode=verify; fi\n'
+            '  if [[ "$arg" == "-d" ]]; then mode=dump; fi\n'
+            'done\n'
+            'if [[ "$mode" == "sign" ]]; then\n'
+            '  printf "MOCK_SIGNED" >> "$target"\n'
+            '  echo "SIGN:$*" >> "${CODESIGN_LOG}"\n'
+            'elif [[ "$mode" == "verify" ]]; then\n'
+            '  grep -q "MOCK_SIGNED" "$target" || exit 1\n'
+            '  echo "VERIFY:$target" >> "${CODESIGN_LOG}"\n'
+            "fi\n"
+        )
+        mock_codesign.chmod(0o755)
+        signed_env = {
+            **self.env,
+            "MOCK_OS": "Darwin",
+            "MOCK_ARCH": "arm64",
+            "ELASTOS_MACOS_SIGN_IDENTITY": "Developer ID Application: Fixture LLC (TEAM123456)",
+            "ELASTOS_MACOS_SIGN_REQUIRED": "1",
+            "ELASTOS_CODESIGN_BIN": str(mock_codesign),
+            "CODESIGN_LOG": str(codesign_log),
+        }
+        del signed_env["CARGO_TARGET_DIR"]
+        output, result = self.prepare("aarch64-darwin", env=signed_env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        staged_runtime = output / "artifacts/elastos-aarch64-darwin"
+        self.assertTrue(staged_runtime.read_bytes().endswith(b"MOCK_SIGNED"))
+        receipt = json.loads((output / "platform-input.json").read_text())
+        self.assertEqual(
+            receipt["files"]["artifacts/elastos-aarch64-darwin"]["sha256"],
+            hashlib.sha256(staged_runtime.read_bytes()).hexdigest(),
+        )
+        log_text = codesign_log.read_text()
+        self.assertIn("VERIFY:", log_text)
+        self.assertIn("elastos-aarch64-darwin", log_text)
+        manifest = json.loads((output / "components.json").read_text())
+        home_cli_descriptor = manifest["external"]["home-cli"]["platforms"]["darwin-arm64"]
+        with tarfile.open(output / "artifacts" / home_cli_descriptor["release_path"]) as archive:
+            renderer = archive.extractfile("home-cli/bin/home-cli").read()
+            self.assertTrue(renderer.endswith(b"MOCK_SIGNED"))
+        self.assertTrue((output / "artifacts/shell-darwin-arm64").read_bytes().endswith(b"MOCK_SIGNED"))
+        media_descriptor = manifest["external"]["media-tools"]["platforms"]["darwin-arm64"]
+        with tarfile.open(output / "artifacts" / media_descriptor["release_path"]) as archive:
+            info = json.load(archive.extractfile("media-tools/build-info.json"))
+            for rel in ("bin/ffmpeg", "bin/ffprobe"):
+                payload = archive.extractfile("media-tools/" + rel).read()
+                self.assertTrue(payload.endswith(b"MOCK_SIGNED"), rel)
+                self.assertEqual(info["files"][rel]["sha256"], hashlib.sha256(payload).hexdigest())
 
 
 if __name__ == "__main__":

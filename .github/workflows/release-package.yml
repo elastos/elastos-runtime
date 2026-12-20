@@ -186,6 +186,49 @@ jobs:
           path: ${{ env.RELEASE_ROOT }}/capacity.json
           if-no-files-found: warn
           retention-days: 7
+      - name: configure macOS Developer ID signing
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          BUILD_ONLY: ${{ inputs.build_only }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -n "${APPLE_DEVELOPER_ID_P12_BASE64:-}" && -n "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" && -n "${APPLE_DEVELOPER_ID_IDENTITY:-}" ]]; then
+            keychain="$RUNNER_TEMP/elastos-sign-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db"
+            keychain_pw="$(openssl rand -hex 24)"
+            p12="$(mktemp "$RUNNER_TEMP/dev-id.XXXXXX.p12")"
+            trap 'rm -f -- "$p12"' EXIT
+            python3 -I -S - "$p12" <<'PY_P12'
+          import base64, os, sys
+          with open(sys.argv[1], "wb") as handle:
+              handle.write(base64.b64decode(os.environ["APPLE_DEVELOPER_ID_P12_BASE64"]))
+          os.chmod(sys.argv[1], 0o600)
+          PY_P12
+            rm -f -- "$keychain"
+            security create-keychain -p "$keychain_pw" "$keychain"
+            security set-keychain-settings -t 3600 -l "$keychain"
+            security unlock-keychain -p "$keychain_pw" "$keychain"
+            security import "$p12" -k "$keychain" -f pkcs12 -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pw" "$keychain"
+            existing_keychains=()
+            while IFS= read -r line; do
+              cleaned="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+              [[ -z "$cleaned" || "$cleaned" == "$keychain" ]] || existing_keychains+=("$cleaned")
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$keychain" ${existing_keychains[@]+"${existing_keychains[@]}"}
+            {
+              echo "ELASTOS_MACOS_SIGN_IDENTITY=$APPLE_DEVELOPER_ID_IDENTITY"
+              echo "ELASTOS_MACOS_SIGN_KEYCHAIN=$keychain"
+              echo "ELASTOS_MACOS_SIGN_REQUIRED=1"
+            } >> "$GITHUB_ENV"
+          elif [[ "${BUILD_ONLY:-false}" != "true" ]] && [[ "$INSTALL_VERSION" != *-* || "$UPDATE_VERSION" != *-* ]]; then
+            echo "Stable non-prerelease macOS builds require APPLE_DEVELOPER_ID_P12_BASE64, APPLE_DEVELOPER_ID_P12_PASSWORD, and APPLE_DEVELOPER_ID_IDENTITY" >&2
+            exit 1
+          else
+            echo "Developer ID secrets absent; continuing unsigned for prerelease/build_only macOS build."
+          fi
       - name: build N, then N+1 with N's support, each in fresh Cargo directories
         timeout-minutes: 240
         env:
@@ -226,10 +269,18 @@ jobs:
             [[ "$(jq -r '[.source.commit, .source.tree, .platform, .version] | join(" ")' "$inputs/$name/platform-input.json")" \
               == "$SOURCE_COMMIT $SOURCE_TREE aarch64-darwin $version" ]]
             [[ "$(HOME="$RELEASE_ROOT/home" "$inputs/$name/artifacts/elastos-aarch64-darwin" --version 2>&1)" == "elastos $version" ]]
+            if [[ -n "${ELASTOS_MACOS_SIGN_IDENTITY:-}" ]]; then
+              /usr/bin/codesign --verify --strict --verbose=2 "$inputs/$name/artifacts/elastos-aarch64-darwin"
+            fi
             python3 -I -S scripts/release-platform-input.py macos-floor --floor 11.0 "$inputs/$name/artifacts/elastos-aarch64-darwin"
           done
           [[ "$(git rev-parse HEAD)/$(git rev-parse 'HEAD^{tree}')" == "$SOURCE_COMMIT/$SOURCE_TREE" ]]
           [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+      - name: remove temporary macOS signing keychain
+        if: always() && env.ELASTOS_MACOS_SIGN_KEYCHAIN != ''
+        run: |
+          security delete-keychain "$ELASTOS_MACOS_SIGN_KEYCHAIN" || true
+          rm -f -- "$ELASTOS_MACOS_SIGN_KEYCHAIN"
       - name: seal the inputs in mode-preserving parts
         run: |
           set -euo pipefail

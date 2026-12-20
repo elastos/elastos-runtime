@@ -1277,6 +1277,30 @@ class ReleasePolicyTests(unittest.TestCase):
                         self.assertFalse(target.exists() or target.is_symlink())
                         self.assertFalse(build_dir.exists() or build_dir.is_symlink())
 
+    def test_wsl_ubuntu_image_pin_and_macos_signing_workflow(self):
+        pin = json.loads((WORKFLOW.parents[2] / "scripts/wsl-ubuntu-image.json").read_text())
+        self.assertEqual(pin["schema"], "elastos.wsl-ubuntu-image/v1")
+        self.assertEqual(pin["runtime_platform"], "x86_64-linux")
+        self.assertEqual(pin["distribution"], "ubuntu-22.04-amd64")
+        self.assertTrue(pin["url"].startswith("https://"))
+        self.assertRegex(pin["sha256"], r"^[0-9a-f]{64}$")
+
+        source = (WORKFLOW.parent / "release-package.yml").read_text()
+        mac_steps = steps("mac", jobs(source))
+        configure, = [s for s in mac_steps if s.startswith("name: configure macOS Developer ID signing\n")]
+        build_idx = next(i for i, s in enumerate(mac_steps)
+                         if s.startswith("name: build N, then N+1 with N's support, each in fresh Cargo directories\n"))
+        parity_idx = next(i for i, s in enumerate(mac_steps)
+                          if s.startswith("name: check native versions, source and support parity\n"))
+        cleanup, = [s for s in mac_steps if s.startswith("name: remove temporary macOS signing keychain\n")]
+        self.assertLess(mac_steps.index(configure), build_idx)
+        self.assertGreater(mac_steps.index(cleanup), parity_idx)
+        self.assertEqual(field(cleanup, "if"), "always() && env.ELASTOS_MACOS_SIGN_KEYCHAIN != ''")
+        self.assertIn("APPLE_DEVELOPER_ID_P12_BASE64", configure)
+        self.assertIn("APPLE_DEVELOPER_ID_IDENTITY", configure)
+        self.assertIn("ELASTOS_MACOS_SIGN_REQUIRED=1", configure)
+        self.assertIn("/usr/bin/codesign --verify --strict --verbose=2", mac_steps[parity_idx])
+
     def test_release_policy_rejects_compiler_cache_profile_changes_and_target_reuse(self):
         source = (WORKFLOW.parent / "release-package.yml").read_text()
         toolchain = "      - uses: dtolnay/rust-toolchain@"

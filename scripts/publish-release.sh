@@ -497,6 +497,9 @@ build_packaged_capsule_archive() {
             || die "Home CLI packaging requires a built native renderer"
         mkdir -p "${stage_root}/${capsule_name}/bin" || return
         install -m 755 "$native_renderer" "${stage_root}/${capsule_name}/bin/home-cli" || return
+        if [[ "$platform" == *-darwin || "$platform" == darwin-* ]]; then
+            scripts/macos-codesign.sh "${stage_root}/${capsule_name}/bin/home-cli" >&2 || return
+        fi
     fi
     if [[ "$capsule_name" == wallet-walletconnect && -n "${ELASTOS_WALLETCONNECT_PROJECT_FILE:-}" ]]; then
         node scripts/stage-walletconnect-release.mjs "${stage_root}/${capsule_name}" || return
@@ -834,6 +837,26 @@ build_packaged_media_tools_archive() {
     archive="${TMPDIR}/media-tools-${setup_platform}.tar.gz"
     mkdir -p "$stage_root" || return
     cp -R "$cache" "${stage_root}/media-tools" || return
+    if [[ "$setup_platform" == darwin-* ]] && [[ -n "${ELASTOS_MACOS_SIGN_IDENTITY:-}" || "${ELASTOS_MACOS_SIGN_REQUIRED:-0}" == "1" ]]; then
+        scripts/macos-codesign.sh \
+            "${stage_root}/media-tools/bin/ffmpeg" \
+            "${stage_root}/media-tools/bin/ffprobe" >&2 || return
+        python3 - "${stage_root}/media-tools" <<'PY_MEDIA_SIGN_INFO' || return
+import hashlib, json, pathlib, sys
+
+root = pathlib.Path(sys.argv[1])
+info_path = root / "build-info.json"
+info = json.loads(info_path.read_text(encoding="utf-8"))
+files = info.get("files")
+if isinstance(files, dict):
+    for rel in ("bin/ffmpeg", "bin/ffprobe"):
+        path = root / rel
+        if path.is_file():
+            data = path.read_bytes()
+            files[rel] = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+info_path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+PY_MEDIA_SIGN_INFO
+    fi
     create_capsule_tar "$archive" "$stage_root" media-tools || return
     echo "$archive"
 }
@@ -860,6 +883,9 @@ build_supported_direct_assets() {
         release_path="${name}-${setup_platform}"
         staged="${stage_dir}/${release_path}"
         cp "$binary" "$staged" || return
+        if [[ "$setup_platform" == darwin-* ]]; then
+            scripts/macos-codesign.sh "$staged" >&2 || return
+        fi
         install_path="bin/${name}"
         updates_json=$(record_direct_asset "$updates_json" "$name" "$staged" "$install_path" "$release_path") || return
     done
