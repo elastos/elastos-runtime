@@ -3,7 +3,7 @@
 //! Typed chain access for Elastos and node-backed networks.
 //! Apps never receive raw RPC URLs or arbitrary JSON-RPC passthrough.
 
-use crate::backends::{RpcReadDeadline, EVM_RPC_BATCH_MAX};
+use crate::backends::RpcReadDeadline;
 use elastos_guest::prelude::*;
 use elastos_protected_content_contracts::{
     AuthenticatedRuntimeReleaseOperationAnyV1, CanonicalContract, ContentAccessIdV1, Digest32,
@@ -200,14 +200,6 @@ const PROTECTED_CONTENT_CREATOR_ROYALTY_UNITS: u32 = 950;
 fn protected_content_media_token_uri(base: &str) -> String {
     format!("{}/metadata.json", base.trim_end_matches('/'))
 }
-/// One page of the Shops surface. A request larger than this is a caller
-/// asking for something the surface does not show.
-const PROTECTED_CONTENT_CHANNEL_ACCESS_MAX: usize = 64;
-/// How many of a channel-access read's requests are in flight at once. Enough
-/// that a page of channels resolves while a person is still looking at it,
-/// bounded so that this Home is not the reason a public endpoint rate-limits
-/// it.
-const PROTECTED_CONTENT_CHANNEL_ACCESS_WORKERS: usize = 8;
 const PROTECTED_CONTENT_PURCHASE_ACCESS_MAX_FINALIZED_AGE_SECS: u64 = 30 * 60;
 const PROTECTED_CONTENT_PURCHASE_ACCESS_MAX_FUTURE_SKEW_SECS: u64 = 30;
 const PROTECTED_CONTENT_KEY_RELEASE_MAX_FINALIZED_AGE_SECS: u64 = 60 * 60;
@@ -576,11 +568,6 @@ impl ChainProvider {
             Request::ResolveProtectedContentPaymentProcessor { network, operative } => {
                 self.resolve_protected_content_payment_processor(&network, &operative)
             }
-            Request::ResolveProtectedContentChannelAccess {
-                network,
-                account,
-                channels,
-            } => self.resolve_protected_content_channel_access(&network, &account, &channels),
             Request::ResolveProtectedContentPurchase {
                 seller,
                 chain_namespace,
@@ -2029,175 +2016,6 @@ impl ChainProvider {
             "price": observation.listing.as_ref().map(|listing| &listing.price),
             "pay_token": observation.listing.as_ref().map(|listing| &listing.pay_token),
         }))
-    }
-
-    /// What this account already holds on each channel, so the Shops surface
-    /// knows which cards to offer a subscription for.
-    ///
-    /// Read at the head rather than at a finalized block: this decides what a
-    /// card OFFERS, and offering a subscription to someone who just bought one
-    /// is a worse answer than reading state a few blocks young. Nothing here
-    /// grants anything -- `subscribePlan` and every access check are decided by
-    /// the chain when they happen.
-    ///
-    /// A channel whose sources disagree or cannot be read is reported as
-    /// `unknown` rather than as `none`, and it is reported per channel: one
-    /// unreadable channel must not take the whole shelf down, and it must not
-    /// quietly read as "you have no access", which is the answer that would
-    /// put a Subscribe button in front of someone who already subscribed.
-    fn resolve_protected_content_channel_access(
-        &self,
-        network_id: &str,
-        account: &str,
-        channels: &[String],
-    ) -> Response {
-        let network = match self.evm_network(network_id) {
-            Ok(network) => network.clone(),
-            Err(response) => return response,
-        };
-        let market = match self.configured_protected_content_market_source(network_id) {
-            Ok(market) => market.clone(),
-            Err(response) => return response,
-        };
-        if let Err(err) = validate_evm_address(account) {
-            return Response::error("invalid_protected_content_channel_access_request", &err);
-        }
-        if channels.len() > PROTECTED_CONTENT_CHANNEL_ACCESS_MAX {
-            return Response::error(
-                "invalid_protected_content_channel_access_request",
-                "too many channels in one channel-access request",
-            );
-        }
-        let subscription_data = match encode_channel_has_active_subscription_call(account) {
-            Ok(data) => data,
-            Err(err) => {
-                return Response::error("invalid_protected_content_channel_access_request", &err)
-            }
-        };
-        let admin_data = match encode_channel_has_admin_role_call(account) {
-            Ok(data) => data,
-            Err(err) => {
-                return Response::error("invalid_protected_content_channel_access_request", &err)
-            }
-        };
-        // Every question for every channel, asked of each source in ONE batch.
-        // Two calls per channel sent singly is eighty-odd round trips for a
-        // directory of fourteen, which measured 46 seconds on an installed
-        // Home with every card showing "checking" throughout.
-        let addressable: Vec<String> = channels
-            .iter()
-            .filter(|channel| validate_evm_address(channel).is_ok())
-            .map(|channel| normalize_evm_address(channel))
-            .collect();
-        let mut calls = Vec::with_capacity(addressable.len() * 2);
-        for channel in &addressable {
-            calls.push((
-                "eth_call".to_string(),
-                json!([{ "to": channel, "data": subscription_data }, "latest"]),
-            ));
-            calls.push((
-                "eth_call".to_string(),
-                json!([{ "to": channel, "data": admin_data }, "latest"]),
-            ));
-        }
-        // One vector of answers per source, so each channel's two questions can
-        // be corroborated across sources exactly as a single read was.
-        let per_source = self.protected_content_channel_answers(&network, &market, &calls);
-        let mut entries = Vec::with_capacity(addressable.len());
-        for (index, channel) in addressable.iter().enumerate() {
-            let subscribed = corroborated_bool(&per_source, index * 2);
-            let administrator = corroborated_bool(&per_source, index * 2 + 1);
-            entries.push(json!({
-                "channel": channel,
-                "state": match (administrator, subscribed) {
-                    // An administrator is told so even when they also hold a
-                    // subscription: it is the more useful thing to know, and
-                    // neither offers them anything to buy.
-                    (Some(true), _) => "administrator",
-                    (_, Some(true)) => "subscribed",
-                    (Some(false), Some(false)) => "none",
-                    _ => "unknown",
-                },
-            }));
-        }
-        Response::ok(json!({
-            "schema": "elastos.chain.protected-content-channel-access/v1",
-            "network": network.id,
-            "account": normalize_evm_address(account),
-            "channels": entries,
-        }))
-    }
-
-    /// Every call, asked of every source, in chunks small enough to be
-    /// accepted and run at the same time rather than one after another.
-    ///
-    /// Chunking alone is not enough: forty calls become fourteen batches per
-    /// source and forty-two requests in all, which sequentially is still the
-    /// better part of a minute with every card showing "checking". They do not
-    /// depend on each other, so they are asked together.
-    fn protected_content_channel_answers(
-        &self,
-        network: &ChainNetwork,
-        market: &ProtectedContentMarketMethod,
-        calls: &[(String, Value)],
-    ) -> Vec<Vec<Option<bool>>> {
-        let chunks: Vec<&[(String, Value)]> = calls.chunks(EVM_RPC_BATCH_MAX).collect();
-        let sources = &market.evidence_rpc_urls;
-        // Every (source, chunk) pair, and where its answers belong.
-        let tasks: Vec<(usize, usize)> = (0..sources.len())
-            .flat_map(|source| (0..chunks.len()).map(move |chunk| (source, chunk)))
-            .collect();
-        let next = std::sync::Mutex::new(0usize);
-        let results: std::sync::Mutex<Vec<Vec<Option<bool>>>> =
-            std::sync::Mutex::new(vec![vec![None; calls.len()]; sources.len()]);
-        let workers = tasks.len().min(PROTECTED_CONTENT_CHANNEL_ACCESS_WORKERS);
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| loop {
-                    let task = {
-                        let mut guard = next.lock().unwrap_or_else(|err| err.into_inner());
-                        let index = *guard;
-                        if index >= tasks.len() {
-                            return;
-                        }
-                        *guard += 1;
-                        tasks[index]
-                    };
-                    let (source, chunk) = task;
-                    let mut source_network = network.clone();
-                    source_network.rpc_url = sources[source].to_string();
-                    let calls = chunks[chunk];
-                    let answers = match self.evm_rpc_batch(&source_network, calls) {
-                        Ok(answers) => answers,
-                        // A source that will not answer a batch at all is asked
-                        // singly rather than dropped: sources refusing batches
-                        // would otherwise leave every card permanently unknown.
-                        Err(_) => {
-                            self.protected_content_channel_calls_serially(&source_network, calls)
-                        }
-                    };
-                    let offset = chunk * EVM_RPC_BATCH_MAX;
-                    let mut guard = results.lock().unwrap_or_else(|err| err.into_inner());
-                    for (index, answer) in answers.into_iter().enumerate() {
-                        guard[source][offset + index] =
-                            answer.and_then(|value| decode_evm_bool(&value).ok());
-                    }
-                });
-            }
-        });
-        results.into_inner().unwrap_or_else(|err| err.into_inner())
-    }
-
-    /// The same calls, one request each, for a source that refused a batch.
-    fn protected_content_channel_calls_serially(
-        &self,
-        network: &ChainNetwork,
-        calls: &[(String, Value)],
-    ) -> Vec<Option<Value>> {
-        calls
-            .iter()
-            .map(|(method, params)| self.evm_rpc(network, method, params.clone()).ok())
-            .collect()
     }
 
     /// The payment processor an operative pays an ERC-20 sale through.

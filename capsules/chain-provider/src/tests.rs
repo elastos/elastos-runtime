@@ -1,7 +1,6 @@
 use super::*;
 use crate::backends::{
-    interpret_evm_rpc_batch, rate_limit_cooldown_log, rate_limit_retry_log, transient_cooldown_log,
-    transient_retry_log,
+    rate_limit_cooldown_log, rate_limit_retry_log, transient_cooldown_log, transient_retry_log,
 };
 
 /// The channel the creator-mint fixtures publish into. A mint now names its
@@ -9076,68 +9075,6 @@ fn corroborated_bool_needs_two_sources_that_agree() {
     assert_eq!(corroborated_bool(&per_source, 2), Some(true));
     // An index no source answered is unknown, not false.
     assert_eq!(corroborated_bool(&per_source, 9), None);
-}
-
-/// A source that refuses a batch must be told from one that answered.
-///
-/// Both refusals below are real answers from the configured evidence sources
-/// to a forty-call batch. The second is the dangerous one: a well-formed array
-/// whose every element is an error reads exactly like a source that answered
-/// and knew nothing, and read that way it made a source contribute silence
-/// while looking healthy -- which is what left most channel cards saying
-/// "access unknown".
-#[test]
-fn evm_rpc_batch_tells_a_refusal_from_an_answer() {
-    // mainnet.base.org: a single object where an array was expected.
-    let base_refusal = json!({
-        "jsonrpc": "2.0",
-        "error": { "code": -32014, "message": "maximum 10 calls in 1 batch" },
-        "id": null
-    });
-    assert!(interpret_evm_rpc_batch(&base_refusal, 40).is_err());
-
-    // base.drpc.org: a perfectly shaped array, every element an error.
-    let drpc_refusal = Value::Array(
-        (0..3)
-            .map(|id| {
-                json!({
-                    "id": id,
-                    "jsonrpc": "2.0",
-                    "error": { "code": 31, "message": "Batch of more than 3 requests are not allowed on free plan" }
-                })
-            })
-            .collect(),
-    );
-    assert!(interpret_evm_rpc_batch(&drpc_refusal, 3).is_err());
-
-    // An answer, with one call among it reverting. That is an answer about
-    // that call, not a failure of the batch.
-    let mixed = json!([
-        { "id": 0, "jsonrpc": "2.0", "result": "0x1" },
-        { "id": 1, "jsonrpc": "2.0", "error": { "code": 3, "message": "execution reverted" } },
-        { "id": 2, "jsonrpc": "2.0", "result": "0x0" }
-    ]);
-    let answers = interpret_evm_rpc_batch(&mixed, 3).expect("a batch with one revert is an answer");
-    assert_eq!(answers[0], Some(json!("0x1")));
-    assert_eq!(answers[1], None);
-    assert_eq!(answers[2], Some(json!("0x0")));
-
-    // Answers are placed by their own id, never by position: the same batch
-    // returned in reverse must give the same result.
-    let reversed = json!([
-        { "id": 2, "jsonrpc": "2.0", "result": "0x0" },
-        { "id": 1, "jsonrpc": "2.0", "error": { "code": 3, "message": "execution reverted" } },
-        { "id": 0, "jsonrpc": "2.0", "result": "0x1" }
-    ]);
-    assert_eq!(interpret_evm_rpc_batch(&reversed, 3).unwrap(), answers);
-
-    // An id outside the batch is ignored rather than trusted into a slot.
-    let stray = json!([
-        { "id": 99, "jsonrpc": "2.0", "result": "0xdead" },
-        { "id": 0, "jsonrpc": "2.0", "result": "0x1" }
-    ]);
-    let answers = interpret_evm_rpc_batch(&stray, 2).unwrap();
-    assert_eq!(answers, vec![Some(json!("0x1")), None]);
 }
 
 /// Installed failure (2026-09-25): independent RPC providers finalize at

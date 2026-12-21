@@ -1462,10 +1462,6 @@ fn gateway_router_with_public_viewer(
             "/api/apps/marketplace/pay-tokens",
             get(marketplace_pay_tokens),
         )
-        .route(
-            "/api/apps/marketplace/channel-access",
-            post(marketplace_channel_access),
-        )
         // Reachable only with a Services token, which Home stops issuing while
         // Services is hidden (0.8.0; see capsule_is_offered). The share and
         // request backend stays: Inbox approval, grant use and revocation run on
