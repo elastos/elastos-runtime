@@ -33,7 +33,7 @@ export async function exerciseNavigationConsumers(makeClient) {
       folderCache: new Map(), selectedUris: new Set(), objects: [] }, perf: {},
     homeNavigation: client("library"),
     providerApi: async (_op, { uri }) => ({ object: { uri, kind: "directory" }, objects: [] }),
-    cacheFolderListing: () => ({}), setObjects() {}, setStatus() {}, setFolderStatus() {}, renderAll() {}, runInitialObjectAction() {},
+    cacheFolderListing: () => ({}), setObjects() {}, setStatus() {}, setFolderStatus() {}, renderAll() {}, renderContentLoadingSkeleton() {}, runInitialObjectAction() {},
     rootStateStale: false,
     isDirectory: object => object?.kind === "directory",
   });

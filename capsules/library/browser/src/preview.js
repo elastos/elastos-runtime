@@ -22,7 +22,6 @@ export function createLibraryPreview({
 }) {
   let previewSeq = 0;
   let currentObject = null;
-  let currentText = "";
   let zoomed = false;
 
   function revokePreviewUrl() {
@@ -52,7 +51,7 @@ export function createLibraryPreview({
     return { items, index };
   }
 
-  function headerHtml(object, kind, nav, { showZoom = false, showCopy = false } = {}) {
+  function headerHtml(object, kind, nav, { showZoom = false } = {}) {
     const navButtons = nav.items.length > 1 && nav.index >= 0
       ? `
         <span class="preview-counter" aria-label="Item ${nav.index + 1} of ${nav.items.length}">${nav.index + 1} / ${nav.items.length}</span>
@@ -62,9 +61,6 @@ export function createLibraryPreview({
       : "";
     const zoomButton = showZoom
       ? `<button class="btn preview-btn" type="button" data-preview-zoom aria-pressed="${zoomed ? "true" : "false"}">${zoomed ? "Fit" : "100%"}</button>`
-      : "";
-    const copyButton = showCopy
-      ? `<button class="btn preview-btn" type="button" data-preview-copy>Copy text</button>`
       : "";
     const downloadButton = typeof downloadObject === "function"
       ? `<button class="btn preview-btn" type="button" data-preview-download>Download</button>`
@@ -81,7 +77,6 @@ export function createLibraryPreview({
         <div class="preview-actions">
           ${navButtons}
           ${zoomButton}
-          ${copyButton}
           ${downloadButton}
           <button class="btn preview-btn" type="button" data-dialog-action="properties">Properties</button>
           <button class="preview-close-btn" type="button" data-dialog-close aria-label="Close preview" title="Close (Esc)">&times;</button>
@@ -114,7 +109,6 @@ export function createLibraryPreview({
     }
     const seq = ++previewSeq;
     currentObject = object;
-    currentText = "";
     zoomed = false;
     revokePreviewUrl();
     previewSeq = seq;
@@ -196,11 +190,11 @@ export function createLibraryPreview({
 
     let previewMarkup = "";
     if (kind === "text") {
-      currentText = await loaded.blob.text();
+      const text = await loaded.blob.text();
       if (seq !== previewSeq || dialog.dataset.previewUri !== object.uri) {
         return;
       }
-      previewMarkup = `<pre class="preview-text">${escapeHtml(currentText)}</pre>`;
+      previewMarkup = `<pre class="preview-text">${escapeHtml(text)}</pre>`;
     } else {
       let mediaUrl = streamUrl;
       if (!mediaUrl) {
@@ -229,7 +223,7 @@ export function createLibraryPreview({
 
     dialog.innerHTML = `
       <div class="dialog-card preview-lightbox" data-preview-kind="${escapeHtml(kind)}">
-        ${headerHtml(object, kind, nav, { showZoom: kind === "image", showCopy: kind === "text" })}
+        ${headerHtml(object, kind, nav, { showZoom: kind === "image" })}
         <div class="preview-stage">
           ${previewMarkup}
         </div>
@@ -314,12 +308,6 @@ export function createLibraryPreview({
         .then(() => setStatus(`Downloaded ${currentObject.name}.`))
         .catch((err) => setStatus(err?.message || "Download failed.", { tone: "error" }));
       return;
-    }
-    const copyBtn = event.target?.closest?.("[data-preview-copy]");
-    if (copyBtn && currentText !== "" && globalThis.navigator?.clipboard?.writeText) {
-      void globalThis.navigator.clipboard.writeText(currentText)
-        .then(() => setStatus("Copied text to clipboard."))
-        .catch(() => {});
     }
   });
 
