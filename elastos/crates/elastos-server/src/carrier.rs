@@ -65,6 +65,7 @@ mod endpoint_drain;
 #[path = "carrier_file.rs"]
 mod file_transfer;
 mod gossip_state;
+pub(crate) mod item_holders;
 use endpoint_drain::CarrierEndpointDrain;
 pub(crate) use gossip_state::GossipState;
 use gossip_state::*;
@@ -5745,14 +5746,7 @@ impl CarrierAvailabilityProvider {
                 // listing. Their current verified pools identify this CID's
                 // holders for prepare/stage just as a local listing does.
                 let now = now_secs();
-                let mut item_pool_members =
-                    crate::protected_content_runtime::runtime_listing_custody_pool_of_cid(
-                        data_dir, cid,
-                    )
-                    .map(|pool| {
-                        crate::custody_pool_descriptor::pool_copy_holders(data_dir, pool, now)
-                    })
-                    .unwrap_or_default();
+                let mut item_pool_members = item_holders::members_for_fetch(data_dir, cid, now);
                 for copy in crate::custody_consent::served_member_copies(data_dir, cid) {
                     item_pool_members.extend(crate::custody_pool_descriptor::copy_pool_peer_dids(
                         data_dir,
@@ -7441,7 +7435,6 @@ fn carrier_repair_reason(
     }
 }
 
-#[cfg(test)]
 fn content_availability_replicas(
     messages: &[GossipMessage],
     cid: &str,
@@ -16204,6 +16197,21 @@ pub(crate) mod tests {
         assert!(receiver.added.lock().unwrap().is_empty());
         shutdown_test_carrier_node(fixture.remote_node).await;
         shutdown_test_carrier_node(fixture.local_node).await;
+    }
+
+    pub(crate) async fn unannounced_availability(
+        dir: &std::path::Path,
+        registry: &Arc<ProviderRegistry>,
+        cid: &str,
+    ) -> CarrierAvailabilityProvider {
+        let state =
+            availability_test_state(0x5b, &content_availability_topic_name(cid), vec![]).await;
+        CarrierAvailabilityProvider::with_provider_registry_and_data_dir(
+            state,
+            Arc::downgrade(registry),
+            dir.to_owned(),
+        )
+        .with_discovery_wait(Duration::ZERO)
     }
 
     async fn availability_test_state(

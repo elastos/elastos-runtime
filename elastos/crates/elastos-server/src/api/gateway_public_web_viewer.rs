@@ -325,9 +325,9 @@ pub trait PublicWebViewerBackend: Send + Sync {
         range_or_part: MediaRequest,
     ) -> Result<StagedChunk, PublicWebViewerError>;
 
-    /// The custody mint this gateway holds a listing for at a chain asset.
     async fn resolve_custody_mint(
         &self,
+        _scope: CustodySessionScope<'_>,
         _asset: &ViewerChainAsset,
         _expected_chain_id: u64,
         _now: u64,
@@ -1273,12 +1273,16 @@ async fn custody_prepare(
         }
         state.check_ip_rate(ip)?;
         let session = state.session_claims(&headers)?;
+        if session.wallet != wallet {
+            return Err(PublicWebViewerError::Forbidden);
+        }
         let mint_id = match item {
             ViewerItemRef::Mint(mint_id) => mint_id,
             ViewerItemRef::Chain(asset) => {
+                let chain = state.config.expected_chain_id;
                 let mint_id = state
                     .backend
-                    .resolve_custody_mint(&asset, state.config.expected_chain_id, state.now())
+                    .resolve_custody_mint(session.custody_scope(), &asset, chain, state.now())
                     .await?;
                 validate_custody_mint_id(&mint_id).map_err(backend_step("resolved mint id"))?;
                 mint_id
@@ -2007,6 +2011,7 @@ pub(in crate::api) mod tests {
 
         async fn resolve_custody_mint(
             &self,
+            _scope: CustodySessionScope<'_>,
             asset: &ViewerChainAsset,
             expected_chain_id: u64,
             now: u64,

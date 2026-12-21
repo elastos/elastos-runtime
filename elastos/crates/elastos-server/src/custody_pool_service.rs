@@ -140,7 +140,7 @@ impl PoolSessionPolicyPort for ServerPoolPolicy {
     /// Also checks this Home's own pool key + local included node when
     /// `custody-served-pools.json` does not list the pool owner itself.
     fn own_node_key(&self, pool: &PoolDidV1) -> Option<NodePublicKey> {
-        crate::custody_consent::served_node_public_key(&self.data_dir, pool)
+        crate::custody_consent::pool_node_public_key(&self.data_dir, pool)
             .or_else(|| crate::custody_pool_setup::own_pool_node_public_key(&self.data_dir, pool))
     }
 

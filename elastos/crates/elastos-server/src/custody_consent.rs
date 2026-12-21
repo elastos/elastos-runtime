@@ -3590,18 +3590,14 @@ fn root_node_public_key(data_dir: &Path, root_path: &str) -> anyhow::Result<Opti
     Ok(Some(*descriptor.node_public_key.as_bytes()))
 }
 
-/// Plan B T3.4 / T2.2: this Home's served node key in `pool`, for the
-/// `custody-pool` target: the node key of that pool's root.
-pub(crate) fn served_node_public_key(
+/// This Home's node key for a pool it owns or has agreed to serve.
+pub(crate) fn pool_node_public_key(
     data_dir: &Path,
     pool: &elastos_protected_content_contracts::PoolDidV1,
 ) -> Option<elastos_protected_content_contracts::NodePublicKey> {
-    let pool_key = Fingerprint::of(pool.issuer().as_bytes()).full;
-    let entry = served_pools(data_dir).ok()?.entries.remove(&pool_key)?;
-    root_node_public_key(data_dir, &entry.root_path)
-        .ok()
-        .flatten()
-        .and_then(|key| elastos_protected_content_contracts::NodePublicKey::new(key).ok())
+    let root = crate::custody_pool_descriptor::trusted_pool_root(data_dir, pool).ok()??;
+    let dir = crate::protected_content_runtime::custody_root_dir(data_dir, &root.root_path);
+    custody_provider::load_node_public_key(&dir).ok()
 }
 
 /// The pool `pool_key` this node is in, while its root still trusts the

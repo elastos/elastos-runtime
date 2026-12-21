@@ -870,8 +870,8 @@ pub(crate) fn served_entry_names_custody_pool(
 
 /// MEMBER-COPIES (lead ruling 2026-11-16): the members a listing of the
 /// custody pool `pool` is copied to: every member's Carrier DID in the
-/// current descriptor of this Home's own pool, of a pool it serves, or of a
-/// pool it uses, that names `pool`, this Home excluded. Empty when no
+/// first current descriptor naming `pool` (owned, served, known, then
+/// resolved for an item), this Home excluded. Empty when no
 /// descriptor names it. STAB-42 (D3): the pool's owner is a member of its
 /// own descriptor, so it is asked like every other key-share holder. STAB-10
 /// (D3): a content fetch asks these before any other pool's members.
@@ -889,6 +889,9 @@ pub(crate) fn pool_copy_holders(
         .into_iter()
         .chain(served_descriptors_for_release_continuity(data_dir, now).unwrap_or_default())
         .chain(crate::custody_pool_resolver::known_pool_descriptors(
+            data_dir,
+        ))
+        .chain(crate::custody_pool_resolver::resolved_pool_descriptors(
             data_dir,
         ))
         .filter(|descriptor| descriptor_names_custody_pool(descriptor, pool))
@@ -1105,8 +1108,7 @@ pub(crate) fn served_descriptors_for_release_continuity(
 }
 
 /// `describe`: the owner's own descriptor for its pool, else the copy this
-/// node keeps as a member; nothing for any other pool. Either version, as
-/// signed (item 10).
+/// node keeps as a member, then a current copy added by the operator.
 pub(crate) fn describe(
     data_dir: &Path,
     pool: &PoolDidV1,
@@ -1117,10 +1119,14 @@ pub(crate) fn describe(
             return Ok(Some(owned.into()));
         }
     }
-    let Some(kept) = load_served_descriptor(data_dir, pool)? else {
-        return Ok(None);
-    };
-    Ok(kept.verify(now).is_ok().then_some(kept))
+    if let Some(kept) = load_served_descriptor(data_dir, pool)?.filter(|d| d.verify(now).is_ok()) {
+        return Ok(Some(kept));
+    }
+    Ok(
+        crate::custody_pool_resolver::known_pool_descriptors(data_dir)
+            .into_iter()
+            .find(|d| d.pool() == pool && d.verify(now).is_ok()),
+    )
 }
 
 /// Plan B S7-lite T7.3 (S7L-F2): the custody root this Home trusts to hold

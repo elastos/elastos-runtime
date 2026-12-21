@@ -474,7 +474,7 @@ pub(in crate::api::gateway) async fn resolve_runtime_custody_purchase_access(
         &listing.network,
         &listing.chain_namespace,
         content_access_id_hex,
-        buyer_account,
+        &buyer_account.address,
         request_id,
         None,
     )
@@ -522,7 +522,7 @@ pub(in crate::api::gateway) async fn resolve_runtime_custody_item_access(
         network,
         chain_namespace,
         kid,
-        buyer_account,
+        &buyer_account.address,
         request_id,
         None,
     )
@@ -554,7 +554,7 @@ pub(in crate::api::gateway) async fn resolve_runtime_custody_finalized_grant(
         network,
         chain_namespace,
         kid,
-        buyer_account,
+        &buyer_account.address,
         request_id,
         None,
     )
@@ -565,56 +565,9 @@ pub(in crate::api::gateway) async fn resolve_runtime_custody_finalized_grant(
     Ok(RuntimeCustodyFinalizedGrant::NotGranted)
 }
 
-/// Whether `buyer_account` holds access to `item` itself -- asked by the item
-/// (`AuthorityGateway.hasAccess(accessor, ledger, tokenId)`, R50), so it
-/// needs no KID -- corroborated exactly like the KID-keyed read and at the
-/// same block (`latest`, pinned and agreed across sources).
-///
-/// `Ok(None)` only for a real "no access". A chain that could not answer is
-/// `RuntimeCustodyAccessUnanswered`, as for the KID-keyed read.
-pub(in crate::api::gateway) async fn resolve_runtime_market_item_access(
-    state: &GatewayState,
-    item: &crate::protected_content_market::RuntimeMarketItem,
-    buyer_account: &RuntimeCustodyCreatorAccount,
-    request_id: &str,
-) -> anyhow::Result<Option<ResolvedProtectedContentPurchaseAccess>> {
-    let response = market_chain_provider_data(
-        state,
-        serde_json::json!({
-            "op": "resolve_protected_content_item_access",
-            "request_id": request_id,
-            "network": item.network,
-            "wallet": buyer_account.address,
-            "ledger": item.ledger,
-            "token_id": item.token_id,
-            "block": "latest",
-        }),
-    )
-    .await
-    .map_err(|(status, message)| {
-        anyhow::Error::new(RuntimeCustodyAccessUnanswered { status, message })
-    })?;
-    let access: ResolvedProtectedContentPurchaseAccess =
-        serde_json::from_value(response).map_err(purchase_unavailable!())?;
-    if access.schema != "elastos.chain.protected-content-item-access/v1"
-        || access.request_id != request_id
-        || access.network != item.network
-        || access.chain_id != runtime_custody_purchase_chain_id(&item.chain_namespace)?
-        || !access.wallet.eq_ignore_ascii_case(&buyer_account.address)
-        || access.content_access_id.is_some()
-        || !access
-            .ledger
-            .as_deref()
-            .is_some_and(|ledger| ledger.eq_ignore_ascii_case(&item.ledger))
-        || !access
-            .token_id
-            .as_deref()
-            .is_some_and(|token_id| token_id.eq_ignore_ascii_case(&item.token_id))
-    {
-        return Err(purchase_unavailable_missing!()());
-    }
-    Ok(access.has_access.then_some(access))
-}
+#[path = "unlisted.rs"]
+mod unlisted;
+pub(in crate::api::gateway) use unlisted::*;
 
 /// The chain provider could not answer an access question at all. Distinct
 /// from an answer of "no", which is `Ok(None)`.
@@ -645,7 +598,7 @@ async fn runtime_custody_access_on_chain(
     network: &str,
     chain_namespace: &str,
     content_access_id_hex: &str,
-    buyer_account: &RuntimeCustodyCreatorAccount,
+    wallet: &str,
     request_id: &str,
     block: Option<&'static str>,
 ) -> anyhow::Result<Option<ResolvedProtectedContentPurchaseAccess>> {
@@ -653,7 +606,7 @@ async fn runtime_custody_access_on_chain(
         "op": "resolve_protected_content_purchase_access",
         "request_id": request_id,
         "network": network,
-        "wallet": buyer_account.address,
+        "wallet": wallet,
         "content_access_id": content_access_id_hex,
     });
     if let Some(block) = block {
@@ -685,7 +638,7 @@ async fn runtime_custody_access_on_chain(
         || access.request_id != request_id
         || access.network != network
         || access.chain_id != runtime_custody_purchase_chain_id(chain_namespace)?
-        || !access.wallet.eq_ignore_ascii_case(&buyer_account.address)
+        || !access.wallet.eq_ignore_ascii_case(wallet)
         || !access
             .content_access_id
             .as_deref()
@@ -1093,28 +1046,32 @@ async fn runtime_custody_market_copy_mint(
         &item.token_id,
     )
     .map_err(download_unavailable!())?;
-    let purchase = match purchase {
-        Some(purchase)
-            if matches!(
-                purchase.progress,
-                crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
-            ) =>
-        {
-            purchase
-        }
-        Some(_) => return Err(download_denied_missing!()()),
-        None => {
-            return runtime_custody_granted_copy_mint(
-                state,
-                authority,
-                registry,
-                principal_id,
-                item,
-            )
-            .await
-        }
-    };
-    match adopt_runtime_market_purchase(state, registry, principal_id, &purchase)
+    if purchase.as_ref().is_some_and(|p| {
+        !matches!(
+            p.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+        )
+    }) {
+        return Err(download_denied_missing!()());
+    }
+    unlisted::open_home_item(
+        state,
+        authority,
+        registry,
+        principal_id,
+        item,
+        purchase.as_ref(),
+    )
+    .await
+}
+
+async fn open_completed_copy(
+    state: &GatewayState,
+    registry: &Arc<ProviderRegistry>,
+    principal_id: &str,
+    purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
+) -> anyhow::Result<String> {
+    match adopt_runtime_market_purchase(state, registry, principal_id, purchase, true)
         .await
         .map_err(download_unavailable!())?
     {
@@ -1146,7 +1103,7 @@ async fn runtime_custody_market_copy_mint(
 /// that cannot answer is unavailable; only its "no" is `no_access`.
 async fn runtime_custody_granted_copy_mint(
     state: &GatewayState,
-    authority: &RuntimeWalletAuthority,
+    account: &RuntimeCustodyCreatorAccount,
     registry: &Arc<ProviderRegistry>,
     principal_id: &str,
     claim: &crate::protected_content_market::RuntimeMarketBuyItemClaim,
@@ -1197,15 +1154,12 @@ async fn runtime_custody_granted_copy_mint(
         tracing::debug!("runtime custody download: the request misnames the item");
         return Err(download_denied_missing!()());
     }
-    let account = resolve_runtime_custody_buyer_account(state, authority, &item.chain_namespace)
-        .await
-        .map_err(download_denied!())?;
     let access = runtime_custody_download_grant(
         state,
         &item.chain_namespace,
         &item.network,
         kid,
-        &account,
+        account,
         &format!("download-grant:{}:{}", item.ledger, item.token_id),
     )
     .await?;
