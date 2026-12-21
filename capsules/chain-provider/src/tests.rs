@@ -9026,57 +9026,6 @@ fn protected_content_rights_evidence_pins_lagging_sources_to_the_lowest_finalize
     }
 }
 
-/// One source is never enough, disagreement is never an answer, and a missing
-/// answer is never a `false`.
-///
-/// This decides whether a Shops card offers a subscription. `Some(false)` is
-/// what draws the button, so every path that is not a corroborated "no" has to
-/// come back `None` -- otherwise an RPC hiccup invites someone to pay for a
-/// subscription they already hold.
-#[test]
-fn corroborated_bool_needs_two_sources_that_agree() {
-    // Two agreeing sources answer.
-    assert_eq!(
-        corroborated_bool(&[vec![Some(true)], vec![Some(true)]], 0),
-        Some(true)
-    );
-    assert_eq!(
-        corroborated_bool(&[vec![Some(false)], vec![Some(false)]], 0),
-        Some(false)
-    );
-    // Three agreeing sources answer too, and one silent source among them does
-    // not spoil the other two.
-    assert_eq!(
-        corroborated_bool(&[vec![Some(false)], vec![None], vec![Some(false)]], 0),
-        Some(false)
-    );
-    // One source alone is not corroboration.
-    assert_eq!(corroborated_bool(&[vec![Some(false)]], 0), None);
-    assert_eq!(corroborated_bool(&[vec![Some(false)], vec![None]], 0), None);
-    // Disagreement is not an answer, in either direction.
-    assert_eq!(
-        corroborated_bool(&[vec![Some(true)], vec![Some(false)]], 0),
-        None
-    );
-    assert_eq!(
-        corroborated_bool(&[vec![Some(false)], vec![Some(false)], vec![Some(true)]], 0),
-        None
-    );
-    // Nothing answered at all.
-    assert_eq!(corroborated_bool(&[vec![None], vec![None]], 0), None);
-    assert_eq!(corroborated_bool(&[], 0), None);
-    // Each question is read at its own index, so one channel's answer is never
-    // another's: two channels, the second subscribed and the first not.
-    let per_source = vec![
-        vec![Some(false), Some(false), Some(true), Some(false)],
-        vec![Some(false), Some(false), Some(true), Some(false)],
-    ];
-    assert_eq!(corroborated_bool(&per_source, 0), Some(false));
-    assert_eq!(corroborated_bool(&per_source, 2), Some(true));
-    // An index no source answered is unknown, not false.
-    assert_eq!(corroborated_bool(&per_source, 9), None);
-}
-
 /// Installed failure (2026-09-25): independent RPC providers finalize at
 /// different heights, and the purchase's verified-listing read compared the
 /// raw observations -- block included -- so every Buy "disagreed on the

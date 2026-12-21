@@ -5689,27 +5689,6 @@ fn evm_finalized_block(value: &Value) -> Result<ProtectedContentRightsObservatio
     })
 }
 
-/// One question's answer across every source: `Some` only when at least two
-/// sources answered it and every source that answered agreed.
-///
-/// `None` rather than `false` when they did not. For an access check `false`
-/// is what draws a Subscribe button, so it must rest on an answer rather than
-/// on a silence or a disagreement.
-fn corroborated_bool(per_source: &[Vec<Option<bool>>], index: usize) -> Option<bool> {
-    let mut answers = per_source
-        .iter()
-        .filter_map(|source| source.get(index).copied().flatten());
-    let first = answers.next()?;
-    let mut count = 1;
-    for answer in answers {
-        if answer != first {
-            return None;
-        }
-        count += 1;
-    }
-    (count >= 2).then_some(first)
-}
-
 /// What a mint's revert says, read from its first four bytes only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MintRevertKind {
