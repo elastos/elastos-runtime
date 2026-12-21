@@ -32,7 +32,8 @@ fn audit_j2_f2_a_minted_row_the_index_has_not_read_yet_still_reaches_explore() {
             ..MarketCatalogSource::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .0;
     assert_eq!(
         items.len(),
         1,

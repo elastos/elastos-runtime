@@ -55,8 +55,9 @@ fn catalog_card_action_is_open_only_when_the_index_grants_access() {
             CardAction::Open,
         ),
     ] {
-        let items =
-            market_catalog_from_payload(&row_with_access(access.clone()), &base_source()).unwrap();
+        let items = market_catalog_from_payload(&row_with_access(access.clone()), &base_source())
+            .unwrap()
+            .0;
         assert_eq!(items[0].card_action, expected, "access {access}");
     }
 }
@@ -76,7 +77,9 @@ fn catalog_query_asks_the_item_s_own_access() {
 /// folder it checks, and every offer in the units it compares.
 #[test]
 fn catalog_item_carries_the_buy_claim_the_asset_uri_and_every_offer() {
-    let items = market_catalog_from_payload(&row_with_access(json!([])), &base_source()).unwrap();
+    let items = market_catalog_from_payload(&row_with_access(json!([])), &base_source())
+        .unwrap()
+        .0;
     let item = serde_json::to_value(&items[0]).unwrap();
     assert_eq!(
         item["item"],
@@ -119,7 +122,9 @@ fn catalog_item_without_a_market_chain_has_no_claim() {
         network: String::new(),
         pay_tokens: Vec::new(),
     };
-    let items = market_catalog_from_payload(&row_with_access(json!([])), &source).unwrap();
+    let items = market_catalog_from_payload(&row_with_access(json!([])), &source)
+        .unwrap()
+        .0;
     let item = serde_json::to_value(&items[0]).unwrap();
     assert!(item.get("item").is_none(), "{item}");
     assert_eq!(item["cardAction"], "buy");

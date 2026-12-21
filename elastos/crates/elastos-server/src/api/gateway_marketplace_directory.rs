@@ -470,7 +470,7 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
         .and_then(|data| data.get("result"))
         .and_then(|result| result.get("total"))
         .and_then(serde_json::Value::as_u64);
-    let (items, rows) = market_catalog_rows_from_payload(&payload, source)?;
+    let (items, rows) = market_catalog_from_payload(&payload, source)?;
     Ok(MarketCatalogPageAnswer {
         items,
         total,
@@ -658,17 +658,12 @@ pub(in crate::api::gateway) fn market_catalog_query_input(
     input
 }
 
+/// The index's answer as catalog items, each row kept or dropped on its own.
+///
+/// Also returns how many rows the index sent, kept or dropped: the next page
+/// starts after every one of them. The answer is read once, so a partial
+/// GraphQL complaint is logged once.
 pub(in crate::api::gateway) fn market_catalog_from_payload(
-    payload: &serde_json::Value,
-    source: &MarketCatalogSource,
-) -> anyhow::Result<Vec<MarketCatalogItem>> {
-    market_catalog_rows_from_payload(payload, source).map(|(items, _)| items)
-}
-
-/// The kept items, and how many rows the index sent, kept or dropped: the
-/// next page starts after every one of them. The answer is read once, so a
-/// partial GraphQL complaint is logged once.
-fn market_catalog_rows_from_payload(
     payload: &serde_json::Value,
     source: &MarketCatalogSource,
 ) -> anyhow::Result<(Vec<MarketCatalogItem>, usize)> {

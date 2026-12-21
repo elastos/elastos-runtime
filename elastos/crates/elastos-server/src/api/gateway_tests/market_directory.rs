@@ -695,7 +695,9 @@ fn test_market_catalog_converts_the_index_dialect() {
         "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913".to_string(),
         6u8,
     )];
-    let items = market_catalog_from_payload(&payload, &usdc_source(&usdc)).unwrap();
+    let items = market_catalog_from_payload(&payload, &usdc_source(&usdc))
+        .unwrap()
+        .0;
     assert_eq!(items.len(), 1);
     let item = &items[0];
     // Addresses are lowercased, whatever case the index used.
@@ -744,7 +746,8 @@ fn test_market_catalog_refuses_a_price_it_cannot_scale() {
         &row(json!(0.1), "0x1111111111111111111111111111111111111111"),
         &usdc_source(&usdc),
     )
-    .unwrap();
+    .unwrap()
+    .0;
     assert_eq!(unknown[0].price, "");
 
     // More precision than the token has is refused rather than rounded:
@@ -753,7 +756,8 @@ fn test_market_catalog_refuses_a_price_it_cannot_scale() {
         &row(json!(0.123_456_789), usdc_address),
         &usdc_source(&usdc),
     )
-    .unwrap();
+    .unwrap()
+    .0;
     assert_eq!(too_precise[0].price, "");
 
     // Whole numbers, strings and zero all convert exactly.
@@ -765,7 +769,8 @@ fn test_market_catalog_refuses_a_price_it_cannot_scale() {
     ] {
         let items =
             market_catalog_from_payload(&row(given.clone(), usdc_address), &usdc_source(&usdc))
-                .unwrap();
+                .unwrap()
+                .0;
         assert_eq!(items[0].price, expected, "price {given}");
     }
 }
@@ -795,7 +800,9 @@ fn test_market_catalog_drops_what_it_cannot_use() {
         { "contractAddress": "0x1431cf1924654df027d9d7184a9e721b42a10ce4", "hexTokenID": "0x9",
           "metadata": { "kid": "27df70c564295e2fbc1967719ffdb12e" } }
     ] } } });
-    let items = market_catalog_from_payload(&payload, &usdc_source(&usdc)).unwrap();
+    let items = market_catalog_from_payload(&payload, &usdc_source(&usdc))
+        .unwrap()
+        .0;
     let kept: Vec<(&str, &str)> = items
         .iter()
         .map(|item| (item.token_id.as_str(), item.content_access_id.as_str()))
@@ -855,11 +862,15 @@ fn test_market_catalog_expands_exponent_prices() {
         ("2e1", "20000000"),
         ("1.5e3", "1500000000"),
     ] {
-        let items = market_catalog_from_payload(&row(given), &usdc_source(&usdc)).unwrap();
+        let items = market_catalog_from_payload(&row(given), &usdc_source(&usdc))
+            .unwrap()
+            .0;
         assert_eq!(items[0].price, expected, "price {given}");
     }
     // A ninth decimal place cannot be expressed in a six-decimal token.
-    let items = market_catalog_from_payload(&row("1e-9"), &usdc_source(&usdc)).unwrap();
+    let items = market_catalog_from_payload(&row("1e-9"), &usdc_source(&usdc))
+        .unwrap()
+        .0;
     assert_eq!(items[0].price, "");
 }
 
@@ -976,27 +987,33 @@ fn test_market_catalog_reads_each_price_in_its_own_scale() {
     // A listing's price is base units already: 0.2 USDC is 200000, and 200000
     // is what must come out -- not 200000000000.
     let listed = json!([{ "price": 200000, "quantity": 10, "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913" }]);
-    let items = market_catalog_from_payload(&row(listed, json!(0.2)), &usdc_source(&usdc)).unwrap();
+    let items = market_catalog_from_payload(&row(listed, json!(0.2)), &usdc_source(&usdc))
+        .unwrap()
+        .0;
     assert_eq!(items[0].price, "200000");
     assert_eq!(items[0].quantity, 10);
 
     // With no listing, the headline price is in token units and is scaled.
-    let items =
-        market_catalog_from_payload(&row(json!([]), json!(0.2)), &usdc_source(&usdc)).unwrap();
+    let items = market_catalog_from_payload(&row(json!([]), json!(0.2)), &usdc_source(&usdc))
+        .unwrap()
+        .0;
     assert_eq!(items[0].price, "200000");
 
     // A listing price with a fraction is not base units, whatever it claims.
     // It is not read at the wrong scale; the item's headline price answers
     // instead, which is in a scale this Home does know how to read.
     let odd = json!([{ "price": 0.2, "quantity": 1, "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913" }]);
-    let items = market_catalog_from_payload(&row(odd, json!(0.2)), &usdc_source(&usdc)).unwrap();
+    let items = market_catalog_from_payload(&row(odd, json!(0.2)), &usdc_source(&usdc))
+        .unwrap()
+        .0;
     assert_eq!(items[0].price, "200000");
 
     // And when neither can be read, the card shows no price rather than a
     // number arrived at by guessing.
     let items =
         market_catalog_from_payload(&row(json!([]), json!("not a price")), &usdc_source(&usdc))
-            .unwrap();
+            .unwrap()
+            .0;
     assert_eq!(items[0].price, "");
 }
 
@@ -1138,6 +1155,8 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
             "needsApproval": false,
             "hasWalletAccount": false,
             "items": [],
+            "total": null,
+            "nextOffset": null,
             "note": note,
             "finalityLagSecs": 0,
         })

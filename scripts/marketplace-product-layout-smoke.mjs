@@ -2548,7 +2548,9 @@ async function run() {
     );
     // ...and My listings is this Home's own, which never includes them.
     await frame.locator('[data-media-tab="mine"]').click();
-    await frame.locator(".card").first().waitFor();
+    // A skeleton card holds a shelf while the market is read; a real card means
+    // the shelf has its rows.
+    await frame.locator(".card:not(.skeleton)").first().waitFor();
     assert(
       !(await frame.locator("#import-listing").isVisible())
         && !(await frame.locator("#media-toolbar").isVisible()),
@@ -2563,7 +2565,7 @@ async function run() {
       mineTitles,
     );
     await frame.locator('[data-media-tab="explore"]').click();
-    await frame.locator(".card").first().waitFor();
+    await frame.locator(".card:not(.skeleton)").first().waitFor();
 
     // A cover that has landed leaves no shimmer behind it, and one that never
     // arrives leaves the placeholder rather than a frame that shimmers for
@@ -2649,7 +2651,7 @@ async function run() {
     // Videos is opened in full: a shelf shows three of a kind on purpose.
     const openVideosInFull = async () => {
       await frame.locator('[data-media-tab="explore"]').click();
-      await frame.locator(".card").first().waitFor();
+      await frame.locator(".card:not(.skeleton)").first().waitFor();
       const more = frame.locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]');
       if (await more.count()) {
         await more.click();
@@ -2672,15 +2674,17 @@ async function run() {
         return;
       }
       await frame.locator('[data-media-tab="explore"]').click();
-      await frame.locator(".card").first().waitFor();
+      await frame.locator(".card:not(.skeleton)").first().waitFor();
       if (await card.count()) {
         return;
       }
       const sections = await frame.locator('[data-action="explore-more"]').count();
       for (let index = 0; index < sections; index += 1) {
         await frame.locator('[data-media-tab="explore"]').click();
-        await frame.locator(".card").first().waitFor();
+        await frame.locator(".card:not(.skeleton)").first().waitFor();
         await frame.locator('[data-action="explore-more"]').nth(index).click();
+        // A kind is read from the market: its cards replace the skeleton.
+        await frame.locator(".card:not(.skeleton)").first().waitFor();
         if (await card.count()) {
           return;
         }
@@ -2710,15 +2714,17 @@ async function run() {
         return;
       }
       await frame.locator('[data-media-tab="explore"]').click();
-      await frame.locator(".card").first().waitFor();
+      await frame.locator(".card:not(.skeleton)").first().waitFor();
       if (await card.count()) {
         return;
       }
       const sections = await frame.locator('[data-action="explore-more"]').count();
       for (let index = 0; index < sections; index += 1) {
         await frame.locator('[data-media-tab="explore"]').click();
-        await frame.locator(".card").first().waitFor();
+        await frame.locator(".card:not(.skeleton)").first().waitFor();
         await frame.locator('[data-action="explore-more"]').nth(index).click();
+        // A kind is read from the market: its cards replace the skeleton.
+        await frame.locator(".card:not(.skeleton)").first().waitFor();
         if (await card.count()) {
           return;
         }
@@ -2800,7 +2806,7 @@ async function run() {
       "An item this Home cannot open offers no play control",
     );
     await frame.locator('[data-action="explore-all"]').click();
-    await frame.locator(".card").first().waitFor();
+    await frame.locator(".card:not(.skeleton)").first().waitFor();
 
     // A document folds its two secondary actions behind one control, because
     // a page leaves less room beside it. The actions are the same either way.
@@ -3127,13 +3133,13 @@ async function run() {
     // My listings: Explore is other people's shelf, and adding to that means
     // buying rather than minting.
     await frame.locator('[data-media-tab="explore"]').click();
-    await frame.locator(".card").first().waitFor();
+    await frame.locator(".card:not(.skeleton)").first().waitFor();
     assert(
       (await frame.locator('[data-action="open-creator"]').count()) === 0,
       "Explore must not offer to mint",
     );
     await frame.locator('[data-media-tab="mine"]').click();
-    await frame.locator(".card").first().waitFor();
+    await frame.locator(".card:not(.skeleton)").first().waitFor();
     assert(
       !(await frame.locator("#import-listing").isVisible())
         && !(await frame.locator("#media-toolbar").isVisible()),
