@@ -210,7 +210,7 @@ try {
       assert.equal(await row.locator(".store-pill").count(), 0, "a model row has no Details pill");
       await row.click();
     }
-    await (app === "marketplace" ? frame.locator(".modal-title") : frame.getByRole("heading", { name: "Fixture model", exact: true })).waitFor();
+    await (app === "marketplace" ? frame.locator("#detail-modal .modal-title") : frame.getByRole("heading", { name: "Fixture model", exact: true })).waitFor();
     assert.match(await frame.locator("body").textContent(), /did:key:zFixturePublisher/);
     if (app === "marketplace") {
       // The model detail is the app detail: About, Status, Available actions and Technical details,
