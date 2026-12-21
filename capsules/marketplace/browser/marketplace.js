@@ -300,8 +300,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     { id: "other", title: "Other", shape: "wide", limit: 3, matches: () => true },
   ];
   // How many items a section shows before it offers the rest, when its own
-  // kind does not say. A shelf is meant to fit on screen.
+  // kind does not say and its width is not known yet. A shelf is meant to fit
+  // on screen.
   const EXPLORE_ROW_LIMIT = 3;
+  // A shelf on the Explore landing is one row of cards of one fixed size per
+  // shape -- a frame is landscape, a page portrait -- holding as many as its
+  // width fits. These are the stylesheet's track sizes (.grid.shelf).
+  const SHELF_CARD_WIDTH = { wide: 300, page: 196 };
+  const SHELF_GAP = 20;
+  // The capacities the shelves on screen were drawn for (shelfCapacityKey).
+  let shelfFitDrawn = "";
   // The app that makes a listing. Named once: this app launches it, and never
   // pretends to do its work.
   const CREATOR_CAPSULE_ID = "creator";
@@ -409,6 +417,21 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // The toolbar is in the page rather than rendered, so its controls are
     // bound here. `bindAppActions` only reaches markup this app drew.
     bindAppActions(els.mediaToolbar);
+    // A shelf's row follows the window: redrawn only when the number of
+    // cards one row holds changes, at most once a frame.
+    if (typeof ResizeObserver === "function") {
+      let refitQueued = false;
+      new ResizeObserver(() => {
+        if (refitQueued) {
+          return;
+        }
+        refitQueued = true;
+        requestAnimationFrame(() => {
+          refitQueued = false;
+          refitShelves();
+        });
+      }).observe(els.storeSections);
+    }
     els.mediaSort.addEventListener("change", (event) => {
       const order = String(event.target.value || "newest");
       const changed = order !== state.exploreSort;
@@ -1808,25 +1831,29 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       requestListingMetadata(opened.listings);
       return;
     }
-    const arriving = state.mediaTab === "explore" && state.catalogLoading;
     const localSection = exploreLocalSectionMarkup(filteredLocalShelf);
-    els.storeSections.innerHTML = notice + marketNotice() + localSection + groups.map((group) => `
+    // One row per kind, filled with what this page holds of it -- never a
+    // placeholder -- and the rest behind See all. My listings keeps its Add
+    // tile in the row while the row has room for it.
+    els.storeSections.innerHTML = notice + marketNotice() + localSection + groups.map((group) => {
+      const fits = shelfCapacity(group.shape) || group.limit;
+      const addTile = state.mediaTab === "mine" && group.listings.length < fits;
+      return `
       <section class="section">
         <div class="section-head">
           <h2>${escapeHtml(group.title)} <span class="n">${group.listings.length}</span></h2>
-          ${group.listings.length > group.limit || (market && state.catalogNextOffset !== null)
+          ${group.listings.length > fits || (market && state.catalogNextOffset !== null)
             ? `<button type="button" class="store-see-all" data-action="explore-more" data-group="${escapeAttr(group.id)}">See all</button>`
             : ""}
         </div>
-        <div class="grid ${escapeAttr(group.shape === "page" ? "docs" : "videos")}">
-          ${group.listings.slice(0, group.limit).map(renderMediaCard).join("")}
-          ${arriving && group.listings.length < group.limit
-            ? skeletonCards(group.shape, group.limit - group.listings.length)
-            : ""}
-          ${state.mediaTab === "mine" && group.listings.length <= group.limit ? addCardTile(group.id) : ""}
+        <div class="grid shelf ${escapeAttr(group.shape === "page" ? "docs" : "videos")}">
+          ${group.listings.slice(0, fits).map(renderMediaCard).join("")}
+          ${addTile ? addCardTile(group.id) : ""}
         </div>
       </section>
-    `).join("");
+    `;
+    }).join("");
+    shelfFitDrawn = shelfCapacityKey();
     bindAppActions(els.storeSections);
     requestListingMetadata(sorted.slice(0, 4 * EXPLORE_GROUPS.length));
   }
@@ -1954,6 +1981,31 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // One section per kind, and a section only when it has something in it. An
   // empty "Musics" heading tells a person nothing except that this app knows
   // the word.
+  // How many cards of this shape one row of the shelf holds now, or null
+  // while the shelf has no width (not laid out yet).
+  function shelfCapacity(shape) {
+    const width = els.storeSections.clientWidth || 0;
+    if (!width) {
+      return null;
+    }
+    const card = SHELF_CARD_WIDTH[shape] || SHELF_CARD_WIDTH.wide;
+    return Math.max(1, Math.floor((width + SHELF_GAP) / (card + SHELF_GAP)));
+  }
+
+  // The capacities the shelves on screen were drawn for. A resize that
+  // changes neither redraws nothing; one that does redraws the shelves, so a
+  // wide window fills its row and a narrow one never wraps to a second.
+  function shelfCapacityKey() {
+    return `${shelfCapacity("wide")}/${shelfCapacity("page")}`;
+  }
+
+  function refitShelves() {
+    const drawn = els.storeSections.querySelector(".grid.shelf");
+    if (drawn && shelfFitDrawn !== shelfCapacityKey()) {
+      renderSections();
+    }
+  }
+
   function groupExploreListings(listings) {
     return EXPLORE_GROUPS
       .map((group) => ({

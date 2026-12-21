@@ -147,7 +147,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   const source = readFileSync(PAGE, "utf8");
   const names = ["importListing", "readMarketListing", "requestMarketListing", "postObjectProvider",
     "loadMediaData", "showToast", "renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup",
-    "catalogShelf", "catalogItemsUrl", "exploreSourceItems", "filteredMediaListings",
+    "catalogShelf", "catalogItemsUrl", "exploreSourceItems", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey",
     "marketPendingMarkup", "catalogLedgerKey", "isSoldOut",
     "sortExploreListings", "groupExploreListings", "exploreGroupFor", "exploreGroupId", "shelfNotice",
     "renderMediaCard", "cardStateName", "statusTag", "priceBlock", "mediaCardSubtitle",
@@ -181,6 +181,8 @@ test("Add shows verified local cards with the catalog online, loading or unreach
       catalogQuery: "/api/apps/marketplace/items?sort=newest&kind=all&offset=0" };
     const EXPLORE_GROUPS = [{ id: "videos", title: "Videos", shape: "wide", limit: 8, matches: () => true }];
     const EXPLORE_ROW_LIMIT = 8, MAX_RUNTIME_CUSTODY_LISTINGS = 128;
+    const SHELF_CARD_WIDTH = { wide: 300, page: 196 }, SHELF_GAP = 20;
+    let shelfFitDrawn = "";
     const listingMetadata = new Map(), pendingDownloads = new Set(), pendingMediaBuys = new Map();
     const itemKey = (item) => item.mintId || item.catalogId || "";
     const newActionId = () => crypto.randomUUID();

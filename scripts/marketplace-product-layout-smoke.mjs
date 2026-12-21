@@ -2500,20 +2500,62 @@ async function run() {
       "Explore must group items by kind, in order, with counts and no empty section",
       sectionTitles,
     );
-    const videoTitles = await frame
-      .locator("#store-sections .section:has(.section-head h2:has-text('Videos')) .card-title")
-      .evaluateAll((nodes) => nodes.map((node) => node.textContent?.trim() || ""));
-    // A section shows three and offers the rest, so a shelf fits on screen.
+    // Each kind is ONE row of cards of one fixed size -- a frame landscape,
+    // a page portrait -- holding as many as the shelf's width fits, and the
+    // rest behind See all. The row follows the window when it is resized.
+    const shelfCard = { Videos: 300, Audio: 300, Documents: 196 };
+    const shelfHeld = { Videos: 5, Audio: 1, Documents: 2 };
+    const shelfRow = (title) => frame
+      .locator(`#store-sections .section:has(.section-head h2:has-text('${title}'))`)
+      .evaluate((section) => {
+        const cards = [...section.querySelectorAll(".grid.shelf > .card")];
+        return {
+          shelfWidth: document.querySelector("#store-sections").clientWidth,
+          count: cards.length,
+          skeletons: section.querySelectorAll(".skeleton").length,
+          rows: new Set(cards.map((card) => Math.round(card.getBoundingClientRect().top))).size,
+          widths: [...new Set(cards.map((card) => Math.round(card.getBoundingClientRect().width)))],
+          seeAll: section.querySelectorAll('[data-action="explore-more"]').length,
+        };
+      });
+    const checkShelves = async (viewport) => {
+      const fits = {};
+      for (const title of Object.keys(shelfCard)) {
+        // A resize redraws on the next frame; give it a moment to land.
+        let row = await shelfRow(title);
+        let capacity = 0;
+        for (let tries = 0; tries < 50; tries += 1) {
+          capacity = Math.max(1, Math.floor((row.shelfWidth + 20) / (shelfCard[title] + 20)));
+          if (row.count === Math.min(shelfHeld[title], capacity)) break;
+          await new Promise((resolveDelay) => setTimeout(resolveDelay, 40));
+          row = await shelfRow(title);
+        }
+        fits[title] = capacity;
+        assert(
+          row.count === Math.min(shelfHeld[title], capacity)
+            && row.rows === 1
+            && row.skeletons === 0
+            && row.widths.length === 1 && row.widths[0] === shelfCard[title]
+            && row.seeAll === (shelfHeld[title] > capacity ? 1 : 0),
+          "A shelf is one row of fixed-size cards, as many as fit, with See all only for the rest",
+          { viewport, title, capacity, row },
+        );
+      }
+      return fits;
+    };
+    const fitsAt1280 = await checkShelves(1280);
+    // A wider window holds more of each kind in the same one row.
+    await page.setViewportSize({ width: 1920, height: 900 });
+    await waitForFrameWidth(frame, 1920);
+    const fitsAt1920 = await checkShelves(1920);
     assert(
-      videoTitles.length === 3
-        && (await frame.locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]').count()) === 1,
-      "A section shows three items and offers the rest behind See all",
-      videoTitles,
+      fitsAt1920.Videos > fitsAt1280.Videos && fitsAt1920.Documents > fitsAt1280.Documents,
+      "A wider window fits more cards in a shelf's row",
+      { fitsAt1280, fitsAt1920 },
     );
-    assert(
-      (await frame.locator('.section:has(.section-head h2:has-text("Audio")) [data-action="explore-more"]').count()) === 0,
-      "A section with nothing held back offers no See all",
-    );
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await waitForFrameWidth(frame, 1280);
+    await checkShelves(1280);
     const musicTitles = await frame
       .locator("#store-sections .section:has(.section-head h2:has-text('Audio')) .card-title")
       .evaluateAll((nodes) => nodes.map((node) => node.textContent?.trim() || ""));
@@ -2643,12 +2685,15 @@ async function run() {
     );
 
     // Open Videos in full, so every state below is on screen: a shelf shows
-    // three, and these assertions are about the cards rather than the shelf.
-    await frame.locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]').click();
+    // one row, and these assertions are about the cards rather than the shelf.
+    const videosMore = frame.locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]');
+    if (await videosMore.count()) {
+      await videosMore.click();
+    }
     await frame.locator(`.card[data-mint="${mediaAvailableMint}"]`).waitFor();
 
     // From here the checks are about cards rather than about the shelf, so
-    // Videos is opened in full: a shelf shows three of a kind on purpose.
+    // Videos is opened in full: a shelf shows one row of a kind on purpose.
     const openVideosInFull = async () => {
       await frame.locator('[data-media-tab="explore"]').click();
       await frame.locator(".card:not(.skeleton)").first().waitFor();
@@ -2665,7 +2710,7 @@ async function run() {
     // Pressing the tab a person is already on takes them back to the whole
     // shelf, which is what the helper below relies on.
     //
-    // A shelf shows three of a kind and holds the rest behind See all, so a
+    // A shelf shows one row of a kind and holds the rest behind See all, so a
     // check about one card brings that card into view first. Which section it
     // lives in is the shelf's business, not the test's.
     const ensureCard = async (mint) => {

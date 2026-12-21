@@ -162,6 +162,12 @@
 .media-studio .grid { display: grid; gap: 20px; }
 .media-studio .grid.videos { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
 .media-studio .grid.docs { grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); }
+/* A shelf on the Explore landing: one row of fixed-size cards, as many as
+   the width holds (marketplace.js SHELF_CARD_WIDTH and SHELF_GAP). A card
+   never grows to fill the row, and shrinks only on a screen narrower than
+   one card. */
+.media-studio .grid.shelf.videos { grid-template-columns: repeat(auto-fill, min(300px, 100%)); }
+.media-studio .grid.shelf.docs { grid-template-columns: repeat(auto-fill, min(196px, 100%)); }
 /* ============================================================
    Card
    ============================================================ */

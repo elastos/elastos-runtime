@@ -131,6 +131,8 @@ test("Explore type filter applies to Your items while catalog access is pending"
     "exploreGroupId",
     "shelfNotice",
     "filteredMediaListings",
+    "shelfCapacity",
+    "shelfCapacityKey",
   ];
   const functions = names.map((name) => {
     let start = source.indexOf(`function ${name}(`);
@@ -147,6 +149,8 @@ test("Explore type filter applies to Your items while catalog access is pending"
       { id: "images", title: "Images", shape: "wide", limit: 8, matches: (mime) => mime.startsWith("image/") },
     ];
     const EXPLORE_ROW_LIMIT = 8;
+    const SHELF_CARD_WIDTH = { wide: 300, page: 196 }, SHELF_GAP = 20;
+    let shelfFitDrawn = "";
     const els = { storeSections: { innerHTML: "" } };
     const state = {
       mediaTab: "explore",
