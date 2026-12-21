@@ -800,7 +800,9 @@ impl RuntimeInvocationEnvelope {
 /// request is decoded (the request enum rejects unknown fields, so it cannot
 /// pass through). A frame that predeclares `_runtime_transfer` is refused:
 /// that field is reserved for the Runtime's response side.
-pub(super) fn decode_request_frame(line: &str) -> Result<Request, Response> {
+pub(super) fn decode_request_frame(
+    line: &str,
+) -> Result<(Request, Option<super::RpcReadDeadline>), Response> {
     let mut value = serde_json::from_str::<Value>(line)
         .map_err(|err| Response::error("invalid_request", &err.to_string()))?;
     let Some(object) = value.as_object_mut() else {
@@ -827,8 +829,41 @@ pub(super) fn decode_request_frame(line: &str) -> Result<Request, Response> {
             .validate_for_op(&op)
             .map_err(|err| Response::error("invalid_runtime_invocation", &err))?;
     }
-    serde_json::from_value::<Request>(value)
-        .map_err(|err| Response::error("invalid_request", &err.to_string()))
+    let deadline = object.remove("market_deadline_unix_ms");
+    let request = serde_json::from_value::<Request>(value)
+        .map_err(|err| Response::error("invalid_request", &err.to_string()))?;
+    let Some(deadline) = deadline else {
+        return Ok((request, None));
+    };
+    if !matches!(
+        request,
+        Request::ResolveProtectedContentVerifiedListing { .. }
+            | Request::ResolveProtectedContentItem { .. }
+            | Request::ResolveProtectedContentKidBinding { .. }
+            | Request::ResolveProtectedContentItemOffers { .. }
+            | Request::ClassifyProtectedContentItemFinality { .. }
+            | Request::ResolveProtectedContentPurchaseAccess { .. }
+            | Request::ResolveProtectedContentItemAccess { .. }
+            | Request::Balance { .. }
+            | Request::ContractCall { .. }
+    ) {
+        return Err(Response::error(
+            "invalid_request",
+            "unexpected market deadline",
+        ));
+    }
+    let deadline = super::RpcReadDeadline::market(
+        deadline
+            .as_u64()
+            .ok_or_else(|| Response::error("invalid_request", "invalid market deadline"))?,
+    );
+    if deadline.passed() {
+        return Err(Response::error(
+            "upstream_unreachable",
+            "market deadline passed",
+        ));
+    }
+    Ok((request, Some(deadline)))
 }
 
 impl Response {
