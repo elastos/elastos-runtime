@@ -69,3 +69,50 @@ test("a resize redraws the shelves only when a row's capacity changes", () => {
   api.refitShelves();
   assert.deepEqual(redraws, [1640], "a wider window fills its row");
 });
+
+function myListingsPage(count, width) {
+  const names = ["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "catalogShelf",
+    "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings", "exploreGroupFor",
+    "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey"];
+  return new Function(`
+    const uint256Decimal = () => "0";
+    const EXPLORE_GROUPS = [{ id: "videos", title: "Videos", shape: "wide", limit: 3, matches: (mime) => mime.startsWith("video/") }];
+    const EXPLORE_ROW_LIMIT = 3;
+    const SHELF_CARD_WIDTH = ${pageConstant("SHELF_CARD_WIDTH")}, SHELF_GAP = ${pageConstant("SHELF_GAP")};
+    let shelfFitDrawn = "";
+    const els = { storeSections: { innerHTML: "", clientWidth: ${width} } };
+    const state = {
+      mediaTab: "mine", catalogNeedsApproval: false, catalogReady: true, catalogLoading: false, catalog: [],
+      mediaListings: Array.from({ length: ${count} }, (_, index) => ({
+        mintId: "m" + index, mimeType: "video/mp4", displayName: "clip " + index, accessState: "creator", publishedAt: index,
+      })),
+      search: "", exploreFilter: "all", exploreGroup: "", exploreSort: "newest", mediaTruncated: false, mediaRejected: 0,
+    };
+    const listingMetadata = new Map(), itemKey = (listing) => listing.mintId;
+    const marketNotice = () => "", renderExploreChips = () => {}, bindAppActions = () => {};
+    const requestListingMetadata = () => {}, emptyState = (title) => title;
+    const escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
+    const icons = { media: "" }, spriteIcon = () => "", formatBadge = () => "";
+    const ownedLabel = () => "", sellerByline = () => "";
+    const addCardTile = () => '<div class="add-tile"></div>';
+    ${names.map(pageFunction).join("\n")}
+    function renderMediaCard(listing) { return "<article>" + listing.displayName + "</article>"; }
+    renderExploreSections();
+    return els.storeSections.innerHTML;
+  `)();
+}
+
+test("My listings always leaves a way to add: the Add tile in the row, or See all", () => {
+  // 980 px holds three wide cards.
+  const roomy = myListingsPage(2, 980);
+  assert.equal((roomy.match(/<article>/g) || []).length, 2);
+  assert.match(roomy, /class="add-tile"/);
+  assert.doesNotMatch(roomy, /data-action="explore-more"/);
+  const full = myListingsPage(3, 980);
+  assert.equal((full.match(/<article>/g) || []).length, 3, "a full row keeps its three cards");
+  assert.doesNotMatch(full, /class="add-tile"/);
+  assert.match(full, /data-action="explore-more"/, "a row the Add tile no longer fits offers See all, where it is");
+  const more = myListingsPage(5, 980);
+  assert.equal((more.match(/<article>/g) || []).length, 3);
+  assert.match(more, /data-action="explore-more"/);
+});

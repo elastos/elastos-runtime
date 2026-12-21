@@ -1834,7 +1834,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const localSection = exploreLocalSectionMarkup(filteredLocalShelf);
     // One row per kind, filled with what this page holds of it -- never a
     // placeholder -- and the rest behind See all. My listings keeps its Add
-    // tile in the row while the row has room for it.
+    // tile in the row while the row has room for it, and See all -- whose
+    // full view always has it -- once it has not.
     els.storeSections.innerHTML = notice + marketNotice() + localSection + groups.map((group) => {
       const fits = shelfCapacity(group.shape) || group.limit;
       const addTile = state.mediaTab === "mine" && group.listings.length < fits;
@@ -1843,6 +1844,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <div class="section-head">
           <h2>${escapeHtml(group.title)} <span class="n">${group.listings.length}</span></h2>
           ${group.listings.length > fits || (market && state.catalogNextOffset !== null)
+            || (state.mediaTab === "mine" && !addTile)
             ? `<button type="button" class="store-see-all" data-action="explore-more" data-group="${escapeAttr(group.id)}">See all</button>`
             : ""}
         </div>
