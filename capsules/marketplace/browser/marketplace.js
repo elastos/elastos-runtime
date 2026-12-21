@@ -1886,7 +1886,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const fits = shelfCapacity(group.shape) || group.limit;
       const addTile = state.mediaTab === "mine" && group.listings.length < fits;
       const count = group.count ?? group.listings.length;
-      shownCards.push(...group.listings.slice(0, fits));
+      const row = purchasesFirst(group.listings).slice(0, fits);
+      shownCards.push(...row);
       return `
       <section class="section">
         <div class="section-head">
@@ -1897,7 +1898,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             : ""}
         </div>
         <div class="grid shelf ${escapeAttr(group.shape === "page" ? "docs" : "videos")}">
-          ${group.listings.slice(0, fits).map(renderMediaCard).join("")}
+          ${row.map(renderMediaCard).join("")}
           ${addTile ? addCardTile(group.id) : ""}
         </div>
       </section>
@@ -2711,6 +2712,22 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ${actionButton(app)}
       </article>
     `;
+  }
+
+  // A purchase this person started and has not finished: the card says so
+  // in its buy note. A purchase they declined is over.
+  function purchaseUnderWay(listing) {
+    if (listing.accessState !== "available") {
+      return false;
+    }
+    const buyState = pendingMediaBuys.get(listing.mintId);
+    return buyState ? buyState.kind !== "declined" : Boolean(listing.purchaseInFlight);
+  }
+
+  // A row leads with the purchases under way, so one never waits behind See
+  // all; the rest keep the market's order.
+  function purchasesFirst(listings) {
+    return [...listings.filter(purchaseUnderWay), ...listings.filter((listing) => !purchaseUnderWay(listing))];
   }
 
   function buyStateNoteMarkup(listing) {

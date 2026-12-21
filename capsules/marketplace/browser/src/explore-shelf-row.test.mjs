@@ -73,9 +73,11 @@ test("a resize redraws the shelves only when a row's capacity changes", () => {
 function myListingsPage(count, width) {
   const names = ["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "catalogShelf",
     "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings", "exploreGroupFor",
-    "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey"];
+    "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey",
+    "purchaseUnderWay", "purchasesFirst"];
   return new Function(`
     const uint256Decimal = () => "0";
+    const pendingMediaBuys = new Map();
     const EXPLORE_GROUPS = [{ id: "videos", title: "Videos", shape: "wide", limit: 3, matches: (mime) => mime.startsWith("video/") }];
     const EXPLORE_ROW_LIMIT = 3;
     const SHELF_CARD_WIDTH = ${pageConstant("SHELF_CARD_WIDTH")}, SHELF_GAP = ${pageConstant("SHELF_GAP")};
@@ -120,9 +122,11 @@ test("My listings always leaves a way to add: the Add tile in the row, or See al
 test("the All landing titles each kind with the market's count and asks covers for every card shown", () => {
   const names = ["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "catalogShelf",
     "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings", "marketKindShelves",
-    "exploreGroupFor", "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey"];
+    "exploreGroupFor", "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey",
+    "purchaseUnderWay", "purchasesFirst"];
   const page = new Function(`
     const uint256Decimal = () => "0";
+    const pendingMediaBuys = new Map();
     const EXPLORE_GROUPS = [
       { id: "videos", title: "Videos", shape: "wide", limit: 3, matches: (mime) => mime.startsWith("video/") },
       { id: "documents", title: "Documents", shape: "page", limit: 5, matches: (mime) => mime === "application/pdf" },
@@ -201,4 +205,20 @@ test("a scrollbar coming and going leaves the shelf's width alone", () => {
   const css = readFileSync(here("../marketplace.css"), "utf8");
   const main = css.slice(css.indexOf(".store-main {"), css.indexOf("}", css.indexOf(".store-main {")));
   assert.match(main, /scrollbar-gutter: stable;/);
+});
+
+test("a row leads with the purchases under way, so one never waits behind See all", () => {
+  const order = new Function("pendingMediaBuys", `
+    ${["purchaseUnderWay", "purchasesFirst"].map(pageFunction).join("\n")}
+    return (listings) => purchasesFirst(listings).map((listing) => listing.mintId);
+  `);
+  const row = (mintId, fields = {}) => ({ mintId, accessState: "available", ...fields });
+  const pending = new Map([["c", { stage: "chain_settlement" }], ["e", { kind: "declined" }]]);
+  assert.deepEqual(
+    order(pending)([row("a"), row("b"), row("c"), row("d", { purchaseInFlight: true }), row("e"),
+      row("f", { accessState: "purchased", purchaseInFlight: true })]),
+    ["c", "d", "a", "b", "e", "f"],
+    "under way first, in market order; a declined or finished purchase keeps its place",
+  );
+  assert.match(pageFunction("renderExploreSections"), /const row = purchasesFirst\(group\.listings\)\.slice\(0, fits\);/);
 });

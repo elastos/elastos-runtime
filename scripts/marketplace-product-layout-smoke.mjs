@@ -4480,9 +4480,19 @@ async function run() {
       await pendingPage.goto(`http://127.0.0.1:${port}/fixture-media-pending-buy`);
       const pendingBuyFrame = await waitForMarketplaceFrame(pendingPage);
       await pendingBuyFrame.locator('[data-destination="media"]').click();
-      // A shelf is one row, and at this width a row holds one video; the
-      // checks below are about both purchases, so Videos is opened in full.
+      // A shelf is one row, and at this width a row holds one video: the
+      // purchase already under way leads it rather than waiting behind See
+      // all. The checks below are about both purchases, so Videos is then
+      // opened in full.
       await pendingBuyFrame.locator(".card:not(.skeleton)").first().waitFor();
+      const videosRow = await pendingBuyFrame
+        .locator('.section:has(.section-head h2:has-text("Videos")) .grid.shelf .store-row-media')
+        .evaluateAll((cards) => cards.map((card) => card.dataset.mint));
+      assert(
+        videosRow[0] === mediaImportedMint,
+        "A purchase under way leads its shelf row, so it never waits behind See all",
+        { videosRow, mediaImportedMint },
+      );
       const pendingVideosMore = pendingBuyFrame
         .locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]');
       if (await pendingVideosMore.count()) {

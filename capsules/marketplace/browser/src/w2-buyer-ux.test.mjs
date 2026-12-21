@@ -133,6 +133,8 @@ test("Explore type filter applies to Your items while catalog access is pending"
     "filteredMediaListings",
     "shelfCapacity",
     "shelfCapacityKey",
+    "purchaseUnderWay",
+    "purchasesFirst",
   ];
   const functions = names.map((name) => {
     let start = source.indexOf(`function ${name}(`);
@@ -143,6 +145,7 @@ test("Explore type filter applies to Your items while catalog access is pending"
   }).join("\n");
   const page = new Function(`
     const uint256Decimal = () => "0";
+    const pendingMediaBuys = new Map();
     const EXPLORE_GROUPS = [
       { id: "videos", title: "Videos", shape: "wide", limit: 8, matches: (mime) => mime.startsWith("video/") },
       { id: "documents", title: "Documents", shape: "page", limit: 8, matches: (mime) => mime.startsWith("application/pdf") },

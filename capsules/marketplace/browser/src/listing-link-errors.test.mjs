@@ -147,7 +147,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   const source = readFileSync(PAGE, "utf8");
   const names = ["importListing", "readMarketListing", "requestMarketListing", "postObjectProvider",
     "loadMediaData", "showToast", "renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup",
-    "catalogShelf", "catalogItemsUrl", "exploreSourceItems", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey",
+    "catalogShelf", "catalogItemsUrl", "exploreSourceItems", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey", "purchaseUnderWay", "purchasesFirst",
     "marketPendingMarkup", "catalogLedgerKey", "isSoldOut",
     "sortExploreListings", "groupExploreListings", "exploreGroupFor", "exploreGroupId", "shelfNotice",
     "renderMediaCard", "cardStateName", "statusTag", "priceBlock", "mediaCardSubtitle",
