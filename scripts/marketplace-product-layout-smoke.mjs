@@ -4304,15 +4304,32 @@ async function run() {
 
     await assertModelsLayout(page, frame, { appPrimaryStyle, appRowStyle, requestLog, state });
 
+    // A shelf at rest stays put: nothing redraws it unless something
+    // changed. A redraw that feeds itself -- a resize answered with a redraw
+    // that resizes again -- leaves no control in place long enough to press.
+    const shelfRedrawsAtRest = async (label) => {
+      await frame.locator(".card:not(.skeleton)").first().waitFor();
+      await frame.waitForTimeout(800);
+      const redraws = await frame.evaluate(() => new Promise((resolveCount) => {
+        let count = 0;
+        const observer = new MutationObserver(() => { count += 1; });
+        observer.observe(document.querySelector("#store-sections"), { childList: true });
+        setTimeout(() => { observer.disconnect(); resolveCount(count); }, 1500);
+      }));
+      assert(redraws < 4, "A Marketplace shelf at rest must not keep redrawing itself", { label, redraws });
+    };
+
     await page.setViewportSize({ width: 1280, height: 900 });
     await waitForFrameWidth(frame, 1280);
     await frame.locator('[data-destination="media"]').click();
     await frame.locator('.store-row-media').first().waitFor();
     await assertNoHorizontalOverflow(frame, "wide Marketplace layout");
+    await shelfRedrawsAtRest("wide Marketplace layout");
 
     await page.setViewportSize({ width: 640, height: 900 });
     await waitForFrameWidth(frame, 640);
     await assertNoHorizontalOverflow(frame, "narrow Marketplace layout");
+    await shelfRedrawsAtRest("narrow Marketplace layout");
     const narrowTitleTop = await frame.locator(".store-product-name").evaluate((node) => node.getBoundingClientRect().top);
     assert(narrowTitleTop >= 52, "The narrow Marketplace title must clear the Home window controls", { narrowTitleTop });
 

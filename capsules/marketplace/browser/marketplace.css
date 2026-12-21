@@ -207,6 +207,10 @@ button {
   flex: 1;
   min-width: 0;
   overflow: auto;
+  /* The room a scrollbar takes is kept whether or not one shows, so a shelf
+     whose height brings a scrollbar in or out keeps its width, and with it
+     the number of cards its row holds (marketplace.js shelfCapacity). */
+  scrollbar-gutter: stable;
   padding: 28px 32px 48px;
 }
 

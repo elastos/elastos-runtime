@@ -421,21 +421,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // The toolbar is in the page rather than rendered, so its controls are
     // bound here. `bindAppActions` only reaches markup this app drew.
     bindAppActions(els.mediaToolbar);
-    // A shelf's row follows the window: redrawn only when the number of
-    // cards one row holds changes, at most once a frame.
-    if (typeof ResizeObserver === "function") {
-      let refitQueued = false;
-      new ResizeObserver(() => {
-        if (refitQueued) {
-          return;
-        }
-        refitQueued = true;
-        requestAnimationFrame(() => {
-          refitQueued = false;
-          refitShelves();
-        });
-      }).observe(els.storeSections);
-    }
+    // A shelf's row follows the window.
+    watchShelfWidth(els.storeSections, refitShelves);
     els.mediaSort.addEventListener("change", (event) => {
       const order = String(event.target.value || "newest");
       const changed = order !== state.exploreSort;
@@ -2054,6 +2041,33 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // wide window fills its row and a narrow one never wraps to a second.
   function shelfCapacityKey() {
     return `${shelfCapacity("wide")}/${shelfCapacity("page")}`;
+  }
+
+  // Calls `refit` at most once a frame, and only when `target`'s width
+  // changed. Only a change of width is a resize here: a redraw, or a cover
+  // arriving, changes the shelf's height, and answering that would let a
+  // shelf redraw itself for as long as it is on screen.
+  function watchShelfWidth(target, refit) {
+    if (typeof ResizeObserver !== "function") {
+      return;
+    }
+    let refitQueued = false;
+    let observedWidth = null;
+    new ResizeObserver((entries) => {
+      const width = Math.round(entries[entries.length - 1].contentRect.width);
+      if (width === observedWidth) {
+        return;
+      }
+      observedWidth = width;
+      if (refitQueued) {
+        return;
+      }
+      refitQueued = true;
+      requestAnimationFrame(() => {
+        refitQueued = false;
+        refit();
+      });
+    }).observe(target);
   }
 
   function refitShelves() {

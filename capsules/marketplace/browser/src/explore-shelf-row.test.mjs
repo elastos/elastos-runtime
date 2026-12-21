@@ -169,3 +169,36 @@ test("the All landing titles each kind with the market's count and asks covers f
 test("sections keep a clear gap between a shelf and the next title", () => {
   assert.match(STUDIO_CSS, /\.media-studio \.section:not\(:first-child\) \{ margin-top: 40px; \}/);
 });
+
+test("only a change of width refits the shelves; a change of height never does", () => {
+  let observe = null;
+  const frames = [];
+  const refits = [];
+  class FakeResizeObserver {
+    constructor(callback) { observe = callback; }
+    observe() {}
+  }
+  const watchShelfWidth = new Function("ResizeObserver", "requestAnimationFrame",
+    `${pageFunction("watchShelfWidth")}\nreturn watchShelfWidth;`,
+  )(FakeResizeObserver, (callback) => frames.push(callback));
+  watchShelfWidth({}, () => refits.push(1));
+  const resize = (width, height) => observe([{ contentRect: { width, height } }]);
+  const flush = () => frames.splice(0).forEach((callback) => callback());
+  resize(980, 400);
+  flush();
+  assert.equal(refits.length, 1, "the first width is a fit");
+  // A redraw, a cover, a section growing: the height moves, the width stays.
+  for (const height of [420, 900, 380, 1200]) resize(980, height);
+  flush();
+  assert.equal(refits.length, 1, "a height change never redraws the shelves");
+  resize(640, 1200);
+  resize(641, 1200);
+  flush();
+  assert.equal(refits.length, 2, "width changes in one frame are one refit");
+});
+
+test("a scrollbar coming and going leaves the shelf's width alone", () => {
+  const css = readFileSync(here("../marketplace.css"), "utf8");
+  const main = css.slice(css.indexOf(".store-main {"), css.indexOf("}", css.indexOf(".store-main {")));
+  assert.match(main, /scrollbar-gutter: stable;/);
+});
