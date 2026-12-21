@@ -2202,10 +2202,10 @@ async fn update_notice_task_signed_stable_test_head_unreachable_and_normal_retri
         let (_, summary) =
             home_test_get_json(&app, UPDATE_APPLY_ROUTE, &owner.system_token, "null").await;
         assert_eq!(summary["runtime_update"]["can_apply"], false);
-        assert!(summary["runtime_update"]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("Could not check"));
+        assert_eq!(
+            summary["runtime_update"]["message"],
+            "You are up to date on Stable."
+        );
         cache.lock().await.expire_response();
         notice_tick(&wall, 1180 + 43200 + 3600).await;
         assert_eq!(

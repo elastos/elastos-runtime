@@ -14923,6 +14923,7 @@ async fn test_runtime_custody_two_runtime_portable_listing_gateway_journey() {
         .join("protected-content/runtime-mint")
         .exists());
 
+    set_mock_protected_content_purchase_access_denied();
     let prebuy_requests = content_b.requests().len();
     let prebuy_player = projection_launch_token_for_authority_context(
         runtime_b.path(),
@@ -14982,6 +14983,8 @@ async fn test_runtime_custody_two_runtime_portable_listing_gateway_journey() {
         .await
         .unwrap();
     reset_mock_chain_broadcast_count(&buyer_transaction);
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_protected_content_purchase_native();
     let (_, bought) = post_library(
         app_b.clone(),
         &buyer_token,
