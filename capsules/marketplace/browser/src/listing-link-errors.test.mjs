@@ -182,6 +182,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
     const EXPLORE_GROUPS = [{ id: "videos", title: "Videos", shape: "wide", limit: 8, matches: () => true }];
     const EXPLORE_ROW_LIMIT = 8, MAX_RUNTIME_CUSTODY_LISTINGS = 128;
     const SHELF_CARD_WIDTH = { wide: 300, page: 196 }, SHELF_GAP = 20;
+    const KIND_PLACEHOLDER_ICON = { videos: "i-media" };
     let shelfFitDrawn = "";
     const listingMetadata = new Map(), pendingDownloads = new Set(), pendingMediaBuys = new Map();
     const itemKey = (item) => item.mintId || item.catalogId || "";

@@ -281,6 +281,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // `shape` is how a card holds its cover, and it follows what the thing is
   // rather than which kind Runtime calls it: an image and a video both fill a
   // frame, and only a document stands a page at the foot of the card.
+  // What a frame shows while it has no cover: the kind of thing it holds. A
+  // page-shaped card (a document) shows its title on a page instead.
+  const KIND_PLACEHOLDER_ICON = { videos: "i-media", musics: "i-music", images: "i-image", other: "i-box" };
   const EXPLORE_GROUPS = [
     { id: "videos", title: "Videos", shape: "wide", limit: 3, matches: (mime) => mime.startsWith("video/") },
     { id: "musics", title: "Audio", shape: "wide", limit: 3, matches: (mime) => mime.startsWith("audio/") },
@@ -293,6 +296,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       matches: (mime) => mime === "application/pdf"
         || mime.startsWith("text/")
         || mime === "application/epub+zip"
+        || mime.startsWith("application/vnd.comicbook")
+        || mime === "application/x-cbz" || mime === "application/x-cbr"
         || mime === "application/msword"
         || mime.startsWith("application/vnd.openxmlformats-officedocument")
         || mime.startsWith("application/vnd.oasis.opendocument"),
@@ -921,7 +926,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return true;
     }
     state.catalogShelves = null;
-    const rows = rowsOf(answer);
+    // Rows of one kind's view are filed under that kind, as on the landing.
+    const rows = rowsOf(answer).map((row) => (state.exploreGroup ? { ...row, shelfKind: state.exploreGroup } : row));
     // A later page may repeat a row the market moved while a person read the
     // first: it is shown once, where it first appeared.
     const shown = new Set(append ? state.catalog.map(cardIdentityKey) : []);
@@ -2116,6 +2122,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // matches everything and is last, so it only ever gets what nothing else
   // wanted.
   function exploreGroupFor(listing) {
+    // The market filed this row under a kind; its card follows that kind
+    // rather than a guess from a type the market described another way.
+    const filed = listing.shelfKind && EXPLORE_GROUPS.find((group) => group.id === listing.shelfKind);
+    if (filed) {
+      return filed;
+    }
     const mime = String(listing.mimeType || "").toLowerCase();
     return EXPLORE_GROUPS.find((group) => group.matches(mime)) || EXPLORE_GROUPS[EXPLORE_GROUPS.length - 1];
   }
@@ -2219,8 +2231,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const mint = escapeAttr(listing.mintId);
     const state = cardStateName(listing);
     const meta = listingMetadata.get(itemKey(listing));
-    const title = (meta && meta.title) || listing.displayName;
+    // The published title, else the name the item was listed under, else
+    // its file name: a card is never left with no name at all.
+    const fileName = (meta && meta.fileName) || "";
+    const title = (meta && meta.title) || listing.displayName || fileName || "Untitled";
     const cover = meta && meta.coverCid ? escapeAttr(meta.coverCid) : "";
+    // The type the item's own document names, when the market gave only a
+    // kind (or nothing) for it.
+    const marketType = String(listing.mimeType || "");
+    const generic = !marketType || marketType.endsWith("/*") || marketType === "application/octet-stream";
+    const typed = meta && meta.mimeType && generic ? { ...listing, mimeType: meta.mimeType } : listing;
+    const badge = formatBadge(typed, fileName);
     const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
       && uint256Decimal(listing.quantity) === "0"
       && listing.price !== undefined && listing.price !== null && listing.price !== ""
@@ -2236,7 +2257,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <div class="thumb app-icon-raster${cover ? " thumb-pending" : ""}">
           ${thumb}
           <div class="page-fallback app-icon-glyph"${cover ? " hidden" : ""}><b>${escapeHtml(title)}</b><i></i><i></i><i></i><i></i></div>
-          <span class="tag left">${escapeHtml(formatBadge(listing))}</span>
+          <span class="tag left">${escapeHtml(badge)}</span>
           ${statusTag(state, listing)}
         </div>
         <div class="card-body">
@@ -2264,8 +2285,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     <article class="card video store-row-media" data-mint="${mint}" data-id="${escapeAttr(itemKey(listing))}" data-state="${escapeAttr(state)}">
       <div class="thumb app-icon-raster${cover ? " thumb-pending" : ""}">
         ${thumb}
-        <div class="video-fallback app-icon-glyph"${cover ? " hidden" : ""}>${spriteIcon("i-media")}</div>
-        <span class="tag left">${escapeHtml(formatBadge(listing))}</span>
+        <div class="video-fallback app-icon-glyph"${cover ? " hidden" : ""}>${spriteIcon(KIND_PLACEHOLDER_ICON[exploreGroupId(listing)] || "i-box")}</div>
+        <span class="tag left">${escapeHtml(badge)}</span>
         ${statusTag(state, listing)}
         ${play}
       </div>
@@ -2540,7 +2561,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }));
     let learned = false;
     for (const entry of found) {
-      if (entry && entry.key && (entry.title || entry.coverCid)) {
+      if (entry && entry.key && (entry.title || entry.coverCid || entry.fileName || entry.mimeType)) {
         listingMetadata.set(entry.key, entry);
         learned = true;
       }
@@ -2561,9 +2582,21 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // no cover rather than a fetch this app was told to make.
     const image = typeof source.image === "string" ? source.image.trim() : "";
     const coverCid = image.startsWith("ipfs://") ? cidOrEmpty(image.slice("ipfs://".length)) : "";
+    // The file's own name and type, as the publisher wrote them, for the
+    // card's badge and a title of last resort. Only the last path part of a
+    // name is kept, and a type that is not a MIME type is dropped.
+    const media = source.media && typeof source.media === "object" ? source.media : {};
+    const properties = source.properties && typeof source.properties === "object" ? source.properties : {};
+    const originalName = typeof media.originalName === "string" ? media.originalName.trim() : "";
+    const fileName = originalName.split(/[\\/]/).pop().slice(0, MAX_LISTING_TITLE_CHARS);
+    const mimeType = [media.contentType, properties.mimeType]
+      .map((value) => (typeof value === "string" ? value.trim().toLowerCase() : ""))
+      .find((value) => /^[a-z0-9][a-z0-9.+-]{0,62}\/[a-z0-9][a-z0-9.+-]{0,126}$/.test(value)) || "";
     return {
       title: name.slice(0, MAX_LISTING_TITLE_CHARS),
       coverCid,
+      fileName,
+      mimeType,
     };
   }
 

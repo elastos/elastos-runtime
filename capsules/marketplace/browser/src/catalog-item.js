@@ -59,16 +59,28 @@ export function catalogItemFromAnswer(entry) {
 // The index reports a category where a listing reports a MIME. The shelf
 // groups on MIME, so the category is spelled as one -- `video` becomes
 // `video/*` -- rather than teaching the grouping a second vocabulary.
+// The index's `media.contentType` is the file's MIME type for what it
+// holds today ("application/pdf", "text/markdown"), and a bare kind
+// ("video") for older items. A MIME type is kept as it is; a kind is named
+// as closely as it allows.
+const MIME_TYPE = /^[a-z0-9][a-z0-9.+-]{0,62}\/[a-z0-9*][a-z0-9.+*-]{0,126}$/;
+
 export function catalogMimeType(category) {
+  const value = String(category || "").trim().toLowerCase();
+  if (MIME_TYPE.test(value)) {
+    return value;
+  }
   const known = {
     video: "video/*",
     audio: "audio/*",
     image: "image/*",
     document: "application/pdf",
     ebook: "application/epub+zip",
-    comic: "application/pdf",
+    comic: "application/vnd.comicbook+zip",
     article: "text/plain",
-  }[category];
+    text: "text/plain",
+    "3d-model": "model/*",
+  }[value];
   return known || "application/octet-stream";
 }
 

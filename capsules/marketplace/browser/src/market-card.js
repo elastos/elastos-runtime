@@ -18,7 +18,14 @@ import {
 // Deliberately no resolution beside it: the design shows "MP4 · 720p", and
 // this Home is told the codec but never the frame size, so it says the part
 // it knows rather than a number it guessed.
-export function formatBadge(listing) {
+export function formatBadge(listing, fileName = "") {
+  // A file's own extension is the most exact name for its type (CBZ, EPUB,
+  // MD); the MIME type answers when the name has none.
+  const extension = /\.([a-z0-9]{1,5})$/i.exec(String(fileName || "").trim());
+  if (extension) {
+    const named = extension[1].toUpperCase();
+    return { JPEG: "JPG", HTM: "HTML" }[named] || named;
+  }
   const mime = String(listing.mimeType || "").toLowerCase();
   const subtype = mime.slice(mime.indexOf("/") + 1);
   // A catalog item is told only its kind (`video/*`): the badge names the
@@ -36,6 +43,13 @@ export function formatBadge(listing) {
     "vnd.openxmlformats-officedocument.wordprocessingml.document": "DOCX",
     "plain": "TXT",
     "jpeg": "JPG",
+    "markdown": "MD",
+    "x-markdown": "MD",
+    "vnd.comicbook+zip": "CBZ",
+    "x-cbz": "CBZ",
+    "vnd.comicbook-rar": "CBR",
+    "x-cbr": "CBR",
+    "octet-stream": "FILE",
   }[subtype];
   const badge = named || subtype.replace(/^x-/, "").toUpperCase();
   return badge.length > 0 && badge.length <= 6 ? badge : "FILE";

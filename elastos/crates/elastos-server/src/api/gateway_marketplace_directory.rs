@@ -625,7 +625,8 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
 /// kid          "27df70c5…"         no 0x                    -> 0x-prefixed
 /// tokenURI     ipfs://Qm…/metadata.json                     -> the directory CID
 /// media.uri    ipfs://Qm…                                   -> the content CID
-/// contentType  "video"             a category, not a MIME   -> carried as a category
+/// contentType  "application/pdf"   the file's MIME type     -> carried as `contentCategory`
+///              ("video" for older items: a bare kind)
 /// ```
 ///
 /// None of it is authority. A price shown here is the index's claim; the terms
