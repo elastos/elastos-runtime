@@ -29,6 +29,7 @@ mod protected_content_resale;
 mod protected_content_tx;
 mod protocol;
 mod rpc;
+mod subscription;
 mod validation;
 use protected_content_tx::{reverted_mint_receipt_answer, rpc_source_host, RevertedMintReceipt};
 
@@ -584,6 +585,19 @@ impl ChainProvider {
                 &network,
                 &ledger,
                 &token_id,
+            ),
+            Request::ResolveChannelSubscription {
+                chain_namespace,
+                network,
+                channel,
+                plan_id,
+                subscriber,
+            } => self.resolve_channel_subscription(
+                &chain_namespace,
+                &network,
+                &channel,
+                plan_id,
+                &subscriber,
             ),
             Request::ResolveProtectedContentPurchaseAccess {
                 request_id,
