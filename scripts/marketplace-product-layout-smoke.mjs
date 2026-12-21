@@ -4463,6 +4463,15 @@ async function run() {
       await pendingPage.goto(`http://127.0.0.1:${port}/fixture-media-pending-buy`);
       const pendingBuyFrame = await waitForMarketplaceFrame(pendingPage);
       await pendingBuyFrame.locator('[data-destination="media"]').click();
+      // A shelf is one row, and at this width a row holds one video; the
+      // checks below are about both purchases, so Videos is opened in full.
+      await pendingBuyFrame.locator(".card:not(.skeleton)").first().waitFor();
+      const pendingVideosMore = pendingBuyFrame
+        .locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]');
+      if (await pendingVideosMore.count()) {
+        await pendingVideosMore.click();
+        await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaImportedMint}"]`).waitFor();
+      }
       // A card is read for access only near the viewport, so the person
       // scrolls to it first, as they would to press it.
       // The shelf may repaint meanwhile, so the card is found afresh.
@@ -4681,7 +4690,9 @@ async function run() {
     const retryText = await retryFrame.locator("#store-sections").textContent();
     assert(
       marketReads(marketRetryToken) === 2
-        && (await retryFrame.locator(`.store-row-media[data-mint="${mediaCreatorMint}"]`).count()) === 1
+        // The market's video leads the one-row shelf; this Home's own video
+        // is joined to it, after it, whatever the width shows.
+        && ((await retryFrame.locator('.section-head h2:has-text("Videos")').textContent()) || "").replace(/\s+/g, " ").trim() === "Videos 2"
         && (await retryFrame.locator('[data-action="retry-market"]').count()) === 0
         && !/Couldn’t reach the market/.test(retryText || ""),
       "A first market read that fails must be retried once on its own, and the market shown with this Home's items joined to it",
