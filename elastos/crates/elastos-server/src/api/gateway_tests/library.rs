@@ -15433,7 +15433,7 @@ async fn adopted_listing_opens_through_the_existing_viewer_path() {
     assert_eq!(complete["adoption"], "adopted", "{complete}");
 
     // The mint was computed from the rebuilt draft; it is the creator's own.
-    let market = crate::protected_content_market::load_completed_runtime_market_purchase_by_key(
+    let market = crate::protected_content_market::load_runtime_market_purchase_by_key(
         buyer.runtime.path(),
         &buyer.buyer.principal_id,
         &package.chain_namespace,
@@ -15441,6 +15441,12 @@ async fn adopted_listing_opens_through_the_existing_viewer_path() {
         &package.token_id,
     )
     .unwrap()
+    .filter(|record| {
+        matches!(
+            record.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+        )
+    })
     .expect("the market purchase is complete");
     assert_eq!(
         market.adopted_mint_id.as_deref(),
@@ -15672,7 +15678,7 @@ async fn v2_pool_share_adoption_verifies_the_sealed_origin_for_video_and_pdf() {
         let paid = complete_adoption_market_purchase(&buyer, package).await;
         assert_eq!(paid["adoption"], "pending", "{name}: {paid}");
         let saved = || {
-            crate::protected_content_market::load_completed_runtime_market_purchase_by_key(
+            crate::protected_content_market::load_runtime_market_purchase_by_key(
                 buyer.runtime.path(),
                 &buyer.buyer.principal_id,
                 &package.chain_namespace,
@@ -15680,6 +15686,7 @@ async fn v2_pool_share_adoption_verifies_the_sealed_origin_for_video_and_pdf() {
                 &package.token_id,
             )
             .unwrap()
+            .filter(|record| matches!(record.progress, crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }))
             .unwrap()
         };
         let before = saved();
@@ -16219,7 +16226,7 @@ async fn adoption_refuses_identities_that_do_not_verify() {
     let buyer = adoption_buyer(&asset).await;
     let complete = complete_adoption_market_purchase(&buyer, &package).await;
     assert_eq!(complete["adoption"], "pending", "{complete}");
-    let market = crate::protected_content_market::load_completed_runtime_market_purchase_by_key(
+    let market = crate::protected_content_market::load_runtime_market_purchase_by_key(
         buyer.runtime.path(),
         &buyer.buyer.principal_id,
         &package.chain_namespace,
@@ -16227,6 +16234,12 @@ async fn adoption_refuses_identities_that_do_not_verify() {
         &package.token_id,
     )
     .unwrap()
+    .filter(|record| {
+        matches!(
+            record.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+        )
+    })
     .expect("the purchase is complete whatever adoption says");
     assert_eq!(market.adopted_mint_id, None);
     assert_eq!(
