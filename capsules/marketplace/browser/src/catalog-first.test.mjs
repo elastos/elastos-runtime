@@ -304,7 +304,7 @@ test("a channel card says Yours, Subscribed, or offers Subscribe at its cheapest
 });
 
 test("Subscribe opens the channel's own page on ela.city", () => {
-  assert.equal(elaCityChannelUrl(CHANNEL), `https://base.ela.city/channel/${CHANNEL}`);
+  assert.equal(elaCityChannelUrl(CHANNEL), `https://base.ela.city/channels/${CHANNEL}`);
   assert.equal(elaCityChannelUrl("javascript:alert(1)"), "");
 });
 

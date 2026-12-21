@@ -3106,7 +3106,7 @@ async function run() {
     const subscribeOpen = await page.evaluate(() =>
       window.homeMessages.filter((entry) => entry.message?.type === "home:open-external").at(-1)?.message);
     assert(
-      subscribeOpen?.url === "https://base.ela.city/channel/0x0ebac909d31ef0074495e752c0cf4ea49ba13c41"
+      subscribeOpen?.url === "https://base.ela.city/channels/0x0ebac909d31ef0074495e752c0cf4ea49ba13c41"
         && subscribeOpen.homeToken === normalToken,
       "Subscribe must open the channel on ela.city through Home",
       subscribeOpen,

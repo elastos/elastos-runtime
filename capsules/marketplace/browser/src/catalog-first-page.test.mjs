@@ -386,10 +386,10 @@ test("Subscribe opens the channel on ela.city through Home's link sheet", () => 
   const openChannelOnElaCity = new Function("window", "homeParentOrigin", "homeToken", "showToast", "elaCityChannelUrl",
     `${pageFunction("openChannelOnElaCity")}\nreturn openChannelOnElaCity;`,
   )({ top: { postMessage: (message, origin) => posted.push({ message, origin }) } }, "https://home.local", "tok", () => {},
-    (address) => `https://base.ela.city/channel/${address}`);
+    (address) => `https://base.ela.city/channels/${address}`);
   openChannelOnElaCity(LEDGER);
   assert.deepEqual(posted, [{
-    message: { type: "home:open-external", url: `https://base.ela.city/channel/${LEDGER}`, homeToken: "tok" },
+    message: { type: "home:open-external", url: `https://base.ela.city/channels/${LEDGER}`, homeToken: "tok" },
     origin: "https://home.local",
   }]);
 });

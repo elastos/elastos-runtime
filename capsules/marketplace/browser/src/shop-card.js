@@ -88,7 +88,7 @@ export function shopActionMarkup(shop, formatPrice) {
 /** The channel's own page on ela.city, or "" for anything but an address. */
 export function elaCityChannelUrl(address) {
   const value = String(address || "").toLowerCase();
-  return ADDRESS_HEX.test(value) ? `${ELA_CITY_ORIGIN}/channel/${value}` : "";
+  return ADDRESS_HEX.test(value) ? `${ELA_CITY_ORIGIN}/channels/${value}` : "";
 }
 
 function escapeHtml(value) {
