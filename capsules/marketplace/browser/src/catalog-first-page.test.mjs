@@ -68,9 +68,9 @@ test("no card reads the chain: the access watch, card reads and finality watch a
 test("Explore shows one card per item: a local listing replaces its catalog row by (chain, ledger, token)", () => {
   const local = { mintId: MINT, chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a", accessState: "available" };
   const otherChain = row({ item: { chain_namespace: "eip155:1", network: "eth", ledger: LEDGER, token_id: "0x2a" } });
-  const state = { mediaTab: "explore", mediaListings: [local], catalog: [row({ cardAction: "open" }), otherChain, row({ tokenId: "0x2b", item: undefined })] };
+  const state = { mediaTab: "explore", catalogReady: true, mediaListings: [local], catalog: [row({ cardAction: "open" }), otherChain, row({ tokenId: "0x2b", item: undefined })] };
   const exploreSourceItems = new Function("state", "cardIdentityKey",
-    `${pageFunction("exploreSourceItems")}\nreturn exploreSourceItems;`)(state, cardIdentityKey);
+    `${pageFunction("catalogShelf")}\n${pageFunction("exploreSourceItems")}\nreturn exploreSourceItems;`)(state, cardIdentityKey);
   const shown = exploreSourceItems();
   assert.equal(shown.length, 3);
   assert.equal(shown[0].mintId, MINT);

@@ -248,6 +248,13 @@ button {
   letter-spacing: 0;
 }
 
+/* The foot of a kind the market holds more of: its next page. */
+.explore-more-foot {
+  display: flex;
+  justify-content: center;
+  padding: 20px 0 8px;
+}
+
 .store-see-all {
   padding: 0;
   color: var(--accent);

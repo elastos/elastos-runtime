@@ -122,6 +122,8 @@ test("Explore type filter applies to Your items while catalog access is pending"
     "renderExploreSections",
     "exploreSplitListings",
     "exploreLocalSectionMarkup",
+    "catalogShelf",
+    "catalogItemsUrl",
     "exploreSourceItems",
     "sortExploreListings",
     "groupExploreListings",

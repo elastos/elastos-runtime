@@ -128,6 +128,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // Which kind the chips are filtering to, and the order items arrive in.
     exploreFilter: "all",
     exploreSort: "newest",
+    // How many items the market holds for the order and kind shown, and where
+    // its next page starts (null: none). The market counts; this page does not.
+    catalogTotal: null,
+    catalogNextOffset: null,
+    catalogLoadingMore: false,
+    // The read the rows in `catalog` answer. Rows of another order or kind
+    // are never shown under this one's title.
+    catalogQuery: "",
   };
 
   // What each item's published metadata says about itself: the title its
@@ -402,7 +410,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // bound here. `bindAppActions` only reaches markup this app drew.
     bindAppActions(els.mediaToolbar);
     els.mediaSort.addEventListener("change", (event) => {
-      state.exploreSort = String(event.target.value || "newest");
+      const order = String(event.target.value || "newest");
+      const changed = order !== state.exploreSort;
+      state.exploreSort = order;
+      // The market sorts, so a new order is a new read from its first page.
+      // The same order again is only a repaint.
+      if (changed && catalogShelf()) {
+        loadCatalogItems().then(render);
+      }
       renderSections();
     });
     els.detailModal.addEventListener("click", (event) => {
@@ -754,13 +769,64 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
+  // What Explore asks the market for: the order and the kind a person chose,
+  // from `offset`. The market sorts and filters across everything it holds;
+  // this page never re-sorts the rows of one page as if they were all.
+  function catalogItemsUrl(offset = 0) {
+    const params = new URLSearchParams({
+      sort: state.exploreSort,
+      kind: state.exploreGroup || "all",
+      offset: String(offset || 0),
+    });
+    return `/api/apps/marketplace/items?${params}`;
+  }
+
+  // Explore shows the market's own rows, in the market's order, once the
+  // market has answered. Until then -- and in My listings -- the shelf is this
+  // Home's own listings.
+  function catalogShelf() {
+    return state.mediaTab === "explore" && state.catalogReady && !state.catalogNeedsApproval;
+  }
+
+  // Explore's rows answer another order or kind than the one shown -- a tab
+  // was left inside a section -- so the market is asked again. Called on a
+  // person's move, never from a paint: a market that cannot be read must not
+  // be asked once per frame.
+  function refreshCatalogForView() {
+    if (catalogShelf() && !state.catalogLoading && state.catalogQuery !== catalogItemsUrl(0)) {
+      loadCatalogItems().then(render);
+    }
+  }
+
+  // The market's next page, added below the rows already shown. A fresh read
+  // (another order or kind) started meanwhile wins, and this one is dropped.
+  async function loadMoreCatalog() {
+    if (state.catalogLoading || state.catalogLoadingMore || state.catalogNextOffset === null) {
+      return;
+    }
+    const read = catalogReadSeq;
+    const current = () => read === catalogReadSeq;
+    state.catalogLoadingMore = true;
+    renderSections();
+    try {
+      const answered = await readCatalogOnce(current, { append: true });
+      if (!answered && current()) {
+        showToast("Couldn’t load more items. Try again.", true);
+      }
+    } finally {
+      state.catalogLoadingMore = false;
+      render();
+    }
+  }
+
   // One read of the market. True when the market answered -- with items, or
   // with a request for approval -- and false when it could not be reached.
   // A read that is no longer the latest leaves the state alone.
-  async function readCatalogOnce(current) {
+  async function readCatalogOnce(current, { append = false } = {}) {
+    const asked = catalogItemsUrl(0);
     let answer = null;
     try {
-      const response = await fetchWithTimeout("/api/apps/marketplace/items", {
+      const response = await fetchWithTimeout(catalogItemsUrl(append ? state.catalogNextOffset : 0), {
         headers: { accept: "application/json", "x-elastos-home-token": homeToken, "x-elastos-action-id": newActionId() },
       });
       const payload = await response.json().catch(() => ({}));
@@ -774,18 +840,32 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return answer !== null;
     }
     if (!answer) {
+      // A page that could not be added leaves the pages already shown.
+      if (append) {
+        return false;
+      }
       // An unreachable market is not an empty one, and this Home's own items
       // are not the market: Explore says the market could not be read.
       state.catalog = [];
+      state.catalogTotal = null;
+      state.catalogNextOffset = null;
+      state.catalogQuery = "";
       state.catalogReady = false;
       state.catalogNeedsApproval = false;
       return false;
     }
     // Each row is final as it arrives: its Buy or Open comes from the index's
     // own answer, and nothing here asks the chain.
-    state.catalog = (Array.isArray(answer.items) ? answer.items : [])
+    const rows = (Array.isArray(answer.items) ? answer.items : [])
       .map(catalogItemFromAnswer)
       .filter(Boolean);
+    // A later page may repeat a row the market moved while a person read the
+    // first: it is shown once, where it first appeared.
+    const shown = new Set(append ? state.catalog.map(cardIdentityKey) : []);
+    state.catalog = (append ? state.catalog : []).concat(rows.filter((row) => !shown.has(cardIdentityKey(row))));
+    state.catalogTotal = Number.isSafeInteger(answer.total) && answer.total >= 0 ? answer.total : null;
+    state.catalogNextOffset = Number.isSafeInteger(answer.nextOffset) && answer.nextOffset > 0 ? answer.nextOffset : null;
+    state.catalogQuery = asked;
     state.catalogNeedsApproval = answer.needsApproval === true;
     state.catalogReady = true;
     return true;
@@ -1099,6 +1179,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // would expect to leave that section.
       if (state.exploreGroup) {
         state.exploreGroup = "";
+        state.exploreFilter = "all";
+        refreshCatalogForView();
         renderSections();
       }
       return;
@@ -1116,6 +1198,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // what raises the approval request, and a Home whose owner never opened
     // Shops should never be asked about it.
     ensureMediaTabData();
+    refreshCatalogForView();
     const surfaceBlocked = renderSurfaceState();
     if (!surfaceBlocked) {
       renderSections();
@@ -1560,32 +1643,38 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // The chips: every kind, with how many of it this shelf holds. A kind with
   // nothing in it is shown and disabled rather than hidden, so the set a
   // person can filter by does not change shape under them.
+  //
+  // On the market's shelf the market counts: the chip in use shows its total,
+  // and every kind stays pressable, since a kind this page has no row of yet
+  // may still hold items the market has not sent.
   function renderExploreChips(counts, total) {
+    const market = catalogShelf();
+    const active = state.exploreFilter || "all";
     const chips = [{ id: "all", title: "All", count: total }]
       .concat(EXPLORE_GROUPS.map((group) => ({
         id: group.id,
         title: group.title,
-        count: counts.get(group.id) || 0,
+        count: market ? (group.id === active ? total : 0) : counts.get(group.id) || 0,
       })))
-      .filter((chip) => chip.id !== "other" || chip.count > 0);
+      .map((chip) => (market && chip.id === "all" && active !== "all" ? { ...chip, count: 0 } : chip))
+      .filter((chip) => market || chip.id !== "other" || chip.count > 0);
     els.mediaChips.innerHTML = chips.map((chip) => `
       <button class="chip" type="button" data-action="explore-filter" data-filter="${escapeAttr(chip.id)}"
               aria-pressed="${chip.id === state.exploreFilter ? "true" : "false"}"
-              ${chip.count === 0 && chip.id !== "all" ? "disabled" : ""}>
+              ${!market && chip.count === 0 && chip.id !== "all" ? "disabled" : ""}>
         ${escapeHtml(chip.title)}${chip.count > 0 ? `<span class="n">${chip.count}</span>` : ""}
       </button>
     `).join("");
     bindAppActions(els.mediaChips);
   }
 
-  // Newest first by default, and the other orders a shelf is usually asked
-  // for. A price is a uint256, so it is compared as one -- never as a number
-  // this app rounded on the way.
+  // This Home's own listings in the order a person chose. The market's rows
+  // are never sorted here: the market already sent them in that order. A
+  // price is a uint256, so it is compared as one -- never as a number this
+  // app rounded on the way. "Recently listed" is newest here: a listing on
+  // this Home is listed when it is published.
   function sortExploreListings(listings) {
     const sorted = [...listings];
-    if (state.exploreSort === "title") {
-      return sorted.sort((left, right) => cardTitle(left).localeCompare(cardTitle(right)));
-    }
     if (state.exploreSort === "price-asc" || state.exploreSort === "price-desc") {
       const direction = state.exploreSort === "price-asc" ? 1n : -1n;
       return sorted.sort((left, right) => {
@@ -1600,15 +1689,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return sorted.sort((left, right) => right.publishedAt - left.publishedAt);
   }
 
-  function cardTitle(listing) {
-    const meta = listingMetadata.get(itemKey(listing));
-    return (meta && meta.title) || listing.displayName;
-  }
-
   // Keep Home listings in their own section while the catalog is unavailable
   // or still needs approval.
   function exploreSplitListings(listings) {
-    if (state.mediaTab !== "explore" || (state.catalogReady && !state.catalogNeedsApproval)) {
+    if (state.mediaTab !== "explore" || catalogShelf()) {
       return { local: [], market: listings };
     }
     return {
@@ -1645,6 +1729,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       bindAppActions(els.storeSections);
       return;
     }
+    const market = catalogShelf();
+    if (market && state.catalogQuery !== catalogItemsUrl(0)) {
+      // The rows on hand answer another order or kind; the right ones are
+      // on their way.
+      renderExploreChips(new Map(), 0);
+      els.storeSections.innerHTML = notice + `<section class="section"><div class="grid videos">${skeletonCards("wide", 6)}</div></section>`;
+      return;
+    }
     if (!listings.length) {
       // The notes ride with the empty shelf too. A person whose only item was
       // refused, or whose market still needs approval, is looking at an empty
@@ -1657,19 +1749,30 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       bindAppActions(els.storeSections);
       return;
     }
-    const sorted = sortExploreListings(listings);
+    const sorted = market ? listings : sortExploreListings(listings);
     const { local: localShelf, market: marketShelf } = exploreSplitListings(sorted);
     const counts = new Map();
     for (const listing of sorted) {
       const id = exploreGroupId(listing);
       counts.set(id, (counts.get(id) || 0) + 1);
     }
-    renderExploreChips(counts, sorted.length);
+    renderExploreChips(counts, market && state.catalogTotal !== null ? state.catalogTotal : sorted.length);
     const filteredLocalShelf = state.exploreFilter === "all"
       ? localShelf
       : localShelf.filter((listing) => exploreGroupId(listing) === state.exploreFilter);
-    const groups = groupExploreListings(marketShelf)
-      .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
+    // On the market's shelf a kind is the market's answer for that kind,
+    // whatever this page would have called each row: the market filtered it.
+    const kind = market && state.exploreGroup
+      ? EXPLORE_GROUPS.find((group) => group.id === state.exploreGroup)
+      : null;
+    // This Home's own items the market did not send join their own kind only.
+    const groups = kind
+      ? [{
+        ...kind,
+        listings: marketShelf.filter((listing) => !listing.ownShelf || exploreGroupId(listing) === kind.id),
+      }].filter((group) => group.listings.length)
+      : groupExploreListings(marketShelf)
+        .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
     if (!groups.length && !filteredLocalShelf.length) {
       els.storeSections.innerHTML = notice + marketNotice() + emptyState(
         "Nothing of that kind",
@@ -1686,13 +1789,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ${notice}
         <section class="section">
           <div class="section-head">
-            <h2>${escapeHtml(opened.title)} <span class="n">${opened.listings.length}</span></h2>
+            <h2>${escapeHtml(opened.title)} <span class="n">${market && state.catalogTotal !== null ? state.catalogTotal : opened.listings.length}</span></h2>
             <button type="button" class="store-see-all" data-action="explore-all">&larr; All items</button>
           </div>
           <div class="grid ${escapeAttr(opened.shape === "page" ? "docs" : "videos")}">
             ${opened.listings.map(renderMediaCard).join("")}
             ${state.mediaTab === "mine" ? addCardTile(opened.id) : ""}
           </div>
+          ${market ? catalogMoreMarkup() : ""}
         </section>
       `;
       bindAppActions(els.storeSections);
@@ -1705,7 +1809,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       <section class="section">
         <div class="section-head">
           <h2>${escapeHtml(group.title)} <span class="n">${group.listings.length}</span></h2>
-          ${group.listings.length > group.limit
+          ${group.listings.length > group.limit || (market && state.catalogNextOffset !== null)
             ? `<button type="button" class="store-see-all" data-action="explore-more" data-group="${escapeAttr(group.id)}">See all</button>`
             : ""}
         </div>
@@ -1720,6 +1824,22 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     `).join("");
     bindAppActions(els.storeSections);
     requestListingMetadata(sorted.slice(0, 4 * EXPLORE_GROUPS.length));
+  }
+
+  // The foot of a kind the market holds more of: one button for its next
+  // page, busy while that page is read.
+  function catalogMoreMarkup() {
+    if (state.catalogNextOffset === null) {
+      return "";
+    }
+    const busy = state.catalogLoadingMore;
+    return `
+      <div class="explore-more-foot">
+        <button type="button" class="btn" data-action="explore-load-more"${busy ? ' aria-busy="true" disabled' : ""}>
+          ${busy ? "Loading…" : "Load more"}
+        </button>
+      </div>
+    `;
   }
 
   // The end of a section in My listings: where a new item of that kind comes
@@ -2320,24 +2440,35 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (state.mediaTab === "mine") {
       return state.mediaListings.filter((listing) => listing.accessState === "creator");
     }
-    if (!state.catalog.length) {
+    if (!catalogShelf()) {
       return state.mediaListings;
     }
-    // An asset this Home holds a listing for is shown from that listing: it
-    // knows the availability, the purchase in flight and the viewer its kind
-    // names, none of which an index can answer. The same item is the same
-    // chain, ledger and token; the card takes the catalog's access answer.
-    const catalogByItem = new Map(state.catalog.map((row) => [cardIdentityKey(row), row]));
+    // Explore is the market's rows, in the market's order (#781): what
+    // GraphQL returns is what is shown. An asset this Home holds a listing
+    // for is shown from that listing, in the row's place: it knows the
+    // availability, the purchase in flight and the viewer its kind names,
+    // none of which an index can answer. The same item is the same chain,
+    // ledger and token; the card takes the catalog's access answer.
+    const listingByItem = new Map(state.mediaListings
+      .filter((listing) => listing.ledger)
+      .map((listing) => [cardIdentityKey(listing), listing]));
     const shownFromListing = new Set();
-    const local = state.mediaListings.map((listing) => {
-      const row = listing.ledger ? catalogByItem.get(cardIdentityKey(listing)) : null;
-      if (!row) {
-        return listing;
+    const shelf = state.catalog.map((row) => {
+      const listing = listingByItem.get(cardIdentityKey(row));
+      if (!listing) {
+        return row;
       }
-      shownFromListing.add(cardIdentityKey(row));
+      shownFromListing.add(listing);
       return { ...listing, cardAction: row.cardAction };
     });
-    return local.concat(state.catalog.filter((row) => !shownFromListing.has(cardIdentityKey(row))));
+    // What this Home holds that the market's page does not -- an item added
+    // by link, or one the index has not reached -- stays in sight after the
+    // market's rows, never mixed into the market's order. What this Home
+    // listed lives in My listings.
+    const own = state.mediaListings
+      .filter((listing) => !shownFromListing.has(listing) && listing.accessState !== "creator")
+      .map((listing) => ({ ...listing, ownShelf: true }));
+    return shelf.concat(own);
   }
 
   function filteredMediaListings(source = exploreSourceItems()) {
@@ -4348,16 +4479,32 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
         if (action === "explore-filter") {
           state.exploreFilter = String(target.dataset.filter || "all");
-          state.exploreGroup = "";
+          // On the market's shelf a kind is asked of the market, and shown
+          // whole, with its next page a button away.
+          state.exploreGroup = catalogShelf() && state.exploreFilter !== "all" ? state.exploreFilter : "";
+          if (catalogShelf()) {
+            loadCatalogItems().then(render);
+          }
           renderSections();
         }
         if (action === "explore-more") {
           state.exploreGroup = String(target.dataset.group || "");
+          if (catalogShelf()) {
+            state.exploreFilter = state.exploreGroup || "all";
+            loadCatalogItems().then(render);
+          }
           renderSections();
         }
         if (action === "explore-all") {
           state.exploreGroup = "";
+          if (catalogShelf()) {
+            state.exploreFilter = "all";
+            loadCatalogItems().then(render);
+          }
           renderSections();
+        }
+        if (action === "explore-load-more") {
+          loadMoreCatalog();
         }
         if (action === "retry-shops") {
           loadShopsData().then(render).catch((error) => {

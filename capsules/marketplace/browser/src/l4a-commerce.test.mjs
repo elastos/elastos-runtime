@@ -42,7 +42,7 @@ test("unknown market prices render as unavailable, and Buy explains on click", (
 test("Explore searches and sorts known prices without pricing an unavailable item at zero", () => {
   const state = { catalog: [], mediaListings: [], mediaTab: "explore" };
   const functions = [
-    "exploreSourceItems", "filteredMediaListings", "sortExploreListings", "formatMoney", "compactUnits",
+    "catalogShelf", "exploreSourceItems", "filteredMediaListings", "sortExploreListings", "formatMoney", "compactUnits",
     "cardStateName", "isSoldOut", "priceBlock", "ownedLabel",
   ].map(pageFunction).join("\n");
   const api = new Function("state", "uint256Decimal", "escapeHtml", "escapeAttr", "cardIdentityKey", `
@@ -60,6 +60,7 @@ test("Explore searches and sorts known prices without pricing an unavailable ite
   const paid = wire("Paid", "0x3", "72");
   const owned = wire("Held", "0x4", "", "open");
   state.catalog = [missing, paid, owned, free];
+  state.catalogReady = true;
   const search = (text) => {
     state.search = text;
     return api.filteredMediaListings().map(item => item.displayName);

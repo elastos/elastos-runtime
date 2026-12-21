@@ -222,6 +222,7 @@ fn market_hex_quantity_digits(value: &str) -> Option<String> {
 pub(in crate::api::gateway) async fn marketplace_catalog_items(
     State(state): State<GatewayState>,
     headers: HeaderMap,
+    Query(query): Query<MarketCatalogPageQuery>,
 ) -> Response {
     use tracing::Instrument as _;
     let mut trace = crate::action_trace::ActionTrace::new(
@@ -232,14 +233,19 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
         "",
         "",
     );
-    let mut response = marketplace_catalog_items_inner(&state, &headers)
+    let page = MarketCatalogPage::from_query(&query);
+    let mut response = marketplace_catalog_items_inner(&state, &headers, page)
         .instrument(trace.span())
         .await;
     trace.complete(&mut response);
     response
 }
 
-async fn marketplace_catalog_items_inner(state: &GatewayState, headers: &HeaderMap) -> Response {
+async fn marketplace_catalog_items_inner(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    page: MarketCatalogPage,
+) -> Response {
     if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
         return super::gateway_custody::custody_refusal_response("protected_content_off", None);
     }
@@ -278,11 +284,13 @@ async fn marketplace_catalog_items_inner(state: &GatewayState, headers: &HeaderM
         &MARKET_DIRECTORY.endpoint(),
         OnchainDirectoryTimeouts::DEFAULT,
         signer.as_ref(),
+        page,
     )
     .await;
     let index_ms = started.elapsed().as_millis() - source_ms - account_ms;
     match fetched {
-        Ok(items) => {
+        Ok(answer) => {
+            let items = &answer.items;
             let _ = MARKET_DIRECTORY.append_fetch_audit(
                 &state.data_dir,
                 &context,
@@ -297,13 +305,22 @@ async fn marketplace_catalog_items_inner(state: &GatewayState, headers: &HeaderM
                     .filter(|item| item.card_action == CardAction::Open)
                     .count(),
                 with_claim = items.iter().filter(|item| item.item.is_some()).count(),
+                total = answer.total,
+                sort = page.sort_by,
+                offset = page.offset,
                 signer_sent = has_wallet_account,
                 source_ms,
                 account_ms,
                 index_ms,
                 "marketplace catalog answered"
             );
-            Json(market_catalog_items_answer(now, &items, has_wallet_account)).into_response()
+            Json(market_catalog_items_answer(
+                now,
+                &answer,
+                page,
+                has_wallet_account,
+            ))
+            .into_response()
         }
         Err(error) => {
             let note = error.to_string();
@@ -416,6 +433,7 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_payload_at(
     endpoint: &str,
     timeouts: OnchainDirectoryTimeouts,
     signer: Option<&DirectorySigner>,
+    page: MarketCatalogPage,
 ) -> anyhow::Result<serde_json::Value> {
     MARKET_DIRECTORY.validate_source(data_dir)?;
     MARKET_DIRECTORY
@@ -423,8 +441,12 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_payload_at(
             endpoint,
             MARKET_CATALOG_QUERY,
             serde_json::json!({
-                "query": market_catalog_query_input(),
-                "filters": { "limit": MARKET_CATALOG_PAGE_LIMIT, "offset": 0 },
+                "query": market_catalog_query_input(page.content_types),
+                "filters": {
+                    "limit": MARKET_CATALOG_PAGE_LIMIT,
+                    "offset": page.offset,
+                    "sortBy": page.sort_by,
+                },
             }),
             timeouts,
             signer,
@@ -432,16 +454,118 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_payload_at(
         .await
 }
 
-/// `fetch_market_catalog_payload_at` read into items.
+/// `fetch_market_catalog_payload_at` read into one page of items.
 pub(in crate::api::gateway) async fn fetch_market_catalog_at(
     data_dir: &FsPath,
     source: &MarketCatalogSource,
     endpoint: &str,
     timeouts: OnchainDirectoryTimeouts,
     signer: Option<&DirectorySigner>,
-) -> anyhow::Result<Vec<MarketCatalogItem>> {
-    let payload = fetch_market_catalog_payload_at(data_dir, endpoint, timeouts, signer).await?;
-    market_catalog_from_payload(&payload, source)
+    page: MarketCatalogPage,
+) -> anyhow::Result<MarketCatalogPageAnswer> {
+    let payload =
+        fetch_market_catalog_payload_at(data_dir, endpoint, timeouts, signer, page).await?;
+    let rows = MARKET_DIRECTORY.rows(&payload, "result")?.len();
+    let total = payload
+        .get("data")
+        .and_then(|data| data.get("result"))
+        .and_then(|result| result.get("total"))
+        .and_then(serde_json::Value::as_u64);
+    Ok(MarketCatalogPageAnswer {
+        items: market_catalog_from_payload(&payload, source)?,
+        total,
+        next_offset: market_catalog_next_offset(page.offset, rows, total),
+    })
+}
+
+/// One page of the catalog as the index answered it.
+pub(in crate::api::gateway) struct MarketCatalogPageAnswer {
+    pub items: Vec<MarketCatalogItem>,
+    /// How many items match, across every page; `None` when the index did
+    /// not say.
+    pub total: Option<u64>,
+    /// Where the next page starts, or `None` when this page was the last.
+    pub next_offset: Option<u32>,
+}
+
+/// The next page starts after every row the index sent, kept or dropped:
+/// counting only kept rows would ask for a dropped row again. A short page,
+/// or one that reaches `total`, is the last.
+pub(in crate::api::gateway) fn market_catalog_next_offset(
+    offset: u32,
+    rows: usize,
+    total: Option<u64>,
+) -> Option<u32> {
+    let rows = u32::try_from(rows).ok()?;
+    if rows < MARKET_CATALOG_PAGE_LIMIT {
+        return None;
+    }
+    let next = offset.checked_add(rows)?;
+    if total.is_some_and(|total| u64::from(next) >= total) || next > MARKET_CATALOG_MAX_OFFSET {
+        return None;
+    }
+    Some(next)
+}
+
+/// What a person asked Explore for, as the page sends it. Every field is
+/// optional and every value outside the known set is read as the default, so
+/// a page can never make this Home send the index a sort or a filter it did
+/// not choose here.
+#[derive(Debug, Default, Deserialize)]
+pub(in crate::api::gateway) struct MarketCatalogPageQuery {
+    #[serde(default)]
+    pub sort: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub offset: Option<u32>,
+}
+
+/// One page of the catalog: the index's order, the kinds of item, and where
+/// the page starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::api::gateway) struct MarketCatalogPage {
+    /// The index's own sort key (`utils/query.ts` in the index service).
+    pub sort_by: &'static str,
+    /// The index's content buckets; empty for every kind.
+    pub content_types: &'static [&'static str],
+    pub offset: u32,
+}
+
+impl Default for MarketCatalogPage {
+    fn default() -> Self {
+        Self {
+            sort_by: "createdAt$desc",
+            content_types: &[],
+            offset: 0,
+        }
+    }
+}
+
+impl MarketCatalogPage {
+    pub(in crate::api::gateway) fn from_query(query: &MarketCatalogPageQuery) -> Self {
+        let sort_by = match query.sort.as_deref() {
+            Some("listed") => "listedAt$desc",
+            Some("price-asc") => "price$asc",
+            Some("price-desc") => "price$desc",
+            _ => "createdAt$desc",
+        };
+        // The page's sections, named as the page names them, as the index's
+        // buckets (`LIST_CONTENT_TYPES` in the index service).
+        let content_types: &'static [&'static str] = match query.kind.as_deref() {
+            Some("videos") => &["video"],
+            Some("musics") => &["audio"],
+            Some("documents") => &["document", "text", "comic"],
+            Some("images") => &["image"],
+            Some("other") => &["3d-model"],
+            _ => &[],
+        };
+        Self {
+            sort_by,
+            content_types,
+            offset: query.offset.unwrap_or(0).min(MARKET_CATALOG_MAX_OFFSET),
+        }
+    }
 }
 
 /// The catalog's answer when the index was read.
@@ -450,7 +574,8 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
 /// that reads corroborate `latest` rather than waiting for L1 finality).
 pub(in crate::api::gateway) fn market_catalog_items_answer(
     now: u64,
-    items: &[MarketCatalogItem],
+    answer: &MarketCatalogPageAnswer,
+    page: MarketCatalogPage,
     has_wallet_account: bool,
 ) -> serde_json::Value {
     serde_json::json!({
@@ -458,7 +583,10 @@ pub(in crate::api::gateway) fn market_catalog_items_answer(
         "unavailable": false,
         "needsApproval": false,
         "hasWalletAccount": has_wallet_account,
-        "items": items,
+        "items": answer.items,
+        "total": answer.total,
+        "offset": page.offset,
+        "nextOffset": answer.next_offset,
         "finalityLagSecs": 0,
     })
 }
@@ -477,6 +605,8 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
         "needsApproval": needs_approval,
         "hasWalletAccount": has_wallet_account,
         "items": [],
+        "total": null,
+        "nextOffset": null,
         "note": note,
         "finalityLagSecs": 0,
     })
@@ -502,16 +632,29 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
 /// are for a listing this Home already holds.
 pub(in crate::api::gateway) const MARKET_CATALOG_QUERY: &str = "query FetchNFTItems($query: NFTItemQueryInput, $filters: FilterPaginationInput) { result: fetchNFTItems(query: $query, filters: $filters) { total data { __typename ... on ProtectedAsset { contractAddress hexTokenID name description tokenURI imageURL price paymentToken priceInUSD views createdAt unpublished access { haveAccess entitlement } metadata { kid media { uri contentType size } } operative { address opType contentId owner access { totalSupply listings { seller price quantity payToken } } } } } } }";
 
-/// One page of the shelf. The index counts in the hundreds; a surface that
-/// shows three of each kind does not need them all at once.
-pub(in crate::api::gateway) const MARKET_CATALOG_PAGE_LIMIT: u32 = 60;
+/// One page of the shelf, the step the Elacity marketplace loads by. The
+/// index counts in the hundreds; the page asks for the next one when a person
+/// wants more.
+pub(in crate::api::gateway) const MARKET_CATALOG_PAGE_LIMIT: u32 = 36;
+
+/// The furthest a page may start. Well past any shelf a person scrolls, and
+/// a bound on what a page can make this Home ask the index for.
+pub(in crate::api::gateway) const MARKET_CATALOG_MAX_OFFSET: u32 = 10_000;
 
 /// `type` and `filterby` are required by the index's own validator -- a query
 /// without them is refused with a 422 rather than answered -- and `variant`
 /// narrows it to protected assets, which are the only ones this Home can do
 /// anything with.
-pub(in crate::api::gateway) fn market_catalog_query_input() -> serde_json::Value {
-    serde_json::json!({ "type": "single", "variant": "drm", "filterby": [] })
+/// `contentType` narrows the page to the index's buckets for one kind, and
+/// is left out for every kind.
+pub(in crate::api::gateway) fn market_catalog_query_input(
+    content_types: &[&str],
+) -> serde_json::Value {
+    let mut input = serde_json::json!({ "type": "single", "variant": "drm", "filterby": [] });
+    if !content_types.is_empty() {
+        input["contentType"] = serde_json::json!(content_types);
+    }
+    input
 }
 
 pub(in crate::api::gateway) fn market_catalog_from_payload(

@@ -811,7 +811,7 @@ fn test_market_catalog_drops_what_it_cannot_use() {
 /// assets this Home can do anything with.
 #[test]
 fn test_market_catalog_query_satisfies_the_index_validator() {
-    let input = market_catalog_query_input();
+    let input = market_catalog_query_input(&[]);
     assert_eq!(input["type"], "single");
     assert_eq!(input["variant"], "drm");
     assert!(input["filterby"].is_array());
@@ -1071,7 +1071,7 @@ fn short_directory_timeouts() -> OnchainDirectoryTimeouts {
 
 const DIRECTORY_CATALOG_ANSWER: &str = r#"{"data":{"result":{"total":0,"data":[]}}}"#;
 
-fn approved_market_directory() -> tempfile::TempDir {
+pub(super) fn approved_market_directory() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     MARKET_DIRECTORY
         .store_policy(dir.path(), "principal-directory-test", 1)
@@ -1096,10 +1096,11 @@ async fn test_directory_retries_once_after_a_transport_error() {
         &endpoint,
         short_directory_timeouts(),
         None,
+        MarketCatalogPage::default(),
     )
     .await
     .expect("the retry answers");
-    assert!(items.is_empty());
+    assert!(items.items.is_empty());
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
@@ -1117,6 +1118,7 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
         &endpoint,
         short_directory_timeouts(),
         None,
+        MarketCatalogPage::default(),
     )
     .await
     .expect_err("two transport errors");
@@ -1149,7 +1151,8 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
         &MarketCatalogSource::default(),
         &refused,
         short_directory_timeouts(),
-        None
+        None,
+        MarketCatalogPage::default(),
     )
     .await
     .is_err());
@@ -1172,6 +1175,7 @@ async fn test_directory_does_not_retry_an_http_error_status() {
             &endpoint,
             short_directory_timeouts(),
             None,
+            MarketCatalogPage::default(),
         )
         .await
         .expect_err("an error status is not retried into a success");
@@ -1236,13 +1240,25 @@ fn a_balance_below_the_price_is_told_apart_from_one_that_covers_it() {
 #[test]
 fn test_catalog_answer_carries_runtime_finality_lag() {
     assert_eq!(
-        market_catalog_items_answer(9, &[], true),
+        market_catalog_items_answer(
+            9,
+            &MarketCatalogPageAnswer {
+                items: Vec::new(),
+                total: Some(0),
+                next_offset: None,
+            },
+            MarketCatalogPage::default(),
+            true,
+        ),
         json!({
             "asOf": 9,
             "unavailable": false,
             "needsApproval": false,
             "hasWalletAccount": true,
             "items": [],
+            "total": 0,
+            "offset": 0,
+            "nextOffset": null,
             "finalityLagSecs": 0,
         })
     );

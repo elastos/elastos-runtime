@@ -40,9 +40,9 @@ const TOKEN = "0xad527f81";
 
 // The page's card functions over one shared state.
 function cardPage({ mediaListings = [], catalog = [] } = {}) {
-  const state = { mediaTab: "explore", mediaListings, catalog };
+  const state = { mediaTab: "explore", catalogReady: catalog.length > 0, mediaListings, catalog };
   const names = ["state", "pendingMediaBuys", "escapeAttr", "cardIdentityKey", "catalogActionButton"];
-  const body = ["exploreSourceItems", "mediaActionButton"].map(pageFunction).join("\n");
+  const body = ["catalogShelf", "exploreSourceItems", "mediaActionButton"].map(pageFunction).join("\n");
   const api = new Function(...names, `${body}\nreturn { exploreSourceItems, mediaActionButton };`)(
     state, new Map(), escapeAttr, cardIdentityKey,
     (listing) => `<button data-action="catalog" data-ledger="${listing.ledger}">catalog</button>`,

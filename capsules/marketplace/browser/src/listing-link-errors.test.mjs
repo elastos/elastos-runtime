@@ -147,7 +147,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   const source = readFileSync(PAGE, "utf8");
   const names = ["importListing", "readMarketListing", "requestMarketListing", "postObjectProvider",
     "loadMediaData", "showToast", "renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup",
-    "exploreSourceItems", "filteredMediaListings",
+    "catalogShelf", "catalogItemsUrl", "exploreSourceItems", "filteredMediaListings",
     "marketPendingMarkup", "catalogLedgerKey", "isSoldOut",
     "sortExploreListings", "groupExploreListings", "exploreGroupFor", "exploreGroupId", "shelfNotice",
     "renderMediaCard", "cardStateName", "statusTag", "priceBlock", "mediaCardSubtitle",
@@ -177,7 +177,8 @@ test("Add shows verified local cards with the catalog online, loading or unreach
     const state = { mediaTab: "explore", catalogReady: true, catalogLoading: false,
       catalog: [{ catalogOnly: true, mintId: "", catalogId: "c", chainNamespace: "eip155:8453",
         ledger: "${row.ledger}", tokenId: "0x1", cardAction: "buy", quantity: "0x1", price: "0x0" }], mediaListings: [], mediaTruncated: false,
-      mediaRejected: 0, search: "", exploreFilter: "all", exploreGroup: "", exploreSort: "newest" };
+      mediaRejected: 0, search: "", exploreFilter: "all", exploreGroup: "", exploreSort: "newest",
+      catalogQuery: "/api/apps/marketplace/items?sort=newest&kind=all&offset=0" };
     const EXPLORE_GROUPS = [{ id: "videos", title: "Videos", shape: "wide", limit: 8, matches: () => true }];
     const EXPLORE_ROW_LIMIT = 8, MAX_RUNTIME_CUSTODY_LISTINGS = 128;
     const listingMetadata = new Map(), pendingDownloads = new Set(), pendingMediaBuys = new Map();

@@ -1165,11 +1165,21 @@ function startServer() {
           });
           return;
         }
+        // The index filters a kind by its own buckets, as Runtime asks it to.
+        const kindBuckets = {
+          videos: ["video"], musics: ["audio"], documents: ["document", "text", "comic"],
+          images: ["image"], other: ["3d-model"],
+        }[url.searchParams.get("kind") || "all"];
+        const marketItems = (scenario.catalogItems || [])
+          .filter((item) => !kindBuckets || kindBuckets.includes(String(item.contentCategory || "")));
         json(response, {
           asOf: 1_790_000_000,
           unavailable: false,
           needsApproval: false,
-          items: scenario.catalogItems || [],
+          items: marketItems,
+          total: marketItems.length,
+          offset: 0,
+          nextOffset: null,
           finalityLagSecs: RUNTIME_FINALITY_LAG_SECS,
         });
         return;

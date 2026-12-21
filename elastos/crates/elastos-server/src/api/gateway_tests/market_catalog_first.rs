@@ -205,7 +205,13 @@ async fn spawn_recording_server(
                         })
                         .unwrap_or(0);
                     if request.len() >= end + 4 + length {
-                        log.lock().unwrap().push(text[..end].to_ascii_lowercase());
+                        // The head lowercased, for header matching; the body
+                        // as it came, for what was asked.
+                        log.lock().unwrap().push(format!(
+                            "{}\r\n\r\n{}",
+                            text[..end].to_ascii_lowercase(),
+                            &text[end + 4..]
+                        ));
                         break;
                     }
                 }
@@ -331,4 +337,120 @@ async fn catalog_without_a_wallet_account_still_answers() {
     let answer: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["hasWalletAccount"], false, "{answer}");
+}
+
+/// The index decides the order and the kind, so a page shows the newest of
+/// everything rather than a re-sort of whichever rows came first. Only the
+/// orders and kinds named here reach the index; anything else is the default.
+#[test]
+fn catalog_page_reads_only_known_sorts_and_kinds() {
+    let page = |sort: Option<&str>, kind: Option<&str>, offset: Option<u32>| {
+        MarketCatalogPage::from_query(&MarketCatalogPageQuery {
+            sort: sort.map(str::to_string),
+            kind: kind.map(str::to_string),
+            offset,
+        })
+    };
+    assert_eq!(page(None, None, None), MarketCatalogPage::default());
+    assert_eq!(MarketCatalogPage::default().sort_by, "createdAt$desc");
+    assert_eq!(page(Some("listed"), None, None).sort_by, "listedAt$desc");
+    assert_eq!(page(Some("price-asc"), None, None).sort_by, "price$asc");
+    assert_eq!(page(Some("price-desc"), None, None).sort_by, "price$desc");
+    assert_eq!(
+        page(Some("views$desc"), None, None).sort_by,
+        "createdAt$desc"
+    );
+    assert_eq!(page(None, Some("videos"), None).content_types, ["video"]);
+    assert_eq!(page(None, Some("musics"), None).content_types, ["audio"]);
+    assert_eq!(
+        page(None, Some("documents"), None).content_types,
+        ["document", "text", "comic"]
+    );
+    assert_eq!(page(None, Some("images"), None).content_types, ["image"]);
+    assert_eq!(page(None, Some("other"), None).content_types, ["3d-model"]);
+    assert!(page(None, Some("all"), None).content_types.is_empty());
+    assert!(page(None, Some("$where"), None).content_types.is_empty());
+    assert_eq!(page(None, None, Some(72)).offset, 72);
+    assert_eq!(
+        page(None, None, Some(u32::MAX)).offset,
+        MARKET_CATALOG_MAX_OFFSET
+    );
+}
+
+/// `contentType` is sent for one kind and left out for every kind: the
+/// index reads an empty list as "all", but an absent field is the shape its
+/// validator has always accepted.
+#[test]
+fn catalog_query_names_content_types_only_for_one_kind() {
+    assert!(market_catalog_query_input(&[]).get("contentType").is_none());
+    assert_eq!(
+        market_catalog_query_input(&["video"])["contentType"],
+        json!(["video"])
+    );
+}
+
+/// The next page starts after every row the index sent, kept or dropped,
+/// and there is none after a short page or one that reaches the total.
+#[test]
+fn catalog_next_offset_follows_every_row_the_index_sent() {
+    let full = MARKET_CATALOG_PAGE_LIMIT as usize;
+    assert_eq!(
+        market_catalog_next_offset(0, full, Some(100)),
+        Some(MARKET_CATALOG_PAGE_LIMIT)
+    );
+    assert_eq!(
+        market_catalog_next_offset(0, full, None),
+        Some(MARKET_CATALOG_PAGE_LIMIT)
+    );
+    assert_eq!(market_catalog_next_offset(0, full - 1, Some(100)), None);
+    assert_eq!(
+        market_catalog_next_offset(0, full, Some(u64::from(MARKET_CATALOG_PAGE_LIMIT))),
+        None
+    );
+    assert_eq!(
+        market_catalog_next_offset(MARKET_CATALOG_MAX_OFFSET, full, None),
+        None
+    );
+}
+
+/// What the page chose is what the index is asked: the sort, the kind, the
+/// offset and one page of rows -- and the answer's total comes back.
+#[tokio::test]
+async fn catalog_page_request_carries_the_sort_kind_and_offset() {
+    static REPLY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let reply = REPLY.get_or_init(|| {
+        let body = r#"{"data":{"result":{"total":120,"data":[]}}}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let (endpoint, seen) = spawn_recording_server(reply).await;
+    let dir = super::market_directory::approved_market_directory();
+    let page = MarketCatalogPage::from_query(&MarketCatalogPageQuery {
+        sort: Some("price-asc".into()),
+        kind: Some("videos".into()),
+        offset: Some(36),
+    });
+    let answer = fetch_market_catalog_at(
+        dir.path(),
+        &base_source(),
+        &endpoint,
+        test_timeouts(),
+        None,
+        page,
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer.total, Some(120));
+    assert!(answer.items.is_empty());
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    let (_, body) = requests[0].split_once("\r\n\r\n").unwrap();
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        body["variables"]["filters"],
+        json!({ "limit": MARKET_CATALOG_PAGE_LIMIT, "offset": 36, "sortBy": "price$asc" })
+    );
+    assert_eq!(body["variables"]["query"]["contentType"], json!(["video"]));
 }
