@@ -578,7 +578,7 @@ pub(in crate::api::gateway) async fn resolve_runtime_market_item_access(
     buyer_account: &RuntimeCustodyCreatorAccount,
     request_id: &str,
 ) -> anyhow::Result<Option<ResolvedProtectedContentPurchaseAccess>> {
-    let response = market_chain_provider_data(
+    let response = wallet_chain_provider_data(
         state,
         serde_json::json!({
             "op": "resolve_protected_content_item_access",
@@ -659,7 +659,7 @@ async fn runtime_custody_access_on_chain(
     if let Some(block) = block {
         request["block"] = serde_json::Value::String(block.to_string());
     }
-    let response = market_chain_provider_data(state, request).await;
+    let response = wallet_chain_provider_data(state, request).await;
     let response = match response {
         Ok(response) => response,
         Err((status, message)) => {

@@ -300,7 +300,6 @@ struct ChainProvider {
     rpc_health: Mutex<RpcHealthState>,
     /// Positive, corroborated `Finalized` rights observations only (`Head` reads bypass the cache).
     rights_cache: Mutex<RightsCache>,
-    market_deadline: Option<RpcReadDeadline>,
     /// The bounds of a corroborated rights read. Fields, like the clock, so
     /// tests can shorten them.
     rights_read_budget: Duration,
@@ -340,7 +339,6 @@ impl ChainProvider {
             retry_jitter: deterministic_rpc_retry_jitter,
             rpc_health: Mutex::new(RpcHealthState::default()),
             rights_cache: Mutex::new(RightsCache::default()),
-            market_deadline: None,
             rights_read_budget: RIGHTS_READ_BUDGET,
             rights_read_request_timeout: RIGHTS_READ_REQUEST_TIMEOUT,
             protected_content_max_finalized_block_age_secs:
@@ -410,14 +408,6 @@ impl ChainProvider {
                 cached_at: now,
             },
         ));
-    }
-
-    // Stdio serves one frame at a time. All scoped source threads join before return.
-    fn handle_frame(&mut self, request: Request, deadline: Option<RpcReadDeadline>) -> Response {
-        self.market_deadline = deadline;
-        let response = self.handle(request);
-        self.market_deadline = None;
-        response
     }
 
     fn handle(&mut self, req: Request) -> Response {
@@ -6140,7 +6130,7 @@ fn main() {
             continue;
         }
 
-        let (request, deadline) = match decode_request_frame(&line) {
+        let request = match decode_request_frame(&line) {
             Ok(request) => request,
             Err(response) => {
                 writeln!(stdout, "{}", serde_json::to_string(&response).unwrap()).unwrap();
@@ -6149,7 +6139,7 @@ fn main() {
             }
         };
         let is_shutdown = matches!(request, Request::Shutdown);
-        let response = provider.handle_frame(request, deadline);
+        let response = provider.handle(request);
         writeln!(stdout, "{}", serde_json::to_string(&response).unwrap()).unwrap();
         stdout.flush().unwrap();
         if is_shutdown {

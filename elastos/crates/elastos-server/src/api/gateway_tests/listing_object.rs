@@ -888,44 +888,6 @@ pub(super) fn token_uri_start(uri: &str) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
-async fn listing_passes_only_the_remaining_budget_to_chain_reads() {
-    use elastos_runtime::provider::dispatch::DispatchFence;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    let env = ListingEnv::new(
-        chain_with_item(LISTING_FOLDER, LISTING_KID),
-        content_with(
-            LISTING_FOLDER,
-            "metadata.json",
-            &elastos_v1_metadata(LISTING_KID),
-        ),
-    )
-    .await;
-    let parent = DispatchFence::new(|| Ok(()))
-        .with_deadline(tokio::time::Instant::now() + Duration::from_secs(10));
-    tokio::time::advance(Duration::from_secs(8)).await;
-    let before = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    let (status, object) = parent.scope(env.post(item_start())).await;
-    assert_eq!(status, StatusCode::OK, "{object}");
-    let after = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    let requests = &env.chain.lock().unwrap().requests;
-    for op in [
-        "resolve_protected_content_item",
-        "resolve_protected_content_kid_binding",
-        "resolve_protected_content_item_offers",
-    ] {
-        let request = requests.iter().find(|request| request["op"] == op).unwrap();
-        let end = u128::from(request["market_deadline_unix_ms"].as_u64().unwrap());
-        assert!((before + 2_000..=after + 2_000).contains(&end), "{request}");
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn concurrent_mint_descriptions_share_only_the_in_flight_read() {
     use std::time::Duration;
     let mut chain = chain_with_item(LISTING_FOLDER, LISTING_KID);

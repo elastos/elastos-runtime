@@ -377,24 +377,6 @@ pub(in crate::api::gateway) fn wallet_chain_provider_failure_http(
     }
 }
 
-/// Carry the absolute expiry across the serialized bridge. Starting a fresh
-/// relative timeout after queueing would let expired cards occupy the pipe.
-pub(in crate::api::gateway) async fn market_chain_provider_data(
-    state: &GatewayState,
-    mut request: serde_json::Value,
-) -> Result<serde_json::Value, (StatusCode, String)> {
-    if let Some(deadline) = elastos_runtime::provider::dispatch::DispatchFence::current()
-        .and_then(|fence| fence.deadline())
-    {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        request["market_deadline_unix_ms"] = serde_json::json!((now + remaining).as_millis());
-    }
-    wallet_chain_provider_data(state, request).await
-}
-
 pub(in crate::api::gateway) async fn wallet_chain_provider_data(
     state: &GatewayState,
     request: serde_json::Value,

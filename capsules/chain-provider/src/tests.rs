@@ -6550,54 +6550,6 @@ fn resolve_protected_content_item_offers_rejects_conflicting_sources() {
     );
 }
 
-#[test]
-fn market_deadline_stops_stalled_sources_and_releases_the_next_frame() {
-    use std::sync::atomic::Ordering;
-    let (a, first) = spawn_scripted_rpc_server(vec![ScriptedReply::Stall]);
-    let (b, second) = spawn_scripted_rpc_server(vec![ScriptedReply::Stall]);
-    let mut provider = provider_with_rights_rpc_policies_and_purchase(
-        spawn_rpc_server("eth_getBalance", json!("0x7")),
-        "0x12345678",
-        json!([]),
-        protected_content_market_source(vec![a, b]),
-    );
-    let mut frame = json!({
-        "op":"resolve_protected_content_item", "network":"esc-local",
-        "ledger": CONFIGURED_TEST_LEDGER, "token_id":"0x3", "market_deadline_unix_ms": 1
-    });
-    assert_eq!(
-        frame_error_code(decode_request_frame(&frame.to_string())),
-        "upstream_unreachable"
-    );
-    let started = Instant::now();
-    frame["market_deadline_unix_ms"] = json!(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
-            + 400
-    );
-    let (request, deadline) = decode_request_frame(&frame.to_string()).unwrap();
-    assert_eq!(
-        error_code(provider.handle_frame(request, deadline)),
-        "insufficient_protected_content_item_observations"
-    );
-    assert_eq!(first.load(Ordering::SeqCst), 1);
-    assert_eq!(second.load(Ordering::SeqCst), 1);
-    let (next, deadline) = decode_request_frame(
-        &json!({
-            "op":"balance", "network":"esc-local", "address":CONFIGURED_TEST_LEDGER
-        })
-        .to_string(),
-    )
-    .unwrap();
-    assert_eq!(
-        ok_data(provider.handle_frame(next, deadline))["balance_hex"],
-        "0x7"
-    );
-    assert!(started.elapsed() < Duration::from_secs(3));
-}
-
 /// R32 / SM-I5: sources may legitimately disagree on the finalized head by
 /// a block or more; the item read pins every source to the lowest finalized
 /// block (the same algorithm the rights read uses -- see
@@ -8845,7 +8797,7 @@ fn runtime_invocation_envelope_json(op: &str) -> Value {
     })
 }
 
-fn frame_error_code(result: Result<(Request, Option<RpcReadDeadline>), Response>) -> String {
+fn frame_error_code(result: Result<Request, Response>) -> String {
     match result {
         Ok(request) => panic!("frame unexpectedly decoded: {request:?}"),
         Err(response) => error_code(response),
@@ -8865,7 +8817,7 @@ fn request_frame_accepts_and_strips_the_runtime_invocation_envelope() {
     });
     frame["_runtime_invocation"] =
         runtime_invocation_envelope_json("resolve_protected_content_policy");
-    let (request, _) = decode_request_frame(&frame.to_string()).unwrap();
+    let request = decode_request_frame(&frame.to_string()).unwrap();
     assert!(matches!(
         request,
         Request::ResolveProtectedContentPolicy {
@@ -8877,7 +8829,7 @@ fn request_frame_accepts_and_strips_the_runtime_invocation_envelope() {
     // Frames without an envelope (tests, tooling) keep decoding as before.
     assert!(matches!(
         decode_request_frame(r#"{"op":"networks"}"#).unwrap(),
-        (Request::Networks, None)
+        Request::Networks
     ));
 }
 

@@ -211,7 +211,7 @@ async fn market_pay_token_balance_until(
     let fence = DispatchFence::current()
         .unwrap_or_else(|| DispatchFence::new(|| Ok(())))
         .with_deadline(deadline);
-    let read = fence.scope(market_chain_provider_data(state, request));
+    let read = fence.scope(wallet_chain_provider_data(state, request));
     let data = tokio::time::timeout_at(deadline, read)
         .await
         .map_err(|_| {
