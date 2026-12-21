@@ -648,7 +648,7 @@ if [ -n "$destination" ]; then cp "$FIXTURES/responses/$response" "$destination"
         # SHELL picks the login profile for the PATH line; env entries are "NAME=value".
         exports = " ".join(shlex.quote(entry) for entry in ("SHELL=/bin/bash", *env))
         result = (shell_on_terminal if terminal else shell)('umask "$6"\n' + '''
-export HOME="$1/home" XDG_DATA_HOME="$1/home/xdg-data" TMPDIR="$1/tmp" FIXTURES="$1" PATH="$1/mocks:$PATH"
+export HOME="$1/home" XDG_DATA_HOME="$1/home/xdg-data" XDG_CONFIG_HOME="$1/home/.config" TMPDIR="$1/tmp" FIXTURES="$1" PATH="$1/mocks:$PATH"
 # Apple Python otherwise adds bytecode caches to HOME during file-preservation checks.
 export PYTHONDONTWRITEBYTECODE=1
 export ELASTOS_PUBLISHER_GATEWAY="" ELASTOS_HEAD_CID=""
@@ -2882,7 +2882,7 @@ class NativeProcessTests(unittest.TestCase):
         (self.data / "components.json").write_bytes(b"{}\n")
         (self.data / "identity").mkdir(exist_ok=True)
         (self.data / "identity/device.key").write_bytes(b"device identity\n")
-        return shell('HOME="$1"\nXDG_DATA_HOME="$1/xdg-data"\nuninstall_installation "$1/.local/bin" "$2"\n',
+        return shell('HOME="$1"\nXDG_DATA_HOME="$1/xdg-data"\nXDG_CONFIG_HOME="$1/.config"\nuninstall_installation "$1/.local/bin" "$2"\n',
                      self.home, remove_data)
 
     def test_uninstall_with_install_lock_keeps_runtime_alive(self):
@@ -2910,6 +2910,7 @@ class NativeProcessTests(unittest.TestCase):
         result = shell(
             'HOME="$1"\n'
             'XDG_DATA_HOME="$1/xdg-data"\n'
+            'XDG_CONFIG_HOME="$1/.config"\n'
             'real_stop="$(declare -f installer_runtime_control)"\n'
             'eval "${real_stop/installer_runtime_control ()/real_installer_runtime_control ()}"\n'
             'export -f real_installer_runtime_control\n'
