@@ -39,6 +39,7 @@ mod mint_revert;
 mod rate_limit;
 mod rights_read;
 mod rights_v2;
+mod subscription;
 mod support;
 
 use support::*;
