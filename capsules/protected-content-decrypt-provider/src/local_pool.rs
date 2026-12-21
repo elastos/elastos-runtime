@@ -316,16 +316,18 @@ mod tests {
         .unwrap()
     }
 
+    type ObjectComponentsTuple = (
+        ChunkedPayloadObjectIdentityV1,
+        Vec<u8>,
+        Vec<Vec<u8>>,
+        Vec<Vec<u8>>,
+    );
+
     struct LocalDirectItem {
         envelope: CustodyEnvelopeV1,
         policy: RightsPolicyBodyV1,
         dash: Option<DashComponents>,
-        object: Option<(
-            ChunkedPayloadObjectIdentityV1,
-            Vec<u8>,
-            Vec<Vec<u8>>,
-            Vec<Vec<u8>>,
-        )>,
+        object: Option<ObjectComponentsTuple>,
     }
 
     impl LocalDirectItem {
