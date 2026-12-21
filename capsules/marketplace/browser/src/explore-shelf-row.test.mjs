@@ -116,3 +116,56 @@ test("My listings always leaves a way to add: the Add tile in the row, or See al
   assert.equal((more.match(/<article>/g) || []).length, 3);
   assert.match(more, /data-action="explore-more"/);
 });
+
+test("the All landing titles each kind with the market's count and asks covers for every card shown", () => {
+  const names = ["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "catalogShelf",
+    "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings", "marketKindShelves",
+    "exploreGroupFor", "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey"];
+  const page = new Function(`
+    const uint256Decimal = () => "0";
+    const EXPLORE_GROUPS = [
+      { id: "videos", title: "Videos", shape: "wide", limit: 3, matches: (mime) => mime.startsWith("video/") },
+      { id: "documents", title: "Documents", shape: "page", limit: 5, matches: (mime) => mime === "application/pdf" },
+    ];
+    const EXPLORE_ROW_LIMIT = 3;
+    const SHELF_CARD_WIDTH = ${pageConstant("SHELF_CARD_WIDTH")}, SHELF_GAP = ${pageConstant("SHELF_GAP")};
+    let shelfFitDrawn = "";
+    const asked = [];
+    const els = { storeSections: { innerHTML: "", clientWidth: 2600 } };
+    const row = (kind, index) => ({ catalogOnly: true, catalogId: kind + index, mintId: "", ledger: "0x1",
+      tokenId: kind + index, chainNamespace: "eip155:8453", shelfKind: kind,
+      mimeType: kind === "videos" ? "video/mp4" : "application/pdf", displayName: kind + " " + index, metadataCid: "cid" });
+    const state = {
+      mediaTab: "explore", catalogNeedsApproval: false, catalogReady: true, catalogLoading: false,
+      catalog: [...Array.from({ length: 12 }, (_, i) => row("videos", i)), ...Array.from({ length: 12 }, (_, i) => row("documents", i))],
+      catalogShelves: new Map([["videos", { total: 71 }], ["documents", { total: 20 }]]),
+      catalogTotal: 91, catalogNextOffset: null, catalogQuery: "",
+      mediaListings: [{ mintId: "own", ledger: "", mimeType: "application/pdf", displayName: "own pdf", accessState: "creator", metadataCid: "cid" }],
+      search: "", exploreFilter: "all", exploreGroup: "", exploreSort: "newest", mediaTruncated: false, mediaRejected: 0,
+    };
+    const listingMetadata = new Map(), itemKey = (listing) => listing.mintId || listing.catalogId;
+    const marketNotice = () => "", renderExploreChips = () => {}, bindAppActions = () => {};
+    const requestListingMetadata = (listings) => asked.push(...listings.map(itemKey));
+    const emptyState = (title) => title, skeletonCards = () => "";
+    const escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
+    const icons = { media: "" }, spriteIcon = () => "", formatBadge = () => "";
+    const ownedLabel = () => "", sellerByline = () => "";
+    const cardIdentityKey = (item) => item.chainNamespace + item.ledger + item.tokenId;
+    ${names.map(pageFunction).join("\n")}
+    function renderMediaCard(listing) { return "<article>" + listing.displayName + "</article>"; }
+    state.catalogQuery = catalogItemsUrl(0);
+    renderExploreSections();
+    return { html: els.storeSections.innerHTML, asked };
+  `)();
+  assert.match(page.html, /Videos <span class="n">71<\/span>/);
+  assert.match(page.html, /Documents <span class="n">21<\/span>/, "the market's 20 documents and this Home's own one");
+  // 2600 px holds 8 videos (300 px) and 12 documents (196 px).
+  assert.equal((page.html.match(/<article>videos /g) || []).length, 8);
+  assert.equal((page.html.match(/<article>(documents |own pdf)/g) || []).length, 12);
+  assert.equal(page.asked.length, 20, "every card shown has its cover asked for");
+  assert.ok(page.asked.includes("documents10"), "a card past the first twenty still gets its cover");
+});
+
+test("sections keep a clear gap between a shelf and the next title", () => {
+  assert.match(STUDIO_CSS, /\.media-studio \.section:not\(:first-child\) \{ margin-top: 40px; \}/);
+});

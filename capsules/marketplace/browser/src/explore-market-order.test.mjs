@@ -42,10 +42,11 @@ function row(tokenId, displayName) {
 }
 
 function explorePage(state) {
-  const names = ["catalogItemsUrl", "catalogShelf", "exploreSourceItems", "readCatalogOnce"];
-  return new Function("state", "cardIdentityKey", "catalogItemFromAnswer", "fetchWithTimeout", "homeToken", "newActionId",
+  const names = ["catalogItemsUrl", "catalogShelf", "exploreSourceItems", "fetchCatalogPage", "catalogCount", "readCatalogOnce"];
+  const kinds = [{ id: "videos" }, { id: "musics" }, { id: "documents" }, { id: "images" }, { id: "other" }];
+  return new Function("state", "cardIdentityKey", "catalogItemFromAnswer", "fetchWithTimeout", "homeToken", "newActionId", "EXPLORE_GROUPS",
     `${names.map(pageFunction).join("\n")}\nreturn { ${names.join(", ")} };`,
-  )(state, cardIdentityKey, catalogItemFromAnswer, state.fetch, "tok", () => "action");
+  )(state, cardIdentityKey, catalogItemFromAnswer, state.fetch, "tok", () => "action", kinds);
 }
 
 test("the market is asked for the order and kind a person chose, from the page asked for", () => {
@@ -83,7 +84,7 @@ test("a further page is added below, once per item, and a failed one leaves the 
   let reply = { ok: true, json: async () => ({ items: [], total: 0, nextOffset: null }) };
   const asked = [];
   const state = {
-    exploreSort: "newest", exploreGroup: "", catalog: [], catalogNextOffset: null,
+    exploreSort: "newest", exploreGroup: "videos", catalog: [], catalogNextOffset: null,
     fetch: async (url) => { asked.push(url); return reply; },
   };
   const page = explorePage(state);
@@ -95,11 +96,11 @@ test("a further page is added below, once per item, and a failed one leaves the 
   assert.deepEqual(state.catalog.map((item) => item.tokenId), ["0x3", "0x2"]);
   assert.equal(state.catalogTotal, 3);
   assert.equal(state.catalogNextOffset, 36);
-  assert.equal(state.catalogQuery, "/api/apps/marketplace/items?sort=newest&kind=all&offset=0");
+  assert.equal(state.catalogQuery, "/api/apps/marketplace/items?sort=newest&kind=videos&offset=0");
 
   reply = { ok: true, json: async () => ({ items: [wire("0x2"), wire("0x1")], total: 3, nextOffset: null }) };
   assert.equal(await page.readCatalogOnce(current, { append: true }), true);
-  assert.equal(asked.at(-1), "/api/apps/marketplace/items?sort=newest&kind=all&offset=36");
+  assert.equal(asked.at(-1), "/api/apps/marketplace/items?sort=newest&kind=videos&offset=36");
   assert.deepEqual(state.catalog.map((item) => item.tokenId), ["0x3", "0x2", "0x1"]);
   assert.equal(state.catalogNextOffset, null);
 
@@ -107,4 +108,46 @@ test("a further page is added below, once per item, and a failed one leaves the 
   state.catalogNextOffset = 72;
   assert.equal(await page.readCatalogOnce(current, { append: true }), false);
   assert.equal(state.catalog.length, 3, "a page that could not be added leaves the pages shown");
+});
+
+test("the All landing reads each kind's own first page, and counts each kind the market holds", async () => {
+  const asked = [];
+  const wire = (tokenId) => ({ ledger: LEDGER, tokenId, displayName: tokenId, cardAction: "buy",
+    item: { chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: tokenId } });
+  const pages = {
+    videos: { items: [wire("0x1"), wire("0x2")], total: 71 },
+    musics: { items: [], total: 0 },
+    documents: { items: [wire("0x3"), wire("0x1")], total: 20 },
+    images: { items: [], total: 0 },
+    other: { items: [], total: 0 },
+  };
+  const state = {
+    exploreSort: "newest", exploreGroup: "", catalog: [], catalogNextOffset: 36,
+    fetch: async (url) => {
+      asked.push(url);
+      const kind = new URL(url, "http://home").searchParams.get("kind");
+      return { ok: true, json: async () => pages[kind] };
+    },
+  };
+  const page = explorePage(state);
+  assert.equal(await page.readCatalogOnce(() => true), true);
+  assert.deepEqual(asked.map((url) => new URL(url, "http://home").searchParams.get("kind")),
+    ["videos", "musics", "documents", "images", "other"]);
+  assert.deepEqual(state.catalog.map((row) => `${row.shelfKind}:${row.tokenId}`),
+    ["videos:0x1", "videos:0x2", "documents:0x3"], "an item filed under two kinds is shown once");
+  assert.equal(state.catalogShelves.get("videos").total, 71);
+  assert.equal(state.catalogShelves.get("documents").total, 20);
+  assert.equal(state.catalogTotal, 91);
+  assert.equal(state.catalogNextOffset, null, "each kind pages in its own view");
+  assert.equal(state.catalogQuery, "/api/apps/marketplace/items?sort=newest&kind=all&offset=0");
+
+  pages.images = null;
+  state.fetch = async (url) => {
+    const kind = new URL(url, "http://home").searchParams.get("kind");
+    return pages[kind] ? { ok: true, json: async () => pages[kind] } : { ok: false, json: async () => ({}) };
+  };
+  const reread = explorePage(state);
+  assert.equal(await reread.readCatalogOnce(() => true), false, "a landing missing a kind is not passed off as the market");
+  assert.equal(state.catalogReady, false);
+  assert.equal(state.catalogShelves, null);
 });

@@ -4671,8 +4671,10 @@ async function run() {
     // Explore is the market. A fresh page waits for it rather than passing
     // this Home's own items off as the market, and a first read that fails
     // is asked once more on its own, without the person pressing refresh.
+    // The All landing reads each of the five kinds at once, so one read of
+    // the market is five requests, and it fails when any of them does.
     const marketReads = (token) => requestLog.filter((entry) =>
-      entry.token === token && entry.path === "/api/apps/marketplace/items").length;
+      entry.token === token && entry.path === "/api/apps/marketplace/items").length / 5;
     await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketRetryToken)}`);
     const retryFrame = await waitForMarketplaceFrame(page);
     await retryFrame.locator('.store-row[data-app="people"]').first().waitFor();

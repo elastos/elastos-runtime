@@ -131,6 +131,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // How many items the market holds for the order and kind shown, and where
     // its next page starts (null: none). The market counts; this page does not.
     catalogTotal: null,
+    // The All landing reads each kind on its own (catalogShelves: kind ->
+    // { total }), so each shelf is that kind's newest, not a slice of one
+    // mixed page. Null when the rows answer one kind or one mixed page.
+    catalogShelves: null,
     catalogNextOffset: null,
     catalogLoadingMore: false,
     // The read the rows in `catalog` answer. Rows of another order or kind
@@ -797,10 +801,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // What Explore asks the market for: the order and the kind a person chose,
   // from `offset`. The market sorts and filters across everything it holds;
   // this page never re-sorts the rows of one page as if they were all.
-  function catalogItemsUrl(offset = 0) {
+  function catalogItemsUrl(offset = 0, kind = state.exploreGroup || "all") {
     const params = new URLSearchParams({
       sort: state.exploreSort,
-      kind: state.exploreGroup || "all",
+      kind,
       offset: String(offset || 0),
     });
     return `/api/apps/marketplace/items?${params}`;
@@ -850,20 +854,37 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // One read of the market. True when the market answered -- with items, or
   // with a request for approval -- and false when it could not be reached.
   // A read that is no longer the latest leaves the state alone.
-  async function readCatalogOnce(current, { append = false } = {}) {
-    const asked = catalogItemsUrl(0);
-    let answer = null;
+  // One page of the market, or null when it could not be read.
+  async function fetchCatalogPage(url) {
     try {
-      const response = await fetchWithTimeout(catalogItemsUrl(append ? state.catalogNextOffset : 0), {
+      const response = await fetchWithTimeout(url, {
         headers: { accept: "application/json", "x-elastos-home-token": homeToken, "x-elastos-action-id": newActionId() },
       });
       const payload = await response.json().catch(() => ({}));
       if (response.ok && !(payload.unavailable === true && payload.needsApproval !== true)) {
-        answer = payload;
+        return payload;
       }
     } catch {
-      answer = null;
+      // Unreachable is told apart from empty by the caller.
     }
+    return null;
+  }
+
+  function catalogCount(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+
+  async function readCatalogOnce(current, { append = false } = {}) {
+    const asked = catalogItemsUrl(0);
+    // The All landing asks for every kind's first page at once; a kind, or a
+    // next page, is one read.
+    const kinds = !append && !state.exploreGroup ? EXPLORE_GROUPS.map((group) => group.id) : null;
+    const answers = kinds
+      ? await Promise.all(kinds.map((kind) => fetchCatalogPage(catalogItemsUrl(0, kind))))
+      : [await fetchCatalogPage(catalogItemsUrl(append ? state.catalogNextOffset : 0))];
+    // A landing missing a kind would pass a partial market off as the whole:
+    // it is read whole, or reported unreachable and retried like any read.
+    const answer = answers.every(Boolean) ? answers[0] : null;
     if (!current()) {
       return answer !== null;
     }
@@ -876,6 +897,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // are not the market: Explore says the market could not be read.
       state.catalog = [];
       state.catalogTotal = null;
+      state.catalogShelves = null;
       state.catalogNextOffset = null;
       state.catalogQuery = "";
       state.catalogReady = false;
@@ -884,14 +906,40 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     // Each row is final as it arrives: its Buy or Open comes from the index's
     // own answer, and nothing here asks the chain.
-    const rows = (Array.isArray(answer.items) ? answer.items : [])
+    const rowsOf = (page) => (Array.isArray(page.items) ? page.items : [])
       .map(catalogItemFromAnswer)
       .filter(Boolean);
+    if (kinds) {
+      // Each row keeps the kind the market filed it under; an item filed
+      // under two is shown once, under the first.
+      const seen = new Set();
+      state.catalog = [];
+      state.catalogShelves = new Map();
+      kinds.forEach((kind, index) => {
+        for (const row of rowsOf(answers[index])) {
+          const key = cardIdentityKey(row);
+          if (!seen.has(key)) {
+            seen.add(key);
+            state.catalog.push({ ...row, shelfKind: kind });
+          }
+        }
+        state.catalogShelves.set(kind, { total: catalogCount(answers[index].total) });
+      });
+      const totals = [...state.catalogShelves.values()].map((shelf) => shelf.total);
+      state.catalogTotal = totals.every((total) => total !== null) ? totals.reduce((sum, total) => sum + total, 0) : null;
+      state.catalogNextOffset = null;
+      state.catalogQuery = asked;
+      state.catalogNeedsApproval = answers.some((page) => page.needsApproval === true);
+      state.catalogReady = true;
+      return true;
+    }
+    state.catalogShelves = null;
+    const rows = rowsOf(answer);
     // A later page may repeat a row the market moved while a person read the
     // first: it is shown once, where it first appeared.
     const shown = new Set(append ? state.catalog.map(cardIdentityKey) : []);
     state.catalog = (append ? state.catalog : []).concat(rows.filter((row) => !shown.has(cardIdentityKey(row))));
-    state.catalogTotal = Number.isSafeInteger(answer.total) && answer.total >= 0 ? answer.total : null;
+    state.catalogTotal = catalogCount(answer.total);
     state.catalogNextOffset = Number.isSafeInteger(answer.nextOffset) && answer.nextOffset > 0 ? answer.nextOffset : null;
     state.catalogQuery = asked;
     state.catalogNeedsApproval = answer.needsApproval === true;
@@ -1799,8 +1847,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ...kind,
         listings: marketShelf.filter((listing) => !listing.ownShelf || exploreGroupId(listing) === kind.id),
       }].filter((group) => group.listings.length)
-      : groupExploreListings(marketShelf)
-        .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
+      : market && state.catalogShelves
+        ? marketKindShelves(marketShelf)
+        : groupExploreListings(marketShelf)
+          .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
     if (!groups.length && !filteredLocalShelf.length) {
       els.storeSections.innerHTML = notice + marketNotice() + emptyState(
         "Nothing of that kind",
@@ -1836,14 +1886,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // placeholder -- and the rest behind See all. My listings keeps its Add
     // tile in the row while the row has room for it, and See all -- whose
     // full view always has it -- once it has not.
+    // Covers are asked for exactly the cards on screen, however many a row
+    // holds.
+    const shownCards = [...filteredLocalShelf];
     els.storeSections.innerHTML = notice + marketNotice() + localSection + groups.map((group) => {
       const fits = shelfCapacity(group.shape) || group.limit;
       const addTile = state.mediaTab === "mine" && group.listings.length < fits;
+      const count = group.count ?? group.listings.length;
+      shownCards.push(...group.listings.slice(0, fits));
       return `
       <section class="section">
         <div class="section-head">
-          <h2>${escapeHtml(group.title)} <span class="n">${group.listings.length}</span></h2>
-          ${group.listings.length > fits || (market && state.catalogNextOffset !== null)
+          <h2>${escapeHtml(group.title)} <span class="n">${count}</span></h2>
+          ${count > fits || (market && state.catalogNextOffset !== null)
             || (state.mediaTab === "mine" && !addTile)
             ? `<button type="button" class="store-see-all" data-action="explore-more" data-group="${escapeAttr(group.id)}">See all</button>`
             : ""}
@@ -1857,7 +1912,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }).join("");
     shelfFitDrawn = shelfCapacityKey();
     bindAppActions(els.storeSections);
-    requestListingMetadata(sorted.slice(0, 4 * EXPLORE_GROUPS.length));
+    requestListingMetadata(shownCards);
   }
 
   // The foot of a kind the market holds more of: one button for its next
@@ -2006,6 +2061,29 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (drawn && shelfFitDrawn !== shelfCapacityKey()) {
       renderSections();
     }
+  }
+
+  // The All landing on the market's shelf: one shelf per kind, from that
+  // kind's own read, titled with how many the market holds of it. This
+  // Home's own items the market did not send join their own kind.
+  function marketKindShelves(listings) {
+    return EXPLORE_GROUPS
+      .map((group) => {
+        const held = listings.filter((listing) =>
+          (listing.ownShelf ? exploreGroupId(listing) : listing.shelfKind) === group.id);
+        const total = state.catalogShelves.get(group.id)?.total ?? null;
+        const own = held.filter((listing) => listing.ownShelf).length;
+        return {
+          id: group.id,
+          title: group.title,
+          shape: group.shape,
+          limit: group.limit || EXPLORE_ROW_LIMIT,
+          listings: held,
+          // A search narrows what is shown, so it counts what it shows.
+          count: total !== null && !state.search ? total + own : held.length,
+        };
+      })
+      .filter((group) => group.listings.length > 0);
   }
 
   function groupExploreListings(listings) {
@@ -2518,7 +2596,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return row;
       }
       shownFromListing.add(listing);
-      return { ...listing, cardAction: row.cardAction };
+      return { ...listing, cardAction: row.cardAction, shelfKind: row.shelfKind };
     });
     // What this Home holds that the market's page does not -- an item added
     // by link, one this Home listed, or one the index has not reached --
