@@ -226,7 +226,7 @@ assert(
   // through the mint-keyed `buy` op, and it never learns this Home's account
   // (D14) -- Explore's own Buy sends the chain's own key only.
   js.includes('from "./src/market-listing.js";')
-    && js.includes("function openOfferSheet(listing, { properties = false, returnFocus = null } = {}) {")
+    && js.includes("function openOfferSheet(listing, { returnFocus = null } = {}) {")
     && js.includes("function renderOfferSheetContent(listing, options = {}) {")
     && js.includes("async function buyOffer(listing, offer) {")
     && js.includes('postObjectProvider("buy_offer", body, actionId)')
@@ -458,7 +458,7 @@ assert(
     && js.includes("const readyAt = pendingFinalityFromAnswer(data);")
     && js.includes("throw Object.assign(new Error(finalityCopy(readyAt, Date.now())), { code, readyAt });")
     && js.includes("function notePendingFinality(error) {\n    if (!error || error.code !== PENDING_FINALITY_CODE) {")
-    && (js.match(/if \(!notePendingFinality\(error\)\) \{/g) || []).length >= 3
+    && (js.match(/if \(!notePendingFinality\(error\)\) \{/g) || []).length >= 2
     && marketFinalityJs.includes('export const PENDING_FINALITY_CODE = "pending_finality";')
     && !/createFinalityWatch|finalityWatch|data-finality-key/.test(js + cardJs)
     && !/setInterval/.test(js)

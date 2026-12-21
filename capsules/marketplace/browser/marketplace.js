@@ -209,9 +209,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // The listing the offer sheet is currently showing, so a click on one of
   // its rows knows which offer it is buying.
   let currentOfferListing = null;
-  // True while the sheet shows an item's properties (Details) rather than
-  // its offers. Kept for the life of one opening, so a repaint keeps it.
-  let currentOfferSheetProperties = false;
   let homeChromeReady = false;
   let lastHomeMenuManifestSignature = "";
 
@@ -2974,7 +2971,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return JSON.stringify([marketItemKey(listing.item), listing.item.kid, listing.asset.uri, purchaseSubject(listing)]);
   }
 
-  function openOfferSheet(listing, { properties = false, returnFocus = null } = {}) {
+  function openOfferSheet(listing, { returnFocus = null } = {}) {
     // A named purchase can outlive every live offer. Keep Continue for
     // this buyer and asset. A hold with no seller ends on a fresh read.
     const key = offerPurchaseKey(listing);
@@ -2994,7 +2991,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     detailPreviousFocus = returnFocus || document.activeElement;
     currentOfferListing = listing;
-    currentOfferSheetProperties = properties;
     renderOfferSheetContent(listing, {});
     els.detailModal.classList.add("active");
     // The sheet opens on its own Close, never on a Buy: the first key a
@@ -3075,9 +3071,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const changedFor = options.termsChangedFor || "";
     const changedOffer = changedFor ? listing.offers.find((entry) => entry.seller === changedFor) : null;
     // An item this Home bought shows what it is, not who else sells it:
-    // offers are for a person who does not own it yet. Details asks for the
-    // same view on any card.
-    const properties = currentOfferSheetProperties || listing.accessState === "purchased";
+    // offers are for a person who does not own it yet.
+    const properties = listing.accessState === "purchased";
     // The properties say where the item opens, so the header does not.
     const readabilityCopy = properties ? "" : offerSheetReadabilityCopy(listing.asset.readability);
     const ownership = offerSheetOwnershipCopy(listing.accessState);
@@ -3698,49 +3693,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  // An item's details: its own `ListingObject`, read by the chain's own
-  // key, shown as properties in the item sheet. What the read learns also
-  // updates the card behind the sheet.
-  async function showCatalogDetails(ledger, tokenId) {
-    const key = catalogLedgerKey({ ledger, tokenId });
-    if (catalogListingLoading.has(key)) {
-      return;
-    }
-    catalogListingLoading.add(key);
-    try {
-      const result = await readMarketListing({ item: { ledger, token_id: tokenId } }, newActionId());
-      if (result.legacy) {
-        showToast("That item could not be loaded.", true);
-        return;
-      }
-      noteListingOnCard(result.listing);
-      // The card now shows what the read learned. The repaint replaces the
-      // pressed control, so Close returns focus to its successor.
-      renderSections();
-      // The person moved on while the listing was read -- another sheet or
-      // detail is open now. This late answer must not replace it.
-      if (els.detailModal.classList.contains("active")) {
-        return;
-      }
-      // Details lives in the card's More actions menu, which the repaint
-      // closed: focus returns to that menu's button.
-      const successor = cardMenuTrigger("", key);
-      openOfferSheet(result.listing, { properties: true, returnFocus: successor || null });
-    } catch (error) {
-      if (!notePendingFinality(error)) {
-        showToast(publicError(error.message, "That item could not be loaded."), true);
-      }
-    } finally {
-      catalogListingLoading.delete(key);
-    }
-  }
-
   function closeDetail() {
     detailModels?.destroy();
     detailModels = null;
     els.detailModal.classList.remove("active");
     currentOfferListing = null;
-    currentOfferSheetProperties = false;
     const restore = detailPreviousFocus?.dataset?.action === "card-menu"
       ? cardMenuTrigger(detailPreviousFocus.dataset.mint, detailPreviousFocus.dataset.catalogKey) : detailPreviousFocus;
     detailPreviousFocus = null;
