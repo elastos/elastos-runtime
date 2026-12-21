@@ -744,6 +744,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const current = () => read === catalogReadSeq;
     state.catalogLoading = true;
     state.catalogFailed = false;
+    // A next page of the order or kind left behind is no longer wanted.
+    state.catalogLoadingMore = false;
     renderSurfaceState();
     try {
       let answered = await readCatalogOnce(current);
@@ -814,8 +816,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         showToast("Couldn’t load more items. Try again.", true);
       }
     } finally {
-      state.catalogLoadingMore = false;
-      render();
+      // A fresh read started meanwhile already ended this one.
+      if (current()) {
+        state.catalogLoadingMore = false;
+        render();
+      }
     }
   }
 
@@ -2462,11 +2467,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return { ...listing, cardAction: row.cardAction };
     });
     // What this Home holds that the market's page does not -- an item added
-    // by link, or one the index has not reached -- stays in sight after the
-    // market's rows, never mixed into the market's order. What this Home
-    // listed lives in My listings.
+    // by link, one this Home listed, or one the index has not reached --
+    // stays in sight after the market's rows, never mixed into their order.
     const own = state.mediaListings
-      .filter((listing) => !shownFromListing.has(listing) && listing.accessState !== "creator")
+      .filter((listing) => !shownFromListing.has(listing))
       .map((listing) => ({ ...listing, ownShelf: true }));
     return shelf.concat(own);
   }

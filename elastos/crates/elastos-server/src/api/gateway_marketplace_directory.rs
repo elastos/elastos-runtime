@@ -465,20 +465,21 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
 ) -> anyhow::Result<MarketCatalogPageAnswer> {
     let payload =
         fetch_market_catalog_payload_at(data_dir, endpoint, timeouts, signer, page).await?;
-    let rows = MARKET_DIRECTORY.rows(&payload, "result")?.len();
     let total = payload
         .get("data")
         .and_then(|data| data.get("result"))
         .and_then(|result| result.get("total"))
         .and_then(serde_json::Value::as_u64);
+    let (items, rows) = market_catalog_rows_from_payload(&payload, source)?;
     Ok(MarketCatalogPageAnswer {
-        items: market_catalog_from_payload(&payload, source)?,
+        items,
         total,
         next_offset: market_catalog_next_offset(page.offset, rows, total),
     })
 }
 
 /// One page of the catalog as the index answered it.
+#[derive(Debug)]
 pub(in crate::api::gateway) struct MarketCatalogPageAnswer {
     pub items: Vec<MarketCatalogItem>,
     /// How many items match, across every page; `None` when the index did
@@ -661,6 +662,16 @@ pub(in crate::api::gateway) fn market_catalog_from_payload(
     payload: &serde_json::Value,
     source: &MarketCatalogSource,
 ) -> anyhow::Result<Vec<MarketCatalogItem>> {
+    market_catalog_rows_from_payload(payload, source).map(|(items, _)| items)
+}
+
+/// The kept items, and how many rows the index sent, kept or dropped: the
+/// next page starts after every one of them. The answer is read once, so a
+/// partial GraphQL complaint is logged once.
+fn market_catalog_rows_from_payload(
+    payload: &serde_json::Value,
+    source: &MarketCatalogSource,
+) -> anyhow::Result<(Vec<MarketCatalogItem>, usize)> {
     let entries = MARKET_DIRECTORY.rows(payload, "result")?;
     let mut items = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -677,7 +688,7 @@ pub(in crate::api::gateway) fn market_catalog_from_payload(
         };
         items.push(item);
     }
-    Ok(items)
+    Ok((items, entries.len()))
 }
 
 /// One row, or nothing.

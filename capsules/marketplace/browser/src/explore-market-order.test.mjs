@@ -73,10 +73,10 @@ test("Explore keeps the market's order; this Home's own unindexed items follow i
     catalog: [row("0x3", "Newest"), row("0x2", "Held"), row("0x1", "Oldest")],
   };
   const shown = explorePage(state).exploreSourceItems();
-  assert.deepEqual(shown.map((item) => item.tokenId), ["0x3", "0x2", "0x1", "0x9"]);
+  assert.deepEqual(shown.map((item) => item.tokenId), ["0x3", "0x2", "0x1", "0x9", "0x8"]);
   assert.equal(shown[1].mintId, "m1", "a held item is shown from its own listing, in the market's place");
   assert.equal(shown[3].ownShelf, true, "an item the market's page does not hold comes after the market's rows");
-  assert.ok(!shown.some((item) => item.mintId === "m3"), "what this Home listed lives in My listings");
+  assert.equal(shown[4].mintId, "m3", "what this Home listed stays in sight, after the market's rows");
 });
 
 test("a further page is added below, once per item, and a failed one leaves the shelf", async () => {
