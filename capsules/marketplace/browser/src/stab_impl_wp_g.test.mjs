@@ -1,9 +1,9 @@
 // STAB-IMPL WP-G: Explore cards for an item this Home holds, and Explore's
 // market read over a long-open page.
 //
-// STAB-04 (J2-F1): a held catalog row opens in the viewer its kind names.
-// STAB-27 (J2-F3): a local card the chain grants this account opens, by its
-// own mint, instead of offering Buy.
+// STAB-04 (J2-F1): a copy a download built opens in the viewer its kind names.
+// STAB-27 (J2-F3): a local card the catalog says this account may open
+// opens, by its own mint, instead of offering Buy.
 // J2-F9: Explore reads the market again when it is looked at after its last
 // read went stale.
 //
@@ -14,9 +14,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { ACCESS_STATES, RUNTIME_CUSTODY_MINT_ID, viewerForListing } from "./listing.js";
-import { listingReadOutcome } from "./market-access.js";
-import { catalogCardControl } from "./market-card.js";
+import { RUNTIME_CUSTODY_MINT_ID, viewerForListing } from "./listing.js";
+import { parseBuyOfferAnswer } from "./market-listing.js";
 import { publicPreview } from "./listing-preview.js";
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
@@ -45,98 +44,44 @@ const LEDGER = `0x${"ab".repeat(20)}`;
 const TOKEN = "0xad527f81";
 const KEY = `${LEDGER}|${TOKEN}`;
 
-test("the shelf repaints when the offer sheet starts their shared metadata read", async () => {
-  const cid = "Qm" + "T".repeat(44);
-  const listingMetadata = new Map();
-  const reads = [];
-  let finish;
-  let repaints = 0;
-  const contentReader = { json: (folder, path) => {
-    reads.push([folder, path]);
-    return new Promise((resolve) => { finish = resolve; });
-  } };
-  const body = ["metadataFacts", "readListingMetadata", "requestListingMetadata"].map(pageFunction).join("\n");
-  const api = new Function(
-    "listingMetadata", "pendingMetadataReads", "contentReader", "publicPreview", "MAX_LISTING_TITLE_CHARS",
-    "repaintAfterFinalityCheck", `${body}\nreturn { readListingMetadata, requestListingMetadata };`,
-  )(listingMetadata, new Map(), contentReader, publicPreview, pageConstant("MAX_LISTING_TITLE_CHARS"), () => repaints++);
-  const offer = api.readListingMetadata(cid);
-  api.requestListingMetadata([{ metadataCid: cid }]);
-  assert.deepEqual(reads, [[cid, "metadata.json"]]);
-  assert.equal(repaints, 0);
-  finish({ media: { previewURL: "self://preview.mp4", previewDuration: 15, mimeType: "video/mp4" } });
-  assert.deepEqual((await offer).preview, { seconds: 15, type: "video" });
-  assert.equal(listingMetadata.get(cid), await offer);
-  assert.equal(repaints, 1);
-  api.requestListingMetadata([{ metadataCid: cid }]);
-  assert.equal(reads.length, 1);
-  assert.equal(repaints, 1);
-});
-
-// STAB-04. The catalog join names the kind of a held mint (`contentKind`),
-// because the shelf leaves Granted and Asset listings out and the catalog row
-// is then the page's only record of the item.
-test("stab_04 a held catalog row opens in the viewer its kind names", () => {
+// STAB-04. A bought copy is on no shelf (the shelf leaves Granted and Asset
+// listings out): the kind its download named opens it in the right viewer.
+test("stab_04 a downloaded copy opens in the viewer its kind names", () => {
   const posted = [];
-  const state = { mediaListings: [], catalog: [] };
-  const names = [
-    "state", "viewerForListing", "RUNTIME_CUSTODY_MINT_ID", "ACCESS_STATES", "window",
-    "homeParentOrigin", "homeToken", "showToast",
-  ];
-  const body = ["cidOrEmpty", "catalogMimeType", "catalogItemFromAnswer", "openMedia"]
-    .map(pageFunction)
-    .join("\n");
-  const api = new Function(...names, `${body}\nreturn { catalogItemFromAnswer, openMedia };`)(
-    state, viewerForListing, RUNTIME_CUSTODY_MINT_ID, ACCESS_STATES,
+  const state = { mediaListings: [] };
+  const names = ["state", "viewerForListing", "RUNTIME_CUSTODY_MINT_ID", "window", "homeParentOrigin", "homeToken", "showToast"];
+  const body = ["openMintInViewer", "openMedia"].map(pageFunction).join("\n");
+  const api = new Function(...names, `${body}\nreturn { openMintInViewer };`)(
+    state, viewerForListing, RUNTIME_CUSTODY_MINT_ID,
     { top: { postMessage: (message) => posted.push(message) } }, "https://home.local", "home-token",
     () => assert.fail("no toast"),
   );
-  const row = (contentKind) => api.catalogItemFromAnswer({
-    ledger: LEDGER, tokenId: TOKEN, mintId: MINT, accessState: "purchased", contentCategory: "video", contentKind,
-  });
-
-  state.catalog = [row("media")];
-  api.openMedia(MINT);
-  assert.equal(posted.at(-1).target, "elacity-player", "a held video opens in the Player");
+  api.openMintInViewer(MINT, "media");
+  assert.equal(posted.at(-1).target, "elacity-player", "a video opens in the Player");
   assert.deepEqual(posted.at(-1).query, { mint_id: MINT });
-
-  state.catalog = [row("object")];
-  api.openMedia(MINT);
-  assert.equal(posted.at(-1).target, "elacity-reader", "a held object opens in the Reader");
-
-  // A kind the page does not know is not passed on: the Reader says so.
-  assert.equal(row("document").contentKind, "");
+  api.openMintInViewer(MINT, "object");
+  assert.equal(posted.at(-1).target, "elacity-reader", "an object opens in the Reader");
 });
 
 // STAB-27. A listing this Home holds that this person has not bought: the
-// chain may still grant it (a channel subscription). The access watch answers
-// for it, and the card acts on the listing's own mint.
+// chain may still grant it (a channel subscription). The catalog row for the
+// same item says so, and the card acts on the listing's own mint.
 const local = { ledger: LEDGER, tokenId: TOKEN, accessState: "available", mintId: MINT };
-const control = (access) => catalogCardControl(local, { key: KEY, size: "", access, mint: MINT });
+const mediaActionButton = new Function("pendingMediaBuys", "escapeAttr", "catalogActionButton",
+  `${pageFunction("mediaActionButton")}\nreturn mediaActionButton;`)(new Map(), String, () => assert.fail("not a catalog card"));
 
-test("stab_27 a local card the chain grants this account opens by its mint", () => {
-  const markup = control("held");
+test("stab_27 a local card the catalog says this account may open opens by its mint", () => {
+  const markup = mediaActionButton({ ...local, cardAction: "open" });
   assert.match(markup, /data-action="open-media"/, markup);
   assert.match(markup, new RegExp(`data-mint="${MINT}"`), markup);
-  assert.match(markup, new RegExp(`data-access-key="${KEY.replace("|", "\\|")}"`), markup);
   assert.match(markup, />Open</, markup);
 });
 
-test("stab_27 a local card not answered yet says Checking…, never Buy", () => {
-  for (const access of ["checking", "pending"]) {
-    const markup = control(access);
-    assert.match(markup, />Checking…</, `${access}: ${markup}`);
-    assert.match(markup, /data-access-key=/, markup);
-    assert.doesNotMatch(markup, />Buy</, markup);
-  }
-});
-
-test("stab_27 a local card the chain does not grant keeps its own Buy, by its mint", () => {
-  for (const access of ["available"]) {
-    const markup = control(access);
-    assert.match(markup, /data-action="buy-media"/, `${access}: ${markup}`);
+test("stab_27 a local card the catalog does not grant keeps its own Buy, by its mint", () => {
+  for (const cardAction of [undefined, "buy"]) {
+    const markup = mediaActionButton({ ...local, cardAction });
+    assert.match(markup, /data-action="buy-media"/, markup);
     assert.match(markup, new RegExp(`data-mint="${MINT}"`), markup);
-    assert.match(markup, /data-access-key=/, markup);
     assert.match(markup, />Buy</, markup);
   }
 });
@@ -188,82 +133,32 @@ test("j2_f9 Explore asks the market again when it is looked at after its read we
 
 test("j2_f9 a page coming back into view asks what its surface needs", () => {
   const calls = [];
-  const watch = (name) => ({ pause: () => calls.push(`${name}.pause`), resume: () => calls.push(`${name}.resume`) });
   const document = { hidden: false };
   const onVisibilityChange = new Function(
-    "document", "finalityWatch", "accessWatch", "syncFinalityWatch", "ensureMediaTabData", "reloadMyListings", "previewDialog",
+    "document", "ensureMediaTabData", "reloadMyListings", "previewDialog",
     `let shellVisible = true, pageVisible = true;\n${pageFunction("onVisibilityChange")}\nreturn onVisibilityChange;`,
-  )(
-    document, watch("finality"), watch("access"), () => calls.push("sync"),
-    () => calls.push("ensure"), () => calls.push("reload"), { close: () => calls.push("close preview") },
-  );
+  )(document, () => calls.push("ensure"), () => calls.push("reload"), { close: () => calls.push("close") });
   document.hidden = true;
   onVisibilityChange();
-  assert.deepEqual(calls, ["close preview", "finality.pause", "access.pause"], "a hidden tab reads nothing");
-
+  assert.deepEqual(calls, ["close"], "a hidden tab reads nothing and closes preview");
   calls.length = 0;
   document.hidden = false;
   onVisibilityChange();
   onVisibilityChange();
-  assert.deepEqual(calls, ["finality.resume", "access.resume", "sync", "reload", "ensure"],
-    "a restored surface checks its reads once");
-});
-
-// D5 (STAB-24, 26): the one wording rule holds for a local card too.
-test("stab_d5 a local card with no Wallet account, or a failed read, never offers Buy", () => {
-  const cases = [["no_account", "Add a Wallet account", "open-wallet"], ["retrying", "Try again", "retry-access"]];
-  for (const [access, text, action] of cases) {
-    const markup = catalogCardControl(
-      { ledger: LEDGER, tokenId: TOKEN, accessState: "available" },
-      { key: `${LEDGER}|${TOKEN}`, mint: MINT, access },
-    );
-    assert.match(markup, new RegExp(`data-action="${action}"[^>]*>${text}<`), `${access}: ${markup}`);
-    assert.doesNotMatch(markup, />Buy</, `${access}: ${markup}`);
-  }
+  assert.deepEqual(calls, ["reload", "ensure"], "back in sight, the surface's reads are checked once");
 });
 
 // D4-A guard (ADV-19, DKMS-14): a row without a proven KID-to-item binding
-// stays visible but never shows available or Open. The listing read answers
-// such a row `unbound` (final) or `pending_finality` (waiting); neither
-// renders Open or an enabled Buy, and the catalog row itself, with no KID
-// and no answer yet, renders neither either.
-test("guard_an_unbound_row_offers_neither_open_nor_an_enabled_buy", () => {
-  const row = { ledger: LEDGER, tokenId: TOKEN, accessState: "available" };
-  const key = `${LEDGER}|${TOKEN}`;
-  assert.deepEqual(listingReadOutcome({ code: "unbound" }), { kind: "unavailable" });
-  const controls = [undefined, MINT].flatMap((mint) => [
-    catalogCardControl(row, { key, mint, access: "unavailable" }),
-    catalogCardControl(row, { key, mint, access: "checking" }),
-    catalogCardControl(row, { key, mint, finalityPending: true, access: "pending" }),
-    catalogCardControl(row, { key, mint, finalityPending: true, access: "available" }),
-  ]);
-  for (const markup of controls) {
-    assert.doesNotMatch(markup, />Open</, markup);
-    const buy = /<button([^>]*)>Buy</u.exec(markup);
-    assert.ok(!buy || /\bdisabled\b/u.test(buy[1]), `an enabled Buy on an unproven row: ${markup}`);
-  }
-});
-
-// STAB-R1-F2: the real local-mint branch follows the same chain states.
-test("a local mint offers Buy only for explicit available access", () => {
-  const states = [
-    ["unknown", "View", "view-listing"],
-    ["unavailable", "Unavailable", null],
-    ["elsewhere", "Pool not connected", "connect-default-pool"],
-    ["no_account", "Add a Wallet account", "open-wallet"],
-    ["retrying", "Try again", "retry-access"],
-    ["checking", "Checking…", null],
-    ["pending", "Checking…", null],
-    ["unrecognized", "Unavailable", null],
-  ];
-  for (const [access, label, action] of states) {
-    const markup = control(access);
-    assert.doesNotMatch(markup, />Buy<|>Open<|data-action="(?:buy-media|open-media)"/, `${access}: ${markup}`);
-    assert.ok(markup.includes(`>${label}<`), `${access}: ${markup}`);
-    if (action) assert.ok(markup.includes(`data-action="${action}"`), `${access}: ${markup}`);
-    else assert.doesNotMatch(markup, /data-action=/, `${access}: ${markup}`);
-    if (["unavailable", "unrecognized"].includes(access)) assert.match(markup, /\bdisabled\b/, markup);
-  }
-  assert.match(control("available"), /data-action="buy-media"[^>]*>Buy</);
-  assert.match(control("held"), /data-action="open-media"[^>]*>Open</);
+// is never bought. Since #781 the card shows the catalog's answer and the
+// check runs at Confirm: Runtime refuses such an item `unbound` (or
+// `asset_mismatch`) before any payment, and the sheet says so plainly.
+test("guard_an_unbound_item_is_refused_at_confirm_with_a_clear_message", () => {
+  assert.deepEqual(parseBuyOfferAnswer({ code: "unbound" }), { kind: "unbound" });
+  const source = pageFunction("buyOffer");
+  assert.match(source, /outcome\.kind === "unbound"/);
+  const message = new Function("buyRefusalCopy", "payTokenSymbol", "marketListingErrorMessage",
+    `${pageFunction("offerBareOutcomeMessage")}\nreturn offerBareOutcomeMessage;`,
+  )(() => null, () => "", (code) => (code === "unbound" ? "This isn’t an item this market can sell." : ""));
+  assert.equal(message("unbound"), "This isn’t an item this market can sell.");
+  assert.equal(message("asset_mismatch"), "This listing no longer matches the item.");
 });

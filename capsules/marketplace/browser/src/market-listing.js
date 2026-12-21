@@ -114,6 +114,8 @@ const BUY_OFFER_BARE_CODES = [
   "own_offer",
   "already_owned",
   "asset_mismatch",
+  // The item is not one this market can sell (no binding on its chain).
+  "unbound",
   "custody_elsewhere",
   "transaction_reverted",
   "allowance_reverted",
@@ -433,7 +435,7 @@ export const DOWNLOAD_NO_ACCESS_COPY = "This account has no access to this item.
 /** What a download says while the chain has not finalized the grant yet. */
 export const DOWNLOAD_CONFIRMING_COPY = "Your access is still being confirmed on Base. Try again in a few minutes.";
 /** What a finished download says. */
-export const DOWNLOAD_SAVED_COPY = "Saved to your Library";
+export const DOWNLOAD_SAVED_COPY = "Saved to this Home.";
 /** What a download says while it runs: the grant, the content and the copy take a while. */
 export const DOWNLOAD_PROGRESS_COPY = "Building your copy on this Home. This can take a few minutes.";
 
@@ -550,6 +552,8 @@ export function buyRefusalCopy(answer, symbol) {
  */
 export const NO_REACHABLE_HOLDER_COPY = "No encrypted copy is available from a reachable custody Home.";
 
+/** What a download says of an item that opens only where it was protected. */
+export const DOWNLOAD_FOREIGN_COPY = "This item opens on ela.city.";
 /** What every other download refusal says. */
 export const DOWNLOAD_UNAVAILABLE_COPY = "That copy could not be downloaded.";
 
@@ -570,6 +574,12 @@ export function downloadRefusalCopy(failure) {
   }
   if (code === "custody_elsewhere") {
     return CUSTODY_ELSEWHERE_COPY;
+  }
+  if (code === "no_holder") {
+    return NO_REACHABLE_HOLDER_COPY;
+  }
+  if (code === "foreign") {
+    return DOWNLOAD_FOREIGN_COPY;
   }
   return DOWNLOAD_UNAVAILABLE_COPY;
 }

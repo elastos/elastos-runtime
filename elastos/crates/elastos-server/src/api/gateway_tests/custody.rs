@@ -587,11 +587,6 @@ async fn protected_content_false_refuses_its_http_routes_while_absent_defaults_o
         ("GET", "/api/apps/marketplace/items", None),
         (
             "POST",
-            "/api/apps/marketplace/channel-access",
-            Some(json!({ "channels": [] })),
-        ),
-        (
-            "POST",
             "/api/apps/marketplace/listing",
             Some(json!({ "start": "not-a-start" })),
         ),

@@ -773,7 +773,7 @@ test("a download in flight is a disabled Downloading… control with a status li
 
 test("with no download in flight the control is Download copy and says nothing", () => {
   assert.deepEqual(downloadControl(false), { label: "Download copy", busy: false, status: "" });
-  assert.equal(DOWNLOAD_SAVED_COPY, "Saved to your Library");
+  assert.equal(DOWNLOAD_SAVED_COPY, "Saved to this Home.");
 });
 
 // --- an unreachable pool on both buy paths ---------------------------------

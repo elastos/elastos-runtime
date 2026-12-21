@@ -1238,67 +1238,6 @@ pub(in crate::api::gateway) async fn runtime_custody_pay_token_table(
         .collect())
 }
 
-/// What this Home's account already holds on a set of channels.
-///
-/// The account is resolved here, from the launch context's wallet authority,
-/// and is never returned to the caller -- a page that needs to know which
-/// cards to offer a subscription for does not need to learn the address those
-/// cards would be paid from.
-///
-/// Answers per channel, and answers `unknown` rather than `none` when the
-/// chain could not be read: `none` is what puts a Subscribe button in front of
-/// someone, and that must rest on an answer rather than on a silence.
-pub(in crate::api::gateway) async fn runtime_custody_channel_access(
-    state: &GatewayState,
-    authority: &RuntimeWalletAuthority,
-    channels: &[String],
-) -> anyhow::Result<Vec<(String, String)>> {
-    if channels.is_empty() {
-        return Ok(Vec::new());
-    }
-    let source = resolve_runtime_custody_creator_mint_source(state).await?;
-    let account = resolve_runtime_custody_wallet_default_account(
-        state,
-        authority,
-        &source.chain_namespace,
-        RUNTIME_CUSTODY_CREATOR_UNAVAILABLE_MESSAGE,
-    )
-    .await?;
-    let response = wallet_chain_provider_data(
-        state,
-        serde_json::json!({
-            "op": "resolve_protected_content_channel_access",
-            "network": source.network,
-            "account": account.address.to_ascii_lowercase(),
-            "channels": channels,
-        }),
-    )
-    .await
-    .map_err(|(_, message)| anyhow::anyhow!(message))?;
-    let entries = response
-        .get("channels")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("channel access answer carried no channels"))?;
-    let mut states = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let Some(channel) = entry.get("channel").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let value = entry
-            .get("state")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
-        // Only the four words this Runtime knows reach a surface. A provider
-        // that learns a fifth does not get to have it rendered untranslated.
-        let value = match value {
-            "administrator" | "subscribed" | "none" => value,
-            _ => "unknown",
-        };
-        states.push((channel.to_ascii_lowercase(), value.to_string()));
-    }
-    Ok(states)
-}
-
 /// What a creator may choose from: the account a mint would be signed by, and
 /// the tokens a sale may be priced in.
 ///

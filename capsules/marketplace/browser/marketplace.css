@@ -207,6 +207,10 @@ button {
   flex: 1;
   min-width: 0;
   overflow: auto;
+  /* The room a scrollbar takes is kept whether or not one shows, so a shelf
+     whose height brings a scrollbar in or out keeps its width, and with it
+     the number of cards its row holds (marketplace.js shelfCapacity). */
+  scrollbar-gutter: stable;
   padding: 28px 32px 48px;
 }
 
@@ -246,6 +250,13 @@ button {
   font-size: 22px;
   font-weight: 700;
   letter-spacing: 0;
+}
+
+/* The foot of a kind the market holds more of: its next page. */
+.explore-more-foot {
+  display: flex;
+  justify-content: center;
+  padding: 20px 0 8px;
 }
 
 .store-see-all {

@@ -103,6 +103,8 @@ mod gateway_marketplace;
 mod gateway_marketplace_buy;
 #[path = "gateway_marketplace_buy_reconcile.rs"]
 mod gateway_marketplace_buy_reconcile;
+#[path = "gateway_marketplace_channels.rs"]
+mod gateway_marketplace_channels;
 #[path = "gateway_marketplace_directory.rs"]
 mod gateway_marketplace_directory;
 #[path = "gateway_marketplace_listing.rs"]
@@ -240,6 +242,7 @@ pub(crate) use gateway_marketplace_buy::{
     runtime_custody_buy_offer_via_gateway, RuntimeMarketBuyRefusal,
 };
 use gateway_marketplace_buy_reconcile::*;
+use gateway_marketplace_channels::*;
 use gateway_marketplace_directory::*;
 use gateway_marketplace_listing::*;
 use gateway_origin::*;
@@ -1470,10 +1473,6 @@ fn gateway_router_with_public_viewer(
         .route(
             "/api/apps/marketplace/pay-tokens",
             get(marketplace_pay_tokens),
-        )
-        .route(
-            "/api/apps/marketplace/channel-access",
-            post(marketplace_channel_access),
         )
         // Reachable only with a Services token, which Home stops issuing while
         // Services is hidden (0.8.0; see capsule_is_offered). The share and

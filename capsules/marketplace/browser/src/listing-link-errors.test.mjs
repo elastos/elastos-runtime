@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { marketListingStartFromInput, parseRuntimeCustodyListings, runtimeListingStateCopy, uint256Decimal } from "./listing.js";
 import { catalogCardControl } from "./market-card.js";
-import { createReadSlots } from "./market-access.js";
+import { cardIdentityKey } from "./card-overrides.js";
 
 const PAGE = process.env.MARKETPLACE_PAGE_UNDER_TEST || new URL("../marketplace.js", import.meta.url);
 
@@ -33,6 +33,14 @@ test("guard: a market that could not be read still says Try again", () => {
   assert.match(marketListingErrorMessage()("unavailable"), /Try again/);
 });
 
+// The page's own `newActionId`, as written.
+function newActionIdSource() {
+  const source = readFileSync(PAGE, "utf8");
+  const start = source.indexOf("function newActionId(");
+  assert.ok(start > 0, "newActionId is in marketplace.js");
+  return source.slice(start, source.indexOf("\n  }\n", start) + 4);
+}
+
 // Exercise the page's actual click and fetch functions, without a browser or
 // credentials. The action header joins diagnostics only; request bodies and
 // existing Home-token authority stay unchanged.
@@ -47,10 +55,8 @@ function importActionHarness({ withoutUuid = false, failImport = false } = {}) {
     return source.slice(start, end + 4);
   }).join("\n");
   const calls = [];
-  const slotAdmissions = [];
-  const marketReadSlots = createReadSlots(2);
   let ids = 0;
-  const page = new Function("fetch", "crypto", "marketReadSlots", "marketListingStartFromInput", `
+  const page = new Function("fetch", "crypto", "marketListingStartFromInput", `
     const homeToken = "fixture-home-token";
     let importInFlight = false;
     const els = { importInput: { value: "" }, importSubmit: {
@@ -61,18 +67,16 @@ function importActionHarness({ withoutUuid = false, failImport = false } = {}) {
     const publicError = (value) => value;
     const loadMediaData = async () => {};
     const render = () => {};
+    ${newActionIdSource()}
     ${functions}
     return { importListing, requestMarketListing, postObjectProvider };
   `)(async (route, init) => {
     calls.push({ route, init });
-    const admitted = marketReadSlots.tryAcquire();
-    slotAdmissions.push(admitted);
-    if (admitted) marketReadSlots.release();
     if (failImport && route.endsWith("/import_runtime_custody")) throw new Error("unavailable");
     return { ok: true, json: async () => route === "/api/apps/marketplace/listing"
       ? { legacy_listing: true } : { status: "ok", data: {} } };
-  }, withoutUuid ? {} : { randomUUID: () => `00000000-0000-4000-8000-${String(++ids).padStart(12, "0")}` }, marketReadSlots, marketListingStartFromInput);
-  return { ...page, calls, slotAdmissions, marketReadSlots };
+  }, withoutUuid ? {} : { randomUUID: () => `00000000-0000-4000-8000-${String(++ids).padStart(12, "0")}` }, marketListingStartFromInput);
+  return { ...page, calls };
 }
 
 test("one Add listing action joins lookup and legacy import, and the next click has a fresh ID", async () => {
@@ -106,33 +110,15 @@ test("a site link identifies a single item and cannot start a legacy folder impo
   ]);
 });
 
-test("unrelated listing reads and object operations omit the optional action header", async () => {
+// #781: every market read names the click it serves; a read made with no
+// click still carries its own id. A shelf read keeps the header optional.
+test("a listing read always carries an action id; a shelf read without a click omits it", async () => {
   const page = importActionHarness();
   await page.requestMarketListing({ item: { ledger: "fixture", token_id: "1" } });
   await page.postObjectProvider("list_runtime_custody", {});
-  for (const { init } of page.calls) {
-    assert.equal(Object.hasOwn(init.headers, "x-elastos-action-id"), false);
-  }
+  assert.match(page.calls[0].init.headers["x-elastos-action-id"], /^[0-9a-f-]{36}$/);
+  assert.equal(Object.hasOwn(page.calls[1].init.headers, "x-elastos-action-id"), false);
 });
-
-test("Add listing defers card reads through legacy import and wakes them on success or failure", async () => {
-  for (const failImport of [false, true]) {
-    const { importListing, marketReadSlots, slotAdmissions } = importActionHarness({ failImport });
-    assert.ok(marketReadSlots.tryAcquire(), "a card read is already in flight");
-    let wakes = 0;
-    marketReadSlots.onRelease(() => { wakes += 1; });
-
-    await importListing(`elastos://bafy${"a".repeat(55)}`);
-
-    assert.deepEqual(slotAdmissions, [false, false]);
-    assert.equal(wakes, 1, "waiting cards are notified as soon as Add settles");
-    assert.ok(marketReadSlots.tryAcquire());
-    assert.equal(marketReadSlots.tryAcquire(), false, "Add does not release the in-flight card's slot");
-    marketReadSlots.release();
-    marketReadSlots.release();
-  }
-});
-
 
 test("Add listing still carries a trace ID when randomUUID is unavailable", async () => {
   const page = importActionHarness({ withoutUuid: true });
@@ -161,8 +147,8 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   const source = readFileSync(PAGE, "utf8");
   const names = ["importListing", "readMarketListing", "requestMarketListing", "postObjectProvider",
     "loadMediaData", "showToast", "renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup",
-    "exploreSourceItems", "filteredMediaListings",
-    "marketPendingMarkup", "catalogActionButton", "catalogLedgerKey", "isSoldOut",
+    "catalogShelf", "catalogItemsUrl", "exploreSourceItems", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey", "purchaseUnderWay", "purchasesFirst",
+    "marketPendingMarkup", "catalogLedgerKey", "isSoldOut",
     "sortExploreListings", "groupExploreListings", "exploreGroupFor", "exploreGroupId", "shelfNotice",
     "renderMediaCard", "cardStateName", "statusTag", "priceBlock", "mediaCardSubtitle",
     "cardActions", "cardSecondaryActions", "mediaActionButton", "buyStateNoteMarkup", "availabilitySummary"];
@@ -176,7 +162,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   const calls = [];
   // Use the page’s Add, reload, filters, cards and action buttons. The fixture
   // supplies Runtime responses, chain access states, and DOM plumbing.
-  const page = new Function("fetch", "parseRuntimeCustodyListings", "uint256Decimal", "marketReadSlots", "catalogCardControl", "marketListingStartFromInput", `
+  const page = new Function("fetch", "parseRuntimeCustodyListings", "uint256Decimal", "cardIdentityKey", "catalogCardControl", "marketListingStartFromInput", `
     const homeToken = "fixture-home-token";
     const crypto = { randomUUID: () => "fixture-add-action" };
     const window = { setTimeout() { return 1; }, clearTimeout() {} };
@@ -190,15 +176,19 @@ test("Add shows verified local cards with the catalog online, loading or unreach
       toggle(name, yes) { if (yes) classes.add(name); else classes.delete(name); }
     } } };
     const state = { mediaTab: "explore", catalogReady: true, catalogLoading: false,
-      catalog: [{ mintId: "${row.mint_id}" }], mediaListings: [], mediaTruncated: false,
-      mediaRejected: 0, search: "", exploreFilter: "all", exploreGroup: "", exploreSort: "newest" };
+      catalog: [{ catalogOnly: true, mintId: "", catalogId: "c", chainNamespace: "eip155:8453",
+        ledger: "${row.ledger}", tokenId: "0x1", cardAction: "buy", quantity: "0x1", price: "0x0" }], mediaListings: [], mediaTruncated: false,
+      mediaRejected: 0, search: "", exploreFilter: "all", exploreGroup: "", exploreSort: "newest",
+      catalogQuery: "/api/apps/marketplace/items?sort=newest&kind=all&offset=0" };
     const EXPLORE_GROUPS = [{ id: "videos", title: "Videos", shape: "wide", limit: 8, matches: () => true }];
     const EXPLORE_ROW_LIMIT = 8, MAX_RUNTIME_CUSTODY_LISTINGS = 128;
+    const SHELF_CARD_WIDTH = { wide: 300, page: 196 }, SHELF_GAP = 20;
+    const KIND_PLACEHOLDER_ICON = { videos: "i-media" };
+    let shelfFitDrawn = "";
     const listingMetadata = new Map(), pendingDownloads = new Set(), pendingMediaBuys = new Map();
     const itemKey = (item) => item.mintId || item.catalogId || "";
-    const accessWatch = { state: () => state.cardAccess, listing: () => null };
-    const finalityWatch = { pendingReadyAt: () => null };
-    const marketAssetReadability = new Map(), marketAssetItems = new Map();
+    const newActionId = () => crypto.randomUUID();
+    const catalogActionButton = () => "catalog-card", catalogCardMenu = () => "";
     const pendingMarketDownloads = new Set(), catalogListingLoading = new Set();
     const formatMoney = (item) => ({ value: item.price, title: "" });
     const skeletonCards = () => "", addCardTile = () => "";
@@ -216,7 +206,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
     const data = route.endsWith("/listing") ? { legacy_listing: true }
       : { status: "ok", data: route.endsWith("list_runtime_custody") ? payload : { status: "verified" } };
     return { ok: true, json: async () => data };
-  }, parseRuntimeCustodyListings, uint256Decimal, createReadSlots(2), catalogCardControl, marketListingStartFromInput);
+  }, parseRuntimeCustodyListings, uint256Decimal, cardIdentityKey, catalogCardControl, marketListingStartFromInput);
   await page.importListing(`elastos://${cid}`);
   assert.deepEqual(calls, ["/api/apps/marketplace/listing", "/api/provider/object/import_runtime_custody",
     "/api/provider/object/list_runtime_custody"]);
@@ -234,7 +224,6 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   page.state.mediaTab = "explore";
   page.state.catalogReady = false;
   page.state.catalogFailed = true;
-  page.state.cardAccess = "available";
   payload.listings = [
     { ...row, access_state: "available" },
     { ...row, mint_id: "ef".repeat(32), display_name: "Creator-only film", access_state: "creator" },
@@ -251,11 +240,8 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   assert.equal((offline.match(/<article /g) || []).length, 1);
   assert.equal(page.state.mediaRejected, 1);
   page.state.catalogLoading = true;
-  page.state.cardAccess = "no_account";
   page.renderExploreSections();
   assert.match(page.els.storeSections.innerHTML, /Loading the market/);
-  assert.match(page.els.storeSections.innerHTML, /data-action="open-wallet"/);
-  assert.doesNotMatch(page.els.storeSections.innerHTML, /data-action="buy-media"/);
   page.state.mediaTab = "mine";
   page.renderExploreSections();
   assert.match(page.els.storeSections.innerHTML, /Creator-only film/);

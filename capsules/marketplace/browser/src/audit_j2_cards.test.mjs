@@ -2,21 +2,22 @@
 //
 // Drives the page's own functions, taken verbatim from marketplace.js (they
 // live inside its closure), with the shapes Runtime really sends:
-// `list_runtime_custody` (src/listing.js) and the catalog (`/catalog`, joined
-// by `mark_held_market_catalog_items`).
+// `list_runtime_custody` (src/listing.js) and the catalog (`/items`, with
+// the index's own `cardAction`).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
-  ACCESS_STATES,
   RUNTIME_CUSTODY_MINT_ID,
   parseRuntimeCustodyListings,
   uint256Decimal,
   viewerForListing,
 } from "./listing.js";
-import { createAccessWatch, createReadSlots, listingReadOutcome } from "./market-access.js";
+import { cardIdentityKey, createCardOverrides, effectiveCardAction } from "./card-overrides.js";
+import { catalogCardControl } from "./market-card.js";
+import { catalogItemFromAnswer } from "./catalog-item.js";
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const PAGE_JS = readFileSync(here("../marketplace.js"), "utf8");
@@ -37,29 +38,16 @@ const MINT = "9672d187".padEnd(64, "0");
 const LEDGER = `0x${"ab".repeat(20)}`;
 const TOKEN = "0xad527f81";
 
-// The page's card and open functions over one shared state.
+// The page's card functions over one shared state.
 function cardPage({ mediaListings = [], catalog = [] } = {}) {
-  const posted = [];
-  const toasts = [];
-  const state = { mediaTab: "explore", mediaListings, catalog };
-  const fakeTop = { postMessage: (message, origin) => posted.push({ message, origin }) };
-  const names = [
-    "state", "pendingMediaBuys", "escapeAttr", "viewerForListing", "RUNTIME_CUSTODY_MINT_ID",
-    "ACCESS_STATES", "window", "homeParentOrigin", "homeToken", "showToast", "catalogActionButton",
-  ];
-  const body = [
-    "cidOrEmpty", "catalogMimeType", "catalogItemFromAnswer", "exploreSourceItems",
-    "mediaActionButton", "openMedia", "openMintInViewer",
-  ].map(pageFunction).join("\n");
-  const api = new Function(
-    ...names,
-    `${body}\nreturn { catalogItemFromAnswer, exploreSourceItems, mediaActionButton, openMedia, openMintInViewer };`,
-  )(
-    state, new Map(), escapeAttr, viewerForListing, RUNTIME_CUSTODY_MINT_ID,
-    ACCESS_STATES, { top: fakeTop }, "https://home.local", "home-token", (text) => toasts.push(text),
+  const state = { mediaTab: "explore", catalogReady: catalog.length > 0, mediaListings, catalog };
+  const names = ["state", "pendingMediaBuys", "escapeAttr", "cardIdentityKey", "catalogActionButton"];
+  const body = ["catalogShelf", "exploreSourceItems", "mediaActionButton"].map(pageFunction).join("\n");
+  const api = new Function(...names, `${body}\nreturn { exploreSourceItems, mediaActionButton };`)(
+    state, new Map(), escapeAttr, cardIdentityKey,
     (listing) => `<button data-action="catalog" data-ledger="${listing.ledger}">catalog</button>`,
   );
-  return { api, state, posted, toasts };
+  return { api, state };
 }
 
 test("a sold-out mint keeps the controls for an active purchase only", () => {
@@ -84,41 +72,30 @@ test("a sold-out mint keeps the controls for an active purchase only", () => {
   assert.match(actions({ ...row, quantity: "0x1" }), /data-action="buy-media"[^>]*>Buy again</);
 });
 
-// J2-F1. A channel-granted (or market-bought) item: Runtime holds a Granted
-// (or Asset) listing for it. `list_runtime_custody` leaves those out
-// (protected_content_runtime.rs:13175-13182; pinned green by
-// gateway_tests/library.rs `shelf["data"]["listings"] == []`), while the
-// catalog join names its mint with `accessState: "purchased"`
-// (`runtime_custody_listing_chain_index`, same test: index[0].access_state ==
-// "purchased"). That is exactly the catalog row below with an empty shelf.
-test("audit_j2_f1 Open on a held channel-granted catalog item opens a viewer", () => {
-  const page = cardPage();
-  const row = page.api.catalogItemFromAnswer({
+// J2-F1. A channel-granted (or market-bought) item: the index answers
+// `access` for this account, the gateway sends `cardAction: "open"`, and the
+// card is Open -- which builds the copy and opens it, or opens this Home's
+// own copy (catalog-first-page.test.mjs drives that click).
+test("audit_j2_f1 a catalog item the index grants this account is an Open card", () => {
+  const row = catalogItemFromAnswer({
     ledger: LEDGER,
     tokenId: TOKEN,
-    mintId: MINT,
-    accessState: "purchased",
+    cardAction: "open",
     displayName: "1717998-uhd_3840_2160_25fps",
     contentCategory: "video",
     price: "0",
   });
-  page.state.catalog = [row];
-  // Precondition: the card is on Explore and its main control is Open.
+  const page = cardPage({ catalog: [row] });
   const shown = page.api.exploreSourceItems();
   assert.equal(shown.length, 1);
-  assert.equal(shown[0].catalogOnly, false, "a held mint is no longer catalog-only");
-  const button = page.api.mediaActionButton(shown[0]);
-  assert.match(button, /data-action="open-media"/);
-  assert.match(button, new RegExp(`data-mint="${MINT}"`));
-  assert.match(button, />Open</);
-
-  // The click handler: `if (action === "open-media") openMedia(target.dataset.mint)`.
-  page.api.openMedia(MINT);
-  assert.equal(
-    page.posted.length + page.toasts.length,
-    1,
-    "pressing Open on a held item must open a viewer (or say why), not return silently",
-  );
+  assert.equal(shown[0].catalogOnly, true);
+  assert.match(page.api.mediaActionButton(shown[0]), /data-action="catalog"/);
+  const catalogActionButton = new Function("cardOverrides", "effectiveCardAction", "catalogCardControl", "catalogLedgerKey",
+    "pendingMarketDownloads", "catalogListingLoading",
+    `${pageFunction("catalogActionButton")}\nreturn catalogActionButton;`,
+  )(createCardOverrides(), effectiveCardAction, catalogCardControl, (item) => `${item.ledger}|${item.tokenId}`,
+    new Set(), new Set());
+  assert.match(catalogActionButton(shown[0], ""), /data-action="open-catalog-item"[^>]*>Open</);
 });
 
 // J2-F3. A listing added by "Add listing" / a Share link (Imported origin) on a
@@ -163,54 +140,38 @@ test("audit_j2_f3 a local card for an item the chain grants this account does no
     }],
   });
   const local = shelf.listings[0];
-  const page = cardPage({ mediaListings: [local] });
-  const button = page.api.mediaActionButton(page.api.exploreSourceItems()[0]);
-  assert.ok(
-    local.ledger,
-    `the shelf row must name its ledger so the chain's access watch can answer for it; button: ${button}`,
-  );
+  const granted = catalogItemFromAnswer({
+    ledger: LEDGER,
+    tokenId: TOKEN,
+    cardAction: "open",
+    item: { chain_namespace: "eip155:8453", network: "base", ledger: LEDGER, token_id: TOKEN },
+  });
+  const page = cardPage({ mediaListings: [local], catalog: [granted] });
+  const shown = page.api.exploreSourceItems();
+  assert.equal(shown.length, 1, "the catalog row and the local listing are one card");
+  const button = page.api.mediaActionButton(shown[0]);
+  assert.ok(local.ledger, `the shelf row must name its ledger so the catalog row can answer for it; button: ${button}`);
   assert.doesNotMatch(button, />Buy</, "a channel subscriber is offered Buy");
+  assert.match(button, new RegExp(`data-action="open-media" data-mint="${MINT}"`));
 });
 
-// J2-F5. A card whose listing read answered a final `no_holder` (or ran out
-// of retries) is `unavailable` for the life of the page: the Refresh control
-// (`refreshMediaSurface`) reloads the shelf and the catalog but never tells
-// the access watch, whose `needsRead` answers false for `unavailable`.
-test("audit_j2_f5 Refresh asks again for a card that settled as unavailable", async () => {
-  const KEY = `${LEDGER}|${TOKEN}`;
-  let reads = 0;
-  const watch = createAccessWatch({
-    // What `readCatalogAccess` answers for a listing read refused `no_holder`.
-    read: async () => {
-      reads += 1;
-      return listingReadOutcome({ code: "no_holder" });
-    },
-    waitsForFinality: () => false,
-    onChange: () => {},
-    slots: createReadSlots(4),
-    now: () => Date.now(),
-    setTimer: () => 0,
-    clearTimer: () => {},
-  });
-  watch.show([KEY]);
-  for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(reads, 1, "precondition: one read");
-  assert.equal(watch.state(KEY), "unavailable", "precondition: settled final");
-
-  // The page's own Refresh, then the render that shows the same cards again.
+// J2-F5. A card a click left on Unavailable (no reachable holder) or Pool
+// not connected must not stay so for the page's life: Refresh lets the next
+// click ask again. A completed purchase stays Open until the index agrees.
+test("audit_j2_f5 Refresh forgets what clicks learned about reach, and keeps purchases", async () => {
+  const overrides = createCardOverrides();
+  const item = { chainNamespace: "eip155:8453", ledger: LEDGER, tokenId: TOKEN };
+  const bought = { ...item, tokenId: "0x1" };
+  overrides.set(item, "unavailable");
+  overrides.set(bought, "already_owned");
   const state = { mediaRefreshing: false, mediaTab: "explore", catalogLoaded: true, shopsLoaded: true };
   const listingMetadata = new Map([["available", { title: "A film" }], ["unavailable", null]]);
   const refresh = new Function(
     "state", "loadMediaData", "loadCatalogItems", "loadPayTokens", "loadShopsData", "render", "showToast",
-    "refreshSummary", "accessWatch", "listingMetadata",
+    "refreshSummary", "cardOverrides",
     `async ${pageFunction("refreshMediaSurface")}\nreturn refreshMediaSurface;`,
-  )(
-    state, async () => {}, async () => {}, async () => {}, async () => {},
-    () => watch.show([KEY]), () => {}, () => "", watch, listingMetadata,
-  );
+  )(state, async () => {}, async () => {}, async () => {}, async () => {}, () => {}, () => {}, () => "", overrides);
   await refresh(null);
-  for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(reads, 2, "an explicit Refresh must read the card's listing again");
-  assert.deepEqual([...listingMetadata], [["available", { title: "A film" }]],
-    "Refresh retries missing documents and keeps cached titles, covers and previews");
+  assert.equal(overrides.get(item), "", "an explicit Refresh lets the next click ask again");
+  assert.equal(overrides.get(bought), "already_owned");
 });

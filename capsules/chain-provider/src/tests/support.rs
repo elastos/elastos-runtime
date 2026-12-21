@@ -344,8 +344,6 @@ pub(super) enum ScriptedReply {
     Status(u16),
     /// A JSON-RPC answer to a request that must carry this method and params.
     Rpc(&'static str, Value, RpcReply),
-    /// A 200 answer with this exact JSON body, request not inspected (batches).
-    Json(Value),
     /// The inner answer, given only after this wait: a slow source.
     Delayed(Duration, Box<ScriptedReply>),
     /// No answer at all: a stalled source holds the connection open.
@@ -385,9 +383,6 @@ fn write_scripted_reply(stream: &mut std::net::TcpStream, body: &[u8], reply: Sc
                     json!({ "jsonrpc": "2.0", "id": 1, "error": error })
                 }
             };
-            write_http_reply(stream, "200 OK", "", &body.to_string());
-        }
-        ScriptedReply::Json(body) => {
             write_http_reply(stream, "200 OK", "", &body.to_string());
         }
         ScriptedReply::Delayed(wait, reply) => {
