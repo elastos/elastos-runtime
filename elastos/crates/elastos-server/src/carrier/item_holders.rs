@@ -18,6 +18,9 @@ fn remember_announcements(cid: &str, batch: Vec<GossipMessage>) -> Vec<GossipMes
     let Ok(mut read) = READ_ANNOUNCEMENTS.lock() else {
         return batch.into_iter().rev().collect();
     };
+    if batch.is_empty() && !read.contains_key(cid) {
+        return Vec::new();
+    }
     if !read.contains_key(cid) && read.len() >= READ_ANNOUNCEMENT_ITEMS {
         if let Some(evicted) = read.keys().next().cloned() {
             read.remove(&evicted);
@@ -172,6 +175,11 @@ fn a_second_discovery_still_sees_the_holders_read_by_the_first() {
         sender_session_id: None,
     };
     let cid = "item-holders-test-folder";
+    assert!(remember_announcements(cid, Vec::new()).is_empty());
+    assert!(
+        !READ_ANNOUNCEMENTS.lock().unwrap().contains_key(cid),
+        "nothing read, nothing kept"
+    );
     let first = remember_announcements(cid, vec![message(1), message(2)]);
     assert_eq!(first.iter().map(|m| m.nonce).collect::<Vec<_>>(), [2, 1]);
     // `gossip_recv` returns nothing new the second time.
