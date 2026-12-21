@@ -2,6 +2,34 @@
 //! The dedicated cursor leaves other consumers' reads untouched.
 use super::*;
 
+/// The holder announcements already read, per item folder. `gossip_recv`
+/// hands each one to this consumer once, so a second discovery of the same
+/// item would otherwise see none of the holders that announced before the
+/// first. Bounded by item and by announcement.
+static READ_ANNOUNCEMENTS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, Vec<GossipMessage>>>,
+> = std::sync::LazyLock::new(Default::default);
+const READ_ANNOUNCEMENT_ITEMS: usize = 64;
+const READ_ANNOUNCEMENTS_PER_ITEM: usize = 32;
+
+/// Adds a batch read for `cid` (oldest first) to what was read for it before,
+/// and returns all that is kept for it, newest first.
+fn remember_announcements(cid: &str, batch: Vec<GossipMessage>) -> Vec<GossipMessage> {
+    let Ok(mut read) = READ_ANNOUNCEMENTS.lock() else {
+        return batch.into_iter().rev().collect();
+    };
+    if !read.contains_key(cid) && read.len() >= READ_ANNOUNCEMENT_ITEMS {
+        if let Some(evicted) = read.keys().next().cloned() {
+            read.remove(&evicted);
+        }
+    }
+    let kept = read.entry(cid.to_owned()).or_default();
+    kept.extend(batch);
+    let excess = kept.len().saturating_sub(READ_ANNOUNCEMENTS_PER_ITEM);
+    kept.drain(..excess);
+    kept.iter().rev().cloned().collect()
+}
+
 struct AdoptingItem {
     home: PathBuf,
     cid: String,
@@ -77,11 +105,11 @@ impl crate::custody_pool_resolver::ItemHolderLookup for ProviderRegistry {
             let Some(batch) = response["data"]["messages"].as_array() else {
                 break;
             };
-            let messages: Vec<GossipMessage> = batch
+            let read: Vec<GossipMessage> = batch
                 .iter()
-                .rev()
                 .filter_map(|v| serde_json::from_value(v.clone()).ok())
                 .collect();
+            let messages = remember_announcements(cid, read);
             let replicas = content_availability_replicas(&messages, cid);
             if !replicas.is_empty() {
                 return replicas.into_iter().take(max).map(|r| r.node_did).collect();
@@ -129,4 +157,31 @@ async fn adopting_item_candidates_precede_known_members_only_for_the_matching_ci
         })
         .await;
     assert_eq!(candidates("payload"), ordinary);
+}
+
+#[cfg(test)]
+#[test]
+fn a_second_discovery_still_sees_the_holders_read_by_the_first() {
+    let message = |nonce: u64| GossipMessage {
+        sender_id: format!("holder-{nonce}"),
+        sender_nick: String::new(),
+        content: String::new(),
+        ts: nonce,
+        nonce,
+        signature: None,
+        sender_session_id: None,
+    };
+    let cid = "item-holders-test-folder";
+    let first = remember_announcements(cid, vec![message(1), message(2)]);
+    assert_eq!(first.iter().map(|m| m.nonce).collect::<Vec<_>>(), [2, 1]);
+    // `gossip_recv` returns nothing new the second time.
+    let again = remember_announcements(cid, Vec::new());
+    assert_eq!(again.iter().map(|m| m.nonce).collect::<Vec<_>>(), [2, 1]);
+    let many = remember_announcements(cid, (3..40).map(message).collect());
+    assert_eq!(many.len(), READ_ANNOUNCEMENTS_PER_ITEM);
+    assert_eq!(many[0].nonce, 39, "newest first, oldest dropped");
+    for n in 0..READ_ANNOUNCEMENT_ITEMS + 5 {
+        remember_announcements(&format!("item-holders-other-{n}"), vec![message(1)]);
+    }
+    assert!(READ_ANNOUNCEMENTS.lock().unwrap().len() <= READ_ANNOUNCEMENT_ITEMS);
 }

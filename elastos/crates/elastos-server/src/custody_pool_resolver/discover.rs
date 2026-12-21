@@ -24,12 +24,19 @@ pub(crate) async fn discover_item_pool<T: PoolSessionTransport>(
         return Err(PoolUnresolved);
     }
     let pool = share.pool();
+    let covers = |v: elastos_protected_content_contracts::VerifiedPoolDescriptorV1| {
+        v.admits_new_release().is_ok() && v.epoch_for(key).is_some()
+    };
+    // A descriptor this Home already keeps may serve past its validity for
+    // release continuity (#692); one from the network must be valid now, as
+    // in `refreshed_descriptor`, so a peer cannot replay an expired one.
     let matches = |d: &SignedPoolDescriptorAnyV1| {
         d.pool() == pool
             && d.verify(now)
                 .or_else(|_| d.verify_for_release_continuity(now))
-                .is_ok_and(|v| v.admits_new_release().is_ok() && v.epoch_for(key).is_some())
+                .is_ok_and(covers)
     };
+    let fresh = |d: &SignedPoolDescriptorAnyV1| d.pool() == pool && d.verify(now).is_ok_and(covers);
     let own = crate::custody_pool_descriptor::owner_descriptor(data_dir, now)
         .ok()
         .flatten()
@@ -54,7 +61,7 @@ pub(crate) async fn discover_item_pool<T: PoolSessionTransport>(
         .ok_or(PoolUnresolved)?;
     let ask = |peer: String| async move {
         let route = PoolMemberRouteV2::new(peer).ok()?;
-        client.describe(&route, pool).await.ok().filter(matches)
+        client.describe(&route, pool).await.ok().filter(fresh)
     };
     if let Ok(Some(d)) = tokio::time::timeout(budget / 2, ask(minter.clone())).await {
         return Ok(d);

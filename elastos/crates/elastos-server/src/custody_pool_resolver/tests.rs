@@ -1688,6 +1688,26 @@ async fn rejects_pool_without_the_items_epoch() {
     assert_eq!(t.calls.lock().unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn refuses_an_expired_descriptor_from_the_network() {
+    let (_dir, dir) = data_dir();
+    let (expired, _) = sign_v3_window_routed(pool_bundle(xwing, NOW), 1, NOW - 120, NOW - 60);
+    // The only thing wrong with it is its age: a kept copy would still serve.
+    assert_eq!(expired.pool(), descriptor(1).pool());
+    assert!(expired.verify(NOW).is_err());
+    let key = item_envelope(NOW);
+    assert!(expired
+        .verify_for_release_continuity(NOW)
+        .is_ok_and(|v| v.admits_new_release().is_ok() && v.epoch_for(&key).is_some()));
+    let t = FakeTransport::describing(&[expired.clone(), expired]);
+    assert!(discover_test(&dir, &t, true).await.is_err());
+    assert_eq!(
+        t.calls.lock().unwrap().len(),
+        2,
+        "minter and holder both asked"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn unresolved_when_no_route_answers_within_budget() {
     let (_dir, dir) = data_dir();

@@ -100,32 +100,22 @@ const MAX_KEYS: usize = 4096;
 const WINDOW: u64 = 60;
 static LIMITS: LazyLock<Mutex<Limits>> = LazyLock::new(Default::default);
 
+/// The item's single flight. `rate_limited` also counts the open against the
+/// wallet's ten a minute: the public viewer, where anyone with a wallet can
+/// start a discovery. The owner's own Home opens its held copies at will.
 fn flight(
     state: &GatewayState,
     wallet: &str,
     asset: &ViewerChainAsset,
     chain: u64,
     now: u64,
+    rate_limited: bool,
 ) -> Result<Arc<Flight>, UnlistedItemError> {
     use UnlistedItemError::RateLimited;
     let mut limits = LIMITS.lock().map_err(|_| RateLimited)?;
-    let wallet = (state.data_dir.clone(), wallet.to_ascii_lowercase());
-    if limits.wallets.len() >= MAX_KEYS {
-        limits.wallets.retain(|_, times| {
-            times
-                .back()
-                .is_some_and(|t| now.saturating_sub(*t) < WINDOW)
-        });
-        if limits.wallets.len() >= MAX_KEYS && !limits.wallets.contains_key(&wallet) {
-            return Err(RateLimited);
-        }
+    if rate_limited {
+        charge_wallet(&mut limits, state, wallet, now)?;
     }
-    let times = limits.wallets.entry(wallet).or_default();
-    times.retain(|t| now.saturating_sub(*t) < WINDOW);
-    if times.len() >= 10 {
-        return Err(RateLimited);
-    }
-    times.push_back(now);
     let key = (
         state.data_dir.clone(),
         chain,
@@ -145,6 +135,33 @@ fn flight(
     Ok(limits.items.entry(key).or_default().clone())
 }
 
+fn charge_wallet(
+    limits: &mut Limits,
+    state: &GatewayState,
+    wallet: &str,
+    now: u64,
+) -> Result<(), UnlistedItemError> {
+    use UnlistedItemError::RateLimited;
+    let wallet = (state.data_dir.clone(), wallet.to_ascii_lowercase());
+    if limits.wallets.len() >= MAX_KEYS {
+        limits.wallets.retain(|_, times| {
+            times
+                .back()
+                .is_some_and(|t| now.saturating_sub(*t) < WINDOW)
+        });
+        if limits.wallets.len() >= MAX_KEYS && !limits.wallets.contains_key(&wallet) {
+            return Err(RateLimited);
+        }
+    }
+    let times = limits.wallets.entry(wallet).or_default();
+    times.retain(|t| now.saturating_sub(*t) < WINDOW);
+    if times.len() >= 10 {
+        return Err(RateLimited);
+    }
+    times.push_back(now);
+    Ok(())
+}
+
 pub(in crate::api::gateway) async fn resolve_and_adopt_unlisted_item(
     state: &GatewayState,
     wallet: &str,
@@ -153,7 +170,7 @@ pub(in crate::api::gateway) async fn resolve_and_adopt_unlisted_item(
     now: u64,
 ) -> Result<String, UnlistedItemError> {
     use UnlistedItemError::*;
-    let flight = flight(state, wallet, asset, chain, now)?;
+    let flight = flight(state, wallet, asset, chain, now, true)?;
     let mut miss = flight.lock().await;
     let namespace = format!("eip155:{chain}");
     let network = wallet_chain_namespace_network(&namespace).ok_or(AccessUnavailable)?;
@@ -335,8 +352,8 @@ pub(super) async fn open_home_item(
         metadata_uri: None,
     };
     let now = crate::auth::now_ts();
-    let flight =
-        flight(state, &account.address, &asset, chain, now).map_err(download_unavailable!())?;
+    let flight = flight(state, &account.address, &asset, chain, now, false)
+        .map_err(download_unavailable!())?;
     let mut miss = flight.lock().await;
     let request = format!("download-item:{}:{}", asset.ledger, asset.token_id);
     item_access_at_head(

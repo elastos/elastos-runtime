@@ -387,6 +387,18 @@ async fn marketplace_open_discovers_unknown_pool() {
 }
 
 #[tokio::test]
+async fn reopening_a_held_copy_is_never_rate_limited() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let (asset, buyer, _, _) = fixture(true).await;
+    set_mock_protected_content_purchase_access_granted_at_head_only();
+    // More opens in one minute than the viewer's ten discoveries a wallet.
+    for open in 0..12 {
+        let result = marketplace_open(&asset, &buyer).await;
+        assert_eq!(result["status"], "ok", "open {open}: {result}");
+    }
+}
+
+#[tokio::test]
 async fn marketplace_open_still_custody_elsewhere_when_undiscoverable() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let (asset, buyer, _, _) = fixture(true).await;
