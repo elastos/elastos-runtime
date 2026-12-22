@@ -54,9 +54,9 @@ import { cardMenuMarkup, catalogCardControl, catalogSecondaryActions, formatBadg
 import {
   elaCityChannelUrl,
   planWithCurrentTerms,
+  sheetPlans,
   shopActionMarkup,
   shopFromAnswer,
-  subscribablePlans,
   subscribeSheetMarkup,
 } from "./src/shop-card.js";
 import { parseSubscribePlanAnswer, subscribePlanRequestBody } from "./src/subscribe-plan.js";
@@ -4500,19 +4500,33 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     els.detailContent.querySelector("[data-action='close-detail']")?.focus();
   }
 
-  function renderSubscribeSheet(shop) {
-    const key = shop.address;
-    els.detailContent.innerHTML = subscribeSheetMarkup(shop, {
+  function subscribeView(key) {
+    return {
       pending: pendingSubscriptions.get(key) || null,
       recorded: recordedSubscriptions.get(key) || null,
       note: subscribeNotes.get(key) || "",
       walletMissing: subscribeWalletMissing.has(key),
-    }, { formatPrice: formatMoney, stateLabel: subscribeStateLabel, closeIcon: icons.close });
+    };
+  }
+
+  function renderSubscribeSheet(shop) {
+    els.detailContent.innerHTML = subscribeSheetMarkup(shop, subscribeView(shop.address), {
+      formatPrice: formatMoney,
+      stateLabel: subscribeStateLabel,
+      closeIcon: icons.close,
+    });
     bindAppActions(els.detailContent);
+  }
+
+  // The channel as the page shows it now: a Refresh replaces every channel
+  // object, and an answer must land on the card the person sees.
+  function liveShop(shop) {
+    return state.shops.find((entry) => entry.address === shop.address) || shop;
   }
 
   function renderSubscribeSheetIfShowing(address) {
     if (currentSubscribeShop?.address === address && els.detailModal.classList.contains("active")) {
+      currentSubscribeShop = liveShop(currentSubscribeShop);
       renderSubscribeSheet(currentSubscribeShop);
     }
   }
@@ -4524,8 +4538,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A subscription is final once the chain reports it; the card says so at
   // once, as the index may take time to report it.
   function markShopState(shop, shopState) {
-    shop.state = shopState;
-    if (currentSubscribeShop === shop) {
+    liveShop(shop).state = shopState;
+    subscribeNotes.delete(shop.address);
+    subscribeWalletMissing.delete(shop.address);
+    if (currentSubscribeShop?.address === shop.address) {
       closeDetail();
     }
     render();
@@ -4575,7 +4591,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  function subscribeOutcome(shop, plan, outcome, answer) {
+  function subscribeOutcome(closureShop, plan, outcome, answer) {
+    const shop = liveShop(closureShop);
     const key = shop.address;
     if (outcome.kind === "complete" || outcome.kind === "already_subscribed") {
       showToast(outcome.kind === "complete"
@@ -4946,7 +4963,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           openSubscribeSheet(target.dataset.shop);
         }
         if (action === "subscribe-plan" && currentSubscribeShop) {
-          const plan = subscribablePlans(currentSubscribeShop)
+          const plan = sheetPlans(currentSubscribeShop, subscribeView(currentSubscribeShop.address))
             .find((entry) => String(entry.planId) === target.dataset.plan);
           if (plan) {
             subscribeToPlan(currentSubscribeShop, plan);

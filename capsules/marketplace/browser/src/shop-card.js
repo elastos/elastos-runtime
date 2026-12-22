@@ -91,6 +91,35 @@ export function subscribablePlans(shop) {
   return (shop?.plans || []).filter((plan) => plan.planId >= 1);
 }
 
+/**
+ * The sheet's rows: every plan the index offers, with the subscription this
+ * page holds (running, or recorded by Runtime) shown on the terms it pays,
+ * even once the index no longer lists that plan. The index's duration words
+ * stay only beside the index's own price.
+ */
+export function sheetPlans(shop, view) {
+  const plans = subscribablePlans(shop);
+  const agreed = view?.pending?.body?.agreed;
+  const held = agreed
+    ? { planId: view.pending.planId, price: agreed.price, payToken: agreed.pay_token }
+    : view?.recorded || null;
+  if (!held) {
+    return plans;
+  }
+  const index = plans.findIndex((plan) => plan.planId === held.planId);
+  const listed = index === -1 ? null : plans[index];
+  if (listed && listed.price === held.price && listed.payToken === held.payToken) {
+    return plans;
+  }
+  const shown = {
+    planId: held.planId,
+    label: listed?.label || `Plan ${held.planId}`,
+    price: held.price,
+    payToken: held.payToken,
+  };
+  return listed ? plans.map((plan, at) => (at === index ? shown : plan)) : [...plans, shown];
+}
+
 const SECONDS_PER_DAY = 86400n;
 
 /**
@@ -155,7 +184,7 @@ function planRowMarkup(plan, view, deps) {
  * walletMissing}`; `deps` is `{formatPrice, stateLabel, closeIcon}`.
  */
 export function subscribeSheetMarkup(shop, view, deps) {
-  const plans = subscribablePlans(shop);
+  const plans = sheetPlans(shop, view);
   const notes = [view.note, view.pending?.paused ? "Runtime keeps this subscription open. Check its status." : ""]
     .filter(Boolean)
     .map((note) => `<p class="store-inline-note offer-terms-note">${escapeHtml(note)}</p>`)

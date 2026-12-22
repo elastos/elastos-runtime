@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   planWithCurrentTerms,
+  sheetPlans,
   shopActionMarkup,
   subscribablePlans,
   subscribeSheetMarkup,
@@ -91,4 +92,22 @@ test("changed terms replace the plan, or drop it once inactive", () => {
   const odd = { ...current, duration: "0x3c" };
   assert.equal(planWithCurrentTerms(monthly, odd).duration, undefined);
   assert.equal(planWithCurrentTerms(monthly, { ...current, active: false }), null);
+});
+
+test("a recorded plan the index no longer lists still offers Continue on its recorded terms", () => {
+  const recorded = { planId: 3, price: "0x30", payToken: NATIVE, duration: "0x0", active: true };
+  const plans = sheetPlans(shop([monthly]), { recorded });
+  assert.deepEqual(plans.map((plan) => [plan.planId, plan.price]), [[1, "0x10"], [3, "0x30"]]);
+  const html = subscribeSheetMarkup(shop([monthly]), { recorded }, deps);
+  assert.match(html, /data-plan="3"[^>]*>Continue/);
+  assert.match(html, />48 ELA</);
+});
+
+test("a held plan shows the terms it pays, not the index's newer price", () => {
+  const pending = { planId: 1, paused: true, body: { agreed: { price: "0x9", pay_token: NATIVE } } };
+  const [plan] = sheetPlans(shop([monthly]), { pending });
+  assert.equal(plan.price, "0x9");
+  assert.equal(plan.duration, undefined, "the index's duration belongs to its own price");
+  const same = sheetPlans(shop([monthly]), { pending: { ...pending, body: { agreed: { price: "0x10", pay_token: NATIVE } } } });
+  assert.deepEqual(same, [monthly]);
 });
