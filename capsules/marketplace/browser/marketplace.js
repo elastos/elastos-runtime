@@ -1814,7 +1814,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
               ${!market && chip.count === 0 && chip.id !== "all" ? "disabled" : ""}>
         ${escapeHtml(chip.title)}${chip.count > 0 ? `<span class="n">${chip.count}</span>` : ""}
       </button>
-    `).join("") + unavailableChip;
+    `).join("");
     bindAppActions(els.mediaChips);
   }
 
@@ -1927,25 +1927,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         : groupExploreListings(marketShelf)
           .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
     if (!groups.length && !filteredLocalShelf.length) {
-      if (hiddenUnavailable > 0 && !state.showUnavailable) {
-        const hiddenDetail = hiddenUnavailable === 1
-          ? "1 unavailable item is hidden."
-          : `${hiddenUnavailable} unavailable items are hidden.`;
-        els.storeSections.innerHTML = `
-          ${notice}
-          ${marketNotice()}
-          ${emptyState("No available items right now", hiddenDetail, icons.media)}
-          <div class="store-empty-actions">
-            <button type="button" class="store-pill" data-action="toggle-unavailable">Show unavailable</button>
-          </div>
-        `;
-      } else {
-        els.storeSections.innerHTML = notice + marketNotice() + emptyState(
-          "Nothing of that kind",
-          "This shelf holds nothing in the kind you picked.",
-          icons.media,
-        );
-      }
+      els.storeSections.innerHTML = notice + marketNotice() + emptyState(
+        "Nothing of that kind",
+        "This shelf holds nothing in the kind you picked.",
+        icons.media,
+      );
       bindAppActions(els.storeSections);
       return;
     }
@@ -2506,8 +2492,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const payToken = String(listing.payToken || "").toLowerCase();
     // The zero address is the chain's native token: 18 decimals whether or
     // not this Home's table lists it, named by the table when it does.
+    const nativeSymbol = listing.chainNamespace === "eip155:20" ? "ELA" : "ETH";
     const token = payTokens.get(payToken)
-      || (payToken === NATIVE_PAY_TOKEN ? { symbol: "native", decimals: 18 } : null);
+      || (payToken === NATIVE_PAY_TOKEN ? { symbol: nativeSymbol, decimals: 18 } : null);
     if (!token) {
       return { value: compactUnits(full), unit: "units", title: `${full} base units of ${payToken}` };
     }
@@ -2650,7 +2637,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (previewMetadata.get(cid)) return Promise.resolve(previewMetadata.get(cid));
     if (!pendingMetadataReads.has(cid)) {
       pendingMetadataReads.set(cid, contentReader.json(cid, "metadata.json").then((document) => {
-        const meta = document ? { ...metadataFacts(document), preview: publicPreview(document) } : null;
+        const description = typeof document?.description === "string"
+          ? document.description.trim().slice(0, 320)
+          : "";
+        const meta = document
+          ? { ...metadataFacts(document), preview: publicPreview(document), ...(description ? { description } : {}) }
+          : null;
         previewMetadata.set(cid, meta);
         pendingMetadataReads.delete(cid);
         return meta;
@@ -2670,11 +2662,28 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   async function showOfferPreview(listing) {
     const slot = els.detailContent.querySelector("[data-offer-preview]");
     const uri = listing.asset.uri;
-    const cid = uri.startsWith("elastos://") ? cidOrEmpty(uri.slice("elastos://".length)) : "";
-    if (!slot || !cid) return;
-    const meta = await readListingMetadata(cid);
-    if (!slot.isConnected || currentOfferListing !== listing || !meta?.preview) return;
-    slot.innerHTML = previewButton(cid, listing.asset.title || meta.title || "Protected item", meta.preview);
+    const cid = uri.startsWith("elastos://")
+      ? cidOrEmpty(uri.slice("elastos://".length))
+      : cidOrEmpty(listing.metadataCid || "");
+    if (!slot) return;
+    const meta = cid ? await readListingMetadata(cid) : null;
+    if (!slot.isConnected || currentOfferListing !== listing) return;
+    const preview = meta?.preview || null;
+    const coverCid = meta?.coverCid || listing.asset.coverCid || "";
+    const description = meta?.description || "";
+    if (!preview && !coverCid && !description) return;
+    const title = listing.asset.title || meta?.title || "Protected item";
+    const stageHtml = (coverCid || preview) ? `
+      <div class="offer-preview-stage app-icon-raster${coverCid ? " thumb-pending" : ""}">
+        ${coverCid ? `<img class="app-icon-img" data-content-cid="${escapeAttr(coverCid)}" alt="${escapeAttr(title)}" data-cover="pending" draggable="false">` : ""}
+        <div class="video-fallback app-icon-glyph"${coverCid ? " hidden" : ""}>${spriteIcon(preview?.type === "audio" ? "i-music" : "i-play")}</div>
+        ${preview ? previewButton(cid, title, preview) : ""}
+      </div>
+    ` : "";
+    const descHtml = description
+      ? `<p class="offer-preview-desc">${escapeHtml(description)}</p>`
+      : "";
+    slot.innerHTML = `<div class="offer-preview-hero">${stageHtml}${descHtml}</div>`;
     slot.hidden = false;
     bindAppActions(slot);
   }
@@ -2702,7 +2711,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }));
     let learned = false;
     for (const entry of found) {
-      if (entry && entry.key && (entry.title || entry.coverCid || entry.fileName || entry.mimeType)) {
+      if (entry && entry.key && (entry.title || entry.coverCid || entry.fileName || entry.mimeType || entry.preview)) {
         listingMetadata.set(entry.key, entry);
         learned = true;
       }
