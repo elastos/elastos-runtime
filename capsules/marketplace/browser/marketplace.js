@@ -54,7 +54,7 @@ import { cardMenuMarkup, catalogCardControl, catalogSecondaryActions, formatBadg
 import { elaCityChannelUrl, shopActionMarkup, shopFromAnswer } from "./src/shop-card.js";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js?v=marketplace-20261218c";
-import { createPreviewDialog, publicPreview } from "./src/listing-preview.js";
+import { createInlineOfferPreview, createPreviewDialog, publicPreview } from "./src/listing-preview.js";
 import { sharedModelOffers, REMOTE_MODEL_ID, detailPublisher, rowSubtitle } from "./model-services.js?v=download-progress-20261112";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
 
@@ -231,6 +231,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   let currentOfferListing = null;
   let homeChromeReady = false;
   let lastHomeMenuManifestSignature = "";
+  let pendingImportLink = "";
 
   const els = {
     categoryList: document.querySelector("#category-list"),
@@ -257,6 +258,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   };
 
   const previewDialog = createPreviewDialog(els.previewDialog, contentReader);
+  const inlinePreview = createInlineOfferPreview(contentReader, {
+    onRestore: (stage) => bindAppActions(stage),
+  });
 
   const categories = [
     { id: "apps", label: "Apps", icon: "package" },
@@ -471,6 +475,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       if (event.key === "Escape" && els.detailModal.classList.contains("active")) {
         event.preventDefault();
+        if (inlinePreview.isActive()) {
+          inlinePreview.close({ restoreFocus: true });
+          return;
+        }
         closeDetail();
         return;
       }
@@ -2326,6 +2334,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // its file name: a card is never left with no name at all.
     const fileName = (meta && meta.fileName) || "";
     const title = (meta && meta.title) || listing.displayName || fileName || "Untitled";
+    const renderMediaCardByline = (metaHtml) => {
+      const initialSource = sellerByline(listing).replace(/^by\s+/i, "") || title || "E";
+      const initial = escapeHtml(initialSource.trim().charAt(0).toUpperCase() || "E");
+      return `
+        <div class="card-byline">
+          <span class="card-avatar" aria-hidden="true">${initial}</span>
+          <div class="card-title-group">
+            <h3 class="card-title" title="${escapeAttr(title)}">${escapeHtml(title)}</h3>
+            <div class="card-meta mono" title="${escapeAttr(listing.displayName || "")}">${metaHtml}</div>
+          </div>
+        </div>
+        <div class="card-progress">${buyStateNoteMarkup(listing)}</div>`;
+    };
     const cover = meta && meta.coverCid ? escapeAttr(meta.coverCid) : "";
     // The type the item's own document names, when the market gave only a
     // kind (or nothing) for it.
@@ -2352,9 +2373,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           ${statusTag(state, listing)}
         </div>
         <div class="card-body">
-          <h3 class="card-title" title="${escapeAttr(title)}">${escapeHtml(title)}</h3>
-          <div class="card-meta">${state === "owned" ? escapeHtml(sellerByline(listing) || ownedLabel(listing)) : `${stock}${seller}`}</div>
-          <div class="card-progress">${buyStateNoteMarkup(listing)}</div>
+          ${renderMediaCardByline(state === "owned" ? escapeHtml(sellerByline(listing) || ownedLabel(listing)) : `${stock}${seller}`)}
         </div>
         <div class="card-foot">
           ${priceBlock(listing, state)}
@@ -2383,9 +2402,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ${meta?.preview ? previewButton(listing.metadataCid, title, meta.preview) : ""}
       </div>
       <div class="card-body">
-        <h3 class="card-title" title="${escapeAttr(title)}">${escapeHtml(title)}</h3>
-        <div class="card-meta mono" title="${escapeAttr(listing.displayName)}">${escapeHtml(mediaCardSubtitle(listing, title))}</div>
-        <div class="card-progress">${buyStateNoteMarkup(listing)}</div>
+        ${renderMediaCardByline(escapeHtml(mediaCardSubtitle(listing, title)))}
       </div>
       <div class="card-foot">
         <div>${priceBlock(listing, state)}${state === "owned" ? "" : `<div class="stock">${stock}</div>`}</div>
@@ -2661,11 +2678,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   async function showOfferPreview(listing) {
     const slot = els.detailContent.querySelector("[data-offer-preview]");
+    if (!slot) return;
+    if (inlinePreview.reattachStage(slot, marketItemKey(listing.item))) {
+      els.detailContent.querySelector(".modal-header > .app-icon")?.remove();
+      return;
+    }
     const uri = listing.asset.uri;
     const cid = uri.startsWith("elastos://")
       ? cidOrEmpty(uri.slice("elastos://".length))
       : cidOrEmpty(listing.metadataCid || "");
-    if (!slot) return;
     const meta = cid ? await readListingMetadata(cid) : null;
     if (!slot.isConnected || currentOfferListing !== listing) return;
     const preview = meta?.preview || null;
@@ -2683,6 +2704,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const descHtml = description
       ? `<p class="offer-preview-desc">${escapeHtml(description)}</p>`
       : "";
+    if (stageHtml) {
+      els.detailContent.querySelector(".modal-header > .app-icon")?.remove();
+    }
     slot.innerHTML = `<div class="offer-preview-hero">${stageHtml}${descHtml}</div>`;
     slot.hidden = false;
     bindAppActions(slot);
@@ -3611,7 +3635,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     els.detailContent.innerHTML = `
       <header class="modal-header">
-        ${offerSheetIcon(listing)}
+        ${listing.asset.coverCid ? "" : offerSheetIcon(listing)}
         <div class="modal-title-section">
           <div class="modal-title">${escapeHtml(listing.asset.title || "Protected item")}</div>
           ${readabilityCopy ? `<div class="modal-developer">${escapeHtml(readabilityCopy)}</div>` : ""}
@@ -4192,6 +4216,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function closeDetail() {
+    inlinePreview.close();
     detailModels?.destroy();
     detailModels = null;
     els.detailModal.classList.remove("active");
@@ -4404,6 +4429,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       noteListingOnCard(result.listing);
       openOfferSheet(result.listing);
     } catch (error) {
+      if ((error?.code === "custody_elsewhere" || error?.answer?.code === "custody_elsewhere")
+          && typeof showConnectPoolForImport === "function") {
+        showConnectPoolForImport(value);
+        return;
+      }
       showToast(publicError(error.message, "That listing could not be added."), true);
     } finally {
       importInFlight = false;
@@ -4411,6 +4441,38 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       els.importSubmit.removeAttribute("aria-busy");
       render();
     }
+  }
+
+  function showConnectPoolForImport(link) {
+    inlinePreview.close();
+    detailModels?.destroy();
+    detailModels = null;
+    currentOfferListing = null;
+    pendingImportLink = String(link || "").trim();
+    detailPreviousFocus = document.activeElement;
+    els.detailContent.innerHTML = `
+      <header class="modal-header">
+        <span class="app-icon gradient-blue modal-icon-size" aria-hidden="true">${icons.package}</span>
+        <div class="modal-title-section">
+          <div class="modal-title">Connect hosting pool</div>
+          <div class="modal-developer">Required to read listings from the shared pool</div>
+        </div>
+        <button class="modal-close" type="button" data-action="close-detail" aria-label="Close">${icons.close}</button>
+      </header>
+      <div class="modal-body">
+        <p class="store-inline-note offer-terms-note">${escapeHtml(CUSTODY_ELSEWHERE_COPY)} Approve the passkey prompt to connect this Home and open the listing.</p>
+      </div>
+      <footer class="modal-footer">
+        <div class="modal-footer-price"></div>
+        <div class="modal-footer-actions">
+          <button class="modal-btn primary" type="button" data-action="connect-default-pool" data-retry-import="true">Connect default hosting pool</button>
+          <button class="modal-btn secondary" type="button" data-action="close-detail">Close</button>
+        </div>
+      </footer>
+    `;
+    bindAppActions(els.detailContent);
+    els.detailModal.classList.add("active");
+    els.detailContent.querySelector("[data-action='close-detail']")?.focus();
   }
 
   function openInboxFromMarketplace() {
@@ -4732,7 +4794,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  async function connectDefaultHostingPool(ledger, tokenId) {
+  async function connectDefaultHostingPool(ledger, tokenId, { retryImport = false } = {}) {
     if (defaultPoolConnectPending) return;
     defaultPoolConnectPending = true;
     const request = { schema: DEFAULT_POOL_CONNECT_SCHEMA };
@@ -4751,11 +4813,31 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (!response.ok || body.configured !== true) {
         throw new Error(body.detail || body.error || "The default hosting pool could not be connected.");
       }
-      // The card and the sheet stop saying the pool is not connected; the
-      // next click checks the item again.
-      clearCustodyOverride(ledger, tokenId);
+      if (ledger && tokenId) {
+        clearCustodyOverride(ledger, tokenId);
+      }
       render();
       showToast(body.connected === true ? "Default hosting pool connected." : "This Home already uses the default hosting pool.", false);
+      if (retryImport && pendingImportLink) {
+        const retryLink = pendingImportLink;
+        pendingImportLink = "";
+        if (els.detailModal.classList.contains("active") && !currentOfferListing) {
+          closeDetail();
+        }
+        await importListing(retryLink);
+        return;
+      }
+      if (ledger && tokenId && currentOfferListing && catalogLedgerKey(currentOfferListing.item) === catalogLedgerKey({ ledger, tokenId })) {
+        try {
+          const refreshed = await readMarketListing({ item: { ledger, token_id: tokenId } }, newActionId());
+          if (!refreshed.legacy && refreshed.listing) {
+            noteListingOnCard(refreshed.listing);
+            openOfferSheet(refreshed.listing);
+          }
+        } catch {
+          // Leave toast visible; clicking the item again retries with the connected pool.
+        }
+      }
     } catch (error) {
       showToast(String(error?.message || "The default hosting pool could not be connected."), true);
     } finally {
@@ -4817,7 +4899,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           refreshMediaSurface(target);
         }
         if (action === "play-preview") {
-          void previewDialog.play(target);
+          const inlineStage = els.detailModal.contains(target) ? target.closest(".offer-preview-stage") : null;
+          if (inlineStage) {
+            void inlinePreview.play(target, inlineStage, currentOfferListing ? marketItemKey(currentOfferListing.item) : "");
+          } else {
+            void previewDialog.play(target);
+          }
         }
         if (action === "retry-market") {
           if (state.catalogLoading) {
@@ -4914,7 +5001,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           openWalletForApproval();
         }
         if (action === "connect-default-pool") {
-          void connectDefaultHostingPool(target.dataset.ledger, target.dataset.token);
+          void connectDefaultHostingPool(target.dataset.ledger, target.dataset.token, {
+            retryImport: target.dataset.retryImport === "true",
+          });
         }
         if (action === "share-listing") {
           showShareListing(target.dataset.mint);

@@ -22,25 +22,26 @@
    Design tokens — Proposal A "Studio"
    ============================================================ */
 .media-studio {
-  --bg:            #0F1014;
-  --bg-sidebar:    #0A0B0E;
-  --surface:       #15161B;
-  --surface-2:     #1B1D23;
-  --surface-3:     #1E2027;
-  --field:         #16171C;
-  --border:        #22242B;
-  --border-strong: #2A2D36;
-  --text:          #F2F3F5;
-  --text-2:        #C9CBD2;
-  --muted:         #9A9DA8;
-  --faint:         #8A8E9A;
-  --accent:        #4A63F0;   /* fills (white text on top) */
-  --accent-hover:  #5B73F5;
-  --accent-text:   #9AABFF;   /* accent used as text on dark */
-  --accent-soft:   #1C1F2B;
-  --success:       #7FD6A8;
-  --danger:        #FFB4A8;
-  --overlay:       rgba(10, 11, 14, 0.75);
+  --bg:            #121212;
+  --bg-sidebar:    #0d0d0d;
+  --surface:       #1a1a1a;
+  --surface-2:     #1e1e1e;
+  --surface-3:     #242424;
+  --field:         #1e1e1e;
+  --border:        #2a2a2a;
+  --border-strong: #363636;
+  --text:          #f2f3f5;
+  --text-2:        #d1d5db;
+  --muted:         #9ca3af;
+  --faint:         #7c8290;
+  --accent:        #3b82f6;   /* fills (white text on top) */
+  --accent-hover:  #60a5fa;
+  --accent-text:   #93c5fd;   /* accent used as text on dark */
+  --accent-soft:   rgba(59, 130, 246, 0.16);
+  --price-color:   #34d399;
+  --success:       #34d399;
+  --danger:        #f87171;
+  --overlay:       rgba(10, 11, 14, 0.78);
 
   --radius-sm: 8px;
   --radius:    12px;
@@ -242,7 +243,7 @@
   margin-top: auto;
 }
 .media-studio .card.doc .card-foot { padding: 4px 8px 8px; border-top: 0; }
-.media-studio .price { font-family: var(--mono); font-size: 16px; font-weight: 600; white-space: nowrap; }
+.media-studio .price { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--price-color); white-space: nowrap; }
 .media-studio .price small { font-size: 12px; color: var(--muted); font-weight: 400; }
 .media-studio .card.doc .price { font-size: 14px; }
 .media-studio .card.doc .price small { font-size: 11px; }

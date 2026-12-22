@@ -3539,11 +3539,12 @@ async function run() {
     await previewButton.waitFor();
     assert(previewRequests().length === 0, "Opening the listing must not fetch the preview");
     await previewButton.press("Enter");
-    await frame.locator("#listing-preview[open] [data-retry-preview]").waitFor();
+    const inlineRetry = frame.locator("#detail-modal.active .offer-preview-stage [data-retry-preview]");
+    await inlineRetry.waitFor();
     assert(previewRequests().length === 1 && previewRequests()[0].token === normalToken,
       "Preview must read only the advertised clip with the current Home token");
-    await frame.locator("#listing-preview [data-retry-preview]").press("Escape");
-    await frame.locator("#listing-preview").waitFor({ state: "hidden" });
+    await inlineRetry.press("Escape");
+    await frame.locator("#detail-modal.active .offer-preview-stage.is-playing").waitFor({ state: "detached" });
     assert(paymentRequests() === paymentsBeforePreview
       && await previewButton.evaluate((button) => button === document.activeElement),
       "Closing a failed preview returns to the same listing without starting a purchase");

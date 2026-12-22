@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createContentReader, MAX_PREVIEW_BYTES } from "./content-reads.js";
-import { createPreviewDialog, publicPreview } from "./listing-preview.js";
+import { createInlineOfferPreview, createPreviewDialog, publicPreview } from "./listing-preview.js";
 
 const CID = "bafy" + "a".repeat(55);
 const header = Uint8Array.from([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109]);
@@ -143,4 +143,68 @@ test("leaving before a preview arrives aborts the read and prevents delayed play
   finish(new Blob([header]));
   await pending;
   assert.equal(dialog.open, false);
+});
+
+test("inline Offer Sheet preview plays, surfaces retry on error, and restores stage on close", async (t) => {
+  const revoked = [];
+  t.mock.method(URL, "revokeObjectURL", (url) => revoked.push(url));
+  t.mock.method(URL, "createObjectURL", () => "blob:inline");
+  class StageElement extends Element {
+    classList = {
+      items: new Set(),
+      add: (cls) => this.items?.add?.(cls) ?? undefined,
+      remove: (cls) => this.items?.delete?.(cls) ?? undefined,
+    };
+    children = [];
+    closest() { return null; }
+    querySelector(sel) {
+      if (sel === '[data-action="play-preview"]') return { focus: () => {} };
+      return null;
+    }
+    set innerHTML(val) { this._html = val; this.children = []; }
+    get innerHTML() { return this._html || '<button data-action="play-preview">Preview</button>'; }
+    append(...nodes) { this.children.push(...nodes); }
+  }
+  const origAdd = StageElement.prototype.classList;
+  const stage = new StageElement();
+  const classes = new Set();
+  stage.classList = {
+    add: (c) => classes.add(c),
+    remove: (c) => classes.delete(c),
+    contains: (c) => classes.has(c),
+  };
+  stage.isConnected = true;
+  let calls = 0;
+  let restored = 0;
+  globalThis.document = {
+    createElement: (tag) => {
+      const el = new StageElement();
+      el.tagName = tag.toUpperCase();
+      el.isConnected = true;
+      return el;
+    },
+  };
+  t.after(() => { delete globalThis.document; });
+  const inline = createInlineOfferPreview(
+    { preview: async () => (++calls === 1 ? null : new Blob([header])) },
+    { onRestore: () => { restored += 1; } },
+  );
+  const button = { dataset: { previewType: "video", previewCid: CID, previewTitle: "Clip", previewDuration: "5" } };
+  await inline.play(button, stage, "item-1");
+  assert.equal(classes.has("is-playing"), true);
+  assert.equal(stage.dataset.inlinePreviewActive, "true");
+  assert.equal(inline.isActive("item-1"), true);
+  const bar = stage.children[1];
+  const retry = bar.children[1].children[0];
+  assert.equal(retry.hidden, false);
+  await inline.play(button, stage, "item-1");
+  const player = stage.children[0].children[0];
+  player.duration = 5;
+  player.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(player.played, true);
+  inline.close({ restoreFocus: true });
+  assert.equal(classes.has("is-playing"), false);
+  assert.equal(inline.isActive("item-1"), false);
+  assert.equal(restored, 1);
+  assert.deepEqual(revoked, ["blob:inline"]);
 });
