@@ -164,3 +164,30 @@ fn a_record_written_for_another_principal_or_channel_does_not_load() {
     write_owner_only_bytes(&path, &serde_json::to_vec(&swapped).unwrap()).unwrap();
     assert!(load_runtime_subscription(dir.path(), PRINCIPAL, &record("a").key()).is_err());
 }
+
+#[test]
+fn a_stored_record_with_fields_from_a_later_version_still_loads() {
+    let dir = data_dir();
+    let original = record("a");
+    create_runtime_subscription(dir.path(), &original).unwrap();
+    let path = runtime_subscription_path(dir.path(), PRINCIPAL, &original.key()).unwrap();
+    let mut stored = serde_json::to_value(&original).unwrap();
+    stored["later_field"] = serde_json::json!("kept by a newer Runtime");
+    stored["terms"]["later_field"] = serde_json::json!(1);
+    stored["progress"]["pending"]["later_field"] = serde_json::json!(true);
+    write_owner_only_bytes(&path, &serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert_eq!(
+        load_runtime_subscription(dir.path(), PRINCIPAL, &original.key()).unwrap(),
+        Some(original.clone())
+    );
+
+    // A known field with a value outside its rules is still refused.
+    let mut invalid = stored.clone();
+    invalid["terms"]["price"] = serde_json::json!("0x0");
+    write_owner_only_bytes(&path, &serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert!(load_runtime_subscription(dir.path(), PRINCIPAL, &original.key()).is_err());
+    let mut invalid = stored;
+    invalid["attempt_id"] = serde_json::json!("not-an-attempt");
+    write_owner_only_bytes(&path, &serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert!(load_runtime_subscription(dir.path(), PRINCIPAL, &original.key()).is_err());
+}
