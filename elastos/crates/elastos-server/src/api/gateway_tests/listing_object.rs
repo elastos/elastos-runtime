@@ -162,6 +162,9 @@ pub(super) struct ListingChainFixture {
     /// This op is recorded and then never answered, the way a stalled RPC
     /// leaves a read hanging.
     pub(super) never_answers: Option<&'static str>,
+    /// The whole provider answer to `resolve_channel_subscription`; `None`
+    /// answers that the market does not acknowledge the channel.
+    pub(super) channel_subscription: Option<Value>,
     pub(super) requests: Vec<Value>,
 }
 
@@ -382,6 +385,10 @@ impl ListingChainStub {
                 listing_stub_error("upstream_rpc_error")
             }
             Some("resolve_protected_content_purchase") => fixture.purchase_answer(request),
+            Some("resolve_channel_subscription") => fixture
+                .channel_subscription
+                .clone()
+                .unwrap_or_else(|| listing_stub_error("channel_not_acknowledged")),
             Some("prepare_transaction") if fixture.prepare_unavailable => {
                 listing_stub_error("upstream_rpc_error")
             }

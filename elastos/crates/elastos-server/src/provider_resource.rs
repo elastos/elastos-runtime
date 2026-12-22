@@ -273,7 +273,7 @@ fn object_operation_action(op: &str) -> Option<Action> {
         // Keep the previous Stable's object authority contract until a Stable
         // updater accepts the Buy declaration. Wallet approval and exact
         // purchase settlement remain separate requirements in the coordinator.
-        "buy" | "buy_offer" => Some(Action::Write),
+        "buy" | "buy_offer" | "subscribe_plan" => Some(Action::Write),
         "delete_permanently" | "empty_trash" => Some(Action::Delete),
         _ => None,
     }
@@ -409,6 +409,7 @@ fn object_resource(op: &str) -> Result<String, String> {
             "import_runtime_custody",
             "buy",
             "buy_offer",
+            "subscribe_plan",
             "download_owned_copy",
             "open_viewer",
             "read_viewer",

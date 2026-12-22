@@ -518,6 +518,8 @@ impl RuntimeTransactionEffect {
                     "protected_content_creator_mint"
                         | "protected_content_purchase_approval"
                         | "protected_content_purchase_buy"
+                        | "marketplace_subscription_approval"
+                        | "marketplace_subscription_subscribe"
                 )
             )
     }
@@ -726,6 +728,8 @@ impl RuntimeTransactionEffect {
                 "protected_content_creator_mint"
                     | "protected_content_purchase_approval"
                     | "protected_content_purchase_buy"
+                    | "marketplace_subscription_approval"
+                    | "marketplace_subscription_subscribe"
             )
         ) {
             return Ok(None);

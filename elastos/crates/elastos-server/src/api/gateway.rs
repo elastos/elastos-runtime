@@ -107,6 +107,8 @@ mod gateway_marketplace_channels;
 mod gateway_marketplace_directory;
 #[path = "gateway_marketplace_listing.rs"]
 pub(crate) mod gateway_marketplace_listing;
+#[path = "gateway_marketplace_subscribe.rs"]
+mod gateway_marketplace_subscribe;
 #[path = "gateway_model_remote.rs"]
 mod gateway_model_remote;
 #[path = "gateway_model_service.rs"]
@@ -242,6 +244,9 @@ use gateway_marketplace_buy_reconcile::*;
 use gateway_marketplace_channels::*;
 use gateway_marketplace_directory::*;
 use gateway_marketplace_listing::*;
+pub(crate) use gateway_marketplace_subscribe::{
+    runtime_subscribe_plan_via_gateway, RuntimeSubscribeRefusal,
+};
 use gateway_origin::*;
 use gateway_passkey_step_up::*;
 #[cfg(test)]

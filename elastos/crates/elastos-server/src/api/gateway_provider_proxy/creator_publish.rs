@@ -489,7 +489,7 @@ pub(super) async fn gateway_provider_proxy_inner(
             // A market purchase is the Marketplace's own surface: the page
             // that showed the buyer the offer is the only one that may ask to
             // buy it on those terms.
-            "buy_offer" => &[MARKETPLACE_CAPSULE_ID],
+            "buy_offer" | "subscribe_plan" => &[MARKETPLACE_CAPSULE_ID],
             _ => {
                 return (
                     StatusCode::NOT_FOUND,
@@ -896,6 +896,7 @@ pub(super) async fn gateway_provider_proxy_inner(
             || op == "discard_protection"
             || op == "buy"
             || op == "buy_offer"
+            || op == "subscribe_plan"
             || op == "download_owned_copy"
         {
             match runtime_wallet_authority(&required) {
@@ -1114,6 +1115,7 @@ fn protected_content_object_operation(operation: &str) -> bool {
             | "import_runtime_custody"
             | "buy"
             | "buy_offer"
+            | "subscribe_plan"
             | "download_owned_copy"
             | "open_viewer"
             | "read_viewer"

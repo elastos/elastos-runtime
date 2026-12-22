@@ -1315,6 +1315,7 @@ mod remote_engine;
 mod remote_model;
 mod room;
 mod site_publication;
+mod subscribe_plan;
 // AUDIT-REPRO J2 (red tests, no fix).
 mod audit_j2_catalog;
 mod stab_s2_member_share_link_import;

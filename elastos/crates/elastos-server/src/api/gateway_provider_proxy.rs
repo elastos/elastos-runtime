@@ -1018,6 +1018,7 @@ fn library_operation_needs_runtime_coordinator(op: &str) -> bool {
             | "import_runtime_custody"
             | "buy"
             | "buy_offer"
+            | "subscribe_plan"
             | "download_owned_copy"
             | "open_viewer"
             | "read_viewer"
