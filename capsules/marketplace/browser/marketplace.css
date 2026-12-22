@@ -1107,6 +1107,7 @@ button {
   bottom: 24px;
   left: 50%;
   z-index: 2000;
+  pointer-events: none;
   padding: 12px 24px;
   border-radius: 8px;
   color: var(--el-bg);
