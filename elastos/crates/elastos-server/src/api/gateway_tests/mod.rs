@@ -1275,6 +1275,7 @@ async fn wallet_chain_test_state_with_shared_wallet_provider(
 include!("support_providers.rs");
 include!("support_runtime.rs");
 
+mod approval_state_machine;
 mod assistant_workspace_v2;
 mod browser_profile;
 mod browser_reconciliation;

@@ -5029,6 +5029,8 @@ async function run() {
     assert(!/provider launch failed/.test(errorText || ""), "Marketplace must not expose raw internal load errors", { errorText });
     const errorMessagesBeforeRetry = (await readHomeMessages(page)).filter((entry) => entry.type === "home:menu-manifest").length;
     await errorFrame.locator('[data-action="retry"]').click();
+    await errorFrame.locator('[data-destination="media"]').waitFor({ state: "visible" });
+    await errorFrame.locator('[data-destination="discover"]').click();
     await errorFrame.locator('.store-row[data-app="people"]').first().waitFor();
     const errorMessagesAfterRetry = (await readHomeMessages(page)).filter((entry) => entry.type === "home:menu-manifest").length;
     assert(errorMessagesAfterRetry === errorMessagesBeforeRetry, "Marketplace must deduplicate unchanged menu manifests across retry");
