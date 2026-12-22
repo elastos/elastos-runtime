@@ -525,6 +525,7 @@ pub(crate) async fn runtime_subscribe_plan_via_gateway(
     if agreed.plan_id == 0
         || validate_wallet_evm_address(&input.channel, "channel").is_err()
         || input.channel != input.channel.to_ascii_lowercase()
+        || input.channel == RUNTIME_CUSTODY_NATIVE_PAY_TOKEN
         || validate_wallet_evm_address(&agreed.pay_token, "pay_token").is_err()
         || agreed.pay_token != agreed.pay_token.to_ascii_lowercase()
         || crate::protected_content_runtime::validate_runtime_custody_canonical_quantity(
@@ -647,8 +648,10 @@ async fn existing_attempt(
     agreed: &RuntimeSubscriptionTerms,
     resolved: &RuntimeCustodyCreatorAccount,
 ) -> anyhow::Result<Option<RuntimeSubscriptionRecord>> {
+    let same_account = record.account_id == resolved.account_id
+        && record.address.eq_ignore_ascii_case(&resolved.address);
     if let RuntimeSubscriptionProgress::Complete { .. } = record.progress {
-        if record.account_id == resolved.account_id {
+        if same_account {
             let read = read_channel_subscription(
                 state,
                 &record.key(),
@@ -672,9 +675,10 @@ async fn existing_attempt(
     let same_terms = record.terms.plan_id == agreed.plan_id
         && record.terms.price == agreed.price
         && record.terms.pay_token == agreed.pay_token;
-    // Nothing asked of the Wallet yet: the attempt is free to give way.
+    // Nothing asked of the Wallet yet: the attempt gives way to new terms
+    // or to the account the Wallet defaults to now.
     if unraised(state, &record, first_stage(&record)) {
-        if same_terms {
+        if same_terms && same_account {
             return Ok(Some(record));
         }
         retire(state, &record)?;
