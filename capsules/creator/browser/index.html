@@ -7,7 +7,7 @@
   <title>Elacity Creator · ElastOS</title>
   <script src="./elastos-theme.js"></script>
   <link rel="stylesheet" href="./elastos-ui.css">
-  <link rel="stylesheet" href="style.css?v=creator-20261222a">
+  <link rel="stylesheet" href="style.css?v=creator-20261222b">
 </head>
 <body>
   <section id="locked-shell" class="locked-shell hidden">
@@ -103,9 +103,10 @@
 
         <div id="channel-create-config" class="channel-create-panel hidden" aria-live="polite">
           <div class="channel-create-head">
-            <h3>Create a Public Channel</h3>
+            <h3>Create a Private Channel</h3>
             <button id="btn-cancel-channel" class="btn btn-sm btn-secondary" type="button">Cancel</button>
           </div>
+          <p class="hint">Only your account can publish into this channel.</p>
           <div class="field">
             <label for="new-channel-name">Channel name <span class="required">*</span></label>
             <input id="new-channel-name" type="text" maxlength="120" placeholder="e.g. Anders Studio" autocomplete="off">

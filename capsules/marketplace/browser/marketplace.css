@@ -2241,35 +2241,162 @@ button {
   display: flex;
   align-items: center;
   gap: 4px;
-  margin: 0 -12px;
-  padding: 4px 12px 4px 6px;
+  margin: 0 -12px 2px;
+  padding: 2px 12px 2px 4px;
   background: var(--bg-page);
 }
 
 :root[data-el-form-factor="phone"] .store-title {
   margin: 0;
-  font-size: 22px;
+  font-size: 18px;
+  line-height: 1.2;
 }
 
 :root[data-el-form-factor="phone"] .media-head {
-  margin: 0 0 8px;
-  gap: 8px;
+  margin: 0 0 6px;
+  gap: 6px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .segmented {
   width: 100%;
   display: grid;
   grid-template-columns: repeat(3, 1fr);
+  padding: 2px;
+  gap: 2px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .add-form {
+  width: 100%;
+  gap: 6px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .add-input {
   height: 44px;
   width: 100%;
+  padding: 0 10px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio #import-listing-submit {
+  padding: 0 10px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .toolbar {
-  margin: 0 0 12px;
+  margin: 0 0 8px;
   gap: 6px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .select {
+  max-width: 132px;
+  padding: 0 24px 0 8px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .section {
+  gap: 8px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .section:not(:first-child) {
+  margin-top: 20px;
+}
+
+@media (max-width: 900px) {
+  .media-studio .store-sidebar {
+    padding: 6px 12px;
+  }
+
+  .media-studio .store-product-name {
+    font-size: 16px;
+    margin-bottom: 4px;
+  }
+
+  .media-studio .store-product-context,
+  .media-studio .store-nav-section-label,
+  .media-studio .store-nav-categories {
+    display: none;
+  }
+
+  .media-studio .store-search {
+    margin-bottom: 6px;
+  }
+
+  .media-studio .store-search-input {
+    padding: 5px 10px 5px 28px;
+    font-size: 13px;
+  }
+
+  .media-studio .store-nav {
+    gap: 4px;
+  }
+
+  .media-studio .store-nav-item {
+    padding: 4px 10px;
+    min-height: 32px;
+    font-size: 13px;
+  }
+
+  .media-studio .store-main {
+    padding: 8px 12px 24px;
+  }
+
+  .media-studio .store-title {
+    margin: 0 0 6px;
+    font-size: 20px;
+  }
+
+  .media-studio .media-head {
+    margin: 0 0 6px;
+    gap: 6px;
+  }
+
+  .media-studio .segmented {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .media-studio .segmented button {
+    height: 32px;
+    padding: 0 6px;
+    font-size: 13px;
+  }
+
+  .media-studio .add-form {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .media-studio .add-input {
+    width: 100%;
+    height: 36px;
+    padding: 0 10px;
+  }
+
+  .media-studio .toolbar {
+    gap: 6px;
+    margin: 0 0 8px;
+  }
+
+  .media-studio .chip {
+    height: 30px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  .media-studio .select {
+    height: 30px;
+    padding: 0 24px 0 8px;
+    font-size: 12px;
+    max-width: 136px;
+  }
+
+  .media-studio .section {
+    gap: 8px;
+  }
+
+  .media-studio .section-head h2 {
+    font-size: 17px;
+  }
 }
 
 /* Row actions keep their 28 px pill but take a 44 px target: the transparent

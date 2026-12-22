@@ -1320,7 +1320,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function focusListing(mintId) {
     const button = els.storeSections.querySelector(`.card-actions [data-action="open-media"][data-mint="${mintId}"]`);
-    button?.focus({ preventScroll: true });
+    if (button) {
+      try { window.focus?.(); } catch {}
+      button.focus({ preventScroll: true });
+      if (document.activeElement !== button) {
+        button.setAttribute("tabindex", "0");
+        button.focus({ preventScroll: true });
+      }
+    }
     return button?.closest(".card");
   }
 
@@ -1540,7 +1547,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       || els.storeSections.querySelector?.('[data-action="card-menu"]:focus');
     const focusedAction = menu?.parentElement.contains(document.activeElement)
       ? document.activeElement.dataset.action : null;
-    const open = state.mediaTab === "mine" && els.storeSections.querySelector?.('.card-actions [data-action="open-media"]:focus');
+    const activeOpen = document.activeElement?.matches?.('.card-actions [data-action="open-media"]')
+      && els.storeSections.contains(document.activeElement)
+      ? document.activeElement
+      : null;
+    const open = state.mediaTab === "mine"
+      && (activeOpen || els.storeSections.querySelector?.('.card-actions [data-action="open-media"]:focus'));
     drawSections();
     if (open && !open.isConnected) focusListing(open.dataset.mint);
     if (menu && !menu.isConnected) {

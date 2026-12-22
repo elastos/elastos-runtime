@@ -845,7 +845,7 @@ pub(in crate::api::gateway) async fn creator_channels_response(
 /// The question asked is `fetchChannels(query: { access: "mint:0x…" })`, which
 /// the directory answers with the channels that account may publish into.
 ///
-/// Not `creator`: a public channel is mintable by anyone, so the set a creator
+/// Merges newly created local channels with any discovered directory entries.
 /// can use is wider than the set they made -- on this Home the configured
 /// channel is one the creator did not create, and a `creator` filter returns
 /// nothing at all for them.

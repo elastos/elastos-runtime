@@ -1,4 +1,4 @@
-//! Base V3 public channel creation transaction assembly and receipt verification.
+//! Base V3 private channel creation transaction assembly and receipt verification.
 
 use super::*;
 
@@ -10,7 +10,7 @@ const CREATE_CHANNEL_SELECTOR: &str = "0xc384baa2";
 const CHANNEL_CREATED_TOPIC0: &str =
     "0x4ae6ef95ddade103ca67593cd4cf68dda177aa1054ad4eeb4963d2c3df44702e";
 const CHANNEL_TYPE_DIGITAL_CONTENT: u8 = 1;
-const CHANNEL_SCOPE_PUBLIC: u8 = 1;
+const CHANNEL_SCOPE_PRIVATE: u8 = 2;
 const MAX_CHANNEL_NAME_CHARS: usize = 120;
 const MAX_CHANNEL_URI_CHARS: usize = 256;
 
@@ -49,7 +49,7 @@ pub(super) fn encode_create_channel_call(name: &str, uri: &str) -> Result<String
     let config_off = uri_off + enc_uri.len();
 
     bytes.extend_from_slice(&abi_word_u128(CHANNEL_TYPE_DIGITAL_CONTENT as u128));
-    bytes.extend_from_slice(&abi_word_u128(CHANNEL_SCOPE_PUBLIC as u128));
+    bytes.extend_from_slice(&abi_word_u128(CHANNEL_SCOPE_PRIVATE as u128));
     bytes.extend_from_slice(&abi_word_usize(name_off));
     bytes.extend_from_slice(&abi_word_usize(uri_off));
     bytes.extend_from_slice(&abi_word_usize(config_off));
@@ -97,6 +97,18 @@ fn channel_created_from_logs(
             return Err(Response::error(
                 "invalid_protected_content_channel_receipt",
                 "ChannelCreated log must contain four topics",
+            ));
+        }
+        let event_scope = decode_hex(
+            topics[2].as_str().unwrap_or_default(),
+            Some(32),
+            "ChannelCreated scope topic",
+        )
+        .map_err(|err| Response::error("invalid_protected_content_channel_receipt", &err))?;
+        if event_scope.as_slice() != abi_word_u128(CHANNEL_SCOPE_PRIVATE as u128).as_slice() {
+            return Err(Response::error(
+                "invalid_protected_content_channel_receipt",
+                "ChannelCreated scope does not match private channel",
             ));
         }
         let event_creator = word_to_address(
@@ -219,7 +231,7 @@ impl ChainProvider {
             "fee_wei": fee_wei,
             "data": data,
             "name": trimmed_name,
-            "summary": format!("Create public channel '{trimmed_name}'"),
+            "summary": format!("Create private channel '{trimmed_name}'"),
         }))
     }
 
@@ -332,7 +344,10 @@ mod unit_tests {
         // 4 bytes selector + 5 head words (160) + name (64) + uri (32) + data (32 + 192) = 484 bytes
         assert_eq!(raw.len(), 4 + 160 + 64 + 32 + 224);
         assert_eq!(&raw[4..36], abi_word_u128(1).as_slice());
-        assert_eq!(&raw[36..68], abi_word_u128(1).as_slice());
+        assert_eq!(
+            &raw[36..68],
+            abi_word_u128(CHANNEL_SCOPE_PRIVATE as u128).as_slice()
+        );
         assert_eq!(&raw[68..100], abi_word_usize(160).as_slice());
         assert_eq!(&raw[100..132], abi_word_usize(224).as_slice());
         assert_eq!(&raw[132..164], abi_word_usize(256).as_slice());
@@ -348,7 +363,7 @@ mod unit_tests {
             "topics": [
                 CHANNEL_CREATED_TOPIC0,
                 "0x0000000000000000000000000000000000000000000000000000000000000001",
-                "0x0000000000000000000000000000000000000000000000000000000000000001",
+                "0x0000000000000000000000000000000000000000000000000000000000000002",
                 "0x0000000000000000000000001111111111111111111111111111111111111111"
             ],
             "data": format!(
@@ -361,5 +376,10 @@ mod unit_tests {
         assert_eq!(chan, deployed);
         assert_eq!(fac, factory);
         assert!(channel_created_from_logs(&logs, factory).is_err());
+
+        let mut wrong_scope_logs = logs;
+        wrong_scope_logs[0]["topics"][2] =
+            json!("0x0000000000000000000000000000000000000000000000000000000000000001");
+        assert!(channel_created_from_logs(&wrong_scope_logs, creator).is_err());
     }
 }
