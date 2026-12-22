@@ -181,15 +181,15 @@ async function run() {
     assert(desktop.detailHidden === false, "desktop detail must stay visible in window mode", desktop);
     await noHorizontalOverflow(page, "desktop");
 
-    await page.getByRole("button", { name: "Needs Review" }).click();
+    await page.locator('[data-filter="review"]').click();
     const reviewFilter = await page.evaluate(() => ({
       listTitle: document.getElementById("list-title")?.textContent?.trim() || "",
       rowCount: document.querySelectorAll("#entry-rows .entry-row").length,
       detailTitle: document.querySelector("#entry-detail .entry-title")?.textContent?.trim() || "",
     }));
-    assert(reviewFilter.listTitle === "Needs Review", "review filter must update the list title", reviewFilter);
-    assert(reviewFilter.rowCount === 1, "review filter must use only current attention entries", reviewFilter);
-    assert(reviewFilter.detailTitle === "Contact request", "review filter must keep the matching detail entry", reviewFilter);
+    assert(reviewFilter.listTitle === "Pending", "pending filter must update the list title", reviewFilter);
+    assert(reviewFilter.rowCount === 2, "pending filter must include both pending requests", reviewFilter);
+    assert(reviewFilter.detailTitle === "Contact request", "pending filter must keep the matching detail entry", reviewFilter);
 
     await page.getByRole("button", { name: "All, 2 pending requests", exact: true }).click();
     await page.getByRole("option").nth(1).click();
@@ -254,20 +254,26 @@ async function run() {
     assert(phoneActions.length >= 2 && phoneActions.every((height) => height >= 44), "phone Refresh and request actions must be 44 px targets", phoneActions);
     const [allSegment, reviewSegment] = phone.segments;
     assert(
-      phone.segments.length === 2 &&
+      phone.segments.length === 4 &&
         phone.segments.every((segment) => segment.height >= 44) &&
         allSegment.top === reviewSegment.top &&
         reviewSegment.left >= allSegment.right &&
-        reviewSegment.bottom <= phone.rows.top,
-      "phone filters must be one row of two 44 px segments above the list",
+        phone.segments[2].bottom <= phone.rows.top,
+      "phone filters must be 44 px segments above the list",
       phone,
     );
-    await page.getByRole("button", { name: "Needs Review" }).click();
+    await page.locator('[data-filter="review"]').click();
     const phoneReview = await page.evaluate(() => ({
       listTitle: document.getElementById("list-title")?.textContent?.trim() || "",
       rowCount: document.querySelectorAll("#entry-rows .entry-row").length,
     }));
-    assert(phoneReview.listTitle === "Needs Review" && phoneReview.rowCount === 1, "phone review filter must narrow the list", phoneReview);
+    assert(phoneReview.listTitle === "Pending" && phoneReview.rowCount === 2, "phone pending filter must show both pending requests", phoneReview);
+    await page.locator('[data-filter="permissions"]').click();
+    const phonePermissions = await page.evaluate(() => document.getElementById("list-title")?.textContent?.trim() || "");
+    assert(phonePermissions === "Permissions", "phone permissions filter must open Permissions", phonePermissions);
+    await page.locator('[data-filter="history"]').click();
+    const phoneHistory = await page.evaluate(() => document.getElementById("list-title")?.textContent?.trim() || "");
+    assert(phoneHistory === "History", "phone history filter must open History", phoneHistory);
     await page.getByRole("button", { name: /^All, \d+ pending requests?$/ }).click();
     await noHorizontalOverflow(page, "phone");
     await page.screenshot({ path: "/tmp/inbox-phone-390x844.png" });

@@ -2561,8 +2561,9 @@ export function renderInboxBadge(summary) {
     return;
   }
   const notifications = summary && summary.notifications ? summary.notifications : {};
-  const semanticCount =
-    Number(notifications.attention_count || 0) || Number(notifications.unread_count || 0);
+  const semanticCount = Number.isSafeInteger(notifications.pending_count)
+    ? notifications.pending_count
+    : (Number(notifications.attention_count || 0) || Number(notifications.unread_count || 0));
   const badgeCount = Math.max(0, semanticCount);
   const badgeLabel = formatBadgeCount(badgeCount);
   toolbarInboxCount.hidden = !badgeLabel;

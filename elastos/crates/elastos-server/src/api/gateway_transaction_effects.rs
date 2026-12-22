@@ -30,8 +30,8 @@ use store::{
     valid_sha256, validate_authority_binding, validate_bounded_object, validate_chain_result,
     validate_signed_evm_transaction_authority, validate_transaction_hash, validated_chain_outcome,
     RuntimeTransactionEffect, RuntimeTransactionEffectStore, RuntimeTransactionWalletBinding,
-    TransactionAuthorityBinding, TransactionEffectState, MAX_TRANSACTION_INTENT_BYTES,
-    MAX_TRANSACTION_RECEIPT_BYTES, TRANSACTION_EFFECT_SCHEMA,
+    TransactionAuthorityBinding, MAX_TRANSACTION_INTENT_BYTES, MAX_TRANSACTION_RECEIPT_BYTES,
+    TRANSACTION_EFFECT_SCHEMA,
 };
 
 pub(in crate::api::gateway) use reconcile::reconcile_legacy_protected_content_purchase;
@@ -39,10 +39,65 @@ pub(in crate::api::gateway) use replacement::{
     protected_content_fee_replacement, runtime_fee_replacement_effect_id,
     settled_external_fee_replacement,
 };
-pub(in crate::api::gateway) use store::principal_root_protected_object_inventory;
+pub(in crate::api::gateway) use store::{
+    principal_root_protected_object_inventory, TransactionEffectState,
+};
 pub(in crate::api::gateway) use store_validation::{exact_payload_bytes, exact_payload_quantity};
 #[cfg(test)]
 pub(in crate::api::gateway) use store_validation::{rlp_encode_bytes, rlp_encode_list};
+
+pub(in crate::api::gateway) fn effect_outcome_for_state(
+    state: TransactionEffectState,
+    reverted: bool,
+    stale_nonce_retired: bool,
+) -> Option<(&'static str, &'static str)> {
+    if reverted {
+        return Some(("failed", "Transaction reverted"));
+    }
+    if stale_nonce_retired {
+        return Some(("expired", "Superseded — no transaction executed"));
+    }
+    match state {
+        TransactionEffectState::Complete => Some(("completed", "Transaction confirmed")),
+        TransactionEffectState::ReceiptConfirmed | TransactionEffectState::CompletionPending => {
+            Some(("approved", "Confirmed on chain — completing"))
+        }
+        TransactionEffectState::BroadcastInFlight => {
+            Some(("approved", "Approved — awaiting network confirmation"))
+        }
+        TransactionEffectState::Signed => Some(("approved", "Signed — awaiting broadcast")),
+        TransactionEffectState::Indeterminate => {
+            Some(("approved", "Check wallet or network status"))
+        }
+        TransactionEffectState::Prepared | TransactionEffectState::ApprovalPending => None,
+    }
+}
+
+pub(in crate::api::gateway) fn approval_effect_outcomes(
+    state: &GatewayState,
+    principal_id: &str,
+) -> std::collections::HashMap<String, (&'static str, &'static str)> {
+    load_transaction_effect_store(state, principal_id)
+        .ok()
+        .map(|store| {
+            store
+                .effects
+                .into_iter()
+                .filter_map(|effect| {
+                    let reverted = effect.finalized_creator_revert
+                        || effect
+                            .receipt
+                            .as_ref()
+                            .and_then(|r| r.get("status"))
+                            .and_then(Value::as_str)
+                            == Some("0x0");
+                    effect_outcome_for_state(effect.state, reverted, effect.stale_nonce_retired)
+                        .map(|outcome| (effect.approval_request_id, outcome))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// A wallet approval that will never complete. Callers that poll for
 /// completion match on these to stop waiting, so they are constants rather

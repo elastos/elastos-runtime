@@ -30,14 +30,25 @@ pub(super) async fn inbox_summary(
     ) {
         return inbox_error_response(err);
     }
-    let wallet_approvals = system_wallet_approvals_summary(&state, &authority, false).await;
+    let wallet_approvals = system_wallet_approvals_summary(&state, &authority, true).await;
+    let (pending_wallet_approvals, resolved_wallet_approvals): (Vec<_>, Vec<_>) = wallet_approvals
+        .approval_requests
+        .into_iter()
+        .partition(|request| request.status == "pending");
     append_inbox_requests(
         &state,
         &context,
-        wallet_approvals.approval_requests,
+        pending_wallet_approvals,
         &mut notifications,
     )
     .await;
+    let mut approval_history =
+        wallet_approval_history_entries(&state, &context, resolved_wallet_approvals);
+    approval_history.extend(
+        super::gateway_home_system::resolved_home_service_access_history(&state.data_dir, &context),
+    );
+    approval_history.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    approval_history.truncate(50);
     // Inbox draws hosted decisions and their history from `hosted_routes`.
     #[cfg(unix)]
     let hosted_routes = match owner_hosted_routes(&state.data_dir, &context) {
@@ -45,6 +56,7 @@ pub(super) async fn inbox_summary(
             let pending = routes.iter().filter(|route| route.is_pending()).count();
             notifications.attention_count += pending;
             notifications.unread_count += pending;
+            notifications.pending_count += pending;
             routes
         }
         Err(err) => return inbox_error_response(err),
@@ -59,6 +71,7 @@ pub(super) async fn inbox_summary(
             route: "/apps/inbox/".to_string(),
         },
         notifications,
+        approval_history,
         #[cfg(unix)]
         hosted_routes,
     })
@@ -141,6 +154,161 @@ pub(super) async fn append_inbox_requests(
     {
         append_inspect_action_notifications(notifications, inspect_requests);
     }
+    finalize_inbox_notifications(notifications);
+}
+
+/// Canonical Runtime-owned classification for Inbox, Home, and Control Centre.
+pub(in crate::api::gateway) fn classify_inbox_entry(entry: &mut HomeNotificationEntrySummary) {
+    let action_id = entry
+        .action_ref
+        .as_ref()
+        .map(|action| action.action_id.as_str())
+        .unwrap_or("");
+    let (section, default_status) = match entry.kind.as_str() {
+        "wallet_approval_request"
+        | "service_access_request"
+        | "capability_request"
+        | "inspect_action_request"
+        | "external_http_request"
+        | "hosted_route_decision"
+        | "contact_request"
+        | "browser_internet_request"
+        | "walletconnect_internet_request"
+        | "community_presence_request"
+        | "public_metadata_consent"
+        | "custody_node_request"
+        | "custody_node_approving"
+        | "custody_node_resumable"
+        | "custody_node_taken"
+        | "custody_node_incomplete"
+        | "public_metadata_stopping" => (Some("pending"), Some("pending")),
+        "service_access_grant"
+        | "public_metadata_sharing"
+        | "public_metadata_paused"
+        | "public_metadata_unreadable" => (Some("permission"), Some("active")),
+        "browser_internet_decision" => {
+            if action_id.starts_with("browser-internet-turn-off:") {
+                (Some("permission"), Some("active"))
+            } else {
+                (Some("history"), Some("revoked"))
+            }
+        }
+        "walletconnect_internet_decision" => {
+            if action_id.starts_with("walletconnect-internet-turn-off:") {
+                (Some("permission"), Some("active"))
+            } else {
+                (Some("history"), Some("revoked"))
+            }
+        }
+        "hosted_route_history" => {
+            if action_id.starts_with("model-egress-end:") {
+                (Some("permission"), Some("active"))
+            } else {
+                (Some("history"), None)
+            }
+        }
+        "wallet_approval_history" | "service_access_history" | "service_access_decision" => {
+            (Some("history"), None)
+        }
+        "home_update_available" => (None, None),
+        _ => (
+            (entry.severity == "attention" && entry.action_ref.is_some()).then_some("pending"),
+            None,
+        ),
+    };
+    entry.approval_section = section.map(ToString::to_string);
+    if entry.decision_status.is_none() {
+        entry.decision_status = default_status.map(ToString::to_string);
+    }
+}
+
+pub(in crate::api::gateway) fn finalize_inbox_notifications(
+    notifications: &mut HomeNotificationsSummary,
+) {
+    let mut pending_count = 0usize;
+    for entry in &mut notifications.entries {
+        classify_inbox_entry(entry);
+        if entry.approval_section.as_deref() == Some("pending") {
+            pending_count += 1;
+        }
+    }
+    notifications.pending_count = pending_count;
+}
+
+fn wallet_approval_history_entries(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    resolved: Vec<SystemWalletApprovalSummary>,
+) -> Vec<HomeNotificationEntrySummary> {
+    let effects_by_approval =
+        gateway_transaction_effects::approval_effect_outcomes(state, &context.principal_id);
+    resolved
+        .into_iter()
+        .map(|request| {
+            let capsule = request
+                .requesting_app_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if request.capsule_id.trim().is_empty() {
+                        "An app".to_string()
+                    } else {
+                        request.capsule_id.clone()
+                    }
+                });
+            let (decision_status, outcome) = effects_by_approval
+                .get(&request.request_id)
+                .copied()
+                .unwrap_or_else(|| wallet_history_fallback(&request));
+            let timestamp = request
+                .completed_at
+                .or(request.approved_at)
+                .unwrap_or(request.created_at);
+            HomeNotificationEntrySummary {
+                requesting_origin: request.requesting_origin.clone(),
+                id: format!("wallet-approval-history:{}", request.request_id),
+                source_app: if request.capsule_id
+                    == crate::protected_content_runtime::RUNTIME_PROVIDER_ID
+                {
+                    String::new()
+                } else {
+                    request.capsule_id.clone()
+                },
+                kind: "wallet_approval_history".to_string(),
+                title: wallet_approval_title(&request.intent),
+                body: format!("{capsule} · {}. {outcome}.", request.reason),
+                action_ref: None,
+                severity: "info".to_string(),
+                read: true,
+                created_at: timestamp,
+                approval_section: Some("history".to_string()),
+                decision_status: Some(decision_status.to_string()),
+                outcome: Some(outcome.to_string()),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+fn wallet_history_fallback(request: &SystemWalletApprovalSummary) -> (&'static str, &'static str) {
+    match request.status.as_str() {
+        "approved" | "completed" => {
+            if request.intent == "transaction_intent" {
+                ("approved", "Signed — execution outcome tracked in Wallet")
+            } else {
+                ("approved", "Approved")
+            }
+        }
+        "rejected" | "declined" => {
+            if request.intent == "transaction_intent" {
+                ("declined", "Declined — no transaction sent")
+            } else {
+                ("declined", "Declined")
+            }
+        }
+        "expired" => ("expired", "Expired before approval"),
+        _ => ("failed", "Closed"),
+    }
 }
 
 /// Hosted access decisions and their history. They are the owner's alone, so
@@ -194,6 +362,7 @@ pub(super) fn append_hosted_route_notifications(
             created_at: route.requested_at,
             passkey_approval: false,
             step_up_request: None,
+            ..Default::default()
         });
     }
 }
@@ -265,6 +434,7 @@ pub(super) fn append_wallet_approval_notifications(
             created_at: request.created_at,
             passkey_approval,
             step_up_request: None,
+            ..Default::default()
         });
     }
 }
@@ -316,6 +486,7 @@ pub(super) fn append_runtime_capability_notifications(
             created_at: request.requested_at,
             passkey_approval: false,
             step_up_request: None,
+            ..Default::default()
         });
     }
 }

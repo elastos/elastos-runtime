@@ -903,7 +903,7 @@ assert(
       attention_count: 3,
       entries: [
         { kind: "wallet_approval_request", action_ref: { action_id: "wallet-approve-request:1" } },
-        { kind: "generic", action_ref: { action_id: "generic:1" } },
+        { kind: "generic", severity: "attention", action_ref: { action_id: "generic:1" } },
       ],
     },
     targets: [
@@ -941,7 +941,7 @@ assert(
     elementForSelector("#control-centre-whoami-detail").textContent === "Verified Profile Name" &&
       elementForSelector("#control-centre-inbox").hidden === false &&
       elementForSelector("#control-centre-inbox").disabled === false &&
-      elementForSelector("#control-centre-inbox-detail").textContent === "3 pending" &&
+      elementForSelector("#control-centre-inbox-detail").textContent === "2 pending" &&
       elementForSelector("#control-centre-quick-wallet").hidden === false &&
       elementForSelector("#control-centre-quick-wallet-detail").textContent === "1 pending",
     "Home Control Centre did not project the shared signed identity and bounded quick-open counts",
