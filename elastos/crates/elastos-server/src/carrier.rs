@@ -5695,6 +5695,8 @@ impl CarrierAvailabilityProvider {
             ));
         };
 
+        const KNOWN_HOLDER_FETCH_CONCURRENCY: usize = 4;
+
         // A caller that asks only the holders known now waits for no holder
         // to announce itself: the read ends once each known one has answered.
         let known_holders_only =
@@ -5712,8 +5714,6 @@ impl CarrierAvailabilityProvider {
         let mut only_transit_failures = true;
         // Every holder asked refused outright and none was left unasked.
         let mut each_holder_refused = true;
-        // STAB-41 (J4-F5): a holder said the folder has no such file.
-        let mut no_such_file = false;
         loop {
             let (messages, self_did) = {
                 let state = self.state.lock().await;
@@ -5725,9 +5725,7 @@ impl CarrierAvailabilityProvider {
                     .unwrap_or_default();
                 (messages, self_did)
             };
-            // Holders are tried one at a time in the same reputation order the
-            // replication path uses, so a holder that failed a previous piece drops
-            // behind one that served, instead of costing its timeout on every piece.
+            // Holders are ordered by reputation so healthy peers rank first.
             let reputation = self.peer_reputation.lock().await.clone();
             let mut replicas =
                 content_availability_replicas_with_reputation(&messages, cid, &reputation);
@@ -5763,11 +5761,13 @@ impl CarrierAvailabilityProvider {
                     item_pool_members,
                 );
             }
-            let next = replicas
+            let untried: Vec<CarrierAvailabilityReplica> = replicas
                 .into_iter()
-                .find(|replica| !tried.contains(&replica.node_did));
-            if let Some(mut replica) = next {
-                if tried.len() >= MAX_CARRIER_REPLICATION_CANDIDATES {
+                .filter(|replica| !tried.contains(&replica.node_did))
+                .collect();
+            if !untried.is_empty() {
+                let remaining = MAX_CARRIER_REPLICATION_CANDIDATES.saturating_sub(tried.len());
+                if remaining == 0 {
                     debug!(
                         cid,
                         "Carrier availability fetch left known holders unasked at its cap"
@@ -5775,124 +5775,76 @@ impl CarrierAvailabilityProvider {
                     each_holder_refused = false;
                     break;
                 }
-                tried.insert(replica.node_did.clone());
-                match fetch_content_via_carrier_provider_invocation(
-                    &registry,
-                    &replica.node_did,
-                    &replica.connect_ticket,
-                    cid,
-                    path,
-                    bound,
-                    None,
-                )
-                .await
-                {
-                    Ok((bytes, remote_transfer)) => {
-                        self.record_peer_reputation(&replica.node_did, true).await;
-                        return Ok(serde_json::json!({
-                            "status": "ok",
-                            "data": {
-                                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-                                "availability": {
-                                    "status": "network_available",
-                                    "provider": "carrier-availability",
-                                    "policy": "carrier_provider_invoke",
-                                    "replicas": 1,
-                                    "transport": "carrier-provider-plane",
-                                    "node_did": replica.node_did,
-                                    "remote_transfer": remote_transfer,
-                                    "checked_at": now_secs(),
-                                }
-                            }
-                        }));
-                    }
-                    Err(err) => {
-                        warn!(
-                            holder = %replica.node_did,
-                            cid = %cid,
-                            path = %path,
-                            error = %err,
-                            "Carrier availability fetch from holder failed"
-                        );
-                        let mut final_err = err.to_string();
-                        let mut in_transit = carrier_read_failed_in_transit(&err);
-                        let mut refused = carrier_read_refused(&err);
-                        no_such_file |= carrier_read_not_found(&err);
-                        if let Some(data_dir) = self.data_dir.as_deref() {
-                            match refresh_trusted_source_replica_ticket(
-                                data_dir,
-                                &replica.node_did,
-                                &replica.connect_ticket,
-                            )
-                            .await
-                            {
-                                TrustedSourceBootstrapRefresh::Fresh(live_ticket) => {
-                                    replica.connect_ticket = live_ticket;
-                                    match fetch_content_via_carrier_provider_invocation(
-                                        &registry,
-                                        &replica.node_did,
-                                        &replica.connect_ticket,
-                                        cid,
-                                        path,
-                                        bound,
-                                        None,
-                                    )
-                                    .await
-                                    {
-                                        Ok((bytes, remote_transfer)) => {
-                                            self.record_peer_reputation(&replica.node_did, true)
-                                                .await;
-                                            return Ok(serde_json::json!({
-                                                "status": "ok",
-                                                "data": {
-                                                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-                                                    "availability": {
-                                                        "status": "network_available",
-                                                        "provider": "carrier-availability",
-                                                        "policy": "carrier_provider_invoke",
-                                                        "replicas": 1,
-                                                        "transport": "carrier-provider-plane",
-                                                        "node_did": replica.node_did,
-                                                        "remote_transfer": remote_transfer,
-                                                        "checked_at": now_secs(),
-                                                    }
-                                                }
-                                            }));
-                                        }
-                                        Err(retry_err) => {
-                                            warn!(
-                                                holder = %replica.node_did,
-                                                cid = %cid,
-                                                path = %path,
-                                                error = %retry_err,
-                                                "Carrier availability fetch after bootstrap refresh failed"
-                                            );
-                                            final_err = retry_err.to_string();
-                                            // Any refusal for this holder keeps it permanent.
-                                            in_transit &=
-                                                carrier_read_failed_in_transit(&retry_err);
-                                            refused |= carrier_read_refused(&retry_err);
-                                            no_such_file |= carrier_read_not_found(&retry_err);
-                                        }
+                // Known-holder folder lookups (metadata.json / listing.json)
+                // race a small wave so an offline registered peer ahead of a
+                // live holder never stalls the folder lookup until timeout.
+                let wave_len = if known_holders_only {
+                    KNOWN_HOLDER_FETCH_CONCURRENCY
+                        .min(remaining)
+                        .min(untried.len())
+                } else {
+                    1
+                };
+                let mut in_flight = futures_util::stream::FuturesUnordered::new();
+                for replica in untried.into_iter().take(wave_len) {
+                    tried.insert(replica.node_did.clone());
+                    let registry = &registry;
+                    in_flight
+                        .push(self.attempt_fetch_from_replica(registry, replica, cid, path, bound));
+                }
+                use futures_util::StreamExt as _;
+                while let Some(outcome) = in_flight.next().await {
+                    match outcome {
+                        ReplicaFetchOutcome::Hit {
+                            node_did,
+                            bytes,
+                            remote_transfer,
+                        } => {
+                            drop(in_flight);
+                            self.record_peer_reputation(&node_did, true).await;
+                            return Ok(serde_json::json!({
+                                "status": "ok",
+                                "data": {
+                                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                                    "availability": {
+                                        "status": "network_available",
+                                        "provider": "carrier-availability",
+                                        "policy": "carrier_provider_invoke",
+                                        "replicas": 1,
+                                        "transport": "carrier-provider-plane",
+                                        "node_did": node_did,
+                                        "remote_transfer": remote_transfer,
+                                        "checked_at": now_secs(),
                                     }
                                 }
-                                TrustedSourceBootstrapRefresh::Rejected => {
-                                    final_err = format!(
-                                        "{final_err}; trusted-source bootstrap refresh rejected"
-                                    );
-                                    in_transit = false;
-                                }
-                                TrustedSourceBootstrapRefresh::Current
-                                | TrustedSourceBootstrapRefresh::NotConfigured => {}
-                            }
+                            }));
                         }
-                        self.record_peer_reputation(&replica.node_did, false).await;
-                        only_transit_failures &= in_transit;
-                        each_holder_refused &= refused;
-                        errors.push(final_err);
-                        continue;
+                        ReplicaFetchOutcome::ConfirmedNotFound { node_did, error } => {
+                            // A reachable holder confirmed the content-addressed
+                            // CID lacks this path: that is conclusive for every
+                            // holder, so stop immediately without probing offline
+                            // peers or penalizing the holder's reputation.
+                            drop(in_flight);
+                            self.record_peer_reputation(&node_did, true).await;
+                            return Ok(carrier_availability_error(
+                                CARRIER_FETCH_FAILED_CODE,
+                                format!("Carrier content fetch failed: {error}"),
+                            ));
+                        }
+                        ReplicaFetchOutcome::Failed {
+                            node_did,
+                            in_transit,
+                            refused,
+                            error,
+                        } => {
+                            self.record_peer_reputation(&node_did, false).await;
+                            only_transit_failures &= in_transit;
+                            each_holder_refused &= refused;
+                            errors.push(error);
+                        }
                     }
                 }
+                continue;
             }
             if tokio::time::Instant::now() >= deadline {
                 break;
@@ -5907,10 +5859,9 @@ impl CarrierAvailabilityProvider {
         }
         // Asked only the holders known now, one that failed for any other
         // reason, or was not asked, may still serve: the answer is definite
-        // only when each one refused. STAB-41 (J4-F5): or when one said the
-        // folder has no such file, which is true of every holder of the CID.
+        // only when each one refused.
         let retryable = if known_holders_only {
-            !each_holder_refused && !no_such_file
+            !each_holder_refused
         } else {
             only_transit_failures
         };
@@ -5923,6 +5874,133 @@ impl CarrierAvailabilityProvider {
             format!("Carrier content fetch failed: {}", errors.join(" | ")),
         ))
     }
+
+    async fn attempt_fetch_from_replica(
+        &self,
+        registry: &Arc<ProviderRegistry>,
+        mut replica: CarrierAvailabilityReplica,
+        cid: &str,
+        path: &str,
+        bound: Option<BoundedContentRead>,
+    ) -> ReplicaFetchOutcome {
+        match fetch_content_via_carrier_provider_invocation(
+            registry,
+            &replica.node_did,
+            &replica.connect_ticket,
+            cid,
+            path,
+            bound,
+            None,
+        )
+        .await
+        {
+            Ok((bytes, remote_transfer)) => ReplicaFetchOutcome::Hit {
+                node_did: replica.node_did,
+                bytes,
+                remote_transfer,
+            },
+            Err(err) => {
+                if carrier_read_not_found(&err) {
+                    return ReplicaFetchOutcome::ConfirmedNotFound {
+                        node_did: replica.node_did,
+                        error: err.to_string(),
+                    };
+                }
+                warn!(
+                    holder = %replica.node_did,
+                    cid = %cid,
+                    path = %path,
+                    error = %err,
+                    "Carrier availability fetch from holder failed"
+                );
+                let mut final_err = err.to_string();
+                let mut in_transit = carrier_read_failed_in_transit(&err);
+                let mut refused = carrier_read_refused(&err);
+                if let Some(data_dir) = self.data_dir.as_deref() {
+                    match refresh_trusted_source_replica_ticket(
+                        data_dir,
+                        &replica.node_did,
+                        &replica.connect_ticket,
+                    )
+                    .await
+                    {
+                        TrustedSourceBootstrapRefresh::Fresh(live_ticket) => {
+                            replica.connect_ticket = live_ticket;
+                            match fetch_content_via_carrier_provider_invocation(
+                                registry,
+                                &replica.node_did,
+                                &replica.connect_ticket,
+                                cid,
+                                path,
+                                bound,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok((bytes, remote_transfer)) => {
+                                    return ReplicaFetchOutcome::Hit {
+                                        node_did: replica.node_did,
+                                        bytes,
+                                        remote_transfer,
+                                    };
+                                }
+                                Err(retry_err) => {
+                                    if carrier_read_not_found(&retry_err) {
+                                        return ReplicaFetchOutcome::ConfirmedNotFound {
+                                            node_did: replica.node_did,
+                                            error: retry_err.to_string(),
+                                        };
+                                    }
+                                    warn!(
+                                        holder = %replica.node_did,
+                                        cid = %cid,
+                                        path = %path,
+                                        error = %retry_err,
+                                        "Carrier availability fetch after bootstrap refresh failed"
+                                    );
+                                    final_err = retry_err.to_string();
+                                    // Any refusal for this holder keeps it permanent.
+                                    in_transit &= carrier_read_failed_in_transit(&retry_err);
+                                    refused |= carrier_read_refused(&retry_err);
+                                }
+                            }
+                        }
+                        TrustedSourceBootstrapRefresh::Rejected => {
+                            final_err =
+                                format!("{final_err}; trusted-source bootstrap refresh rejected");
+                            in_transit = false;
+                        }
+                        TrustedSourceBootstrapRefresh::Current
+                        | TrustedSourceBootstrapRefresh::NotConfigured => {}
+                    }
+                }
+                ReplicaFetchOutcome::Failed {
+                    node_did: replica.node_did,
+                    in_transit,
+                    refused,
+                    error: final_err,
+                }
+            }
+        }
+    }
+}
+
+enum ReplicaFetchOutcome {
+    Hit {
+        node_did: String,
+        bytes: Vec<u8>,
+        remote_transfer: Option<serde_json::Value>,
+    },
+    ConfirmedNotFound {
+        node_did: String,
+        error: String,
+    },
+    Failed {
+        node_did: String,
+        in_transit: bool,
+        refused: bool,
+        error: String,
+    },
 }
 
 /// Bound one Content read forwarded to a holder: a closed file range or a
@@ -21017,6 +21095,173 @@ pub(crate) mod tests {
     async fn known_holder_over_peer_did_refusal_is_final() {
         let response = known_holder_read_over_peer_did(196, PeerDidHolder::Refuses).await;
         assert_eq!(response["code"], CARRIER_FETCH_FAILED_CODE, "{response}");
+    }
+
+    /// Regression (2nd-seat link failure): when a reachable holder answers
+    /// `content_not_found`, known-holders fetch must return `carrier_fetch_failed`
+    /// with `content_not_found` immediately—never sequentially probing or stalling
+    /// behind an offline registered peer (`nonbuyer`), and never penalizing the
+    /// honest holder's reputation. Conversely, when a peer lacks the CID
+    /// (`provider_error`) and another peer is offline, it stays retryable.
+    #[tokio::test]
+    async fn carrier_content_not_found_short_circuits_without_stalling_on_offline_peer() {
+        struct DelayedNotFoundInvoker {
+            slow_ticket: String,
+            slow_delay: Duration,
+            slow_started: StdMutex<bool>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProviderCarrierInvoker for DelayedNotFoundInvoker {
+            async fn invoke_carrier_provider(
+                &self,
+                route: &ProviderCarrierRoute,
+                _invocation: &ProviderInvocation,
+                _request: serde_json::Value,
+            ) -> std::result::Result<serde_json::Value, ProviderError> {
+                let ticket = match route {
+                    ProviderCarrierRoute::ConnectTicket { connect_ticket, .. } => {
+                        connect_ticket.as_str()
+                    }
+                    _ => "",
+                };
+                if ticket == self.slow_ticket {
+                    *self.slow_started.lock().unwrap() = true;
+                    tokio::time::sleep(self.slow_delay).await;
+                    return Err(ProviderError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "offline peer timeout",
+                    )));
+                }
+                Err(ticket_route_failure(CARRIER_CONTENT_NOT_FOUND))
+            }
+        }
+
+        let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        let invoker = DelayedNotFoundInvoker {
+            slow_ticket: "ticket:offline-nonbuyer".to_string(),
+            slow_delay: Duration::from_secs(6),
+            slow_started: StdMutex::new(false),
+        };
+        // Order: slow offline peer (`nonbuyer`) FIRST, live `content_not_found` holder SECOND.
+        let (provider, _invoker, _registry, data_dir) =
+            availability_provider_with_announced_holders(
+                201,
+                cid,
+                &[(78, "ticket:offline-nonbuyer"), (79, "ticket:live-holder")],
+                invoker,
+            )
+            .await;
+        let (_, holder_did) = elastos_identity::derive_did(&[79u8; 32]);
+        let started = std::time::Instant::now();
+        let response = provider
+            .send_raw(&serde_json::json!({
+                "op": "fetch",
+                "cid": cid,
+                "path": "metadata.json",
+                "known_holders_only": true,
+            }))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(response["code"], CARRIER_FETCH_FAILED_CODE, "{response}");
+        assert!(
+            response["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(CARRIER_CONTENT_NOT_FOUND),
+            "must preserve content_not_found marker: {response}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "must not wait on offline peer ({elapsed:?})"
+        );
+        // Honest holder must not lose reputation for answering content_not_found.
+        let rep = load_carrier_peer_reputation(data_dir.path());
+        assert_eq!(rep.get(&holder_did).map(|r| r.failures).unwrap_or(0), 0);
+
+        // Reverse order without known_holders_only (`sort_replica_candidates`
+        // breaks equal-score+timestamp ties by `node_did` ascending): assign the
+        // lexicographically smaller DID to `live-first` so it is queried first
+        // and the offline second peer is never dialed or waited on.
+        let seq_invoker = DelayedNotFoundInvoker {
+            slow_ticket: "ticket:offline-nonbuyer-2".to_string(),
+            slow_delay: Duration::from_secs(6),
+            slow_started: StdMutex::new(false),
+        };
+        let (_, did82) = elastos_identity::derive_did(&[82u8; 32]);
+        let (_, did83) = elastos_identity::derive_did(&[83u8; 32]);
+        let (first_seed, second_seed) = if did82 <= did83 {
+            (82u8, 83u8)
+        } else {
+            (83u8, 82u8)
+        };
+        let (provider_seq, seq_invoker, _registry, _data_dir) =
+            availability_provider_with_announced_holders(
+                203,
+                cid,
+                &[
+                    (first_seed, "ticket:live-first"),
+                    (second_seed, "ticket:offline-nonbuyer-2"),
+                ],
+                seq_invoker,
+            )
+            .await;
+        let seq_started = std::time::Instant::now();
+        let seq_response = provider_seq
+            .send_raw(&serde_json::json!({
+                "op": "fetch",
+                "cid": cid,
+                "path": "metadata.json",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            seq_response["code"], CARRIER_FETCH_FAILED_CODE,
+            "{seq_response}"
+        );
+        assert!(seq_started.elapsed() < Duration::from_secs(1));
+        assert!(
+            !*seq_invoker.slow_started.lock().unwrap(),
+            "offline peer after content_not_found must not be contacted"
+        );
+
+        // Now verify `provider_error` (peer lacks CID) + offline peer stays retryable.
+        let lack_invoker = ScriptedHolderInvoker::default();
+        lack_invoker
+            .failures
+            .lock()
+            .unwrap()
+            .push_back(ticket_route_failure("provider error: cat_failed"));
+        lack_invoker
+            .failures
+            .lock()
+            .unwrap()
+            .push_back(ProviderError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "offline",
+            )));
+        let (provider2, _invoker2, _registry2, _data_dir2) =
+            availability_provider_with_announced_holders(
+                202,
+                cid,
+                &[(80, "ticket:lacks-cid"), (81, "ticket:offline-nonbuyer")],
+                lack_invoker,
+            )
+            .await;
+        let unavailable = provider2
+            .send_raw(&serde_json::json!({
+                "op": "fetch",
+                "cid": cid,
+                "path": "metadata.json",
+                "known_holders_only": true,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            unavailable["code"], CARRIER_FETCH_IN_TRANSIT_CODE,
+            "missing CID + offline peer must stay temporarily unavailable: {unavailable}"
+        );
     }
 
     /// An answer that is not valid UTF-8 is the holder's bad answer, not a
