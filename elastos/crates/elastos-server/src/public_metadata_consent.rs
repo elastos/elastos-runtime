@@ -39,6 +39,7 @@ pub(crate) const WITHDRAWAL_LOCK_BUDGET: Duration = Duration::from_secs(120);
 const PUBLIC_IPFS_DIR: &str = "public-ipfs";
 const CONSENT_FILE: &str = "consent.json";
 const WITHDRAWAL_MARKER_FILE: &str = "withdraw-requested";
+const OFFER_REQUESTED_FILE: &str = "offer-requested";
 const STATE_LOCK_FILE: &str = "state.lock";
 const MAX_RECORD_BYTES: usize = 4096;
 const MAX_STOP_PENDING_CHARS: usize = 512;
@@ -203,6 +204,25 @@ fn consent_path(data_dir: &Path) -> PathBuf {
 
 fn withdrawal_marker_path(data_dir: &Path) -> PathBuf {
     public_ipfs_dir(data_dir).join(WITHDRAWAL_MARKER_FILE)
+}
+
+fn offer_requested_path(data_dir: &Path) -> PathBuf {
+    public_ipfs_dir(data_dir).join(OFFER_REQUESTED_FILE)
+}
+
+/// Records idempotently that an admin opened Creator while public metadata
+/// sharing is offered, so pure Buyer Homes never see Creator-only metadata
+/// sharing prompts in Inbox until Creator is used.
+pub(crate) fn mark_offer_requested(data_dir: &Path) -> anyhow::Result<()> {
+    let path = offer_requested_path(data_dir);
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Ok(());
+    }
+    crate::protected_content_runtime::write_owner_only_bytes(&path, b"1")
+}
+
+pub(crate) fn offer_requested(data_dir: &Path) -> bool {
+    std::fs::symlink_metadata(offer_requested_path(data_dir)).is_ok()
 }
 
 fn state_lock_path(data_dir: &Path) -> PathBuf {
