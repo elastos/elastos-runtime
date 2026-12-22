@@ -412,3 +412,51 @@ async fn subscribe_plan_refuses_a_request_with_an_unknown_field() {
     }
     assert_eq!(env.wallet_transaction_requests().await, 0);
 }
+
+/// An attempt the Wallet never saw gives way to the account the Wallet
+/// defaults to now: nothing is ever raised on a previous default.
+#[tokio::test]
+async fn subscribe_plan_starts_over_on_the_current_account() {
+    use crate::protected_content_subscription as subscription;
+    let env = subscribe_env(NATIVE).await;
+    env.subscribe(body(NATIVE)).await;
+    let mut stale = env.subscription().unwrap();
+    assert!(subscription::retire_runtime_subscription(
+        env._dir.path(),
+        &stale.principal_id,
+        &stale.key(),
+        &stale.attempt_id,
+    )
+    .unwrap());
+    stale.account_id = "previous-default".into();
+    stale.address = mock_managed_evm_address(2).unwrap();
+    stale.attempt_id = "f".repeat(32);
+    stale.subscribe_stage.effect_id = "never-raised".into();
+    stale.subscribe_stage.approval_request_id = "never-raised".into();
+    subscription::create_runtime_subscription(env._dir.path(), &stale).unwrap();
+
+    let (_, answer) = env.subscribe(body(NATIVE)).await;
+    assert_eq!(
+        answer["buy_progress"]["stage"], "purchase_approval",
+        "{answer}"
+    );
+    let current = env.subscription().unwrap();
+    assert_ne!(current.attempt_id, stale.attempt_id);
+    assert!(current.address.eq_ignore_ascii_case(&env.buyer_address));
+    assert_eq!(env.wallet_transaction_requests().await, 2);
+}
+
+#[tokio::test]
+async fn subscribe_plan_refuses_the_zero_channel_at_the_door() {
+    let env = subscribe_env(NATIVE).await;
+    let mut zero = body(NATIVE);
+    zero["channel"] = json!(LISTING_NATIVE_PAY_TOKEN);
+    let (status, answer) = env.subscribe(zero).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["status"], "error", "{answer}");
+    assert!(
+        chain_ops(&env, "resolve_channel_subscription").is_empty(),
+        "a zero channel never reaches the chain"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 0);
+}
