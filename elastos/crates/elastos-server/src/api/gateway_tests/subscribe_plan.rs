@@ -455,7 +455,12 @@ async fn subscribe_plan_refuses_the_zero_channel_at_the_door() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["status"], "error", "{answer}");
     assert!(
-        chain_ops(&env, "resolve_channel_subscription").is_empty(),
+        !env.chain
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|request| request["op"] == "resolve_channel_subscription"),
         "a zero channel never reaches the chain"
     );
     assert_eq!(env.wallet_transaction_requests().await, 0);
