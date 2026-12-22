@@ -9,6 +9,10 @@ pub(super) const PROTECTED_CONTENT_POLICY_SCHEMA: &str =
     "elastos.chain.protected-content-policy/v1";
 pub(super) const PROTECTED_CONTENT_CREATOR_MINT_SCHEMA: &str =
     "elastos.chain.protected-content-creator-mint/v1";
+pub(super) const PROTECTED_CONTENT_CHANNEL_CREATE_SCHEMA: &str =
+    "elastos.chain.protected-content-channel-create/v1";
+pub(super) const PROTECTED_CONTENT_CHANNEL_CREATE_RECEIPT_SCHEMA: &str =
+    "elastos.chain.protected-content-channel-create-receipt/v1";
 pub(super) const PROTECTED_CONTENT_CREATOR_MINT_SOURCE_SCHEMA: &str =
     "elastos.chain.protected-content-creator-mint-source/v1";
 pub(super) const PROTECTED_CONTENT_MARKET_SOURCE_SCHEMA: &str =
@@ -496,6 +500,17 @@ pub(super) enum Request {
         ledger: String,
         token_uri: String,
         op_type_code: u16,
+    },
+    ResolveProtectedContentChannelCreate {
+        creator: String,
+        name: String,
+        #[serde(default)]
+        uri: String,
+    },
+    ResolveProtectedContentChannelCreateReceipt {
+        network: String,
+        hash: String,
+        creator: String,
     },
     ResolveProtectedContentVerifiedListing {
         network: String,

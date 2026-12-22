@@ -606,7 +606,7 @@ fn decode_hex_quantity(value: &str, label: &str) -> Result<Vec<u8>, String> {
     Ok(decoded)
 }
 
-fn normalize_hex_quantity_bytes(bytes: &[u8]) -> String {
+pub(super) fn normalize_hex_quantity_bytes(bytes: &[u8]) -> String {
     let first_nonzero = bytes.iter().position(|byte| *byte != 0);
     match first_nonzero {
         Some(index) => {
@@ -658,7 +658,7 @@ fn topic_to_address(value: Option<&Value>, label: &str) -> Result<String, String
     word_to_address(&bytes)
 }
 
-fn word_to_address(word: &[u8]) -> Result<String, String> {
+pub(super) fn word_to_address(word: &[u8]) -> Result<String, String> {
     if word.len() != 32 {
         return Err("address word must be 32 bytes".to_string());
     }

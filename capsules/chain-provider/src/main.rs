@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 mod abi;
 mod backends;
+mod channel_create;
 mod config;
 mod lifecycle;
 mod protected_content_tx;
@@ -526,6 +527,14 @@ impl ChainProvider {
                 &token_uri,
                 op_type_code,
             ),
+            Request::ResolveProtectedContentChannelCreate { creator, name, uri } => {
+                self.resolve_protected_content_channel_create(&creator, &name, &uri)
+            }
+            Request::ResolveProtectedContentChannelCreateReceipt {
+                network,
+                hash,
+                creator,
+            } => self.resolve_protected_content_channel_create_receipt(&network, &hash, &creator),
             Request::ResolveProtectedContentVerifiedListing {
                 network,
                 seller,
