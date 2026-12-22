@@ -167,10 +167,10 @@ test("audit_j2_f5 Refresh forgets what clicks learned about reach, and keeps pur
   const state = { mediaRefreshing: false, mediaTab: "explore", catalogLoaded: true, shopsLoaded: true };
   const listingMetadata = new Map([["available", { title: "A film" }], ["unavailable", null]]);
   const refresh = new Function(
-    "state", "loadMediaData", "loadCatalogItems", "loadPayTokens", "loadShopsData", "render", "showToast",
+    "state", "loadMediaData", "loadCatalogItems", "loadPayTokens", "loadDefaultPoolStatus", "loadShopsData", "render", "showToast",
     "refreshSummary", "cardOverrides",
     `async ${pageFunction("refreshMediaSurface")}\nreturn refreshMediaSurface;`,
-  )(state, async () => {}, async () => {}, async () => {}, async () => {}, () => {}, () => {}, () => "", overrides);
+  )(state, async () => {}, async () => {}, async () => {}, async () => {}, async () => {}, () => {}, () => {}, () => "", overrides);
   await refresh(null);
   assert.equal(overrides.get(item), "", "an explicit Refresh lets the next click ask again");
   assert.equal(overrides.get(bought), "already_owned");

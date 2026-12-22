@@ -1199,6 +1199,10 @@ fn gateway_router_with_public_viewer(
         .route("/api/creator/channels", get(creator_channels))
         .route("/api/creator/channels/create", post(creator_channel_create))
         .route(
+            "/api/protected-content/default-pool/status",
+            get(protected_content_default_pool_status),
+        )
+        .route(
             "/api/protected-content/default-pool/connect",
             post(protected_content_default_pool_connect),
         )

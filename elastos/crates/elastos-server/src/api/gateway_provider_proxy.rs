@@ -1712,4 +1712,131 @@ mod tests {
         // The Wallet is shown the asset, never the attempt's identity.
         assert!(retry.metadata.get("attempt_id").is_none());
     }
+
+    #[test]
+    fn purchase_request_formats_distinct_allowance_and_buy_approval_reasons() {
+        assert_eq!(format_hex_token_amount("0x249f0", 6).as_deref(), Some("0.15"));
+        assert_eq!(
+            format_hex_token_amount("0x38d7ea4c68000", 18).as_deref(),
+            Some("0.001")
+        );
+        assert_eq!(format_hex_token_amount("0x0", 6).as_deref(), Some("0"));
+        assert_eq!(format_hex_token_amount("0xf4240", 6).as_deref(), Some("1"));
+
+        let buyer_account = test_purchase_buyer_account();
+        let listing = test_purchase_listing_package();
+        let (item, mut offer) = crate::protected_content_market::market_terms_from_package(
+            &listing,
+            &listing.content_access_id,
+        );
+        offer.price = "0x249f0".to_string();
+        let binding = RuntimePurchaseBinding::Market {
+            asset_uri: "elastos://bafyfixturemetadata",
+            attempt_id: "0123456789abcdef0123456789abcdef",
+        };
+        let approval_step = ResolvedProtectedContentPurchaseStep {
+            stage: "approval".to_string(),
+            to: "0x0000000000000000000000000000000000000055".to_string(),
+            value: "0x0".to_string(),
+            data: "0x095ea7b3".to_string(),
+        };
+        let buy_step = test_purchase_buy_stage();
+
+        let allowance_req = runtime_custody_purchase_transaction_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &approval_step,
+            Some(("USDC", 6)),
+        )
+        .unwrap();
+        let buy_req = runtime_custody_purchase_transaction_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_step,
+            Some(("USDC", 6)),
+        )
+        .unwrap();
+        assert_eq!(
+            allowance_req.approval_reason,
+            "Approve 0.15 USDC spending allowance (step 1 of 2) for protected content purchase"
+        );
+        assert_eq!(
+            buy_req.approval_reason,
+            "Buy protected content access for 0.15 USDC"
+        );
+        assert_ne!(allowance_req.request_sha256, buy_req.request_sha256);
+        assert_ne!(allowance_req.effect_id, buy_req.effect_id);
+
+        let allowance_record =
+            runtime_custody_purchase_stage_record("approval", &allowance_req).unwrap();
+        let buy_record = runtime_custody_purchase_stage_record("buy", &buy_req).unwrap();
+        assert!(validate_runtime_custody_purchase_stage_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &allowance_record,
+            "approval",
+            Some(("USDC", 6)),
+        )
+        .is_ok());
+        assert!(validate_runtime_custody_purchase_stage_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_record,
+            "buy",
+            Some(("USDC", 6)),
+        )
+        .is_ok());
+
+        // Pre-upgrade records that persisted the legacy shared reason still validate.
+        let legacy_buy_req = runtime_custody_purchase_transaction_request(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_step,
+        )
+        .unwrap();
+        assert_eq!(legacy_buy_req.approval_reason, "Buy protected content access");
+        let legacy_record = runtime_custody_purchase_stage_record("buy", &legacy_buy_req).unwrap();
+        assert!(validate_runtime_custody_purchase_stage_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &legacy_record,
+            "buy",
+            Some(("USDC", 6)),
+        )
+        .is_ok());
+
+        offer.price = "0x38d7ea4c68000".to_string();
+        let eth_buy_req = runtime_custody_purchase_transaction_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_step,
+            Some(("ETH", 18)),
+        )
+        .unwrap();
+        assert_eq!(
+            eth_buy_req.approval_reason,
+            "Buy protected content access for 0.001 ETH"
+        );
+    }
 }

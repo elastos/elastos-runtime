@@ -92,6 +92,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     mediaTruncated: false,
     // Runtime policy: protected content (Media) ships after 0.8.0 (#91).
     protectedContent: false,
+    defaultPoolStatus: "unknown",
     modelCatalogState: "unconfigured",
     sharedModels: [],
     sharedLoading: false,
@@ -669,9 +670,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         render();
         if (!state.protectedContent) {
           state.mediaLoading = false;
+          state.defaultPoolStatus = "unknown";
           return undefined;
         }
-        return loadMediaData().then(render);
+        return Promise.all([loadMediaData(), loadDefaultPoolStatus()]).then(render);
       }),
       ...(state.sharedLoaded ? [loadSharedModels()] : []),
       loadPayTokens().then(render),
@@ -974,6 +976,31 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     state.catalogNeedsApproval = answer.needsApproval === true;
     state.catalogReady = true;
     return true;
+  }
+
+  // Read-only hosting readiness for checkout guidance. Failures keep "unknown"
+  // so mock hosts and older runtimes stay harmless.
+  async function loadDefaultPoolStatus() {
+    if (!state.protectedContent) {
+      state.defaultPoolStatus = "unknown";
+      return;
+    }
+    try {
+      const response = await fetchWithTimeout("/api/protected-content/default-pool/status", {
+        headers: { accept: "application/json", "x-elastos-home-token": homeToken },
+      });
+      if (!response.ok) {
+        state.defaultPoolStatus = "unknown";
+        return;
+      }
+      const body = await response.json().catch(() => ({}));
+      const next = String(body && body.state || "");
+      state.defaultPoolStatus = ["needs_connect", "ready", "custom_pool", "unavailable"].includes(next)
+        ? next
+        : "unknown";
+    } catch {
+      state.defaultPoolStatus = "unknown";
+    }
   }
 
   // Asked once, early: a price is unreadable without it, and it is local
@@ -1402,7 +1429,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       const reads = state.mediaTab === "shops"
         ? [loadShopsData()]
-        : [loadMediaData(), loadCatalogItems(), loadPayTokens()];
+        : [loadMediaData(), loadCatalogItems(), loadPayTokens(), loadDefaultPoolStatus()];
       await Promise.all(reads);
       render();
       showToast(refreshSummary());
@@ -3076,9 +3103,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return "You declined this in your wallet.";
     }
     if (buyState.awaitsPerson) {
+      if (buyState.stage === "allowance_approval") {
+        return buyState.connectorId
+          ? `Step 1 of 2: Allow payment in ${buyState.connectorId}.`
+          : "Step 1 of 2: Approve spending allowance in Inbox or Wallet.";
+      }
       return buyState.connectorId
         ? `Approve this purchase in ${buyState.connectorId}.`
-        : "Approve this purchase in your wallet.";
+        : "Approve this purchase in Inbox or Wallet.";
     }
     if (buyState.stage === "external_wallet_result") {
       return "Check your external wallet for the result. Runtime keeps this purchase open.";
@@ -3633,9 +3665,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (downloadState.status) {
       notes.push(downloadState.status);
     }
+    const needsPoolConnect = !elsewhere && !ownership && !properties
+      && state.defaultPoolStatus === "needs_connect";
+    if (needsPoolConnect) {
+      notes.push("First-time setup: connect the default hosting pool so this Home can download and play your purchase.");
+    }
     const pending = pendingOfferBuys.get(offerPurchaseKey(listing));
-    if (pending?.stage === "external_wallet_result") {
-      notes.push(buyStateNote(pending));
+    const pendingNote = pending && !pending.paused ? buyStateNote(pending) : "";
+    if (pendingNote) {
+      notes.push(pendingNote);
     }
     if (inProgress && !offers.some((entry) => entry.seller === inProgress.seller)) {
       notes.push(`${OFFER_IN_PROGRESS_COPY}.`);
@@ -3680,7 +3718,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       <footer class="modal-footer">
         <div class="modal-footer-price"></div>
         <div class="modal-footer-actions">
-          ${elsewhere
+          ${elsewhere || needsPoolConnect
             ? `<button class="modal-btn primary" type="button" data-action="connect-default-pool" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Connect default hosting pool</button>`
             : ""}
           ${listing.walletMissing
@@ -3893,7 +3931,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // One Confirm is one action id: every poll of it names the same click.
   // Runtime checks item, ownership, price and funds on chain; an answer that
   // says something about the card (owned, pool, Wallet) is kept on it.
-  async function buyOffer(listing, offer) {
+  async function buyOffer(listing, offer, autoConnectedPool = false) {
     const key = offerPurchaseKey(listing);
     const pending = pendingOfferBuys.get(key);
     if (pending && !pending.paused) return;
@@ -3901,6 +3939,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // holds one recorded for another seller, only that seller's row acts.
     const inProgress = offerItemPurchaseInProgress(listing);
     if (inProgress && (inProgress.recorded === null || inProgress.seller !== offer.seller)) {
+      return;
+    }
+    if (!autoConnectedPool && !pending && state.defaultPoolStatus === "needs_connect") {
+      await connectDefaultHostingPool(listing.item.ledger, listing.item.tokenId, {
+        continueOffer: { listing, offer },
+      });
       return;
     }
     // A reopened sheet may have fresh terms. Keep the original request.
@@ -3982,10 +4026,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return;
       }
       if (outcome.kind === "custody_elsewhere") {
-        // Refused before payment: this Home cannot reach the item's pool. The
-        // sheet and the card learn it from this answer, as they would from
-        // a listing read, and stop offering Buy.
+        // Refused before payment: this Home cannot reach the item's pool.
+        // Auto-connect the default pool once (with explicit passkey step-up)
+        // when this Home is not already pinned to a custom pool, then continue.
         pendingOfferBuys.delete(key);
+        if (!autoConnectedPool && state.defaultPoolStatus !== "custom_pool") {
+          const connected = await connectDefaultHostingPool(
+            listing.item.ledger,
+            listing.item.tokenId,
+            { continueOffer: { listing, offer } },
+          );
+          if (connected) return;
+        }
         markListingCustodyUnresolved(listing);
         showToast(buyRefusalCopy({ code: outcome.kind }), true);
         renderOfferSheetIfShowing(listing.item);
@@ -4806,10 +4858,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  async function connectDefaultHostingPool(ledger, tokenId, { retryImport = false } = {}) {
-    if (defaultPoolConnectPending) return;
+  async function connectDefaultHostingPool(
+    ledger,
+    tokenId,
+    { retryImport = false, continueOffer = null } = {},
+  ) {
+    if (defaultPoolConnectPending) return false;
     defaultPoolConnectPending = true;
     const request = { schema: DEFAULT_POOL_CONNECT_SCHEMA };
+    let connected = false;
     try {
       const stepUpToken = await requestHomePasskeyStepUp(DEFAULT_POOL_CONNECT_OPERATION, request);
       const response = await fetch(DEFAULT_POOL_CONNECT_API, {
@@ -4823,8 +4880,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok || body.configured !== true) {
+        if (body.code === "custom_pool_configured") {
+          state.defaultPoolStatus = "custom_pool";
+        }
         throw new Error(body.detail || body.error || "The default hosting pool could not be connected.");
       }
+      connected = true;
+      state.defaultPoolStatus = "ready";
       if (ledger && tokenId) {
         clearCustodyOverride(ledger, tokenId);
       }
@@ -4837,24 +4899,30 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           closeDetail();
         }
         await importListing(retryLink);
-        return;
-      }
-      if (ledger && tokenId && currentOfferListing && catalogLedgerKey(currentOfferListing.item) === catalogLedgerKey({ ledger, tokenId })) {
-        try {
-          const refreshed = await readMarketListing({ item: { ledger, token_id: tokenId } }, newActionId());
-          if (!refreshed.legacy && refreshed.listing) {
-            noteListingOnCard(refreshed.listing);
-            openOfferSheet(refreshed.listing);
-          }
-        } catch {
-          // Leave toast visible; clicking the item again retries with the connected pool.
-        }
+        return true;
       }
     } catch (error) {
       showToast(String(error?.message || "The default hosting pool could not be connected."), true);
+      return false;
     } finally {
       defaultPoolConnectPending = false;
     }
+    if (connected && continueOffer) {
+      await buyOffer(continueOffer.listing, continueOffer.offer, true);
+      return true;
+    }
+    if (connected && ledger && tokenId && currentOfferListing && catalogLedgerKey(currentOfferListing.item) === catalogLedgerKey({ ledger, tokenId })) {
+      try {
+        const refreshed = await readMarketListing({ item: { ledger, token_id: tokenId } }, newActionId());
+        if (!refreshed.legacy && refreshed.listing) {
+          noteListingOnCard(refreshed.listing);
+          openOfferSheet(refreshed.listing);
+        }
+      } catch {
+        // Leave toast visible; clicking the item again retries with the connected pool.
+      }
+    }
+    return connected;
   }
 
   function bindAppActions(root) {

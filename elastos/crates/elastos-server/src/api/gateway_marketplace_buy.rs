@@ -1074,15 +1074,25 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 asset_uri: &asset_uri,
                 attempt_id: &attempt_id,
             };
+            let token_display = resolve_purchase_pay_token_display(
+                state,
+                &item.chain_namespace,
+                &offer.pay_token,
+            )
+            .await;
+            let token_display_ref = token_display
+                .as_ref()
+                .map(|(symbol, decimals)| (symbol.as_str(), *decimals));
             let approval_request = match plan.steps.as_slice() {
                 [approval, buy] if approval.stage == "approval" && buy.stage == "buy" => {
-                    Some(runtime_custody_purchase_transaction_request(
+                    Some(runtime_custody_purchase_transaction_request_with_token(
                         &input.principal_id,
                         &buyer_account,
                         &item,
                         &offer,
                         &binding,
                         approval,
+                        token_display_ref,
                     )?)
                 }
                 [buy] if buy.stage == "buy" => None,
@@ -1092,13 +1102,14 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 .steps
                 .last()
                 .ok_or_else(purchase_unavailable_missing!())?;
-            let buy_request = runtime_custody_purchase_transaction_request(
+            let buy_request = runtime_custody_purchase_transaction_request_with_token(
                 &input.principal_id,
                 &buyer_account,
                 &item,
                 &offer,
                 &binding,
                 buy_step,
+                token_display_ref,
             )?;
             let now = crate::auth::now_ts();
             let purchase = crate::protected_content_market::RuntimeMarketPurchaseRecord {
@@ -1307,11 +1318,20 @@ async fn drive_runtime_market_purchase(
         asset_uri: &asset_uri,
         attempt_id: &attempt_id,
     };
+    let token_display = resolve_purchase_pay_token_display(
+        state,
+        &purchase.item.chain_namespace,
+        &purchase.offer.pay_token,
+    )
+    .await;
+    let token_display_ref = token_display
+        .as_ref()
+        .map(|(symbol, decimals)| (symbol.as_str(), *decimals));
     let approval_request = purchase
         .approval_stage
         .as_ref()
         .map(|stage| {
-            validate_runtime_custody_purchase_stage_request(
+            validate_runtime_custody_purchase_stage_request_with_token(
                 &purchase.principal_id,
                 &buyer_account,
                 &purchase.item,
@@ -1319,10 +1339,11 @@ async fn drive_runtime_market_purchase(
                 &binding,
                 stage,
                 "approval",
+                token_display_ref,
             )
         })
         .transpose()?;
-    let buy_request = validate_runtime_custody_purchase_stage_request(
+    let buy_request = validate_runtime_custody_purchase_stage_request_with_token(
         &purchase.principal_id,
         &buyer_account,
         &purchase.item,
@@ -1330,6 +1351,7 @@ async fn drive_runtime_market_purchase(
         &binding,
         &purchase.acquisition_stage,
         "buy",
+        token_display_ref,
     )?;
 
     if let crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. } =

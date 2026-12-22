@@ -89,6 +89,7 @@ async fn request_marketplace_catalog_payload(data_dir: &std::path::Path) -> Valu
 }
 
 const CONNECT: &str = "/api/protected-content/default-pool/connect";
+const STATUS: &str = "/api/protected-content/default-pool/status";
 
 #[tokio::test]
 async fn default_pool_connect_route_fails_closed_when_protected_content_is_off() {
@@ -102,6 +103,9 @@ async fn default_pool_connect_route_fails_closed_when_protected_content_is_off()
     let owner = passkey_authority_with_profile(data.path(), "Owner");
     for actor in [CREATOR_CAPSULE_ID, MARKETPLACE_CAPSULE_ID] {
         let token = projection_launch_token_for_authority_context(data.path(), actor, &owner);
+        let (status, answer) = commerce_request(&app, &token, STATUS, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{actor}: {answer}");
+        assert_eq!(answer["code"], "protected_content_off", "{actor}");
         let (status, answer) = commerce_request(
             &app,
             &token,
@@ -184,10 +188,30 @@ async fn default_pool_connect_accepts_one_admin_passkey_approval_per_commerce_la
         )
         .await;
         let approved = json!({ "schema": intent["schema"], "step_up_token": approval });
+        if count == 1 {
+            let (status, pool_status) = commerce_request(&app, &launch, STATUS, None).await;
+            assert_eq!(status, StatusCode::OK, "{pool_status}");
+            assert_eq!(
+                pool_status,
+                json!({ "configured": false, "state": "needs_connect", "can_connect_default": true })
+            );
+        }
         if count == 2 {
+            let (status, pool_status) = commerce_request(&app, &launch, STATUS, None).await;
+            assert_eq!(status, StatusCode::OK, "{pool_status}");
+            assert_eq!(
+                pool_status,
+                json!({ "configured": true, "state": "ready", "can_connect_default": false })
+            );
             let before = crate::custody_pool_resolver::known_pools(&data).unwrap();
             let _different_default = MarketplaceCatalogEnvRestore::set(
                 crate::protected_content_config::DEFAULT_WCI_RC2_POOL_ADDRESS,
+            );
+            let (status, pool_status) = commerce_request(&app, &launch, STATUS, None).await;
+            assert_eq!(status, StatusCode::OK, "{pool_status}");
+            assert_eq!(
+                pool_status,
+                json!({ "configured": true, "state": "custom_pool", "can_connect_default": false })
             );
             let (status, result) =
                 commerce_request(&app, &launch, CONNECT, Some(approved.clone())).await;
