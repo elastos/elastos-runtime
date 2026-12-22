@@ -251,6 +251,7 @@ async function run() {
     );
     await frame.locator("#unfinished-close").click();
 
+    await frame.locator('[data-step-target="step-publish"]').click();
     await frame.evaluate(() => {
       const fee = document.querySelector("#fee-replacement");
       if (fee) fee.hidden = false;
@@ -273,6 +274,11 @@ async function run() {
     assert.match(hintText || "", /Minting on Base is permanent/);
     const nudgeText = await frame.locator("#recovery-bundle-nudge-text").textContent();
     assert.match(nudgeText || "", /1 minted item/);
+    await frame.locator("#btn-back-to-2").click();
+    await frame.locator("#btn-back-to-1").click();
+    assert.equal(await frame.locator("#step-choose").isVisible(), true);
+    assert.equal(await frame.locator("#step-describe").isVisible(), false);
+    assert.equal(await frame.locator("#step-publish").isVisible(), false);
     // Saving a partial form is separate from uploading or publishing.
     const save = frame.locator("#save-draft-button");
     const browse = frame.locator("#drafts-button");
@@ -286,20 +292,28 @@ async function run() {
       window.dispatchEvent(new MessageEvent("message", { source: window.parent, origin: "null", data }));
     }, { homeToken: token, name });
     assert(await save.isEnabled(), "The initial Library selection enables Save draft immediately");
-    await frame.locator("#title").fill("Partial film");
     await frame.locator("#price-input").fill("0.");
+    await frame.locator("#btn-to-step-2").click();
+    assert.equal(await frame.locator("#step-describe").isVisible(), true);
+    assert.equal(await frame.locator("#step-choose").isVisible(), false);
+    await frame.locator("#title").fill("Partial film");
     await save.click();
     await saved.waitFor({ timeout: 5000 });
     assert.equal(drafts.size, 1);
     assert.equal(uploads.length, 0);
     assert.equal(publishes.length, 0);
+    await frame.locator("#btn-back-to-1").click();
     await frame.locator("#channel").selectOption(channel);
+    await frame.locator("#btn-to-step-2").click();
     await frame.locator("#desc").fill("Updated once");
     await frame.locator("#thumb-input").setInputFiles({
       name: "poster.png", mimeType: "image/png",
       buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64"),
     });
+    await frame.locator("#btn-to-step-3").click();
     await frame.locator("#legal-attest").check();
+    await frame.locator("#btn-back-to-2").click();
+    await frame.locator("#btn-back-to-1").click();
     await frame.locator("#preview-enabled").check();
     await frame.locator("#preview-duration").press("Home");
     await frame.locator("#preview-duration").press("ArrowRight");
@@ -325,7 +339,9 @@ async function run() {
     await handoff("another.mp4");
     assert(await save.isEnabled(), "A warm Library selection enables Save draft before editing");
     await frame.locator("#preview-enabled").check();
+    await frame.locator('[data-step-target="step-publish"]').click();
     await frame.locator("#legal-attest").check();
+    await frame.locator('[data-step-target="step-choose"]').click();
     await browse.click();
     await open.waitFor();
     assert(await recover.isHidden());
@@ -342,12 +358,15 @@ async function run() {
     await recover.click();
     await frame.locator("#drafts-dialog").waitFor({ state: "hidden" });
     assert.equal(await frame.locator("#drop-title").innerText(), "Choose a file");
+    await frame.locator('[data-step-target="step-describe"]').click();
     assert.equal(await frame.locator("#title").inputValue(), "Partial film");
     assert.equal(await frame.locator("#desc").inputValue(), "Another window");
+    assert(await frame.locator("#thumb-preview-img").isVisible());
+    await frame.locator('[data-step-target="step-publish"]').click();
+    assert.equal(await frame.locator("#legal-attest").isChecked(), false);
+    await frame.locator('[data-step-target="step-choose"]').click();
     assert.equal(await frame.locator("#price-input").inputValue(), "0.");
     assert.equal(await frame.locator("#channel").inputValue(), channel);
-    assert(await frame.locator("#thumb-preview-img").isVisible());
-    assert.equal(await frame.locator("#legal-attest").isChecked(), false);
     assert.equal(await frame.locator("#preview-enabled").isChecked(), false);
     assert(await frame.locator("#preview-panel").isHidden());
     assert(await save.isDisabled() && await frame.locator("#submit-button").isDisabled());
@@ -372,9 +391,11 @@ async function run() {
     payTokens = null;
     await open.click();
     await frame.locator("#draft-status.err").filter({ hasText: /Channel list unavailable/ }).waitFor();
-    assert.equal(await frame.locator("#title").inputValue(), "Partial film");
     assert(await frame.locator("#channel-approve").isVisible());
     assert(await save.isEnabled());
+    await frame.locator('[data-step-target="step-describe"]').click();
+    assert.equal(await frame.locator("#title").inputValue(), "Partial film");
+    await frame.locator('[data-step-target="step-choose"]').click();
     const replacementToken = { ...originalToken, address: "0x" + "2".repeat(40) };
     payTokens = [replacementToken, originalToken];
     await browse.click();
@@ -396,13 +417,15 @@ async function run() {
     await browse.click();
     await open.click();
     await frame.locator("#drafts-dialog").waitFor({ state: "hidden" });
-    assert.equal(await frame.locator("#title").inputValue(), "Partial film");
-    assert.equal(await frame.locator("#desc").inputValue(), "Another window");
     assert.equal(await frame.locator("#price-input").inputValue(), "0.");
     assert.equal(await frame.locator("#channel").inputValue(), channel);
-    assert.equal(await frame.locator("#legal-attest").isChecked(), false);
     assert.equal(await frame.locator("#preview-enabled").isChecked(), true);
     assert.equal(await frame.locator("#preview-duration").inputValue(), "10");
+    await frame.locator('[data-step-target="step-describe"]').click();
+    assert.equal(await frame.locator("#title").inputValue(), "Partial film");
+    assert.equal(await frame.locator("#desc").inputValue(), "Another window");
+    await frame.locator('[data-step-target="step-publish"]').click();
+    assert.equal(await frame.locator("#legal-attest").isChecked(), false);
     assert.equal(publishes.length, 0);
     // Publish the file handed off by Library. Let an older progress reply
     // arrive after success, then try a refused viewer launch and retry.
@@ -417,9 +440,12 @@ async function run() {
         }, "*");
       });
     });
+    await frame.locator('[data-step-target="step-choose"]').click();
     await frame.locator("#channel").selectOption(channel);
-    await frame.locator("#title").fill("Studio demo");
     await frame.locator('[data-method="free"]').click();
+    await frame.locator('[data-step-target="step-describe"]').click();
+    await frame.locator("#title").fill("Studio demo");
+    await frame.locator('[data-step-target="step-publish"]').click();
     await frame.locator("#legal-attest").check();
     // A second change after restore must fail before the first publish
     // request. Retrying never adopts a different revision silently.
@@ -455,7 +481,9 @@ async function run() {
       assert.deepEqual(request.query, { mint_id });
       assert.equal(request.homeToken, token);
     }
-    assert.equal(await frame.locator("#progress-steps li.done:visible").count(), 5);
+    assert.equal(await frame.locator("#step-done").isVisible(), true);
+    assert.equal(await frame.locator("#step-publish").isVisible(), false);
+    assert.equal(await frame.locator("#progress-steps li.done:not([hidden])").count(), 5);
     assert.equal(await frame.locator('[data-stage="public_metadata"]').isVisible(), false);
     assert.equal(await frame.locator("#listing-uri-text").innerText(), listing_uri);
     for (const width of [390, 320]) {
@@ -466,6 +494,7 @@ async function run() {
     }
     await frame.locator("#reset-button").click();
     assert.equal(await play.isVisible(), false);
+    assert.equal(await frame.locator("#step-choose").isVisible(), true);
     // Test against a real local media element. Only an intentional choice
     // can share the opening, and a new source always resets that choice.
     await frame.locator("#file-input").setInputFiles({
@@ -519,17 +548,20 @@ async function run() {
     await frame.locator("#file-input").setInputFiles({
       name: "demo.mp4", mimeType: "video/mp4", buffer: Buffer.from("fixture"),
     });
-    await frame.locator("#title").fill("My picked file");
     await frame.locator("#preview-enabled").check();
     await frame.locator("#preview-duration").press("Home");
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#title").fill("My picked file");
     await save.click();
     await saved.waitFor({ timeout: 5000 });
     assert.equal(uploads.length, 2);
     assert.equal([...drafts.values()][0].draft.fields.title, "My picked file");
     assert.equal([...drafts.values()][0].draft.preview_seconds, 5);
+    await frame.locator("#btn-back-to-1").click();
     assert.equal(await frame.locator("#preview-duration").inputValue(), "5");
     assert.equal(await frame.locator("#preview-player video").count(), 1);
     assert.match(uploads[1], /^localhost:\/\/Users\/test\/Creator\/demo \([a-f0-9]{32}\)\.mp4$/);
+    await frame.locator("#btn-to-step-2").click();
     await frame.locator("#title").fill("My new copy");
     await save.click();
     await saved.waitFor({ timeout: 5000 });

@@ -969,6 +969,17 @@ export function scaleAmountToBaseUnits(amount, decimals, label = "This token") {
   return scaled;
 }
 
+export function computeNetCreatorAmount(priceText, token) {
+  if (!token || !Number.isInteger(token.decimals)) return "";
+  try {
+    const base = BigInt(scaleAmountToBaseUnits(priceText, token.decimals, token.symbol));
+    const net = (base * 95n) / 100n;
+    return `${formatBaseUnits(net.toString(), token.decimals)} ${token.symbol}`;
+  } catch {
+    return "";
+  }
+}
+
 export function resolveOfferedPayToken(payTokens, displayedSymbol) {
   const list = Array.isArray(payTokens) ? payTokens : [];
   const selected = String(displayedSymbol || "");
@@ -2130,10 +2141,10 @@ function bootCreatorApp() {
     walletContextPill: document.querySelector("#wallet-context-pill"),
     currencyBalanceHint: document.querySelector("#currency-balance-hint"),
     studioStepper: document.querySelector("#studio-stepper"),
-    stepMedia: document.querySelector("#step-media"),
-    stepDetails: document.querySelector("#step-details"),
-    stepPricing: document.querySelector("#step-pricing"),
-    stepPublish: document.querySelector("#step-publish"),
+    btnToStep2: document.querySelector("#btn-to-step-2"),
+    btnBackTo1: document.querySelector("#btn-back-to-1"),
+    btnToStep3: document.querySelector("#btn-to-step-3"),
+    btnBackTo2: document.querySelector("#btn-back-to-2"),
     reviewTerms: document.querySelector("#review-terms"),
     proceedsPreview: document.querySelector("#proceeds-preview"),
     proceedsNetText: document.querySelector("#proceeds-net-text"),
@@ -2141,12 +2152,22 @@ function bootCreatorApp() {
     reviewTitle: document.querySelector("#review-title"),
     reviewChannel: document.querySelector("#review-channel"),
     reviewTermsValue: document.querySelector("#review-terms-value"),
+    reviewProceedsValue: document.querySelector("#review-proceeds-value"),
     reviewPreviewValue: document.querySelector("#review-preview-value"),
     reviewPoolValue: document.querySelector("#review-pool-value"),
     visChain: document.querySelector("#vis-chain"),
     visExplore: document.querySelector("#vis-explore"),
     receiptSummaryGrid: document.querySelector("#receipt-summary-grid"),
     previewPanel: document.querySelector("#preview-panel"),
+    titleCharCount: document.querySelector("#title-char-count"),
+    descCharCount: document.querySelector("#desc-char-count"),
+    btnCreateChannel: document.querySelector("#btn-create-channel"),
+    channelCreateConfig: document.querySelector("#channel-create-config"),
+    btnCancelChannel: document.querySelector("#btn-cancel-channel"),
+    newChannelName: document.querySelector("#new-channel-name"),
+    newChannelUri: document.querySelector("#new-channel-uri"),
+    channelCreateStatus: document.querySelector("#channel-create-status"),
+    btnDeployChannel: document.querySelector("#btn-deploy-channel"),
 
     recoveryBundleNudge: document.querySelector("#recovery-bundle-nudge"),
     recoveryBundleNudgeHeading: document.querySelector("#recovery-bundle-nudge-heading"),
@@ -2261,6 +2282,8 @@ function bootCreatorApp() {
   const firstMintRecoveryText = els.recoveryBundleNudgeText?.textContent || "";
   let creatorKitCoverage = null;
   let listed = false;
+  let activeStep = "step-choose";
+  let channelCreating = false;
   let recoveryBundleNudgeDismissed = false;
   let lastListingShareLink = "";
   let lastViewer = null;
@@ -2746,6 +2769,7 @@ function bootCreatorApp() {
     showResumeTarget(entry, "Already in your Library · resuming at its recorded terms");
     retryLast = () => resumeRecorded(entry);
     setStage("analyze", "done");
+    setActiveStep("step-publish");
     try {
       await publishWithProgress(entry.uri, { resume: true });
     } catch (error) {
@@ -2866,17 +2890,30 @@ function bootCreatorApp() {
     els.legalAttest?.addEventListener("change", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
     els.studioStepper?.addEventListener("click", (event) => {
       const btn = event.target?.closest?.("[data-step-target]");
-      if (!btn) return;
-      const target = document.getElementById(btn.dataset.stepTarget);
-      if (target) {
-        target.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (!btn || btn.disabled) return;
+      const targetId = btn.dataset.stepTarget;
+      if (targetId === "step-done" && !listed) return;
+      setActiveStep(targetId);
+    });
+    els.btnToStep2?.addEventListener("click", () => setActiveStep("step-describe"));
+    els.btnBackTo1?.addEventListener("click", () => setActiveStep("step-choose"));
+    els.btnToStep3?.addEventListener("click", () => setActiveStep("step-publish"));
+    els.btnBackTo2?.addEventListener("click", () => setActiveStep("step-describe"));
+    els.btnCreateChannel?.addEventListener("click", () => {
+      if (!els.channelCreateConfig) return;
+      const hidden = els.channelCreateConfig.classList.toggle("hidden");
+      if (!hidden) {
+        setChannelCreateStatus("", "");
+        els.newChannelName?.focus();
       }
-      els.studioStepper.querySelectorAll(".stepper-item").forEach((item) => {
-        const isCurrent = item === btn;
-        item.classList.toggle("active", isCurrent);
-        if (isCurrent) item.setAttribute("aria-current", "step");
-        else item.removeAttribute("aria-current");
-      });
+    });
+    els.btnCancelChannel?.addEventListener("click", () => {
+      if (channelCreating) return;
+      els.channelCreateConfig?.classList.add("hidden");
+      setChannelCreateStatus("", "");
+    });
+    els.btnDeployChannel?.addEventListener("click", () => {
+      void createInlineChannel();
     });
     document.querySelectorAll("[data-copies-preset]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -3779,6 +3816,7 @@ function bootCreatorApp() {
     }
     finalityPending = true;
     submitting = true;
+    setActiveStep("step-publish");
     refreshSubmitEnabled();
     refreshRecoveryBundleNudge();
     setStatus("");
@@ -4153,6 +4191,7 @@ function bootCreatorApp() {
       els.listingUriText.classList.toggle("hidden", !lastListingShareLink);
     }
     els.successPanel.classList.remove("hidden");
+    setActiveStep("step-done");
     renderReceiptSummary(published, terms);
     refreshSubmitEnabled();
   }
@@ -4507,6 +4546,7 @@ function bootCreatorApp() {
     lastPublishedObjectUri = "";
     clearFailureDetails();
     resetStages();
+    setActiveStep("step-choose");
     setStatus("");
     refreshSubmitEnabled();
     refreshRecoveryBundleNudge();
@@ -4738,36 +4778,132 @@ function bootCreatorApp() {
     return match?.name ? `${match.name} (${shortAddress(value)})` : shortAddress(value);
   }
 
-  function computeNetCreatorAmount(priceText, token) {
+  function setActiveStep(stepId) {
+    const allowed = new Set(["step-choose", "step-describe", "step-publish", "step-done"]);
+    if (!allowed.has(stepId)) return;
+    if (stepId === "step-done" && !listed) return;
+    activeStep = stepId;
+    for (const id of allowed) {
+      const panel = document.getElementById(id);
+      if (panel) panel.classList.toggle("active", id === stepId);
+    }
+    if (els.studioStepper) {
+      els.studioStepper.querySelectorAll(".stepper-item").forEach((item) => {
+        const target = item.dataset.stepTarget;
+        const isCurrent = target === stepId;
+        item.classList.toggle("active", isCurrent);
+        if (target === "step-done") {
+          item.disabled = !listed;
+        }
+        if (isCurrent) item.setAttribute("aria-current", "step");
+        else item.removeAttribute("aria-current");
+      });
+    }
+  }
+
+  function setChannelCreateStatus(text, kind) {
+    if (!els.channelCreateStatus) return;
+    els.channelCreateStatus.textContent = text || "";
+    els.channelCreateStatus.className = `status${kind ? ` ${kind}` : ""}`;
+  }
+
+  async function createInlineChannel() {
+    if (channelCreating) return;
+    const name = (els.newChannelName?.value || "").trim();
+    const uri = (els.newChannelUri?.value || "").trim();
+    if (!name) {
+      setChannelCreateStatus("Enter a channel name.", "err");
+      els.newChannelName?.focus();
+      return;
+    }
+    const requestId = window.crypto?.randomUUID?.()
+      || `chan-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    channelCreating = true;
+    if (els.btnDeployChannel) els.btnDeployChannel.disabled = true;
+    if (els.btnCancelChannel) els.btnCancelChannel.disabled = true;
+    setChannelCreateStatus("Preparing channel transaction...", "");
     try {
-      const base = scaleAmountToBaseUnits(priceText, token.decimals, token.symbol);
-      const net = (base * 95n) / 100n;
-      return `${formatBaseUnits(net.toString(), token.decimals)} ${token.symbol}`;
-    } catch {
-      return "";
+      const deadline = Date.now() + 120_000;
+      for (;;) {
+        const response = await fetch("/api/creator/channels/create", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+            "x-elastos-home-token": homeToken,
+          },
+          body: JSON.stringify({ name, uri, request_id: requestId }),
+        });
+        const answer = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(answer.error || answer.message || "Channel creation failed.");
+        }
+        if (answer.status === "confirmed" && answer.address) {
+          await loadChannels();
+          if (els.channel) {
+            els.channel.value = String(answer.address).toLowerCase();
+            els.channelManual?.classList.add("hidden");
+          }
+          if (els.newChannelName) els.newChannelName.value = "";
+          if (els.newChannelUri) els.newChannelUri.value = "";
+          els.channelCreateConfig?.classList.add("hidden");
+          setChannelCreateStatus("", "");
+          setStatus(`Created channel "${name}" and selected it.`, "ok");
+          refreshSubmitEnabled();
+          return;
+        }
+        if (answer.status === "declined") {
+          throw new Error("Channel creation was declined in your wallet.");
+        }
+        if (Date.now() >= deadline) {
+          throw new Error("Timed out waiting for channel creation. Check Wallet and try again.");
+        }
+        if (answer.status === "awaiting_approval") {
+          const where = answer.connector_id || "Wallet";
+          setChannelCreateStatus(`Approve channel creation in ${where}...`, "");
+        } else if (answer.status === "awaiting_chain_settlement" || answer.status === "awaiting_external_wallet_result") {
+          setChannelCreateStatus("Transaction signed. Waiting for network confirmation...", "");
+        }
+        await sleep(PENDING_POLL_INTERVAL_MS);
+      }
+    } catch (error) {
+      setChannelCreateStatus(String(error?.message || "Channel creation failed."), "err");
+    } finally {
+      channelCreating = false;
+      if (els.btnDeployChannel) els.btnDeployChannel.disabled = false;
+      if (els.btnCancelChannel) els.btnCancelChannel.disabled = false;
     }
   }
 
   function updateStudioChrome() {
     renderWalletContext();
+    if (els.titleCharCount && els.title) {
+      els.titleCharCount.textContent = `${els.title.value.length} / 120`;
+    }
+    if (els.descCharCount && els.desc) {
+      els.descCharCount.textContent = `${els.desc.value.length} / 2000`;
+    }
     const token = selectedPayToken();
     if (els.currencyBalanceHint) {
       const available = token ? balanceForToken(token) : "";
       els.currencyBalanceHint.textContent = available
         ? `Available: ${available} ${token.symbol} (${displayNetworkLabel()}).`
-        : "What a buyer pays in. Offered by this Home's configuration.";
+        : "Offered by this Home's configuration.";
     }
     const copiesText = (els.copiesInput?.value || "").trim();
     document.querySelectorAll("[data-copies-preset]").forEach((btn) => {
       btn.classList.toggle("active", copiesText === (btn.dataset.copiesPreset || ""));
     });
+    let proceedsDisplay = "Enter a price";
     if (els.proceedsPreview && els.proceedsNetText && els.proceedsDetail) {
       if (!isPaidMethod()) {
         els.proceedsPreview.hidden = true;
+        proceedsDisplay = "Free release";
       } else {
         els.proceedsPreview.hidden = false;
         const netDisplay = token ? computeNetCreatorAmount(els.priceInput?.value || "", token) : "";
-        els.proceedsNetText.textContent = netDisplay ? `${netDisplay} per copy` : "Enter a price";
+        proceedsDisplay = netDisplay ? `${netDisplay} per copy` : "Enter a price";
+        els.proceedsNetText.textContent = proceedsDisplay;
         els.proceedsDetail.textContent = accessMethod === "buy_and_resell"
           ? `95% creator payout · 5% protocol share · ${resellerCutDeciPercent() / 10}% resale royalty`
           : "95% creator payout · 5% protocol share on primary sales.";
@@ -4776,8 +4912,10 @@ function bootCreatorApp() {
     const source = selectedFile || resumeTarget;
     const mediaReady = Boolean(source) && !fileTypeRefusal(source.name);
     const channelAddr = selectedChannel();
-    const detailsReady = Boolean(channelAddr);
-    const termsReady = Boolean(validCopiesAndPrice()) && validResellerCut() && (!isPaidMethod() || royaltySplitValidation(collectRoyaltyRows()).ok);
+    const chooseReady = mediaReady && Boolean(channelAddr)
+      && Boolean(validCopiesAndPrice()) && poolsReady && Boolean(selectedPoolDid());
+    const describeReady = Boolean(els.title?.value.trim())
+      && validResellerCut() && (!isPaidMethod() || royaltySplitValidation(collectRoyaltyRows()).ok);
     const poolLabel = !poolsReady
       ? "Checking pools…"
       : offeredPools.find((p) => p.poolDid === selectedPoolDid())?.label || (selectedPoolDid() ? "Default pool ready" : "Connect a hosting pool");
@@ -4793,6 +4931,9 @@ function bootCreatorApp() {
           : "Enter price & copies";
       }
     }
+    if (els.reviewProceedsValue) {
+      els.reviewProceedsValue.textContent = proceedsDisplay;
+    }
     if (els.reviewPreviewValue) {
       const secs = previewSelection();
       els.reviewPreviewValue.textContent = secs ? `Public ${secs}s clip` : (customThumbnail ? "Cover image only" : "Off");
@@ -4806,10 +4947,10 @@ function bootCreatorApp() {
       els.visExplore.classList.toggle("ready", exploreOn);
     }
     const stepStates = [
-      ["step-media", mediaReady],
-      ["step-details", detailsReady],
-      ["step-pricing", termsReady && poolsReady && Boolean(selectedPoolDid())],
-      ["step-publish", listed || (mediaReady && detailsReady && termsReady && Boolean(selectedPoolDid()))],
+      ["step-choose", chooseReady],
+      ["step-describe", describeReady],
+      ["step-publish", listed || (chooseReady && Boolean(els.legalAttest?.checked))],
+      ["step-done", listed],
     ];
     for (const [id, done] of stepStates) {
       const card = document.getElementById(id);
@@ -4817,6 +4958,7 @@ function bootCreatorApp() {
       const pill = els.studioStepper?.querySelector(`[data-step-target="${id}"]`);
       if (pill) pill.classList.toggle("done", done);
     }
+    setActiveStep(activeStep);
   }
 
   function renderReceiptSummary(published, terms) {

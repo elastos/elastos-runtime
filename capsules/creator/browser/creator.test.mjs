@@ -2718,3 +2718,15 @@ test("shouldStartNewAttemptAfterEdit starts a fresh attempt when terms or previe
   assert.match(source, /if \(!restoringPreview\) invalidateRetryAfterEdit\(\)/);
   assert.match(source, /await drafts\.published\(targetUri, submittedDraft\)/);
 });
+
+test("computeNetCreatorAmount calculates 95% creator payout accurately across token decimals", () => {
+  const usdc = { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6 };
+  const eth = { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 };
+  assert.equal(creator.computeNetCreatorAmount("0.15", usdc), "0.1425 USDC");
+  assert.equal(creator.computeNetCreatorAmount("0.001", eth), "0.00095 ETH");
+  assert.equal(creator.computeNetCreatorAmount("1", eth), "0.95 ETH");
+  assert.equal(creator.computeNetCreatorAmount("", usdc), "");
+  assert.equal(creator.computeNetCreatorAmount("0", usdc), "");
+  assert.equal(creator.computeNetCreatorAmount("0.0000001", usdc), "");
+  assert.equal(creator.computeNetCreatorAmount("1", null), "");
+});

@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
-  <title>Creator · ElastOS</title>
+  <title>Elacity Creator · ElastOS</title>
   <script src="./elastos-theme.js"></script>
   <link rel="stylesheet" href="./elastos-ui.css">
-  <link rel="stylesheet" href="style.css?v=creator-20261218d">
+  <link rel="stylesheet" href="style.css?v=creator-20261222a">
 </head>
 <body>
   <section id="locked-shell" class="locked-shell hidden">
@@ -21,35 +21,40 @@
   <main id="creator-shell" class="shell hidden gated">
     <header class="creator-header">
       <div class="header-top">
-        <div>
-          <p class="eyebrow">ElastOS Studio</p>
-          <h1>Creator</h1>
+        <div class="header-title-group">
+          <p class="eyebrow">Elacity Studio</p>
+          <h1>Elacity Creator</h1>
         </div>
-        <div id="wallet-context-pill" class="wallet-context-pill" aria-live="polite">Checking wallet…</div>
+        <div class="header-actions">
+          <div id="wallet-context-pill" class="wallet-context-pill" aria-live="polite">Checking wallet…</div>
+          <div class="draft-toolbar gated-hide">
+            <button id="save-draft-button" class="btn btn-sm" type="button" disabled>Save draft</button>
+            <button id="drafts-button" class="btn btn-sm btn-secondary" type="button" aria-haspopup="dialog">Drafts</button>
+          </div>
+        </div>
       </div>
-      <p class="subtitle">Protect a file, set access terms, and publish in four guided steps.</p>
-      <div class="draft-toolbar gated-hide">
-        <button id="save-draft-button" class="btn" type="button" disabled>Save draft</button>
-        <button id="drafts-button" class="btn btn-secondary" type="button" aria-haspopup="dialog">Drafts</button>
-      </div>
-      <p id="draft-note" class="hint gated-hide" hidden>Saving a draft copies this file to your Library. It stays private.</p>
+      <p id="draft-note" class="hint gated-hide" hidden>Saving a draft keeps a private copy in your Library.</p>
       <p id="draft-status" class="status" role="status"></p>
-      <nav id="studio-stepper" class="studio-stepper gated-hide" aria-label="Creator workflow steps">
-        <button type="button" class="stepper-item active" data-step-target="step-media" aria-current="step">
+
+      <nav id="studio-stepper" class="studio-stepper gated-hide" aria-label="Creator steps">
+        <button type="button" class="stepper-item active" data-step-target="step-choose" aria-current="step">
           <span class="stepper-num">1</span>
-          <span class="stepper-label">Media</span>
+          <span class="stepper-label">Choose</span>
         </button>
-        <button type="button" class="stepper-item" data-step-target="step-details">
+        <span class="step-line" aria-hidden="true"></span>
+        <button type="button" class="stepper-item" data-step-target="step-describe">
           <span class="stepper-num">2</span>
-          <span class="stepper-label">Details</span>
+          <span class="stepper-label">Describe</span>
         </button>
-        <button type="button" class="stepper-item" data-step-target="step-pricing">
-          <span class="stepper-num">3</span>
-          <span class="stepper-label">Pricing</span>
-        </button>
+        <span class="step-line" aria-hidden="true"></span>
         <button type="button" class="stepper-item" data-step-target="step-publish">
-          <span class="stepper-num">4</span>
+          <span class="stepper-num">3</span>
           <span class="stepper-label">Publish</span>
+        </button>
+        <span class="step-line" aria-hidden="true"></span>
+        <button type="button" class="stepper-item" data-step-target="step-done" disabled>
+          <span class="stepper-num">4</span>
+          <span class="stepper-label">Done</span>
         </button>
       </nav>
     </header>
@@ -70,129 +75,71 @@
       <div id="public-ipfs-gate-actions" class="success-actions"></div>
     </section>
 
-    <section id="step-media" class="card studio-card form-card gated-hide">
-      <div class="step-head">
-        <span class="step-badge" id="step-badge-media">1</span>
-        <div>
-          <h2 class="step-title">Media &amp; Preview</h2>
-          <p class="hint">Select the protected source file and an optional public preview clip.</p>
-        </div>
-      </div>
-      <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose a file to protect and list">
-        <strong id="drop-title" class="drop-title">Choose a file</strong>
-        <p id="drop-meta" class="drop-meta">
-          <span id="drop-meta-text">Supported file types &middot; click or drop</span>
-          <span id="drop-badge" class="badge hidden"></span>
-        </p>
-        <input id="file-input" class="hidden" type="file" aria-label="Choose a file">
-      </div>
-
-      <div id="preview-panel" hidden>
-        <label class="check">
-          <input id="preview-enabled" type="checkbox" aria-controls="preview-options" aria-describedby="preview-public">
-          Share a public preview
-        </label>
-        <p class="hint" id="preview-public">Anyone can play and keep the opening clip, even before you approve the mint.</p>
-        <div id="preview-options" hidden>
-          <label for="preview-duration">Clip length <output id="preview-length" for="preview-duration">15 seconds</output></label>
-          <input id="preview-duration" type="range" min="5" max="60" step="5" value="15" aria-describedby="preview-note">
-          <div id="preview-player"></div>
-          <p class="hint" id="preview-note" role="status"></p>
-        </div>
-      </div>
-    </section>
-
-    <div id="creator-form" class="studio-steps gated-hide">
-      <section id="step-details" class="card studio-card form-card">
+    <div id="creator-form" class="studio-steps">
+      <!-- Screen 1: Choose File, Channel & Terms -->
+      <section id="step-choose" class="card studio-card form-card step-panel active gated-hide" role="tabpanel">
         <div class="step-head">
-          <span class="step-badge" id="step-badge-details">2</span>
+          <span class="step-badge">1</span>
           <div>
-            <h2 class="step-title">Channel &amp; Details</h2>
-            <p class="hint">Pick the destination channel and set how your item appears in Marketplace.</p>
+            <h2 class="step-title">Choose Asset &amp; Terms</h2>
+            <p class="hint">Pick your destination channel, upload a file, and set your price.</p>
           </div>
         </div>
 
         <div class="field">
-          <label for="channel">Channel</label>
-          <select id="channel">
-            <option value="">Choose a channel…</option>
-          </select>
-          <div id="channel-manual" class="hidden">
-            <input id="channel-manual-input" type="text" placeholder="0x…" autocomplete="off" spellcheck="false" aria-label="Channel address">
+          <label for="channel">Channel <span class="required">*</span></label>
+          <div class="channel-row">
+            <select id="channel">
+              <option value="">Choose a channel…</option>
+            </select>
+            <button id="btn-create-channel" class="btn btn-accent" type="button">+ New Channel</button>
           </div>
-          <p id="channel-hint" class="hint">Where this publishes. Loading the channels you can publish into…</p>
+          <div id="channel-manual" class="hidden">
+            <input id="channel-manual-input" type="text" placeholder="0x… channel address" autocomplete="off" spellcheck="false" aria-label="Channel address">
+          </div>
+          <p id="channel-hint" class="hint">Loading the channels you can publish into…</p>
           <button id="channel-approve" class="btn hidden" type="button">Allow channel list</button>
         </div>
 
-        <div class="field">
-          <label for="title">Title</label>
-          <input id="title" type="text" placeholder="Protected content" autocomplete="off">
-          <p class="hint">Shown as the listing name. Leave blank to use Protected content.</p>
-        </div>
-
-        <div class="field">
-          <label for="desc">Description</label>
-          <textarea id="desc" placeholder="What is it?"></textarea>
-          <p class="hint">Shown on the listing.</p>
-        </div>
-
-        <div class="row">
-          <div class="field">
-            <label for="category">Category</label>
-            <select id="category">
-              <option value="">Auto-detect</option>
-              <option value="art">Art</option>
-              <option value="music">Music</option>
-              <option value="video">Video</option>
-              <option value="image">Image</option>
-              <option value="document">Document</option>
-              <option value="ebook">eBook</option>
-              <option value="comic">Comic</option>
-              <option value="3d-model">3D model</option>
-              <option value="ai-model">AI model</option>
-            </select>
-            <p class="hint">Recorded on the listing.</p>
-          </div>
-        </div>
-
-        <div class="field">
-          <label for="thumb-input">Cover thumbnail (optional)</label>
-          <div id="thumb-drop" class="drop drop-compact" tabindex="0" role="button" aria-label="Choose a cover image">
-            <strong id="thumb-drop-title" class="drop-title">Add a cover image</strong>
-            <p id="thumb-drop-meta" class="drop-meta">click or drop</p>
-            <input id="thumb-input" class="hidden" type="file" accept="image/*" aria-label="Choose a cover image">
-          </div>
-          <div id="thumb-preview-wrap" class="thumb-preview-wrap hidden">
-            <img id="thumb-preview-img" class="thumb-preview-img" alt="Cover preview">
-            <button id="thumb-remove" class="btn" type="button">Remove</button>
-          </div>
-          <p class="hint">Published with the listing as its cover image.</p>
-        </div>
-
-        <div class="row">
-          <div class="field">
-            <label class="check">
-              <input id="ai-licensing" type="checkbox">
-              <span>Grant AI training rights</span>
-            </label>
-            <p class="hint">Recorded on the listing. Not enforced on chain.</p>
+        <div id="channel-create-config" class="channel-create-panel hidden" aria-live="polite">
+          <div class="channel-create-head">
+            <h3>Create a Public Channel</h3>
+            <button id="btn-cancel-channel" class="btn btn-sm btn-secondary" type="button">Cancel</button>
           </div>
           <div class="field">
-            <label class="check">
-              <input id="adult-flag" type="checkbox">
-              <span>Adult content (18+)</span>
-            </label>
-            <p class="hint">Recorded on the listing.</p>
+            <label for="new-channel-name">Channel name <span class="required">*</span></label>
+            <input id="new-channel-name" type="text" maxlength="120" placeholder="e.g. Anders Studio" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="new-channel-uri">Channel link / URI <span class="optional-tag">(optional)</span></label>
+            <input id="new-channel-uri" type="text" maxlength="256" placeholder="https://… or ipfs://…" autocomplete="off" spellcheck="false">
+          </div>
+          <p id="channel-create-status" class="status" role="status"></p>
+          <div class="channel-create-actions">
+            <button id="btn-deploy-channel" class="btn btn-primary" type="button">Create Channel</button>
           </div>
         </div>
-      </section>
 
-      <section id="step-pricing" class="card studio-card form-card">
-        <div class="step-head">
-          <span class="step-badge" id="step-badge-pricing">3</span>
-          <div>
-            <h2 class="step-title">Pricing &amp; Royalties</h2>
-            <p class="hint">Choose Free, Buy now, or Buy &amp; resell, supply, and payout split.</p>
+        <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose a file to protect and list">
+          <strong id="drop-title" class="drop-title">Choose a file</strong>
+          <p id="drop-meta" class="drop-meta">
+            <span id="drop-meta-text">Video, audio, images, PDFs, archives · click or drop</span>
+            <span id="drop-badge" class="badge hidden"></span>
+          </p>
+          <input id="file-input" class="hidden" type="file" aria-label="Choose a file">
+        </div>
+
+        <div id="preview-panel" hidden>
+          <label class="check">
+            <input id="preview-enabled" type="checkbox" aria-controls="preview-options" aria-describedby="preview-public">
+            Share a public preview clip
+          </label>
+          <p class="hint" id="preview-public">Anyone can play and keep the opening clip, even before you approve the mint.</p>
+          <div id="preview-options" hidden>
+            <label for="preview-duration">Clip length <output id="preview-length" for="preview-duration">15 seconds</output></label>
+            <input id="preview-duration" type="range" min="5" max="60" step="5" value="15" aria-describedby="preview-note">
+            <div id="preview-player"></div>
+            <p class="hint" id="preview-note" role="status"></p>
           </div>
         </div>
 
@@ -218,15 +165,15 @@
         <div id="price-row" class="row">
           <div class="field">
             <label for="price-input">Price</label>
-            <input id="price-input" type="text" inputmode="decimal" placeholder="0.001" autocomplete="off" spellcheck="false">
-            <p class="hint">The amount a buyer pays for one copy, in the currency selected.</p>
+            <input id="price-input" type="text" inputmode="decimal" placeholder="0.15" autocomplete="off" spellcheck="false">
+            <p class="hint">Buyer pays per copy in the selected currency.</p>
           </div>
           <div class="field">
             <label for="currency">Currency</label>
             <select id="currency">
               <option value="">Loading…</option>
             </select>
-            <p id="currency-balance-hint" class="hint">What a buyer pays in. Offered by this Home's configuration.</p>
+            <p id="currency-balance-hint" class="hint">Offered by this Home's configuration.</p>
           </div>
         </div>
 
@@ -240,19 +187,13 @@
               <button type="button" class="btn preset-pill" data-copies-preset="1000">1,000</button>
             </div>
           </div>
-          <p class="hint">How many copies of this listing can be sold.</p>
-        </div>
-
-        <div id="resell-field" class="field hidden">
-          <label for="reseller-cut">Resale royalty (RRL %)</label>
-          <input id="reseller-cut" type="number" min="0" max="100" step="0.1" value="90">
-          <p class="hint">What you earn each time an owner resells their copy. Defaults to 90%.</p>
+          <p class="hint">How many copies of this release can be sold.</p>
         </div>
 
         <div id="proceeds-preview" class="proceeds-box">
           <div class="proceeds-head">
             <span class="proceeds-label">Expected proceeds per sale</span>
-            <strong id="proceeds-net-text" class="proceeds-value">—</strong>
+            <strong id="proceeds-net-text" class="proceeds-value">Enter a price</strong>
           </div>
           <div class="split-bar" aria-hidden="true">
             <span class="split-creator" style="width: 95%"></span>
@@ -265,12 +206,12 @@
           <div class="field">
             <label for="pool-select">Hosting pool</label>
             <select id="pool-select"></select>
-            <p class="hint">Keeps this item's keys and encrypted copy. Manage pools in Custody.</p>
+            <p class="hint">Keeps this item's keys and encrypted copy.</p>
           </div>
         </div>
 
         <div id="pool-readiness" class="field">
-          <p class="hint">Connect a hosting pool before Creator uploads a file.</p>
+          <p class="hint">Connect a hosting pool before uploading a file.</p>
           <button id="pool-connect-button" class="btn" type="button">Connect default hosting pool</button>
         </div>
 
@@ -279,109 +220,227 @@
           <button id="pool-refresh-button" class="btn" type="button">Refresh hosting pools</button>
         </div>
 
-        <div id="royalty-field" class="field">
-          <label>Royalty split</label>
-          <div id="royalty-rows"></div>
-          <button id="royalty-add" class="btn-add" type="button">+ Add payee</button>
-          <p id="royalty-total" class="royalty-total"></p>
-          <p class="hint">Rows show every share of the sale and must come to 100%. The 5% to
-            Elacity is minted by the contract and is fixed. Your 95% is split across the payees
-            you name: put a real 0x… address on every row and they're paid as listed. Leave the
-            default and your whole share goes to you.</p>
+        <div class="step-actions">
+          <button id="btn-to-step-2" class="btn btn-primary" type="button">Continue</button>
+        </div>
+      </section>
+
+      <!-- Screen 2: Describe & Royalties -->
+      <section id="step-describe" class="card studio-card form-card step-panel gated-hide" role="tabpanel">
+        <div class="step-head">
+          <span class="step-badge">2</span>
+          <div>
+            <h2 class="step-title">Describe Your Release</h2>
+            <p class="hint">Set how your release appears in Marketplace and configure cover artwork.</p>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label for="title">Title</label>
+            <span id="title-char-count" class="char-count">0 / 120</span>
+          </div>
+          <input id="title" type="text" maxlength="120" placeholder="Protected content" autocomplete="off">
+          <p class="hint">Shown as the listing name. Leave blank to use Protected content.</p>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label for="desc">Description</label>
+            <span id="desc-char-count" class="char-count">0 / 2000</span>
+          </div>
+          <textarea id="desc" maxlength="2000" placeholder="What is included in this release?"></textarea>
+        </div>
+
+        <div class="field">
+          <label for="category">Category</label>
+          <select id="category">
+            <option value="">Auto-detect</option>
+            <option value="art">Art</option>
+            <option value="music">Music</option>
+            <option value="video">Video</option>
+            <option value="image">Image</option>
+            <option value="document">Document</option>
+            <option value="ebook">eBook</option>
+            <option value="comic">Comic</option>
+            <option value="3d-model">3D model</option>
+            <option value="ai-model">AI model</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="thumb-input">Cover artwork <span class="optional-tag">(optional · max 2 MB)</span></label>
+          <div id="thumb-drop" class="drop drop-compact" tabindex="0" role="button" aria-label="Choose a cover image">
+            <strong id="thumb-drop-title" class="drop-title">Add a cover image</strong>
+            <p id="thumb-drop-meta" class="drop-meta">1280×720 recommended · click or drop</p>
+            <input id="thumb-input" class="hidden" type="file" accept="image/*" aria-label="Choose a cover image">
+          </div>
+          <div id="thumb-preview-wrap" class="thumb-preview-wrap hidden">
+            <img id="thumb-preview-img" class="thumb-preview-img" alt="Cover preview">
+            <button id="thumb-remove" class="btn" type="button">Remove</button>
+          </div>
+        </div>
+
+        <details id="royalty-licensing-details" class="tech-progress">
+          <summary>Royalties &amp; licensing options</summary>
+          <div class="details-body">
+            <div id="resell-field" class="field hidden">
+              <label for="reseller-cut">Resale royalty (RRL %)</label>
+              <input id="reseller-cut" type="number" min="0" max="100" step="0.1" value="90">
+              <p class="hint">What you earn each time an owner resells their copy. Defaults to 90%.</p>
+            </div>
+
+            <div id="royalty-field" class="field">
+              <label>Royalty split</label>
+              <div id="royalty-rows"></div>
+              <button id="royalty-add" class="btn-add" type="button">+ Add payee</button>
+              <p id="royalty-total" class="royalty-total"></p>
+              <p class="hint">Rows must total 100%. The 5% protocol share is fixed; your 95% goes to you unless you add payout addresses.</p>
+            </div>
+
+            <div class="row">
+              <div class="field">
+                <label class="check">
+                  <input id="ai-licensing" type="checkbox">
+                  <span>Grant AI training rights</span>
+                </label>
+              </div>
+              <div class="field">
+                <label class="check">
+                  <input id="adult-flag" type="checkbox">
+                  <span>Adult content (18+)</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <div class="step-actions step-actions-split">
+          <button id="btn-back-to-1" class="btn btn-secondary" type="button">Back</button>
+          <button id="btn-to-step-3" class="btn btn-primary" type="button">Continue</button>
+        </div>
+      </section>
+
+      <!-- Screen 3: Review & Publish -->
+      <section id="step-publish" class="card studio-card form-card step-panel" role="tabpanel">
+        <div class="step-head gated-hide">
+          <span class="step-badge">3</span>
+          <div>
+            <h2 class="step-title">Review &amp; Publish</h2>
+            <p class="hint">Confirm your release details before signing.</p>
+          </div>
+        </div>
+
+        <div id="review-terms" class="review-terms gated-hide">
+          <dl id="review-summary" class="review-summary">
+            <div><dt>Title</dt><dd id="review-title">Protected content</dd></div>
+            <div><dt>Channel</dt><dd id="review-channel">Choose a channel</dd></div>
+            <div><dt>Terms</dt><dd id="review-terms-value">Enter price &amp; copies</dd></div>
+            <div><dt>Expected proceeds</dt><dd id="review-proceeds-value">—</dd></div>
+            <div><dt>Preview</dt><dd id="review-preview-value">Off</dd></div>
+            <div><dt>Hosting pool</dt><dd id="review-pool-value">Checking…</dd></div>
+          </dl>
+
+          <div id="visibility-badges" class="visibility-badges" aria-label="Publish destinations">
+            <span class="vis-pill" id="vis-chain">Base mint</span>
+            <span class="vis-pill" id="vis-link">Shareable elastos:// link</span>
+            <span class="vis-pill" id="vis-explore">Explore discovery</span>
+          </div>
+
+          <div class="field">
+            <label class="check">
+              <input id="legal-attest" type="checkbox">
+              <span>I own or have the rights to distribute this content</span>
+            </label>
+            <p class="hint">Recorded on the listing as your attestation.</p>
+          </div>
+        </div>
+
+        <button id="submit-button" class="btn btn-primary gated-hide" type="button" disabled>Protect and list</button>
+        <p id="mint-permanence-hint" class="hint gated-hide">Minting on Base is permanent and cannot be undone once confirmed.</p>
+
+        <details class="tech-progress" open>
+          <summary>Protection progress</summary>
+          <ul id="progress-steps" class="steps" aria-label="Progress">
+            <li data-stage="analyze"><span class="dot"></span> Analyze source</li>
+            <li data-stage="transcode" class="hidden"><span class="dot"></span> Prepare protected copy</li>
+            <li data-stage="encrypt"><span class="dot"></span> Encrypt and protect access</li>
+            <li data-stage="publish"><span class="dot"></span> Store on your Home</li>
+            <li data-stage="public_metadata"><span class="dot"></span> Publish metadata on IPFS</li>
+            <li data-stage="assemble"><span class="dot"></span> Assemble listing</li>
+          </ul>
+        </details>
+
+        <details id="failure-details" class="failure-details hidden">
+          <summary>Details</summary>
+          <dl id="failure-details-list" class="failure-details-list"></dl>
+        </details>
+
+        <div id="recovery-actions" class="success-actions hidden"></div>
+        <details id="fee-replacement" hidden>
+          <summary>Use a replacement transaction hash</summary>
+          <form novalidate>
+            <div class="field">
+              <label for="fee-replacement-hash">Replacement transaction hash</label>
+              <input id="fee-replacement-hash" name="replacement_hash" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128">
+            </div>
+            <p class="hint">Use the new hash from your wallet if you sped up this transaction.</p>
+            <button class="btn" type="submit">Check transaction</button>
+            <p class="status" role="status"></p>
+          </form>
+        </details>
+
+        <div class="step-actions gated-hide">
+          <button id="btn-back-to-2" class="btn btn-secondary" type="button">Back</button>
         </div>
       </section>
     </div>
 
-    <section id="step-publish" class="card studio-card">
-      <div class="step-head gated-hide">
-        <span class="step-badge" id="step-badge-publish">4</span>
-        <div>
-          <h2 class="step-title">Review &amp; Publish</h2>
-          <p class="hint">Confirm how your release will be minted and discovered before signing.</p>
-        </div>
-      </div>
-
-      <div id="review-terms" class="review-terms gated-hide">
-        <dl id="review-summary" class="review-summary">
-          <div><dt>Title</dt><dd id="review-title">Protected content</dd></div>
-          <div><dt>Channel</dt><dd id="review-channel">Choose a channel</dd></div>
-          <div><dt>Terms</dt><dd id="review-terms-value">Enter price &amp; copies</dd></div>
-          <div><dt>Preview</dt><dd id="review-preview-value">Off</dd></div>
-          <div><dt>Hosting pool</dt><dd id="review-pool-value">Checking…</dd></div>
-        </dl>
-
-        <div id="visibility-badges" class="visibility-badges" aria-label="Publish destinations">
-          <span class="vis-pill" id="vis-chain">Base mint</span>
-          <span class="vis-pill" id="vis-link">Shareable elastos:// link</span>
-          <span class="vis-pill" id="vis-explore">Explore discovery</span>
-        </div>
-
-        <div class="field">
-          <label class="check">
-            <input id="legal-attest" type="checkbox">
-            <span>I own or have the rights to distribute this content</span>
-          </label>
-          <p class="hint">Recorded on the listing as your attestation.</p>
-        </div>
-      </div>
-
-      <button id="submit-button" class="btn btn-primary gated-hide" type="button" disabled>Protect and list</button>
-      <p id="mint-permanence-hint" class="hint gated-hide">Minting on Base is permanent and cannot be undone once confirmed.</p>
-
-      <details class="tech-progress" open>
-        <summary>Protection progress</summary>
-        <ul id="progress-steps" class="steps" aria-label="Progress">
-          <li data-stage="analyze"><span class="dot"></span> Analyze source</li>
-          <li data-stage="transcode" class="hidden"><span class="dot"></span> Prepare protected copy</li>
-          <li data-stage="encrypt"><span class="dot"></span> Encrypt and protect access</li>
-          <li data-stage="publish"><span class="dot"></span> Store on your Home</li>
-          <li data-stage="public_metadata"><span class="dot"></span> Publish metadata on IPFS</li>
-          <li data-stage="assemble"><span class="dot"></span> Assemble listing</li>
-        </ul>
-      </details>
-
-      <p id="status-text" class="status" aria-live="polite"></p>
-
-      <details id="failure-details" class="failure-details hidden">
-        <summary>Details</summary>
-        <dl id="failure-details-list" class="failure-details-list"></dl>
-      </details>
-
-      <div id="recovery-actions" class="success-actions hidden"></div>
-      <details id="fee-replacement" hidden>
-        <summary>Use a replacement transaction hash</summary>
-        <form novalidate>
-          <div class="field">
-            <label for="fee-replacement-hash">Replacement transaction hash</label>
-            <input id="fee-replacement-hash" name="replacement_hash" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128">
-          </div>
-          <p class="hint">Use the new hash from your wallet if you sped up this transaction.</p>
-          <button class="btn" type="submit">Check transaction</button>
-          <p class="status" role="status"></p>
-        </form>
-      </details>
-
+    <!-- Screen 4: Done Receipt -->
+    <section id="step-done" class="card studio-card form-card step-panel gated-hide" role="tabpanel">
       <section id="success-panel" class="success-panel hidden">
-        <p id="success-title" class="success-title" role="status">Published.</p>
-        <p id="success-detail" class="hint" hidden></p>
+        <div class="result-card-head">
+          <div class="result-icon" aria-hidden="true">
+            <svg class="result-checkmark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <circle cx="12" cy="12" r="10" />
+              <polyline points="8 12.5 11 15.5 16.5 9.5" />
+            </svg>
+          </div>
+          <h2 id="success-title" class="success-title" role="status">Published.</h2>
+          <p id="success-detail" class="hint" hidden></p>
+        </div>
+
         <dl id="receipt-summary-grid" class="review-summary receipt-summary" hidden></dl>
-        <p id="custody-delivery-status" class="hint" aria-live="polite" hidden></p>
-        <button id="check-custody-delivery" class="btn" type="button" hidden>Check custody delivery</button>
-        <p id="mint-id-text" class="mint-id"></p>
-        <p id="listing-uri-text" class="hint listing-uri hidden" hidden></p>
+
+        <div id="share-link-bar" class="share-link-bar">
+          <p id="listing-uri-text" class="mint-id listing-uri hidden" hidden></p>
+          <button id="copy-listing-link-button" class="btn hidden" type="button" disabled>Copy link</button>
+        </div>
+
         <div class="success-actions">
           <button id="open-viewer-button" class="btn btn-primary hidden" type="button" disabled>Play</button>
-          <button id="copy-listing-link-button" class="btn hidden" type="button" disabled>Copy link</button>
           <button id="open-marketplace-button" class="btn hidden" type="button" disabled>View in Marketplace</button>
           <button id="open-library-button" class="btn" type="button">Open in Library</button>
           <button id="reset-button" class="btn btn-secondary" type="button">Protect another file</button>
         </div>
-        <p class="hint">Save a new Recovery Kit after each mint. If your kit was saved before this file was protected, save a new kit to include its recovery keys.</p>
-        <div class="success-actions">
-          <button id="recovery-bundle-open-system-after-mint" class="btn" type="button">Open Recovery settings</button>
+
+        <details class="result-tech-details">
+          <summary>Technical Details</summary>
+          <div class="details-body">
+            <p id="mint-id-text" class="mint-id"></p>
+            <p id="custody-delivery-status" class="hint" aria-live="polite" hidden></p>
+            <button id="check-custody-delivery" class="btn" type="button" hidden>Check custody delivery</button>
+          </div>
+        </details>
+
+        <div class="recovery-reminder">
+          <p class="hint">Save a new Recovery Kit after each mint. If your kit was saved before this file was protected, save a new kit to include its recovery keys.</p>
+          <button id="recovery-bundle-open-system-after-mint" class="btn btn-sm" type="button">Open Recovery settings</button>
         </div>
       </section>
     </section>
+
+    <p id="status-text" class="status" aria-live="polite"></p>
   </main>
 
   <dialog id="drafts-dialog" class="unfinished-dialog" aria-labelledby="draft-title">
@@ -399,6 +458,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="creator.js?v=creator-20261218d"></script>
+  <script type="module" src="creator.js?v=creator-20261222a"></script>
 </body>
 </html>
