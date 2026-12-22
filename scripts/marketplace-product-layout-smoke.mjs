@@ -1320,6 +1320,22 @@ function startServer() {
         json(response, { code: "unbound" }, 404);
         return;
       }
+      // `subscribe_plan`: the Subscribe sheet's payment. Runtime pays the
+      // plan and answers once the chain reports the subscription.
+      if (url.pathname === "/api/provider/object/subscribe_plan") {
+        const token = String(request.headers["x-elastos-home-token"] || "");
+        const body = await readJsonBody(request);
+        requestLog.push({ path: url.pathname, token, method: request.method, body });
+        json(response, {
+          status: "ok",
+          data: {
+            schema: "elastos.marketplace.subscribe-complete/v1",
+            channel: body?.channel,
+            plan_id: body?.plan_id,
+          },
+        });
+        return;
+      }
       // `buy_offer`: the market-item op behind the offer sheet's own Buy.
       // A waiting seller never resolves. A seller in
       // `buyOfferTermsChangedAnswers` answers `terms_changed` exactly once
@@ -3155,11 +3171,22 @@ async function run() {
       requestLog.filter((entry) => entry.path === "/api/apps/marketplace/channel-access").length === 0,
       "Shops must not ask /channel-access: each card's state comes from /channels",
     );
-    // Subscribe is a payment this Home cannot make yet: it opens the
-    // channel's own page on ela.city through Home.
+    // Subscribe opens the channel's plans in a sheet, on its own Close; the
+    // sheet still links to the channel's page on ela.city through Home.
+    await frame.locator('[data-action="subscribe-channel"]').click();
+    await frame.locator('#detail-modal.active [data-action="subscribe-plan"]').first().waitFor();
+    const planRows = await frame.locator('#detail-modal [data-action="subscribe-plan"]').evaluateAll(
+      (buttons) => buttons.map((button) => button.dataset.plan),
+    );
+    const sheetFocus = await frame.evaluate(() => document.activeElement?.dataset?.action || "");
+    assert(
+      planRows.length === 2 && planRows.includes("1") && planRows.includes("2") && sheetFocus === "close-detail",
+      "The Subscribe sheet lists every plan and opens on Close, never on a payment",
+      { planRows, sheetFocus },
+    );
     const externalBefore = await page.evaluate(() =>
       window.homeMessages.filter((entry) => entry.message?.type === "home:open-external").length);
-    await frame.locator('[data-action="subscribe-channel"]').click();
+    await frame.locator('#detail-modal [data-action="open-channel-web"]').click();
     await page.waitForFunction(
       (count) => window.homeMessages.filter((entry) => entry.message?.type === "home:open-external").length > count,
       externalBefore,
@@ -3169,8 +3196,29 @@ async function run() {
     assert(
       subscribeOpen?.url === "https://base.ela.city/channels/0x0ebac909d31ef0074495e752c0cf4ea49ba13c41"
         && subscribeOpen.homeToken === normalToken,
-      "Subscribe must open the channel on ela.city through Home",
+      "View on ela.city must open the channel through Home",
       subscribeOpen,
+    );
+    await frame.locator('#detail-modal [data-action="subscribe-plan"][data-plan="1"]').click();
+    await waitForToastText(frame, "Subscribed to Test CH-3.0-rc7.");
+    const subscribeRequest = requestLog.filter((entry) => entry.path === "/api/provider/object/subscribe_plan").at(-1);
+    assert(
+      subscribeRequest?.token === normalToken
+        && JSON.stringify(subscribeRequest.body) === JSON.stringify({
+          channel: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+          plan_id: 1,
+          agreed: { price: "0x2dc6c0", pay_token: mediaPayToken },
+        }),
+      "Subscribe sends the channel, the plan and the terms the person saw",
+      subscribeRequest,
+    );
+    const paidRowText = await frame
+      .locator('.store-row-shop[data-shop="0x0ebac909d31ef0074495e752c0cf4ea49ba13c41"]')
+      .textContent();
+    assert(
+      /Subscribed/.test(paidRowText || "") && !/Subscribe ·/.test(paidRowText || ""),
+      "A channel subscribed to from the sheet says Subscribed at once",
+      { paidRowText },
     );
 
 

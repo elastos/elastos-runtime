@@ -51,7 +51,15 @@ import {
 // The controls each Explore card offers, from what the page knows.
 import { cardMenuMarkup, catalogCardControl, catalogSecondaryActions, formatBadge } from "./src/market-card.js";
 // Shops cards from the channel list alone.
-import { elaCityChannelUrl, shopActionMarkup, shopFromAnswer } from "./src/shop-card.js";
+import {
+  elaCityChannelUrl,
+  planWithCurrentTerms,
+  shopActionMarkup,
+  shopFromAnswer,
+  subscribablePlans,
+  subscribeSheetMarkup,
+} from "./src/shop-card.js";
+import { parseSubscribePlanAnswer, subscribePlanRequestBody } from "./src/subscribe-plan.js";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js";
 import { sharedModelOffers, REMOTE_MODEL_ID, detailPublisher, rowSubtitle } from "./model-services.js?v=download-progress-20261112";
@@ -221,6 +229,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // The listing the offer sheet is currently showing, so a click on one of
   // its rows knows which offer it is buying.
   let currentOfferListing = null;
+  // The channel the Subscribe sheet is showing, and per channel: the
+  // subscription this page is driving, the attempt Runtime recorded on other
+  // terms (`attempt_in_progress`), and the sheet's note.
+  let currentSubscribeShop = null;
+  const pendingSubscriptions = new Map();
+  const recordedSubscriptions = new Map();
+  const subscribeNotes = new Map();
+  const subscribeWalletMissing = new Set();
   let homeChromeReady = false;
   let lastHomeMenuManifestSignature = "";
 
@@ -4029,6 +4045,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     detailModels = null;
     els.detailModal.classList.remove("active");
     currentOfferListing = null;
+    currentSubscribeShop = null;
     const restore = detailPreviousFocus?.dataset?.action === "card-menu"
       ? cardMenuTrigger(detailPreviousFocus.dataset.mint, detailPreviousFocus.dataset.catalogKey) : detailPreviousFocus;
     detailPreviousFocus = null;
@@ -4469,9 +4486,154 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     dialog.showModal();
   }
 
-  // Subscribing is a payment this Home cannot make yet: Subscribe opens the
-  // channel on ela.city, through Home's link sheet, which shows the address
-  // before anything opens.
+  // The Subscribe sheet: the channel's plans, each paid through Runtime.
+  // Like the offer sheet, it opens on its own Close, never on a payment.
+  function openSubscribeSheet(address) {
+    const shop = state.shops.find((entry) => entry.address === address);
+    if (!shop || shop.state !== "none") {
+      return;
+    }
+    detailPreviousFocus = document.activeElement;
+    currentSubscribeShop = shop;
+    renderSubscribeSheet(shop);
+    els.detailModal.classList.add("active");
+    els.detailContent.querySelector("[data-action='close-detail']")?.focus();
+  }
+
+  function renderSubscribeSheet(shop) {
+    const key = shop.address;
+    els.detailContent.innerHTML = subscribeSheetMarkup(shop, {
+      pending: pendingSubscriptions.get(key) || null,
+      recorded: recordedSubscriptions.get(key) || null,
+      note: subscribeNotes.get(key) || "",
+      walletMissing: subscribeWalletMissing.has(key),
+    }, { formatPrice: formatMoney, stateLabel: subscribeStateLabel, closeIcon: icons.close });
+    bindAppActions(els.detailContent);
+  }
+
+  function renderSubscribeSheetIfShowing(address) {
+    if (currentSubscribeShop?.address === address && els.detailModal.classList.contains("active")) {
+      renderSubscribeSheet(currentSubscribeShop);
+    }
+  }
+
+  function subscribeStateLabel(busy) {
+    return busy.stage === "access_evidence" ? "Almost subscribed..." : buyStateLabel(busy);
+  }
+
+  // A subscription is final once the chain reports it; the card says so at
+  // once, as the index may take time to report it.
+  function markShopState(shop, shopState) {
+    shop.state = shopState;
+    if (currentSubscribeShop === shop) {
+      closeDetail();
+    }
+    render();
+  }
+
+  // Mirrors `buyOffer`: one click is one action id for every poll of it,
+  // the same poll budget, and Check status resumes the same request. A
+  // running or recorded subscription of the channel holds every other plan.
+  async function subscribeToPlan(shop, plan) {
+    const key = shop.address;
+    const pending = pendingSubscriptions.get(key);
+    if (pending && (!pending.paused || pending.planId !== plan.planId)) return;
+    const recorded = recordedSubscriptions.get(key);
+    if (!pending && recorded && recorded.planId !== plan.planId) return;
+    // Continue sends exactly the recorded terms, which is what resumes it.
+    const body = pending?.body || subscribePlanRequestBody(key, recorded || plan);
+    const actionId = newActionId();
+    let active = { planId: plan.planId, body, kind: "wait", stage: "", awaitsPerson: false, connectorId: "" };
+    subscribeNotes.delete(key);
+    pendingSubscriptions.set(key, active);
+    renderSubscribeSheetIfShowing(key);
+    const deadline = Date.now() + BUY_POLL_BUDGET_MS;
+    while (pendingSubscriptions.get(key) === active) {
+      let answer;
+      try {
+        answer = await postObjectProvider("subscribe_plan", body, actionId);
+      } catch (error) {
+        answer = error.answer;
+      }
+      if (pendingSubscriptions.get(key) !== active) return;
+      const outcome = parseSubscribePlanAnswer(answer);
+      if (outcome.kind === "wait") {
+        active = { ...active, ...outcome };
+        const paused = active.stage === "external_wallet_result" || Date.now() > deadline;
+        pendingSubscriptions.set(key, paused ? { ...active, paused: true } : active);
+        renderSubscribeSheetIfShowing(key);
+        if (paused) return;
+        await new Promise((resolve) => { window.setTimeout(resolve, BUY_POLL_MS); });
+        continue;
+      }
+      pendingSubscriptions.delete(key);
+      if (outcome.kind !== "attempt_in_progress") {
+        recordedSubscriptions.delete(key);
+      }
+      subscribeOutcome(shop, plan, outcome, answer);
+      return;
+    }
+  }
+
+  function subscribeOutcome(shop, plan, outcome, answer) {
+    const key = shop.address;
+    if (outcome.kind === "complete" || outcome.kind === "already_subscribed") {
+      showToast(outcome.kind === "complete"
+        ? `Subscribed to ${shop.name || "the channel"}.`
+        : "You are already subscribed to this channel.", false);
+      markShopState(shop, "subscribed");
+      return;
+    }
+    if (outcome.kind === "own_channel") {
+      showToast("This is your own channel.", false);
+      markShopState(shop, "owned");
+      return;
+    }
+    if (outcome.kind === "terms_changed") {
+      const index = shop.plans.findIndex((entry) => entry.planId === plan.planId);
+      const changed = index === -1 ? null : planWithCurrentTerms(shop.plans[index], outcome.current);
+      if (index !== -1) {
+        shop.plans = changed
+          ? shop.plans.map((entry, at) => (at === index ? changed : entry))
+          : shop.plans.filter((_, at) => at !== index);
+      }
+      subscribeNotes.set(key, changed
+        ? "The channel changed this plan. Review and subscribe."
+        : "This plan is no longer offered.");
+      showToast(subscribeNotes.get(key), false);
+      renderSubscribeSheetIfShowing(key);
+      render();
+      return;
+    }
+    if (outcome.kind === "attempt_in_progress") {
+      recordedSubscriptions.set(key, outcome.current);
+      subscribeNotes.set(key, "A subscription to this channel is already under way. Continue it to finish.");
+      showToast(subscribeNotes.get(key), false);
+      renderSubscribeSheetIfShowing(key);
+      return;
+    }
+    if (outcome.kind === "wallet_default") {
+      subscribeWalletMissing.add(key);
+      subscribeNotes.set(key, buyRefusalCopy(answer));
+      showToast(buyRefusalCopy(answer), true);
+      renderSubscribeSheetIfShowing(key);
+      return;
+    }
+    subscribeWalletMissing.delete(key);
+    const message = outcome.kind === "channel_unavailable"
+      ? "This channel does not take subscriptions right now."
+      : outcome.kind === "unavailable"
+        ? MARKET_UNREACHABLE_COPY
+        : outcome.stage === "declined"
+          ? "You declined this in your wallet."
+          : buyRefusalCopy(outcome.kind === "failed" ? answer : { code: outcome.kind }, payTokenSymbol(plan.payToken))
+            || "The subscription did not finish.";
+    showToast(message, true);
+    renderSubscribeSheetIfShowing(key);
+  }
+
+  // The channel's own page on ela.city, through Home's link sheet, which
+  // shows the address before anything opens.
   function openChannelOnElaCity(address) {
     const url = elaCityChannelUrl(address);
     if (!url) {
@@ -4781,6 +4943,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           openCatalogItem(target.dataset.ledger, target.dataset.token);
         }
         if (action === "subscribe-channel") {
+          openSubscribeSheet(target.dataset.shop);
+        }
+        if (action === "subscribe-plan" && currentSubscribeShop) {
+          const plan = subscribablePlans(currentSubscribeShop)
+            .find((entry) => String(entry.planId) === target.dataset.plan);
+          if (plan) {
+            subscribeToPlan(currentSubscribeShop, plan);
+          }
+        }
+        if (action === "open-channel-web") {
           openChannelOnElaCity(target.dataset.shop);
         }
         if (action === "buy-offer" && currentOfferListing) {

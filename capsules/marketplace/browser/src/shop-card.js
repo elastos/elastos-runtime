@@ -2,9 +2,10 @@
 //
 // The gateway reads the index once, with this person's account, and sends
 // each channel's `state` ("owned", "subscribed" or "none") and its plans.
-// The card shows that answer; it asks the chain nothing. Subscribing is a
-// payment, and until this Home can make it, Subscribe opens the channel on
-// ela.city.
+// The card shows that answer; it asks the chain nothing. Subscribe opens the
+// channel's plans in a sheet, and Runtime pays the chosen plan through this
+// Home's Wallet (`subscribe_plan`). There is no Unsubscribe: a plan runs to
+// its end, and Subscribe returns once the index reports it expired.
 
 const ADDRESS_HEX = /^0x[0-9a-f]{40}$/;
 const UINT256_HEX = /^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/;
@@ -82,7 +83,112 @@ export function shopActionMarkup(shop, formatPrice) {
   const plan = cheapestPlan(shop.plans);
   const money = plan ? formatPrice({ price: plan.price, payToken: plan.payToken }) : null;
   const price = money ? ` · ${money.value}${money.unit ? ` ${money.unit}` : ""}` : "";
-  return `<button class="store-pill" type="button" data-action="subscribe-channel" data-shop="${escapeAttr(shop.address)}" title="Subscribe on ela.city">Subscribe${escapeHtml(price)}</button>`;
+  return `<button class="store-pill" type="button" data-action="subscribe-channel" data-shop="${escapeAttr(shop.address)}" title="See this channel's plans">Subscribe${escapeHtml(price)}</button>`;
+}
+
+/** The plans a subscription can name: plan 0 is "no plan" on chain. */
+export function subscribablePlans(shop) {
+  return (shop?.plans || []).filter((plan) => plan.planId >= 1);
+}
+
+const SECONDS_PER_DAY = 86400n;
+
+/**
+ * A plan after Runtime answered `terms_changed`: the chain's price and token,
+ * or `null` once the plan is no longer offered. The index's own duration
+ * words are kept only while the chain's seconds are whole days.
+ */
+export function planWithCurrentTerms(plan, current) {
+  if (!current?.active) {
+    return null;
+  }
+  const shaped = { ...plan, price: current.price, payToken: current.payToken };
+  delete shaped.duration;
+  const seconds = BigInt(current.duration);
+  if (seconds > 0n && seconds % SECONDS_PER_DAY === 0n && seconds / SECONDS_PER_DAY <= 36500n) {
+    shaped.duration = { value: Number(seconds / SECONDS_PER_DAY), unit: "days" };
+  }
+  return shaped;
+}
+
+function durationText(duration) {
+  return duration ? `${duration.value} ${duration.unit}` : "";
+}
+
+/**
+ * One plan row. A running subscription holds every other plan; a recorded
+ * one is continued on its own plan only.
+ */
+function planRowMarkup(plan, view, deps) {
+  const id = plan.planId;
+  const money = deps.formatPrice({ price: plan.price, payToken: plan.payToken });
+  const price = money ? `${money.value}${money.unit ? ` ${money.unit}` : ""}` : "";
+  const { pending, recorded } = view;
+  let action;
+  if (pending && pending.planId === id && !pending.paused) {
+    action = `<button class="modal-btn secondary" type="button" aria-disabled="true" aria-busy="true" data-plan="${id}">${escapeHtml(deps.stateLabel(pending))}</button>`;
+    if (pending.awaitsPerson) {
+      action += `<button class="modal-btn secondary" type="button" data-action="open-wallet">Approve in wallet</button>`;
+    }
+  } else if (pending && pending.planId === id) {
+    action = `<button class="modal-btn primary" type="button" data-action="subscribe-plan" data-plan="${id}">Check status</button>`;
+  } else if (!pending && recorded && recorded.planId === id) {
+    action = `<button class="modal-btn primary" type="button" data-action="subscribe-plan" data-plan="${id}">Continue</button>`;
+  } else if (pending || recorded) {
+    action = `<button class="modal-btn secondary" type="button" aria-disabled="true" data-plan="${id}">Subscribe</button>`;
+  } else {
+    action = `<button class="modal-btn primary" type="button" data-action="subscribe-plan" data-plan="${id}" aria-label="${escapeAttr(`Subscribe to ${plan.label || "this plan"} for ${price}`)}">Subscribe</button>`;
+  }
+  return `
+      <li class="offer-row" data-plan="${id}">
+        <div class="offer-row-text">
+          <div class="offer-row-seller">${escapeHtml(plan.label || `Plan ${id}`)}</div>
+          <div class="offer-row-meta">${escapeHtml(durationText(plan.duration))}</div>
+        </div>
+        <div class="offer-row-price">${escapeHtml(price)}</div>
+        <div class="offer-row-action">${action}</div>
+      </li>`;
+}
+
+/**
+ * The Subscribe sheet's content. `view` is `{pending, recorded, note,
+ * walletMissing}`; `deps` is `{formatPrice, stateLabel, closeIcon}`.
+ */
+export function subscribeSheetMarkup(shop, view, deps) {
+  const plans = subscribablePlans(shop);
+  const notes = [view.note, view.pending?.paused ? "Runtime keeps this subscription open. Check its status." : ""]
+    .filter(Boolean)
+    .map((note) => `<p class="store-inline-note offer-terms-note">${escapeHtml(note)}</p>`)
+    .join("");
+  return `
+      <header class="modal-header">
+        <div class="modal-title-section">
+          <div class="modal-title">${escapeHtml(shop.name || shop.address)}</div>
+          <div class="modal-developer">Channel subscription</div>
+        </div>
+        <button class="modal-close" type="button" data-action="close-detail" aria-label="Close">${deps.closeIcon}</button>
+      </header>
+      <div class="modal-body">
+        <div class="offer-sheet-status" role="status">${notes}</div>
+        <section class="modal-section">
+          <div class="modal-section-title">Plans</div>
+          <ul class="offer-list">
+            ${plans.length
+              ? plans.map((plan) => planRowMarkup(plan, view, deps)).join("")
+              : `<li class="offer-row offer-row-empty">No plans offered.</li>`}
+          </ul>
+        </section>
+      </div>
+      <footer class="modal-footer">
+        <div class="modal-footer-price"></div>
+        <div class="modal-footer-actions">
+          ${view.walletMissing
+            ? `<button class="modal-btn primary" type="button" data-action="open-wallet">Open Wallet</button>`
+            : ""}
+          <button class="modal-btn secondary" type="button" data-action="open-channel-web" data-shop="${escapeAttr(shop.address)}">View on ela.city</button>
+          <button class="modal-btn secondary" type="button" data-action="close-detail">Close</button>
+        </div>
+      </footer>`;
 }
 
 /** The channel's own page on ela.city, or "" for anything but an address. */
