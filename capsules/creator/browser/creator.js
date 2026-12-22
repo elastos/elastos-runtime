@@ -2127,6 +2127,26 @@ function bootCreatorApp() {
   const els = {
     lockedShell: document.querySelector("#locked-shell"),
     shell: document.querySelector("#creator-shell"),
+    walletContextPill: document.querySelector("#wallet-context-pill"),
+    currencyBalanceHint: document.querySelector("#currency-balance-hint"),
+    studioStepper: document.querySelector("#studio-stepper"),
+    stepMedia: document.querySelector("#step-media"),
+    stepDetails: document.querySelector("#step-details"),
+    stepPricing: document.querySelector("#step-pricing"),
+    stepPublish: document.querySelector("#step-publish"),
+    reviewTerms: document.querySelector("#review-terms"),
+    proceedsPreview: document.querySelector("#proceeds-preview"),
+    proceedsNetText: document.querySelector("#proceeds-net-text"),
+    proceedsDetail: document.querySelector("#proceeds-detail"),
+    reviewTitle: document.querySelector("#review-title"),
+    reviewChannel: document.querySelector("#review-channel"),
+    reviewTermsValue: document.querySelector("#review-terms-value"),
+    reviewPreviewValue: document.querySelector("#review-preview-value"),
+    reviewPoolValue: document.querySelector("#review-pool-value"),
+    visChain: document.querySelector("#vis-chain"),
+    visExplore: document.querySelector("#vis-explore"),
+    receiptSummaryGrid: document.querySelector("#receipt-summary-grid"),
+    previewPanel: document.querySelector("#preview-panel"),
 
     recoveryBundleNudge: document.querySelector("#recovery-bundle-nudge"),
     recoveryBundleNudgeHeading: document.querySelector("#recovery-bundle-nudge-heading"),
@@ -2220,6 +2240,10 @@ function bootCreatorApp() {
   let offeredChannels = [];
   let offeredPayTokens = [];
   let offeredPools = [];
+  let walletNetwork = null;
+  let walletBalances = [];
+  let restoringDraftChannel = false;
+  let publicMetadataGateState = "checking";
   let poolsReady = false;
   let confirmedPoolMessage = "";
   let customThumbnail = null;
@@ -2533,10 +2557,12 @@ function bootCreatorApp() {
   // so a resumed mint is still followed while gated. With the gate off the
   // Creator is develop's: no metadata stage either.
   function showPublicIpfsGate(view) {
+    publicMetadataGateState = view.gate || "";
     const open = view.gate === "ready" || view.gate === "off";
     els.shell.classList.toggle("gated", !open);
     els.publicIpfsGate.classList.toggle("hidden", open);
     els.publicMetadataStage.hidden = view.gate === "off";
+    updateStudioChrome();
     if (open) {
       if (view.gate === "ready" && view.detail && !els.statusText?.textContent?.trim()) {
         setStatus(view.detail, "ok");
@@ -2832,12 +2858,33 @@ function bootCreatorApp() {
       void refreshConnectedPool();
     });
 
-    els.title?.addEventListener("input", invalidateRetryAfterEdit);
-    els.desc?.addEventListener("input", invalidateRetryAfterEdit);
-    els.category?.addEventListener("change", invalidateRetryAfterEdit);
-    els.adultFlag?.addEventListener("change", invalidateRetryAfterEdit);
-    els.aiLicensing?.addEventListener("change", invalidateRetryAfterEdit);
-    els.legalAttest?.addEventListener("change", invalidateRetryAfterEdit);
+    els.title?.addEventListener("input", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.desc?.addEventListener("input", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.category?.addEventListener("change", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.adultFlag?.addEventListener("change", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.aiLicensing?.addEventListener("change", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.legalAttest?.addEventListener("change", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.studioStepper?.addEventListener("click", (event) => {
+      const btn = event.target?.closest?.("[data-step-target]");
+      if (!btn) return;
+      const target = document.getElementById(btn.dataset.stepTarget);
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      els.studioStepper.querySelectorAll(".stepper-item").forEach((item) => {
+        const isCurrent = item === btn;
+        item.classList.toggle("active", isCurrent);
+        if (isCurrent) item.setAttribute("aria-current", "step");
+        else item.removeAttribute("aria-current");
+      });
+    });
+    document.querySelectorAll("[data-copies-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        invalidateRetryAfterEdit();
+        els.copiesInput.value = btn.dataset.copiesPreset || "";
+        refreshSubmitEnabled();
+      });
+    });
     els.copiesInput.addEventListener("input", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
     els.priceInput.addEventListener("input", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
     els.resellerCut.addEventListener("input", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
@@ -3114,12 +3161,15 @@ function bootCreatorApp() {
     if (!detailsOnly) await verifyDraftSource(source);
     await channelsReady;
     let unavailable = false;
+    restoringDraftChannel = true;
     try {
       await loadChannels();
     } catch {
       unavailable = true;
       poolsReady = false;
       offerChannelRecheck();
+    } finally {
+      restoringDraftChannel = false;
     }
     const cover = thumbnail && new File([Uint8Array.from(atob(thumbnail.bytes_base64), (ch) => ch.charCodeAt(0))],
       "cover", { type: thumbnail.mime });
@@ -3385,8 +3435,11 @@ function bootCreatorApp() {
     if (!response.ok) throw new Error("Channel list unavailable.");
     const answer = await response.json();
     offeredChannels = Array.isArray(answer.channels) ? answer.channels : [];
+    walletNetwork = answer.network && typeof answer.network === "object" ? answer.network : null;
+    walletBalances = Array.isArray(answer.balances) ? answer.balances : [];
     const previousToken = selectedPayToken();
     offeredPayTokens = Array.isArray(answer.payTokens) ? answer.payTokens : [];
+    renderWalletContext();
     renderPayTokens(previousToken);
     renderPools(mintPoolChoices(answer.pools));
     if (typeof answer.reason === "string" && answer.reason) {
@@ -3452,9 +3505,12 @@ function bootCreatorApp() {
     manual.value = MANUAL_CHANNEL_VALUE;
     manual.textContent = "Type an address…";
     els.channel.append(manual);
-    // Keep a selection the creator already made across a refresh.
+    // Keep a selection the creator already made across a refresh, or pick the
+    // first owned channel automatically when creating a new release.
     if (chosen) {
       els.channel.value = chosen;
+    } else if (!restoringDraftChannel && offeredChannels.length > 0) {
+      els.channel.value = offeredChannels[0].address;
     }
     els.channelManual.classList.toggle(
       "hidden",
@@ -3617,7 +3673,10 @@ function bootCreatorApp() {
     });
     document.querySelector("#draft-note").hidden = !selectedFile || listed;
     document.querySelector("#creator-form").inert = drafts.busy || blocked;
+    if (els.previewPanel) els.previewPanel.inert = drafts.busy || blocked;
+    if (els.reviewTerms) els.reviewTerms.inert = drafts.busy || blocked;
     els.drop.inert = drafts.busy;
+    updateStudioChrome();
     els.submitButton.disabled = protectSubmitDisabled({
       submitting: submitting || drafts.busy,
       finalityPending,
@@ -4094,6 +4153,7 @@ function bootCreatorApp() {
       els.listingUriText.classList.toggle("hidden", !lastListingShareLink);
     }
     els.successPanel.classList.remove("hidden");
+    renderReceiptSummary(published, terms);
     refreshSubmitEnabled();
   }
 
@@ -4439,6 +4499,10 @@ function bootCreatorApp() {
       els.listingUriText.hidden = true;
       els.listingUriText.classList.add("hidden");
     }
+    if (els.receiptSummaryGrid) {
+      els.receiptSummaryGrid.replaceChildren();
+      els.receiptSummaryGrid.hidden = true;
+    }
     lastTargetUri = "";
     lastPublishedObjectUri = "";
     clearFailureDetails();
@@ -4619,6 +4683,165 @@ function bootCreatorApp() {
 
   function responseLike(response, text) {
     return { status: response.status, responseText: text };
+  }
+
+  function formatWalletUnitsDisplay(rawBalance, decimals) {
+    try {
+      const full = formatBaseUnits(rawBalance, decimals);
+      const [whole, frac = ""] = full.split(".");
+      if (!frac) return whole;
+      const trimmed = frac.slice(0, Math.min(decimals <= 6 ? 2 : 4, frac.length)).replace(/0+$/, "");
+      return trimmed ? `${whole}.${trimmed}` : whole;
+    } catch {
+      return "";
+    }
+  }
+
+  function balanceForToken(token) {
+    if (!token || !Array.isArray(walletBalances)) return "";
+    const wanted = String(token.address || "").toLowerCase();
+    const row = walletBalances.find((entry) => String(entry?.pay_token || "").toLowerCase() === wanted);
+    if (!row || row.balance == null) return "";
+    return formatWalletUnitsDisplay(row.balance, token.decimals);
+  }
+
+  function displayNetworkLabel() {
+    const label = typeof walletNetwork?.label === "string" ? walletNetwork.label.trim() : "";
+    return label || "Base";
+  }
+
+  function renderWalletContext() {
+    const networkName = displayNetworkLabel();
+    if (els.walletContextPill) {
+      const parts = offeredPayTokens
+        .map((token) => {
+          const formatted = balanceForToken(token);
+          return formatted ? `${formatted} ${token.symbol}` : "";
+        })
+        .filter(Boolean);
+      const balanceText = parts.length ? ` · ${parts.join(" · ")}` : "";
+      els.walletContextPill.replaceChildren();
+      const dot = document.createElement("span");
+      dot.className = "net-dot";
+      els.walletContextPill.append(dot, document.createTextNode(`${networkName}${balanceText}`));
+    }
+    if (els.visChain) {
+      els.visChain.textContent = `${networkName} mint`;
+      els.visChain.classList.toggle("ready", Boolean(offeredPayTokens.length));
+    }
+  }
+
+  function formatSelectedChannelLabel() {
+    const value = selectedChannel();
+    if (!value) return "Choose a channel";
+    const match = offeredChannels.find((ch) => String(ch.address || "").toLowerCase() === value.toLowerCase());
+    return match?.name ? `${match.name} (${shortAddress(value)})` : shortAddress(value);
+  }
+
+  function computeNetCreatorAmount(priceText, token) {
+    try {
+      const base = scaleAmountToBaseUnits(priceText, token.decimals, token.symbol);
+      const net = (base * 95n) / 100n;
+      return `${formatBaseUnits(net.toString(), token.decimals)} ${token.symbol}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function updateStudioChrome() {
+    renderWalletContext();
+    const token = selectedPayToken();
+    if (els.currencyBalanceHint) {
+      const available = token ? balanceForToken(token) : "";
+      els.currencyBalanceHint.textContent = available
+        ? `Available: ${available} ${token.symbol} (${displayNetworkLabel()}).`
+        : "What a buyer pays in. Offered by this Home's configuration.";
+    }
+    const copiesText = (els.copiesInput?.value || "").trim();
+    document.querySelectorAll("[data-copies-preset]").forEach((btn) => {
+      btn.classList.toggle("active", copiesText === (btn.dataset.copiesPreset || ""));
+    });
+    if (els.proceedsPreview && els.proceedsNetText && els.proceedsDetail) {
+      if (!isPaidMethod()) {
+        els.proceedsPreview.hidden = true;
+      } else {
+        els.proceedsPreview.hidden = false;
+        const netDisplay = token ? computeNetCreatorAmount(els.priceInput?.value || "", token) : "";
+        els.proceedsNetText.textContent = netDisplay ? `${netDisplay} per copy` : "Enter a price";
+        els.proceedsDetail.textContent = accessMethod === "buy_and_resell"
+          ? `95% creator payout · 5% protocol share · ${resellerCutDeciPercent() / 10}% resale royalty`
+          : "95% creator payout · 5% protocol share on primary sales.";
+      }
+    }
+    const source = selectedFile || resumeTarget;
+    const mediaReady = Boolean(source) && !fileTypeRefusal(source.name);
+    const channelAddr = selectedChannel();
+    const detailsReady = Boolean(channelAddr);
+    const termsReady = Boolean(validCopiesAndPrice()) && validResellerCut() && (!isPaidMethod() || royaltySplitValidation(collectRoyaltyRows()).ok);
+    const poolLabel = !poolsReady
+      ? "Checking pools…"
+      : offeredPools.find((p) => p.poolDid === selectedPoolDid())?.label || (selectedPoolDid() ? "Default pool ready" : "Connect a hosting pool");
+    if (els.reviewTitle) els.reviewTitle.textContent = els.title?.value.trim() || "Protected content";
+    if (els.reviewChannel) els.reviewChannel.textContent = formatSelectedChannelLabel();
+    if (els.reviewTermsValue) {
+      if (!isPaidMethod()) {
+        els.reviewTermsValue.textContent = "Free access (no sale)";
+      } else {
+        const terms = validCopiesAndPrice();
+        els.reviewTermsValue.textContent = terms && token
+          ? `${els.copiesInput.value.trim()} ${els.copiesInput.value.trim() === "1" ? "copy" : "copies"} · ${terms.price} ${token.symbol}`
+          : "Enter price & copies";
+      }
+    }
+    if (els.reviewPreviewValue) {
+      const secs = previewSelection();
+      els.reviewPreviewValue.textContent = secs ? `Public ${secs}s clip` : (customThumbnail ? "Cover image only" : "Off");
+    }
+    if (els.reviewPoolValue) {
+      els.reviewPoolValue.textContent = poolLabel;
+    }
+    if (els.visExplore) {
+      const exploreOn = publicMetadataGateState === "ready";
+      els.visExplore.textContent = exploreOn ? "Public Explore + metadata" : "Direct link only (private metadata)";
+      els.visExplore.classList.toggle("ready", exploreOn);
+    }
+    const stepStates = [
+      ["step-media", mediaReady],
+      ["step-details", detailsReady],
+      ["step-pricing", termsReady && poolsReady && Boolean(selectedPoolDid())],
+      ["step-publish", listed || (mediaReady && detailsReady && termsReady && Boolean(selectedPoolDid()))],
+    ];
+    for (const [id, done] of stepStates) {
+      const card = document.getElementById(id);
+      if (card) card.classList.toggle("step-complete", done);
+      const pill = els.studioStepper?.querySelector(`[data-step-target="${id}"]`);
+      if (pill) pill.classList.toggle("done", done);
+    }
+  }
+
+  function renderReceiptSummary(published, terms) {
+    if (!els.receiptSummaryGrid) return;
+    const token = selectedPayToken();
+    const entries = [
+      ["Title", els.title?.value.trim() || "Protected content"],
+      ["Channel", formatSelectedChannelLabel()],
+      ["Network", displayNetworkLabel()],
+      ["Terms", !isPaidMethod()
+        ? "Free"
+        : (terms && token ? `${els.copiesInput?.value.trim() || ""} copies · ${els.priceInput?.value.trim() || ""} ${token.symbol}` : "Published")],
+      ["Listing link", lastListingShareLink ? "Ready to share" : "Saved in Library"],
+      ["Explore visibility", publicMetadataGateState === "ready" ? "Public metadata published" : "Direct link"],
+    ];
+    els.receiptSummaryGrid.replaceChildren(...entries.map(([label, value]) => {
+      const wrap = document.createElement("div");
+      const dt = document.createElement("dt");
+      dt.textContent = label;
+      const dd = document.createElement("dd");
+      dd.textContent = value;
+      wrap.append(dt, dd);
+      return wrap;
+    }));
+    els.receiptSummaryGrid.hidden = false;
   }
 
   function uploadFailureMessage(xhr, envelope) {
