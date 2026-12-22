@@ -163,141 +163,6 @@ fn merge_json_object(target: &mut serde_json::Value, extra: serde_json::Value) {
     }
 }
 
-/// Formats a canonical `0x`-prefixed uint256 hex quantity using exact decimal
-/// digits shifted left by `decimals`, with no floating-point arithmetic.
-pub(in crate::api::gateway) fn format_hex_token_amount(
-    price_hex: &str,
-    decimals: u8,
-) -> Option<String> {
-    let trimmed = price_hex.trim();
-    let hex_digits = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))?;
-    if hex_digits.is_empty()
-        || hex_digits.len() > 64
-        || !hex_digits.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    let mut digits: Vec<u8> = vec![0];
-    for ch in hex_digits.bytes() {
-        let nibble = match ch {
-            b'0'..=b'9' => ch - b'0',
-            b'a'..=b'f' => ch - b'a' + 10,
-            b'A'..=b'F' => ch - b'A' + 10,
-            _ => return None,
-        };
-        let mut carry = u16::from(nibble);
-        for digit in &mut digits {
-            let value = u16::from(*digit) * 16 + carry;
-            *digit = (value % 10) as u8;
-            carry = value / 10;
-        }
-        while carry > 0 {
-            digits.push((carry % 10) as u8);
-            carry /= 10;
-        }
-    }
-    let raw: String = digits
-        .into_iter()
-        .rev()
-        .map(|d| (b'0' + d) as char)
-        .collect();
-    let raw = raw.trim_start_matches('0');
-    let raw = if raw.is_empty() { "0" } else { raw };
-    let decimals = usize::from(decimals);
-    if decimals == 0 || raw == "0" {
-        return Some(raw.to_string());
-    }
-    let shifted = if raw.len() <= decimals {
-        format!("0.{}{raw}", "0".repeat(decimals - raw.len()))
-    } else {
-        let split = raw.len() - decimals;
-        format!("{}.{}", &raw[..split], &raw[split..])
-    };
-    let trimmed = shifted.trim_end_matches('0').trim_end_matches('.');
-    Some(trimmed.to_string())
-}
-
-pub(in crate::api::gateway) async fn resolve_purchase_pay_token_display(
-    state: &GatewayState,
-    chain_namespace: &str,
-    pay_token: &str,
-) -> Option<(String, u8)> {
-    let lower = pay_token.trim().to_ascii_lowercase();
-    if lower == RUNTIME_CUSTODY_NATIVE_PAY_TOKEN {
-        return match chain_namespace {
-            "eip155:8453" => Some(("ETH".to_string(), 18)),
-            "eip155:20" => Some(("ELA".to_string(), 18)),
-            _ => None,
-        };
-    }
-    if let Ok(table) = runtime_custody_pay_token_table(state).await {
-        for entry in table {
-            let addr = entry
-                .get("address")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_ascii_lowercase);
-            if addr.as_deref() != Some(lower.as_str()) {
-                continue;
-            }
-            let symbol = entry
-                .get("symbol")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
-            let decimals = entry
-                .get("decimals")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|d| u8::try_from(d).ok())?;
-            return Some((symbol.to_string(), decimals));
-        }
-    }
-    if lower == "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913" {
-        return Some(("USDC".to_string(), 6));
-    }
-    None
-}
-
-fn purchase_approval_reason(
-    stage: &str,
-    price_hex: &str,
-    token_display: Option<(&str, u8)>,
-    binding: &RuntimePurchaseBinding<'_>,
-) -> String {
-    if matches!(
-        binding,
-        RuntimePurchaseBinding::ListingPackage {
-            attempt_id: None,
-            ..
-        }
-    ) && stage == "buy"
-    {
-        return "Buy protected content access".to_string();
-    }
-    let amount_label = token_display.and_then(|(symbol, decimals)| {
-        let symbol = symbol.trim();
-        if symbol.is_empty() {
-            return None;
-        }
-        format_hex_token_amount(price_hex, decimals).map(|amount| format!("{amount} {symbol}"))
-    });
-    if stage == "approval" {
-        match amount_label {
-            Some(label) => {
-                format!("Approve {label} spending allowance (step 1 of 2) for protected content purchase")
-            }
-            None => "Approve token spending allowance (step 1 of 2) for protected content purchase"
-                .to_string(),
-        }
-    } else {
-        match amount_label {
-            Some(label) => format!("Buy protected content access for {label}"),
-            None => "Buy protected content access".to_string(),
-        }
-    }
-}
-
 #[cfg(test)]
 pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request(
     principal_id: &str,
@@ -325,10 +190,10 @@ pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request_with
     offer: &crate::protected_content_market::RuntimeMarketOffer,
     binding: &RuntimePurchaseBinding<'_>,
     stage: &ResolvedProtectedContentPurchaseStep,
-    token_display: Option<(&str, u8)>,
+    token_display: Option<&(String, u8)>,
 ) -> anyhow::Result<RuntimeTransactionRequest> {
-    let approval_reason =
-        purchase_approval_reason(&stage.stage, &offer.price, token_display, binding);
+    let token_ref = token_display.as_ref().map(|(s, d)| (s.as_str(), *d));
+    let approval_reason = purchase_approval_reason(&stage.stage, &offer.price, token_ref, binding);
     runtime_custody_purchase_transaction_request_with_reason(
         principal_id,
         buyer_account,
@@ -445,7 +310,7 @@ pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request_w
     binding: &RuntimePurchaseBinding<'_>,
     stage: &crate::protected_content_runtime::RuntimeCustodyPurchaseStageRecord,
     expected_stage: &str,
-    token_display: Option<(&str, u8)>,
+    token_display: Option<&(String, u8)>,
 ) -> anyhow::Result<RuntimeTransactionRequest> {
     let step = ResolvedProtectedContentPurchaseStep {
         stage: stage.stage.clone(),
@@ -1568,9 +1433,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
             let token_display =
                 resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token)
                     .await;
-            let token_display_ref = token_display
-                .as_ref()
-                .map(|(symbol, decimals)| (symbol.as_str(), *decimals));
+            let token_display_ref = token_display.as_ref();
             let approval_request = match purchase_plan.steps.as_slice() {
                 [approval, buy] if approval.stage == "approval" && buy.stage == "buy" => {
                     Some(runtime_custody_purchase_transaction_request_with_token(
@@ -1657,9 +1520,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
 
     let token_display =
         resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token).await;
-    let token_display_ref = token_display
-        .as_ref()
-        .map(|(symbol, decimals)| (symbol.as_str(), *decimals));
+    let token_display_ref = token_display.as_ref();
     let approval_request = purchase
         .approval_stage
         .as_ref()

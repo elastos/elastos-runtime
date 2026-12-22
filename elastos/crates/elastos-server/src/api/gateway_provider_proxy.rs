@@ -216,6 +216,8 @@ mod granted_open;
 mod library_preview_ticket;
 #[path = "gateway_provider_proxy/library_transfer.rs"]
 mod library_transfer;
+#[path = "gateway_provider_proxy/purchase_display.rs"]
+mod purchase_display;
 
 pub(crate) use self::creator_publish::*;
 pub(crate) use self::creator_publish_reconcile::advance_aborted_escrow_for_resume;
@@ -227,6 +229,13 @@ pub(in crate::api::gateway) use self::custody_buy_reconcile::{
 pub(crate) use self::granted_open::try_adopt_runtime_custody_granted_open;
 pub(in crate::api::gateway) use self::library_preview_ticket::admitted_library_preview_ticket;
 pub(super) use self::library_transfer::*;
+#[cfg(test)]
+use self::purchase_display::format_hex_token_amount;
+use self::purchase_display::purchase_approval_reason;
+pub(in crate::api::gateway) use self::purchase_display::{
+    build_purchase_stage_requests, resolve_purchase_pay_token_display,
+    validate_purchase_stage_requests,
+};
 
 // The creator-mint wire, defined once in the contracts crate and used by both
 // sides of it. These aliases keep the names this file already reads by.
@@ -1744,6 +1753,8 @@ mod tests {
             data: "0x095ea7b3".to_string(),
         };
         let buy_step = test_purchase_buy_stage();
+        let usdc = ("USDC".to_string(), 6u8);
+        let eth = ("ETH".to_string(), 18u8);
 
         let allowance_req = runtime_custody_purchase_transaction_request_with_token(
             "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
@@ -1752,7 +1763,7 @@ mod tests {
             &offer,
             &binding,
             &approval_step,
-            Some(("USDC", 6)),
+            Some(&usdc),
         )
         .unwrap();
         let buy_req = runtime_custody_purchase_transaction_request_with_token(
@@ -1762,7 +1773,7 @@ mod tests {
             &offer,
             &binding,
             &buy_step,
-            Some(("USDC", 6)),
+            Some(&usdc),
         )
         .unwrap();
         assert_eq!(
@@ -1787,7 +1798,7 @@ mod tests {
             &binding,
             &allowance_record,
             "approval",
-            Some(("USDC", 6)),
+            Some(&usdc),
         )
         .is_ok());
         assert!(validate_runtime_custody_purchase_stage_request_with_token(
@@ -1798,7 +1809,7 @@ mod tests {
             &binding,
             &buy_record,
             "buy",
-            Some(("USDC", 6)),
+            Some(&usdc),
         )
         .is_ok());
 
@@ -1825,7 +1836,7 @@ mod tests {
             &binding,
             &legacy_record,
             "buy",
-            Some(("USDC", 6)),
+            Some(&usdc),
         )
         .is_ok());
 
@@ -1837,7 +1848,7 @@ mod tests {
             &offer,
             &binding,
             &buy_step,
-            Some(("ETH", 18)),
+            Some(&eth),
         )
         .unwrap();
         assert_eq!(

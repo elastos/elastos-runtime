@@ -3154,6 +3154,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function buyStateNote(buyState) {
+    if (buyState.checkOnly) {
+      return "Check payment status before trying again.";
+    }
     if (buyState.kind === "declined") {
       return "You declined this in your wallet.";
     }
@@ -3995,7 +3998,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const autoConnectedPool = autoConnectedPoolKeys.has(key);
     autoConnectedPoolKeys.delete(key);
     const pending = pendingOfferBuys.get(key);
-    if (pending && !pending.paused) return;
+    if (pending && (!pending.paused || pending.checkOnly)) return;
     // One purchase of an item at a time: while one runs, or while Runtime
     // holds one recorded for another seller, only that seller's row acts.
     const inProgress = offerItemPurchaseInProgress(listing);
@@ -4025,6 +4028,22 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       if (pendingOfferBuys.get(key) !== active) return;
       const outcome = parseBuyOfferAnswer(answer);
+      if (
+        outcome.kind === "complete"
+        && (
+          outcome.assetUri !== body.asset_uri
+          || outcome.item.chainNamespace !== body.item.chain_namespace
+          || outcome.item.network !== body.item.network
+          || outcome.item.ledger.toLowerCase() !== body.item.ledger.toLowerCase()
+          || outcome.item.tokenId.toLowerCase() !== body.item.token_id.toLowerCase()
+          || outcome.item.operative.toLowerCase() !== listing.item.operative.toLowerCase()
+        )
+      ) {
+        pendingOfferBuys.set(key, { ...active, paused: true, checkOnly: true });
+        renderOfferSheetIfShowing(listing.item);
+        showToast("Check payment status before trying again.", true);
+        return;
+      }
       const override = overrideFromBuyOutcome(outcome.kind);
       if (override) {
         // A purchase turns the card Open at once: the index may need time to
