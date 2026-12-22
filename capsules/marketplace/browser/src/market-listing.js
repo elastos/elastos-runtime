@@ -310,20 +310,9 @@ export function parseBuyOfferAnswer(value) {
     return { kind: code };
   }
 
-  const progress = answer.buy_progress;
-  if (
-    progress
-    && typeof progress === "object"
-    && progress.schema === BUY_OFFER_PROGRESS_SCHEMA_V1
-    && BUY_OFFER_STAGES.includes(progress.stage)
-    && typeof progress.resumable === "boolean"
-    && typeof progress.awaits_person === "boolean"
-  ) {
-    const connectorId = typeof progress.connector_id === "string" ? progress.connector_id : "";
-    if (progress.resumable) {
-      return { kind: "wait", stage: progress.stage, awaitsPerson: progress.awaits_person, connectorId, ...feeReplacementEffectFrom(progress) };
-    }
-    return { kind: "failed", stage: progress.stage, awaitsPerson: false, connectorId };
+  const progress = buyProgressOutcome(answer.buy_progress);
+  if (progress) {
+    return progress;
   }
 
   if (
@@ -351,9 +340,32 @@ export function parseBuyOfferAnswer(value) {
   return failedAnswer();
 }
 
+/**
+ * A Runtime payment's `buy_progress` (buy and Subscribe share it): `wait`
+ * while it can resume, `failed` once it cannot, `null` for anything that is
+ * not that schema.
+ */
+export function buyProgressOutcome(progress) {
+  if (
+    !progress
+    || typeof progress !== "object"
+    || progress.schema !== BUY_OFFER_PROGRESS_SCHEMA_V1
+    || !BUY_OFFER_STAGES.includes(progress.stage)
+    || typeof progress.resumable !== "boolean"
+    || typeof progress.awaits_person !== "boolean"
+  ) {
+    return null;
+  }
+  const connectorId = typeof progress.connector_id === "string" ? progress.connector_id : "";
+  if (progress.resumable) {
+    return { kind: "wait", stage: progress.stage, awaitsPerson: progress.awaits_person, connectorId, ...feeReplacementEffectFrom(progress) };
+  }
+  return { kind: "failed", stage: progress.stage, awaitsPerson: false, connectorId };
+}
+
 // The typed `wallet_default` refusal, when `answer` carries one: its reason
 // and the chain it is about. `null` otherwise -- never a guess.
-function walletDefaultRefusal(answer) {
+export function walletDefaultRefusal(answer) {
   const refusal = answer.wallet_default;
   if (
     !refusal
