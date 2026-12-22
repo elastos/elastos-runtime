@@ -81,6 +81,14 @@ pub(in crate::api::gateway) async fn creator_channels(
             return creator_channels_blocked(&state, reason.wire_value(), pay_tokens).await;
         }
     };
+    let network_label = resolve_runtime_custody_creator_mint_source(&state)
+        .await
+        .ok()
+        .map(|source| match source.chain_namespace.as_str() {
+            "eip155:8453" => ("base-mainnet".to_string(), "Base".to_string()),
+            "eip155:20" => ("esc-mainnet".to_string(), "Elastos Smart Chain".to_string()),
+            _ => (source.network.clone(), source.network.clone()),
+        });
     match creator_channels_response(&state.data_dir, &creator, Some(&context)).await {
         Ok(response) => {
             // Asking is what raises the approval, so a page that has never been
@@ -88,17 +96,44 @@ pub(in crate::api::gateway) async fn creator_channels(
             if response.needs_approval {
                 let _ = upsert_creator_channels_http_request(&state.data_dir, &context, now_ts());
             }
+            let balances = if let Some((ref network_id, _)) = network_label {
+                let token_addrs: Vec<&str> = pay_tokens
+                    .iter()
+                    .filter_map(|t| t.get("address").and_then(|v| v.as_str()))
+                    .collect();
+                if token_addrs.is_empty() {
+                    Vec::new()
+                } else {
+                    super::gateway_marketplace_directory::market_buyer_pay_token_balances(
+                        &state,
+                        network_id,
+                        &creator,
+                        token_addrs.into_iter(),
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+                    )
+                    .await
+                }
+            } else {
+                Vec::new()
+            };
             let mut answer = serde_json::to_value(&response).unwrap_or_default();
             if let Some(object) = answer.as_object_mut() {
                 // The account itself is NOT returned. The page needs channels
-                // to offer, not the Wallet's default address, and a capsule
-                // that never had to know it should not learn it to fill a
-                // picker. It is resolved and used entirely inside the Runtime.
+                // and read-only balances to offer, never the Wallet's default address.
                 object.insert("payTokens".to_string(), serde_json::json!(pay_tokens));
                 object.insert(
                     "pools".to_string(),
                     serde_json::json!(creator_channels_pools(&state).await),
                 );
+                if let Some((network_id, label)) = network_label {
+                    object.insert(
+                        "network".to_string(),
+                        serde_json::json!({ "id": network_id, "label": label }),
+                    );
+                }
+                if !balances.is_empty() {
+                    object.insert("balances".to_string(), serde_json::json!(balances));
+                }
             }
             Json(answer).into_response()
         }

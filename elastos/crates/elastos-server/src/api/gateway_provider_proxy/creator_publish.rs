@@ -1221,21 +1221,55 @@ pub(super) async fn resolve_runtime_custody_bound_creator_account(
 /// Local configuration, read through the chain provider's description of the
 /// mint source -- the same list a mint is priced against, so a shelf and a
 /// creator's form cannot disagree about what a token is.
-pub(in crate::api::gateway) async fn runtime_custody_pay_token_table(
-    state: &GatewayState,
-) -> anyhow::Result<Vec<serde_json::Value>> {
-    let source = resolve_runtime_custody_creator_mint_source(state).await?;
-    Ok(source
+fn normalize_creator_pay_token_symbol(
+    chain_namespace: &str,
+    address: &str,
+    symbol: &str,
+) -> String {
+    let trimmed = symbol.trim();
+    if (trimmed.is_empty() || trimmed.eq_ignore_ascii_case("native"))
+        && address.eq_ignore_ascii_case("0x0000000000000000000000000000000000000000")
+    {
+        return match chain_namespace {
+            "eip155:8453" => "ETH".to_string(),
+            "eip155:20" => "ELA".to_string(),
+            _ => {
+                if trimmed.is_empty() {
+                    "Native".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            }
+        };
+    }
+    trimmed.to_string()
+}
+
+fn serialize_creator_pay_tokens(
+    source: &ResolvedProtectedContentCreatorMintSource,
+) -> Vec<serde_json::Value> {
+    source
         .pay_tokens
         .iter()
         .map(|token| {
             serde_json::json!({
-                "symbol": token.symbol,
+                "symbol": normalize_creator_pay_token_symbol(
+                    &source.chain_namespace,
+                    &token.address,
+                    &token.symbol,
+                ),
                 "address": token.address,
                 "decimals": token.decimals,
             })
         })
-        .collect())
+        .collect()
+}
+
+pub(in crate::api::gateway) async fn runtime_custody_pay_token_table(
+    state: &GatewayState,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let source = resolve_runtime_custody_creator_mint_source(state).await?;
+    Ok(serialize_creator_pay_tokens(&source))
 }
 
 /// What a creator may choose from: the account a mint would be signed by, and
@@ -1262,17 +1296,7 @@ pub(in crate::api::gateway) async fn runtime_custody_creator_choices(
     Vec<serde_json::Value>,
 )> {
     let source = resolve_runtime_custody_creator_mint_source(state).await?;
-    let pay_tokens = source
-        .pay_tokens
-        .iter()
-        .map(|token| {
-            serde_json::json!({
-                "symbol": token.symbol,
-                "address": token.address,
-                "decimals": token.decimals,
-            })
-        })
-        .collect();
+    let pay_tokens = serialize_creator_pay_tokens(&source);
     let address = match resolve_runtime_custody_wallet_default_account(
         state,
         authority,
