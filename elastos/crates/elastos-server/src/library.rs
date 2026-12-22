@@ -452,6 +452,14 @@ enum ObjectProviderRequest {
         seller: String,
         agreed: crate::protected_content_market::RuntimeMarketAgreedTerms,
     },
+    /// Subscribe to one plan of a channel on the terms the person agreed to.
+    /// `channel`, `plan_id` and `agreed` are claims; the chain decides.
+    SubscribePlan {
+        principal_id: String,
+        channel: String,
+        plan_id: u8,
+        agreed: crate::protected_content_subscription::RuntimeSubscribeAgreedTerms,
+    },
     /// Rebuild the local copy of an item this principal owns.
     ///
     /// A `.ddrm` capsule is made out of public material: the metadata document
@@ -540,10 +548,14 @@ enum ObjectProviderRequest {
 }
 
 impl ObjectProviderRequest {
-    /// A buy the Marketplace page asks for (`buy`, `buy_offer`): its answers
-    /// must never carry this Home's account (D14, R31).
+    /// A payment the Marketplace page asks for (`buy`, `buy_offer`,
+    /// `subscribe_plan`): its answers must never carry this Home's account
+    /// (D14, R31).
     fn is_marketplace_buy(&self) -> bool {
-        matches!(self, Self::Buy { .. } | Self::BuyOffer { .. })
+        matches!(
+            self,
+            Self::Buy { .. } | Self::BuyOffer { .. } | Self::SubscribePlan { .. }
+        )
     }
 }
 
@@ -813,6 +825,7 @@ impl Provider for ObjectProvider {
             | ObjectProviderRequest::UnfinishedProtections { .. }
             | ObjectProviderRequest::Buy { .. }
             | ObjectProviderRequest::BuyOffer { .. }
+            | ObjectProviderRequest::SubscribePlan { .. }
             | ObjectProviderRequest::DownloadOwnedCopy { .. }
             | ObjectProviderRequest::OpenViewer { .. }
             | ObjectProviderRequest::ReadViewer { .. }
@@ -864,6 +877,7 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> V
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
         | ObjectProviderRequest::Buy { .. }
         | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::SubscribePlan { .. }
         | ObjectProviderRequest::DownloadOwnedCopy { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
@@ -1131,6 +1145,7 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
         | ObjectProviderRequest::UnfinishedProtections { .. }
         | ObjectProviderRequest::Buy { .. }
         | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::SubscribePlan { .. }
         | ObjectProviderRequest::DownloadOwnedCopy { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
@@ -1992,6 +2007,7 @@ fn handle_library_request(
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
         | ObjectProviderRequest::Buy { .. }
         | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::SubscribePlan { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
         | ObjectProviderRequest::CloseViewer { .. } => {
@@ -2124,6 +2140,29 @@ async fn handle_runtime_custody_library_request(
                     item,
                     asset_uri,
                     seller,
+                    agreed,
+                },
+            )
+            .await
+        }
+        ObjectProviderRequest::SubscribePlan {
+            principal_id,
+            channel,
+            plan_id,
+            agreed,
+        } => {
+            let Some((state, authority)) = gateway_authority else {
+                anyhow::bail!(
+                    crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE
+                );
+            };
+            crate::api::gateway::runtime_subscribe_plan_via_gateway(
+                state,
+                authority,
+                crate::protected_content_subscription::RuntimeSubscribePlanInput {
+                    principal_id,
+                    channel,
+                    plan_id,
                     agreed,
                 },
             )
@@ -4663,6 +4702,7 @@ fn library_request_touches_webspace(request: &ObjectProviderRequest) -> bool {
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
         | ObjectProviderRequest::Buy { .. }
         | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::SubscribePlan { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
         | ObjectProviderRequest::CloseViewer { .. } => false,
@@ -9973,6 +10013,9 @@ fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
     // replaces the generic one: `code` is the field Marketplace branches on,
     // and `terms_changed` carries the offer the buyer has to decide on anew.
     if let Some(refusal) = error.downcast_ref::<crate::api::gateway::RuntimeMarketBuyRefusal>() {
+        refusal.project_onto(response);
+    }
+    if let Some(refusal) = error.downcast_ref::<crate::api::gateway::RuntimeSubscribeRefusal>() {
         refusal.project_onto(response);
     }
     // An item whose pool this Home cannot reach (Plan B T4.7): the page says
