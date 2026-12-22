@@ -1510,6 +1510,10 @@ function startServer() {
         });
         return;
       }
+      if (url.pathname === "/api/protected-content/default-pool/status") {
+        json(response, { configured: true, state: "ready", can_connect_default: false });
+        return;
+      }
       if (url.pathname === "/api/apps/marketplace/pay-tokens") {
         requestLog.push({ path: url.pathname });
         json(response, {
@@ -2195,7 +2199,7 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
     await page.clock.install({ time: finalityNowSecs * 1000 });
     await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketFinalityToken)}`);
     const frame = await waitForMarketplaceFrame(page);
-    await frame.locator('.store-row[data-app="people"]').first().waitFor();
+    await frame.locator('[data-destination="media"]').waitFor({ state: "visible" });
     await frame.locator('[data-destination="media"]').click();
     await card(frame, finalityFreshItem).waitFor();
 
@@ -2318,7 +2322,7 @@ async function runCatalogCardScenario(browser, port, state, requestLog) {
   try {
     await page.goto(`http://127.0.0.1:${port}/fixture-token/${marketCardOpenToken}`);
     const frame = await waitForMarketplaceFrame(page);
-    await frame.locator('.store-row[data-app="people"]').first().waitFor();
+    await frame.locator('[data-destination="media"]').waitFor({ state: "visible" });
     await frame.locator('[data-destination="media"]').click();
     const openCard = frame.locator(`[data-id="${firstLoadMarketItemId}"]`);
     const buyCard = frame.locator(`[data-id="${firstLoadMarketItem.ledger}:0x5"]`);
@@ -2756,16 +2760,18 @@ async function run() {
       foreignTitles,
     );
     // An item known only to the index has no file name, so the line under its
-    // title says what the card is otherwise missing rather than repeating it.
-    const foreignMeta = await frame
-      .locator('.card:has(.card-title:text-is("Someone Else\'s Film")) .card-meta')
-      .textContent();
+    // title names the channel/seller without repeating the title or the
+    // footer's stock count.
+    const foreignFilmCard = frame.locator('.card:has(.card-title:text-is("Someone Else\'s Film"))');
+    const foreignMeta = await foreignFilmCard.locator(".card-meta").textContent();
+    const foreignStock = await foreignFilmCard.locator(".card-foot .stock").textContent();
     assert(
       !/Someone Else's Film/.test(foreignMeta || "")
-        && /12 available/.test(foreignMeta || "")
-        && /by 0x34daf3/.test(foreignMeta || ""),
-      "A card must not repeat its own title in the line beneath it",
-      { foreignMeta },
+        && !/available/.test(foreignMeta || "")
+        && /by 0x34daf3/.test(foreignMeta || "")
+        && /12 available/.test(foreignStock || ""),
+      "A card must not repeat its own title or stock count in the line beneath it",
+      { foreignMeta, foreignStock },
     );
     // ...and My listings is this Home's own, which never includes them.
     // Creator can publish while Marketplace stays open in Home.
@@ -4331,7 +4337,8 @@ async function run() {
         && preparingState.stock === ""
         && !/In your library|Purchased|Details|Checking…|Try again/.test(preparingState.text)
         && !/available/.test(preparingState.text)
-        && /by 0x34daf3/.test(preparingState.text)
+        && /Test CH-3\.0-rc7/.test(preparingState.text)
+        && !/by 0x34daf3/.test(preparingState.text)
         && preparingState.play === 0
         && !preparingState.actions.includes("buy-listing")
         && !preparingState.actions.includes("item-details"),
@@ -4409,7 +4416,8 @@ async function run() {
       JSON.stringify(marketDownloads().at(-1)?.body?.item?.token_id) === JSON.stringify(marketExplorePaperTokenId)
         && /Opens on ela\.city/.test(foreignState.text)
         && !/In your library|Purchased/.test(foreignState.text)
-        && /by 0x34daf3/.test(foreignState.text)
+        && /Test CH-3\.0-rc7/.test(foreignState.text)
+        && !/by 0x34daf3/.test(foreignState.text)
         && foreignState.actions.length === 0
         && (await foreignCard.locator('[data-action="card-menu"]').count()) === 0,
       "An Open refused as foreign leaves the card saying Opens on ela.city, with no control and no menu",
@@ -4908,7 +4916,7 @@ async function run() {
 
     await page.goto(`http://127.0.0.1:${port}/fixture-media-error`);
     const mediaErrorFrame = await waitForMarketplaceFrame(page);
-    await mediaErrorFrame.locator('.store-row[data-app="people"]').first().waitFor();
+    await mediaErrorFrame.locator('[data-destination="media"]').waitFor({ state: "visible" });
     await mediaErrorFrame.locator('[data-destination="media"]').click();
     await mediaErrorFrame.locator(".store-error-card").waitFor();
     const mediaErrorText = await mediaErrorFrame.locator("#load-error").textContent();
@@ -4956,7 +4964,7 @@ async function run() {
       entry.token === token && entry.path === "/api/apps/marketplace/items").length / 5;
     await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketRetryToken)}`);
     const retryFrame = await waitForMarketplaceFrame(page);
-    await retryFrame.locator('.store-row[data-app="people"]').first().waitFor();
+    await retryFrame.locator('[data-destination="media"]').waitFor({ state: "visible" });
     await retryFrame.locator('[data-destination="media"]').click();
     await waitForRequestCount(requestLog, marketRetryToken, "/api/apps/marketplace/items", 1);
     await retryFrame.locator('#store-sections [role="status"]', { hasText: "Loading the market" }).waitFor();
@@ -4984,7 +4992,7 @@ async function run() {
     // again, and the page stops asking by itself after the second read.
     await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketDownToken)}`);
     const downFrame = await waitForMarketplaceFrame(page);
-    await downFrame.locator('.store-row[data-app="people"]').first().waitFor();
+    await downFrame.locator('[data-destination="media"]').waitFor({ state: "visible" });
     await downFrame.locator('[data-destination="media"]').click();
     await downFrame.locator('#store-sections [role="status"]', { hasText: "Loading the market" }).waitFor();
     state[marketDownToken].firstMarketBarrier.release();

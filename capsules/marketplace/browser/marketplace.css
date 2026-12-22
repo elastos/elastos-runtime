@@ -2522,10 +2522,13 @@ button {
   font-weight: 600;
 }
 
-.media-studio .grid.videos,
-.media-studio .grid.shelf.videos {
+.media-studio .grid.videos {
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
   gap: 18px;
+}
+
+.media-studio .grid.shelf.videos {
+  gap: 20px;
 }
 
 .media-studio .card {
@@ -2545,7 +2548,7 @@ button {
   border-radius: 5px;
   font-size: 10px;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0;
   background: rgba(11, 12, 16, 0.72);
 }
 

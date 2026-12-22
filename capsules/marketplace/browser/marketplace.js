@@ -734,7 +734,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const capsules = Array.isArray(catalog.capsules) ? catalog.capsules : [];
       state.modelCatalogState = catalog.model_catalog_state || "unconfigured";
       state.protectedContent = catalog.policy?.protected_content === true;
-      if (state.protectedContent && !userSelectedDestination && !modelsLaunchQuery(modelsQueryFromLocation()) && state.destination === "discover") {
+      if (state.protectedContent && !userSelectedDestination && !launchListingUri && !modelsLaunchQuery(modelsQueryFromLocation()) && state.destination === "discover") {
         state.destination = "media";
       }
       const modelCids = new Set();
@@ -983,7 +983,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // A later page may repeat a row the market moved while a person read the
     // first: it is shown once, where it first appeared.
     const shown = new Set(append ? state.catalog.map(cardIdentityKey) : []);
-    state.catalog = (append ? state.catalog : []).concat(rows.filter((row) => !shown.has(cardIdentityKey(row))));
+    state.catalog = (append ? state.catalog : []).concat(rows.filter((row) => {
+      const key = cardIdentityKey(row);
+      if (shown.has(key)) return false;
+      shown.add(key);
+      return true;
+    }));
     state.catalogTotal = catalogCount(answer.total);
     state.catalogNextOffset = Number.isSafeInteger(answer.nextOffset) && answer.nextOffset > 0 ? answer.nextOffset : null;
     state.catalogQuery = asked;
@@ -3721,7 +3726,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       notes.push("First-time setup: connect the default hosting pool so this Home can download and play your purchase.");
     }
     const pending = pendingOfferBuys.get(offerPurchaseKey(listing));
-    const pendingNote = pending && !pending.paused ? buyStateNote(pending) : "";
+    const pendingNote = pending && (!pending.paused || pending.stage === "external_wallet_result")
+      ? buyStateNote(pending)
+      : "";
     if (pendingNote) {
       notes.push(pendingNote);
     }
@@ -3981,8 +3988,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // One Confirm is one action id: every poll of it names the same click.
   // Runtime checks item, ownership, price and funds on chain; an answer that
   // says something about the card (owned, pool, Wallet) is kept on it.
-  async function buyOffer(listing, offer, autoConnectedPool = false) {
+  const autoConnectedPoolKeys = new Set();
+
+  async function buyOffer(listing, offer) {
     const key = offerPurchaseKey(listing);
+    const autoConnectedPool = autoConnectedPoolKeys.has(key);
+    autoConnectedPoolKeys.delete(key);
     const pending = pendingOfferBuys.get(key);
     if (pending && !pending.paused) return;
     // One purchase of an item at a time: while one runs, or while Runtime
@@ -4958,7 +4969,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       defaultPoolConnectPending = false;
     }
     if (connected && continueOffer) {
-      await buyOffer(continueOffer.listing, continueOffer.offer, true);
+      autoConnectedPoolKeys.add(offerPurchaseKey(continueOffer.listing));
+      await buyOffer(continueOffer.listing, continueOffer.offer);
       return true;
     }
     if (connected && ledger && tokenId && currentOfferListing && catalogLedgerKey(currentOfferListing.item) === catalogLedgerKey({ ledger, tokenId })) {

@@ -198,7 +198,11 @@ pub(in crate::api::gateway) fn format_hex_token_amount(
             carry /= 10;
         }
     }
-    let raw: String = digits.into_iter().rev().map(|d| (b'0' + d) as char).collect();
+    let raw: String = digits
+        .into_iter()
+        .rev()
+        .map(|d| (b'0' + d) as char)
+        .collect();
     let raw = raw.trim_start_matches('0');
     let raw = if raw.is_empty() { "0" } else { raw };
     let decimals = usize::from(decimals);
@@ -283,10 +287,8 @@ fn purchase_approval_reason(
             Some(label) => {
                 format!("Approve {label} spending allowance (step 1 of 2) for protected content purchase")
             }
-            None => {
-                "Approve token spending allowance (step 1 of 2) for protected content purchase"
-                    .to_string()
-            }
+            None => "Approve token spending allowance (step 1 of 2) for protected content purchase"
+                .to_string(),
         }
     } else {
         match amount_label {
@@ -296,6 +298,7 @@ fn purchase_approval_reason(
     }
 }
 
+#[cfg(test)]
 pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request(
     principal_id: &str,
     buyer_account: &RuntimeCustodyCreatorAccount,
@@ -324,7 +327,8 @@ pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request_with
     stage: &ResolvedProtectedContentPurchaseStep,
     token_display: Option<(&str, u8)>,
 ) -> anyhow::Result<RuntimeTransactionRequest> {
-    let approval_reason = purchase_approval_reason(&stage.stage, &offer.price, token_display, binding);
+    let approval_reason =
+        purchase_approval_reason(&stage.stage, &offer.price, token_display, binding);
     runtime_custody_purchase_transaction_request_with_reason(
         principal_id,
         buyer_account,
@@ -430,28 +434,6 @@ fn runtime_custody_purchase_transaction_request_with_reason(
         &request_binding,
     )?;
     Ok(request)
-}
-
-#[cfg(test)]
-pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request(
-    principal_id: &str,
-    buyer_account: &RuntimeCustodyCreatorAccount,
-    item: &crate::protected_content_market::RuntimeMarketItem,
-    offer: &crate::protected_content_market::RuntimeMarketOffer,
-    binding: &RuntimePurchaseBinding<'_>,
-    stage: &crate::protected_content_runtime::RuntimeCustodyPurchaseStageRecord,
-    expected_stage: &str,
-) -> anyhow::Result<RuntimeTransactionRequest> {
-    validate_runtime_custody_purchase_stage_request_with_token(
-        principal_id,
-        buyer_account,
-        item,
-        offer,
-        binding,
-        stage,
-        expected_stage,
-        None,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1583,12 +1565,9 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
                     .await?;
             let purchase_plan = resolve_runtime_custody_purchase_plan(state, &item, &offer).await?;
             let mut steps = purchase_plan.steps.iter();
-            let token_display = resolve_purchase_pay_token_display(
-                state,
-                &item.chain_namespace,
-                &offer.pay_token,
-            )
-            .await;
+            let token_display =
+                resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token)
+                    .await;
             let token_display_ref = token_display
                 .as_ref()
                 .map(|(symbol, decimals)| (symbol.as_str(), *decimals));
@@ -1676,12 +1655,8 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         _ => return Err(purchase_denied_missing!()()),
     };
 
-    let token_display = resolve_purchase_pay_token_display(
-        state,
-        &item.chain_namespace,
-        &offer.pay_token,
-    )
-    .await;
+    let token_display =
+        resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token).await;
     let token_display_ref = token_display
         .as_ref()
         .map(|(symbol, decimals)| (symbol.as_str(), *decimals));

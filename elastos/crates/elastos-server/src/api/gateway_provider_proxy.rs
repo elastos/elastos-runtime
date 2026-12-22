@@ -1715,7 +1715,10 @@ mod tests {
 
     #[test]
     fn purchase_request_formats_distinct_allowance_and_buy_approval_reasons() {
-        assert_eq!(format_hex_token_amount("0x249f0", 6).as_deref(), Some("0.15"));
+        assert_eq!(
+            format_hex_token_amount("0x249f0", 6).as_deref(),
+            Some("0.15")
+        );
         assert_eq!(
             format_hex_token_amount("0x38d7ea4c68000", 18).as_deref(),
             Some("0.001")
@@ -1809,7 +1812,10 @@ mod tests {
             &buy_step,
         )
         .unwrap();
-        assert_eq!(legacy_buy_req.approval_reason, "Buy protected content access");
+        assert_eq!(
+            legacy_buy_req.approval_reason,
+            "Buy protected content access"
+        );
         let legacy_record = runtime_custody_purchase_stage_record("buy", &legacy_buy_req).unwrap();
         assert!(validate_runtime_custody_purchase_stage_request_with_token(
             "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",

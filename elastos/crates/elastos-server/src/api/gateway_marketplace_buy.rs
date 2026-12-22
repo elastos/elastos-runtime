@@ -1074,12 +1074,9 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 asset_uri: &asset_uri,
                 attempt_id: &attempt_id,
             };
-            let token_display = resolve_purchase_pay_token_display(
-                state,
-                &item.chain_namespace,
-                &offer.pay_token,
-            )
-            .await;
+            let token_display =
+                resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token)
+                    .await;
             let token_display_ref = token_display
                 .as_ref()
                 .map(|(symbol, decimals)| (symbol.as_str(), *decimals));

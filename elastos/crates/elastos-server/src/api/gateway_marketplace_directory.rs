@@ -22,6 +22,7 @@
 
 use super::*;
 use elastos_runtime::provider::dispatch::DispatchFence;
+use std::collections::HashMap;
 use tokio::time::Instant;
 
 /// The Marketplace's view of the shared read-only public directory grant.
@@ -640,11 +641,11 @@ pub(in crate::api::gateway) const MARKET_CATALOG_QUERY: &str = "query FetchNFTIt
 const MARKET_CHANNEL_NAMES_QUERY: &str = "query FetchChannelNames($query: ChannelQueryInput, $filters: FilterPaginationInput) { result: fetchChannels(query: $query, filters: $filters) { total data { address name } } }";
 const CHANNEL_NAMES_CACHE_TTL: Duration = Duration::from_secs(300);
 
-fn channel_names_cache(
-) -> &'static std::sync::Mutex<HashMap<String, (Instant, HashMap<String, String>)>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<String, (Instant, HashMap<String, String>)>>,
-    > = std::sync::OnceLock::new();
+type ChannelNameMap = HashMap<String, String>;
+type ChannelNamesCache = std::sync::Mutex<HashMap<String, (Instant, ChannelNameMap)>>;
+
+fn channel_names_cache() -> &'static ChannelNamesCache {
+    static CACHE: std::sync::OnceLock<ChannelNamesCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
@@ -688,10 +689,7 @@ pub(in crate::api::gateway) fn apply_channel_names(
     }
 }
 
-async fn fetch_cached_channel_names(
-    data_dir: &FsPath,
-    endpoint: &str,
-) -> HashMap<String, String> {
+async fn fetch_cached_channel_names(data_dir: &FsPath, endpoint: &str) -> HashMap<String, String> {
     if MARKET_DIRECTORY.validate_source(data_dir).is_err() {
         return HashMap::new();
     }
