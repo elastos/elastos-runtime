@@ -53,7 +53,6 @@ pub(crate) struct RuntimeSubscribePlanInput {
 
 /// The plan terms a person agreed to, exactly as the chain states them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct RuntimeSubscriptionTerms {
     pub(crate) plan_id: u8,
     pub(crate) price: String,
@@ -73,7 +72,7 @@ impl RuntimeSubscriptionTerms {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum RuntimeSubscriptionProgress {
     Pending {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,8 +90,9 @@ pub(crate) enum RuntimeSubscriptionProgress {
     },
 }
 
+/// Stored on disk: fields a later version adds are ignored here, so a
+/// downgrade or Undo still loads the record; `validate` checks the known ones.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct RuntimeSubscriptionRecord {
     pub(crate) schema: String,
     pub(crate) principal_id: String,
