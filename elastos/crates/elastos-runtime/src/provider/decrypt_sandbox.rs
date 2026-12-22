@@ -235,7 +235,7 @@ mod linux_impl {
             stmt(RET_K, RET_ERRNO),
             stmt(RET_K, RET_ALLOW),
         ]);
-        let mut blocked = vec![
+        for syscall in [
             libc::SYS_openat2,
             libc::SYS_socket,
             libc::SYS_socketpair,
@@ -261,9 +261,11 @@ mod linux_impl {
             libc::SYS_mknodat,
             libc::SYS_mount,
             libc::SYS_umount2,
-        ];
+        ] {
+            code.extend([jump(JEQ_K, syscall as u32, 0, 1), stmt(RET_K, RET_ERRNO)]);
+        }
         #[cfg(target_arch = "x86_64")]
-        blocked.extend([
+        for syscall in [
             libc::SYS_fork,
             libc::SYS_vfork,
             libc::SYS_creat,
@@ -277,9 +279,7 @@ mod linux_impl {
             libc::SYS_link,
             libc::SYS_symlink,
             libc::SYS_truncate,
-        ]);
-
-        for syscall in blocked {
+        ] {
             code.extend([jump(JEQ_K, syscall as u32, 0, 1), stmt(RET_K, RET_ERRNO)]);
         }
         code.push(stmt(RET_K, RET_ALLOW));

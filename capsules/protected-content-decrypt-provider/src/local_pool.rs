@@ -45,10 +45,11 @@ fn install_linux_fs_open_seccomp() -> Result<(), &'static str> {
         jump(JGE_K, 0x4000_0000, 0, 1),
         stmt(RET_K, RET_KILL_PROCESS),
     ];
-    let mut blocked = vec![libc::SYS_openat, libc::SYS_openat2];
+    for syscall in [libc::SYS_openat, libc::SYS_openat2] {
+        code.extend([jump(JEQ_K, syscall as u32, 0, 1), stmt(RET_K, RET_ERRNO)]);
+    }
     #[cfg(target_arch = "x86_64")]
-    blocked.extend([libc::SYS_open, libc::SYS_creat]);
-    for syscall in blocked {
+    for syscall in [libc::SYS_open, libc::SYS_creat] {
         code.extend([jump(JEQ_K, syscall as u32, 0, 1), stmt(RET_K, RET_ERRNO)]);
     }
     code.push(stmt(RET_K, RET_ALLOW));
