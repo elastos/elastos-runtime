@@ -3230,3 +3230,68 @@ console.log("[home-shell-regression] PASS");
  assert(shellWindows.focusOpenBrowserWindow() === true, "Inbox could not focus live Browser");
  assert(shellCore.shellState.activeWindowId===existing.id && restoredBrowserLaunches.length===launches, "Inbox focus relaunched Browser");
 }
+
+{
+  shellCore.shellState.windows.clear();
+  shellCore.shellState.activeWindowId = null;
+  shellCore.shellState.currentSummary = {
+    ...summary,
+    targets: [
+      ...summary.targets,
+      { target: "marketplace", title: "Marketplace", route: "/apps/marketplace/", window_policy: "single" },
+      { target: "creator", title: "Creator", route: "/apps/creator/", window_policy: "single" },
+    ],
+  };
+  await openHybrid("marketplace", {});
+  const plainEntry = [...shellCore.shellState.windows.values()].find((entry) => entry.targetId === "marketplace");
+  assert(
+    document.activeElement === plainEntry.node.querySelector("[data-action='close']"),
+    "ordinary Marketplace open must keep window-control focus",
+    document.activeElement?.selector,
+  );
+  shellCore.shellState.windows.clear();
+  shellCore.shellState.activeWindowId = null;
+  await openHybrid("marketplace", { query: { listing_uri: "elastos://QmTestListing111" } });
+  const coldEntry = [...shellCore.shellState.windows.values()].find((entry) => entry.targetId === "marketplace");
+  const coldFrame = coldEntry.node.querySelector(".window-frame");
+  assert(
+    document.activeElement === coldFrame && coldEntry.pendingMarketplaceListingFocus === true,
+    "cold foreground Marketplace listing open must focus the Marketplace frame",
+    { active: document.activeElement?.selector, pending: coldEntry.pendingMarketplaceListingFocus },
+  );
+  coldFrame.contentWindow = { postMessage() {} };
+  coldFrame.sandbox = { contains: () => false };
+  coldFrame.onload?.();
+  assert(
+    document.activeElement === coldFrame && coldEntry.pendingMarketplaceListingFocus === false,
+    "Marketplace frame load completion must keep focus on the Marketplace frame",
+  );
+  const posted = [];
+  coldFrame.contentWindow = { postMessage(message) { posted.push(message); } };
+  await openHybrid("creator", {});
+  const creatorClose = [...shellCore.shellState.windows.values()]
+    .find((entry) => entry.targetId === "creator")
+    .node.querySelector("[data-action='close']");
+  assert(document.activeElement === creatorClose, "Creator window focuses its close control");
+  await openHybrid("marketplace", { query: { listing_uri: "elastos://QmTestListing222" } });
+  assert(
+    document.activeElement === coldFrame
+      && posted.at(-1)?.type === "elastos.marketplace.navigate/v1"
+      && posted.at(-1)?.query?.listing_uri === "elastos://QmTestListing222",
+    "warm foreground Marketplace listing navigation must focus the Marketplace frame",
+    { active: document.activeElement?.selector, posted },
+  );
+  shellCore.shellState.windows.clear();
+  shellCore.shellState.activeWindowId = null;
+  await openHybrid("marketplace", {
+    restoredPlacement: { x: 40, y: 60, width: 800, height: 600 },
+    query: { listing_uri: "elastos://QmTestListing333" },
+  });
+  const restored = [...shellCore.shellState.windows.values()].find((entry) => entry.targetId === "marketplace");
+  assert(
+    document.activeElement === restored.node.querySelector("[data-action='close']"),
+    "restored Marketplace placement must keep window-control focus",
+    document.activeElement?.selector,
+  );
+  console.log("[home-shell-regression] Marketplace foreground listing frame focus: PASS");
+}

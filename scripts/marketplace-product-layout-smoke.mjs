@@ -672,15 +672,70 @@ async function serveCapsuleIcon(response, pathname) {
   response.end(body);
 }
 
-function buildShellDocument(appSrc) {
+function buildShellDocument(appSrc, { creatorLaunch = false } = {}) {
+  const initialListingNav = (() => {
+    try {
+      const listingUri = new URL(appSrc, "http://127.0.0.1").searchParams.get("listing_uri");
+      return typeof listingUri === "string" && listingUri.trim().length > 0;
+    } catch {
+      return false;
+    }
+  })();
+  const serializedAppSrc = JSON.stringify(appSrc);
+  const creatorFrameHtml = creatorLaunch
+    ? `<iframe id="creator" title="Creator" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" srcdoc="<button id='view-in-marketplace'>View in Marketplace</button><script>document.getElementById('view-in-marketplace').addEventListener('click', () => parent.postMessage({ type: 'fixture:creator-open-marketplace' }, '*'));<\/script>" style="border:0;width:100%;height:100vh"></iframe>`
+    : "";
   return `<!doctype html>
 <html>
 <body style="margin:0">
-  <iframe id="app" title="Marketplace" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" src="${appSrc}" style="border:0;width:100%;height:100vh"></iframe>
+  <iframe id="app" title="Marketplace" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" ${creatorLaunch ? "" : `src="${appSrc}"`} style="border:0;width:100%;height:100vh;${creatorLaunch ? "display:none" : ""}"></iframe>
+  ${creatorFrameHtml}
   <script>
+    const app = document.getElementById("app");
+    const creator = document.getElementById("creator");
+    const focusApp = () => {
+      if (!app) return;
+      try { app.focus({ preventScroll: true }); } catch { app.focus(); }
+    };
+    let shellVisible = true;
+    let pendingListingFocus = ${initialListingNav ? "true" : "false"};
     window.addEventListener("message", (event) => {
+      if (event.data?.type === "fixture:creator-open-marketplace" && creator && app) {
+        creator.hidden = true;
+        creator.style.display = "none";
+        app.style.display = "block";
+        app.src = ${serializedAppSrc};
+        if (pendingListingFocus) {
+          focusApp();
+          app.addEventListener("load", () => {
+            if (!pendingListingFocus) return;
+            pendingListingFocus = false;
+            focusApp();
+          }, { once: true });
+        }
+        return;
+      }
       if (event.data?.type !== "fixture:post-to-app") return;
-      document.getElementById("app").contentWindow.postMessage(event.data.payload, "*");
+      const payload = event.data.payload;
+      if (payload?.type === "elastos:shell-layout" && typeof payload?.layout?.visible === "boolean") {
+        shellVisible = payload.layout.visible;
+        if (shellVisible && pendingListingFocus) {
+          pendingListingFocus = false;
+          focusApp();
+        }
+      } else if (
+        payload?.type === "elastos.marketplace.navigate/v1"
+        && typeof payload?.query?.listing_uri === "string"
+        && payload.query.listing_uri.trim().length > 0
+      ) {
+        if (shellVisible) {
+          pendingListingFocus = false;
+          focusApp();
+        } else {
+          pendingListingFocus = true;
+        }
+      }
+      app.contentWindow.postMessage(payload, "*");
     });
   <\/script>
 </body>
@@ -1073,7 +1128,9 @@ function startServer() {
         const query = new URLSearchParams({ home_origin: topOrigin });
         if (url.searchParams.has("listing_uri")) query.set("listing_uri", url.searchParams.get("listing_uri"));
         const appSrc = `/apps/marketplace/?${query}#home_token=${encodeURIComponent(fixtureToken)}`;
-        const shellSrc = `/fixture-shell?app_src=${encodeURIComponent(appSrc)}`;
+        const shellQuery = new URLSearchParams({ app_src: appSrc });
+        if (url.searchParams.get("creator_launch") === "1") shellQuery.set("creator_launch", "1");
+        const shellSrc = `/fixture-shell?${shellQuery}`;
         const body = Buffer.from(buildFixtureHtml(shellSrc));
         response.writeHead(200, { "content-length": body.length, "content-type": "text/html; charset=utf-8" });
         response.end(body);
@@ -1081,7 +1138,8 @@ function startServer() {
       }
       if (url.pathname === "/fixture-shell") {
         const appSrc = url.searchParams.get("app_src") || "";
-        const body = Buffer.from(buildShellDocument(appSrc));
+        const creatorLaunch = url.searchParams.get("creator_launch") === "1";
+        const body = Buffer.from(buildShellDocument(appSrc, { creatorLaunch }));
         response.writeHead(200, { "content-length": body.length, "content-type": "text/html; charset=utf-8" });
         response.end(body);
         return;
@@ -2376,7 +2434,8 @@ async function runCreatorNavigationScenario(browser, port, state, requestLog) {
   const reads = () => count("/api/provider/object/list_runtime_custody");
   const page = await browser.newPage({ viewport: { width: 900, height: 640 } });
   try {
-    await page.goto(`http://127.0.0.1:${port}/fixture-token/${token}?listing_uri=${encodeURIComponent(cold.listing_uri)}`);
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${token}?listing_uri=${encodeURIComponent(cold.listing_uri)}&creator_launch=1`);
+    await page.frameLocator("#shell").frameLocator("#creator").locator("#view-in-marketplace").click();
     const frame = await waitForMarketplaceFrame(page);
     const post = (...messages) => page.evaluate((batch) => batch.forEach(window.postToMarketplace), messages);
     const layout = (visible) => ({ type: "elastos:shell-layout", layout: { visible } });
