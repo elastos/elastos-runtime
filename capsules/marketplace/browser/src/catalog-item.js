@@ -34,6 +34,7 @@ export function catalogItemFromAnswer(entry) {
     // The chain's own key: what Buy and Open send, never an account.
     chainNamespace: item ? item.chainNamespace : "",
     ledger,
+    channelName: String(entry.channelName || "").trim().slice(0, 120),
     tokenId,
     item,
     operative: ADDRESS_HEX.test(String(entry.operative || "")) ? entry.operative : "",

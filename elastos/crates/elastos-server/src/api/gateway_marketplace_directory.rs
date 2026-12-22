@@ -289,7 +289,10 @@ async fn marketplace_catalog_items_inner(
     .await;
     let index_ms = started.elapsed().as_millis() - source_ms - account_ms;
     match fetched {
-        Ok(answer) => {
+        Ok(mut answer) => {
+            let channel_names =
+                fetch_cached_channel_names(&state.data_dir, &MARKET_DIRECTORY.endpoint()).await;
+            apply_channel_names(&mut answer.items, &channel_names);
             let items = &answer.items;
             let _ = MARKET_DIRECTORY.append_fetch_audit(
                 &state.data_dir,
@@ -634,6 +637,98 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
 /// are for a listing this Home already holds.
 pub(in crate::api::gateway) const MARKET_CATALOG_QUERY: &str = "query FetchNFTItems($query: NFTItemQueryInput, $filters: FilterPaginationInput) { result: fetchNFTItems(query: $query, filters: $filters) { total data { __typename ... on ProtectedAsset { contractAddress hexTokenID name description tokenURI imageURL price paymentToken priceInUSD views createdAt unpublished access { haveAccess entitlement } metadata { kid media { uri contentType size } } operative { address opType contentId owner access { totalSupply listings { seller price quantity payToken } } } } } } }";
 
+const MARKET_CHANNEL_NAMES_QUERY: &str = "query FetchChannelNames($query: ChannelQueryInput, $filters: FilterPaginationInput) { result: fetchChannels(query: $query, filters: $filters) { total data { address name } } }";
+const CHANNEL_NAMES_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn channel_names_cache(
+) -> &'static std::sync::Mutex<HashMap<String, (Instant, HashMap<String, String>)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, (Instant, HashMap<String, String>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub(in crate::api::gateway) fn channel_names_from_payload(
+    payload: &serde_json::Value,
+) -> HashMap<String, String> {
+    let Ok(entries) = MARKET_DIRECTORY.rows(payload, "result") else {
+        return HashMap::new();
+    };
+    let mut names = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        let Some(address) = entry
+            .get("address")
+            .and_then(serde_json::Value::as_str)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| is_evm_address_lowercase(value))
+        else {
+            continue;
+        };
+        let name = bounded_directory_text(entry.get("name"));
+        if !name.is_empty() {
+            names.insert(address, name);
+        }
+    }
+    names
+}
+
+pub(in crate::api::gateway) fn apply_channel_names(
+    items: &mut [MarketCatalogItem],
+    names: &HashMap<String, String>,
+) {
+    if names.is_empty() {
+        return;
+    }
+    for item in items {
+        if item.channel_name.is_empty() {
+            if let Some(name) = names.get(&item.ledger.to_ascii_lowercase()) {
+                item.channel_name = name.clone();
+            }
+        }
+    }
+}
+
+async fn fetch_cached_channel_names(
+    data_dir: &FsPath,
+    endpoint: &str,
+) -> HashMap<String, String> {
+    if MARKET_DIRECTORY.validate_source(data_dir).is_err() {
+        return HashMap::new();
+    }
+    if let Ok(cache) = channel_names_cache().lock() {
+        if let Some((fetched_at, names)) = cache.get(endpoint) {
+            if fetched_at.elapsed() < CHANNEL_NAMES_CACHE_TTL {
+                return names.clone();
+            }
+        }
+    }
+    let timeouts = OnchainDirectoryTimeouts {
+        connect: Duration::from_secs(1),
+        total: Duration::from_secs(2),
+    };
+    let Ok(payload) = MARKET_DIRECTORY
+        .post_graphql_at(
+            endpoint,
+            MARKET_CHANNEL_NAMES_QUERY,
+            serde_json::json!({
+                "query": {},
+                "filters": { "limit": 100, "offset": 0 },
+            }),
+            timeouts,
+        )
+        .await
+    else {
+        return HashMap::new();
+    };
+    let names = channel_names_from_payload(&payload);
+    if !names.is_empty() {
+        if let Ok(mut cache) = channel_names_cache().lock() {
+            cache.insert(endpoint.to_string(), (Instant::now(), names.clone()));
+        }
+    }
+    names
+}
+
 /// One page of the shelf, the step the Elacity marketplace loads by. The
 /// index counts in the hundreds; the page asks for the next one when a person
 /// wants more.
@@ -763,6 +858,7 @@ fn market_catalog_item(
         offers,
         card_action: CardAction::from_index_access(entry.get("access")),
         ledger,
+        channel_name: String::new(),
         token_id,
         operative: evm_address(operative.and_then(|value| value.get("address")))
             .unwrap_or_default(),
@@ -1032,6 +1128,8 @@ fn ipfs_directory_cid(value: Option<&serde_json::Value>) -> Option<String> {
 #[derive(Debug, Clone, Serialize)]
 pub(in crate::api::gateway) struct MarketCatalogItem {
     pub ledger: String,
+    #[serde(rename = "channelName", skip_serializing_if = "String::is_empty")]
+    pub channel_name: String,
     #[serde(rename = "tokenId")]
     pub token_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]

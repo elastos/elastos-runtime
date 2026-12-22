@@ -2550,6 +2550,14 @@ async function run() {
     state[normalToken].initialCatalogBarrier.release();
     state[normalToken].initialInterfacesBarrier.release();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/list_runtime_custody", 1);
+    await frame.locator(".store-row-skeleton").first().waitFor();
+    const initialTitleWithProtectedContent = await frame.locator("#store-title").textContent();
+    assert(
+      initialTitleWithProtectedContent?.trim() === "Media",
+      "Marketplace must land on Media when protected content is enabled",
+      { initialTitleWithProtectedContent },
+    );
+    await frame.locator('[data-destination="discover"]').click();
     await frame.locator(".store-row").filter({ hasText: "People" }).first().waitFor();
     const discoverTextWhileMediaPending = await frame.locator("#store-main").textContent();
     assert(
@@ -4606,6 +4614,32 @@ async function run() {
     await page.waitForTimeout(DRAWER_SETTLE_MS);
     await assertNoHorizontalOverflow(frame, "phone Marketplace layout");
     await page.screenshot({ path: PHONE_SCREENSHOT });
+    const modeSwitchVisible = await frame.locator("#store-mode-switch").isVisible();
+    const modePills = await frame.locator("#store-mode-switch .store-mode-pill").evaluateAll((pills) =>
+      pills.map((pill) => ({
+        label: pill.textContent.trim(),
+        height: Math.round(pill.getBoundingClientRect().height),
+      })),
+    );
+    assert(
+      modeSwitchVisible
+        && modePills.length === 2
+        && modePills.every((pill) => pill.height >= PHONE_TOUCH_TARGET_PX),
+      "phone Marketplace must show 44 px Media | Apps quick switcher without opening the drawer",
+      { modeSwitchVisible, modePills },
+    );
+    await frame.locator('#store-mode-switch [data-quick-destination="media"]').click();
+    await frame.locator(".card.video").first().waitFor();
+    const mobileCardWidth = await frame.locator(".card.video").first().evaluate((card) =>
+      Math.round(card.getBoundingClientRect().width),
+    );
+    assert(
+      mobileCardWidth >= 340,
+      "phone Marketplace video cards must fill the viewport width",
+      { mobileCardWidth },
+    );
+    await frame.locator('#store-mode-switch [data-quick-destination="discover"]').click();
+    await frame.locator('.store-row[data-app="people"]').first().waitFor();
     const phonePills = await frame.locator(".store-pill").evaluateAll((pills) =>
       pills.map((pill) => {
         const rect = pill.getBoundingClientRect();

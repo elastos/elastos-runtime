@@ -2452,3 +2452,220 @@ button {
   min-height: var(--el-touch-target);
   font-size: 16px;
 }
+
+/* ============================================================
+   PC2 content-first discovery, mobile quick switcher & card polish
+   ============================================================ */
+.store-mode-switch {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  margin-left: auto;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-elev);
+}
+
+.store-mode-switch[hidden] {
+  display: none !important;
+}
+
+.store-mode-pill {
+  min-height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.store-mode-pill.selected {
+  background: var(--accent);
+  color: #fff;
+}
+
+.media-studio .store-main,
+.store-main.media-studio {
+  padding: 18px 28px 40px;
+}
+
+.media-studio .store-title {
+  margin: 0 0 8px;
+  font-size: 24px;
+}
+
+.media-studio .media-head {
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.media-studio .toolbar {
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.media-studio .section {
+  gap: 10px;
+}
+
+.media-studio .section:not(:first-child) {
+  margin-top: 26px;
+}
+
+.media-studio .section-head h2 {
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.media-studio .grid.videos,
+.media-studio .grid.shelf.videos {
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 18px;
+}
+
+.media-studio .card {
+  border-radius: 12px;
+  border-color: var(--border);
+  background: var(--surface);
+}
+
+.media-studio .card.video .thumb {
+  border-radius: 11px 11px 0 0;
+}
+
+.media-studio .card.video .tag.left {
+  top: 8px;
+  left: 8px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: rgba(11, 12, 16, 0.72);
+}
+
+.media-studio .card.video .tag.right {
+  top: 8px;
+  right: 8px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10px;
+  background: rgba(11, 12, 16, 0.78);
+}
+
+.media-studio .card-avatar {
+  width: 32px;
+  height: 32px;
+  font-size: 13px;
+}
+
+.media-studio .card-body {
+  padding: 10px 12px 6px;
+  gap: 3px;
+}
+
+.media-studio .card-title {
+  font-size: 14px;
+  line-height: 1.3;
+}
+
+.media-studio .card-meta {
+  font-family: var(--font);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.media-studio .card-foot {
+  padding: 8px 12px 10px;
+  border-top-color: rgba(255, 255, 255, 0.06);
+}
+
+.media-studio .card-foot .price {
+  font-size: 14px;
+}
+
+.media-studio .card-foot .stock {
+  font-size: 11px;
+  margin-top: 1px;
+}
+
+@media (max-width: 900px) {
+  .store-mode-switch {
+    display: inline-flex;
+  }
+
+  .store-main-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+
+  .store-title {
+    margin: 0;
+  }
+
+  .media-studio .store-main,
+  .store-main.media-studio {
+    padding: 8px 12px 24px;
+  }
+
+  .media-studio .store-title {
+    font-size: 18px;
+    margin: 0;
+  }
+
+  .media-studio .add-input {
+    height: 36px;
+  }
+}
+
+@media (max-width: 680px) {
+  .media-studio .grid.videos,
+  .media-studio .grid.shelf.videos {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+
+  .media-studio .grid.docs,
+  .media-studio .grid.shelf.docs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+}
+
+:root[data-el-form-factor="phone"] .store-mode-switch {
+  display: inline-flex;
+}
+
+:root[data-el-form-factor="phone"] .store-mode-pill {
+  min-height: var(--el-touch-target);
+  min-width: 58px;
+  padding: 0 12px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .grid.videos,
+:root[data-el-form-factor="phone"] .media-studio .grid.shelf.videos {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .grid.docs,
+:root[data-el-form-factor="phone"] .media-studio .grid.shelf.docs {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .media-head {
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .toolbar {
+  margin-bottom: 8px;
+}

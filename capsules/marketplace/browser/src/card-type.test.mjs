@@ -112,3 +112,24 @@ test("a card is never nameless: its title, else its file name, else Untitled", (
   assert.match(named, /<h3 class="card-title" title="lorem.txt">lorem.txt<\/h3>/);
   assert.match(named, /<span class="tag left">TXT<\/span>/);
 });
+
+test("card avatar uses channel initial and never falls back to 0 from a hex address", () => {
+  const withChannel = cardPage()(row({ displayName: "Demo", channelName: "Isolated Studio Channel", mimeType: "video/mp4" }));
+  assert.match(withChannel, /class="card-avatar" aria-hidden="true">I<\/span>/);
+  const hexSellerCard = new Function("formatBadge", `
+    ${pageBlock("  const KIND_PLACEHOLDER_ICON =", "\n  ];")}
+    const listingMetadata = new Map();
+    const itemKey = (listing) => listing.catalogId;
+    const escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
+    const spriteIcon = (id) => "<icon " + id + ">";
+    const uint256Decimal = () => "1", cardStateName = () => "available", statusTag = () => "";
+    const priceBlock = () => "", cardActions = () => "", buyStateNoteMarkup = () => "";
+    const mediaCardSubtitle = () => "", sellerByline = () => "by 0x705bd8...bb1234", ownedLabel = () => "";
+    ${pageFunction("exploreGroupFor")}
+    ${pageFunction("exploreGroupId")}
+    ${pageFunction("renderMediaCard")}
+    return (listing) => renderMediaCard(listing);
+  `)(formatBadge)(row({ displayName: "2nd seat", mimeType: "video/mp4" }));
+  assert.match(hexSellerCard, /class="card-avatar" aria-hidden="true">2<\/span>/);
+  assert.doesNotMatch(hexSellerCard, /class="card-avatar" aria-hidden="true">0<\/span>/);
+});

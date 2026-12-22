@@ -233,6 +233,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   let homeChromeReady = false;
   let lastHomeMenuManifestSignature = "";
   let pendingImportLink = "";
+  let userSelectedDestination = false;
 
   const els = {
     categoryList: document.querySelector("#category-list"),
@@ -241,6 +242,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     storeMain: document.querySelector("#store-main"),
     storeSections: document.querySelector("#store-sections"),
     storeTitle: document.querySelector("#store-title"),
+    storeModeSwitch: document.querySelector("#store-mode-switch"),
     installedBadge: document.querySelector("#installed-badge"),
     detailModal: document.querySelector("#detail-modal"),
     detailContent: document.querySelector("#detail-content"),
@@ -439,7 +441,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (node.closest("#category-list")) {
         return;
       }
-      node.addEventListener("click", () => selectDestination(node.dataset.destination));
+      node.addEventListener("click", () => {
+        userSelectedDestination = true;
+        selectDestination(node.dataset.destination);
+      });
+    });
+    els.storeModeSwitch?.querySelectorAll("[data-quick-destination]").forEach((node) => {
+      node.addEventListener("click", () => {
+        userSelectedDestination = true;
+        selectDestination(node.dataset.quickDestination);
+      });
     });
     els.mediaTabs.querySelectorAll("[data-media-tab]").forEach((node) => {
       node.addEventListener("click", () => selectMediaTab(node.dataset.mediaTab));
@@ -723,6 +734,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const capsules = Array.isArray(catalog.capsules) ? catalog.capsules : [];
       state.modelCatalogState = catalog.model_catalog_state || "unconfigured";
       state.protectedContent = catalog.policy?.protected_content === true;
+      if (state.protectedContent && !userSelectedDestination && !modelsLaunchQuery(modelsQueryFromLocation()) && state.destination === "discover") {
+        state.destination = "media";
+      }
       const modelCids = new Set();
       for (const capsule of capsules.filter(item => item.source === "signed-model-catalog")) {
         if (catalog.model_catalog_state !== "verified" || capsule.role !== "content" || capsule.installed !== false || capsule.launchable !== false ||
@@ -1250,6 +1264,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     document.querySelectorAll('[data-destination="media"]').forEach((node) => {
       node.hidden = !state.protectedContent;
     });
+    if (els.storeModeSwitch) {
+      els.storeModeSwitch.hidden = !state.protectedContent;
+    }
     const mediaOffNote = document.querySelector?.("#media-off-note");
     if (mediaOffNote) {
       mediaOffNote.hidden = state.appLoading || Boolean(state.appLoadError) || state.protectedContent;
@@ -1280,6 +1297,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       node.classList.toggle("selected", selected);
       if (selected) node.setAttribute("aria-current", "page");
       else node.removeAttribute("aria-current");
+    });
+    els.storeModeSwitch?.querySelectorAll("[data-quick-destination]").forEach((node) => {
+      const onMediaQuick = node.dataset.quickDestination === "media";
+      const selected = onMediaQuick ? state.destination === "media" : state.destination !== "media";
+      node.classList.toggle("selected", selected);
+      node.setAttribute("aria-pressed", selected ? "true" : "false");
     });
     els.storeTitle.textContent = destinationTitle(state.destination);
     const onMedia = state.destination === "media";
@@ -1337,6 +1360,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     pendingModelLaunch = null;
     state.search = "";
     els.searchInput.value = "";
+    userSelectedDestination = true;
     state.destination = "media";
     state.mediaTab = "mine";
     state.exploreFilter = "all";
@@ -2299,9 +2323,29 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return "In your library";
   }
 
-  // Who listed the item, shortened. A seller is a public chain fact; the
-  // buyer's own account never reaches this page.
+  function channelNameFor(listing) {
+    const direct = String(listing?.channelName || "").trim();
+    if (direct) {
+      return direct;
+    }
+    const ledger = String(listing?.ledger || "").trim().toLowerCase();
+    if (!ledger) {
+      return "";
+    }
+    const shop = state.shops.find((entry) => String(entry.address || "").toLowerCase() === ledger);
+    if (shop?.name) {
+      return shop.name;
+    }
+    const catalogRow = state.catalog.find((entry) => String(entry.ledger || "").toLowerCase() === ledger && entry.channelName);
+    return catalogRow ? String(catalogRow.channelName).trim() : "";
+  }
+
+  // Who listed the item: channel name first when known, else shortened address.
   function sellerByline(listing) {
+    const channel = channelNameFor(listing);
+    if (channel) {
+      return listing.accessState === "creator" ? `${channel} · by you` : channel;
+    }
     if (listing.accessState === "creator") {
       return "by you";
     }
@@ -2374,14 +2418,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const fileName = (meta && meta.fileName) || "";
     const title = (meta && meta.title) || listing.displayName || fileName || "Untitled";
     const renderMediaCardByline = (metaHtml) => {
-      const initialSource = sellerByline(listing).replace(/^by\s+/i, "") || title || "E";
+      const rawChannel = String(listing.channelName || "").trim()
+        || sellerByline(listing).replace(/^by\s+/i, "");
+      const initialSource = /^0x[0-9a-f]/i.test(rawChannel)
+        ? (title || "E")
+        : (rawChannel || title || "E");
       const initial = escapeHtml(initialSource.trim().charAt(0).toUpperCase() || "E");
       return `
         <div class="card-byline">
           <span class="card-avatar" aria-hidden="true">${initial}</span>
           <div class="card-title-group">
             <h3 class="card-title" title="${escapeAttr(title)}">${escapeHtml(title)}</h3>
-            <div class="card-meta mono" title="${escapeAttr(listing.displayName || "")}">${metaHtml}</div>
+            <div class="card-meta" title="${escapeAttr(listing.channelName || listing.displayName || "")}">${metaHtml}</div>
           </div>
         </div>
         <div class="card-progress">${buyStateNoteMarkup(listing)}</div>`;
@@ -2472,12 +2520,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (cardStateName(listing) === "owned") {
       return seller || ownedLabel(listing);
     }
+    if (seller) {
+      return seller;
+    }
     const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
       && uint256Decimal(listing.quantity) === "0"
       && listing.price !== undefined && listing.price !== null && listing.price !== ""
       && uint256Decimal(listing.price) === "0";
-    const stock = freeNoSale ? "Channel access" : `${uint256Decimal(listing.quantity)} available`;
-    return seller ? `${stock} · ${seller}` : stock;
+    return freeNoSale ? "Channel access" : `${uint256Decimal(listing.quantity)} available`;
   }
 
   // The design's four card states, named from what Runtime says. A catalog

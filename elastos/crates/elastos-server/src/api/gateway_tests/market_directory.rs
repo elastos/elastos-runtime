@@ -1286,6 +1286,54 @@ fn a_balance_below_the_price_is_told_apart_from_one_that_covers_it() {
 /// The page keeps no finality lag of its own: it reads Runtime's from the
 /// catalog answer, whether the index answered or not.
 #[test]
+fn test_catalog_channel_names_enrichment() {
+    let payload = json!({
+        "data": {
+            "result": {
+                "total": 2,
+                "data": [
+                    { "address": "0xAbCdEf0123456789012345678901234567890123", "name": "Isolated Studio Channel" },
+                    { "address": "not-an-address", "name": "Ignored" },
+                    { "address": "0x1111111111111111111111111111111111111111", "name": "" }
+                ]
+            }
+        }
+    });
+    let names = channel_names_from_payload(&payload);
+    assert_eq!(names.len(), 1);
+    assert_eq!(
+        names
+            .get("0xabcdef0123456789012345678901234567890123")
+            .map(String::as_str),
+        Some("Isolated Studio Channel")
+    );
+    let mut items = vec![MarketCatalogItem {
+        ledger: "0xabcdef0123456789012345678901234567890123".to_string(),
+        channel_name: String::new(),
+        token_id: "0x1".to_string(),
+        operative: String::new(),
+        seller_address: String::new(),
+        content_access_id: String::new(),
+        content_cid: String::new(),
+        metadata_cid: String::new(),
+        display_name: "Demo".to_string(),
+        content_category: "video/mp4".to_string(),
+        price: "1".to_string(),
+        pay_token: RUNTIME_CUSTODY_NATIVE_PAY_TOKEN.to_string(),
+        quantity: 1,
+        op_type: 1,
+        views: 0,
+        published_at: 1,
+        item: None,
+        asset_uri: String::new(),
+        offers: Vec::new(),
+        card_action: CardAction::Buy,
+    }];
+    apply_channel_names(&mut items, &names);
+    assert_eq!(items[0].channel_name, "Isolated Studio Channel");
+}
+
+#[test]
 fn test_catalog_answer_carries_runtime_finality_lag() {
     assert_eq!(
         market_catalog_items_answer(

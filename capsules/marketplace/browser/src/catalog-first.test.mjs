@@ -118,6 +118,7 @@ test("a catalog row keeps the gateway's claim, offers and cardAction, and no min
   assert.deepEqual(marketItemClaim(row.item), {
     chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: "0x2a", kid: `0x${"9".repeat(32)}`,
   });
+  assert.equal(catalogItemFromAnswer(answerRow({ channelName: "  Studio One  " })).channelName, "Studio One");
   assert.equal(catalogItemFromAnswer(answerRow({ cardAction: "open" })).cardAction, "open");
   assert.equal(catalogItemFromAnswer(answerRow({ cardAction: "maybe" })).cardAction, "buy");
   assert.equal(catalogItemFromAnswer(answerRow({ ledger: "nope" })), null);

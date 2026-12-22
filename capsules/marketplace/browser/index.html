@@ -9,8 +9,8 @@
   <link rel="stylesheet" href="./elastos-ui.css">
   <script type="module" src="./model-management.js?v=download-progress-20261112"></script>
   <script src="./elastos-drawer.js"></script>
-  <link rel="stylesheet" href="media-studio.css?v=marketplace-20261222b">
-  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261222b">
+  <link rel="stylesheet" href="media-studio.css?v=marketplace-20261222c">
+  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261222c">
 </head>
 <body>
   <!-- The design's own icon sprite, from `media-studio.html`, so the shelf
@@ -61,6 +61,15 @@
       </label>
 
       <nav class="store-nav" aria-label="Marketplace" data-el-drawer-close>
+        <button type="button" class="store-nav-item" data-destination="media" hidden>
+          <span class="store-nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="5" width="18" height="14" rx="2"></rect>
+              <path d="m10 9 5 3-5 3V9Z" fill="currentColor" stroke="none"></path>
+            </svg>
+          </span>
+          <span class="store-nav-label-text">Media</span>
+        </button>
         <button
           type="button"
           class="store-nav-item selected"
@@ -85,15 +94,6 @@
           <span class="store-nav-label-text">Installed</span>
           <span id="installed-badge" class="store-nav-badge hidden">0</span>
         </button>
-        <button type="button" class="store-nav-item" data-destination="media" hidden>
-          <span class="store-nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="5" width="18" height="14" rx="2"></rect>
-              <path d="m10 9 5 3-5 3V9Z" fill="currentColor" stroke="none"></path>
-            </svg>
-          </span>
-          <span class="store-nav-label-text">Media</span>
-        </button>
         <p id="media-off-note" class="store-nav-policy-note" hidden>Media is hidden because protected content is turned off in Home configuration.</p>
       </nav>
 
@@ -105,6 +105,10 @@
       <div class="store-main-head">
         <button type="button" class="el-drawer-toggle" data-el-drawer-toggle="store-sidebar" aria-label="Show sidebar"></button>
         <h1 id="store-title" class="store-title">Discover</h1>
+        <div id="store-mode-switch" class="store-mode-switch" role="group" aria-label="Marketplace view" hidden>
+          <button type="button" class="store-mode-pill" data-quick-destination="media" aria-pressed="false">Media</button>
+          <button type="button" class="store-mode-pill" data-quick-destination="discover" aria-pressed="false">Apps</button>
+        </div>
       </div>
       <!-- Media is three surfaces behind one title: the items this Home can
            open, the channels that publish them, and the ones it listed
@@ -200,6 +204,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="marketplace.js?v=marketplace-20261222b"></script>
+  <script type="module" src="marketplace.js?v=marketplace-20261222c"></script>
 </body>
 </html>
