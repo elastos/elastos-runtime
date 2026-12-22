@@ -166,9 +166,17 @@ test("the waiting sentence names where to go, and is this player's own wording",
   assert.doesNotMatch(waitingMessage(external), /Runtime|custody|release/i);
   const managed = readOpenProgress(progressPayload({ awaits_person: false, connector_id: null }));
   assert.doesNotMatch(waitingMessage(managed), /Approve/);
+  const managedAwaits = readOpenProgress(
+    progressPayload({ awaits_person: true, external_signer: false, connector_id: null }),
+  );
+  assert.equal(managedAwaits.awaitsPerson, true);
+  assert.equal(
+    waitingMessage(managedAwaits),
+    "Approve playing this in Inbox or Wallet. It plays on its own once you do.",
+  );
   const unknown = readOpenProgress(progressPayload({ connector_id: "wallet-connector-42" }));
   assert.doesNotMatch(waitingMessage(unknown), /wallet-connector-42/);
-  assert.match(waitingMessage(unknown), /wallet app/);
+  assert.match(waitingMessage(unknown), /Inbox or Wallet/);
 });
 
 // ---------------------------------------------------------------------------

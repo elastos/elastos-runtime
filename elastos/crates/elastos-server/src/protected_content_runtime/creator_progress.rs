@@ -106,12 +106,12 @@ impl RuntimeCustodyBuyProgress {
         self.stage.wire_value()
     }
 
-    /// Whether the person has to do something, or the purchase is simply waiting.
+    /// Whether the person has to approve this request in Inbox, Wallet, or an
+    /// external wallet connector before the purchase can continue. Both
+    /// built-in managed wallets (`external_signer: false`) and external
+    /// connectors (`external_signer: true`) require a person to approve.
     pub(crate) const fn awaits_person(&self) -> bool {
-        match self.approval {
-            Some(ref approval) => self.stage.needs_an_answer() && approval.external_signer,
-            None => false,
-        }
+        self.approval.is_some() && self.stage.needs_an_answer()
     }
 
     pub(crate) fn as_json(&self) -> Value {
@@ -158,7 +158,7 @@ impl std::fmt::Display for RuntimeCustodyBuyProgress {
                     ),
                     None => write!(
                         formatter,
-                        "{what} in your wallet; the purchase continues on its own once you do"
+                        "{what} in Inbox or Wallet; the purchase continues on its own once you do"
                     ),
                 }
             }
@@ -297,17 +297,16 @@ impl RuntimeCustodyEffectPending {
         self.reason.wire_value()
     }
 
-    /// Whether the person has to do something, or the operation is simply waiting.
+    /// Whether the person has to approve this request in Inbox, Wallet, or an
+    /// external wallet connector before the operation can continue. Both
+    /// built-in managed wallets (`external_signer: false`) and external
+    /// connectors (`external_signer: true`) require a person to approve.
     pub(crate) const fn awaits_person(&self) -> bool {
-        match self.signer {
-            Some(ref signer) => {
-                matches!(
-                    self.reason,
-                    RuntimeCustodyEffectPendingReason::WalletApproval
-                ) && signer.external
-            }
-            None => false,
-        }
+        self.signer.is_some()
+            && matches!(
+                self.reason,
+                RuntimeCustodyEffectPendingReason::WalletApproval
+            )
     }
 
     pub(crate) fn as_json(&self) -> Value {
@@ -375,7 +374,7 @@ impl std::fmt::Display for RuntimeCustodyEffectPending {
                 ),
                 None => write!(
                     formatter,
-                    "Approve this transaction in your wallet; the listing continues on its own \
+                    "Approve this transaction in Inbox or Wallet; the listing continues on its own \
                          once you do"
                 ),
             },

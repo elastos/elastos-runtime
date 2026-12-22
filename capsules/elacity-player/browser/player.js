@@ -213,7 +213,7 @@ function approvalMessage(progress) {
   ]).get(progress.connectorId);
   return connector
     ? `Approve playing this in ${connector}. It plays on its own once you do.`
-    : "Approve playing this in your wallet app. It plays on its own once you do.";
+    : "Approve playing this in Inbox or Wallet. It plays on its own once you do.";
 }
 
 /**

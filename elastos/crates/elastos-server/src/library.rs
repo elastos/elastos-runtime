@@ -10635,14 +10635,18 @@ mod tests {
         assert_eq!(value["detail"], actionable);
         assert!(actionable.contains("metamask"), "{actionable}");
 
-        // A managed approval is outstanding too, but nobody has to act on it.
+        // A managed approval also waits for the person in Inbox or Wallet
+        // (`external_signer: false`).
         let managed =
             crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_wallet_approval(
                 false, None,
             );
-        assert!(!managed.awaits_person());
+        assert!(managed.awaits_person());
+        let managed_text = managed.to_string();
+        assert!(managed_text.contains("Inbox or Wallet"), "{managed_text}");
         let value = super::provider_error_from("library_error", &anyhow::Error::new(managed));
-        assert_eq!(value["effect_pending"]["awaits_person"], false);
+        assert_eq!(value["effect_pending"]["awaits_person"], true);
+        assert_eq!(value["effect_pending"]["external_signer"], false);
 
         // A chain wait states no signer at all: the signer already did their
         // part, and the site that raises it has no account in hand to describe.
@@ -10726,8 +10730,8 @@ mod tests {
         assert_eq!(value["detail"], actionable);
         assert!(actionable.contains("metamask"), "{actionable}");
 
-        // A managed approval is outstanding too, and nobody has to act on it.
-        // The open still resumes, so the viewer keeps waiting either way.
+        // A managed approval also waits for the person in Inbox or Wallet
+        // (`external_signer: false`), and resumes once they approve.
         let managed =
             crate::protected_content_runtime::RuntimeCustodyOpenProgress::awaiting_rights_approval(
                 false,
@@ -10735,9 +10739,12 @@ mod tests {
                 "approval-8",
                 1_700_000_290,
             );
-        assert!(!managed.awaits_person());
+        assert!(managed.awaits_person());
+        let managed_text = managed.to_string();
+        assert!(managed_text.contains("Inbox or Wallet"), "{managed_text}");
         let value = super::provider_error_from("library_error", &anyhow::Error::new(managed));
-        assert_eq!(value["open_progress"]["awaits_person"], false);
+        assert_eq!(value["open_progress"]["awaits_person"], true);
+        assert_eq!(value["open_progress"]["external_signer"], false);
         assert_eq!(value["open_progress"]["resumable"], true);
         assert_eq!(
             value["open_progress"]["connector_id"],
@@ -10819,16 +10826,18 @@ mod tests {
         assert_eq!(value["buy_progress"]["stage"], "allowance_approval");
         assert_eq!(value["buy_progress"]["awaits_person"], true);
 
-        // A managed account has an approval outstanding too, and nobody has to
-        // act on it.
+        // A managed account also waits for the person in Inbox or Wallet
+        // (`external_signer: false`).
         let managed = RuntimeCustodyBuyProgress::awaiting_approval(
             RuntimeCustodyBuyStage::PurchaseApproval,
             false,
             None,
         );
-        assert!(!managed.awaits_person());
+        assert!(managed.awaits_person());
+        assert!(managed.to_string().contains("Inbox or Wallet"));
         let value = super::provider_error_from("library_error", &anyhow::Error::new(managed));
-        assert_eq!(value["buy_progress"]["awaits_person"], false);
+        assert_eq!(value["buy_progress"]["awaits_person"], true);
+        assert_eq!(value["buy_progress"]["external_signer"], false);
         assert_eq!(value["buy_progress"]["resumable"], true);
 
         // Two waits that name nobody: the chain, and the right becoming

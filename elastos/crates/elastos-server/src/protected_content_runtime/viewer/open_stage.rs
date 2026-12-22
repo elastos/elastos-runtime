@@ -164,12 +164,14 @@ impl RuntimeCustodyOpenProgress {
         self.stage.wire_value()
     }
 
-    /// Whether the person has to do something, or the open is simply waiting.
-    /// A managed approval is outstanding too, and nobody has to act on it.
+    /// Whether the person has to approve this request in Inbox, Wallet, or an
+    /// external wallet connector before the open can continue. Both built-in
+    /// managed wallets (`external_signer: false`) and external connectors
+    /// (`external_signer: true`) require a person to approve; only stages with
+    /// no `approval` (`Unavailable`, `Denied`, `Finalizing`,
+    /// `PoolHomeUpdateRequired`) return `false`.
     pub(crate) fn awaits_person(&self) -> bool {
-        self.approval
-            .as_ref()
-            .is_some_and(|approval| approval.external_signer)
+        self.approval.is_some()
     }
 
     pub(crate) fn as_json(&self) -> Value {
@@ -212,7 +214,7 @@ impl std::fmt::Display for RuntimeCustodyOpenProgress {
                     ),
                     None => write!(
                         formatter,
-                        "Approve opening this item in your wallet; it opens on its own once you do"
+                        "Approve opening this item in Inbox or Wallet; it opens on its own once you do"
                     ),
                 }
             }

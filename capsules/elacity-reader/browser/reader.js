@@ -245,7 +245,7 @@ function approvalMessage(progress) {
   }
   return progress.connectorId
     ? `Approve opening this file in ${progress.connectorId}. It opens on its own once you do.`
-    : "Approve opening this file in your wallet. It opens on its own once you do.";
+    : "Approve opening this file in Inbox or Wallet. It opens on its own once you do.";
 }
 
 /**
