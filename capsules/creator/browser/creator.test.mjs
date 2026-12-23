@@ -2813,4 +2813,33 @@ test("formatReceiptTerms uses authoritative Runtime terms and never emits blank 
     ),
     "3 copies at 0.001 ETH",
   );
+  // Regression: client human-unit camelCase `terms` must never be interpreted as base units / tokens[0].
+  const usdc = { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6 };
+  assert.equal(
+    formatReceiptTerms(
+      {},
+      { copies: "3", price: "5", payToken: usdc.address },
+      [usdc, eth],
+      { isPaid: true, copies: "3", price: "5", symbol: "USDC" },
+    ),
+    "3 copies at 5 USDC",
+  );
+  assert.equal(
+    formatReceiptTerms(
+      {},
+      { copies: "1", price: "1", payToken: eth.address },
+      [usdc, eth],
+      { isPaid: true, copies: "1", price: "1", symbol: "ETH" },
+    ),
+    "1 copy at 1 ETH",
+  );
+  assert.equal(
+    formatReceiptTerms(
+      {},
+      { copies: "2", price: "0.15", payToken: usdc.address },
+      [usdc, eth],
+      { isPaid: true, copies: "2", price: "0.15", symbol: "USDC" },
+    ),
+    "2 copies at 0.15 USDC",
+  );
 });

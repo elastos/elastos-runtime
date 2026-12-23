@@ -1053,8 +1053,18 @@ export function formatReceiptTerms(published, terms, payTokens, fallback = {}) {
     if (copiesRaw === "0x0" || copiesRaw === "0" || terms.access_method === "free") {
       return "Free";
     }
-    const directText = formatRecordedTerms(terms, payTokens);
-    if (directText) return directText;
+    // Client-side `terms` uses human units and camelCase `payToken`; never feed
+    // it into `formatRecordedTerms`, which expects base units and `pay_token`.
+    const tokens = Array.isArray(payTokens) ? payTokens : [];
+    const wanted = String(terms.payToken || "").trim().toLowerCase();
+    const matched = wanted
+      ? tokens.find((candidate) => String(candidate.address || "").toLowerCase() === wanted)
+      : null;
+    const price = String(terms.price ?? fallback.price ?? "").trim();
+    const symbol = String(matched?.symbol || fallback.symbol || "").trim();
+    if (copiesRaw && price && symbol) {
+      return `${copiesRaw} ${copiesRaw === "1" ? "copy" : "copies"} at ${price} ${symbol}`;
+    }
   }
   if (fallback.isPaid === false) return "Free";
   const copies = String(fallback.copies || "").trim();
@@ -4993,6 +5003,36 @@ function bootCreatorApp() {
     els.channelCreateStatus.className = `status${kind ? ` ${kind}` : ""}`;
   }
 
+  const pendingChannelCreateIds = new Map();
+
+  function channelCreateIntentKey(name, uri) {
+    return `elastos:creator:channel-create:${name}\0${uri}`;
+  }
+
+  function getOrCreateChannelRequestId(name, uri) {
+    const key = channelCreateIntentKey(name, uri);
+    try {
+      const saved = window.sessionStorage?.getItem(key);
+      if (saved) return saved;
+    } catch {}
+    if (pendingChannelCreateIds.has(key)) return pendingChannelCreateIds.get(key);
+    const id = window.crypto?.randomUUID?.()
+      || `chan-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    pendingChannelCreateIds.set(key, id);
+    try {
+      window.sessionStorage?.setItem(key, id);
+    } catch {}
+    return id;
+  }
+
+  function clearChannelRequestId(name, uri) {
+    const key = channelCreateIntentKey(name, uri);
+    pendingChannelCreateIds.delete(key);
+    try {
+      window.sessionStorage?.removeItem(key);
+    } catch {}
+  }
+
   async function createInlineChannel() {
     if (channelCreating) return;
     const name = (els.newChannelName?.value || "").trim();
@@ -5002,8 +5042,7 @@ function bootCreatorApp() {
       els.newChannelName?.focus();
       return;
     }
-    const requestId = window.crypto?.randomUUID?.()
-      || `chan-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const requestId = getOrCreateChannelRequestId(name, uri);
     channelCreating = true;
     if (els.btnDeployChannel) els.btnDeployChannel.disabled = true;
     if (els.btnCancelChannel) els.btnCancelChannel.disabled = true;
@@ -5025,6 +5064,7 @@ function bootCreatorApp() {
           throw new Error(answer.error || answer.message || "Channel creation failed.");
         }
         if (answer.status === "confirmed" && answer.address) {
+          clearChannelRequestId(name, uri);
           await loadChannels();
           if (els.channel) {
             els.channel.value = String(answer.address).toLowerCase();
@@ -5039,6 +5079,7 @@ function bootCreatorApp() {
           return;
         }
         if (answer.status === "declined") {
+          clearChannelRequestId(name, uri);
           throw new Error("Channel creation was declined in your wallet.");
         }
         if (Date.now() >= deadline) {

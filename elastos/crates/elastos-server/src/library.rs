@@ -2492,6 +2492,28 @@ async fn run_runtime_custody_publish(
     }
 }
 
+fn apply_listing_package_terms(
+    security: &mut serde_json::Value,
+    quantity: &str,
+    price: &str,
+    pay_token: &str,
+) {
+    if security.get("terms").is_some() {
+        return;
+    }
+    let access_method = if quantity == "0x0" {
+        "free"
+    } else {
+        "buy_once"
+    };
+    security["terms"] = json!({
+        "access_method": access_method,
+        "copies": quantity,
+        "price": price,
+        "pay_token": pay_token,
+    });
+}
+
 async fn library_publish(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
@@ -2685,6 +2707,21 @@ async fn library_publish(
             }),
         )?;
         let mut security = record.content_security;
+        if security.get("terms").is_none() {
+            if let Ok(Some(listing)) =
+                crate::protected_content_runtime::load_runtime_custody_listing(
+                    data_dir,
+                    facts.mint_id,
+                )
+            {
+                apply_listing_package_terms(
+                    &mut security,
+                    &listing.package.quantity,
+                    &listing.package.price,
+                    &listing.package.pay_token,
+                );
+            }
+        }
         if crate::api::gateway::creator_publish_continuation_completed(
             facts.mint_id,
             authority,
@@ -11060,6 +11097,32 @@ mod tests {
     /// A resume names no terms, and cannot be made to: the record supplies
     /// them, so a resume that also carried some would be asking for terms it
     /// will not get.
+    #[test]
+    fn apply_listing_package_terms_populates_authoritative_base_units() {
+        let mut paid = json!({});
+        super::apply_listing_package_terms(
+            &mut paid,
+            "0x3",
+            "0x4c4b40",
+            "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        );
+        assert_eq!(
+            paid["terms"],
+            json!({
+                "access_method": "buy_once",
+                "copies": "0x3",
+                "price": "0x4c4b40",
+                "pay_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            })
+        );
+        let mut existing = json!({ "terms": { "access_method": "free" } });
+        super::apply_listing_package_terms(&mut existing, "0x1", "0x5", "0x0");
+        assert_eq!(existing["terms"]["access_method"], "free");
+        let mut free = json!({});
+        super::apply_listing_package_terms(&mut free, "0x0", "0x0", "0x0");
+        assert_eq!(free["terms"]["access_method"], "free");
+    }
+
     #[test]
     fn a_resume_carries_no_terms() {
         let request: super::LibraryPublishProtectionRequest =
