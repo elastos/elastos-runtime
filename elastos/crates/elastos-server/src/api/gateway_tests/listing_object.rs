@@ -140,6 +140,7 @@ pub(super) struct ListingChainFixture {
     /// The market source (`describe_protected_content_creator_mint_source`)
     /// cannot be read.
     pub(super) mint_source_unavailable: bool,
+    pub(super) slow_description: bool,
     /// The purchase-plan read yields for a while first, so two presses
     /// interleave between "no attempt recorded" and recording one.
     pub(super) slow_purchase_read: bool,
@@ -161,6 +162,9 @@ pub(super) struct ListingChainFixture {
     /// This op is recorded and then never answered, the way a stalled RPC
     /// leaves a read hanging.
     pub(super) never_answers: Option<&'static str>,
+    /// The whole provider answer to `resolve_channel_subscription`; `None`
+    /// answers that the market does not acknowledge the channel.
+    pub(super) channel_subscription: Option<Value>,
     pub(super) requests: Vec<Value>,
 }
 
@@ -318,9 +322,13 @@ impl Provider for ListingChainStub {
     }
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-        let slow = request.get("op").and_then(Value::as_str)
-            == Some("resolve_protected_content_purchase")
-            && self.0.lock().unwrap().slow_purchase_read;
+        let slow = match request["op"].as_str() {
+            Some("resolve_protected_content_purchase") => self.0.lock().unwrap().slow_purchase_read,
+            Some("describe_protected_content_creator_mint_source") => {
+                self.0.lock().unwrap().slow_description
+            }
+            _ => false,
+        };
         if slow {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -377,6 +385,10 @@ impl ListingChainStub {
                 listing_stub_error("upstream_rpc_error")
             }
             Some("resolve_protected_content_purchase") => fixture.purchase_answer(request),
+            Some("resolve_channel_subscription") => fixture
+                .channel_subscription
+                .clone()
+                .unwrap_or_else(|| listing_stub_error("channel_not_acknowledged")),
             Some("prepare_transaction") if fixture.prepare_unavailable => {
                 listing_stub_error("upstream_rpc_error")
             }
@@ -880,6 +892,52 @@ pub(super) fn kid_start(kid: &str) -> Value {
 
 pub(super) fn token_uri_start(uri: &str) -> Value {
     json!({ "start": { "token_uri": uri } })
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_mint_descriptions_share_only_the_in_flight_read() {
+    use std::time::Duration;
+    let mut chain = chain_with_item(LISTING_FOLDER, LISTING_KID);
+    chain.slow_description = true;
+    let env = ListingEnv::new(chain, ListingContentFixture::default()).await;
+    let describe = || resolve_runtime_custody_creator_mint_source(&env.state);
+    let (early, listing, catalog) = tokio::join!(
+        biased;
+        tokio::time::timeout(Duration::from_millis(10), describe()),
+        describe(), describe(),
+    );
+    assert!(early.is_err());
+    assert_eq!(listing.unwrap().network, "base-mainnet");
+    assert_eq!(catalog.unwrap().network, "base-mainnet");
+    assert_eq!(env.chain.lock().unwrap().requests.len(), 1);
+    env.chain.lock().unwrap().mint_source_unavailable = true;
+    assert!(describe().await.is_err());
+    assert_eq!(env.chain.lock().unwrap().requests.len(), 2);
+}
+
+#[tokio::test]
+async fn a_replaced_chain_does_not_join_the_previous_description() {
+    let mut chain = chain_with_item(LISTING_FOLDER, LISTING_KID);
+    chain.never_answers = Some("describe_protected_content_creator_mint_source");
+    let env = ListingEnv::new(chain, ListingContentFixture::default()).await;
+    let mut old = Box::pin(resolve_runtime_custody_creator_mint_source(&env.state));
+    assert!(futures_util::poll!(&mut old).is_pending());
+    assert_eq!(env.chain.lock().unwrap().requests.len(), 1);
+    let registry = env.state.provider_registry.as_ref().unwrap();
+    registry.unregister_sub_provider("chain").await.unwrap();
+    let new = Arc::new(std::sync::Mutex::new(ListingChainFixture::default()));
+    registry
+        .register_sub_provider("chain", Arc::new(ListingChainStub(new.clone())))
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        resolve_runtime_custody_creator_mint_source(&env.state),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(new.lock().unwrap().requests.len(), 1);
 }
 
 #[tokio::test]

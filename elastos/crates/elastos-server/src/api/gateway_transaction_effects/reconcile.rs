@@ -466,7 +466,12 @@ pub(super) fn map_approval_closed_message(
                 && approval["wallet_outcome"] != "declined"
                 && matches!(
                     effect.protected_content_operation(),
-                    Some("protected_content_purchase_approval" | "protected_content_purchase_buy")
+                    Some(
+                        "protected_content_purchase_approval"
+                            | "protected_content_purchase_buy"
+                            | "marketplace_subscription_approval"
+                            | "marketplace_subscription_subscribe"
+                    )
                 ) =>
         {
             super::TRANSACTION_PURCHASE_OUTCOME_UNKNOWN.to_string()

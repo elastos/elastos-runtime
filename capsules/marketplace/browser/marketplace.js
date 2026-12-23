@@ -2,7 +2,6 @@
 // Home to launch what a person chooses. The listing contract it reads lives in
 // `src/listing.js`, beside the tests that pin it against Runtime's producer.
 import {
-  ACCESS_STATES,
   MAX_RUNTIME_CUSTODY_LISTINGS,
   RUNTIME_CUSTODY_MINT_ID,
   buyOutcomeFromAnswer,
@@ -23,32 +22,44 @@ import {
   offerCompletionMessage,
   DOWNLOAD_SAVED_COPY,
   MAX_MARKET_OFFERS,
-  MARKET_CARD_ACCESS_SCHEMA_V1,
   downloadControl,
   downloadRefusalCopy,
   marketItemClaim,
   marketItemKey,
   offersWithRecordedAttempt,
   parseBuyOfferAnswer,
-  parseMarketCardAccess,
   parseMarketListing,
 } from "./src/market-listing.js";
-// An item Base has not finalized yet: Runtime answers its listing read
-// `pending_finality`, and the card waits with its controls disabled.
+// An item Base has not finalized yet: Runtime answers a click's listing read
+// `pending_finality`, and the person is told how long it usually takes.
 import {
-  FINALITY_CHECK_CONCURRENCY,
   PENDING_FINALITY_CODE,
-  createFinalityWatch,
-  estimatedReadyAt,
-  finalityCheckResult,
   finalityCopy,
   pendingFinalityFromAnswer,
 } from "./src/market-finality.js";
-// Whether this person has access to an Explore item, from the chain's own
-// answer: an item they hold offers Open, never Buy.
-import { createAccessWatch, createReadSlots, listingReadOutcome } from "./src/market-access.js";
-// The one control each Explore card offers, from what the page knows.
-import { catalogCardControl, formatBadge } from "./src/market-card.js";
+// Explore cards come from the catalog alone (#781): each row carries its buy
+// claim, its offers and `cardAction`, and a click's own answer is kept as a
+// card override. No card reads the chain.
+import { catalogItemFromAnswer, offerListingFromCatalogRow } from "./src/catalog-item.js";
+import {
+  cardIdentityKey,
+  createCardOverrides,
+  effectiveCardAction,
+  overrideFromBuyOutcome,
+  overrideFromOpenRefusal,
+} from "./src/card-overrides.js";
+// The controls each Explore card offers, from what the page knows.
+import { cardMenuMarkup, catalogCardControl, catalogSecondaryActions, formatBadge } from "./src/market-card.js";
+// Shops cards from the channel list alone.
+import {
+  elaCityChannelUrl,
+  planWithCurrentTerms,
+  sheetPlans,
+  shopActionMarkup,
+  shopFromAnswer,
+  subscribeSheetMarkup,
+} from "./src/shop-card.js";
+import { parseSubscribePlanAnswer, subscribePlanRequestBody } from "./src/subscribe-plan.js";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js";
 import { sharedModelOffers, REMOTE_MODEL_ID, detailPublisher, rowSubtitle } from "./model-services.js?v=download-progress-20261112";
@@ -104,14 +115,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     shopsNeedsApproval: false,
     shopsUnavailable: false,
     shopsAwaitingApproval: false,
-    // What this Home already holds on each channel, keyed by address:
-    // "administrator", "subscribed", "none", or "unknown" when the chain
-    // could not be read. Absent means not asked yet.
-    shopAccess: new Map(),
     // The group a person opened from a "See all" link, or "" for the shelf.
     exploreGroup: "",
-    // What anyone has minted, as the index reports it, merged by Runtime with
-    // what this Home holds. Explore shows these; My listings never does.
+    // What anyone has minted, as the index reports it, each with the
+    // index's own Buy or Open answer. Explore shows these; My listings
+    // never does.
     catalog: [],
     catalogLoading: false,
     catalogLoaded: false,
@@ -128,6 +136,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // Which kind the chips are filtering to, and the order items arrive in.
     exploreFilter: "all",
     exploreSort: "newest",
+    // How many items the market holds for the order and kind shown, and where
+    // its next page starts (null: none). The market counts; this page does not.
+    catalogTotal: null,
+    // The All landing reads each kind on its own (catalogShelves: kind ->
+    // { total }), so each shelf is that kind's newest, not a slice of one
+    // mixed page. Null when the rows answer one kind or one mixed page.
+    catalogShelves: null,
+    catalogNextOffset: null,
+    catalogLoadingMore: false,
+    // The read the rows in `catalog` answer. Rows of another order or kind
+    // are never shown under this one's title.
+    catalogQuery: "",
   };
 
   // What each item's published metadata says about itself: the title its
@@ -186,59 +206,37 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // runs through another path and names no seller here. It lasts for this
   // page's life, and clears on any other answer for the item.
   const recordedOfferAttempts = new Map();
-  // Which ledger:tokenId requests are already in flight, so a second Buy
-  // press on the same Explore card cannot start a second `/listing` read.
+  // The last account each chain's listing answer named (chainNamespace ->
+  // opaque access subject). A sheet opened from the catalog has no answer
+  // yet, so its purchase belongs to this account.
+  const knownAccessSubjects = new Map();
+  // Which items a click is reading now, keyed by `catalogLedgerKey`, so a
+  // second press on the same Explore card cannot start a second read.
   const catalogListingLoading = new Set();
-  // What the last `ListingObject` this page actually read said about an
-  // item's readability, keyed by `<ledger>|<token_id>` (lowercase) since a
-  // catalog row has no chain namespace to complete `marketItemKey` with.
-  // Never a guess from the index: only ever what Runtime answered.
-  const marketAssetReadability = new Map();
-  // The item that same `ListingObject` named, under the same key, so a
-  // catalog row (which knows only ledger and token id) can name the whole
-  // item when it asks Runtime for its copy.
-  const marketAssetItems = new Map();
-  // Which market items' copies are being fetched now, keyed like
-  // `marketAssetReadability`, so a second press asks nothing more.
+  // Which market items' copies are being fetched now, keyed by
+  // `catalogLedgerKey`, so a second press asks nothing more.
   const pendingMarketDownloads = new Set();
-  // Catalog items Base has not finalized yet, keyed like
-  // `marketAssetReadability`. Their Buy and Open stay disabled until a
-  // listing read succeeds; the watch re-reads only items on screen.
-  // Every market read a card starts -- finality re-checks and access reads
-  // alike -- shares these slots, so at most FINALITY_CHECK_CONCURRENCY run.
-  const marketReadSlots = createReadSlots(FINALITY_CHECK_CONCURRENCY);
-  const finalityWatch = createFinalityWatch({
-    check: checkCatalogFinality,
-    onChange: () => repaintAfterFinalityCheck(),
-    onTick: refreshFinalityCopy,
-    setTimer: (callback, delay) => window.setTimeout(callback, delay),
-    clearTimer: (timer) => window.clearTimeout(timer),
-    now: () => Date.now(),
-    slots: marketReadSlots,
-  });
-  // Explore cards this Home holds no copy of ask the chain, lazily and only
-  // while shown, whether this person has access: held is Open, never Buy.
-  const accessWatch = createAccessWatch({
-    read: readCatalogAccess,
-    waitsForFinality: (key) => finalityWatch.pendingReadyAt(key) !== null,
-    onChange: () => repaintAfterFinalityCheck(),
-    slots: marketReadSlots,
-    now: () => Date.now(),
-  });
-  // The access-waiting cards in (or near) the viewport, and the observer that
-  // keeps them; `null` where the browser has none.
-  const accessOnScreen = new Set();
-  const accessViewport = typeof window.IntersectionObserver === "function"
-    ? new window.IntersectionObserver((entries) => syncAccessViewport(entries), { rootMargin: "200px" })
-    : null;
-  // A repaint after a finality check is already on its way.
-  let finalityRepaintQueued = false;
+  // What a click learned about one Explore card (already owned, pool not
+  // connected, no access...), for this page's life. A card shows the
+  // catalog's answer unless a click learned otherwise.
+  const cardOverrides = createCardOverrides();
+  // The copies a download on this page built, keyed by `cardIdentityKey`:
+  // `{mintId, contentKind}`. A bought copy is on no shelf, so this is how
+  // Open finds it again without asking the chain.
+  const downloadedMints = new Map();
+  // What a Buy click says when neither the catalog nor the listing names an offer.
+  const NOT_FOR_SALE_COPY = "This item is not for sale right now.";
   // The listing the offer sheet is currently showing, so a click on one of
   // its rows knows which offer it is buying.
   let currentOfferListing = null;
-  // True while the sheet shows an item's properties (Details) rather than
-  // its offers. Kept for the life of one opening, so a repaint keeps it.
-  let currentOfferSheetProperties = false;
+  // The channel the Subscribe sheet is showing, and per channel: the
+  // subscription this page is driving, the attempt Runtime recorded on other
+  // terms (`attempt_in_progress`), and the sheet's note.
+  let currentSubscribeShop = null;
+  const pendingSubscriptions = new Map();
+  const recordedSubscriptions = new Map();
+  const subscribeNotes = new Map();
+  const subscribeWalletMissing = new Set();
   let homeChromeReady = false;
   let lastHomeMenuManifestSignature = "";
 
@@ -291,7 +289,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   const CAPSULE_ICON_ROUTE = /^\/apps\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+\.png$/;
   const MEDIA_TABS = ["explore", "shops", "mine"];
-  const SHOP_ACCESS_STATES = ["administrator", "subscribed", "none", "unknown"];
   // The shelf's sections, in the order a person sees them, each matched by the
   // MIME Runtime published. The kind comes from Runtime rather than from the
   // creator's chosen category: a category is a label on a document this app
@@ -300,6 +297,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // `shape` is how a card holds its cover, and it follows what the thing is
   // rather than which kind Runtime calls it: an image and a video both fill a
   // frame, and only a document stands a page at the foot of the card.
+  // What a frame shows while it has no cover: the kind of thing it holds. A
+  // page-shaped card (a document) shows its title on a page instead.
+  const KIND_PLACEHOLDER_ICON = { videos: "i-media", musics: "i-music", images: "i-image", other: "i-box" };
   const EXPLORE_GROUPS = [
     { id: "videos", title: "Videos", shape: "wide", limit: 3, matches: (mime) => mime.startsWith("video/") },
     { id: "musics", title: "Audio", shape: "wide", limit: 3, matches: (mime) => mime.startsWith("audio/") },
@@ -312,6 +312,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       matches: (mime) => mime === "application/pdf"
         || mime.startsWith("text/")
         || mime === "application/epub+zip"
+        || mime.startsWith("application/vnd.comicbook")
+        || mime === "application/x-cbz" || mime === "application/x-cbr"
         || mime === "application/msword"
         || mime.startsWith("application/vnd.openxmlformats-officedocument")
         || mime.startsWith("application/vnd.oasis.opendocument"),
@@ -323,8 +325,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     { id: "other", title: "Other", shape: "wide", limit: 3, matches: () => true },
   ];
   // How many items a section shows before it offers the rest, when its own
-  // kind does not say. A shelf is meant to fit on screen.
+  // kind does not say and its width is not known yet. A shelf is meant to fit
+  // on screen.
   const EXPLORE_ROW_LIMIT = 3;
+  // A shelf on the Explore landing is one row of cards of one fixed size per
+  // shape -- a frame is landscape, a page portrait -- holding as many as its
+  // width fits. These are the stylesheet's track sizes (.grid.shelf).
+  const SHELF_CARD_WIDTH = { wide: 300, page: 196 };
+  const SHELF_GAP = 20;
+  // The capacities the shelves on screen were drawn for (shelfCapacityKey).
+  let shelfFitDrawn = "";
   // The app that makes a listing. Named once: this app launches it, and never
   // pretends to do its work.
   const CREATOR_CAPSULE_ID = "creator";
@@ -400,18 +410,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     window.top.postMessage(manifest, homeParentOrigin);
   }
 
-  // A hidden tab reads nothing on its own; back in sight, the waiting cards
-  // on screen pick up where they were, and a surface whose read went stale
-  // while the page was away is asked again.
+  // A hidden tab reads nothing on its own; back in sight, a surface whose
+  // read went stale while the page was away is asked again.
   function onVisibilityChange() {
     if (document.hidden) {
-      finalityWatch.pause();
-      accessWatch.pause();
       return;
     }
-    finalityWatch.resume();
-    accessWatch.resume();
-    syncFinalityWatch();
     ensureMediaTabData();
   }
 
@@ -438,8 +442,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // The toolbar is in the page rather than rendered, so its controls are
     // bound here. `bindAppActions` only reaches markup this app drew.
     bindAppActions(els.mediaToolbar);
+    // A shelf's row follows the window.
+    watchShelfWidth(els.storeSections, refitShelves);
     els.mediaSort.addEventListener("change", (event) => {
-      state.exploreSort = String(event.target.value || "newest");
+      const order = String(event.target.value || "newest");
+      const changed = order !== state.exploreSort;
+      state.exploreSort = order;
+      // The market sorts, so a new order is a new read from its first page.
+      // The same order again is only a repaint.
+      if (changed && catalogShelf()) {
+        loadCatalogItems().then(render);
+      }
       renderSections();
     });
     els.detailModal.addEventListener("click", (event) => {
@@ -736,9 +749,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       state.mediaListings = parsed.listings;
       state.mediaTruncated = parsed.truncated;
       state.mediaRejected = parsed.rejected;
-      if (typeof ensureFreeChannelAccess === "function") {
-        ensureFreeChannelAccess(state.mediaListings);
-      }
     } catch (error) {
       state.mediaListings = [];
       state.mediaTruncated = false;
@@ -769,6 +779,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const current = () => read === catalogReadSeq;
     state.catalogLoading = true;
     state.catalogFailed = false;
+    // A next page of the order or kind left behind is no longer wanted.
+    state.catalogLoadingMore = false;
     renderSurfaceState();
     try {
       let answered = await readCatalogOnce(current);
@@ -794,128 +806,154 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
+  // What Explore asks the market for: the order and the kind a person chose,
+  // from `offset`. The market sorts and filters across everything it holds;
+  // this page never re-sorts the rows of one page as if they were all.
+  function catalogItemsUrl(offset = 0, kind = state.exploreGroup || "all") {
+    const params = new URLSearchParams({
+      sort: state.exploreSort,
+      kind,
+      offset: String(offset || 0),
+    });
+    return `/api/apps/marketplace/items?${params}`;
+  }
+
+  // Explore shows the market's own rows, in the market's order, once the
+  // market has answered. Until then -- and in My listings -- the shelf is this
+  // Home's own listings.
+  function catalogShelf() {
+    return state.mediaTab === "explore" && state.catalogReady && !state.catalogNeedsApproval;
+  }
+
+  // Explore's rows answer another order or kind than the one shown -- a tab
+  // was left inside a section -- so the market is asked again. Called on a
+  // person's move, never from a paint: a market that cannot be read must not
+  // be asked once per frame.
+  function refreshCatalogForView() {
+    if (catalogShelf() && !state.catalogLoading && state.catalogQuery !== catalogItemsUrl(0)) {
+      loadCatalogItems().then(render);
+    }
+  }
+
+  // The market's next page, added below the rows already shown. A fresh read
+  // (another order or kind) started meanwhile wins, and this one is dropped.
+  async function loadMoreCatalog() {
+    if (state.catalogLoading || state.catalogLoadingMore || state.catalogNextOffset === null) {
+      return;
+    }
+    const read = catalogReadSeq;
+    const current = () => read === catalogReadSeq;
+    state.catalogLoadingMore = true;
+    renderSections();
+    try {
+      const answered = await readCatalogOnce(current, { append: true });
+      if (!answered && current()) {
+        showToast("Couldn’t load more items. Try again.", true);
+      }
+    } finally {
+      // A fresh read started meanwhile already ended this one.
+      if (current()) {
+        state.catalogLoadingMore = false;
+        render();
+      }
+    }
+  }
+
   // One read of the market. True when the market answered -- with items, or
   // with a request for approval -- and false when it could not be reached.
   // A read that is no longer the latest leaves the state alone.
-  async function readCatalogOnce(current) {
-    let answer = null;
+  // One page of the market, or null when it could not be read.
+  async function fetchCatalogPage(url) {
     try {
-      const response = await fetchWithTimeout("/api/apps/marketplace/items", {
-        headers: { accept: "application/json", "x-elastos-home-token": homeToken },
+      const response = await fetchWithTimeout(url, {
+        headers: { accept: "application/json", "x-elastos-home-token": homeToken, "x-elastos-action-id": newActionId() },
       });
       const payload = await response.json().catch(() => ({}));
       if (response.ok && !(payload.unavailable === true && payload.needsApproval !== true)) {
-        answer = payload;
+        return payload;
       }
     } catch {
-      answer = null;
+      // Unreachable is told apart from empty by the caller.
     }
+    return null;
+  }
+
+  function catalogCount(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+
+  async function readCatalogOnce(current, { append = false } = {}) {
+    const asked = catalogItemsUrl(0);
+    // The All landing asks for every kind's first page at once; a kind, or a
+    // next page, is one read.
+    const kinds = !append && !state.exploreGroup ? EXPLORE_GROUPS.map((group) => group.id) : null;
+    const answers = kinds
+      ? await Promise.all(kinds.map((kind) => fetchCatalogPage(catalogItemsUrl(0, kind))))
+      : [await fetchCatalogPage(catalogItemsUrl(append ? state.catalogNextOffset : 0))];
+    // A landing missing a kind would pass a partial market off as the whole:
+    // it is read whole, or reported unreachable and retried like any read.
+    const answer = answers.every(Boolean) ? answers[0] : null;
     if (!current()) {
       return answer !== null;
     }
     if (!answer) {
+      // A page that could not be added leaves the pages already shown.
+      if (append) {
+        return false;
+      }
       // An unreachable market is not an empty one, and this Home's own items
       // are not the market: Explore says the market could not be read.
       state.catalog = [];
+      state.catalogTotal = null;
+      state.catalogShelves = null;
+      state.catalogNextOffset = null;
+      state.catalogQuery = "";
       state.catalogReady = false;
       state.catalogNeedsApproval = false;
       return false;
     }
-    state.catalog = (Array.isArray(answer.items) ? answer.items : [])
+    // Each row is final as it arrives: its Buy or Open comes from the index's
+    // own answer, and nothing here asks the chain.
+    const rowsOf = (page) => (Array.isArray(page.items) ? page.items : [])
       .map(catalogItemFromAnswer)
       .filter(Boolean);
-    // An item the index published inside the finality window may not be
-    // final yet, so its card starts waiting. Only shown cards are then read,
-    // a few at a time; this asks the chain nothing by itself.
-    // Runtime sends how long finality usually trails a mint; without it no
-    // card is presumed waiting, and each one's own read decides.
-    const nowSecs = Math.floor(Date.now() / 1000);
-    for (const item of state.catalog) {
-      const isFreeItem = item.quantity !== "" && uint256Decimal(item.quantity) === "0"
-        && item.price !== "" && uint256Decimal(item.price) === "0";
-      const readyAt = !isFreeItem && item.catalogOnly && item.accessState === "available"
-        ? estimatedReadyAt(item.publishedAt, nowSecs, answer.finalityLagSecs)
-        : null;
-      if (readyAt !== null) {
-        finalityWatch.estimate(catalogLedgerKey(item), readyAt);
-      }
+    if (kinds) {
+      // Each row keeps the kind the market filed it under; an item filed
+      // under two is shown once, under the first.
+      const seen = new Set();
+      state.catalog = [];
+      state.catalogShelves = new Map();
+      kinds.forEach((kind, index) => {
+        for (const row of rowsOf(answers[index])) {
+          const key = cardIdentityKey(row);
+          if (!seen.has(key)) {
+            seen.add(key);
+            state.catalog.push({ ...row, shelfKind: kind });
+          }
+        }
+        state.catalogShelves.set(kind, { total: catalogCount(answers[index].total) });
+      });
+      const totals = [...state.catalogShelves.values()].map((shelf) => shelf.total);
+      state.catalogTotal = totals.every((total) => total !== null) ? totals.reduce((sum, total) => sum + total, 0) : null;
+      state.catalogNextOffset = null;
+      state.catalogQuery = asked;
+      state.catalogNeedsApproval = answers.some((page) => page.needsApproval === true);
+      state.catalogReady = true;
+      return true;
     }
-    if (typeof ensureFreeChannelAccess === "function") {
-      ensureFreeChannelAccess(state.catalog);
-    }
+    state.catalogShelves = null;
+    // Rows of one kind's view are filed under that kind, as on the landing.
+    const rows = rowsOf(answer).map((row) => (state.exploreGroup ? { ...row, shelfKind: state.exploreGroup } : row));
+    // A later page may repeat a row the market moved while a person read the
+    // first: it is shown once, where it first appeared.
+    const shown = new Set(append ? state.catalog.map(cardIdentityKey) : []);
+    state.catalog = (append ? state.catalog : []).concat(rows.filter((row) => !shown.has(cardIdentityKey(row))));
+    state.catalogTotal = catalogCount(answer.total);
+    state.catalogNextOffset = Number.isSafeInteger(answer.nextOffset) && answer.nextOffset > 0 ? answer.nextOffset : null;
+    state.catalogQuery = asked;
     state.catalogNeedsApproval = answer.needsApproval === true;
     state.catalogReady = true;
     return true;
-  }
-
-  // One catalog item, in the shape the card already reads.
-  //
-  // Runtime screened and converted these; this keeps the page's own shape so
-  // that a field it has never seen cannot reach a card, and so a catalog item
-  // and a listing render through one function rather than two.
-  function catalogItemFromAnswer(entry) {
-    const ledger = String(entry && entry.ledger || "");
-    const tokenId = String(entry && entry.tokenId || "");
-    if (!/^0x[0-9a-f]{40}$/.test(ledger) || !/^0x[0-9a-f]{1,64}$/.test(tokenId)) {
-      return null;
-    }
-    const accessState = String(entry && entry.accessState || "available");
-    // A local holding can change the access state while its index price remains unknown.
-    const rawPrice = String(entry.price ?? "");
-    const amount = /^(?:[0-9]{1,78}|0x[0-9a-f]{1,64})$/i.test(rawPrice) ? BigInt(rawPrice) : null;
-    const price = accessState !== "price_unavailable" && amount !== null && amount < (1n << 256n)
-      ? `0x${amount.toString(16)}`
-      : "";
-    return {
-      // A catalog item is identified by its asset until this Home holds a
-      // listing for it; then it answers to that listing's mint like any other.
-      mintId: String(entry && entry.mintId || ""),
-      catalogId: `${ledger}:${tokenId}`,
-      // The chain's own key (shared-context.md D2), kept apart from
-      // `catalogId` so a Buy on this card can send exactly this and nothing
-      // else -- never an account, never a mint this Home may not hold.
-      ledger,
-      tokenId,
-      displayName: String(entry && entry.displayName || "").slice(0, 256),
-      mimeType: catalogMimeType(String(entry && entry.contentCategory || "")),
-      codecs: "",
-      // The kind of a mint this Home holds, which the join reads from its
-      // listing, in the two words a shelf row uses (listing.js
-      // CONTENT_KINDS). Anything else is empty, and opens in the Reader,
-      // which says what it cannot show.
-      contentKind: ["media", "object"].includes(entry && entry.contentKind) ? entry.contentKind : "",
-      quantity: `0x${Math.max(0, Number(entry && entry.quantity) || 0).toString(16)}`,
-      price,
-      payToken: String(entry && entry.payToken || ""),
-      sellerAddress: String(entry && entry.sellerAddress || ""),
-      publishedAt: Number(entry && entry.publishedAt) || 0,
-      views: Number(entry && entry.views) || 0,
-      metadataCid: cidOrEmpty(entry && entry.metadataCid),
-      accessState: accessState === "price_unavailable" || ACCESS_STATES.includes(accessState)
-        ? accessState
-        : "available",
-      purchaseInFlight: false,
-      availability: null,
-      // What this Home can do about it. An item it holds no listing for can be
-      // bought; opening one needs the listing, which a purchase creates.
-      catalogOnly: !entry || !entry.mintId,
-    };
-  }
-
-  // The index reports a category where a listing reports a MIME. The shelf
-  // groups on MIME, so the category is spelled as one -- `video` becomes
-  // `video/*` -- rather than teaching the grouping a second vocabulary.
-  function catalogMimeType(category) {
-    const known = {
-      video: "video/*",
-      audio: "audio/*",
-      image: "image/*",
-      document: "application/pdf",
-      ebook: "application/epub+zip",
-      comic: "application/pdf",
-      article: "text/plain",
-    }[category];
-    return known || "application/octet-stream";
   }
 
   // Asked once, early: a price is unreadable without it, and it is local
@@ -948,7 +986,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     renderSurfaceState();
     try {
       const response = await fetchWithTimeout("/api/apps/marketplace/channels", {
-        headers: { accept: "application/json", "x-elastos-home-token": homeToken },
+        headers: { accept: "application/json", "x-elastos-home-token": homeToken, "x-elastos-action-id": newActionId() },
       });
       const answer = await response.json().catch(() => ({}));
       if (!response.ok) {
@@ -957,11 +995,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       state.shops = Array.isArray(answer.channels) ? answer.channels.map(shopFromAnswer) : [];
       state.shopsNeedsApproval = answer.needsApproval === true;
       state.shopsUnavailable = answer.unavailable === true;
+      // Each channel says whether it is this person's, subscribed, or
+      // neither: the card shows that answer and asks the chain nothing.
       state.shopsLoaded = true;
-      // Which cards to offer a subscription for is a separate question with a
-      // separate answer, asked once the channels are known and never allowed
-      // to hold the list up.
-      loadShopAccess(state.shops.map((shop) => shop.address)).then(render);
     } catch (error) {
       state.shops = [];
       state.shopsNeedsApproval = false;
@@ -970,110 +1006,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     } finally {
       state.shopsLoading = false;
     }
-  }
-
-  const shopAccessPending = new Set();
-
-  async function loadShopAccess(addresses) {
-    if (!addresses.length) {
-      return;
-    }
-    const answered = new Set();
-    try {
-      const response = await fetchWithTimeout("/api/apps/marketplace/channel-access", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-          "x-elastos-home-token": homeToken,
-        },
-        body: JSON.stringify({ channels: addresses }),
-      });
-      if (response.ok) {
-        const answer = await response.json().catch(() => ({}));
-        if (answer?.unavailable !== true) {
-          for (const entry of Array.isArray(answer.channels) ? answer.channels : []) {
-            const channel = String(entry && entry.channel || "");
-            const access = String(entry && entry.state || "");
-            if (channel && SHOP_ACCESS_STATES.includes(access)) {
-              state.shopAccess.set(channel, access);
-              const lower = channel.toLowerCase();
-              if (lower !== channel) {
-                state.shopAccess.set(lower, access);
-              }
-              answered.add(channel);
-              answered.add(lower);
-            }
-          }
-        }
-      }
-    } catch {
-      // Unsettled or unavailable cards settle below to "unknown" ("Access unknown")
-      // instead of remaining stuck on "Checking…".
-    }
-    for (const address of addresses) {
-      const lower = String(address || "").toLowerCase();
-      if (!answered.has(address) && !answered.has(lower)) {
-        state.shopAccess.set(address, "unknown");
-        if (lower && lower !== address) {
-          state.shopAccess.set(lower, "unknown");
-        }
-      }
-    }
-  }
-
-  function ensureFreeChannelAccess(listings) {
-    if (!Array.isArray(listings) || !listings.length) {
-      return;
-    }
-    const missing = [];
-    const seen = new Set();
-    for (const item of listings) {
-      if (!item || !item.ledger || item.price === "" || item.price === undefined || item.price === null) {
-        continue;
-      }
-      if (uint256Decimal(item.quantity) !== "0" || uint256Decimal(item.price) !== "0") {
-        continue;
-      }
-      const lower = String(item.ledger).toLowerCase();
-      if (seen.has(lower) || shopAccessPending.has(lower) || state.shopAccess.has(lower) || state.shopAccess.has(item.ledger)) {
-        continue;
-      }
-      seen.add(lower);
-      missing.push(lower);
-    }
-    if (!missing.length) {
-      return;
-    }
-    for (const addr of missing) {
-      shopAccessPending.add(addr);
-    }
-    loadShopAccess(missing)
-      .finally(() => {
-        for (const addr of missing) {
-          shopAccessPending.delete(addr);
-        }
-      })
-      .then(() => render());
-  }
-
-  // Runtime has already bounded and screened these; this keeps the page's own
-  // shape rather than rendering whatever arrived.
-  function shopFromAnswer(entry) {
-    return {
-      address: String(entry && entry.address || ""),
-      name: String(entry && entry.name || ""),
-      description: String(entry && entry.description || ""),
-      categories: (Array.isArray(entry && entry.categories) ? entry.categories : [])
-        .map((value) => String(value || ""))
-        .filter(Boolean),
-      // A CID and nothing else. The page never takes a URL from the directory:
-      // this Home serves the picture from its own node.
-      imageCid: cidOrEmpty(entry && entry.imageCid),
-      itemsCount: Number.isSafeInteger(entry && entry.itemsCount) && entry.itemsCount >= 0
-        ? entry.itemsCount
-        : 0,
-    };
   }
 
   function skeletonRows(count) {
@@ -1260,10 +1192,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     selectDestination(state.destination, { silent: true });
     updateInstalledBadge();
     const surfaceBlocked = renderSurfaceState();
-    if (surfaceBlocked) {
-      // No sections were drawn, so no waiting card is on screen.
-      syncFinalityWatch();
-    } else {
+    if (!surfaceBlocked) {
       renderSections();
     }
     syncHomeMenuManifest();
@@ -1335,6 +1264,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // would expect to leave that section.
       if (state.exploreGroup) {
         state.exploreGroup = "";
+        state.exploreFilter = "all";
+        refreshCatalogForView();
         renderSections();
       }
       return;
@@ -1352,6 +1283,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // what raises the approval request, and a Home whose owner never opened
     // Shops should never be asked about it.
     ensureMediaTabData();
+    refreshCatalogForView();
     const surfaceBlocked = renderSurfaceState();
     if (!surfaceBlocked) {
       renderSections();
@@ -1385,10 +1317,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     try {
       state.catalogLoaded = false;
       state.shopsLoaded = false;
-      state.shopAccess?.clear();
-      // Every card's settled, failed or final state goes with the refresh
-      // (D5, STAB-29): a card stuck on Unavailable is asked again.
-      accessWatch.forget();
+      // What clicks learned about reach and setup goes with the refresh, so
+      // a card on Unavailable or Pool not connected is asked again on its
+      // next click. A purchase stays Open until the index says the same.
+      cardOverrides.clearTransient();
       const reads = state.mediaTab === "shops"
         ? [loadShopsData()]
         : [loadMediaData(), loadCatalogItems(), loadPayTokens()];
@@ -1538,7 +1470,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ? document.activeElement.dataset.action : null;
     drawSections();
     if (menu && !menu.isConnected) {
-      const trigger = cardMenuTrigger(menu.dataset.mint);
+      const trigger = cardMenuTrigger(menu.dataset.mint, menu.dataset.catalogKey);
       if (trigger) {
         if (menu.getAttribute("aria-expanded") === "true") openCardMenu(trigger);
         if (focusedAction) {
@@ -1548,9 +1480,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
       }
     }
-    // Every paint says which waiting items are on screen; only those keep a
-    // re-check running.
-    syncFinalityWatch();
   }
 
   function drawSections() {
@@ -1768,7 +1697,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             ${categories}
           </div>
         </div>
-        ${shopActionButton(shop)}
+        ${shopActionMarkup(shop, formatMoney)}
       </article>
     `;
   }
@@ -1796,59 +1725,41 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return `<span class="app-icon app-icon-raster gradient-blue store-row-icon"><img class="app-icon-img" data-content-cid="${escapeAttr(shop.imageCid)}" alt="" draggable="false"><span class="app-icon-glyph" hidden>${icons.package}</span></span>`;
   }
 
-  // A subscription is offered to whoever could use one, and to nobody else: a
-  // channel this Home administers and one it is already subscribed to have
-  // nothing to sell this person.
-  //
-  // An unconfirmed state offers nothing either. "Not subscribed" is the answer
-  // that draws the button, so a chain that could not be read must not be
-  // reported as one.
-  function shopActionButton(shop) {
-    const access = state.shopAccess.get(shop.address);
-    if (access === "administrator") {
-      return `<span class="store-row-state">Yours</span>`;
-    }
-    if (access === "subscribed") {
-      return `<span class="store-row-state">Subscribed</span>`;
-    }
-    if (access === "none") {
-      // Subscribing is a payment, and the path that makes one is not built
-      // yet. The control says so rather than doing nothing when pressed.
-      return `<button class="store-pill" type="button" data-action="subscribe-channel" data-shop="${escapeAttr(shop.address)}" disabled title="Subscribing isn't available on this Home yet.">Subscribe</button>`;
-    }
-    return `<span class="store-row-state">${access === "unknown" ? "Access unknown" : "Checking…"}</span>`;
-  }
-
-
   // The chips: every kind, with how many of it this shelf holds. A kind with
   // nothing in it is shown and disabled rather than hidden, so the set a
   // person can filter by does not change shape under them.
+  //
+  // On the market's shelf the market counts: the chip in use shows its total,
+  // and every kind stays pressable, since a kind this page has no row of yet
+  // may still hold items the market has not sent.
   function renderExploreChips(counts, total) {
+    const market = catalogShelf();
+    const active = state.exploreFilter || "all";
     const chips = [{ id: "all", title: "All", count: total }]
       .concat(EXPLORE_GROUPS.map((group) => ({
         id: group.id,
         title: group.title,
-        count: counts.get(group.id) || 0,
+        count: market ? (group.id === active ? total : 0) : counts.get(group.id) || 0,
       })))
-      .filter((chip) => chip.id !== "other" || chip.count > 0);
+      .map((chip) => (market && chip.id === "all" && active !== "all" ? { ...chip, count: 0 } : chip))
+      .filter((chip) => market || chip.id !== "other" || chip.count > 0);
     els.mediaChips.innerHTML = chips.map((chip) => `
       <button class="chip" type="button" data-action="explore-filter" data-filter="${escapeAttr(chip.id)}"
               aria-pressed="${chip.id === state.exploreFilter ? "true" : "false"}"
-              ${chip.count === 0 && chip.id !== "all" ? "disabled" : ""}>
+              ${!market && chip.count === 0 && chip.id !== "all" ? "disabled" : ""}>
         ${escapeHtml(chip.title)}${chip.count > 0 ? `<span class="n">${chip.count}</span>` : ""}
       </button>
     `).join("");
     bindAppActions(els.mediaChips);
   }
 
-  // Newest first by default, and the other orders a shelf is usually asked
-  // for. A price is a uint256, so it is compared as one -- never as a number
-  // this app rounded on the way.
+  // This Home's own listings in the order a person chose. The market's rows
+  // are never sorted here: the market already sent them in that order. A
+  // price is a uint256, so it is compared as one -- never as a number this
+  // app rounded on the way. "Recently listed" is newest here: a listing on
+  // this Home is listed when it is published.
   function sortExploreListings(listings) {
     const sorted = [...listings];
-    if (state.exploreSort === "title") {
-      return sorted.sort((left, right) => cardTitle(left).localeCompare(cardTitle(right)));
-    }
     if (state.exploreSort === "price-asc" || state.exploreSort === "price-desc") {
       const direction = state.exploreSort === "price-asc" ? 1n : -1n;
       return sorted.sort((left, right) => {
@@ -1863,15 +1774,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return sorted.sort((left, right) => right.publishedAt - left.publishedAt);
   }
 
-  function cardTitle(listing) {
-    const meta = listingMetadata.get(itemKey(listing));
-    return (meta && meta.title) || listing.displayName;
-  }
-
   // Keep Home listings in their own section while the catalog is unavailable
   // or still needs approval.
   function exploreSplitListings(listings) {
-    if (state.mediaTab !== "explore" || (state.catalogReady && !state.catalogNeedsApproval)) {
+    if (state.mediaTab !== "explore" || catalogShelf()) {
       return { local: [], market: listings };
     }
     return {
@@ -1908,6 +1814,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       bindAppActions(els.storeSections);
       return;
     }
+    const market = catalogShelf();
+    if (market && state.catalogQuery !== catalogItemsUrl(0)) {
+      // The rows on hand answer another order or kind; the right ones are
+      // on their way.
+      renderExploreChips(new Map(), 0);
+      els.storeSections.innerHTML = notice + `<section class="section"><div class="grid videos">${skeletonCards("wide", 6)}</div></section>`;
+      return;
+    }
     if (!listings.length) {
       // The notes ride with the empty shelf too. A person whose only item was
       // refused, or whose market still needs approval, is looking at an empty
@@ -1920,19 +1834,32 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       bindAppActions(els.storeSections);
       return;
     }
-    const sorted = sortExploreListings(listings);
+    const sorted = market ? listings : sortExploreListings(listings);
     const { local: localShelf, market: marketShelf } = exploreSplitListings(sorted);
     const counts = new Map();
     for (const listing of sorted) {
       const id = exploreGroupId(listing);
       counts.set(id, (counts.get(id) || 0) + 1);
     }
-    renderExploreChips(counts, sorted.length);
+    renderExploreChips(counts, market && state.catalogTotal !== null ? state.catalogTotal : sorted.length);
     const filteredLocalShelf = state.exploreFilter === "all"
       ? localShelf
       : localShelf.filter((listing) => exploreGroupId(listing) === state.exploreFilter);
-    const groups = groupExploreListings(marketShelf)
-      .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
+    // On the market's shelf a kind is the market's answer for that kind,
+    // whatever this page would have called each row: the market filtered it.
+    const kind = market && state.exploreGroup
+      ? EXPLORE_GROUPS.find((group) => group.id === state.exploreGroup)
+      : null;
+    // This Home's own items the market did not send join their own kind only.
+    const groups = kind
+      ? [{
+        ...kind,
+        listings: marketShelf.filter((listing) => !listing.ownShelf || exploreGroupId(listing) === kind.id),
+      }].filter((group) => group.listings.length)
+      : market && state.catalogShelves
+        ? marketKindShelves(marketShelf)
+        : groupExploreListings(marketShelf)
+          .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
     if (!groups.length && !filteredLocalShelf.length) {
       els.storeSections.innerHTML = notice + marketNotice() + emptyState(
         "Nothing of that kind",
@@ -1949,40 +1876,69 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ${notice}
         <section class="section">
           <div class="section-head">
-            <h2>${escapeHtml(opened.title)} <span class="n">${opened.listings.length}</span></h2>
+            <h2>${escapeHtml(opened.title)} <span class="n">${market && state.catalogTotal !== null ? state.catalogTotal : opened.listings.length}</span></h2>
             <button type="button" class="store-see-all" data-action="explore-all">&larr; All items</button>
           </div>
           <div class="grid ${escapeAttr(opened.shape === "page" ? "docs" : "videos")}">
             ${opened.listings.map(renderMediaCard).join("")}
             ${state.mediaTab === "mine" ? addCardTile(opened.id) : ""}
           </div>
+          ${market ? catalogMoreMarkup() : ""}
         </section>
       `;
       bindAppActions(els.storeSections);
       requestListingMetadata(opened.listings);
       return;
     }
-    const arriving = state.mediaTab === "explore" && state.catalogLoading;
     const localSection = exploreLocalSectionMarkup(filteredLocalShelf);
-    els.storeSections.innerHTML = notice + marketNotice() + localSection + groups.map((group) => `
+    // One row per kind, filled with what this page holds of it -- never a
+    // placeholder -- and the rest behind See all. My listings keeps its Add
+    // tile in the row while the row has room for it, and See all -- whose
+    // full view always has it -- once it has not.
+    // Covers are asked for exactly the cards on screen, however many a row
+    // holds.
+    const shownCards = [...filteredLocalShelf];
+    els.storeSections.innerHTML = notice + marketNotice() + localSection + groups.map((group) => {
+      const fits = shelfCapacity(group.shape) || group.limit;
+      const addTile = state.mediaTab === "mine" && group.listings.length < fits;
+      const count = group.count ?? group.listings.length;
+      const row = purchasesFirst(group.listings).slice(0, fits);
+      shownCards.push(...row);
+      return `
       <section class="section">
         <div class="section-head">
-          <h2>${escapeHtml(group.title)} <span class="n">${group.listings.length}</span></h2>
-          ${group.listings.length > group.limit
+          <h2>${escapeHtml(group.title)} <span class="n">${count}</span></h2>
+          ${count > fits || (market && state.catalogNextOffset !== null)
+            || (state.mediaTab === "mine" && !addTile)
             ? `<button type="button" class="store-see-all" data-action="explore-more" data-group="${escapeAttr(group.id)}">See all</button>`
             : ""}
         </div>
-        <div class="grid ${escapeAttr(group.shape === "page" ? "docs" : "videos")}">
-          ${group.listings.slice(0, group.limit).map(renderMediaCard).join("")}
-          ${arriving && group.listings.length < group.limit
-            ? skeletonCards(group.shape, group.limit - group.listings.length)
-            : ""}
-          ${state.mediaTab === "mine" && group.listings.length <= group.limit ? addCardTile(group.id) : ""}
+        <div class="grid shelf ${escapeAttr(group.shape === "page" ? "docs" : "videos")}">
+          ${row.map(renderMediaCard).join("")}
+          ${addTile ? addCardTile(group.id) : ""}
         </div>
       </section>
-    `).join("");
+    `;
+    }).join("");
+    shelfFitDrawn = shelfCapacityKey();
     bindAppActions(els.storeSections);
-    requestListingMetadata(sorted.slice(0, 4 * EXPLORE_GROUPS.length));
+    requestListingMetadata(shownCards);
+  }
+
+  // The foot of a kind the market holds more of: one button for its next
+  // page, busy while that page is read.
+  function catalogMoreMarkup() {
+    if (state.catalogNextOffset === null) {
+      return "";
+    }
+    const busy = state.catalogLoadingMore;
+    return `
+      <div class="explore-more-foot">
+        <button type="button" class="btn" data-action="explore-load-more"${busy ? ' aria-busy="true" disabled' : ""}>
+          ${busy ? "Loading…" : "Load more"}
+        </button>
+      </div>
+    `;
   }
 
   // The end of a section in My listings: where a new item of that kind comes
@@ -2092,6 +2048,81 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // One section per kind, and a section only when it has something in it. An
   // empty "Musics" heading tells a person nothing except that this app knows
   // the word.
+  // How many cards of this shape one row of the shelf holds now, or null
+  // while the shelf has no width (not laid out yet).
+  function shelfCapacity(shape) {
+    const width = els.storeSections.clientWidth || 0;
+    if (!width) {
+      return null;
+    }
+    const card = SHELF_CARD_WIDTH[shape] || SHELF_CARD_WIDTH.wide;
+    return Math.max(1, Math.floor((width + SHELF_GAP) / (card + SHELF_GAP)));
+  }
+
+  // The capacities the shelves on screen were drawn for. A resize that
+  // changes neither redraws nothing; one that does redraws the shelves, so a
+  // wide window fills its row and a narrow one never wraps to a second.
+  function shelfCapacityKey() {
+    return `${shelfCapacity("wide")}/${shelfCapacity("page")}`;
+  }
+
+  // Calls `refit` at most once a frame, and only when `target`'s width
+  // changed. Only a change of width is a resize here: a redraw, or a cover
+  // arriving, changes the shelf's height, and answering that would let a
+  // shelf redraw itself for as long as it is on screen.
+  function watchShelfWidth(target, refit) {
+    if (typeof ResizeObserver !== "function") {
+      return;
+    }
+    let refitQueued = false;
+    let observedWidth = null;
+    new ResizeObserver((entries) => {
+      const width = Math.round(entries[entries.length - 1].contentRect.width);
+      if (width === observedWidth) {
+        return;
+      }
+      observedWidth = width;
+      if (refitQueued) {
+        return;
+      }
+      refitQueued = true;
+      requestAnimationFrame(() => {
+        refitQueued = false;
+        refit();
+      });
+    }).observe(target);
+  }
+
+  function refitShelves() {
+    const drawn = els.storeSections.querySelector(".grid.shelf");
+    if (drawn && shelfFitDrawn !== shelfCapacityKey()) {
+      renderSections();
+    }
+  }
+
+  // The All landing on the market's shelf: one shelf per kind, from that
+  // kind's own read, titled with how many the market holds of it. This
+  // Home's own items the market did not send join their own kind.
+  function marketKindShelves(listings) {
+    return EXPLORE_GROUPS
+      .map((group) => {
+        const held = listings.filter((listing) =>
+          (listing.ownShelf ? exploreGroupId(listing) : listing.shelfKind) === group.id);
+        const total = state.catalogShelves.get(group.id)?.total ?? null;
+        const own = held.filter((listing) => listing.ownShelf).length;
+        return {
+          id: group.id,
+          title: group.title,
+          shape: group.shape,
+          limit: group.limit || EXPLORE_ROW_LIMIT,
+          listings: held,
+          // A search narrows what is shown, so it counts what it shows.
+          count: total !== null && !state.search ? total + own : held.length,
+        };
+      })
+      .filter((group) => group.listings.length > 0);
+  }
+
   function groupExploreListings(listings) {
     return EXPLORE_GROUPS
       .map((group) => ({
@@ -2108,6 +2139,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // matches everything and is last, so it only ever gets what nothing else
   // wanted.
   function exploreGroupFor(listing) {
+    // The market filed this row under a kind; its card follows that kind
+    // rather than a guess from a type the market described another way.
+    const filed = listing.shelfKind && EXPLORE_GROUPS.find((group) => group.id === listing.shelfKind);
+    if (filed) {
+      return filed;
+    }
     const mime = String(listing.mimeType || "").toLowerCase();
     return EXPLORE_GROUPS.find((group) => group.matches(mime)) || EXPLORE_GROUPS[EXPLORE_GROUPS.length - 1];
   }
@@ -2131,29 +2168,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return null;
   }
 
-  // What this Home actually holds of an item it bought. Only a row with a
-  // mint of this Home's own -- its own listing, or an adopted purchase -- has
-  // a copy in the Library. A bought market item without one is `pending`
-  // when it can open here (Download copy adopts it), `foreign` when it opens
-  // only on ela.city, and `unlearned` until this page reads its listing.
-  function ownedHolding(listing) {
-    if (listing.accessState !== "purchased") {
-      return "";
-    }
-    if (!listing.catalogOnly) {
-      return "library";
-    }
-    const readability = marketAssetReadability.get(catalogLedgerKey(listing));
-    if (readability === "verified" || readability === "unverified") {
-      return "pending";
-    }
-    return readability === "foreign" ? "foreign" : "unlearned";
-  }
-
   // "In your library" is a promise that the Library shows the item, so only
-  // a copy this Home holds wears it. Every other bought item is "Purchased".
+  // a copy this Home holds wears it. A catalog item this person may open
+  // without a copy here says so instead.
   function ownedLabel(listing) {
-    return ownedHolding(listing) === "library" ? "In your library" : "Purchased";
+    if (listing.catalogOnly && !localCopyFor(listing)) {
+      return "You have access";
+    }
+    return "In your library";
   }
 
   // Who listed the item, shortened. A seller is a public chain fact; the
@@ -2226,8 +2248,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const mint = escapeAttr(listing.mintId);
     const state = cardStateName(listing);
     const meta = listingMetadata.get(itemKey(listing));
-    const title = (meta && meta.title) || listing.displayName;
+    // The published title, else the name the item was listed under, else
+    // its file name: a card is never left with no name at all.
+    const fileName = (meta && meta.fileName) || "";
+    const title = (meta && meta.title) || listing.displayName || fileName || "Untitled";
     const cover = meta && meta.coverCid ? escapeAttr(meta.coverCid) : "";
+    // The type the item's own document names, when the market gave only a
+    // kind (or nothing) for it.
+    const marketType = String(listing.mimeType || "");
+    const generic = !marketType || marketType.endsWith("/*") || marketType === "application/octet-stream";
+    const typed = meta && meta.mimeType && generic ? { ...listing, mimeType: meta.mimeType } : listing;
+    const badge = formatBadge(typed, fileName);
     const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
       && uint256Decimal(listing.quantity) === "0"
       && listing.price !== undefined && listing.price !== null && listing.price !== ""
@@ -2243,7 +2274,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <div class="thumb app-icon-raster${cover ? " thumb-pending" : ""}">
           ${thumb}
           <div class="page-fallback app-icon-glyph"${cover ? " hidden" : ""}><b>${escapeHtml(title)}</b><i></i><i></i><i></i><i></i></div>
-          <span class="tag left">${escapeHtml(formatBadge(listing))}</span>
+          <span class="tag left">${escapeHtml(badge)}</span>
           ${statusTag(state, listing)}
         </div>
         <div class="card-body">
@@ -2271,8 +2302,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     <article class="card video store-row-media" data-mint="${mint}" data-id="${escapeAttr(itemKey(listing))}" data-state="${escapeAttr(state)}">
       <div class="thumb app-icon-raster${cover ? " thumb-pending" : ""}">
         ${thumb}
-        <div class="video-fallback app-icon-glyph"${cover ? " hidden" : ""}>${spriteIcon("i-media")}</div>
-        <span class="tag left">${escapeHtml(formatBadge(listing))}</span>
+        <div class="video-fallback app-icon-glyph"${cover ? " hidden" : ""}>${spriteIcon(KIND_PLACEHOLDER_ICON[exploreGroupId(listing)] || "i-box")}</div>
+        <span class="tag left">${escapeHtml(badge)}</span>
         ${statusTag(state, listing)}
         ${play}
       </div>
@@ -2307,7 +2338,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return listing.codecs ? `${fileName} · ${listing.codecs}` : fileName;
     }
     const seller = sellerByline(listing);
-    if (listing.accessState === "purchased") {
+    if (cardStateName(listing) === "owned") {
       return seller || ownedLabel(listing);
     }
     const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
@@ -2318,8 +2349,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return seller ? `${stock} · ${seller}` : stock;
   }
 
-  // The design's four card states, named from what Runtime says.
+  // The design's four card states, named from what Runtime says. A catalog
+  // item this person may open looks owned, from the catalog's answer.
   function cardStateName(listing) {
+    if (listing.catalogOnly && catalogCardAction(listing) === "open") {
+      return "owned";
+    }
     if (listing.accessState === "purchased") {
       return "owned";
     }
@@ -2456,7 +2491,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // The last copy can sell while its purchase is still settling. Keep the
   // controls for that purchase. A decline supersedes an older shelf read.
   function cardActions(listing, state, size = "", overflow = false) {
-    if (!listing.catalogOnly && listing.accessState === "available") {
+    // A catalog card's controls come from the catalog and this page's own
+    // clicks alone: sold out or unpriced, the Buy workflow says so on click.
+    if (listing.catalogOnly) {
+      return `${catalogCardMenu(listing, size)}${catalogActionButton(listing, size)}`;
+    }
+    if (listing.accessState === "available") {
       const pending = pendingMediaBuys.get(listing.mintId);
       if (pending ? pending.kind !== "declined" : listing.purchaseInFlight) {
         return mediaActionButton(listing, size);
@@ -2465,13 +2505,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (state === "soldout") {
       return `<button class="btn btn-ghost ${size}" type="button" disabled>Sold out</button>`;
     }
-    if (state === "unavailable") {
-      return catalogActionButton(listing, size);
-    }
-    // Share and Download both answer to a mint this Home holds. A catalog
-    // item known only to the index has none, so it offers neither -- only
-    // the Buy that reaches it through the market path below.
-    const secondary = !listing.catalogOnly && (state === "mine" || state === "owned")
+    // Share and Download both answer to a mint this Home holds.
+    const secondary = state === "mine" || state === "owned"
       ? cardSecondaryActions(listing, state, size, overflow)
       : "";
     return `${secondary}${mediaActionButton(listing, size)}`;
@@ -2493,17 +2528,26 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         : ""}
         <button class="btn btn-icon ${size}" type="button" data-action="download-copy" data-mint="${mint}" aria-label="Download"${downloading ? " disabled aria-busy=\"true\"" : ""}>${spriteIcon("i-download", "", "width:17px;height:17px")}</button>`;
     }
-    return `
-      <div class="menu">
-        <button class="btn btn-icon ${size}" type="button" data-action="card-menu" data-mint="${mint}"
-                aria-label="More actions" aria-haspopup="menu" aria-expanded="false">${spriteIcon("i-more", "fill", "width:16px;height:16px")}</button>
-        <ul class="menu-list" role="menu" hidden>
-          ${share
-            ? `<li><button role="menuitem" type="button" data-action="share-listing" data-mint="${mint}">${spriteIcon("i-share", "", "width:15px;height:15px")}Share</button></li>`
-            : ""}
-          <li><button role="menuitem" type="button" data-action="download-copy" data-mint="${mint}"${downloading ? " disabled aria-busy=\"true\"" : ""}>${spriteIcon("i-download", "", "width:15px;height:15px")}Download</button></li>
-        </ul>
-      </div>`;
+    const target = `data-mint="${mint}"`;
+    return cardMenuMarkup([
+      ...(share ? [{ action: "share-listing", label: "Share", icon: "i-share", attrs: target }] : []),
+      { action: "download-copy", label: "Download", icon: "i-download", attrs: target, busy: downloading },
+    ], { trigger: target, size });
+  }
+
+  // A catalog card's "More actions": what this person may do besides its
+  // main control. Left out when there is nothing to offer.
+  function catalogCardMenu(listing, size) {
+    const override = cardOverrides.get(listing);
+    const item = `data-ledger="${escapeAttr(listing.ledger)}" data-token="${escapeAttr(listing.tokenId)}"`;
+    const actions = catalogSecondaryActions({
+      action: effectiveCardAction(listing, override),
+      override,
+      hasLocalCopy: Boolean(localCopyFor(listing)),
+      downloading: pendingMarketDownloads.has(catalogLedgerKey(listing)),
+      buying: catalogListingLoading.has(catalogLedgerKey(listing)),
+    }).map((entry) => ({ ...entry, attrs: item }));
+    return cardMenuMarkup(actions, { trigger: `data-catalog-key="${escapeAttr(catalogLedgerKey(listing))}"`, size });
   }
 
   // An icon from the design's own sprite, drawn the way the design draws it.
@@ -2534,7 +2578,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }));
     let learned = false;
     for (const entry of found) {
-      if (entry && entry.key && (entry.title || entry.coverCid)) {
+      if (entry && entry.key && (entry.title || entry.coverCid || entry.fileName || entry.mimeType)) {
         listingMetadata.set(entry.key, entry);
         learned = true;
       }
@@ -2555,9 +2599,21 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // no cover rather than a fetch this app was told to make.
     const image = typeof source.image === "string" ? source.image.trim() : "";
     const coverCid = image.startsWith("ipfs://") ? cidOrEmpty(image.slice("ipfs://".length)) : "";
+    // The file's own name and type, as the publisher wrote them, for the
+    // card's badge and a title of last resort. Only the last path part of a
+    // name is kept, and a type that is not a MIME type is dropped.
+    const media = source.media && typeof source.media === "object" ? source.media : {};
+    const properties = source.properties && typeof source.properties === "object" ? source.properties : {};
+    const originalName = typeof media.originalName === "string" ? media.originalName.trim() : "";
+    const fileName = originalName.split(/[\\/]/).pop().slice(0, MAX_LISTING_TITLE_CHARS);
+    const mimeType = [media.contentType, properties.mimeType]
+      .map((value) => (typeof value === "string" ? value.trim().toLowerCase() : ""))
+      .find((value) => /^[a-z0-9][a-z0-9.+-]{0,62}\/[a-z0-9][a-z0-9.+-]{0,126}$/.test(value)) || "";
     return {
       title: name.slice(0, MAX_LISTING_TITLE_CHARS),
       coverCid,
+      fileName,
+      mimeType,
     };
   }
 
@@ -2585,16 +2641,34 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (state.mediaTab === "mine") {
       return state.mediaListings.filter((listing) => listing.accessState === "creator");
     }
-    if (!state.catalog.length) {
+    if (!catalogShelf()) {
       return state.mediaListings;
     }
-    // An asset this Home holds a listing for is shown from that listing: it
-    // knows the availability, the purchase in flight and the viewer its kind
-    // names, none of which an index can answer.
-    const held = new Set(state.mediaListings.map((listing) => listing.mintId));
-    return state.mediaListings.concat(
-      state.catalog.filter((item) => !item.mintId || !held.has(item.mintId)),
-    );
+    // Explore is the market's rows, in the market's order (#781): what
+    // GraphQL returns is what is shown. An asset this Home holds a listing
+    // for is shown from that listing, in the row's place: it knows the
+    // availability, the purchase in flight and the viewer its kind names,
+    // none of which an index can answer. The same item is the same chain,
+    // ledger and token; the card takes the catalog's access answer.
+    const listingByItem = new Map(state.mediaListings
+      .filter((listing) => listing.ledger)
+      .map((listing) => [cardIdentityKey(listing), listing]));
+    const shownFromListing = new Set();
+    const shelf = state.catalog.map((row) => {
+      const listing = listingByItem.get(cardIdentityKey(row));
+      if (!listing) {
+        return row;
+      }
+      shownFromListing.add(listing);
+      return { ...listing, cardAction: row.cardAction, shelfKind: row.shelfKind };
+    });
+    // What this Home holds that the market's page does not -- an item added
+    // by link, one this Home listed, or one the index has not reached --
+    // stays in sight after the market's rows, never mixed into their order.
+    const own = state.mediaListings
+      .filter((listing) => !shownFromListing.has(listing))
+      .map((listing) => ({ ...listing, ownShelf: true }));
+    return shelf.concat(own);
   }
 
   function filteredMediaListings(source = exploreSourceItems()) {
@@ -2611,10 +2685,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         listing.mimeType,
         listing.codecs || "",
         `quantity ${uint256Decimal(listing.quantity)}`,
-        listing.accessState === "purchased" ? ownedLabel(listing) : money.value,
+        cardStateName(listing) === "owned" ? ownedLabel(listing) : money.value,
         money.title && `price ${money.value} ${money.title}`,
         listing.payToken,
-        listing.accessState,
+        listing.accessState || "",
       ].join(" ").toLowerCase();
       return haystack.includes(state.search);
     });
@@ -2656,11 +2730,23 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     `;
   }
 
-  function buyStateNoteMarkup(listing) {
-    const readyAt = listing.catalogOnly ? finalityWatch.pendingReadyAt(catalogLedgerKey(listing)) : null;
-    if (readyAt !== null) {
-      return `<span class="store-row-fact store-row-buy-note" data-finality-ready-at="${escapeAttr(readyAt)}">${escapeHtml(finalityCopy(readyAt, Date.now()))}</span>`;
+  // A purchase this person started and has not finished: the card says so
+  // in its buy note. A purchase they declined is over.
+  function purchaseUnderWay(listing) {
+    if (listing.accessState !== "available") {
+      return false;
     }
+    const buyState = pendingMediaBuys.get(listing.mintId);
+    return buyState ? buyState.kind !== "declined" : Boolean(listing.purchaseInFlight);
+  }
+
+  // A row leads with the purchases under way, so one never waits behind See
+  // all; the rest keep the market's order.
+  function purchasesFirst(listings) {
+    return [...listings.filter(purchaseUnderWay), ...listings.filter((listing) => !purchaseUnderWay(listing))];
+  }
+
+  function buyStateNoteMarkup(listing) {
     const buyState = pendingMediaBuys.get(listing.mintId);
     const note = buyState
       ? buyStateNote(buyState)
@@ -2713,10 +2799,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // `cardActions`, so this stays the answer to one question: what does
     // pressing the main button do for whoever is looking?
     // A listing this Home holds and this person has not bought may still be
-    // granted to them by the chain (a channel subscription): the card asks
-    // the same access watch a catalog card does, and acts on its own mint.
-    if (listing.accessState === "available" && listing.ledger) {
-      return catalogActionButton(listing, size);
+    // open to them on the chain (a channel subscription): the catalog row
+    // for the same item says so, and the card opens through its own mint,
+    // whose viewer checks access when it opens.
+    if (listing.accessState === "available" && listing.cardAction === "open") {
+      return `<button class="btn btn-primary ${size}" type="button" data-action="open-media" data-mint="${mint}">Open</button>`;
     }
     // What the button does, said plainly. The design calls it "Get"; this
     // says "Buy", because it spends money and the word should say so.
@@ -2725,157 +2812,54 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return `<button class="btn btn-primary ${size}" type="button" data-action="${escapeAttr(action)}" data-mint="${mint}">${label}</button>`;
   }
 
-  // A catalog item's control: the chain's own key, never a mint, and never an
-  // account. `purchased`/`creator` reuse the state a market purchase now
-  // reports (Task 8); a foreign asset never gets a local mint to open through,
-  // so its card says where it does open instead of offering a dead control.
-  // A row whose readability this page has not learned yet neither guesses
-  // "Open" nor stays silent -- it offers to find out first. A bought row also
-  // offers Details: what the item is, read from its own listing, which is
-  // all a person can see of an item that has no copy on this Home.
+  // A catalog item's main control: the chain's own key, never a mint, and
+  // never an account. Its state is the catalog's answer, unless a click on
+  // this card learned otherwise; every check runs after the click.
   function catalogActionButton(listing, size) {
     const key = catalogLedgerKey(listing);
-    // The watch reads the item on the market's chain. A listing of this
-    // Home's on another chain is another item (T8-M2), whatever that answer
-    // says, so it keeps its own Buy.
-    const answered = listing.mintId ? accessWatch.listing(key) : null;
-    const otherChain = Boolean(answered && answered.item && listing.chainNamespace
-      && answered.item.chainNamespace !== listing.chainNamespace);
-    const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
-      && uint256Decimal(listing.quantity) === "0"
-      && listing.price !== undefined && listing.price !== null && listing.price !== ""
-      && uint256Decimal(listing.price) === "0";
-    const channelAccess = freeNoSale
-      ? (state.shopAccess?.get(listing.ledger) || state.shopAccess?.get(String(listing.ledger || "").toLowerCase()) || "")
-      : "";
+    const override = cardOverrides.get(listing);
     return catalogCardControl(listing, {
-      key,
       size,
-      // A held listing's own mint: its card buys and opens through it.
-      mint: listing.mintId || "",
-      freeNoSale,
-      channelAccess,
-      finalityPending: finalityWatch.pendingReadyAt(key) !== null,
-      access: otherChain ? "available" : accessWatch.state(key),
-      noHolder: !otherChain && accessWatch.listing(key)?.noReachableHolder === true,
-      readability: marketAssetReadability.get(key),
-      hasItem: marketAssetItems.has(key),
+      override,
+      action: effectiveCardAction(listing, override),
       downloading: pendingMarketDownloads.has(key),
-      listingLoading: catalogListingLoading.has(`${listing.ledger}|${listing.tokenId}`),
+      busy: catalogListingLoading.has(key),
     });
   }
 
-  // Which waiting items -- for finality, and for an access answer -- are on
-  // screen now. A hidden shelf shows none. An access read is for a card in
-  // (or near) the viewport; where the browser cannot tell, every rendered
-  // card counts.
-  function syncFinalityWatch() {
-    const hidden = els.storeSections.classList.contains("hidden");
-    const nodes = (selector) => (hidden ? [] : [...els.storeSections.querySelectorAll(selector)]);
-    finalityWatch.show(nodes("[data-finality-key]").map((node) => node.dataset.finalityKey));
-    const accessNodes = nodes("[data-access-key]");
-    if (!accessViewport) {
-      accessWatch.show(accessNodes.map((node) => node.dataset.accessKey));
-      return;
-    }
-    accessViewport.disconnect();
-    accessOnScreen.clear();
-    for (const node of accessNodes) {
-      accessViewport.observe(node);
-    }
+  // Open or Buy for a catalog card, as it shows now.
+  function catalogCardAction(listing) {
+    return effectiveCardAction(listing, cardOverrides.get(listing));
   }
 
-  // The access-waiting cards the viewport shows now, kept by the observer.
-  function syncAccessViewport(entries) {
-    for (const entry of entries) {
-      const key = entry.target.dataset.accessKey;
-      if (entry.isIntersecting) {
-        accessOnScreen.add(key);
-      } else {
-        accessOnScreen.delete(key);
+  // A click learned something about this item: its card shows it from now
+  // on. A catalog row the index named without a chain is the same card.
+  function setCardOverride(item, value) {
+    cardOverrides.set(item, value);
+    for (const row of state.catalog) {
+      if (!row.chainNamespace && catalogLedgerKey(row) === catalogLedgerKey(item)) {
+        cardOverrides.set(row, value);
       }
     }
-    accessWatch.show([...accessOnScreen]);
   }
 
   // Runtime answered that this Home cannot reach the item's pool
   // (`custody_elsewhere`): the listing on screen says so from now on, and so
-  // does its card, as a listing read stating `custody_route: "unresolved"`.
+  // does its card.
   function markListingCustodyUnresolved(listing) {
     listing.custodyRoute = "unresolved";
-    // `cardAccessState` reads the listing's own words; one built from an
-    // item alone says only this.
-    listing.accessState = listing.accessState || "available";
     if (currentOfferListing && marketItemKey(currentOfferListing.item) === marketItemKey(listing.item)) {
       currentOfferListing.custodyRoute = "unresolved";
     }
-    accessWatch.note(catalogLedgerKey(listing.item), listing);
+    setCardOverride(listing.item, "custody_elsewhere");
   }
 
-  // One card's access read, for the watch: the item's own listing object,
-  // which also teaches the card its readability. Not final yet hands the item
-  // to the finality watch; every other answer is read by `listingReadOutcome`.
-  async function readCatalogAccess(key) {
-    const [ledger, tokenId] = key.split("|");
-    try {
-      const result = await readMarketListing({ item: { ledger, token_id: tokenId } }, undefined, true);
-      if (result.legacy) {
-        return listingReadOutcome({ legacy: true });
-      }
-      noteMarketListingReadability(result.listing, { access: false });
-      return listingReadOutcome({ listing: result.listing });
-    } catch (error) {
-      if (error && error.code === PENDING_FINALITY_CODE && Number.isSafeInteger(error.readyAt)) {
-        finalityWatch.markPending(key, error.readyAt);
-        return { kind: "pending" };
-      }
-      return listingReadOutcome({ code: error && error.code });
-    }
-  }
-
-  // Checks that answer close together repaint the shelf once.
-  function repaintAfterFinalityCheck() {
-    if (finalityRepaintQueued) {
-      return;
-    }
-    finalityRepaintQueued = true;
-    window.setTimeout(() => {
-      finalityRepaintQueued = false;
-      renderSections();
-    }, 0);
-  }
-
-  // The "about N min" on every waiting card, redrawn in place.
-  function refreshFinalityCopy() {
-    for (const node of els.storeSections.querySelectorAll("[data-finality-ready-at]")) {
-      node.textContent = finalityCopy(Number(node.dataset.finalityReadyAt), Date.now());
-    }
-  }
-
-  // One re-read of a waiting item's listing, for the watch. A listing that
-  // loads ends the wait and teaches the card what the read learned.
-  async function checkCatalogFinality(key) {
-    const [ledger, tokenId] = key.split("|");
-    try {
-      const result = await readMarketListing({ item: { ledger, token_id: tokenId } }, undefined, true);
-      if (result.legacy) {
-        return { kind: "done" };
-      }
-      noteMarketListingReadability(result.listing);
-      return { kind: "ready" };
-    } catch (error) {
-      return finalityCheckResult(error);
-    }
-  }
-
-  // A press Runtime answered `pending_finality`: the card waits, and the
-  // person reads why in the same words the card now shows.
-  function notePendingFinality(ledger, tokenId, error) {
+  // A press Runtime answered `pending_finality`: the person reads why, and
+  // how long it usually takes. The next click asks again.
+  function notePendingFinality(error) {
     if (!error || error.code !== PENDING_FINALITY_CODE) {
       return false;
     }
-    finalityWatch.markPending(catalogLedgerKey({ ledger, tokenId }), error.readyAt);
-    renderSections();
     showToast(error.message);
     return true;
   }
@@ -3243,32 +3227,32 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // `legacy: true` tells the caller to fall back to today's
   // `import_runtime_custody` path unchanged; otherwise a parsed listing, or
   // this throws.
-  async function readMarketListing(start, actionId, cardAccess = false) {
-    const answer = await requestMarketListing(start, actionId, cardAccess);
+  async function readMarketListing(start, actionId) {
+    const answer = await requestMarketListing(start, actionId);
     if (answer && typeof answer === "object" && answer.legacy_listing === true) {
       return { legacy: true };
     }
-    const isCardAnswer = cardAccess && answer?.schema === MARKET_CARD_ACCESS_SCHEMA_V1;
-    const parsed = isCardAnswer ? parseMarketCardAccess(answer) : parseMarketListing(answer);
+    const parsed = parseMarketListing(answer);
     if (!parsed.ok) {
       throw Object.assign(new Error("That listing could not be read."), { code: "malformed" });
     }
     if (start.item && catalogLedgerKey(parsed.listing.item) !== catalogLedgerKey(start.item)) {
       throw Object.assign(new Error(marketListingErrorMessage("asset_mismatch")), { code: "asset_mismatch" });
     }
+    noteAccessSubject(parsed.listing);
     return { legacy: false, listing: parsed.listing };
   }
 
-  async function requestMarketListing(start, actionId, cardAccess = false) {
+  async function requestMarketListing(start, actionId) {
     const response = await fetch("/api/apps/marketplace/listing", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         accept: "application/json",
         "x-elastos-home-token": homeToken,
-        ...(actionId ? { "x-elastos-action-id": actionId } : {}),
+        "x-elastos-action-id": actionId || newActionId(),
       },
-      body: JSON.stringify(cardAccess ? { start, card_access: true } : { start }),
+      body: JSON.stringify({ start }),
       signal: AbortSignal.timeout(35000),
     });
     const data = await response.json().catch(() => ({}));
@@ -3306,34 +3290,35 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return "This listing could not be opened right now.";
   }
 
-  // What this page actually learned the last time it read a `ListingObject`
-  // for this item -- never a guess from the catalog index, and never a
-  // purchase gate (D8). Feeds the Explore card's Open label once a market
-  // purchase completes. `unknown` (R46) means Runtime could not learn it this
-  // time, so the row goes back to "not learned yet" rather than keeping an
-  // older answer or reading `unknown` as one.
-  //
-  // Every listing read lands here, so a card and a sheet read the same answer
-  // about access too (`access: false` only from the access watch's own read,
-  // which records its answer itself).
-  function noteMarketListingReadability(listing, { access = true } = {}) {
-    const key = catalogLedgerKey(listing.item);
-    if (listing.asset.readability === "unknown") {
-      marketAssetReadability.delete(key);
-    } else {
-      marketAssetReadability.set(key, listing.asset.readability);
+  // A listing read a click made is that click's answer for the card too:
+  // an item this person owns or listed shows Open (or says it opens on
+  // ela.city), and one whose pool this Home cannot reach says so.
+  function noteListingOnCard(listing) {
+    if (listing.accessState === "purchased" || listing.accessState === "creator") {
+      setCardOverride(listing.item, listing.asset.readability === "foreign" ? "foreign" : "already_owned");
     }
-    marketAssetItems.set(key, listing.item);
-    if (access) {
-      accessWatch.note(key, listing);
+    if (listing.custodyRoute === "unresolved") {
+      setCardOverride(listing.item, "custody_elsewhere");
     }
   }
 
+  function noteAccessSubject(listing) {
+    if (listing.accessSubject) knownAccessSubjects.set(listing.item.chainNamespace, listing.accessSubject);
+  }
+
+  // The account a purchase belongs to: the one the listing names, else the
+  // last one this chain answered with.
+  function purchaseSubject(listing) {
+    return listing.accessSubject || knownAccessSubjects.get(listing.item.chainNamespace) || "";
+  }
+
+  // One purchase per account and asset. A sheet opened from the catalog keys
+  // the same purchase as the listing read for that account.
   function offerPurchaseKey(listing) {
-    return JSON.stringify([marketItemKey(listing.item), listing.item.kid, listing.asset.uri, listing.accessSubject]);
+    return JSON.stringify([marketItemKey(listing.item), listing.item.kid, listing.asset.uri, purchaseSubject(listing)]);
   }
 
-  function openOfferSheet(listing, { properties = false, returnFocus = null } = {}) {
+  function openOfferSheet(listing, { returnFocus = null } = {}) {
     // A named purchase can outlive every live offer. Keep Continue for
     // this buyer and asset. A hold with no seller ends on a fresh read.
     const key = offerPurchaseKey(listing);
@@ -3343,16 +3328,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     // A new account or a different asset on this row stops the old poll.
     // Returning to the original listing offers an explicit status check.
+    const subject = purchaseSubject(listing);
     for (const [other, pending] of pendingOfferBuys) {
       const item = pending.body.item;
       if (!pending.paused && other !== key && item.chain_namespace === listing.item.chainNamespace
-          && (pending.subject !== listing.accessSubject || marketItemKey(item) === marketItemKey(listing.item))) {
+          && (pending.subject !== subject || marketItemKey(item) === marketItemKey(listing.item))) {
         pendingOfferBuys.set(other, { ...pending, paused: true });
       }
     }
     detailPreviousFocus = returnFocus || document.activeElement;
     currentOfferListing = listing;
-    currentOfferSheetProperties = properties;
     renderOfferSheetContent(listing, {});
     els.detailModal.classList.add("active");
     // The sheet opens on its own Close, never on a Buy: the first key a
@@ -3433,9 +3418,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const changedFor = options.termsChangedFor || "";
     const changedOffer = changedFor ? listing.offers.find((entry) => entry.seller === changedFor) : null;
     // An item this Home bought shows what it is, not who else sells it:
-    // offers are for a person who does not own it yet. Details asks for the
-    // same view on any card.
-    const properties = currentOfferSheetProperties || listing.accessState === "purchased";
+    // offers are for a person who does not own it yet.
+    const properties = listing.accessState === "purchased";
     // The properties say where the item opens, so the header does not.
     const readabilityCopy = properties ? "" : offerSheetReadabilityCopy(listing.asset.readability);
     const ownership = offerSheetOwnershipCopy(listing.accessState);
@@ -3512,6 +3496,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <div class="modal-footer-actions">
           ${elsewhere
             ? `<button class="modal-btn primary" type="button" data-action="connect-default-pool" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Connect default hosting pool</button>`
+            : ""}
+          ${listing.walletMissing
+            ? `<button class="modal-btn primary" type="button" data-action="open-wallet">Open Wallet</button>`
             : ""}
           ${checkAccess
             ? `<button class="modal-btn primary" type="button" data-action="view-offers" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check access</button>`
@@ -3703,6 +3690,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (kind === "asset_mismatch") {
       return "This listing no longer matches the item.";
     }
+    if (kind === "unbound") {
+      return marketListingErrorMessage("unbound");
+    }
     return buyRefusalCopy({ code: kind }, payTokenSymbol(payToken)) || "The purchase did not finish.";
   }
 
@@ -3713,6 +3703,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // the fresh terms rather than ever retrying with the old ones. Every
   // repaint goes through `renderOfferSheetIfShowing`, so a poll tick for one
   // item can never overwrite the sheet once it is showing something else.
+  // One Confirm is one action id: every poll of it names the same click.
+  // Runtime checks item, ownership, price and funds on chain; an answer that
+  // says something about the card (owned, pool, Wallet) is kept on it.
   async function buyOffer(listing, offer) {
     const key = offerPurchaseKey(listing);
     const pending = pendingOfferBuys.get(key);
@@ -3725,7 +3718,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     // A reopened sheet may have fresh terms. Keep the original request.
     const body = pending?.body || buyOfferRequestBody(listing, offer);
-    const purchase = { seller: offer.seller, offer, body, subject: listing.accessSubject };
+    const purchase = { seller: offer.seller, offer, body, subject: purchaseSubject(listing) };
+    const actionId = newActionId();
     let active = { ...purchase, kind: "wait", stage: "", awaitsPerson: false, connectorId: "" };
     pendingOfferBuys.set(key, active);
     renderOfferSheetIfShowing(listing.item);
@@ -3733,12 +3727,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     while (pendingOfferBuys.get(key) === active) {
       let answer;
       try {
-        answer = await postObjectProvider("buy_offer", body);
+        answer = await postObjectProvider("buy_offer", body, actionId);
       } catch (error) {
         answer = error.answer;
       }
       if (pendingOfferBuys.get(key) !== active) return;
       const outcome = parseBuyOfferAnswer(answer);
+      const override = overrideFromBuyOutcome(outcome.kind);
+      if (override) {
+        // A purchase turns the card Open at once: the index may need time to
+        // report the new access (#781 step 5).
+        setCardOverride(listing.item, override);
+      }
       // A running purchase keeps its recorded terms: a Continue row added
       // for a seller that no longer lists the item must stay on the sheet
       // while that purchase settles, or its progress would have no row.
@@ -3760,11 +3760,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       if (outcome.kind === "complete") {
         pendingOfferBuys.delete(key);
-        // What this listing said is now what the item's catalog row reads,
-        // so a pending adoption's row can offer Download copy at once.
-        noteMarketListingReadability(listing);
+        // The card turned Open above; an item that opens only on ela.city
+        // says so instead.
         if (outcome.adoption === "foreign") {
-          marketAssetReadability.set(catalogLedgerKey(listing.item), "foreign");
+          setCardOverride(listing.item, "foreign");
         }
         if (outcome.adoption === "custody_elsewhere") {
           markListingCustodyUnresolved(listing);
@@ -3809,17 +3808,23 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (outcome.kind === "wallet_default") {
         // Refused before any Wallet request: this Home has no usable Wallet
         // account for the chain (D5, STAB-24). Nothing was paid; the words
-        // say what to add, and the card offers Add a Wallet account once
-        // its own read learns the same.
+        // say what to add, the sheet offers Open Wallet, and the card offers
+        // Add a Wallet account.
         pendingOfferBuys.delete(key);
+        listing.walletMissing = true;
+        if (offerSheetShowingItem(listing.item)) {
+          currentOfferListing.walletMissing = true;
+        }
         showToast(buyRefusalCopy(answer), true);
         renderOfferSheetIfShowing(listing.item);
+        render();
         return;
       }
       if (
         outcome.kind === "own_offer"
         || outcome.kind === "already_owned"
         || outcome.kind === "asset_mismatch"
+        || outcome.kind === "unbound"
         || outcome.kind === "transaction_reverted"
         || outcome.kind === "allowance_reverted"
         || outcome.kind === "transaction_cannot_land"
@@ -3830,6 +3835,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         pendingOfferBuys.delete(key);
         showToast(offerBareOutcomeMessage(outcome.kind, offer.payToken), true);
         renderOfferSheetIfShowing(listing.item);
+        render();
         return;
       }
       if (outcome.kind === "unavailable") {
@@ -3867,47 +3873,152 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  // Explore's own way in: the chain's own key, never an account
-  // (shared-context.md D14), reaching the same sheet a pasted link opens.
+  // The catalog row a card names, by its ledger and token id.
+  function catalogRowFor(ledger, tokenId) {
+    const key = catalogLedgerKey({ ledger, tokenId });
+    return state.catalog.find((row) => catalogLedgerKey(row) === key) || null;
+  }
+
+  // This Home's own listing of the same item (chain, ledger, token), if any.
+  function localListingFor(item) {
+    const key = cardIdentityKey(item);
+    return state.mediaListings.find((listing) => listing.ledger && cardIdentityKey(listing) === key) || null;
+  }
+
+  // A copy of the item this Home can open: its own creation, an adopted
+  // purchase on its shelf, or a copy a download on this page built.
+  // `{mintId, contentKind}`, or null.
+  function localCopyFor(item) {
+    const listing = localListingFor(item);
+    if (listing && (listing.accessState === "creator" || listing.accessState === "purchased")) {
+      return { mintId: listing.mintId, contentKind: listing.contentKind };
+    }
+    return downloadedMints.get(cardIdentityKey(item)) || null;
+  }
+
+  // A download built this Home's copy: Open uses it from now on, and the
+  // card stops offering Download. A row named without a chain is the same.
+  function rememberLocalCopy(item, copy) {
+    downloadedMints.set(cardIdentityKey(item), copy);
+    for (const row of state.catalog) {
+      if (!row.chainNamespace && catalogLedgerKey(row) === catalogLedgerKey(item)) {
+        downloadedMints.set(cardIdentityKey(row), copy);
+      }
+    }
+  }
+
+  // Explore's Buy (#781 step 3). Every check runs here, after the click, in
+  // this order: this Home's own records; the catalog's own offers; one
+  // listing read only when the row names no offer, asset or claim. Confirm
+  // then asks Runtime, which checks item, ownership, price and funds on
+  // chain (`buyOffer`). The chain's own key, never an account (D14).
   async function buyCatalogItem(ledger, tokenId) {
-    const key = `${ledger}|${tokenId}`;
+    const key = catalogLedgerKey({ ledger, tokenId });
     if (catalogListingLoading.has(key)) {
       return;
     }
+    const row = catalogRowFor(ledger, tokenId);
+    if (row) {
+      const local = localListingFor(row);
+      if (local && local.accessState === "creator") {
+        showToast("This is your item.", false);
+        openMedia(local.mintId);
+        return;
+      }
+      if (localCopyFor(row) || cardOverrides.get(row) === "already_owned") {
+        await openCatalogItem(ledger, tokenId);
+        return;
+      }
+      const fromCatalog = offerListingFromCatalogRow(row, listingMetadata.get(itemKey(row)) || {});
+      if (fromCatalog) {
+        openOfferSheet(fromCatalog);
+        return;
+      }
+    }
+    const actionId = newActionId();
     catalogListingLoading.add(key);
     markCatalogListingBusy(ledger, tokenId, true);
     try {
-      const result = await readMarketListing({ item: { ledger, token_id: tokenId } });
-      if (!result.legacy) {
-        noteMarketListingReadability(result.listing);
+      const result = await readMarketListing({ item: { ledger, token_id: tokenId } }, actionId);
+      if (result.legacy) {
+        showToast("That item could not be loaded.", true);
+        return;
       }
+      noteListingOnCard(result.listing);
       // The person moved on while the listing was read -- another sheet or
       // detail is open now. This late answer must not replace it.
       if (els.detailModal.classList.contains("active")) {
         return;
       }
-      if (result.legacy) {
-        showToast("That item could not be loaded.", true);
+      // An item this person owns or listed opens its sheet, which says so.
+      if (!offerSheetOwnershipCopy(result.listing.accessState) && !result.listing.offers.length) {
+        showToast(NOT_FOR_SALE_COPY, false);
         return;
       }
       openOfferSheet(result.listing);
     } catch (error) {
-      if (!notePendingFinality(ledger, tokenId, error)) {
+      if (!notePendingFinality(error)) {
         showToast(publicError(error.message, "That item could not be loaded."), true);
       }
     } finally {
       catalogListingLoading.delete(key);
       markCatalogListingBusy(ledger, tokenId, false);
+      render();
     }
   }
 
-  // View is the same sheet, for an item whose access the chain could not
-  // settle: it shows the listing the card was read from, without reading it
-  // again.
-  function viewCatalogItem(ledger, tokenId) {
-    const listing = accessWatch.listing(catalogLedgerKey({ ledger, tokenId }));
-    if (listing) {
-      openOfferSheet(listing);
+  // Explore's Open (#781 step 4): this Home's own copy first; otherwise
+  // Runtime builds one (`download_owned_copy`), which checks access on chain
+  // and never pays, and the copy opens in its viewer.
+  async function openCatalogItem(ledger, tokenId, actionId = newActionId()) {
+    const row = catalogRowFor(ledger, tokenId);
+    const copy = localCopyFor(row || { ledger, tokenId });
+    if (copy) {
+      openMintInViewer(copy.mintId, copy.contentKind);
+      return;
+    }
+    const item = await catalogItemClaimFor(row, ledger, tokenId, actionId);
+    if (item) {
+      await downloadMarketCopy(item, { open: true, actionId });
+    }
+  }
+
+  // The claim a request names: the catalog's own, else one listing read for
+  // this item (the market chain was unknown when the catalog was read).
+  async function catalogItemClaimFor(row, ledger, tokenId, actionId) {
+    if (row && row.item) {
+      return row.item;
+    }
+    const key = catalogLedgerKey({ ledger, tokenId });
+    if (catalogListingLoading.has(key)) {
+      return null;
+    }
+    catalogListingLoading.add(key);
+    try {
+      const result = await readMarketListing({ item: { ledger, token_id: tokenId } }, actionId);
+      if (result.legacy) {
+        showToast("That item could not be loaded.", true);
+        return null;
+      }
+      noteListingOnCard(result.listing);
+      return result.listing.item;
+    } catch (error) {
+      if (!notePendingFinality(error)) {
+        showToast(publicError(error.message, "That item could not be loaded."), true);
+      }
+      return null;
+    } finally {
+      catalogListingLoading.delete(key);
+    }
+  }
+
+  // Download in a card's "More actions" (#781 step 8): the same request as
+  // Open, saved to this Home without opening it.
+  async function downloadCatalogItem(ledger, tokenId) {
+    const actionId = newActionId();
+    const item = await catalogItemClaimFor(catalogRowFor(ledger, tokenId), ledger, tokenId, actionId);
+    if (item) {
+      await downloadMarketCopy(item, { open: false, actionId });
     }
   }
 
@@ -3929,85 +4040,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  // Details on a bought Explore card: the item's own `ListingObject`, read by
-  // the chain's own key, shown as properties in the item sheet. What the read
-  // learns about readability also updates the card behind the sheet.
-  async function showCatalogDetails(ledger, tokenId) {
-    const key = `${ledger}|${tokenId}`;
-    if (catalogListingLoading.has(key)) {
-      return;
-    }
-    catalogListingLoading.add(key);
-    try {
-      const result = await readMarketListing({ item: { ledger, token_id: tokenId } });
-      if (result.legacy) {
-        showToast("That item could not be loaded.", true);
-        return;
-      }
-      noteMarketListingReadability(result.listing);
-      // The card now shows what the read learned. The repaint replaces the
-      // pressed control, so Close returns focus to its successor.
-      renderSections();
-      // The person moved on while the listing was read -- another sheet or
-      // detail is open now. This late answer must not replace it.
-      if (els.detailModal.classList.contains("active")) {
-        return;
-      }
-      const successor = [...document.querySelectorAll('[data-action="item-details"]')]
-        .find((node) => node.dataset.ledger === ledger && node.dataset.token === tokenId);
-      openOfferSheet(result.listing, { properties: true, returnFocus: successor || null });
-    } catch (error) {
-      if (!notePendingFinality(ledger, tokenId, error)) {
-        showToast(publicError(error.message, "That item could not be loaded."), true);
-      }
-    } finally {
-      catalogListingLoading.delete(key);
-    }
-  }
-
-  // Task 10 fix round 1, minor: a `purchased`/`creator` catalog row whose
-  // readability this page has not yet learned neither guesses "Open" nor
-  // stays silent -- it reads the item's own `ListingObject` first, then
-  // shows the label that answer actually earns.
-  async function openCatalogPurchase(ledger, tokenId) {
-    const key = `${ledger}|${tokenId}`;
-    if (catalogListingLoading.has(key)) {
-      return;
-    }
-    catalogListingLoading.add(key);
-    try {
-      const result = await readMarketListing({ item: { ledger, token_id: tokenId } });
-      if (result.legacy) {
-        return;
-      }
-      noteMarketListingReadability(result.listing);
-      if (result.listing.asset.readability !== "foreign") {
-        // Verified, unverified or unknown: this Home's own open path takes it from
-        // here once adoption has written the mint (D10) -- reloading is
-        // what lets that merge happen; nothing here invents a way to open it.
-        await Promise.all([loadMediaData(), loadCatalogItems()]);
-      }
-      if (els.detailModal.classList.contains("active") && offerSheetShowingItem(result.listing.item)) {
-        openOfferSheet(result.listing, { properties: currentOfferSheetProperties });
-      }
-      render();
-    } catch (error) {
-      if (!notePendingFinality(ledger, tokenId, error)) {
-        showToast(publicError(error.message, "That item could not be loaded."), true);
-      }
-    } finally {
-      catalogListingLoading.delete(key);
-    }
-  }
-
   function closeDetail() {
     detailModels?.destroy();
     detailModels = null;
     els.detailModal.classList.remove("active");
     currentOfferListing = null;
-    currentOfferSheetProperties = false;
+    currentSubscribeShop = null;
     const restore = detailPreviousFocus?.dataset?.action === "card-menu"
-      ? cardMenuTrigger(detailPreviousFocus.dataset.mint) : detailPreviousFocus;
+      ? cardMenuTrigger(detailPreviousFocus.dataset.mint, detailPreviousFocus.dataset.catalogKey) : detailPreviousFocus;
     detailPreviousFocus = null;
     if (restore && typeof restore.focus === "function" && document.contains(restore)) {
       restore.focus();
@@ -4158,11 +4198,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     // The viewer follows the item, not the surface it was opened from. Every
     // item used to go to the player, so a picture arrived at a video frame.
-    // A held Granted or bought copy is on no shelf (Runtime lists only what
-    // this Home can share): its catalog row, which the join names with its
-    // mint and kind, is the page's record of it.
-    const listing = state.mediaListings.find((entry) => entry.mintId === mintId)
-      || state.catalog.find((entry) => entry.mintId === mintId);
+    // A copy a download built is on no shelf: `openMintInViewer` opens it
+    // by the kind its download named.
+    const listing = state.mediaListings.find((entry) => entry.mintId === mintId);
     if (!listing) {
       return;
     }
@@ -4197,14 +4235,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     importInFlight = true;
     els.importSubmit.disabled = true;
     els.importSubmit.setAttribute("aria-busy", "true");
-    // Card checks and Add share the chain provider. Let current checks finish
-    // while the foreground lookup and legacy import take their turns.
-    marketReadSlots.pause();
     try {
-      // Diagnostic correlation only; Home-token and Runtime checks own authority.
-      const actionId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `listing-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+      const actionId = newActionId();
       const result = await readMarketListing(start, actionId);
       if (result.legacy) {
         const link = start.token_uri;
@@ -4219,7 +4251,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return;
       }
       els.importInput.value = "";
-      noteMarketListingReadability(result.listing);
+      noteListingOnCard(result.listing);
       openOfferSheet(result.listing);
     } catch (error) {
       showToast(publicError(error.message, "That listing could not be added."), true);
@@ -4227,7 +4259,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       importInFlight = false;
       els.importSubmit.disabled = false;
       els.importSubmit.removeAttribute("aria-busy");
-      marketReadSlots.resume();
       render();
     }
   }
@@ -4329,7 +4360,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // (the grant, the content, the copy): while it does, every control for the
   // item -- the sheet's, reopened or not, and the card's -- says so.
   // `open` is a card's Open: the copy, once built, opens in its viewer.
-  async function downloadMarketCopy(item, { open = false } = {}) {
+  // A refusal the card can show (no access, pool, no holder, ela.city) is
+  // kept on the card, so its next control is the way forward.
+  async function downloadMarketCopy(item, { open = false, actionId = newActionId() } = {}) {
     const key = catalogLedgerKey(item);
     if (pendingMarketDownloads.has(key)) {
       return;
@@ -4338,9 +4371,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     render();
     renderOfferSheetIfShowing(item);
     try {
-      const answer = await postObjectProvider("download_owned_copy", { item: marketItemClaim(item) });
-      if (open && answer && RUNTIME_CUSTODY_MINT_ID.test(String(answer.mint_id || ""))) {
-        openMintInViewer(answer.mint_id, answer.content_kind);
+      const answer = await postObjectProvider("download_owned_copy", { item: marketItemClaim(item) }, actionId);
+      const mintId = String(answer?.mint_id || "");
+      if (RUNTIME_CUSTODY_MINT_ID.test(mintId)) {
+        rememberLocalCopy(item, { mintId, contentKind: answer.content_kind });
+      }
+      if (open && RUNTIME_CUSTODY_MINT_ID.test(mintId)) {
+        openMintInViewer(mintId, answer.content_kind);
       } else {
         showToast(DOWNLOAD_SAVED_COPY, false);
       }
@@ -4349,10 +4386,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       await Promise.all([loadMediaData(), state.catalogLoaded ? loadCatalogItems() : Promise.resolve()]);
     } catch (error) {
-      // This Home cannot reach the item's pool: the card stops offering what
-      // can only be refused, as it would after a listing read said so.
-      if (error && error.answer && error.answer.code === "custody_elsewhere") {
+      const code = error?.answer?.code;
+      const override = overrideFromOpenRefusal(code);
+      if (code === "custody_elsewhere") {
         markListingCustodyUnresolved({ item });
+      } else if (override) {
+        setCardOverride(item, override);
       }
       showToast(downloadRefusalCopy(error), true);
     } finally {
@@ -4447,6 +4486,183 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     dialog.showModal();
   }
 
+  // The Subscribe sheet: the channel's plans, each paid through Runtime.
+  // Like the offer sheet, it opens on its own Close, never on a payment.
+  function openSubscribeSheet(address) {
+    const shop = state.shops.find((entry) => entry.address === address);
+    if (!shop || shop.state !== "none") {
+      return;
+    }
+    detailPreviousFocus = document.activeElement;
+    currentSubscribeShop = shop;
+    renderSubscribeSheet(shop);
+    els.detailModal.classList.add("active");
+    els.detailContent.querySelector("[data-action='close-detail']")?.focus();
+  }
+
+  function subscribeView(key) {
+    return {
+      pending: pendingSubscriptions.get(key) || null,
+      recorded: recordedSubscriptions.get(key) || null,
+      note: subscribeNotes.get(key) || "",
+      walletMissing: subscribeWalletMissing.has(key),
+    };
+  }
+
+  function renderSubscribeSheet(shop) {
+    els.detailContent.innerHTML = subscribeSheetMarkup(shop, subscribeView(shop.address), {
+      formatPrice: formatMoney,
+      stateLabel: subscribeStateLabel,
+      closeIcon: icons.close,
+    });
+    bindAppActions(els.detailContent);
+  }
+
+  // The channel as the page shows it now: a Refresh replaces every channel
+  // object, and an answer must land on the card the person sees.
+  function liveShop(shop) {
+    return state.shops.find((entry) => entry.address === shop.address) || shop;
+  }
+
+  function renderSubscribeSheetIfShowing(address) {
+    if (currentSubscribeShop?.address === address && els.detailModal.classList.contains("active")) {
+      currentSubscribeShop = liveShop(currentSubscribeShop);
+      renderSubscribeSheet(currentSubscribeShop);
+    }
+  }
+
+  function subscribeStateLabel(busy) {
+    return busy.stage === "access_evidence" ? "Almost subscribed..." : buyStateLabel(busy);
+  }
+
+  // A subscription is final once the chain reports it; the card says so at
+  // once, as the index may take time to report it.
+  function markShopState(shop, shopState) {
+    liveShop(shop).state = shopState;
+    subscribeNotes.delete(shop.address);
+    subscribeWalletMissing.delete(shop.address);
+    if (currentSubscribeShop?.address === shop.address) {
+      closeDetail();
+    }
+    render();
+  }
+
+  // Mirrors `buyOffer`: one click is one action id for every poll of it,
+  // the same poll budget, and Check status resumes the same request. A
+  // running or recorded subscription of the channel holds every other plan.
+  async function subscribeToPlan(shop, plan) {
+    const key = shop.address;
+    const pending = pendingSubscriptions.get(key);
+    if (pending && (!pending.paused || pending.planId !== plan.planId)) return;
+    const recorded = recordedSubscriptions.get(key);
+    if (!pending && recorded && recorded.planId !== plan.planId) return;
+    // Continue sends exactly the recorded terms, which is what resumes it.
+    const body = pending?.body || subscribePlanRequestBody(key, recorded || plan);
+    const actionId = newActionId();
+    let active = { planId: plan.planId, body, kind: "wait", stage: "", awaitsPerson: false, connectorId: "" };
+    subscribeNotes.delete(key);
+    pendingSubscriptions.set(key, active);
+    renderSubscribeSheetIfShowing(key);
+    const deadline = Date.now() + BUY_POLL_BUDGET_MS;
+    while (pendingSubscriptions.get(key) === active) {
+      let answer;
+      try {
+        answer = await postObjectProvider("subscribe_plan", body, actionId);
+      } catch (error) {
+        answer = error.answer;
+      }
+      if (pendingSubscriptions.get(key) !== active) return;
+      const outcome = parseSubscribePlanAnswer(answer);
+      if (outcome.kind === "wait") {
+        active = { ...active, ...outcome };
+        const paused = active.stage === "external_wallet_result" || Date.now() > deadline;
+        pendingSubscriptions.set(key, paused ? { ...active, paused: true } : active);
+        renderSubscribeSheetIfShowing(key);
+        if (paused) return;
+        await new Promise((resolve) => { window.setTimeout(resolve, BUY_POLL_MS); });
+        continue;
+      }
+      pendingSubscriptions.delete(key);
+      if (outcome.kind !== "attempt_in_progress") {
+        recordedSubscriptions.delete(key);
+      }
+      subscribeOutcome(shop, plan, outcome, answer);
+      return;
+    }
+  }
+
+  function subscribeOutcome(closureShop, plan, outcome, answer) {
+    const shop = liveShop(closureShop);
+    const key = shop.address;
+    if (outcome.kind === "complete" || outcome.kind === "already_subscribed") {
+      showToast(outcome.kind === "complete"
+        ? `Subscribed to ${shop.name || "the channel"}.`
+        : "You are already subscribed to this channel.", false);
+      markShopState(shop, "subscribed");
+      return;
+    }
+    if (outcome.kind === "own_channel") {
+      showToast("This is your own channel.", false);
+      markShopState(shop, "owned");
+      return;
+    }
+    if (outcome.kind === "terms_changed") {
+      const index = shop.plans.findIndex((entry) => entry.planId === plan.planId);
+      const changed = index === -1 ? null : planWithCurrentTerms(shop.plans[index], outcome.current);
+      if (index !== -1) {
+        shop.plans = changed
+          ? shop.plans.map((entry, at) => (at === index ? changed : entry))
+          : shop.plans.filter((_, at) => at !== index);
+      }
+      subscribeNotes.set(key, changed
+        ? "The channel changed this plan. Review and subscribe."
+        : "This plan is no longer offered.");
+      showToast(subscribeNotes.get(key), false);
+      renderSubscribeSheetIfShowing(key);
+      render();
+      return;
+    }
+    if (outcome.kind === "attempt_in_progress") {
+      recordedSubscriptions.set(key, outcome.current);
+      subscribeNotes.set(key, "A subscription to this channel is already under way. Continue it to finish.");
+      showToast(subscribeNotes.get(key), false);
+      renderSubscribeSheetIfShowing(key);
+      return;
+    }
+    if (outcome.kind === "wallet_default") {
+      subscribeWalletMissing.add(key);
+      subscribeNotes.set(key, buyRefusalCopy(answer));
+      showToast(buyRefusalCopy(answer), true);
+      renderSubscribeSheetIfShowing(key);
+      return;
+    }
+    subscribeWalletMissing.delete(key);
+    const message = outcome.kind === "channel_unavailable"
+      ? "This channel does not take subscriptions right now."
+      : outcome.kind === "unavailable"
+        ? MARKET_UNREACHABLE_COPY
+        : outcome.stage === "declined"
+          ? "You declined this in your wallet."
+          : buyRefusalCopy(outcome.kind === "failed" ? answer : { code: outcome.kind }, payTokenSymbol(plan.payToken))
+            || "The subscription did not finish.";
+    showToast(message, true);
+    renderSubscribeSheetIfShowing(key);
+  }
+
+  // The channel's own page on ela.city, through Home's link sheet, which
+  // shows the address before anything opens.
+  function openChannelOnElaCity(address) {
+    const url = elaCityChannelUrl(address);
+    if (!url) {
+      return;
+    }
+    if (window.top === window || !homeParentOrigin) {
+      showToast("Open Marketplace from Home to open web links.", true);
+      return;
+    }
+    window.top.postMessage({ type: "home:open-external", url, homeToken }, homeParentOrigin);
+  }
+
   function openWalletForApproval() {
     if (window.top === window || !homeParentOrigin) {
       showToast("Open Apps from Home to reach your wallet.", true);
@@ -4514,6 +4730,20 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     });
   }
 
+  function clearCustodyOverride(ledger, tokenId) {
+    const key = catalogLedgerKey({ ledger, tokenId });
+    for (const row of state.catalog) {
+      if (catalogLedgerKey(row) === key && cardOverrides.get(row) === "custody_elsewhere") {
+        cardOverrides.clear(row);
+      }
+    }
+    if (currentOfferListing && catalogLedgerKey(currentOfferListing.item) === key) {
+      cardOverrides.clear(currentOfferListing.item);
+      delete currentOfferListing.custodyRoute;
+      renderOfferSheetIfShowing(currentOfferListing.item);
+    }
+  }
+
   async function connectDefaultHostingPool(ledger, tokenId) {
     if (defaultPoolConnectPending) return;
     defaultPoolConnectPending = true;
@@ -4533,9 +4763,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (!response.ok || body.configured !== true) {
         throw new Error(body.detail || body.error || "The default hosting pool could not be connected.");
       }
-      const key = catalogLedgerKey({ ledger, tokenId });
-      accessWatch.forget(key);
-      await openCatalogPurchase(ledger, tokenId);
+      // The card and the sheet stop saying the pool is not connected; the
+      // next click checks the item again.
+      clearCustodyOverride(ledger, tokenId);
+      render();
       showToast(body.connected === true ? "Default hosting pool connected." : "This Home already uses the default hosting pool.", false);
     } catch (error) {
       showToast(String(error?.message || "The default hosting pool could not be connected."), true);
@@ -4627,16 +4858,32 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
         if (action === "explore-filter") {
           state.exploreFilter = String(target.dataset.filter || "all");
-          state.exploreGroup = "";
+          // On the market's shelf a kind is asked of the market, and shown
+          // whole, with its next page a button away.
+          state.exploreGroup = catalogShelf() && state.exploreFilter !== "all" ? state.exploreFilter : "";
+          if (catalogShelf()) {
+            loadCatalogItems().then(render);
+          }
           renderSections();
         }
         if (action === "explore-more") {
           state.exploreGroup = String(target.dataset.group || "");
+          if (catalogShelf()) {
+            state.exploreFilter = state.exploreGroup || "all";
+            loadCatalogItems().then(render);
+          }
           renderSections();
         }
         if (action === "explore-all") {
           state.exploreGroup = "";
+          if (catalogShelf()) {
+            state.exploreFilter = "all";
+            loadCatalogItems().then(render);
+          }
           renderSections();
+        }
+        if (action === "explore-load-more") {
+          loadMoreCatalog();
         }
         if (action === "retry-shops") {
           loadShopsData().then(render).catch((error) => {
@@ -4678,10 +4925,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "connect-default-pool") {
           void connectDefaultHostingPool(target.dataset.ledger, target.dataset.token);
         }
-        if (action === "retry-access") {
-          // One card's failed read, asked again now (D5, STAB-26).
-          accessWatch.forget(target.dataset.accessKey);
-        }
         if (action === "share-listing") {
           showShareListing(target.dataset.mint);
         }
@@ -4695,36 +4938,39 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           downloadOwnedCopy(target.dataset.mint);
         }
         if (action === "download-market-copy") {
-          // The sheet names the item it is showing; a catalog row names the
-          // item this page read a listing for under its ledger and token id.
-          const item = els.detailContent.contains(target) && currentOfferListing
-            ? currentOfferListing.item
-            : marketAssetItems.get(catalogLedgerKey({ ledger: target.dataset.ledger, tokenId: target.dataset.token }));
-          if (item) {
-            downloadMarketCopy(item);
+          // The sheet names the item it is showing.
+          if (els.detailContent.contains(target) && currentOfferListing) {
+            downloadMarketCopy(currentOfferListing.item);
           }
+        }
+        if (action === "download-catalog-copy") {
+          leaveCardMenu(target);
+          downloadCatalogItem(target.dataset.ledger, target.dataset.token);
         }
         if (action === "open-media") {
           openMedia(target.dataset.mint);
         }
         if (action === "buy-listing" || action === "view-offers") {
+          leaveCardMenu(target);
           if (els.detailContent.contains(target)) closeDetail();
           buyCatalogItem(target.dataset.ledger, target.dataset.token);
         }
-        if (action === "view-listing") {
-          viewCatalogItem(target.dataset.ledger, target.dataset.token);
+        if (action === "open-catalog-item") {
+          leaveCardMenu(target);
+          openCatalogItem(target.dataset.ledger, target.dataset.token);
         }
-        if (action === "open-listing") {
-          openCatalogPurchase(target.dataset.ledger, target.dataset.token);
+        if (action === "subscribe-channel") {
+          openSubscribeSheet(target.dataset.shop);
         }
-        if (action === "open-market-item") {
-          const item = marketAssetItems.get(catalogLedgerKey({ ledger: target.dataset.ledger, tokenId: target.dataset.token }));
-          if (item) {
-            downloadMarketCopy(item, { open: true });
+        if (action === "subscribe-plan" && currentSubscribeShop) {
+          const plan = sheetPlans(currentSubscribeShop, subscribeView(currentSubscribeShop.address))
+            .find((entry) => String(entry.planId) === target.dataset.plan);
+          if (plan) {
+            subscribeToPlan(currentSubscribeShop, plan);
           }
         }
-        if (action === "item-details") {
-          showCatalogDetails(target.dataset.ledger, target.dataset.token);
+        if (action === "open-channel-web") {
+          openChannelOnElaCity(target.dataset.shop);
         }
         if (action === "buy-offer" && currentOfferListing) {
           const seller = target.dataset.seller;
@@ -4761,15 +5007,30 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A menu stays open only while it is being used. Anywhere else, Escape and
   // the next click close it -- including a click on the control that opened
   // it, which is what makes it a toggle.
-  function cardMenuTrigger(mintId) {
+  // A card's menu button, named by its mint or, on a catalog card, by its
+  // `catalogLedgerKey`, so focus can return to it after a repaint.
+  function cardMenuTrigger(mintId, catalogKey = "") {
     return Array.from(els.storeSections.querySelectorAll('[data-action="card-menu"]'))
-      .find(button => button.dataset.mint === mintId);
+      .find(button => (mintId && button.dataset.mint === mintId)
+        || (catalogKey && button.dataset.catalogKey === catalogKey));
   }
 
   function openCardMenu(trigger) {
     const menu = trigger.parentElement.querySelector(".menu-list");
     menu.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
+  }
+
+  // An entry chosen in a card's menu closes it and returns focus to its
+  // button, so a sheet the entry opens hands focus back there on Close.
+  // A card's own main control is outside any menu and is left alone.
+  function leaveCardMenu(target) {
+    const trigger = target.closest?.(".menu")?.querySelector('[data-action="card-menu"]');
+    if (!trigger) {
+      return;
+    }
+    closeCardMenus();
+    trigger.focus({ preventScroll: true });
   }
 
   function closeCardMenus() {
@@ -4856,6 +5117,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         clearTimeout(timer);
       }
     }
+  }
+
+  // Diagnostic correlation only: one id per click, sent on every request the
+  // click makes, so its log lines can be read together. Home-token and
+  // Runtime checks own authority.
+  function newActionId() {
+    return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `action-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   }
 
   async function postObjectProvider(operation, payload, actionId) {

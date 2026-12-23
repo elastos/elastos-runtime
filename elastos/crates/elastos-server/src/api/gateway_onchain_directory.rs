@@ -54,6 +54,34 @@ pub(in crate::api::gateway) struct OnchainDirectory {
     pub user_agent: &'static str,
 }
 
+/// The header the index reads a wallet address from.
+const DIRECTORY_SIGNER_HEADER: &str = "x-eth-signer";
+
+/// A wallet address this Home names to an approved index, so the index can
+/// say what that address may access. Only a well-formed EVM address can be
+/// one, and it is never printed: logs and debug output show it redacted.
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::api::gateway) struct DirectorySigner(String);
+
+impl DirectorySigner {
+    pub(in crate::api::gateway) fn parse(address: &str) -> Option<Self> {
+        let address = address.trim().to_ascii_lowercase();
+        let digits = address.strip_prefix("0x")?;
+        (digits.len() == 40 && digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then_some(Self(address))
+    }
+
+    pub(in crate::api::gateway) fn address(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for DirectorySigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectorySigner(<redacted>)")
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::api::gateway) struct LegacyOnchainDirectoryPolicy {
     pub schema: &'static str,
@@ -165,10 +193,29 @@ impl OnchainDirectory {
         variables: serde_json::Value,
         timeouts: OnchainDirectoryTimeouts,
     ) -> anyhow::Result<serde_json::Value> {
+        self.post_graphql_signed_at(endpoint, query, variables, timeouts, None)
+            .await
+    }
+
+    /// `post_graphql_at`, naming the person's wallet address to the index as
+    /// `x-eth-signer` when `signer` is given, so the index can answer what
+    /// that address may access. The address goes to `endpoint` and nowhere
+    /// else: a signed request follows no redirect.
+    pub(in crate::api::gateway) async fn post_graphql_signed_at(
+        &self,
+        endpoint: &str,
+        query: &str,
+        variables: serde_json::Value,
+        timeouts: OnchainDirectoryTimeouts,
+        signer: Option<&DirectorySigner>,
+    ) -> anyhow::Result<serde_json::Value> {
         let body = serde_json::json!({ "query": query, "variables": variables });
         let mut attempt = 1;
         loop {
-            match self.post_graphql_once(endpoint, &body, timeouts).await {
+            match self
+                .post_graphql_once(endpoint, &body, timeouts, signer)
+                .await
+            {
                 Ok(payload) => return Ok(payload),
                 // A request that never connected or ran out of time is asked
                 // once more, on a fresh client: the first catalog read after
@@ -206,16 +253,24 @@ impl OnchainDirectory {
         endpoint: &str,
         body: &serde_json::Value,
         timeouts: OnchainDirectoryTimeouts,
+        signer: Option<&DirectorySigner>,
     ) -> Result<serde_json::Value, OnchainDirectoryFailure> {
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(timeouts.connect)
             .timeout(timeouts.total)
-            .user_agent(self.user_agent)
+            .user_agent(self.user_agent);
+        if signer.is_some() {
+            // A redirect would carry the address to a host nobody approved.
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        let client = builder
             .build()
             .map_err(|error| OnchainDirectoryFailure::Other(error.into()))?;
-        let response = client
-            .post(endpoint)
-            .json(body)
+        let mut request = client.post(endpoint).json(body);
+        if let Some(signer) = signer {
+            request = request.header(DIRECTORY_SIGNER_HEADER, signer.address());
+        }
+        let response = request
             .send()
             .await
             .map_err(OnchainDirectoryFailure::from_request)?;

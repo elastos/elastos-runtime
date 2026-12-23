@@ -1300,7 +1300,9 @@ mod home_system;
 mod inspect;
 mod library;
 mod listing_object;
+mod market_catalog_first;
 mod market_directory;
+mod market_shops_first;
 mod marketplace;
 mod model;
 #[cfg(target_os = "macos")]
@@ -1313,6 +1315,7 @@ mod remote_engine;
 mod remote_model;
 mod room;
 mod site_publication;
+mod subscribe_plan;
 // AUDIT-REPRO J2 (red tests, no fix).
 mod audit_j2_catalog;
 mod stab_s2_member_share_link_import;

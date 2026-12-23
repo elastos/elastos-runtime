@@ -5,16 +5,6 @@ pub(super) const PROTECTED_CONTENT_LISTINGS_SELECTOR: &str = "0x6bd3a64b";
 pub(super) const PROTECTED_CONTENT_PAYMENT_PROCESSOR_SELECTOR: &str = "0xf1c6bdf8";
 pub(super) const PROTECTED_CONTENT_BUY_ACCESS_NATIVE_SELECTOR: &str = "0xf7580ad9";
 pub(super) const PROTECTED_CONTENT_BUY_ACCESS_ERC20_SELECTOR: &str = "0x0ede2294";
-/// `ISubscribable.hasActiveSubscription(address)` on the channel itself, which
-/// is what grants access to a Free item: one minted with opType 0 creates no
-/// operative and no listing, so a subscription is the only way anyone but its
-/// creator reaches it.
-pub(super) const CHANNEL_HAS_ACTIVE_SUBSCRIPTION_SELECTOR: &str = "0xbebe4a57";
-/// `IAccessControl.hasRole(bytes32,address)`. A channel's administrator holds
-/// `DEFAULT_ADMIN_ROLE`, which is the zero word -- `ChannelRegistry` decides
-/// the same way, so this Home and the chain agree on who runs a channel.
-pub(super) const CHANNEL_HAS_ROLE_SELECTOR: &str = "0x91d14854";
-pub(super) const CHANNEL_DEFAULT_ADMIN_ROLE_WORD: [u8; 32] = [0u8; 32];
 pub(super) const ACCESS_TOKEN_ID_HEX: &str = "0x1";
 pub(super) const PROTECTED_CONTENT_PURCHASE_QUANTITY_HEX: &str = "0x1";
 pub(super) const AUTHORITY_GATEWAY_CSTORE_SELECTOR: &str = "0xd36f509d";
@@ -27,6 +17,15 @@ pub(super) const AUTHORITY_GATEWAY_SELLERS_OF_SELECTOR: &str = "0x997eab2d";
 /// whose KID is unknown.
 pub(super) const AUTHORITY_GATEWAY_HAS_ACCESS_SELECTOR: &str = "0xcf56b4eb";
 pub(super) const EVM_ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
+pub(super) const SYSTEM_TRACKER_ACKNOWLEDGED_SELECTOR: &str = "0xa1e8ac0b";
+pub(super) const SYSTEM_TRACKER_IS_BOUND_PROCESSOR_SELECTOR: &str = "0x9a55a923";
+pub(super) const ERC165_SUPPORTS_INTERFACE_SELECTOR: &str = "0x01ffc9a7";
+/// `type(ISubscribable).interfaceId`: subscribePlan ^ unsubscribePlan ^ hasActiveSubscription.
+pub(super) const ISUBSCRIBABLE_INTERFACE_ID: &str = "0xa21a40d8";
+pub(super) const CHANNEL_PLANS_SELECTOR: &str = "0x60a31a88";
+pub(super) const ACCESS_CONTROL_HAS_ROLE_SELECTOR: &str = "0x91d14854";
+pub(super) const CHANNEL_HAS_ACTIVE_SUBSCRIPTION_SELECTOR: &str = "0xbebe4a57";
+pub(super) const CHANNEL_SUBSCRIBE_PLAN_SELECTOR: &str = "0xba19760a";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProtectedContentAssetCreatedLog {
@@ -338,27 +337,6 @@ pub(super) fn encode_operatives_payment_processor_call() -> Result<String, Strin
         Some(4),
         "paymentProcessor selector",
     )?;
-    Ok(format!("0x{}", encode_hex(&bytes)))
-}
-
-/// Does this account hold an active subscription to this channel?
-pub(super) fn encode_channel_has_active_subscription_call(account: &str) -> Result<String, String> {
-    let mut bytes = decode_hex(
-        CHANNEL_HAS_ACTIVE_SUBSCRIPTION_SELECTOR,
-        Some(4),
-        "hasActiveSubscription selector",
-    )?;
-    bytes.extend_from_slice(&abi_word_address(account)?);
-    Ok(format!("0x{}", encode_hex(&bytes)))
-}
-
-/// Does this account administer this channel? Asked of the chain rather than
-/// taken from a directory: an index saying who created a channel is a label,
-/// and a label must not decide what a person is offered.
-pub(super) fn encode_channel_has_admin_role_call(account: &str) -> Result<String, String> {
-    let mut bytes = decode_hex(CHANNEL_HAS_ROLE_SELECTOR, Some(4), "hasRole selector")?;
-    bytes.extend_from_slice(&CHANNEL_DEFAULT_ADMIN_ROLE_WORD);
-    bytes.extend_from_slice(&abi_word_address(account)?);
     Ok(format!("0x{}", encode_hex(&bytes)))
 }
 
@@ -738,4 +716,73 @@ fn decode_abi_string(data: &[u8], offset: usize, label: &str) -> Result<String, 
     std::str::from_utf8(&data[len_end..value_end])
         .map(|value| value.to_string())
         .map_err(|_| format!("{label} must be UTF-8"))
+}
+
+/// Call data: a 4-byte selector followed by static 32-byte words.
+pub(super) fn encode_static_call(selector: &str, words: &[Vec<u8>]) -> Result<String, String> {
+    let mut bytes = decode_hex(selector, Some(4), "EVM function selector")?;
+    for word in words {
+        bytes.extend_from_slice(word);
+    }
+    Ok(format!("0x{}", encode_hex(&bytes)))
+}
+
+/// `subscribePlan(uint8 planId, bytes args)` with empty `args`.
+pub(super) fn encode_subscribe_plan_call(plan_id: u8) -> Result<String, String> {
+    encode_static_call(
+        CHANNEL_SUBSCRIBE_PLAN_SELECTOR,
+        &[
+            abi_word_usize(plan_id.into()),
+            abi_word_usize(64),
+            abi_word_usize(0),
+        ],
+    )
+}
+
+/// `supportsInterface(bytes4)`: a bytes4 is left-aligned in its word.
+pub(super) fn encode_supports_interface_call(interface_id: &str) -> Result<String, String> {
+    let id = decode_hex(interface_id, Some(4), "interface id")?;
+    let mut word = vec![0u8; 32];
+    word[..4].copy_from_slice(&id);
+    encode_static_call(ERC165_SUPPORTS_INTERFACE_SELECTOR, &[word])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChannelPlanRead {
+    pub(super) pay_token: String,
+    pub(super) price: String,
+    pub(super) duration: String,
+    pub(super) active: bool,
+}
+
+/// `plans(uint8)` answers `SubscriptionPlan { uint8 planId, address payToken,
+/// uint256 price, uint256 duration, bool active }`: five static words. A plan
+/// can never be priced or timed at zero on chain (`NullPriceError`,
+/// `NullDurationError`), so zero is a malformed answer.
+pub(super) fn decode_channel_plan(value: &Value, plan_id: u8) -> Result<ChannelPlanRead, String> {
+    let value = value
+        .as_str()
+        .ok_or_else(|| "plans result must be hex string".to_string())?;
+    let bytes = decode_hex(value, Some(160), "plans result")?;
+    let words: Vec<&[u8]> = bytes.chunks_exact(32).collect();
+    if u16_from_word(words[0], "planId")? != u16::from(plan_id) {
+        return Err("plans result names another plan".to_string());
+    }
+    let pay_token = word_to_address(words[1])?;
+    let price = normalize_hex_quantity_bytes(words[2]);
+    let duration = normalize_hex_quantity_bytes(words[3]);
+    if price == "0x0" || duration == "0x0" {
+        return Err("plans result has a zero price or duration".to_string());
+    }
+    let active = match (words[4][..31].iter().all(|byte| *byte == 0), words[4][31]) {
+        (true, 0) => false,
+        (true, 1) => true,
+        _ => return Err("plans result active flag must be 0 or 1".to_string()),
+    };
+    Ok(ChannelPlanRead {
+        pay_token,
+        price,
+        duration,
+        active,
+    })
 }

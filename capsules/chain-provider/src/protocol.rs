@@ -25,6 +25,7 @@ pub(super) const PROTECTED_CONTENT_ITEM_OFFERS_SCHEMA: &str =
 pub(super) const PROTECTED_CONTENT_OFFERS_MAX: usize = 32;
 pub(super) const PROTECTED_CONTENT_ITEM_FINALITY_SCHEMA: &str =
     "elastos.chain.protected-content-item-finality/v1";
+pub(super) const CHANNEL_SUBSCRIPTION_SCHEMA: &str = "elastos.chain.channel-subscription/v1";
 pub(super) const PROTECTED_CONTENT_PURCHASE_SCHEMA: &str =
     "elastos.chain.protected-content-purchase/v1";
 pub(super) const PROTECTED_CONTENT_PURCHASE_ACCESS_SCHEMA: &str =
@@ -545,20 +546,22 @@ pub(super) enum Request {
         network: String,
         operative: String,
     },
-    /// What this account already has on a set of channels, so a surface knows
-    /// which of them to offer a subscription for. Read at the head and
-    /// corroborated: it decides what a card OFFERS, never what anyone may do.
-    ResolveProtectedContentChannelAccess {
-        network: String,
-        account: String,
-        channels: Vec<String>,
-    },
     ResolveProtectedContentPurchase {
         seller: String,
         chain_namespace: String,
         network: String,
         ledger: String,
         token_id: String,
+    },
+    /// A v3 channel subscription plan: its terms, its payment steps and
+    /// whether `subscriber` owns the channel or already holds an active
+    /// subscription. Read-only, corroborated like the purchase listing.
+    ResolveChannelSubscription {
+        chain_namespace: String,
+        network: String,
+        channel: String,
+        plan_id: u8,
+        subscriber: String,
     },
     ResolveProtectedContentPurchaseAccess {
         request_id: String,

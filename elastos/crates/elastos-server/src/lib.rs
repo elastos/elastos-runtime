@@ -84,6 +84,7 @@ pub(crate) mod protected_content_elacity_metadata;
 pub(crate) mod protected_content_market;
 pub(crate) mod protected_content_pool_open;
 pub mod protected_content_runtime;
+pub(crate) mod protected_content_subscription;
 pub mod provider_resource;
 pub(crate) mod public_ipfs_store;
 pub(crate) mod public_metadata_car;
