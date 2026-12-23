@@ -189,6 +189,7 @@ try {
         : frame.locator('[data-model-control="refresh"]:enabled').waitFor());
     }
     if (app === "marketplace") {
+      await frame.locator('[data-destination="discover"]').first().click();
       for (const title of ["Installed", "Apps", "Models"]) {
         await frame.locator("#store-sections").getByRole("heading", { name: title, exact: true }).waitFor();
       }
@@ -604,7 +605,7 @@ try {
     assert.equal(calls.filter(c => c.method === "content.status").length, hiddenCount, "hidden document stops polling");
     const leave = async () => {
       if (app === "marketplace") await frame.getByRole("button", { name: "Close", exact: true }).first().click();
-      await frame.getByRole("button", { name: app === "marketplace" ? "Discover" : "About", exact: true }).click();
+      await frame.getByRole("button", { name: app === "marketplace" ? "Home apps" : "About", exact: true }).click();
     };
     await leave();
     const statusCount = calls.filter(c => c.method === "content.status").length;
