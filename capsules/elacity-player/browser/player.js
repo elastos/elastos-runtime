@@ -191,7 +191,7 @@ export function terminalOpenDetail(progress) {
  * sentence: that sentence is Runtime's stable wording for its operators, and it
  * names internal machinery a player should never put on screen.
  */
-export function waitingMessage(progress, now = Math.floor(Date.now() / 1000)) {
+export function waitingMessage(progress, now = Math.floor(Date.now() / 1000), { renewal = false } = {}) {
   if (progress?.stage === "finalizing") {
     const minutes = Math.ceil((progress.readyAt - now) / 60);
     const when = progress.readyAt && minutes > 0 ? `in about ${minutes} min` : "any moment now";
@@ -200,20 +200,23 @@ export function waitingMessage(progress, now = Math.floor(Date.now() / 1000)) {
   if (progress?.stage !== "rights_approval") {
     return "This is not ready yet. Trying again...";
   }
-  return approvalMessage(progress);
+  return approvalMessage(progress, { renewal });
 }
 
-function approvalMessage(progress) {
+function approvalMessage(progress, { renewal = false } = {}) {
   if (!progress.awaitsPerson) {
-    return "Your wallet is approving this. It plays on its own.";
+    return renewal
+      ? "Your viewing session expired. Renewing access automatically."
+      : "Your wallet is approving this. It plays on its own.";
   }
   const connector = new Map([
     ["metamask", "MetaMask"],
     ["walletconnect", "WalletConnect"],
   ]).get(progress.connectorId);
-  return connector
-    ? `Approve playing this in ${connector}. It plays on its own once you do.`
-    : "Approve playing this in Inbox or Wallet. It plays on its own once you do.";
+  const where = connector || "Inbox or Wallet";
+  return renewal
+    ? `Your viewing session expired. Approve continuing playback in ${where}.`
+    : `Approve playing this in ${where}. It plays on its own once you do.`;
 }
 
 /**
@@ -1063,7 +1066,17 @@ export function createPlayerController({
         }
         resumeStage = progress.stage;
         attempts = tries;
-        showOverlay(waitingMessage(progress, nowSeconds()));
+        const message = waitingMessage(progress, nowSeconds(), { renewal: true });
+        const bufferedAhead = renditionBuffers.length > 0 && renditionBuffers.every((buffer) => {
+          const range = bufferedRange(buffer, Number(video.currentTime) || 0);
+          return Boolean(range && range.end - (Number(video.currentTime) || 0) > 1);
+        });
+        if (bufferedAhead && !video.paused && !video.ended) {
+          status.textContent = message;
+          status.hidden = false;
+        } else {
+          showOverlay(message);
+        }
         const delayMs = progress.stage === "rights_approval" && rightsApprovalWakeQueued ? 0 : policy.intervalMs;
         if (progress.stage === "rights_approval") rightsApprovalWakeQueued = false;
         await waitBeforeReopen(delayMs);

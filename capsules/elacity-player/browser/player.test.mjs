@@ -1447,7 +1447,7 @@ test("rights_expiry_shows_the_approval_stage_not_retry", async () => {
   assert.equal(state.waiting, true);
   assert.equal(state.waitingStage, "rights_approval");
   assert.equal(world.overlayChildren().length, 0, "no Retry button");
-  assert.match(world.overlayText(), /Approve playing this in MetaMask/);
+  assert.match(world.overlayText(), /Your viewing session expired\. Approve continuing playback in MetaMask/);
   assert.doesNotMatch(world.overlayText(), /Delivery key/);
   assert.doesNotMatch(world.overlayText(), /unavailable/i);
 

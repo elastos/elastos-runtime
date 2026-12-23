@@ -1410,7 +1410,10 @@ impl ChainProvider {
             // with `requireCanonical: true`.
             block,
         };
-        let use_cache = true;
+        // Always perform a fresh corroborated head read for key-release evidence:
+        // a cached observation carries an older `acquired_at` timestamp, which
+        // fails `evidence.window` on quick reopens and widens the revocation window.
+        let use_cache = false;
         let (observation, observation_acquired_at, cache_hit) = match use_cache
             .then(|| self.cached_rights_observation(&cache_key, now, operation_expires_at))
             .flatten()

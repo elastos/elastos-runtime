@@ -453,12 +453,14 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
     let (outcome, operation_auth, release_coordination_ms) = match release_res {
         Ok(tuple) => tuple,
         Err(error) => {
-            let _ = fs::remove_file(runtime_viewer_leaves_path(
-                input.data_dir,
-                input.principal_id,
-                input.mint_id,
-            ));
-            let _ = cleanup(open_pending).await;
+            if !should_preserve_pending_for_retry(&open_pending, crate::auth::now_ts()) {
+                let _ = fs::remove_file(runtime_viewer_leaves_path(
+                    input.data_dir,
+                    input.principal_id,
+                    input.mint_id,
+                ));
+                let _ = cleanup(open_pending).await;
+            }
             return Err(error);
         }
     };
@@ -497,12 +499,17 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
             return Err(rights_denied_error(verdict));
         }
         other => {
-            let _ = fs::remove_file(runtime_viewer_leaves_path(
-                input.data_dir,
-                input.principal_id,
-                input.mint_id,
-            ));
-            let _ = cleanup(open_pending).await;
+            let retryable = matches!(other, RuntimeReleaseCoordinatorOutcome::Nonterminal { .. });
+            if !(retryable
+                && should_preserve_pending_for_retry(&open_pending, crate::auth::now_ts()))
+            {
+                let _ = fs::remove_file(runtime_viewer_leaves_path(
+                    input.data_dir,
+                    input.principal_id,
+                    input.mint_id,
+                ));
+                let _ = cleanup(open_pending).await;
+            }
             return Err(local_pool_release_unavailable_error(
                 &format!("local pool release did not yield contributions: {other:?}"),
                 &diagnostics,
@@ -682,6 +689,10 @@ fn local_pool_release_unavailable_error(
     runtime_custody_open_unavailable(RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE, &cause)
 }
 
+fn should_preserve_pending_for_retry(pending: &RuntimeCustodyViewerRecord, now: u64) -> bool {
+    pending.pending_release.is_some() && pending.expires_at > now
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,5 +710,36 @@ mod tests {
             .expect("must carry typed RuntimeCustodyOpenProgress");
         assert_eq!(progress.stage_label(), "unavailable");
         assert!(progress.resumable());
+    }
+
+    #[test]
+    fn transient_release_failure_preserves_unexpired_pending_release_only() {
+        let mut record =
+            RuntimeCustodyViewerRecord::from_open_pending(RuntimeCustodyOpenPendingInput {
+                principal_id: "person:local:retry-pending",
+                profile_did: "did:key:z6MkRetryPending",
+                mint_id: Digest32::new([0x41; 32]),
+                content_id: "content-retry",
+                runtime_session_binding: RuntimeSessionBindingV1::new(Digest32::new([0x11; 32]))
+                    .unwrap(),
+                audit_request_id: Digest32::new([0x22; 32]),
+                viewer_session_handle: [0x33; 32],
+                expires_at: 2_000_000_100,
+                now: 2_000_000_000,
+            })
+            .unwrap();
+        assert!(!should_preserve_pending_for_retry(&record, 2_000_000_050));
+        record.pending_release = Some(RuntimeCustodyPendingRelease {
+            wallet_request_hex: String::new(),
+            approval_request_id: "req:retry".to_string(),
+            recipient_public_key_hex: String::new(),
+            recipient_encryption_suite_id: String::new(),
+            recipient_key_id_hex: String::new(),
+            pool: None,
+            local_pool: true,
+        });
+        assert!(should_preserve_pending_for_retry(&record, 2_000_000_050));
+        assert!(!should_preserve_pending_for_retry(&record, 2_000_000_100));
+        assert!(!should_preserve_pending_for_retry(&record, 2_000_000_200));
     }
 }

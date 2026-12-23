@@ -649,7 +649,7 @@ pub(super) struct RuntimeCustodyViewerRecord {
     runtime_session_binding_digest: String,
     audit_request_id: String,
     pub(super) viewer_session_handle: String,
-    expires_at: u64,
+    pub(super) expires_at: u64,
     #[serde(default)]
     pub(super) next_media_part_index: u32,
     pub(super) lifecycle_status: RuntimeCustodyViewerLifecycleStatus,
@@ -3223,8 +3223,22 @@ pub(crate) async fn read_runtime_custody_viewer(
         RuntimeCustodyViewerLifecycleStatus::Active if !record.is_expired(now) => {
             record.to_runtime_viewer_session(asset.content_identity.encrypted_content())?
         }
+        RuntimeCustodyViewerLifecycleStatus::Active => {
+            let _ = settle_runtime_custody_viewer_cleanup(
+                data_dir,
+                registry.clone(),
+                &listing,
+                principal_id,
+                mint_id,
+                record,
+            )
+            .await;
+            tracing::debug!(
+                "runtime custody viewer: active local session expired; renewal required"
+            );
+            return Err(RuntimeCustodyPoolSessionRenewalRequired::error());
+        }
         RuntimeCustodyViewerLifecycleStatus::OpenPending
-        | RuntimeCustodyViewerLifecycleStatus::Active
         | RuntimeCustodyViewerLifecycleStatus::CleanupPending => {
             let _ = settle_runtime_custody_viewer_cleanup(
                 data_dir,
