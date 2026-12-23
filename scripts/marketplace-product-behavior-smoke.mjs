@@ -249,7 +249,7 @@ assert(
   // owned item offers Open, Download and List (List disabled until listing
   // from a card exists); an item they do not own offers Buy only.
   js.includes("function ownedLabel(listing) {\n    if (listing.catalogOnly && !localCopyFor(listing)) {\n      return \"You have access\";\n    }\n    return \"In your library\";")
-    && cardJs.includes('{ action: "list-catalog-item", label: "List", icon: "i-plus", disabled: true, title: "Listing is coming soon" },')
+    && cardJs.includes('{ action: "list-catalog-item", label: "List", icon: "i-plus", disabled: true, title: "In-app relisting arrives in the next release" },')
     && cardJs.includes('return [{ action: "buy-listing", label: "Buy", icon: "i-shop", busy: buying }];')
     && catalogFirstTests.includes("an owned item's menu offers Open, Download and List, in that order")
     && catalogFirstTests.includes("an item this person does not own offers Buy only, and never Details")

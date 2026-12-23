@@ -123,7 +123,7 @@ export function catalogSecondaryActions({ action, override = "", hasLocalCopy = 
     hasLocalCopy
       ? { action: "download-catalog-copy", label: "Download", icon: "i-download", disabled: true, title: "Already in this Home" }
       : { action: "download-catalog-copy", label: "Download", icon: "i-download", busy: downloading },
-    { action: "list-catalog-item", label: "List", icon: "i-plus", disabled: true, title: "Listing is coming soon" },
+    { action: "list-catalog-item", label: "List", icon: "i-plus", disabled: true, title: "In-app relisting arrives in the next release" },
   ];
 }
 

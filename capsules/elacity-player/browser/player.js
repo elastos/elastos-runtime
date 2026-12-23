@@ -764,6 +764,7 @@ export function createPlayerController({
     status.textContent = message;
     status.dataset.state = "ready";
     overlay.hidden = true;
+    clearRetry();
     setOpenLibraryVisible(false);
   }
 
@@ -1581,12 +1582,45 @@ export function createPlayerController({
 
   windowObject.addEventListener?.("message", onHomeRuntimeMessage);
 
+  async function replayFromStart() {
+    if (disposed || failed) return;
+    try {
+      if (closePromise) await closePromise;
+    } catch {}
+    if (disposed || failed) return;
+    const hasStartBuffer = renditionBuffers.length > 0
+      && renditionBuffers.every((buffer) => Boolean(bufferedRange(buffer, 0)));
+    if (hasStartBuffer) {
+      hideOverlay("Loading media...");
+      video.currentTime = 0;
+      await video.play?.().catch(() => {});
+      if (!disposed && !failed && !video.paused) hideOverlay(playbackStatus());
+      return;
+    }
+    closed = false;
+    closedAtEnd = false;
+    closePromise = null;
+    clearMedia();
+    await attemptPlayback();
+  }
+
   video.addEventListener("ended", () => {
+    if (disposed || failed) return;
     showPlayerTitle(false);
     updatePlaybackStatus();
     void closeViewer({ quiet: true, ended: true });
+    showOverlay("Playback ended", "info", {
+      label: "Replay",
+      run: () => {
+        void replayFromStart();
+      },
+    });
   });
   video.addEventListener("playing", () => {
+    if (!overlay.hidden && overlayText.textContent === "Playback ended") {
+      clearRetry();
+      hideOverlay(playbackStatus());
+    }
     showPlayerTitle(true);
     updatePlaybackStatus();
   });

@@ -45,6 +45,7 @@ export function catalogItemFromAnswer(entry) {
     mimeType: catalogMimeType(String(entry.contentCategory || "")),
     codecs: "",
     quantity: `0x${Math.max(0, Math.floor(Number(entry.quantity) || 0)).toString(16)}`,
+    opType: Number(entry?.opType) || 0,
     price: uint256Hex(entry.price),
     payToken: String(entry.payToken || ""),
     sellerAddress: String(entry.sellerAddress || ""),
@@ -125,6 +126,7 @@ export function offerListingFromCatalogRow(row, presentation = {}) {
   }
   return {
     item: { ...row.item, operative: row.operative },
+    opType: Number(row.opType) || 0,
     asset: {
       uri: row.assetUri,
       title: String(presentation.title || row.displayName || ""),

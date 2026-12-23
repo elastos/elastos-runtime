@@ -2,6 +2,7 @@
 // `cardAction` and this page's own click results. Nothing here reads the
 // chain for a card; every check runs after a click, in Buy or Open.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -210,7 +211,7 @@ test("an owned item's menu offers Open, Download and List, in that order", () =>
   assert.equal(Boolean(open.disabled || download.disabled), false);
   // Listing from a card is not built yet: List shows, and does nothing.
   assert.equal(list.disabled, true);
-  assert.equal(list.title, "Listing is coming soon");
+  assert.equal(list.title, "In-app relisting arrives in the next release");
 });
 
 test("Download is busy while it runs, and disabled once this Home holds a copy", () => {
@@ -241,11 +242,29 @@ test("a card a click found out of reach has no menu", () => {
 
 test("a disabled menu entry says why and carries no action", () => {
   const markup = cardMenuMarkup([
-    { action: "list-catalog-item", label: "List", icon: "i-plus", attrs: KEY, disabled: true, title: "Listing is coming soon" },
+    { action: "list-catalog-item", label: "List", icon: "i-plus", attrs: KEY, disabled: true, title: "In-app relisting arrives in the next release" },
   ], { trigger: `data-catalog-key="${LEDGER}|0x2a"` });
-  assert.match(markup, /role="menuitem" type="button" aria-disabled="true" title="Listing is coming soon">/);
+  assert.match(markup, /role="menuitem" type="button" aria-disabled="true" title="In-app relisting arrives in the next release">/);
   assert.doesNotMatch(markup, /data-action="list-catalog-item"/);
   assert.doesNotMatch(markup, new RegExp(`menuitem[^>]*${KEY}`));
+});
+
+test("a catalog row preserves numeric opType on the row and its offer sheet listing", () => {
+  const resell = catalogItemFromAnswer(answerRow({ opType: 2 }));
+  assert.equal(resell.opType, 2);
+  assert.equal(offerListingFromCatalogRow(resell).opType, 2);
+  const once = catalogItemFromAnswer(answerRow({ opType: 1 }));
+  assert.equal(once.opType, 1);
+  assert.equal(offerListingFromCatalogRow(once).opType, 1);
+  const unknown = catalogItemFromAnswer(answerRow({ opType: "sale" }));
+  assert.equal(unknown.opType, 0);
+
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(html, /id="search-input"[^>]*aria-label="Search Marketplace"/);
+  const mjs = readFileSync(new URL("../marketplace.js", import.meta.url), "utf8");
+  assert.match(mjs, /Math\.max\(state\.catalogTotal,\s*sorted\.length\)/);
+  assert.match(mjs, /Includes on-chain resale rights \(in-app relisting arrives in the next release\)\./);
+  assert.match(mjs, /Personal license \(non-resellable\)\./);
 });
 
 test("the menu is left out when a card has nothing to put in it", () => {

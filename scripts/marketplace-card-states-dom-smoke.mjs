@@ -274,7 +274,7 @@ async function run() {
         `${entry.name}: the menu offers ${entry.menu.join(", ") || "nothing"}`, seen);
       if (entry.menu.includes("List")) {
         const list = seen.menuItems.find((menuItem) => menuItem.text === "List");
-        assert(list.disabled && list.action === null && list.title === "Listing is coming soon",
+        assert(list.disabled && list.action === null && list.title === "In-app relisting arrives in the next release",
           `${entry.name}: List is shown but disabled until listing exists`, seen);
         const download = seen.menuItems.find((menuItem) => menuItem.text === "Download");
         if (entry.ctx.hasLocalCopy) {

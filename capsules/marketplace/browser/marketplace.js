@@ -2070,7 +2070,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const id = exploreGroupId(listing);
       counts.set(id, (counts.get(id) || 0) + 1);
     }
-    renderExploreChips(counts, market && state.catalogTotal !== null ? state.catalogTotal : sorted.length);
+    const allCount = market && state.catalogTotal !== null
+      ? Math.max(state.catalogTotal, sorted.length)
+      : sorted.length;
+    renderExploreChips(counts, allCount);
     const filteredLocalShelf = state.exploreFilter === "all"
       ? localShelf
       : localShelf.filter((listing) => exploreGroupId(listing) === state.exploreFilter);
@@ -2105,7 +2108,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ${notice}
         <section class="section">
           <div class="section-head">
-            <h2>${escapeHtml(opened.title)} <span class="n">${market && state.catalogTotal !== null ? state.catalogTotal : opened.listings.length}</span></h2>
+            <h2>${escapeHtml(opened.title)} <span class="n">${market && state.catalogTotal !== null ? Math.max(state.catalogTotal, opened.listings.length) : opened.listings.length}</span></h2>
             <button type="button" class="store-see-all" data-action="explore-all">&larr; All items</button>
           </div>
           <div class="grid ${escapeAttr(opened.shape === "page" ? "docs" : "videos")}">
@@ -3832,9 +3835,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       channelName: listing.asset.channelName,
     });
     const offerAvatarInitial = (offerChannel || listing.asset.title || "E").trim().charAt(0).toUpperCase() || "E";
+    const catalogRow = state.catalog.find((entry) => catalogLedgerKey(entry) === catalogLedgerKey(listing.item));
+    const opType = Number(listing.opType || catalogRow?.opType) || 0;
     const rightsSummary = listing.asset.readability === "foreign"
       ? "Opens on ela.city after purchase."
-      : "Authorized local playback in ElastOS.";
+      : opType === 2
+      ? "Authorized local playback in ElastOS. Includes on-chain resale rights (in-app relisting arrives in the next release)."
+      : opType === 1
+      ? "Authorized local playback in ElastOS. Personal license (non-resellable)."
+      : "Authorized local playback in ElastOS. Any on-chain resale rights are preserved (in-app relisting arrives in the next release).";
     const itemKey = marketItemKey(listing.item);
     if (inlinePreview.isActive() && !inlinePreview.isActive(itemKey)) {
       inlinePreview.close();

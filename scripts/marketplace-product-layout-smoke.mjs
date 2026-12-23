@@ -2355,7 +2355,7 @@ async function runCatalogCardScenario(browser, port, state, requestLog) {
       "An item this person can open says they have access", owned);
     assert(
       JSON.stringify(owned.menu.map((item) => item.text)) === JSON.stringify(["Open", "Download", "List"])
-        && owned.menu[2].disabled && owned.menu[2].title === "Listing is coming soon"
+        && owned.menu[2].disabled && owned.menu[2].title === "In-app relisting arrives in the next release"
         && owned.menu[1].action === "download-catalog-copy" && !owned.menu[1].disabled,
       "An owned card's menu offers Open, Download and a disabled List",
       owned,
@@ -4373,7 +4373,7 @@ async function run() {
     assert(
       JSON.stringify(preparingMenu.map((item) => item.text)) === JSON.stringify(["Open", "Download", "List"])
         && preparingMenu[1].action === "download-catalog-copy" && !preparingMenu[1].disabled
-        && preparingMenu[2].disabled && preparingMenu[2].title === "Listing is coming soon",
+        && preparingMenu[2].disabled && preparingMenu[2].title === "In-app relisting arrives in the next release",
       "An owned card's menu offers Open, Download and a disabled List",
       preparingMenu,
     );

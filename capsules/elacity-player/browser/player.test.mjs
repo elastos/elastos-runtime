@@ -2256,6 +2256,10 @@ test("replay after eviction waits for the ended session to close and reopens onc
   const gate = Promise.withResolvers();
   const { world, video, seek } = await evictedVideo(4, { wait: gate.promise });
   video.listeners.ended[0]();
+  const overlay = world.elements.get("player-overlay");
+  assert.equal(overlay.hidden, false);
+  const replayBtn = overlay.childNodes.find((n) => n.textContent === "Replay");
+  assert.ok(replayBtn, "visible Replay button must be shown on ended");
   seek(0, [0, 1, 2, 3]);
   await turns();
   assert.equal(opensOf(world).length, 1);
@@ -2267,6 +2271,50 @@ test("replay after eviction waits for the ended session to close and reopens onc
   video.listeners.ended[0]();
   world.controller.dispose();
   assert.deepEqual(closesOf(world).map((r) => r.body.viewer_session_handle), [HANDLE, RENEWED]);
+});
+
+test("clicking Replay after ended reopens when evicted and clears the overlay", async () => {
+  const gate = Promise.withResolvers();
+  const { world, video, replies } = await evictedVideo(4, { wait: gate.promise });
+  const openIndex = replies.findIndex((entry) => entry?.payload?.data?.viewer_session_handle === RENEWED);
+  if (openIndex >= 0) {
+    replies.splice(
+      openIndex + 1,
+      0,
+      partReplyFor("init", RENEWED),
+      ...[0, 1, 2, 3].map((i) => partReplyFor("v" + i, RENEWED)),
+    );
+  }
+  video.listeners.ended[0]();
+  const overlay = world.elements.get("player-overlay");
+  const replayBtn = overlay.childNodes.find((n) => n.textContent === "Replay");
+  assert.ok(replayBtn, "visible Replay button must be shown on ended");
+  assert.equal(overlay.hidden, false);
+  replayBtn.listeners.click[0]();
+  gate.resolve();
+  await turns(24);
+  assert.equal(opensOf(world).length, 2);
+  assert.equal(overlay.hidden, true);
+  world.controller.dispose();
+});
+
+test("clicking Replay after ended replays from buffer without reopening when start is buffered", async () => {
+  const { world, video, buffer } = await evictedVideo(4);
+  buffer.buffered = { length: 1, start: () => 0, end: () => 40 };
+  video.currentTime = 40;
+  video.paused = true;
+  video.play = async () => { video.paused = false; };
+  video.listeners.ended[0]();
+  const overlay = world.elements.get("player-overlay");
+  const replayBtn = overlay.childNodes.find((n) => n.textContent === "Replay");
+  assert.ok(replayBtn, "visible Replay button must be shown on ended");
+  replayBtn.listeners.click[0]();
+  await turns(12);
+  assert.equal(opensOf(world).length, 1);
+  assert.equal(video.currentTime, 0);
+  assert.equal(video.paused, false);
+  assert.equal(overlay.hidden, true);
+  world.controller.dispose();
 });
 
 test("closing the page while replay waits for the old session prevents a new open", async () => {

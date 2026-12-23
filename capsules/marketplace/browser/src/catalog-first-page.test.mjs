@@ -350,7 +350,7 @@ test("a catalog card's menu reads what this person holds and what this card is d
   const held = catalogCardMenu(item, "");
   assert.deepEqual(actions(held), ["open-catalog-item", "-", "-"]);
   assert.match(held, /aria-disabled="true" title="Already in this Home">/);
-  assert.match(held, /aria-disabled="true" title="Listing is coming soon">/);
+  assert.match(held, /aria-disabled="true" title="In-app relisting arrives in the next release">/);
 
   overrides.set(item, "unavailable");
   assert.equal(catalogCardMenu(item, ""), "", "an unavailable card has no More actions button");
