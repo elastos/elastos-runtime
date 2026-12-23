@@ -397,7 +397,8 @@ has no access to this item."). A chain, folder or KID binding that cannot
 be read leaves the download unavailable and writes nothing.
 
 An item's keys are held by the custody pool that minted it. A Home can
-build, buy into or open a copy of an item when it can reach that pool: its
+build or open a copy of an item when it can reach that pool (buying does
+not depend on it): its
 own pool, a pool it serves, or a pool an admin added in Custody under "Pools
 this Home uses". Runtime first compares the node set the item's key envelope
 names with the nodes this Home's composition selects, and the envelope's
@@ -577,15 +578,13 @@ checks the chunk again before encrypting it for the selected upload session.
 The file adapter takes an already authorized descriptor and creates no
 plaintext copy on disk. The installed Library workflow still needs wiring.
 
-`buy_offer` checks whether this Home can resolve custody before any Wallet
-request, for a new attempt and for an earlier attempt whose first Wallet
-request was never raised. Its check fails closed. It is `custody_elsewhere` when no pool this
-Home knows keeps the item. It is `unavailable` (nothing paid; try again)
-when the document, the KID's binding or this Home's custody state cannot be
-read now. It passes for an item of a pool this Home can reach, or one whose
-document names no ElastOS protection this Home could adopt. An attempt whose
-Wallet request is already out is never refused: the person may already be
-paying.
+`buy_offer` goes to the Wallet whatever custody says, for a new attempt and
+for an earlier attempt whose first Wallet request was never raised: buying
+and opening are separate workflows, and the access token exists on chain
+whether or not this Home can open the item yet. It reads no document, KID
+binding or pool route before the Wallet request. The Buy sheet warns, without
+blocking, when the listing's `custody_route` is `unresolved`.
+The already-owned check still fails closed before any Wallet request.
 
 A completed market purchase that cannot resolve custody reports that adoption
 is unresolved; it must not ask the person to pay again. `custody_route` is a

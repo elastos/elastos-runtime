@@ -517,7 +517,8 @@ pub(crate) enum MarketItemCustody {
     /// A pool this Home can reach keeps them: its own (owner or holder), one
     /// it serves, or one it added in Custody. A copy can be built and played.
     Pool,
-    /// No pool this Home knows keeps them: Buy waits until the pool is added.
+    /// No pool this Home knows keeps them: the listing says `unresolved`, and
+    /// the Buy sheet warns that the item may not open here yet.
     Unresolved,
     /// The document names no ElastOS protection, or names one that cannot
     /// be adopted anyway: nothing here holds the keys, and nothing here was
@@ -578,59 +579,6 @@ pub(crate) fn market_item_custody_from_route(route: anyhow::Result<bool>) -> Mar
             MarketItemCustody::Unknown
         }
     }
-}
-
-/// Where the keys of an item a buy names are held, read before anything is
-/// asked of the Wallet. The item is already verified from the chain alone
-/// (operative, and the folder its own `tokenURI` names); this reads only
-/// what that did not: the folder's document, and the chain's binding of the
-/// KID it names.
-pub(crate) async fn runtime_market_buy_item_custody(
-    state: &GatewayState,
-    item: &RuntimeMarketItem,
-    folder_cid: &str,
-) -> MarketItemCustody {
-    let metadata = match read_market_shared_metadata(state, folder_cid).await {
-        Ok(Ok(document)) => document,
-        // Unreadable now: nothing says this Home holds the keys.
-        Ok(Err(true)) | Err(MarketListingRefusal::NoHolder) => return MarketItemCustody::Unknown,
-        Ok(Err(false)) | Err(_) => return MarketItemCustody::NotHeldHere,
-    };
-    let MetadataKid::Named(kid) = classify_metadata_kid(&metadata) else {
-        return MarketItemCustody::NotHeldHere;
-    };
-    let proven = match market_kid_binds_to_item(state, item, &kid).await {
-        Ok(true) => Some(kid),
-        // Bound elsewhere, or not bound: adoption refuses such a document on
-        // its own; it says nothing about where this item's keys are.
-        Ok(false) | Err(MarketListingRefusal::Unbound) => return MarketItemCustody::NotHeldHere,
-        Err(refusal) => {
-            tracing::debug!(?refusal, "market buy: the kid binding could not be read");
-            return MarketItemCustody::Unknown;
-        }
-    };
-    if let Some(registry) = state.provider_registry.as_ref() {
-        let now = crate::auth::now_ts();
-        if crate::custody_pool_resolver::has_expired_known_pool(&state.data_dir, now) {
-            crate::custody_pool_resolver::renew_expired_known_pools(
-                &state.data_dir,
-                Arc::clone(registry),
-                now,
-            )
-            .await;
-        }
-    }
-    let mut verified_item = item.clone();
-    verified_item.kid = proven;
-    verified_market_item_custody(
-        state,
-        &VerifiedMarketItem {
-            item: verified_item,
-            folder_cid: folder_cid.to_string(),
-            metadata: Some(metadata),
-            kid_unreadable: false,
-        },
-    )
 }
 
 /// Where a start leads before any document is read: an item the chain has

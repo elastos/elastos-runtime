@@ -303,7 +303,7 @@ assert(
     && js.includes('"The purchase did not finish."')
     // A click's listing read leaves Open on the card for an item this person
     // holds; only `foreign` says where it opens, so `unknown` says nothing.
-    && js.includes('setCardOverride(listing.item, listing.asset.readability === "foreign" ? "foreign" : "already_owned");')
+    && cardOverridesJs.includes('return listing.asset?.readability === "foreign" ? "foreign" : "already_owned";')
     && /function offerSheetReadabilityCopy\(readability\) \{\n\s*if \(readability === "unverified"\) \{[\s\S]{0,120}if \(readability === "foreign"\) \{[\s\S]{0,80}\n\s*return "";\n\s*\}/.test(js)
     && layoutSmoke.includes("An item of unknown readability must say nothing about where it opens and keep every Buy enabled")
     && layoutSmoke.includes("A Buy of an item whose kid is null must name no kid, and a Buy refused as unavailable must stay pressable"),
@@ -523,9 +523,9 @@ assert(
   "Marketplace cards must settle as Unavailable when a click found no reachable holder, with nothing to press.",
 );
 
-// An item whose pool this Home cannot reach is refused before payment, and
-// every surface says to add the pool in Custody instead of offering Buy,
-// Open or Download.
+// An item whose pool this Home cannot reach can still be bought (D1): the
+// Buy sheet warns without blocking, and only an item this person holds gets
+// the card's connect-pool state instead of Open or Download.
 assert(
   marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder", "buyer_balances"];')
     && marketListingJs.includes('export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];')
@@ -534,12 +534,16 @@ assert(
     && js.includes('if (action === "connect-default-pool")')
     && js.includes('const elsewhere = listing.custodyRoute === "unresolved";')
     && js.includes("notes.push(CUSTODY_ELSEWHERE_COPY);")
-    && js.includes("readOnly: Boolean(ownership) || elsewhere || checkAccess,")
+    && js.includes("readOnly: Boolean(ownership) || checkAccess,")
+    && js.includes("const openWarning = buyOpenWarning(listing);")
+    && marketListingJs.includes("export function buyOpenWarning(listing) {")
     && cardJs.includes('title="${escapeAttr(CUSTODY_ELSEWHERE_COPY)}">${CUSTODY_UNRESOLVED_LABEL}</span>')
     && cardJs.includes('case "custody_elsewhere":\n      // This Home cannot reach the item\'s pool')
-    && cardOverridesJs.includes('case "custody_elsewhere":\n      return "custody_elsewhere";')
+    && cardOverridesJs.includes("export function overrideFromListing(listing) {")
+    && js.includes("const override = overrideFromListing(listing);")
+    && !cardOverridesJs.includes('case "custody_elsewhere":\n      return "custody_elsewhere";\n    case "wallet_default":')
     && marketListingJs.includes('if (adoption === "custody_elsewhere") {\n    return CUSTODY_ELSEWHERE_PURCHASE_COPY;')
-    && js.includes('showToast(buyRefusalCopy({ code: outcome.kind }), true);')
+    && !js.includes('outcome.kind === "custody_elsewhere"')
     && js.includes('showToast(buyRefusalCopy(error.answer) || publicError(error.message, "The purchase did not finish."), true);'),
   "Marketplace must offer a default pool connection when this Home cannot reach the item’s pool.",
 );

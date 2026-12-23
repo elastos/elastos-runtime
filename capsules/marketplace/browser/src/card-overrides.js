@@ -97,13 +97,26 @@ export function overrideFromBuyOutcome(kind) {
     case "complete":
     case "already_owned":
       return "already_owned";
-    case "custody_elsewhere":
-      return "custody_elsewhere";
     case "wallet_default":
       return "no_wallet";
     default:
       return "";
   }
+}
+
+/**
+ * The override a listing read leaves on its card, or "". Only an item this
+ * person holds gets one: Open (or "Opens on ela.city"), or `custody_elsewhere`
+ * when this Home cannot reach its pool. An item not owned keeps its Buy (D1).
+ */
+export function overrideFromListing(listing) {
+  if (listing.accessState !== "purchased" && listing.accessState !== "creator") {
+    return "";
+  }
+  if (listing.custodyRoute === "unresolved") {
+    return "custody_elsewhere";
+  }
+  return listing.asset?.readability === "foreign" ? "foreign" : "already_owned";
 }
 
 /** The override a refused `download_owned_copy` leaves on its card, or "". */

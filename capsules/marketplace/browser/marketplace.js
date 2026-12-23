@@ -18,6 +18,7 @@ import {
 // workflow from open (shared-context.md D1): these never touch a mint.
 import {
   CUSTODY_ELSEWHERE_COPY,
+  buyOpenWarning,
   buyRefusalCopy,
   offerCompletionMessage,
   DOWNLOAD_SAVED_COPY,
@@ -46,6 +47,7 @@ import {
   createCardOverrides,
   effectiveCardAction,
   overrideFromBuyOutcome,
+  overrideFromListing,
   overrideFromOpenRefusal,
 } from "./src/card-overrides.js";
 // The controls each Explore card offers, from what the page knows.
@@ -3276,13 +3278,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   // A listing read a click made is that click's answer for the card too:
   // an item this person owns or listed shows Open (or says it opens on
-  // ela.city), and one whose pool this Home cannot reach says so.
+  // ela.city, or that its pool is not connected). An item not owned keeps
+  // its Buy (D1).
   function noteListingOnCard(listing) {
-    if (listing.accessState === "purchased" || listing.accessState === "creator") {
-      setCardOverride(listing.item, listing.asset.readability === "foreign" ? "foreign" : "already_owned");
-    }
-    if (listing.custodyRoute === "unresolved") {
-      setCardOverride(listing.item, "custody_elsewhere");
+    const override = overrideFromListing(listing);
+    if (override) {
+      setCardOverride(listing.item, override);
     }
   }
 
@@ -3412,17 +3413,22 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // longer lists the item (R44): Continue on its recorded terms is the
     // only press that moves it on.
     const offers = offersWithRecordedAttempt(listing.offers, inProgress?.recorded);
-    // This Home cannot reach the item's pool: nothing here can be bought,
-    // downloaded or opened until the pool is added in Custody, and the sheet
-    // says so instead of offering it.
+    // This Home cannot reach the item's pool. An item it holds cannot be
+    // downloaded or opened until the pool is added; one it does not hold can
+    // still be bought (D1), and the sheet warns instead.
     const elsewhere = listing.custodyRoute === "unresolved";
-    const checkAccess = !elsewhere && !properties && !ownership && !inProgress
+    const checkAccess = !properties && !ownership && !inProgress
       && listing.accessUnknown && Boolean(listing.accessSubject);
     const download = !elsewhere && listing.accessState === "purchased" && listing.asset.readability !== "foreign";
     const downloadState = downloadControl(download && pendingMarketDownloads.has(catalogLedgerKey(listing.item)));
     const notes = [];
-    if (elsewhere) {
-      notes.push(CUSTODY_ELSEWHERE_COPY);
+    const openWarning = buyOpenWarning(listing);
+    if (properties || ownership) {
+      if (elsewhere) {
+        notes.push(CUSTODY_ELSEWHERE_COPY);
+      }
+    } else if (openWarning) {
+      notes.push(openWarning);
     }
     if (ownership) {
       notes.push(`${ownership}.`);
@@ -3464,7 +3470,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
               ? offers.map((offer) => renderOfferRow(offer, {
                 busy: offerBuyStateFor(listing, offer.seller),
                 highlighted: offer.seller === changedFor && !offer._gone,
-                readOnly: Boolean(ownership) || elsewhere || checkAccess,
+                readOnly: Boolean(ownership) || checkAccess,
                 inProgress,
                 buyerBalances: listing.buyerBalances,
               })).join("")
@@ -3776,17 +3782,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             : "The seller changed the terms. Review and confirm.",
           false,
         );
-        return;
-      }
-      if (outcome.kind === "custody_elsewhere") {
-        // Refused before payment: this Home cannot reach the item's pool. The
-        // sheet and the card learn it from this answer, as they would from
-        // a listing read, and stop offering Buy.
-        pendingOfferBuys.delete(key);
-        markListingCustodyUnresolved(listing);
-        showToast(buyRefusalCopy({ code: outcome.kind }), true);
-        renderOfferSheetIfShowing(listing.item);
-        render();
         return;
       }
       if (outcome.kind === "wallet_default") {
