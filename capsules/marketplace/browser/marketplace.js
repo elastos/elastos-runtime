@@ -3835,6 +3835,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const rightsSummary = listing.asset.readability === "foreign"
       ? "Opens on ela.city after purchase."
       : "Authorized local playback in ElastOS.";
+    const itemKey = marketItemKey(listing.item);
+    if (inlinePreview.isActive() && !inlinePreview.isActive(itemKey)) {
+      inlinePreview.close();
+    }
     els.detailContent.innerHTML = `
       <header class="modal-header">
         ${listing.asset.coverCid ? "" : offerSheetIcon(listing)}

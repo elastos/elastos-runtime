@@ -292,7 +292,8 @@ export function createInlineOfferPreview(contentReader, { onRestore } = {}) {
   }
 
   function reattachStage(slot, itemKey) {
-    if (!isActive(itemKey) || !slot || !current?.heroEl) return false;
+    if (!current || !current.heroEl || !slot) return false;
+    if (itemKey !== undefined && current.key !== String(itemKey || "")) return false;
     slot.innerHTML = "";
     slot.append(current.heroEl);
     slot.hidden = false;

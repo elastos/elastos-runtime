@@ -194,6 +194,16 @@ test("inline Offer Sheet preview plays, surfaces retry on error, and restores st
   assert.equal(classes.has("is-playing"), true);
   assert.equal(stage.dataset.inlinePreviewActive, "true");
   assert.equal(inline.isActive("item-1"), true);
+  // Simulate a modal repaint detaching the previous stage before reattachStage runs.
+  stage.isConnected = false;
+  assert.equal(inline.isActive("item-1"), false);
+  const newSlot = new StageElement();
+  newSlot.isConnected = true;
+  assert.equal(inline.reattachStage(newSlot, "other-item"), false);
+  assert.equal(inline.reattachStage(newSlot, "item-1"), true);
+  assert.equal(newSlot.children[0], stage);
+  assert.equal(newSlot.hidden, false);
+  stage.isConnected = true;
   const bar = stage.children[1];
   const retry = bar.children[1].children[0];
   assert.equal(retry.hidden, false);
