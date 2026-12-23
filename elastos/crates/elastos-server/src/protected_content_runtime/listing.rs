@@ -1440,9 +1440,10 @@ async fn rebuild_non_holder_portable_content(
 )> {
     let check = non_holder_check(mode)?;
     let now_unix_seconds = now_unix_seconds.max(crate::auth::now_ts());
-    // The discovery just verified the descriptor. Refresh on release,
-    // without spending another network round in the adoption itself.
-    let discovered = (mode == PortableVerifyMode::Adopt && decoded.pool_minted)
+    // Discovery already verified the descriptor. On Adopt and Open, reuse a
+    // valid cached descriptor to avoid a duplicate network describe before the
+    // authoritative release refresh in `viewer.rs`.
+    let discovered = (matches!(mode, PortableVerifyMode::Adopt | PortableVerifyMode::Open))
         .then(|| {
             runtime_custody_pool_for_key_envelope_cached(
                 data_dir,
@@ -1452,7 +1453,9 @@ async fn rebuild_non_holder_portable_content(
             .ok()
         })
         .flatten()
-        .filter(|d| d.source == "resolved");
+        .filter(|d| {
+            mode == PortableVerifyMode::Open || (decoded.pool_minted && d.source == "resolved")
+        });
     let resolved = if let Some(local) = discovered {
         Ok(local)
     } else {

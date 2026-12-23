@@ -776,9 +776,34 @@ async fn refreshed_descriptor<T: PoolSessionTransport>(
     key_envelope: Option<&KeyEnvelopeIdentityV1>,
     now: u64,
 ) -> Option<SignedPoolDescriptorAnyV1> {
-    let hints = member_hints(kept, bootstrap.as_ref());
-    for route in bootstrap.into_iter().chain(hints) {
-        let Ok(newer) = client.describe(&route, kept.pool()).await else {
+    use futures_util::{stream::FuturesUnordered, StreamExt as _};
+
+    let mut routes: Vec<PoolMemberRouteV2> = Vec::new();
+    for route in bootstrap
+        .clone()
+        .into_iter()
+        .chain(member_hints(kept, bootstrap.as_ref()))
+    {
+        if !routes.iter().any(|r| r.peer_did() == route.peer_did()) {
+            routes.push(route);
+        }
+    }
+    if routes.is_empty() {
+        return None;
+    }
+    let kept_valid = kept.verify(now).is_ok();
+    let confirm_quorum = if routes.len() <= 2 {
+        1
+    } else {
+        (routes.len() / 2) + 1
+    };
+    let mut confirmed_current = 0usize;
+    let mut replies: FuturesUnordered<_> = routes
+        .iter()
+        .map(|route| client.describe(route, kept.pool()))
+        .collect();
+    while let Some(reply) = replies.next().await {
+        let Ok(newer) = reply else {
             continue;
         };
         let pool_matches = newer.verify(now).is_ok_and(|verified| {
@@ -788,11 +813,17 @@ async fn refreshed_descriptor<T: PoolSessionTransport>(
                         && verified.epoch_for(key_envelope).is_some()
                 })
         });
-        if pool_matches
-            && newer.sequence() > kept.sequence()
-            && preserves_serving_history(kept, &newer)
-        {
+        if !pool_matches || !preserves_serving_history(kept, &newer) {
+            continue;
+        }
+        if newer.sequence() > kept.sequence() {
             return Some(newer);
+        }
+        if kept_valid && newer.sequence() == kept.sequence() {
+            confirmed_current += 1;
+            if confirmed_current >= confirm_quorum {
+                return None;
+            }
         }
     }
     None

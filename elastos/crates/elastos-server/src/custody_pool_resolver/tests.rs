@@ -1281,14 +1281,138 @@ async fn live_same_epoch_refresh_has_one_budget_and_keeps_offline_cache() {
         .unwrap();
     assert_eq!(resolved.signed, kept);
     assert_eq!(known_pools(&reader).unwrap()[0].sequence, 1);
-    assert_eq!(
-        silent.0.load(Ordering::SeqCst),
-        1,
-        "a silent first peer may spend the aggregate budget; no later peer gets another one"
+    let silent_calls = silent.0.load(Ordering::SeqCst);
+    assert!(
+        (1..=3).contains(&silent_calls),
+        "all pool peers share one aggregate budget without multiplying waits (calls={silent_calls})"
     );
     assert_eq!(
         started.elapsed(),
         std::time::Duration::from_millis(POOL_CONNECT_TIMEOUT_MS + POOL_RELEASE_REPLY_WAIT_MS)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_refresh_returns_immediately_when_quorum_confirms_and_one_member_is_offline() {
+    struct PartialPoolTransport {
+        bootstrap: String,
+        desc: SignedPoolDescriptorAnyV1,
+    }
+    #[async_trait::async_trait]
+    impl PoolSessionTransport for PartialPoolTransport {
+        async fn call(
+            &self,
+            route: &PoolMemberRouteV2,
+            _op: &'static str,
+            _class: PoolCallClass,
+            _body: Value,
+        ) -> Result<Value, PoolTransportError> {
+            if route.peer_did() == self.bootstrap {
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                return Err(PoolTransportError::Unreachable);
+            }
+            Ok(serde_json::json!({
+                "status": "ok",
+                "descriptor_b64": base64::engine::general_purpose::STANDARD.encode(self.desc.canonical_bytes().unwrap()),
+            }))
+        }
+    }
+    let now = crate::auth::now_ts();
+    let bundle = pool_bundle(xwing, now);
+    let (kept, addr) = sign_v3_window_routed(bundle.clone(), 1, now - 60, now + 86_400);
+    let item = key_envelope_for(
+        &bundle,
+        &EncryptedContentIdentityV1::new(Digest32::new([0x31; 32]), 4096).unwrap(),
+    );
+    let parsed = crate::custody_pool_descriptor::parse_pool_address(&addr).unwrap();
+    let bootstrap = PoolMemberRouteV2::new(parsed.peer_did().to_string()).unwrap();
+    let transport = PartialPoolTransport {
+        bootstrap: parsed.peer_did().to_string(),
+        desc: kept.clone(),
+    };
+    let started = tokio::time::Instant::now();
+    let answer = refreshed_descriptor(
+        &PoolSessionClient::new(transport),
+        &kept,
+        Some(bootstrap),
+        Some(&item),
+        now,
+    )
+    .await;
+    assert_eq!(answer, None);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "quorum confirmation should return immediately without waiting for offline bootstrap, elapsed={:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_refresh_picks_up_newer_sequence_when_bootstrap_is_offline() {
+    struct NewerMemberTransport {
+        bootstrap: String,
+        newer_peer: String,
+        current: SignedPoolDescriptorAnyV1,
+        newer: SignedPoolDescriptorAnyV1,
+    }
+    #[async_trait::async_trait]
+    impl PoolSessionTransport for NewerMemberTransport {
+        async fn call(
+            &self,
+            route: &PoolMemberRouteV2,
+            _op: &'static str,
+            _class: PoolCallClass,
+            _body: Value,
+        ) -> Result<Value, PoolTransportError> {
+            if route.peer_did() == self.bootstrap {
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                return Err(PoolTransportError::Unreachable);
+            }
+            let chosen = if route.peer_did() == self.newer_peer {
+                &self.newer
+            } else {
+                &self.current
+            };
+            Ok(serde_json::json!({
+                "status": "ok",
+                "descriptor_b64": base64::engine::general_purpose::STANDARD.encode(chosen.canonical_bytes().unwrap()),
+            }))
+        }
+    }
+    let now = crate::auth::now_ts();
+    let bundle = pool_bundle(xwing, now);
+    let (kept, addr) = sign_v3_window_routed(bundle.clone(), 1, now - 60, now + 86_400);
+    let (newer, _) = sign_v3_window_routed(bundle.clone(), 2, now, now + 86_400);
+    let item = key_envelope_for(
+        &bundle,
+        &EncryptedContentIdentityV1::new(Digest32::new([0x32; 32]), 4096).unwrap(),
+    );
+    let parsed = crate::custody_pool_descriptor::parse_pool_address(&addr).unwrap();
+    let bootstrap = PoolMemberRouteV2::new(parsed.peer_did().to_string()).unwrap();
+    let newer_peer = kept.verify(now).unwrap().members()[1]
+        .route()
+        .peer_did()
+        .to_string();
+    let transport = NewerMemberTransport {
+        bootstrap: parsed.peer_did().to_string(),
+        newer_peer,
+        current: kept.clone(),
+        newer: newer.clone(),
+    };
+    let started = tokio::time::Instant::now();
+    let answer = refreshed_descriptor(
+        &PoolSessionClient::new(transport),
+        &kept,
+        Some(bootstrap),
+        Some(&item),
+        now,
+    )
+    .await;
+    assert_eq!(answer, Some(newer));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "newer descriptor from healthy member should return immediately, elapsed={:?}",
+        started.elapsed()
     );
 }
 
@@ -1430,7 +1554,11 @@ async fn expired_known_pool_renews_via_helpers_and_cooldown_bounds_creator_wait(
     .await;
     assert_eq!(renewed_count, 0);
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
-    assert_eq!(silent.0.load(Ordering::SeqCst), 1);
+    let first_calls = silent.0.load(Ordering::SeqCst);
+    assert!(
+        (1..=3).contains(&first_calls),
+        "unexpected fan-out count: {first_calls}"
+    );
 
     let second = renew_expired_known_pools_with_cooldown(
         &reader,
@@ -1443,7 +1571,7 @@ async fn expired_known_pool_renews_via_helpers_and_cooldown_bounds_creator_wait(
     assert_eq!(second, 0);
     assert_eq!(
         silent.0.load(Ordering::SeqCst),
-        1,
+        first_calls,
         "cooldown must avoid hitting unreachable peer again on every Creator load"
     );
 
