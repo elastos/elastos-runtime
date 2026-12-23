@@ -134,7 +134,7 @@ async fn an_item_of_a_rolled_over_epoch_still_refreshes_its_known_pool() {
     assert!(original
         .verify(NOW)
         .is_ok_and(|v| v.epoch_for(&rolled_item).is_none()));
-    let transport = FakeTransport::describing(&[updated.clone()]);
+    let transport = FakeTransport::describing(std::slice::from_ref(&updated));
     let pools = known_pool_candidates(
         &data_dir,
         &PoolSessionClient::new(&transport),
