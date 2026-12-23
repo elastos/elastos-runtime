@@ -58,6 +58,7 @@ function importActionHarness({ withoutUuid = false, failImport = false } = {}) {
   let ids = 0;
   const page = new Function("fetch", "crypto", "marketListingStartFromInput", `
     const homeToken = "fixture-home-token";
+    const state = { mediaListings: [] };
     let importInFlight = false;
     const els = { importInput: { value: "" }, importSubmit: {
       disabled: false, setAttribute() {}, removeAttribute() {}
@@ -246,4 +247,103 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   page.renderExploreSections();
   assert.match(page.els.storeSections.innerHTML, /Creator-only film/);
   assert.doesNotMatch(page.els.storeSections.innerHTML, /Added clip|Loading the market/);
+});
+
+test("legacy direct-link import opens the offer sheet for an available listing and falls back on error", async () => {
+  const source = readFileSync(PAGE, "utf8");
+  const extractFn = (name) => {
+    const start = source.indexOf(`async function ${name}(`);
+    assert.ok(start > 0, `${name} is in marketplace.js`);
+    const end = source.indexOf("\n  }\n", start);
+    assert.ok(end > start);
+    return source.slice(start, end + 4);
+  };
+  const functions = ["importListing", "postObjectProvider", "loadMediaData"].map(extractFn).join("\n");
+  const cid = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+  const ledger = "0x" + "1".repeat(40);
+  const tokenId = "0x12";
+  const row = {
+    schema: "elastos.library.runtime-custody-listing/v1",
+    mint_id: "ab".repeat(32),
+    display_name: "Direct Link Clip",
+    listing_uri: `elastos://${cid}`,
+    metadata_cid: cid,
+    content_kind: "media",
+    mime_type: "video/mp4",
+    codecs: "avc1.640028",
+    chain_namespace: "eip155:8453",
+    ledger,
+    token_id: tokenId,
+    seller_address: "0x" + "2".repeat(40),
+    price: "0x38d7ea4c68000",
+    pay_token: "0x" + "0".repeat(40),
+    quantity: "0x3",
+    published_at: null,
+    access_state: "available",
+    purchase_in_flight: false,
+    availability: {
+      schema: "elastos.library.runtime-custody-availability-summary/v1",
+      status: "last_verified_fetch",
+      checked_at: 1800000000,
+      observed_replicas: 0,
+      required_replicas: 1,
+      recheck_before_buy: true,
+      recheck_before_open: true,
+      receipt_digest: "",
+    },
+  };
+  const payload = { schema: "elastos.library.runtime-custody-listings/v1", truncated: false, listings: [row] };
+  const makePage = (failFollowUp) => {
+    const readStarts = [];
+    const opened = [];
+    const noted = [];
+    const toasts = [];
+    const page = new Function(
+      "fetch", "parseRuntimeCustodyListings", "marketListingStartFromInput",
+      "readStarts", "opened", "noted", "toasts", "failFollowUp",
+      `
+      let importInFlight = false, mediaReadSeq = 0;
+      const homeToken = "t", state = { mediaListings: [], mediaTruncated: false, mediaRejected: 0, mediaLoadError: null };
+      const els = { importInput: { value: "", setAttribute() {} }, importSubmit: { disabled: false, setAttribute() {}, removeAttribute() {} } };
+      const newActionId = () => "act";
+      const legacyListingUriFromLink = (value) => value;
+      const publicError = (value) => value;
+      const fetchWithTimeout = (url, init) => fetch(url, init);
+      const showToast = (msg, isErr) => toasts.push({ msg, isErr });
+      const render = () => {};
+      const noteListingOnCard = (listing) => noted.push(listing);
+      const openOfferSheet = (listing) => opened.push(listing);
+      const readMarketListing = async (start) => {
+        readStarts.push(start);
+        if (start.token_uri) return { legacy: true };
+        if (failFollowUp) throw new Error("market offline");
+        return { legacy: false, listing: { item: start.item, asset: { uri: "elastos://${cid}" }, offers: [] } };
+      };
+      ${functions}
+      return { importListing, state, els };
+    `,
+    )(async (route) => {
+      const data = route.endsWith("list_runtime_custody")
+        ? { status: "ok", data: payload }
+        : { status: "ok", data: { mint_id: row.mint_id } };
+      return { ok: true, json: async () => data };
+    }, parseRuntimeCustodyListings, marketListingStartFromInput, readStarts, opened, noted, toasts, failFollowUp);
+    return { page, readStarts, opened, noted, toasts };
+  };
+
+  const okCase = makePage(false);
+  await okCase.page.importListing(`elastos://${cid}`);
+  assert.deepEqual(okCase.readStarts, [
+    { token_uri: `elastos://${cid}` },
+    { item: { ledger, token_id: tokenId } },
+  ]);
+  assert.equal(okCase.noted.length, 1);
+  assert.equal(okCase.opened.length, 1);
+  assert.equal(okCase.opened[0].item.token_id, tokenId);
+
+  const fallbackCase = makePage(true);
+  await fallbackCase.page.importListing(`elastos://${cid}`);
+  assert.equal(fallbackCase.opened.length, 0);
+  assert.equal(fallbackCase.page.state.mediaListings.length, 1);
+  assert.equal(fallbackCase.toasts.at(-1)?.isErr, false);
 });

@@ -4671,10 +4671,33 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           showToast("That item could not be loaded.", true);
           return;
         }
-        await postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId);
+        const beforeMints = new Set(state.mediaListings.map((item) => item.mintId));
+        const normalizedUri = legacyListingUriFromLink(link);
+        const importAnswer = await postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId);
         els.importInput.value = "";
         showToast("Listing added.", false);
         await loadMediaData();
+        const importedMintId = String(importAnswer?.mint_id || importAnswer?.content_security?.mint_id || "");
+        const imported = state.mediaListings.find((item) =>
+          (importedMintId && item.mintId === importedMintId)
+          || (!beforeMints.has(item.mintId) && item.accessState === "available")
+          || item.listingUri === normalizedUri,
+        );
+        if (imported && imported.accessState === "available" && imported.ledger && imported.tokenId
+            && typeof readMarketListing === "function" && typeof openOfferSheet === "function") {
+          try {
+            const followUp = await readMarketListing(
+              { item: { ledger: imported.ledger, token_id: imported.tokenId } },
+              newActionId(),
+            );
+            if (!followUp.legacy) {
+              noteListingOnCard(followUp.listing);
+              openOfferSheet(followUp.listing);
+            }
+          } catch {
+            // Keep the verified shelf card when live market offers cannot be read yet.
+          }
+        }
         return;
       }
       els.importInput.value = "";
