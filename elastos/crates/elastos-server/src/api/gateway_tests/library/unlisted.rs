@@ -502,6 +502,35 @@ async fn metadata_store(
     private: PrivateRead,
     bytes: Option<Vec<u8>>,
 ) -> Arc<MarketMetadataStore> {
+    metadata_store_with_consent(buyer, asset, private, bytes, true).await
+}
+
+async fn enable_public_metadata_consent(data_dir: &std::path::Path) {
+    let guard = crate::public_metadata_consent::acquire_public_state_lock(
+        data_dir,
+        crate::public_metadata_consent::STATE_LOCK_BUDGET,
+    )
+    .await
+    .unwrap();
+    crate::public_metadata_consent::write_consent(
+        data_dir,
+        crate::public_metadata_consent::ConsentState::Enabled,
+        "principal:test",
+        &guard,
+    )
+    .unwrap();
+}
+
+async fn metadata_store_with_consent(
+    buyer: &AdoptionBuyer,
+    asset: &TwoRuntimeMarketAsset,
+    private: PrivateRead,
+    bytes: Option<Vec<u8>>,
+    consent_enabled: bool,
+) -> Arc<MarketMetadataStore> {
+    if consent_enabled {
+        enable_public_metadata_consent(buyer.runtime.path()).await;
+    }
     let store = Arc::new(MarketMetadataStore {
         private,
         content: buyer.content.clone(),
@@ -542,6 +571,23 @@ async fn public_ipfs_fallback_reaches_pool_after_no_holder() {
     viewer(&buyer, &item, true).await.unwrap();
     assert_eq!(store.reads.load(Ordering::SeqCst), 1);
     assert_eq!(carrier.1.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn public_ipfs_fallback_refused_without_explicit_consent() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let (asset, buyer, item, carrier) = fixture(true).await;
+    let bytes =
+        asset.shared_content.lock().unwrap()[&asset.package.metadata_cid]["metadata.json"].clone();
+    let store =
+        metadata_store_with_consent(&buyer, &asset, PrivateRead::NoHolder, Some(bytes), false)
+            .await;
+    assert_eq!(
+        viewer(&buyer, &item, true).await,
+        Err(PublicWebViewerError::PoolUnresolved)
+    );
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(carrier.1.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -972,7 +972,7 @@ function startServer() {
     [mediaErrorToken]: { catalogFailuresRemaining: 0 },
     [mediaMalformedToken]: { catalogFailuresRemaining: 0 },
     [mediaEmptyToken]: { catalogFailuresRemaining: 0 },
-    [marketRetryToken]: firstLoadScenario(1),
+    [marketRetryToken]: firstLoadScenario(5),
     [marketDownToken]: firstLoadScenario(Number.POSITIVE_INFINITY),
     [marketUnpricedToken]: {
       catalogFailuresRemaining: 0,
@@ -2370,6 +2370,25 @@ async function runCatalogCardScenario(browser, port, state, requestLog) {
     await buyCard.locator('.card-actions > [data-action="buy-listing"]').click();
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     assert(listingReads() === 0, "A row with its claim and offers opens its sheet without a read", listingReads());
+    const catalogFirstBuySheet = await frame.locator("#detail-modal").evaluate((node) => ({
+      statusText: node.querySelector(".offer-sheet-status")?.textContent || "",
+      buyButtons: [...node.querySelectorAll('[data-action="buy-offer"]')].map((button) => ({
+        disabled: Boolean(button.disabled),
+        ariaDisabled: button.getAttribute("aria-disabled"),
+      })),
+      connectPoolCount: node.querySelectorAll('[data-action="connect-default-pool"]').length,
+    }));
+    assert(
+      catalogFirstBuySheet.statusText.includes(
+        "This item's hosting pool availability has not been checked yet. ElastOS will check after purchase.",
+      )
+        && catalogFirstBuySheet.buyButtons.length > 0
+        && catalogFirstBuySheet.buyButtons.every((button) => !button.disabled && button.ariaDisabled !== "true")
+        && catalogFirstBuySheet.connectPoolCount === 0
+        && listingReads() === 0,
+      "Catalog-first Buy sheet must warn about unchecked hosting pool availability without blocking Buy, showing Connect pool, or reading /listing",
+      catalogFirstBuySheet,
+    );
     await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
 
     // Open builds a copy by the item's own claim and opens it in its viewer.
@@ -5003,7 +5022,7 @@ async function run() {
     // this Home's own items off as the market, and a first read that fails
     // is asked once more on its own, without the person pressing refresh.
     // The All landing reads each of the five kinds at once, so one read of
-    // the market is five requests, and it fails when any of them does.
+    // the market is five requests, and it retries on its own when all fail.
     const marketReads = (token) => requestLog.filter((entry) =>
       entry.token === token && entry.path === "/api/apps/marketplace/items").length / 5;
     await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketRetryToken)}`);

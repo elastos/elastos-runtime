@@ -790,6 +790,9 @@ async function testMarketplacePlaybackCapabilityProperty() {
   const mc = await import(
     pathToFileURL(`${REPO_ROOT}/capsules/marketplace/browser/src/market-card.js`).href
   );
+  const ci = await import(
+    pathToFileURL(`${REPO_ROOT}/capsules/marketplace/browser/src/catalog-item.js`).href
+  );
   const compatibilities = ["elastos", "elastos_legacy", "incompatible_lit", "incompatible", "unknown"];
   const readabilities = ["verified", "unverified", "foreign", "unknown"];
   const opTypes = [0, 1, 2];
@@ -803,6 +806,35 @@ async function testMarketplacePlaybackCapabilityProperty() {
     };
     const cardHtml = mc.catalogCardControl(row, { action: "buy" });
     const secondary = mc.catalogSecondaryActions({ action: "buy", compatibility });
+    const catalogCid = "bafybeigvnnulsmbnexrvyspkzpem6qjcgsbu4zjkefisghju6vuo7c7rs4";
+    const seller = `0x${"c".repeat(40)}`;
+    const payToken = `0x${"d".repeat(40)}`;
+    const catalogRow = ci.catalogItemFromAnswer({
+      ledger: row.ledger,
+      tokenId: row.tokenId,
+      displayName: "Property Test Item",
+      contentCategory: "video",
+      price: "1000000",
+      payToken,
+      quantity: 1,
+      playbackCompatibility: compatibility,
+      item: { chain_namespace: "eip155:8453", network: "base", ledger: row.ledger, token_id: row.tokenId },
+      assetUri: `elastos://${catalogCid}`,
+      offers: [{ seller, price: "0xf4240", payToken, quantity: "0x1" }],
+      cardAction: "buy",
+    });
+    const offerListing = ci.offerListingFromCatalogRow(catalogRow);
+    if (compatibility === "incompatible_lit" || compatibility === "incompatible") {
+      assert.equal("custodyRoute" in offerListing, false, `${compatibility} must omit custodyRoute`);
+      assert.equal(ml.buyOpenWarning(offerListing), "", `${compatibility} must omit availability warning`);
+    } else {
+      assert.equal(offerListing.custodyRoute, "unknown", `${compatibility} must mark custodyRoute unknown`);
+      assert.equal(
+        ml.buyOpenWarning(offerListing),
+        ml.BUY_OPEN_UNKNOWN_WARNING,
+        `${compatibility} must emit BUY_OPEN_UNKNOWN_WARNING`,
+      );
+    }
     if (compatibility === "incompatible_lit" || compatibility === "incompatible") {
       assert.doesNotMatch(cardHtml, /data-action="buy-listing"|>Buy</, `${compatibility} card offered Buy: ${cardHtml}`);
       assert.ok(

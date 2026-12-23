@@ -481,15 +481,35 @@ export const CUSTODY_ELSEWHERE_REFUSAL_COPY =
 
 /** The Buy sheet's note when no pool this Home knows keeps the item. */
 export const BUY_OPEN_UNRESOLVED_WARNING = "This item's hosting pool is not connected to this Home yet.";
+/**
+ * The Buy sheet's note for a catalog-first offer sheet opened without a
+ * listing read: this Home has not checked hosting pool availability yet.
+ */
+export const BUY_OPEN_UNKNOWN_WARNING =
+  "This item's hosting pool availability has not been checked yet. ElastOS will check after purchase.";
 
 /**
  * The Buy sheet's note for an item this person does not hold whose listing
- * says `custody_route: "unresolved"`, else "". It never blocks the Buy (D1)
- * and reads nothing: it uses the listing the sheet shows.
+ * says `custody_route: "unresolved"` or whose catalog-first sheet carries
+ * `custodyRoute: "unknown"`, else "". It never blocks the Buy (D1) and reads
+ * nothing: it uses the listing the sheet shows.
  */
 export function buyOpenWarning(listing) {
   const held = listing.accessState === "purchased" || listing.accessState === "creator";
-  return !held && listing.custodyRoute === "unresolved" ? BUY_OPEN_UNRESOLVED_WARNING : "";
+  if (
+    held
+    || listing.asset?.readability === "foreign"
+    || isMarketplaceOfferBuyBlocked({ compatibility: listing.playbackCompatibility })
+  ) {
+    return "";
+  }
+  if (listing.custodyRoute === "unresolved") {
+    return BUY_OPEN_UNRESOLVED_WARNING;
+  }
+  if (listing.custodyRoute === "unknown") {
+    return BUY_OPEN_UNKNOWN_WARNING;
+  }
+  return "";
 }
 
 /**

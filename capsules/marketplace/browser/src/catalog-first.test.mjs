@@ -20,7 +20,14 @@ import {
   offerListingFromCatalogRow,
 } from "./catalog-item.js";
 import { catalogCardControl, catalogSecondaryActions, cardMenuMarkup } from "./market-card.js";
-import { NO_REACHABLE_HOLDER_COPY, downloadRefusalCopy, marketItemClaim, parseBuyOfferAnswer } from "./market-listing.js";
+import {
+  BUY_OPEN_UNKNOWN_WARNING,
+  NO_REACHABLE_HOLDER_COPY,
+  buyOpenWarning,
+  downloadRefusalCopy,
+  marketItemClaim,
+  parseBuyOfferAnswer,
+} from "./market-listing.js";
 import { cheapestPlan, elaCityChannelUrl, shopActionMarkup, shopFromAnswer } from "./shop-card.js";
 
 const LEDGER = `0x${"ab".repeat(20)}`;
@@ -167,12 +174,24 @@ test("the offer sheet opens from the catalog row and buys exactly the row's clai
   assert.equal(listing.asset.title, "Field notes, vol. 1");
   assert.equal(listing.asset.coverCid, CID);
   assert.equal(listing.asset.readability, "unknown");
+  assert.equal(listing.custodyRoute, "unknown");
+  assert.equal(buyOpenWarning(listing), BUY_OPEN_UNKNOWN_WARNING);
   assert.equal(listing.accessState, "available");
   assert.equal(listing.item.operative, row.operative);
   assert.deepEqual(listing.offers, row.offers);
   assert.notEqual(listing.offers, row.offers, "the sheet may rewrite its offers; the row keeps its own");
   assert.equal("buyerBalances" in listing, false, "no balance is shown before Confirm");
   assert.equal(offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ offers: [] })), {}), null);
+  for (const compatibility of ["elastos", "elastos_legacy", "unknown"]) {
+    const compatListing = offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ playbackCompatibility: compatibility })));
+    assert.equal(compatListing.custodyRoute, "unknown", compatibility);
+    assert.equal(buyOpenWarning(compatListing), BUY_OPEN_UNKNOWN_WARNING, compatibility);
+  }
+  for (const compatibility of ["incompatible_lit", "incompatible"]) {
+    const blockedListing = offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ playbackCompatibility: compatibility })));
+    assert.equal("custodyRoute" in blockedListing, false, compatibility);
+    assert.equal(buyOpenWarning(blockedListing), "", compatibility);
+  }
 });
 
 test("Confirm names an item the market cannot sell as its own refusal", () => {

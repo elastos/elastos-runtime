@@ -126,20 +126,22 @@ export function catalogNeedsListingRead(row) {
  * The offer sheet's listing for a row that has everything a Buy needs, or
  * `null`. `presentation` is what this Home's metadata read learned (title,
  * cover). Readability is not known without a listing read, so it is
- * `unknown`, which the sheet treats as nothing to say. No balance is shown:
- * Confirm reports low funds.
+ * `unknown`, which the sheet treats as nothing to say. Non-blocked rows carry
+ * `custodyRoute: "unknown"` so the Buy sheet notes that hosting pool
+ * availability has not been checked yet without blocking Buy or adding a
+ * listing read. No balance is shown: Confirm reports low funds.
  */
 export function offerListingFromCatalogRow(row, presentation = {}) {
   if (catalogNeedsListingRead(row)) {
     return null;
   }
-  const readability = row.playbackCompatibility === "incompatible_lit" || row.playbackCompatibility === "incompatible"
-    ? "foreign"
-    : "unknown";
+  const blocked = row.playbackCompatibility === "incompatible_lit" || row.playbackCompatibility === "incompatible";
+  const readability = blocked ? "foreign" : "unknown";
   return {
     item: { ...row.item, operative: row.operative },
     opType: Number(row.opType) || 0,
     playbackCompatibility: row.playbackCompatibility || "unknown",
+    ...(blocked ? {} : { custodyRoute: "unknown" }),
     asset: {
       uri: row.assetUri,
       title: String(presentation.title || row.displayName || ""),

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { cardIdentityKey, createCardOverrides, overrideFromBuyOutcome, overrideFromOpenRefusal } from "./card-overrides.js";
 import { catalogItemFromAnswer, offerListingFromCatalogRow } from "./catalog-item.js";
 import { RUNTIME_CUSTODY_MINT_ID } from "./listing.js";
-import { marketItemClaim, marketItemKey } from "./market-listing.js";
+import { BUY_OPEN_UNKNOWN_WARNING, buyOpenWarning, marketItemClaim, marketItemKey } from "./market-listing.js";
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const PAGE_JS = readFileSync(here("../marketplace.js"), "utf8");
@@ -147,6 +147,8 @@ test("Buy opens the offer sheet from the catalog's own offers, with no chain rea
   assert.equal(page.calls.reads.length, 0);
   assert.equal(page.calls.sheets.length, 1);
   assert.equal(page.calls.sheets[0].offers[0].seller, SELLER);
+  assert.equal(page.calls.sheets[0].custodyRoute, "unknown");
+  assert.equal(buyOpenWarning(page.calls.sheets[0]), BUY_OPEN_UNKNOWN_WARNING);
 });
 
 test("Buy reads the listing once, with the click's action id, when the row has no offer", async () => {

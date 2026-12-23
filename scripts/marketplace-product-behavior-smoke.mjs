@@ -5,6 +5,13 @@ import { resolve } from "node:path";
 import { catalogCardControl } from "../capsules/marketplace/browser/src/market-card.js";
 import { effectiveCardAction } from "../capsules/marketplace/browser/src/card-overrides.js";
 import {
+  catalogItemFromAnswer,
+  offerListingFromCatalogRow,
+} from "../capsules/marketplace/browser/src/catalog-item.js";
+import {
+  BUY_OPEN_UNKNOWN_WARNING,
+  BUY_OPEN_UNRESOLVED_WARNING,
+  buyOpenWarning,
   isMarketplaceOfferBuyBlocked,
   offerRightsSummary,
   offerSheetReadabilityCopy,
@@ -575,5 +582,47 @@ assert(
     && !js.includes("Downloaded. The copy is in your Library."),
   "Marketplace must show a download in progress until it finishes, wherever the item is shown.",
 );
+
+// Catalog-first Buy communicates unchecked hosting pool availability without
+// reading `/listing` or blocking Buy, while incompatible rows omit it and
+// explicit `unresolved` listings keep the stronger warning.
+{
+  const ledger = `0x${"ab".repeat(20)}`;
+  const seller = `0x${"cd".repeat(20)}`;
+  const usdc = `0x${"ef".repeat(20)}`;
+  const cid = "bafybeigvnnulsmbnexrvyspkzpem6qjcgsbu4zjkefisghju6vuo7c7rs4";
+  const makeRow = (playbackCompatibility) => catalogItemFromAnswer({
+    ledger,
+    tokenId: "0x2a",
+    displayName: "Field notes",
+    contentCategory: "video",
+    price: "1000000",
+    payToken: usdc,
+    quantity: 1,
+    playbackCompatibility,
+    item: { chain_namespace: "eip155:8453", network: "base", ledger, token_id: "0x2a" },
+    assetUri: `elastos://${cid}`,
+    offers: [{ seller, price: "0xf4240", payToken: usdc, quantity: "0x1" }],
+    cardAction: "buy",
+  });
+  const buyableListing = offerListingFromCatalogRow(makeRow("elastos"));
+  assert(
+    buyableListing.custodyRoute === "unknown"
+      && buyOpenWarning(buyableListing) === BUY_OPEN_UNKNOWN_WARNING,
+    "Catalog-first buyable row must carry custodyRoute=unknown and show the unchecked availability warning.",
+    buyableListing,
+  );
+  const blockedListing = offerListingFromCatalogRow(makeRow("incompatible_lit"));
+  assert(
+    !("custodyRoute" in blockedListing) && buyOpenWarning(blockedListing) === "",
+    "Incompatible catalog-first row must omit custodyRoute and stay silent on hosting pool warning.",
+    blockedListing,
+  );
+  assert(
+    buyOpenWarning({ accessState: "available", asset: { readability: "verified" }, custodyRoute: "unresolved" })
+      === BUY_OPEN_UNRESOLVED_WARNING,
+    "Explicit unresolved listing must keep BUY_OPEN_UNRESOLVED_WARNING.",
+  );
+}
 
 console.log("marketplace-product-behavior-smoke: OK");

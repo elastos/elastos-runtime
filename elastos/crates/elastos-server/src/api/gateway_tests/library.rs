@@ -20659,17 +20659,38 @@ async fn foreign_pool_resumed_unraised_attempt_raises_its_wallet_request() {
     // Wallet request never raised: its stage is intact, and no transaction
     // effect exists for its request.
     let root = crate::auth::principal_localhost_root(&buyer.buyer.principal_id);
-    let effects = rooted_localhost_fs_path(
+    let uri = format!("{root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+    let effects = rooted_localhost_fs_path(buyer.runtime.path(), &uri).unwrap();
+    let bytes = crate::auth::read_principal_root_object(
         buyer.runtime.path(),
-        &format!("{root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json"),
+        &buyer.buyer.principal_id,
+        &root,
+        &uri,
+        &effects,
+    )
+    .expect("the first press recorded its effect");
+    let mut store: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let recorded = store["effects"][0]
+        .as_object_mut()
+        .expect("the first press recorded one effect");
+    recorded.insert("state".to_string(), json!("prepared"));
+    recorded.remove("approval_snapshot");
+    let encoded = serde_json::to_vec_pretty(&store).unwrap();
+    crate::auth::write_principal_root_object(
+        buyer.runtime.path(),
+        &buyer.buyer.principal_id,
+        &root,
+        &uri,
+        &effects,
+        &encoded,
     )
     .unwrap();
-    std::fs::remove_file(&effects).expect("the first press recorded its effect");
     crate::protected_content_runtime::tests::install_runtime_custody_composition_for_test(
         buyer._own_pool.as_ref().unwrap(),
         buyer.runtime.path(),
     );
     buyer.wallet.clear_requests().await;
+    buyer.wallet.provider.approvals.lock().await.clear();
     let (_, resumed) = post_library(
         buyer.app.clone(),
         &buyer.market_token,

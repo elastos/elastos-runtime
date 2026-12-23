@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   BUY_OFFER_COMPLETE_SCHEMA_V1,
   BUY_OFFER_PROGRESS_SCHEMA_V1,
+  BUY_OPEN_UNKNOWN_WARNING,
   BUY_OPEN_UNRESOLVED_WARNING,
   CUSTODY_ELSEWHERE_COPY,
   CUSTODY_ELSEWHERE_PURCHASE_COPY,
@@ -810,17 +811,28 @@ test("a buy is never refused because the item's pool cannot be reached", () => {
   assert.notEqual(parseBuyOfferAnswer({ status: "error", code: "custody_elsewhere" }).kind, "custody_elsewhere");
 });
 
-test("the Buy sheet notes, without blocking, an item whose pool is not connected", () => {
+test("the Buy sheet notes, without blocking, an item whose pool is not connected or not yet checked", () => {
   const listing = (extra) => ({ accessState: "available", asset: { readability: "verified" }, ...extra });
   assert.equal(buyOpenWarning(listing({ custodyRoute: "unresolved" })), BUY_OPEN_UNRESOLVED_WARNING);
   assert.equal(BUY_OPEN_UNRESOLVED_WARNING, "This item's hosting pool is not connected to this Home yet.");
+  assert.equal(buyOpenWarning(listing({ custodyRoute: "unknown" })), BUY_OPEN_UNKNOWN_WARNING);
+  assert.equal(
+    BUY_OPEN_UNKNOWN_WARNING,
+    "This item's hosting pool availability has not been checked yet. ElastOS will check after purchase.",
+  );
   // A route not stated, or a known pool, says nothing.
   assert.equal(buyOpenWarning(listing({})), "");
   assert.equal(buyOpenWarning(listing({ asset: { readability: "unknown" } })), "");
   assert.equal(buyOpenWarning(listing({ custodyRoute: "pool" })), "");
-  // An item this person holds is not for them to buy.
-  for (const accessState of ["purchased", "creator"]) {
-    assert.equal(buyOpenWarning(listing({ accessState, custodyRoute: "unresolved" })), "", accessState);
+  // An item this person holds, a foreign item, or a blocked incompatible item says nothing.
+  for (const route of ["unresolved", "unknown"]) {
+    for (const accessState of ["purchased", "creator"]) {
+      assert.equal(buyOpenWarning(listing({ accessState, custodyRoute: route })), "", `${accessState}:${route}`);
+    }
+    assert.equal(buyOpenWarning(listing({ asset: { readability: "foreign" }, custodyRoute: route })), "", `foreign:${route}`);
+    for (const playbackCompatibility of ["incompatible_lit", "incompatible"]) {
+      assert.equal(buyOpenWarning(listing({ playbackCompatibility, custodyRoute: route })), "", `${playbackCompatibility}:${route}`);
+    }
   }
 });
 
