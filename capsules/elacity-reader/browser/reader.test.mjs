@@ -11,6 +11,7 @@ import {
   parseViewerPartData,
   readLaunchContext,
 } from "./reader.js";
+import { parseCsvRows } from "./render.js";
 
 const MINT = "a".repeat(64);
 const HANDLE = "b".repeat(64);
@@ -322,4 +323,13 @@ test("every object reply of the Runtime viewer contract parses", () => {
     });
     assert.ok(bytes.length > 0, name);
   }
+});
+
+test("parseCsvRows handles quoted commas, escaped quotes, CRLF, and trailing blank lines", () => {
+  const rows = parseCsvRows('Title,Note,Tag\r\n"Dawn, chorus","Said ""hi""",field\r\nPlain,Row,ok\r\n\r\n');
+  assert.deepEqual(rows, [
+    ["Title", "Note", "Tag"],
+    ["Dawn, chorus", 'Said "hi"', "field"],
+    ["Plain", "Row", "ok"],
+  ]);
 });

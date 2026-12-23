@@ -25,12 +25,20 @@ body {
 
 .reader-bar {
   display: flex;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 10px 16px;
   align-items: center;
   justify-content: space-between;
   padding: 10px 16px;
   border-bottom: 1px solid rgba(214, 222, 240, 0.12);
   background: #14171f;
+}
+
+.reader-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .reader-kind {
@@ -39,6 +47,154 @@ body {
   font-size: 0.8125rem;
   letter-spacing: 0.04em;
   text-transform: uppercase;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reader-format {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(214, 222, 240, 0.18);
+  background: rgba(244, 247, 251, 0.07);
+  color: #d6def0;
+  font-size: 0.7rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.reader-view-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.reader-view-tools[hidden] {
+  display: none;
+}
+
+.reader-tool {
+  min-height: 36px;
+  min-width: 36px;
+  padding: 4px 10px;
+  border: 1px solid rgba(214, 222, 240, 0.22);
+  border-radius: 999px;
+  background: rgba(244, 247, 251, 0.06);
+  color: #f4f7fb;
+  font: inherit;
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+
+.reader-tool:hover:not(:disabled) {
+  background: rgba(244, 247, 251, 0.14);
+}
+
+.reader-tool:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.reader-zoom-value {
+  min-width: 4.5ch;
+  text-align: center;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  color: #d6def0;
+}
+
+.view-csv {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  height: 100%;
+  overflow: hidden;
+}
+
+.csv-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid rgba(214, 222, 240, 0.12);
+  background: #10131a;
+}
+
+.csv-summary {
+  margin: 0;
+  color: #aab4c8;
+  font-size: 0.8125rem;
+}
+
+.csv-search {
+  min-height: 34px;
+  width: min(260px, 100%);
+  padding: 4px 10px;
+  border: 1px solid rgba(214, 222, 240, 0.22);
+  border-radius: 8px;
+  background: #14171f;
+  color: #f4f7fb;
+  font: inherit;
+  font-size: 0.875rem;
+}
+
+.csv-scroll {
+  overflow: auto;
+}
+
+.csv-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+  color: #e6ebf5;
+}
+
+.csv-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #191d27;
+  color: #f4f7fb;
+  text-align: left;
+  font-weight: 600;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(214, 222, 240, 0.2);
+  white-space: nowrap;
+}
+
+.csv-table tbody td {
+  padding: 7px 12px;
+  border-bottom: 1px solid rgba(214, 222, 240, 0.08);
+  vertical-align: top;
+}
+
+.csv-table tbody tr:hover td {
+  background: rgba(244, 247, 251, 0.04);
+}
+
+.csv-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 16px;
+  border-top: 1px solid rgba(214, 222, 240, 0.12);
+  background: #10131a;
+}
+
+.csv-page-status {
+  font-size: 0.8125rem;
+  color: #aab4c8;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 640px) {
+  .reader-tool,
+  .reader-step,
+  .csv-search {
+    min-height: 44px;
+  }
 }
 
 .reader-controls {

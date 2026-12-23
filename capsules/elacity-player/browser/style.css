@@ -23,6 +23,34 @@ body {
   overflow: hidden;
 }
 
+.player-title-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  padding: calc(12px + env(safe-area-inset-top, 0px)) 16px 28px;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0) 100%);
+  color: #f4f7fb;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 200ms ease;
+  z-index: 2;
+}
+
+.player-title-bar[hidden] {
+  display: none;
+}
+
+.player-title-bar.is-idle {
+  opacity: 0;
+}
+
 .player-status {
   position: absolute;
   right: 16px;

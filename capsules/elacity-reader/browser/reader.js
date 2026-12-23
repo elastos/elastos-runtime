@@ -545,11 +545,23 @@ export function createReaderController({
   const openLibraryButton = documentObject.getElementById("reader-open-library");
   const status = documentObject.getElementById("reader-status");
   const kindLabel = documentObject.getElementById("reader-kind");
+  const formatBadge = documentObject.getElementById("reader-format");
   const controls = documentObject.getElementById("reader-controls");
   const previousButton = documentObject.getElementById("reader-previous");
   const nextButton = documentObject.getElementById("reader-next");
   const position = documentObject.getElementById("reader-position");
+  const viewTools = documentObject.getElementById("reader-view-tools");
+  const zoomOutButton = documentObject.getElementById("reader-zoom-out");
+  const zoomInButton = documentObject.getElementById("reader-zoom-in");
+  const zoomValueLabel = documentObject.getElementById("reader-zoom-value");
+  const fullscreenButton = documentObject.getElementById("reader-fullscreen");
   const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
+  const rawTitle = (
+    readSearchParam(locationObject, "title") ||
+    readSearchParam(locationObject, "name") ||
+    ""
+  ).trim().slice(0, 120);
+  let activeZoom = 1;
   // Home renews this frame's launch authority before it expires; every
   // request reads the current token.
   let homeToken = launchHomeToken;
@@ -585,8 +597,50 @@ export function createReaderController({
     } catch {}
     view = null;
     pager = null;
+    activeZoom = 1;
     controls.hidden = true;
+    if (viewTools) viewTools.hidden = true;
+    if (formatBadge) formatBadge.hidden = true;
+    if (zoomValueLabel) zoomValueLabel.textContent = "100%";
   }
+
+  function formatLabelForContentType(contentType) {
+    const type = String(contentType || "").split(";")[0].trim().toLowerCase();
+    const map = {
+      "application/pdf": "PDF",
+      "text/csv": "CSV",
+      "application/json": "JSON",
+      "text/markdown": "MD",
+      "text/plain": "TXT",
+      "image/png": "PNG",
+      "image/jpeg": "JPEG",
+      "image/webp": "WEBP",
+      "image/gif": "GIF",
+      "image/bmp": "BMP",
+      "image/avif": "AVIF",
+      "application/epub+zip": "EPUB",
+      "application/vnd.comicbook+zip": "CBZ",
+      "application/x-cbz": "CBZ",
+    };
+    return map[type] || "";
+  }
+
+  function applyZoom(delta) {
+    if (!view || typeof view.setZoom !== "function") return;
+    activeZoom = view.setZoom(activeZoom + delta);
+    if (zoomValueLabel) zoomValueLabel.textContent = `${Math.round(activeZoom * 100)}%`;
+  }
+
+  zoomOutButton?.addEventListener("click", () => applyZoom(-0.25));
+  zoomInButton?.addEventListener("click", () => applyZoom(0.25));
+  fullscreenButton?.addEventListener("click", () => {
+    const target = documentObject.querySelector?.(".reader-shell") || stage;
+    if (documentObject.fullscreenElement) {
+      void documentObject.exitFullscreen?.().catch?.(() => {});
+    } else {
+      void target?.requestFullscreen?.().catch?.(() => {});
+    }
+  });
 
   /** Stops the waiting. Called wherever the reader stops caring about it. */
   function cancelResume() {
@@ -1051,9 +1105,14 @@ export function createReaderController({
       attempts = 0;
       session = parseViewerOpenData(reply, mintId);
       const kind = kindFor(session.contentType);
-      kindLabel.textContent = describeKind(kind);
+      kindLabel.textContent = rawTitle || describeKind(kind);
       setStatus("Downloading your file...");
       showEmpty("Downloading your file...");
+      const badge = formatLabelForContentType(session.contentType);
+      if (formatBadge) {
+        formatBadge.textContent = badge;
+        formatBadge.hidden = !badge;
+      }
       const bytes = await assembleBytes(await readAllBlob());
       setStatus("Preparing the view...");
       view = await render(session.contentType)({
@@ -1063,6 +1122,12 @@ export function createReaderController({
         urlObject,
         setStatus: (message) => setStatus(message),
       });
+      if (viewTools) {
+        const canZoom = typeof view?.setZoom === "function";
+        viewTools.hidden = !canZoom;
+        activeZoom = 1;
+        if (zoomValueLabel) zoomValueLabel.textContent = "100%";
+      }
       if (view.pager) {
         pager = view.pager;
         index = 0;

@@ -641,7 +641,33 @@ export function createPlayerController({
   const overlay = documentObject.getElementById("player-overlay");
   const overlayText = documentObject.getElementById("player-overlay-text");
   const openLibraryButton = documentObject.getElementById("player-open-library");
+  const titleBar = documentObject.getElementById("player-title-bar");
   const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
+  const playerTitle = (
+    readSearchParam(locationObject, "title") ||
+    readSearchParam(locationObject, "name") ||
+    ""
+  ).trim().slice(0, 120);
+  let titleHideTimer = null;
+  function showPlayerTitle(autoHide = false) {
+    if (!titleBar || !playerTitle) return;
+    titleBar.textContent = playerTitle;
+    titleBar.hidden = false;
+    titleBar.classList?.remove?.("is-idle");
+    if (titleHideTimer !== null) {
+      clearTimeoutImpl(titleHideTimer);
+      titleHideTimer = null;
+    }
+    if (autoHide && !video.paused && !video.ended) {
+      titleHideTimer = setTimeoutImpl(() => {
+        titleHideTimer = null;
+        if (!video.paused && !video.ended) {
+          titleBar.classList?.add?.("is-idle");
+        }
+      }, 2500);
+    }
+  }
+  showPlayerTitle(false);
   const homeOrigin = readSearchParam(locationObject, "home_origin").trim();
   // Home renews this frame's launch authority before it expires; every
   // request reads the current token.
@@ -1542,6 +1568,10 @@ export function createPlayerController({
     if (disposed) return;
     disposed = true;
     windowObject.removeEventListener?.("message", onHomeRuntimeMessage);
+    if (titleHideTimer !== null) {
+      clearTimeoutImpl(titleHideTimer);
+      titleHideTimer = null;
+    }
     cancelResume();
     wakeReopen();
     releaseLookahead();
@@ -1552,11 +1582,20 @@ export function createPlayerController({
   windowObject.addEventListener?.("message", onHomeRuntimeMessage);
 
   video.addEventListener("ended", () => {
+    showPlayerTitle(false);
     updatePlaybackStatus();
     void closeViewer({ quiet: true, ended: true });
   });
-  video.addEventListener("playing", updatePlaybackStatus);
-  video.addEventListener("pause", updatePlaybackStatus);
+  video.addEventListener("playing", () => {
+    showPlayerTitle(true);
+    updatePlaybackStatus();
+  });
+  video.addEventListener("pause", () => {
+    showPlayerTitle(false);
+    updatePlaybackStatus();
+  });
+  video.addEventListener("pointermove", () => showPlayerTitle(!video.paused));
+  video.addEventListener("focus", () => showPlayerTitle(!video.paused));
   video.addEventListener("seeked", updatePlaybackStatus);
   video.addEventListener("timeupdate", releaseLookahead);
   video.addEventListener("seeking", onSeeking);
