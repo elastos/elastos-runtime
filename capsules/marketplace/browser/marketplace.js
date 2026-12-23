@@ -4159,12 +4159,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (inProgress && (inProgress.recorded === null || inProgress.seller !== offer.seller)) {
       return;
     }
-    if (!autoConnectedPool && !pending && state.defaultPoolStatus === "needs_connect") {
-      await connectDefaultHostingPool(listing.item.ledger, listing.item.tokenId, {
-        continueOffer: { listing, offer },
-      });
-      return;
-    }
+    // Let Runtime verify the item's custody pool read-only before payment;
+    // connect the default pool only if Runtime actually answers custody_elsewhere.
     // A reopened sheet may have fresh terms. Keep the original request.
     const body = pending?.body || buyOfferRequestBody(listing, offer);
     const purchase = { seller: offer.seller, offer, body, subject: purchaseSubject(listing) };
