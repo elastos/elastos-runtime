@@ -1003,6 +1003,7 @@ async fn known_pool_candidates<T: PoolSessionTransport>(
     // previously verified authorities in that case, within the same
     // aggregate budget. Describe carries only each known pool's DID.
     let mut targets = Vec::new();
+    let mut matched = false;
     for entry in &file.pools {
         let Some(signed) = entry.descriptor() else {
             continue;
@@ -1020,11 +1021,25 @@ async fn known_pool_candidates<T: PoolSessionTransport>(
             continue;
         }
         if verified.epoch_for(key_envelope).is_some() {
+            matched = true;
             targets.clear();
             targets.push(entry.clone());
             break;
         }
         targets.push(entry.clone());
+    }
+    // No known pool holds the item's epoch, and what this Home keeps (own,
+    // served or resolved pools) already resolves it: the open uses that
+    // without first waiting on unrelated known pools.
+    if !matched
+        && crate::protected_content_runtime::runtime_custody_pool_for_key_envelope_cached(
+            data_dir,
+            key_envelope,
+            now,
+        )
+        .is_ok()
+    {
+        targets.clear();
     }
     if !targets.is_empty() {
         // One existing epoch-node round (5 s connect + 15 s answer)
