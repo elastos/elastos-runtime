@@ -545,14 +545,6 @@ pub(super) enum Request {
         network: String,
         operative: String,
     },
-    /// What this account already has on a set of channels, so a surface knows
-    /// which of them to offer a subscription for. Read at the head and
-    /// corroborated: it decides what a card OFFERS, never what anyone may do.
-    ResolveProtectedContentChannelAccess {
-        network: String,
-        account: String,
-        channels: Vec<String>,
-    },
     ResolveProtectedContentPurchase {
         seller: String,
         chain_namespace: String,

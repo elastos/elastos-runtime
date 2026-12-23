@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { catalogCardControl } from "../capsules/marketplace/browser/src/market-card.js";
+import { effectiveCardAction } from "../capsules/marketplace/browser/src/card-overrides.js";
 
 function assert(condition, message, details = undefined) {
   if (!condition) {
@@ -25,8 +26,21 @@ const marketListingTests = readFileSync(resolve("capsules/marketplace/browser/sr
 const cardJs = readFileSync(resolve("capsules/marketplace/browser/src/market-card.js"), "utf8");
 const cardTests = readFileSync(resolve("capsules/marketplace/browser/src/market-card.test.mjs"), "utf8");
 const marketFinalityJs = readFileSync(resolve("capsules/marketplace/browser/src/market-finality.js"), "utf8");
+// Catalog-first Explore (#781): a card is decided by the catalog's
+// `cardAction` plus what a click learned (the override map); every check runs
+// on click, for that one item.
+const cardOverridesJs = readFileSync(resolve("capsules/marketplace/browser/src/card-overrides.js"), "utf8");
+const catalogFirstTests = readFileSync(resolve("capsules/marketplace/browser/src/catalog-first.test.mjs"), "utf8");
+const catalogFirstPageTests = readFileSync(resolve("capsules/marketplace/browser/src/catalog-first-page.test.mjs"), "utf8");
 const layoutSmoke = readFileSync(resolve("scripts/marketplace-product-layout-smoke.mjs"), "utf8");
 const vendorScript = readFileSync(resolve("scripts/vendor-ui-tokens.sh"), "utf8");
+
+// `cardActions`: the catalog branch returns before the mint-keyed secondary
+// actions (Share, rebuild) are built.
+const cardActionsBody = js.slice(js.indexOf("  function cardActions("), js.indexOf("  function cardSecondaryActions("));
+const cardActionsCatalogFirst = cardActionsBody.includes("if (listing.catalogOnly) {\n      return `${catalogCardMenu(listing, size)}${catalogActionButton(listing, size)}`;")
+  && cardActionsBody.indexOf("if (listing.catalogOnly) {") < cardActionsBody.indexOf("const secondary =")
+  && cardActionsBody.indexOf("const secondary =") > 0;
 
 const letterSpacingValues = [...css.matchAll(/letter-spacing:\s*([^;]+);/g)].map((match) => match[1].trim());
 
@@ -158,10 +172,11 @@ assert(
     && js.includes('data-action="download-copy"')
     && js.includes("const pendingDownloads = new Set();")
     // The gate is that an item still on sale to this person offers no
-    // rebuild. The sentence carrying it has changed twice -- an early return,
-    // then a branch, now the card's own state -- so the rule is asserted
-    // rather than the spelling.
-    && /const secondary = !listing\.catalogOnly && \(state === "mine" \|\| state === "owned"\)/.test(js)
+    // rebuild. A catalog card returns its own controls (catalog menu and
+    // main control) before the mint-keyed rebuild is considered, so the
+    // rebuild answers only to a mint this Home holds, mine or owned.
+    && cardActionsCatalogFirst
+    && /const secondary = state === "mine" \|\| state === "owned"\n\s*\? cardSecondaryActions\(/.test(js)
     && /data-action="download-copy"/.test(js),
   "Marketplace must let a person rebuild a copy they own, and offer it only on copies they own.",
 );
@@ -189,7 +204,7 @@ assert(
   // checks the link's shape before asking anything, and `legacy_listing:
   // true` keeps reaching the old import path -- unchanged, and still with
   // the shape Runtime has always required of it.
-  js.includes("async function readMarketListing(start, actionId, cardAccess = false) {")
+  js.includes("async function readMarketListing(start, actionId) {")
     && js.includes('postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId)')
     && js.includes("const start = marketListingStartFromInput(value);")
     && js.includes("function legacyListingUriFromLink(link) {")
@@ -211,10 +226,10 @@ assert(
   // through the mint-keyed `buy` op, and it never learns this Home's account
   // (D14) -- Explore's own Buy sends the chain's own key only.
   js.includes('from "./src/market-listing.js";')
-    && js.includes("function openOfferSheet(listing, { properties = false, returnFocus = null } = {}) {")
+    && js.includes("function openOfferSheet(listing, { returnFocus = null } = {}) {")
     && js.includes("function renderOfferSheetContent(listing, options = {}) {")
     && js.includes("async function buyOffer(listing, offer) {")
-    && js.includes('postObjectProvider("buy_offer", body)')
+    && js.includes('postObjectProvider("buy_offer", body, actionId)')
     && js.includes("parseBuyOfferAnswer(")
     && js.includes("marketItemKey(listing.item)")
     && js.includes('data-action="buy-listing"')
@@ -226,19 +241,23 @@ assert(
   "Marketplace must buy a market listing -- from a link or from Explore -- through the offer sheet and buy_offer, never through a mint or an account.",
 );
 assert(
-  // A bought item is labelled by what this Home holds: only a copy with a
-  // mint of this Home's own is "In your library"; every other bought item
-  // is "Purchased" and offers Details, the item's properties read from its
-  // own listing. The layout smoke drives all three variants in a browser.
-  js.includes("function ownedHolding(listing) {")
-    && js.includes('return ownedHolding(listing) === "library" ? "In your library" : "Purchased";')
-    && js.includes('data-action="item-details"')
-    && js.includes("async function showCatalogDetails(ledger, tokenId) {")
+  // A bought item is labelled by what this Home holds: only a copy this
+  // Home holds is "In your library"; a catalog item this person may open
+  // without a copy here says "You have access" (#781: the card state comes
+  // from the catalog, so "Purchased" from this Home's own records is gone).
+  // A catalog card's More actions menu follows what this person holds: an
+  // owned item offers Open, Download and List (List disabled until listing
+  // from a card exists); an item they do not own offers Buy only.
+  js.includes("function ownedLabel(listing) {\n    if (listing.catalogOnly && !localCopyFor(listing)) {\n      return \"You have access\";\n    }\n    return \"In your library\";")
+    && cardJs.includes('{ action: "list-catalog-item", label: "List", icon: "i-plus", disabled: true, title: "Listing is coming soon" },')
+    && cardJs.includes('return [{ action: "buy-listing", label: "Buy", icon: "i-shop", busy: buying }];')
+    && catalogFirstTests.includes("an owned item's menu offers Open, Download and List, in that order")
+    && catalogFirstTests.includes("an item this person does not own offers Buy only, and never Details")
+    && !js.includes('action === "item-details"')
+    && !cardJs.includes('data-action="channel-access"')
     && js.includes("function itemPropertiesSection(listing) {")
-    && !js.includes("Owned — preparing")
-    && layoutSmoke.includes("Details on a foreign bought item shows its properties and where it opens, with no offers, no download and no full address")
-    && layoutSmoke.includes("A bought market item with no copy here yet says Purchased, keeps its seller, and offers Download copy and Details -- never Buy"),
-  "Marketplace must label a bought item by what this Home holds and offer its properties through Details.",
+    && !js.includes("Owned — preparing"),
+  "Marketplace must label a bought item by what this Home holds and offer Open, Download and List, or Buy, in a catalog card's menu.",
 );
 assert(
   // What the offer sheet says is decided by typed answers, never by guesses:
@@ -282,7 +301,10 @@ assert(
     && js.includes('if (outcome.kind === "unavailable") {')
     && js.includes("showToast(MARKET_UNREACHABLE_COPY, true);")
     && js.includes('"The purchase did not finish."')
-    && js.includes('if (listing.asset.readability === "unknown") {\n      marketAssetReadability.delete(key);')
+    // A click's listing read leaves Open on the card for an item this person
+    // holds; only `foreign` says where it opens, so `unknown` says nothing.
+    && cardOverridesJs.includes('return listing.asset?.readability === "foreign" ? "foreign" : "already_owned";')
+    && /function offerSheetReadabilityCopy\(readability\) \{\n\s*if \(readability === "unverified"\) \{[\s\S]{0,120}if \(readability === "foreign"\) \{[\s\S]{0,80}\n\s*return "";\n\s*\}/.test(js)
     && layoutSmoke.includes("An item of unknown readability must say nothing about where it opens and keep every Buy enabled")
     && layoutSmoke.includes("A Buy of an item whose kid is null must name no kid, and a Buy refused as unavailable must stay pressable"),
   "Marketplace must sell an item of unknown readability, name no null kid, and word an unreachable market apart from a failed purchase.",
@@ -296,8 +318,8 @@ assert(
     && marketListingJs.includes("export function offersWithRecordedAttempt(offers, recorded) {")
     && marketListingJs.includes("export function marketItemClaim(item) {")
     && marketListingTests.includes("a recorded attempt whose seller is no longer listed gets its own row, on the recorded terms")
-    && js.includes("async function downloadMarketCopy(item, { open = false } = {}) {")
-    && js.includes('postObjectProvider("download_owned_copy", { item: marketItemClaim(item) })')
+    && js.includes("async function downloadMarketCopy(item, { open = false, actionId = newActionId() } = {}) {")
+    && js.includes('postObjectProvider("download_owned_copy", { item: marketItemClaim(item) }, actionId)')
     && js.includes('data-action="download-market-copy"')
     && js.includes("item: marketItemClaim(listing.item),")
     && layoutSmoke.includes("A recorded purchase whose seller no longer lists the item must still offer Continue on its recorded terms")
@@ -310,7 +332,10 @@ assert(
     && marketListingTests.includes("any other download refusal says the copy could not be downloaded, never that items could not load")
     && (js.match(/showToast\(downloadRefusalCopy\(error\), true\);/g) || []).length === 2
     && !js.includes('publicError(error.message, "That copy could not be downloaded.")')
-    && layoutSmoke.includes("A bought market item with no copy here yet says Purchased, keeps its seller, and offers Download copy and Details -- never Buy"),
+    // #781: a card's state comes from the index; an item this person can
+    // open with no copy here says so, offers Open, and its menu downloads.
+    && layoutSmoke.includes("An item the index lets this person open, with no copy here, says You have access and offers Open -- never Buy, Purchased or Details")
+    && layoutSmoke.includes("An owned card's menu offers Open, Download and a disabled List"),
   "Marketplace must keep a recorded purchase resumable, give a pending adoption a Download copy that never pays, word a refused download by its code, and its browser smoke must drive all three.",
 );
 assert(
@@ -423,97 +448,84 @@ assert(
   "Marketplace must keep browser authority local and redact internal Runtime errors.",
 );
 
-// An item Base has not finalized waits with its controls disabled. Its
-// control carries no action at all, and its timers belong to one watch that
-// keeps them only for items on screen.
+// An item Base has not finalized is told on click, never watched on a card
+// (#781). The card's Buy and Open stay pressable; the click's listing read
+// answers `pending_finality` with its estimate, the person reads why and how
+// long it usually takes, and the next click asks again. No timer re-reads a
+// card, so no card holds a disabled control or a finality key.
 assert(
   js.includes('from "./src/market-finality.js";')
-    && js.includes('finalityWatch.show(nodes("[data-finality-key]").map((node) => node.dataset.finalityKey));')
-    && js.includes("finalityWatch.pause();")
-    && js.includes("finalityWatch.resume();")
-    && cardJs.includes('const finality = `data-finality-key=')
-    && cardJs.includes('disabled aria-disabled="true" ${finality}>')
-    && !/data-finality-key=[^>]*data-action=/.test(js + cardJs)
+    && js.includes("const readyAt = pendingFinalityFromAnswer(data);")
+    && js.includes("throw Object.assign(new Error(finalityCopy(readyAt, Date.now())), { code, readyAt });")
+    && js.includes("function notePendingFinality(error) {\n    if (!error || error.code !== PENDING_FINALITY_CODE) {")
+    && (js.match(/if \(!notePendingFinality\(error\)\) \{/g) || []).length >= 2
     && marketFinalityJs.includes('export const PENDING_FINALITY_CODE = "pending_finality";')
-    && marketFinalityJs.includes("export function createFinalityWatch(")
-    && !/setInterval/.test(marketFinalityJs),
-  "Marketplace must keep Buy and Open disabled while Base finalizes an item, with bounded re-checks only for shown items.",
+    && !/createFinalityWatch|finalityWatch|data-finality-key/.test(js + cardJs)
+    && !/setInterval/.test(js)
+    && catalogFirstPageTests.includes("no card reads the chain: the access watch, card reads and finality watch are gone"),
+  "Marketplace must tell a click on an item Base has not finalized how long it usually takes, and never hold a card's Buy or Open on a watch.",
 );
 
-// An Explore item this Home holds no copy of asks the chain, lazily and only
-// while shown, whether this person has access (minted, bought anywhere, or a
-// subscription): access is Open, never Buy; no answer yet is a neutral
-// control, never Buy; another Home's custody is neither. Card and sheet read
-// one answer, and every market read shares the same two slots.
-const cardAccessTests = readFileSync(resolve("capsules/marketplace/browser/src/market-card-access.test.mjs"), "utf8");
-const marketAccessJs = readFileSync(resolve("capsules/marketplace/browser/src/market-access.js"), "utf8");
-const marketAccessTests = readFileSync(resolve("capsules/marketplace/browser/src/market-access.test.mjs"), "utf8");
+// A catalog card's main control is the catalog's `cardAction` -- Open when
+// the index reports access, otherwise Buy -- unless a click on that card
+// learned otherwise (the override map). No card reads the chain: the access
+// watch, its read slots and its Checking…/Try again/View states are gone,
+// and Buy and Open run their checks on click, each with its action id.
 assert(
-  js.includes('import { createAccessWatch, createReadSlots, listingReadOutcome } from "./src/market-access.js";')
-    && js.includes("const marketReadSlots = createReadSlots(FINALITY_CHECK_CONCURRENCY);")
-    && js.includes("accessViewport.observe(node);")
-    && js.includes("accessWatch.show([...accessOnScreen]);")
-    && js.includes("accessWatch.show(accessNodes.map((node) => node.dataset.accessKey));")
-    && js.includes("accessWatch.note(key, listing);")
-    && js.includes("return catalogCardControl(listing, {")
-    && cardJs.includes('case "unknown":\n      // The chain could not say')
-    && cardJs.includes('data-action="view-listing"')
-    && cardJs.includes('disabled aria-disabled="true" aria-busy="true" ${watch}>Checking')
-    && cardJs.includes('const watch = `data-access-key=')
-    && cardAccessTests.includes("settled cards are re-read and repainted when the account switches")
-    && cardJs.includes('data-action="open-market-item"')
-    && cardTests.includes("no answer yet is a disabled Checking… that names the card for the watch -- never Buy")
-    && cardTests.includes("a settled unknown is an enabled View that opens the sheet, never Buy")
-    && js.includes("downloadMarketCopy(item, { open: true });")
-    && marketAccessJs.includes("export function createAccessWatch(")
-    && marketAccessJs.includes("export function createReadSlots(limit) {")
-    && marketAccessTests.includes("at most eight reads run at once, shared with the finality watch")
-    && marketAccessTests.includes("another wallet account invalidates that chain's answers, and the cards are read again")
-    && marketAccessTests.includes("two chains keep their own accounts: answers from one never evict the other's")
-    && marketAccessTests.includes("a failed read is retried with backoff, then settles as unavailable -- never endlessly"),
-  "Marketplace must offer Open for an item the chain grants, never Buy before the answer, and bound its reads.",
+  !js.includes("market-access.js")
+    && !/accessWatch|createReadSlots|data-access-key|retry-access|view-listing|Checking…/.test(js + cardJs)
+    && js.includes("import {\n  cardIdentityKey,\n  createCardOverrides,\n  effectiveCardAction,")
+    && js.includes("action: effectiveCardAction(listing, override),")
+    && cardOverridesJs.includes("export function effectiveCardAction(row, override = \"\") {")
+    && cardOverridesJs.includes('return row?.cardAction === "open" ? "open" : "buy";')
+    && cardOverridesJs.includes("export function overrideFromBuyOutcome(kind) {")
+    && cardOverridesJs.includes("export function overrideFromOpenRefusal(code) {")
+    && cardJs.includes('data-action="open-catalog-item"')
+    && cardJs.includes('data-action="buy-listing"')
+    && js.includes("async function buyCatalogItem(ledger, tokenId) {")
+    && js.includes("async function openCatalogItem(ledger, tokenId, actionId = newActionId()) {")
+    && js.includes("await downloadMarketCopy(item, { open: true, actionId });")
+    && js.includes('"x-elastos-action-id": actionId || newActionId(),')
+    && catalogFirstTests.includes("a card shows Buy or Open from the catalog alone, with no Checking… and no Try again")
+    && catalogFirstTests.includes("what a click learned decides the card next")
+    && catalogFirstPageTests.includes("every listing read carries an action id")
+    && catalogFirstPageTests.includes("Open uses this Home's own copy first, else downloads with the row's claim and opens it"),
+  "Marketplace must decide each card from the catalog's cardAction and its own click results, and run every check on click.",
 );
 
-// A watched price-unavailable card can show a separate action for inspecting
-// chain offers, while its purchase control stays disabled and has no action.
-const unpricedRow = { ledger: "0x" + "ab".repeat(20), tokenId: "0x1", price: "", accessState: "price_unavailable" };
-for (const access of ["checking", "available", "held"]) {
-  const controls = catalogCardControl(unpricedRow, { key: "watched-item", access });
+// Missing price or seller is not a card state: an unpriced row shows the
+// catalog's own control, pressable, and the Buy workflow explains on click.
+// Whatever a card shows is final, never a watched, disabled placeholder.
+const unpricedRow = { ledger: "0x" + "ab".repeat(20), tokenId: "0x1", price: "" };
+for (const action of ["buy", "open"]) {
+  const controls = catalogCardControl(unpricedRow, { action });
   const buttons = controls.match(/<button\b[^>]*>/g) || [];
-  assert(controls.includes('data-access-key="watched-item"'), "An unpriced card keeps its access watch.");
-  assert(!controls.includes('data-action="buy-'), "An unpriced card cannot start a purchase.");
-  if (access === "held") {
-    assert(controls.includes('data-action="open-market-item"'), "A confirmed holder can open the item.");
-  } else {
-    assert(buttons.some(button => button.includes(" disabled") && button.includes("data-access-key=")
-      && !button.includes("data-action=")), "The disabled purchase control is watched and has no action.");
-    assert(controls.includes('data-action="view-offers"') === (access === "available"),
-      "The offer sheet is available once Runtime has checked access.");
-  }
+  assert(buttons.length === 1 && !buttons[0].includes(" disabled"), "An unpriced card keeps one pressable control.");
+  assert(!/data-access-key|data-finality-key|Checking…/.test(controls), "An unpriced card is never watched.");
+  assert(controls.includes(action === "buy" ? 'data-action="buy-listing"' : 'data-action="open-catalog-item"'),
+    "An unpriced card shows the catalog's Buy or Open.");
+}
+for (const [override, control] of [["already_owned", 'data-action="open-catalog-item"'], ["no_access", 'data-action="buy-listing"']]) {
+  const action = effectiveCardAction({ ...unpricedRow, cardAction: override === "no_access" ? "open" : "buy" }, override);
+  assert(catalogCardControl(unpricedRow, { action, override }).includes(control),
+    "A click that found the item owned leaves Open on the card, and one that found no access leaves Buy.");
 }
 
-// One function reads every listing answer into a card state. A listing no
-// reachable Home serves, or an item the chain does not name, is a final
-// Unavailable with nothing to press; View opens the sheet from the listing
-// its card was read from, without a second read; Checking… is shown only
-// while a read is due.
+// A click that found no reachable Home serving the item leaves a final
+// Unavailable with nothing to press; a later Refresh may ask again.
+const unavailableCard = catalogCardControl(unpricedRow, { action: "open", override: "unavailable" });
 assert(
-  marketAccessJs.includes("export function listingReadOutcome(")
-    && js.includes("return listingReadOutcome({ code: error && error.code });")
-    && js.includes('if (action === "view-listing") {')
-    && js.includes("const listing = accessWatch.listing(")
-    && cardJs.includes('case "unavailable":')
-    && !/default:\s*\/\/ Not answered yet/.test(cardJs)
-    && cardTests.includes("an unavailable card says Unavailable, disabled, with nothing to press -- never View or Checking…")
-    && marketAccessTests.includes("a typed unavailable is final: never read again, after its TTL or back in sight")
-    && marketAccessTests.includes("View opens from the listing the card was read from, with no second read")
-    && marketAccessTests.includes("a hidden-then-visible card leaves checking, and a retry due while hidden runs once back"),
-  "Marketplace cards must settle as Unavailable for a final listing answer and open View without a second read.",
+  cardJs.includes('case "unavailable":')
+    && /disabled aria-disabled="true"[^>]*>Unavailable</.test(unavailableCard)
+    && !unavailableCard.includes("data-action=")
+    && cardOverridesJs.includes('case "no_holder":\n      return "unavailable";')
+    && cardTests.includes("an Open that found no reachable holder is a disabled Unavailable"),
+  "Marketplace cards must settle as Unavailable when a click found no reachable holder, with nothing to press.",
 );
 
-// An item whose pool this Home cannot reach is refused before payment, and
-// every surface says to add the pool in Custody instead of offering Buy,
-// Open or Download.
+// An item whose pool this Home cannot reach can still be bought (D1): the
+// Buy sheet warns without blocking, and only an item this person holds gets
+// the card's connect-pool state instead of Open or Download.
 assert(
   marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder", "buyer_balances"];')
     && marketListingJs.includes('export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];')
@@ -522,18 +534,23 @@ assert(
     && js.includes('if (action === "connect-default-pool")')
     && js.includes('const elsewhere = listing.custodyRoute === "unresolved";')
     && js.includes("notes.push(CUSTODY_ELSEWHERE_COPY);")
-    && js.includes("readOnly: Boolean(ownership) || elsewhere || checkAccess,")
+    && js.includes("readOnly: Boolean(ownership) || checkAccess,")
+    && js.includes("const openWarning = buyOpenWarning(listing);")
+    && marketListingJs.includes("export function buyOpenWarning(listing) {")
     && cardJs.includes('title="${escapeAttr(CUSTODY_ELSEWHERE_COPY)}">${CUSTODY_UNRESOLVED_LABEL}</span>')
-    && cardJs.includes('if (ctx.access === "elsewhere") {\n      return `${elsewhere}${details}`;')
+    && cardJs.includes('case "custody_elsewhere":\n      // This Home cannot reach the item\'s pool')
+    && cardOverridesJs.includes("export function overrideFromListing(listing) {")
+    && js.includes("const override = overrideFromListing(listing);")
+    && !cardOverridesJs.includes('case "custody_elsewhere":\n      return "custody_elsewhere";\n    case "wallet_default":')
     && marketListingJs.includes('if (adoption === "custody_elsewhere") {\n    return CUSTODY_ELSEWHERE_PURCHASE_COPY;')
-    && js.includes('showToast(buyRefusalCopy({ code: outcome.kind }), true);')
+    && !js.includes('outcome.kind === "custody_elsewhere"')
     && js.includes('showToast(buyRefusalCopy(error.answer) || publicError(error.message, "The purchase did not finish."), true);'),
   "Marketplace must offer a default pool connection when this Home cannot reach the item’s pool.",
 );
 
 // A download takes minutes. Its control says so -- disabled, "Downloading…",
 // with a status line -- for as long as it runs, across closing and reopening
-// the sheet, and it ends on "Saved to your Library" or the honest refusal.
+// the sheet, and it ends on "Saved to this Home." or the honest refusal.
 assert(
   marketListingJs.includes("export function downloadControl(downloading) {")
     && marketListingTests.includes("a download in flight is a disabled Downloading… control with a status line")

@@ -88,91 +88,100 @@ function startServer() {
 }
 
 const LEDGER = `0x${"e".repeat(40)}`;
-const KEY = `${LEDGER}|0x3e`;
+// A catalog card's state comes only from the catalog's `cardAction` and what
+// a click on that card learned (`card-overrides.js`). The card never waits
+// for a read, so there is no "Checking…", "Try again" or "View" state.
 const cases = [
   {
-    // What the access watch answers for a card with no entry yet, or with a
-    // retry in flight (market-access.js `state`).
-    name: "no answer yet",
-    listing: { accessState: "available" },
-    ctx: { access: "checking" },
-    expect: { text: "Checking…", enabled: false, action: null },
-  },
-  {
-    name: "a failed read the person may ask again",
-    listing: { accessState: "available" },
-    ctx: { access: "retrying" },
-    expect: { text: "Try again", enabled: true, action: "retry-access" },
-  },
-  {
-    name: "no reachable Home serves it, or the chain names no such item",
-    listing: { accessState: "available" },
-    ctx: { access: "unavailable" },
-    expect: { text: "Unavailable", enabled: false, action: null },
-  },
-  {
-    // PR5 point 1: granted, but every reachable Home refused its document,
-    // and no copy is here.
-    name: "granted but served by no reachable Home",
-    listing: { accessState: "available" },
-    ctx: { access: "held", noHolder: true },
-    expect: { text: "Unavailable", enabled: false, action: null },
-  },
-  {
-    name: "no access",
-    listing: { accessState: "available" },
-    ctx: { access: "available" },
+    name: "an item the catalog says this person may buy",
+    row: { cardAction: "buy" },
+    ctx: {},
     expect: { text: "Buy", enabled: true, action: "buy-listing" },
+    menu: ["Buy"],
   },
   {
-    name: "no wallet account to ask about",
-    listing: { accessState: "available" },
-    ctx: { access: "no_account" },
-    expect: { text: "Add a Wallet account", enabled: true, action: "open-wallet" },
+    name: "a Buy click reading its listing",
+    row: { cardAction: "buy" },
+    ctx: { busy: true },
+    expect: { text: "Buy", enabled: true, action: "buy-listing", busy: true },
+    menu: ["Buy"],
   },
   {
-    name: "access the chain grants",
-    listing: { accessState: "available" },
-    ctx: { access: "held" },
-    expect: { text: "Open", enabled: true, action: "open-market-item" },
+    name: "an item the catalog says this person can open",
+    row: { cardAction: "open" },
+    ctx: {},
+    expect: { text: "Open", enabled: true, action: "open-catalog-item" },
+    menu: ["Open", "Download", "List"],
   },
   {
-    name: "a granted copy being built",
-    listing: { accessState: "available" },
-    ctx: { access: "held", downloading: true },
-    expect: { text: "Opening…", enabled: false, action: "open-market-item" },
+    name: "an item this person can open, with a copy here",
+    row: { cardAction: "open" },
+    ctx: { hasLocalCopy: true },
+    expect: { text: "Open", enabled: true, action: "open-catalog-item" },
+    menu: ["Open", "Download", "List"],
   },
   {
-    name: "a settled unknown",
-    listing: { accessState: "available" },
-    ctx: { access: "unknown" },
-    expect: { text: "View", enabled: true, action: "view-listing" },
+    name: "an owned copy being built",
+    row: { cardAction: "open" },
+    ctx: { downloading: true },
+    expect: { text: "Opening…", enabled: false, action: "open-catalog-item" },
+    menu: ["Open", "Download", "List"],
+  },
+  {
+    name: "a Buy click found the item already owned",
+    row: { cardAction: "buy" },
+    ctx: { override: "already_owned" },
+    expect: { text: "Open", enabled: true, action: "open-catalog-item" },
+    menu: ["Open", "Download", "List"],
+  },
+  {
+    name: "an Open click found no access",
+    row: { cardAction: "open" },
+    ctx: { override: "no_access" },
+    expect: { text: "Buy", enabled: true, action: "buy-listing" },
+    menu: ["Buy"],
+  },
+  {
+    name: "no reachable Home serves the item",
+    row: { cardAction: "open" },
+    ctx: { override: "unavailable" },
+    expect: { text: "Unavailable", enabled: false, action: null },
+    menu: [],
   },
   {
     name: "an item whose pool is not connected to this Home",
-    listing: { accessState: "available" },
-    ctx: { access: "elsewhere" },
+    row: { cardAction: "buy" },
+    ctx: { override: "custody_elsewhere" },
     expect: { text: "Pool not connected", enabled: null, action: null },
+    menu: [],
   },
   {
-    name: "a bought item whose pool is not connected to this Home",
-    listing: { accessState: "purchased" },
-    ctx: { access: "elsewhere", readability: "verified", hasItem: true },
+    name: "an owned item whose pool is not connected to this Home",
+    row: { cardAction: "open" },
+    ctx: { override: "custody_elsewhere" },
     expect: { text: "Pool not connected", enabled: null, action: null },
+    menu: [],
   },
   {
-    name: "a bought item with no copy here",
-    listing: { accessState: "purchased" },
-    ctx: { readability: "verified", hasItem: true },
-    expect: { text: "Download copy", enabled: true, action: "download-market-copy" },
+    name: "an item that opens on ela.city",
+    row: { cardAction: "open" },
+    ctx: { override: "foreign" },
+    expect: { text: "Opens on ela.city", enabled: null, action: null },
+    menu: [],
   },
   {
-    name: "a bought item whose copy is being built",
-    listing: { accessState: "purchased" },
-    ctx: { readability: "verified", hasItem: true, downloading: true },
-    expect: { text: "Downloading…", enabled: false, action: "download-market-copy" },
+    name: "no wallet account to buy with",
+    row: { cardAction: "buy" },
+    ctx: { override: "no_wallet" },
+    expect: { text: "Add a Wallet account", enabled: true, action: "open-wallet" },
+    menu: [],
   },
 ];
+
+// States the catalog-first card no longer has: none of these may appear on
+// any card, whatever its state.
+const RETIRED_LABELS = ["Checking…", "Try again", "View", "Purchased", "Get", "Details", "Download copy"];
+const RETIRED_ACTIONS = ["retry-access", "view-listing", "download-market-copy", "listing-details"];
 
 async function run() {
   const server = await startServer();
@@ -184,46 +193,107 @@ async function run() {
     page.on("pageerror", (error) => pageErrors.push(String(error)));
     await page.goto(`${origin}/`);
     for (const entry of cases) {
-      const seen = await page.evaluate(async ({ entry, ledger, key }) => {
-        const { catalogCardControl } = await import("/src/market-card.js");
+      const seen = await page.evaluate(async ({ entry, ledger }) => {
+        const { catalogCardControl, catalogSecondaryActions, cardMenuMarkup } = await import("/src/market-card.js");
+        const { effectiveCardAction } = await import("/src/card-overrides.js");
+        const listing = { ledger, tokenId: "0x3e", ...entry.row };
+        const override = entry.ctx.override || "";
+        const action = effectiveCardAction(listing, override);
+        const item = `data-ledger="${ledger}" data-token="0x3e"`;
         const card = document.querySelector("#card");
-        card.innerHTML = catalogCardControl(
-          { ledger, tokenId: "0x3e", ...entry.listing },
-          { key, size: "", ...entry.ctx },
-        );
+        // Rendered the way the page renders a catalog card: main control,
+        // then its "More actions" menu.
+        card.innerHTML = catalogCardControl(listing, {
+          size: "",
+          override,
+          action,
+          downloading: Boolean(entry.ctx.downloading),
+          busy: Boolean(entry.ctx.busy),
+        }) + cardMenuMarkup(catalogSecondaryActions({
+          action,
+          override,
+          hasLocalCopy: Boolean(entry.ctx.hasLocalCopy),
+          downloading: Boolean(entry.ctx.downloading),
+          buying: Boolean(entry.ctx.busy),
+        }).map((menuEntry) => ({ ...menuEntry, attrs: item })), { trigger: `data-catalog-key="${ledger}:0x3e"`, size: "" });
         const first = card.firstElementChild;
         const connect = card.querySelector('button[data-action="connect-default-pool"]');
         const pressed = [];
         card.addEventListener("click", (event) => pressed.push(event.target.dataset.action || null), { once: true });
         first.click();
+        const pressedMain = [...pressed];
+        const menuItems = [...card.querySelectorAll('[role="menuitem"]')].map((button) => ({
+          text: button.textContent,
+          action: button.dataset.action || null,
+          disabled: button.getAttribute("aria-disabled") === "true" || button.disabled,
+          title: button.getAttribute("title") || "",
+        }));
+        const pressedMenu = [];
+        card.addEventListener("click", (event) => pressedMenu.push(event.target.closest("[data-action]")?.dataset.action || null));
+        for (const button of card.querySelectorAll('[role="menuitem"][aria-disabled="true"]')) {
+          button.click();
+        }
         return {
           tag: first.tagName.toLowerCase(),
           text: first.textContent,
           visible: first.getBoundingClientRect().width > 0,
           enabled: first.tagName === "BUTTON" ? !first.disabled : null,
+          busy: first.getAttribute("aria-busy") === "true",
           action: first.dataset.action || null,
-          watched: first.dataset.accessKey || null,
-          pressed,
+          pressed: pressedMain,
           canConnect: connect?.textContent === "Connect default hosting pool"
             && !connect.disabled && connect.getAttribute("aria-disabled") !== "true",
-          buy: [...card.querySelectorAll("button")].some((button) => button.textContent === "Buy"),
+          hasMenuTrigger: Boolean(card.querySelector('[data-action="card-menu"]')),
+          menuItems,
+          pressedDisabledMenu: pressedMenu,
+          controlLabels: [...card.querySelectorAll("button, span")].map((node) => node.textContent.trim()),
+          actions: [...card.querySelectorAll("[data-action]")].map((node) => node.dataset.action),
+          accessKeys: card.querySelectorAll("[data-access-key]").length,
+          buyOnCard: [...card.querySelectorAll("button")].some((button) => button.textContent === "Buy"),
         };
-      }, { entry, ledger: LEDGER, key: KEY });
+      }, { entry, ledger: LEDGER });
       assert(seen.visible, `${entry.name}: the control is shown`, seen);
       assert(seen.text === entry.expect.text, `${entry.name}: it says ${entry.expect.text}`, seen);
       assert(seen.enabled === entry.expect.enabled, `${entry.name}: pressable is ${entry.expect.enabled}`, seen);
       assert(seen.action === entry.expect.action, `${entry.name}: it does ${entry.expect.action}`, seen);
+      assert(seen.busy === Boolean(entry.expect.busy || entry.ctx.downloading),
+        `${entry.name}: the control is busy only while its click works`, seen);
       if (entry.expect.enabled === false) {
         assert(seen.pressed.length === 0, `${entry.name}: a disabled control does nothing when pressed`, seen);
       }
-      assert(seen.canConnect === (entry.ctx.access === "elsewhere"),
+      assert(seen.canConnect === (entry.ctx.override === "custody_elsewhere"),
         `${entry.name}: only an unconnected pool offers the connection action`, seen);
-      if (entry.expect.text !== "Buy") {
-        assert(!seen.buy, `${entry.name}: no Buy anywhere on the card`, seen);
+      if (entry.expect.action !== "buy-listing" && !entry.menu.includes("Buy")) {
+        assert(!seen.buyOnCard, `${entry.name}: no Buy anywhere on the card`, seen);
       }
-      if (entry.expect.text === "Checking…") {
-        assert(seen.watched === KEY, `${entry.name}: the card is named for the access watch`, seen);
+      // The ⋯ menu follows what this person holds, and an out-of-reach card
+      // has none.
+      assert(seen.hasMenuTrigger === entry.menu.length > 0,
+        `${entry.name}: a "More actions" menu only when it has something to offer`, seen);
+      assert(JSON.stringify(seen.menuItems.map((menuItem) => menuItem.text)) === JSON.stringify(entry.menu),
+        `${entry.name}: the menu offers ${entry.menu.join(", ") || "nothing"}`, seen);
+      if (entry.menu.includes("List")) {
+        const list = seen.menuItems.find((menuItem) => menuItem.text === "List");
+        assert(list.disabled && list.action === null && list.title === "Listing is coming soon",
+          `${entry.name}: List is shown but disabled until listing exists`, seen);
+        const download = seen.menuItems.find((menuItem) => menuItem.text === "Download");
+        if (entry.ctx.hasLocalCopy) {
+          assert(download.disabled && download.action === null && download.title === "Already in this Home",
+            `${entry.name}: Download is disabled once this Home holds a copy`, seen);
+        } else {
+          assert(download.action === "download-catalog-copy" && download.disabled === Boolean(entry.ctx.downloading),
+            `${entry.name}: Download fetches a copy unless one is being built`, seen);
+        }
+        assert(seen.pressedDisabledMenu.every((pressedAction) => pressedAction === null || pressedAction === "card-menu"),
+          `${entry.name}: a disabled menu entry does nothing when pressed`, seen);
       }
+      // Retired states: no waiting, retry, view or purchased label, and no
+      // card is named for an access watch.
+      const retired = seen.controlLabels.filter((label) => RETIRED_LABELS.includes(label));
+      assert(retired.length === 0, `${entry.name}: no retired label on the card`, { retired, seen });
+      const retiredActions = seen.actions.filter((action) => RETIRED_ACTIONS.includes(action));
+      assert(retiredActions.length === 0, `${entry.name}: no retired action on the card`, { retiredActions, seen });
+      assert(seen.accessKeys === 0, `${entry.name}: no card is named for an access watch`, seen);
     }
     // Covers and titles on an ordinary Home come from the token-carrying
     // content store; the raw `/ipfs/` route is refused.
@@ -297,7 +367,7 @@ async function run() {
     await browser.close();
     server.close();
   }
-  console.log(`marketplace-card-states-dom-smoke: OK (${cases.length} states, token cover and title, coverless card layout)`);
+  console.log(`marketplace-card-states-dom-smoke: OK (${cases.length} catalog card states with their menus, token cover and title, coverless card layout)`);
 }
 
 await run();

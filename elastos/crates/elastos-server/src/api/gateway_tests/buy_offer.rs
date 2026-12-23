@@ -754,35 +754,11 @@ async fn buy_offer_closes_a_stale_unsigned_allowance_approval() {
     assert!(chain_ops(&env, "broadcast_transaction").is_empty());
 }
 
-/// A catalog row as the index states the item, before this Home says
-/// anything about it.
-fn catalog_row(token_id: &str) -> MarketCatalogItem {
-    MarketCatalogItem {
-        ledger: LISTING_LEDGER.to_string(),
-        token_id: token_id.to_string(),
-        operative: LISTING_OPERATIVE.to_string(),
-        seller_address: LISTING_NATIVE_SELLER.to_string(),
-        content_access_id: LISTING_KID.to_string(),
-        content_cid: String::new(),
-        metadata_cid: LISTING_FOLDER.to_string(),
-        display_name: "Tradingviewww".to_string(),
-        content_category: "video".to_string(),
-        price: LISTING_NATIVE_PRICE.to_string(),
-        pay_token: LISTING_NATIVE_PAY_TOKEN.to_string(),
-        quantity: 1,
-        op_type: 1,
-        views: 0,
-        published_at: 1,
-        mint_id: String::new(),
-        content_kind: String::new(),
-        access_state: "available".to_string(),
-    }
-}
-
 /// Review focus 5: a foreign asset -- no ElastOS protection anywhere in its
 /// shared document, as an ela.city (Lit) mint writes it -- is bought all the
 /// same (D8). The purchase completes, adoption says `foreign`, nothing
-/// read-side is invented for it, and the catalog shows it as owned.
+/// read-side is invented for it. (Whether the card shows Open is the index's
+/// `access` answer, #781, not this Home's records.)
 #[tokio::test]
 async fn foreign_purchase_completes_without_adoption() {
     let env = ListingEnv::new(
@@ -822,51 +798,6 @@ async fn foreign_purchase_completes_without_adoption() {
         paths.iter().all(|path| path == "metadata.json"),
         "only the shared document is read: {paths:?}"
     );
-
-    let unpriced = |token_id| {
-        let mut item = catalog_row(token_id);
-        item.price.clear();
-        item.access_state = "price_unavailable".to_string();
-        item
-    };
-    let mut items = vec![
-        catalog_row(LISTING_TOKEN_ID),
-        catalog_row(LISTING_OTHER_TOKEN_ID),
-        unpriced(LISTING_TOKEN_ID),
-        unpriced(LISTING_OTHER_TOKEN_ID),
-    ];
-    mark_held_market_catalog_items(
-        env._dir.path(),
-        &env.authority.principal_id,
-        Some("eip155:8453"),
-        &mut items,
-    );
-    assert_eq!(items[0].access_state, "purchased");
-    assert_eq!(items[0].mint_id, "", "a foreign asset has no mint here");
-    assert_eq!(items[1].access_state, "available");
-    assert_eq!(items[2].access_state, "purchased");
-    assert!(items[2].price.is_empty());
-    assert_eq!(items[3].access_state, "price_unavailable");
-
-    // Another principal on the same Home owns nothing.
-    let mut theirs = vec![unpriced(LISTING_TOKEN_ID)];
-    mark_held_market_catalog_items(
-        env._dir.path(),
-        "someone-else",
-        Some("eip155:8453"),
-        &mut theirs,
-    );
-    assert_eq!(theirs[0].access_state, "price_unavailable");
-
-    // T8-M2: the same ledger and token id on another chain is another item.
-    let mut elsewhere = vec![unpriced(LISTING_TOKEN_ID)];
-    mark_held_market_catalog_items(
-        env._dir.path(),
-        &env.authority.principal_id,
-        Some("eip155:20"),
-        &mut elsewhere,
-    );
-    assert_eq!(elsewhere[0].access_state, "price_unavailable");
 }
 
 /// The capsule's `parseBuyOfferAnswer` fixture is written by this producer,
@@ -1823,21 +1754,9 @@ fn recorded_kid(env: &ListingEnv) -> Option<Value> {
         .filter(|kid| !kid.is_null())
 }
 
-/// The first press, with the item's document readable for the custody guard
-/// -- which fails closed before payment -- and unreadable again afterwards,
-/// as a document that became unreachable once the buy was under way. What
-/// follows the payment is then exactly what a purchase completed with its
-/// KID unknown goes through.
-async fn first_press_past_the_custody_guard(env: &ListingEnv) -> Value {
-    let unreadable = std::mem::take(&mut env.content.lock().unwrap().unreadable_paths);
-    let (_, first) = env.buy_offer(native_buy_body()).await;
-    env.content.lock().unwrap().unreadable_paths = unreadable;
-    first
-}
-
 /// Buy, approve in the Wallet, and press again: the completed answer.
 async fn buy_and_complete(env: &ListingEnv) -> Value {
-    let first = first_press_past_the_custody_guard(env).await;
+    let (_, first) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
         first["buy_progress"]["stage"], "purchase_approval",
         "{first}"
@@ -1851,13 +1770,12 @@ async fn buy_and_complete(env: &ListingEnv) -> Value {
     answer["data"].clone()
 }
 
-/// Plan A ruling: the buy guard fails closed. A shared document this Home
-/// cannot read, or a KID binding the chain cannot answer, leaves nothing to
-/// show this Home's custody pool holds the item's keys, so the buy is
-/// refused as unavailable before any Wallet request, and the same Buy tries
-/// again. (R46 still holds for everything after payment.)
+/// D1: nothing about the content decides a buy. A shared document this Home
+/// cannot read, one no Home serves, or a KID binding the chain cannot answer
+/// leaves the buy going to the Wallet, and the buy does not wait on that
+/// read: it asks for no document and no binding before the request.
 #[tokio::test]
-async fn buy_offer_is_refused_before_payment_while_custody_cannot_be_compared() {
+async fn buy_offer_reaches_the_wallet_while_the_item_document_cannot_be_read() {
     let mut binding_unavailable = chain_with_item(LISTING_FOLDER, LISTING_KID);
     binding_unavailable.kid_binding_unavailable = true;
     let cases = vec![
@@ -1885,21 +1803,27 @@ async fn buy_offer_is_refused_before_payment_while_custody_cannot_be_compared() 
         let env = ListingEnv::new(chain, content).await;
         let (_, answer) = env.buy_offer(native_buy_body()).await;
         assert_eq!(
-            answer["message"],
-            crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE,
+            answer["buy_progress"]["stage"], "purchase_approval",
             "{case}: {answer}"
         );
-        assert_eq!(env.wallet_transaction_requests().await, 0, "{case}");
-        assert!(env.market_purchase().is_none(), "{case}");
+        assert_eq!(env.wallet_transaction_requests().await, 1, "{case}");
+        assert!(env.market_purchase().is_some(), "{case}");
+        assert!(
+            env.content_paths().is_empty(),
+            "{case}: a document was read"
+        );
+        assert!(
+            chain_ops(&env, "resolve_protected_content_kid_binding").is_empty(),
+            "{case}: a KID binding was asked"
+        );
     }
 }
 
-/// Before payment the buy reads the item's own document and the chain's
-/// binding of the KID it names -- to tell where the item's keys are held --
-/// and records nothing it learned: the attempt names no KID. A KID the page
-/// sends is still not a precondition.
+/// Before payment the buy reads neither the item's document nor the chain's
+/// binding of a KID: where the item's keys are held decides nothing here. The
+/// attempt names no KID, and a KID the page sends is not a precondition.
 #[tokio::test]
-async fn buy_offer_reads_the_document_only_for_custody_and_records_no_kid() {
+async fn buy_offer_reads_no_document_before_the_wallet_and_records_no_kid() {
     let env = buy_env().await;
     let (_, answer) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
@@ -1907,16 +1831,11 @@ async fn buy_offer_reads_the_document_only_for_custody_and_records_no_kid() {
         "{answer}"
     );
     assert!(
-        chain_ops(&env, "resolve_protected_content_kid_binding")
-            .iter()
-            .all(|request| request["content_access_id"] == LISTING_KID),
-        "only the document's own KID is asked about"
+        chain_ops(&env, "resolve_protected_content_kid_binding").is_empty(),
+        "no KID binding is asked before the Wallet"
     );
     let paths = env.content_paths();
-    assert!(
-        paths.iter().all(|path| path.ends_with("metadata.json")),
-        "a buy reads the shared document and nothing else: {paths:?}"
-    );
+    assert!(paths.is_empty(), "a buy reads no document: {paths:?}");
     assert_eq!(recorded_kid(&env), None, "the attempt records no KID");
 
     // Another item's KID, sent by the page, gates nothing.
@@ -1951,9 +1870,9 @@ async fn buy_offer_completes_with_an_unknown_kid_and_adoption_learns_it() {
         crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
     ));
     assert_eq!(recorded_kid(&env), None);
-    // Only the custody guard asked, before payment; the purchase itself
-    // learned no KID.
-    let guard_bindings = chain_ops(&env, "resolve_protected_content_kid_binding").len();
+    // Nothing was asked about a KID before payment, and the purchase itself
+    // learned none.
+    assert!(chain_ops(&env, "resolve_protected_content_kid_binding").is_empty());
     assert_eq!(env.wallet_transaction_requests().await, 1);
 
     env.content.lock().unwrap().unreadable_paths.clear();
@@ -1962,10 +1881,7 @@ async fn buy_offer_completes_with_an_unknown_kid_and_adoption_learns_it() {
     assert_eq!(again["status"], "ok", "{again}");
     assert_eq!(again["data"]["item"]["kid"], LISTING_KID, "{again}");
     let bindings = chain_ops(&env, "resolve_protected_content_kid_binding");
-    assert!(
-        bindings.len() > guard_bindings,
-        "adoption checks the binding"
-    );
+    assert!(!bindings.is_empty(), "adoption checks the binding");
     assert!(bindings
         .iter()
         .all(|request| request["content_access_id"] == LISTING_KID));
@@ -2191,7 +2107,7 @@ async fn buy_offer_completes_a_kidless_purchase_on_item_access_evidence() {
         unreadable_document(),
     )
     .await;
-    let first = first_press_past_the_custody_guard(&env).await;
+    let (_, first) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
         first["buy_progress"]["stage"], "purchase_approval",
         "{first}"

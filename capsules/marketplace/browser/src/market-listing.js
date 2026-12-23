@@ -114,7 +114,8 @@ const BUY_OFFER_BARE_CODES = [
   "own_offer",
   "already_owned",
   "asset_mismatch",
-  "custody_elsewhere",
+  // The item is not one this market can sell (no binding on its chain).
+  "unbound",
   "transaction_reverted",
   "allowance_reverted",
   "transaction_cannot_land",
@@ -280,7 +281,7 @@ export function parseMarketCardAccess(value) {
  * the failure `error.answer` `postObjectProvider` throws (see
  * `marketplace.js`'s `postObjectProvider` / `providerFailure`).
  *
- * @returns {{kind: "complete"|"wait"|"terms_changed"|"attempt_in_progress"|"own_offer"|"already_owned"|"asset_mismatch"|"custody_elsewhere"|"transaction_reverted"|"allowance_reverted"|"transaction_cannot_land"|"insufficient_balance"|"insufficient_allowance"|"insufficient_gas"|"wallet_default"|"unavailable"|"failed", ...}}
+ * @returns {{kind: "complete"|"wait"|"terms_changed"|"attempt_in_progress"|"own_offer"|"already_owned"|"asset_mismatch"|"transaction_reverted"|"allowance_reverted"|"transaction_cannot_land"|"insufficient_balance"|"insufficient_allowance"|"insufficient_gas"|"wallet_default"|"unavailable"|"failed", ...}}
  */
 export function parseBuyOfferAnswer(value) {
   const answer = value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -433,7 +434,7 @@ export const DOWNLOAD_NO_ACCESS_COPY = "This account has no access to this item.
 /** What a download says while the chain has not finalized the grant yet. */
 export const DOWNLOAD_CONFIRMING_COPY = "Your access is still being confirmed on Base. Try again in a few minutes.";
 /** What a finished download says. */
-export const DOWNLOAD_SAVED_COPY = "Saved to your Library";
+export const DOWNLOAD_SAVED_COPY = "Saved to this Home.";
 /** What a download says while it runs: the grant, the content and the copy take a while. */
 export const DOWNLOAD_PROGRESS_COPY = "Building your copy on this Home. This can take a few minutes.";
 
@@ -460,9 +461,22 @@ export const CUSTODY_UNRESOLVED_LABEL = "Pool not connected";
 /** What a completed purchase of such an item says. */
 export const CUSTODY_ELSEWHERE_PURCHASE_COPY =
   "Bought. This item's hosting pool is not connected to this Home yet. Connect the default hosting pool to open it.";
-/** What a buy refused before payment, for the same reason, says. */
+/** What a listing-package buy refused before payment, for the same reason, says. */
 export const CUSTODY_ELSEWHERE_REFUSAL_COPY =
   "Nothing was paid. This item's hosting pool is not connected to this Home yet. Connect the default hosting pool, then try again.";
+
+/** The Buy sheet's note when no pool this Home knows keeps the item. */
+export const BUY_OPEN_UNRESOLVED_WARNING = "This item's hosting pool is not connected to this Home yet.";
+
+/**
+ * The Buy sheet's note for an item this person does not hold whose listing
+ * says `custody_route: "unresolved"`, else "". It never blocks the Buy (D1)
+ * and reads nothing: it uses the listing the sheet shows.
+ */
+export function buyOpenWarning(listing) {
+  const held = listing.accessState === "purchased" || listing.accessState === "creator";
+  return !held && listing.custodyRoute === "unresolved" ? BUY_OPEN_UNRESOLVED_WARNING : "";
+}
 
 /**
  * What a completed `buy_offer` says, by how far adoption got: only an
@@ -550,6 +564,8 @@ export function buyRefusalCopy(answer, symbol) {
  */
 export const NO_REACHABLE_HOLDER_COPY = "No encrypted copy is available from a reachable custody Home.";
 
+/** What a download says of an item that opens only where it was protected. */
+export const DOWNLOAD_FOREIGN_COPY = "This item opens on ela.city.";
 /** What every other download refusal says. */
 export const DOWNLOAD_UNAVAILABLE_COPY = "That copy could not be downloaded.";
 
@@ -570,6 +586,12 @@ export function downloadRefusalCopy(failure) {
   }
   if (code === "custody_elsewhere") {
     return CUSTODY_ELSEWHERE_COPY;
+  }
+  if (code === "no_holder") {
+    return NO_REACHABLE_HOLDER_COPY;
+  }
+  if (code === "foreign") {
+    return DOWNLOAD_FOREIGN_COPY;
   }
   return DOWNLOAD_UNAVAILABLE_COPY;
 }

@@ -134,6 +134,7 @@ mod plan_b_custody_route {
 
     const LISTING_SOURCE: &str = include_str!("../gateway_marketplace_listing.rs");
     const BUY_SOURCE: &str = include_str!("../gateway_marketplace_buy.rs");
+    const RECONCILE_SOURCE: &str = include_str!("../gateway_marketplace_buy_reconcile.rs");
     const RUNTIME_SOURCE: &str = concat!(
         include_str!("../../protected_content_runtime.rs"),
         include_str!("../../protected_content_runtime/custody.rs"),
@@ -193,7 +194,7 @@ mod plan_b_custody_route {
         .unwrap();
     }
 
-    /// What the listing and the buy guard read for `key_envelope` on this
+    /// What the listing reads for `key_envelope` on this
     /// Home, through the one cached route check. The registry has no
     /// provider at all, so nothing here can reach Carrier.
     fn custody_of(
@@ -210,12 +211,6 @@ mod plan_b_custody_route {
         )
     }
 
-    fn refusal_code(error: &anyhow::Error) -> Option<&'static str> {
-        error
-            .downcast_ref::<RuntimeMarketBuyRefusal>()
-            .map(RuntimeMarketBuyRefusal::code)
-    }
-
     /// The text of `fn <name>(` up to its closing brace at column 0.
     fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
         let start = source
@@ -228,58 +223,44 @@ mod plan_b_custody_route {
     }
 
     #[tokio::test]
-    async fn buy_guard_allows_item_of_a_known_pool() {
+    async fn listing_route_turns_pool_once_the_pool_is_known() {
         let (_dir, data_dir) = empty_home();
         let (descriptor, key_envelope) = pool_item();
-        // Before the pool is added: unresolved, refused as `custody_elsewhere`.
+        // Before the pool is added: unresolved, which the Buy sheet warns about.
         assert_eq!(
             custody_of(&data_dir, &key_envelope),
             MarketItemCustody::Unresolved
         );
 
         add_known_pool(&data_dir, &descriptor).await;
-        let custody = custody_of(&data_dir, &key_envelope);
-        assert_eq!(custody, MarketItemCustody::Pool);
-        runtime_market_buy_custody_verdict(custody).expect("a known pool's item can be bought");
-        // An item this Home would not hold at all keeps buying as before.
-        runtime_market_buy_custody_verdict(MarketItemCustody::NotHeldHere)
-            .expect("a foreign asset can be bought");
+        assert_eq!(
+            custody_of(&data_dir, &key_envelope),
+            MarketItemCustody::Pool
+        );
     }
 
+    /// D1: a buy asks nothing about custody before the Wallet, new or resumed.
     #[test]
-    fn buy_guard_refuses_unresolved_before_wallet() {
-        let refused = runtime_market_buy_custody_verdict(MarketItemCustody::Unresolved)
-            .expect_err("an unresolved pool is refused");
-        // The wire code stays; only its words change.
-        assert_eq!(refusal_code(&refused), Some("custody_elsewhere"));
-        // Custody that cannot be compared now is `unavailable`: the same Buy
-        // tries again, and it is not `custody_elsewhere`.
-        let unknown = runtime_market_buy_custody_verdict(MarketItemCustody::Unknown)
-            .expect_err("unknown custody fails closed");
-        assert_eq!(refusal_code(&unknown), None);
+    fn buy_asks_nothing_about_custody_before_the_wallet() {
+        for (source, name) in [
+            (BUY_SOURCE, "runtime_custody_buy_offer_via_gateway"),
+            (RECONCILE_SOURCE, "preflight_existing_market_attempt"),
+        ] {
+            let body = fn_body(source, name);
+            for forbidden in [
+                "custody_guard",
+                "MarketItemCustody",
+                "read_market_shared_metadata",
+                "market_kid_binds_to_item",
+                "custody_pool_route",
+                "verify_fresh_runtime_custody_availability",
+            ] {
+                assert!(!body.contains(forbidden), "{name} reads {forbidden}");
+            }
+        }
         assert_eq!(
             crate::protected_content_runtime::RUNTIME_CUSTODY_ELSEWHERE_MESSAGE,
             "This item's hosting pool cannot be reached from this Home yet. Add the hosting pool in Custody."
-        );
-        // The guard runs before the purchase is driven, which is where the
-        // Wallet is first asked (the end-to-end case is
-        // `library::foreign_pool_market_buy_is_refused_before_payment`).
-        let buy = fn_body(BUY_SOURCE, "runtime_custody_buy_offer_via_gateway")
-            .split_whitespace()
-            .collect::<String>()
-            .replace(",)", ")");
-        let guard = buy
-            .find("runtime_market_buy_custody_guard(state,&item,&asset_uri).await?")
-            .expect("buy_offer runs the custody guard");
-        let drive = buy
-            .find("drive_runtime_market_purchase(")
-            .expect("buy_offer drives the purchase");
-        assert!(buy[drive..].starts_with(
-            "drive_runtime_market_purchase(state,authority,registry,purchase,buyer_account,resuming)"
-        ));
-        assert!(
-            guard < drive,
-            "the custody guard must run before any Wallet request"
         );
     }
 
