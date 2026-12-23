@@ -218,11 +218,24 @@ pub(super) fn install_release_at(
         link,
         source,
     )?;
+    let controller_receipt = match legacy.as_deref() {
+        Some(legacy_path) => crate::update_controller::prepare_legacy_receipt_migration(
+            transaction.data_dir(),
+            legacy_path,
+            transaction.binary_path(),
+        )?,
+        None => None,
+    };
     if check {
         return Ok(());
     }
     let _offline =
         crate::host_lock::acquire_host_process_lock(transaction.data_dir(), "update", "offline")?;
+    let _controller_lease = if controller_receipt.is_some() {
+        crate::update_controller::acquire_controller_lease_if_present(transaction.data_dir())?
+    } else {
+        None
+    };
     bound_runtime_directory(&transaction, runtime_directory)?;
     if runtime_directory.is_some() {
         anyhow::ensure!(
@@ -230,12 +243,15 @@ pub(super) fn install_release_at(
             "the Runtime directory changed during installation; this installation was not changed."
         );
     }
-    transaction.prepare(&[
-        (ReleaseFile::RuntimeBinary, executable.as_slice()),
-        (ReleaseFile::Sources, sources.as_slice()),
-        (ReleaseFile::ReleaseHead, head.as_slice()),
-        (ReleaseFile::ReleaseManifest, release.as_slice()),
-    ])?;
+    transaction.prepare_with_controller_receipt(
+        &[
+            (ReleaseFile::RuntimeBinary, executable.as_slice()),
+            (ReleaseFile::Sources, sources.as_slice()),
+            (ReleaseFile::ReleaseHead, head.as_slice()),
+            (ReleaseFile::ReleaseManifest, release.as_slice()),
+        ],
+        controller_receipt.as_ref(),
+    )?;
     transaction.commit_checked(|| Ok(()))?;
     if let (Some(legacy), Some(_writer)) = (legacy, legacy_writer) {
         let lock = legacy

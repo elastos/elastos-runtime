@@ -7745,3 +7745,249 @@ async fn pre_stop_reconciliation_aborts_before_stopping_home_when_other_generati
         c.stop().await.unwrap();
     }
 }
+
+fn legacy_upgrade_fixture() -> (PrivateFixture, PathBuf, PathBuf, [PathBuf; 4]) {
+    let fixture = PrivateFixture::new();
+    let legacy = fixture.binary.clone();
+    publish_retained_receipt(&fixture);
+    let mut old_sources = source_config(&legacy);
+    old_sources.sources[0].installed_version = "0.7.0".into();
+    let old_bin_hash = digest(&fs::read(&legacy).unwrap());
+    let old_release = signed_release(&old_bin_hash);
+    let old_release_cid = raw_cid(&old_release);
+    let old_head = signed(
+        json!({
+            "schema": "elastos.release.head/v1", "version": "0.7.0", "channel": "stable",
+            "latest_release_cid": old_release_cid,
+            "release_sha256": digest(&old_release),
+        }),
+        "elastos.release.head.v1",
+    );
+    crate::sources::save_trusted_sources(&fixture.data, &old_sources).unwrap();
+    let head_path = elastos_common::localhost::installation_release_head_path(&fixture.data);
+    fs::create_dir_all(head_path.parent().unwrap()).unwrap();
+    fs::set_permissions(
+        head_path.parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::write(&head_path, &old_head).unwrap();
+    fs::set_permissions(&head_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let manifest_path =
+        elastos_common::localhost::installation_release_manifest_path(&fixture.data);
+    fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+    fs::set_permissions(
+        manifest_path.parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::write(&manifest_path, &old_release).unwrap();
+    fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let new_binary = fixture.data.join("bin/elastos");
+    fs::create_dir_all(new_binary.parent().unwrap()).unwrap();
+    let stage = fixture._root.path().join("candidate");
+    fs::create_dir_all(&stage).unwrap();
+    let cand_bin = stage.join("elastos");
+    let cand_bytes = b"upgraded runtime binary bytes";
+    fs::write(&cand_bin, cand_bytes).unwrap();
+    let cand_hash = digest(cand_bytes);
+    let mut payload = json!({
+        "schema": "elastos.release/v1", "version": "0.7.1", "channel": "stable", "platforms": {}
+    });
+    payload["platforms"][crate::update::detect_release_platform()] = json!({
+        "binary": {
+            "cid": raw_cid(cand_bytes),
+            "sha256": cand_hash,
+            "size": cand_bytes.len() as u64,
+        }
+    });
+    let cand_release = signed(payload, "elastos.release.v1");
+    let cand_release_cid = raw_cid(&cand_release);
+    let cand_head = signed(
+        json!({
+            "schema": "elastos.release.head/v1", "version": "0.7.1", "channel": "stable",
+            "latest_release_cid": cand_release_cid,
+            "release_sha256": digest(&cand_release),
+        }),
+        "elastos.release.head.v1",
+    );
+    let mut new_sources = source_config(&new_binary);
+    new_sources.sources[0].installed_version = "0.7.1".into();
+    let cand_sources = stage.join("sources.json");
+    fs::write(&cand_sources, serde_json::to_vec(&new_sources).unwrap()).unwrap();
+    let cand_head_path = stage.join("release-head.json");
+    fs::write(&cand_head_path, &cand_head).unwrap();
+    let cand_release_path = stage.join("release.json");
+    fs::write(&cand_release_path, &cand_release).unwrap();
+    (
+        fixture,
+        legacy,
+        new_binary,
+        [cand_bin, cand_sources, cand_head_path, cand_release_path],
+    )
+}
+
+#[test]
+fn installer_migrates_verified_legacy_controller_receipt_and_keeps_checks_strict() {
+    let (fixture, legacy, new_binary, cand) = legacy_upgrade_fixture();
+    let paths = cand.each_ref().map(PathBuf::as_path);
+    let original_receipt = fs::read(fixture.directory.join(RECEIPT)).unwrap();
+
+    // --check verifies the receipt without modifying it or installing yet.
+    crate::update::install_release_at(&fixture.data, &new_binary, Some(&legacy), paths, true)
+        .unwrap();
+    assert_eq!(
+        fs::read(fixture.directory.join(RECEIPT)).unwrap(),
+        original_receipt
+    );
+    assert!(!new_binary.exists());
+
+    // Real upgrade migrates receipt atomically to the new canonical binary.
+    crate::update::install_release_at(&fixture.data, &new_binary, Some(&legacy), paths, false)
+        .unwrap();
+    // Simulate install.sh replacing ~/.local/bin/elastos with a symlink to <data_dir>/bin/elastos.
+    fs::remove_file(&legacy).unwrap();
+    std::os::unix::fs::symlink(&new_binary, &legacy).unwrap();
+
+    let canonical_new = fs::canonicalize(&new_binary).unwrap();
+    assert_eq!(
+        installed_host_binary(&fixture.data).unwrap(),
+        Some(canonical_new.clone())
+    );
+    assert_eq!(
+        installed_writer_binary(&fixture.data).unwrap(),
+        Some(canonical_new.clone())
+    );
+    let migrated: Receipt = read_private_json(&fixture.directory.join(RECEIPT)).unwrap();
+    assert_eq!(migrated.binary, canonical_new);
+    assert_eq!(
+        PathBuf::from(&migrated.trusted_source.install_path),
+        canonical_new
+    );
+    validate_retained_receipt(&migrated).unwrap();
+}
+
+#[test]
+fn installer_refuses_tampered_or_foreign_legacy_controller_receipt() {
+    for mode in ["wrong_sha", "foreign_binary"] {
+        let (fixture, legacy, new_binary, cand) = legacy_upgrade_fixture();
+        let receipt_path = fixture.directory.join(RECEIPT);
+        let mut receipt: Receipt = read_private_json(&receipt_path).unwrap();
+        if mode == "wrong_sha" {
+            receipt.controller_sha256 = "0".repeat(64);
+        } else {
+            let other = fixture._root.path().join("other/elastos");
+            fs::create_dir_all(other.parent().unwrap()).unwrap();
+            fs::write(&other, b"other").unwrap();
+            receipt.binary = fs::canonicalize(&other).unwrap();
+            receipt.trusted_source.install_path = receipt.binary.to_string_lossy().into_owned();
+        }
+        write_private(&receipt_path, &receipt).unwrap();
+        let before_receipt = fs::read(&receipt_path).unwrap();
+        let before_sources = fs::read(fixture.data.join("sources.json")).unwrap();
+        let paths = cand.each_ref().map(PathBuf::as_path);
+        for check in [true, false] {
+            let err = crate::update::install_release_at(
+                &fixture.data,
+                &new_binary,
+                Some(&legacy),
+                paths,
+                check,
+            )
+            .unwrap_err();
+            assert!(!err.to_string().is_empty(), "{mode} check={check}");
+            assert_eq!(fs::read(&receipt_path).unwrap(), before_receipt, "{mode}");
+            assert_eq!(
+                fs::read(fixture.data.join("sources.json")).unwrap(),
+                before_sources,
+                "{mode}"
+            );
+            assert!(!new_binary.exists(), "{mode}");
+        }
+    }
+}
+
+#[test]
+fn interrupted_controller_receipt_migration_rolls_back_and_retries_cleanly() {
+    use crate::install_transaction::ReleaseFile;
+
+    let (fixture, legacy, new_binary, cand) = legacy_upgrade_fixture();
+    let receipt_path = fixture.directory.join(RECEIPT);
+    let original_receipt = fs::read(&receipt_path).unwrap();
+    let original_sources = fs::read(fixture.data.join("sources.json")).unwrap();
+    let migration = prepare_legacy_receipt_migration(&fixture.data, &legacy, &new_binary)
+        .unwrap()
+        .unwrap();
+    let tx = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    tx.prepare_with_controller_receipt(
+        &[
+            (ReleaseFile::RuntimeBinary, &fs::read(&cand[0]).unwrap()),
+            (ReleaseFile::Sources, &fs::read(&cand[1]).unwrap()),
+            (ReleaseFile::ReleaseHead, &fs::read(&cand[2]).unwrap()),
+            (ReleaseFile::ReleaseManifest, &fs::read(&cand[3]).unwrap()),
+        ],
+        Some(&migration),
+    )
+    .unwrap();
+    // Simulate a crash after staging receipt + release files before commit finishes.
+    drop(tx);
+    let recovered = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    recovered.recover().unwrap();
+    drop(recovered);
+    assert_eq!(fs::read(&receipt_path).unwrap(), original_receipt);
+    assert_eq!(
+        fs::read(fixture.data.join("sources.json")).unwrap(),
+        original_sources
+    );
+    assert!(!new_binary.exists());
+    assert!(!InstallTransaction::has_pending_recovery(&new_binary));
+
+    // Retrying install_release_at now completes cleanly.
+    let paths = cand.each_ref().map(PathBuf::as_path);
+    crate::update::install_release_at(&fixture.data, &new_binary, Some(&legacy), paths, false)
+        .unwrap();
+    assert_eq!(
+        installed_host_binary(&fixture.data).unwrap(),
+        Some(fs::canonicalize(&new_binary).unwrap())
+    );
+}
+
+#[test]
+fn controller_receipt_migration_rolls_back_byte_for_byte_after_commit_swap_failure() {
+    use crate::install_transaction::ReleaseFile;
+
+    let (fixture, legacy, new_binary, cand) = legacy_upgrade_fixture();
+    let receipt_path = fixture.directory.join(RECEIPT);
+    let original_receipt = fs::read(&receipt_path).unwrap();
+    let original_sources = fs::read(fixture.data.join("sources.json")).unwrap();
+    let migration = prepare_legacy_receipt_migration(&fixture.data, &legacy, &new_binary)
+        .unwrap()
+        .unwrap();
+    let tx = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    tx.prepare_with_controller_receipt(
+        &[
+            (ReleaseFile::RuntimeBinary, &fs::read(&cand[0]).unwrap()),
+            (ReleaseFile::Sources, &fs::read(&cand[1]).unwrap()),
+            (ReleaseFile::ReleaseHead, &fs::read(&cand[2]).unwrap()),
+            (ReleaseFile::ReleaseManifest, &fs::read(&cand[3]).unwrap()),
+        ],
+        Some(&migration),
+    )
+    .unwrap();
+    // Simulate a failure AFTER receipt.json was renamed into place during commit.
+    let err = tx
+        .commit_checked(|| {
+            assert_eq!(fs::read(&receipt_path).unwrap(), migration.migrated_bytes);
+            anyhow::bail!("simulated post-swap failure")
+        })
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("simulated post-swap failure"));
+    assert_eq!(fs::read(&receipt_path).unwrap(), original_receipt);
+    assert_eq!(
+        fs::read(fixture.data.join("sources.json")).unwrap(),
+        original_sources
+    );
+    assert!(!new_binary.exists());
+    assert!(!InstallTransaction::has_pending_recovery(&new_binary));
+}

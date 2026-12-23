@@ -85,6 +85,15 @@ struct Entry {
     staged_mode: u32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControllerReceiptEntry {
+    original_sha256: String,
+    original_mode: u32,
+    staged_sha256: String,
+    staged_mode: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
@@ -98,6 +107,8 @@ struct Journal {
     restart: Option<RestartRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     support: Vec<support::Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    controller_receipt: Option<ControllerReceiptEntry>,
 }
 
 /// A restart controller keeps this record and the verified rollback until Home is ready.
@@ -540,6 +551,31 @@ impl InstallTransaction {
             .with_file_name(format!(".{}.partial", id.name()))
     }
 
+    fn controller_receipt_path(&self) -> PathBuf {
+        self.data_dir.join("update-controller/receipt.json")
+    }
+
+    fn controller_receipt_scratch(&self, directory: &str) -> PathBuf {
+        self.binary
+            .parent()
+            .unwrap()
+            .join(directory)
+            .join("controller_receipt")
+    }
+
+    fn controller_receipt_partial(&self, directory: &str) -> PathBuf {
+        self.binary
+            .parent()
+            .unwrap()
+            .join(directory)
+            .join(".controller_receipt.partial")
+    }
+
+    fn check_controller_receipt_parent(&self) -> anyhow::Result<()> {
+        let dir = self.data_dir.join("update-controller");
+        check_private_directory(&dir)
+    }
+
     fn parents(&self) -> BTreeSet<PathBuf> {
         self.destinations
             .values()
@@ -595,6 +631,13 @@ impl InstallTransaction {
         self.validate_scratch(&journal)?;
         if journal.phase == Phase::Staging {
             support::require_original(self, &journal.support)?;
+            if let Some(rc) = &journal.controller_receipt {
+                self.check_controller_receipt_parent()?;
+                let actual = file_state(&self.controller_receipt_path())?;
+                if !state_matches(&actual, Some(&rc.original_sha256), Some(rc.original_mode)) {
+                    bail!("controller receipt changed during staging; retain journal for recovery");
+                }
+            }
             for entry in &journal.entries {
                 self.require_state(
                     entry.id,
@@ -607,6 +650,12 @@ impl InstallTransaction {
         if journal.phase == Phase::Committed && !rollback_committed {
             // Commit already verified the installed set. Cleanup owns only the
             // journal and scratch; later safe owner changes belong to the live set.
+            if journal.controller_receipt.is_some() {
+                self.check_controller_receipt_parent()?;
+                let path = self.controller_receipt_path();
+                let file = open_read(&path)?;
+                check_file(&file, &path, true)?;
+            }
             for entry in &journal.entries {
                 self.check_metadata_custody(entry.id)?;
                 if file_state(&self.destinations[&entry.id])?.is_none() {
@@ -618,6 +667,24 @@ impl InstallTransaction {
             }
         } else {
             // Validate the complete restore plan before changing a release file.
+            if let Some(rc) = &journal.controller_receipt {
+                self.check_controller_receipt_parent()?;
+                let current = file_state(&self.controller_receipt_path())?;
+                let original =
+                    state_matches(&current, Some(&rc.original_sha256), Some(rc.original_mode));
+                let staged = state_matches(&current, Some(&rc.staged_sha256), Some(rc.staged_mode));
+                if !original && !staged {
+                    bail!(
+                        "controller receipt has foreign changes; retain the journal for recovery"
+                    );
+                }
+                if staged {
+                    require_hash(
+                        &self.controller_receipt_scratch(ROLLBACK),
+                        &rc.original_sha256,
+                    )?;
+                }
+            }
             for entry in &journal.entries {
                 let current = file_state(&self.destinations[&entry.id])?;
                 if !state_matches(
@@ -656,6 +723,26 @@ impl InstallTransaction {
             }
             self.write_journal(&journal)?;
             support::restore(self, &journal.support)?;
+            if let Some(rc) = &journal.controller_receipt {
+                let path = self.controller_receipt_path();
+                let current = file_state(&path)?;
+                if !state_matches(&current, Some(&rc.original_sha256), Some(rc.original_mode)) {
+                    if !state_matches(&current, Some(&rc.staged_sha256), Some(rc.staged_mode)) {
+                        bail!("controller receipt changed during recovery");
+                    }
+                    let backup = self.controller_receipt_scratch(ROLLBACK);
+                    require_hash(&backup, &rc.original_sha256)?;
+                    fs::rename(&backup, &path)?;
+                    sync_directory(path.parent().unwrap())?;
+                    if !state_matches(
+                        &file_state(&path)?,
+                        Some(&rc.original_sha256),
+                        Some(rc.original_mode),
+                    ) {
+                        bail!("controller receipt restore verification failed");
+                    }
+                }
+            }
             for entry in &journal.entries {
                 let current = file_state(&self.destinations[&entry.id])?;
                 if state_matches(
@@ -733,6 +820,14 @@ impl InstallTransaction {
     }
 
     pub(crate) fn prepare(&self, files: &[(ReleaseFile, &[u8])]) -> anyhow::Result<()> {
+        self.prepare_with_controller_receipt(files, None)
+    }
+
+    pub(crate) fn prepare_with_controller_receipt(
+        &self,
+        files: &[(ReleaseFile, &[u8])],
+        controller_receipt: Option<&crate::update_controller::MigratedControllerReceipt>,
+    ) -> anyhow::Result<()> {
         if self.layout == ReleaseLayout::LegacyPublisher {
             bail!("Legacy recovery must finish before preparing a new installed release.");
         }
@@ -761,6 +856,32 @@ impl InstallTransaction {
                 staged_mode,
             });
         }
+        let receipt_entry = match controller_receipt {
+            Some(migration) => {
+                self.check_controller_receipt_parent()?;
+                anyhow::ensure!(
+                    migration.path == self.controller_receipt_path(),
+                    "controller receipt path mismatch"
+                );
+                let state = file_state(&migration.path)?
+                    .context("controller receipt disappeared before preparation")?;
+                anyhow::ensure!(
+                    state.0 == migration.original_sha256
+                        && state.1 == migration.original_mode
+                        && migration.original_mode == 0o600,
+                    "controller receipt changed before preparation"
+                );
+                *allocations.entry(ReleaseFile::RuntimeBinary).or_insert(0) +=
+                    migration.migrated_bytes.len() as u64 + state.2;
+                Some(ControllerReceiptEntry {
+                    original_sha256: migration.original_sha256.clone(),
+                    original_mode: migration.original_mode,
+                    staged_sha256: sha256(&migration.migrated_bytes),
+                    staged_mode: 0o600,
+                })
+            }
+            None => None,
+        };
         self.check_disk(&allocations)?;
         for parent in self.parents() {
             self.check_parent(&parent, true)?;
@@ -780,6 +901,7 @@ impl InstallTransaction {
             entries,
             restart: None,
             support: Vec::new(),
+            controller_receipt: receipt_entry,
         };
         self.write_journal(&journal)?;
         let result = (|| {
@@ -825,6 +947,43 @@ impl InstallTransaction {
                     entry.original_sha256.as_deref(),
                     entry.original_mode,
                 )?;
+            }
+            if let (Some(migration), Some(rc)) = (controller_receipt, &journal.controller_receipt) {
+                let stage_partial = self.controller_receipt_partial(STAGE);
+                write_new(&stage_partial, &migration.migrated_bytes, rc.staged_mode)?;
+                if !state_matches(
+                    &file_state(&stage_partial)?,
+                    Some(&rc.staged_sha256),
+                    Some(rc.staged_mode),
+                ) {
+                    bail!("controller receipt stage verification failed");
+                }
+                let stage_final = self.controller_receipt_scratch(STAGE);
+                fs::rename(stage_partial, &stage_final)?;
+                sync_directory(stage_final.parent().unwrap())?;
+
+                let mut input = open_read(&migration.path)?;
+                let backup_partial = self.controller_receipt_partial(ROLLBACK);
+                let mut output = open_new(&backup_partial, rc.original_mode)?;
+                std::io::copy(&mut input, &mut output)?;
+                output.sync_all()?;
+                if !state_matches(
+                    &file_state(&backup_partial)?,
+                    Some(&rc.original_sha256),
+                    Some(rc.original_mode),
+                ) {
+                    bail!("controller receipt rollback backup verification failed");
+                }
+                let backup_final = self.controller_receipt_scratch(ROLLBACK);
+                fs::rename(backup_partial, &backup_final)?;
+                sync_directory(backup_final.parent().unwrap())?;
+                if !state_matches(
+                    &file_state(&migration.path)?,
+                    Some(&rc.original_sha256),
+                    Some(rc.original_mode),
+                ) {
+                    bail!("controller receipt changed during staging");
+                }
             }
             journal.phase = Phase::Prepared;
             self.write_journal(&journal)
@@ -1177,6 +1336,23 @@ impl InstallTransaction {
                 require_hash(&self.scratch(entry.id, ROLLBACK), original)?;
             }
         }
+        if let Some(rc) = &journal.controller_receipt {
+            self.check_controller_receipt_parent()?;
+            let current = file_state(&self.controller_receipt_path())?;
+            let original =
+                state_matches(&current, Some(&rc.original_sha256), Some(rc.original_mode));
+            let staged = state_matches(&current, Some(&rc.staged_sha256), Some(rc.staged_mode));
+            if !(original || journal.phase == Phase::Committing && staged && !original_suffix) {
+                bail!("controller receipt state changed; retain journal for recovery");
+            }
+            if !staged {
+                require_hash(&self.controller_receipt_scratch(STAGE), &rc.staged_sha256)?;
+            }
+            require_hash(
+                &self.controller_receipt_scratch(ROLLBACK),
+                &rc.original_sha256,
+            )?;
+        }
         support::require_original(self, &journal.support)?;
         let result = (|| {
             journal.phase = Phase::Committing;
@@ -1205,6 +1381,32 @@ impl InstallTransaction {
                 )?;
             }
             support::activate(self, &journal.support)?;
+            if let Some(rc) = &journal.controller_receipt {
+                let path = self.controller_receipt_path();
+                self.check_controller_receipt_parent()?;
+                if !state_matches(
+                    &file_state(&path)?,
+                    Some(&rc.staged_sha256),
+                    Some(rc.staged_mode),
+                ) {
+                    if !state_matches(
+                        &file_state(&path)?,
+                        Some(&rc.original_sha256),
+                        Some(rc.original_mode),
+                    ) {
+                        bail!("controller receipt changed during commit; recovery required");
+                    }
+                    fs::rename(self.controller_receipt_scratch(STAGE), &path)?;
+                    sync_directory(path.parent().unwrap())?;
+                    if !state_matches(
+                        &file_state(&path)?,
+                        Some(&rc.staged_sha256),
+                        Some(rc.staged_mode),
+                    ) {
+                        bail!("controller receipt commit verification failed");
+                    }
+                }
+            }
             after_activation()?;
             journal.phase = Phase::Committed;
             self.write_journal(&journal)
@@ -1278,6 +1480,17 @@ impl InstallTransaction {
         }
         support::validate_entries(self, &journal.support)?;
         validate_restart_record(&journal)?;
+        if let Some(rc) = &journal.controller_receipt {
+            if journal.schema != "elastos.install-transaction/v3"
+                || journal.restart.is_some()
+                || !valid_hash(&rc.original_sha256)
+                || !valid_hash(&rc.staged_sha256)
+                || rc.original_mode != 0o600
+                || rc.staged_mode != 0o600
+            {
+                bail!("installation journal controller receipt entry is invalid");
+            }
+        }
         for entry in &journal.entries {
             if !valid_hash(&entry.staged_sha256)
                 || entry
@@ -1367,11 +1580,31 @@ impl InstallTransaction {
                         {
                             bail!("finalized installation scratch changed; retain journal for recovery");
                         }
+                    } else if journal
+                        .controller_receipt
+                        .as_ref()
+                        .is_some_and(|_| self.controller_receipt_scratch(directory) == item.path())
+                    {
+                        let rc = journal.controller_receipt.as_ref().unwrap();
+                        let (hash, mode) = if directory == STAGE {
+                            (&rc.staged_sha256, rc.staged_mode)
+                        } else {
+                            (&rc.original_sha256, rc.original_mode)
+                        };
+                        if !state_matches(
+                            &file_state(&item.path())?,
+                            Some(hash.as_str()),
+                            Some(mode),
+                        ) {
+                            bail!("finalized controller receipt scratch changed; retain journal for recovery");
+                        }
                     } else if journal.phase == Phase::Staging
-                        && journal
+                        && (journal
                             .entries
                             .iter()
                             .any(|entry| self.partial(entry.id, directory) == item.path())
+                            || journal.controller_receipt.is_some()
+                                && self.controller_receipt_partial(directory) == item.path())
                     {
                         let file = open_read(&item.path())?;
                         check_file(&file, &item.path(), false)?;
