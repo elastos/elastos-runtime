@@ -2152,6 +2152,7 @@ function bootCreatorApp() {
     reviewTitle: document.querySelector("#review-title"),
     reviewChannel: document.querySelector("#review-channel"),
     reviewTermsValue: document.querySelector("#review-terms-value"),
+    reviewAccessValue: document.querySelector("#review-access-value"),
     reviewProceedsValue: document.querySelector("#review-proceeds-value"),
     reviewPreviewValue: document.querySelector("#review-preview-value"),
     reviewPoolValue: document.querySelector("#review-pool-value"),
@@ -3251,6 +3252,13 @@ function bootCreatorApp() {
 
   // -- Cover thumbnail ------------------------------------------------------
 
+  function renderPreviewSummary() {
+    if (els.reviewPreviewValue) {
+      const secs = previewSelection();
+      els.reviewPreviewValue.textContent = secs ? `Public ${secs}s clip` : (customThumbnail ? "Cover image only" : "Off");
+    }
+  }
+
   function setCustomThumbnail(file, { auto = false } = {}) {
     if (!file || !file.type?.startsWith("image/")) return;
     if (!auto) autoCoverSeq += 1;
@@ -3260,6 +3268,7 @@ function bootCreatorApp() {
     els.thumbPreviewImg.src = URL.createObjectURL(file);
     els.thumbPreviewWrap.classList.remove("hidden");
     els.thumbDrop.classList.add("hidden");
+    renderPreviewSummary();
   }
 
   function clearCustomThumbnail() {
@@ -3271,6 +3280,7 @@ function bootCreatorApp() {
     els.thumbInput.value = "";
     els.thumbPreviewWrap.classList.add("hidden");
     els.thumbDrop.classList.remove("hidden");
+    renderPreviewSummary();
   }
 
   // Best-effort poster extraction for videos when no manual cover is set.
@@ -4902,11 +4912,22 @@ function bootCreatorApp() {
       } else {
         els.proceedsPreview.hidden = false;
         const netDisplay = token ? computeNetCreatorAmount(els.priceInput?.value || "", token) : "";
+        let grossSuffix = "";
+        try {
+          const copiesRaw = (els.copiesInput?.value || "").trim();
+          if (token && /^\d+$/.test(copiesRaw)) {
+            const copiesCount = BigInt(copiesRaw);
+            const unitBase = BigInt(scaleAmountToBaseUnits(els.priceInput?.value || "", token.decimals, token.symbol));
+            if (copiesCount > 1n && unitBase > 0n) {
+              grossSuffix = ` · ${formatBaseUnits((unitBase * copiesCount).toString(), token.decimals)} ${token.symbol} gross total`;
+            }
+          }
+        } catch {}
         proceedsDisplay = netDisplay ? `${netDisplay} per copy` : "Enter a price";
         els.proceedsNetText.textContent = proceedsDisplay;
         els.proceedsDetail.textContent = accessMethod === "buy_and_resell"
-          ? `95% creator payout · 5% protocol share · ${resellerCutDeciPercent() / 10}% resale royalty`
-          : "95% creator payout · 5% protocol share on primary sales.";
+          ? `95% creator payout · 5% protocol share · ${resellerCutDeciPercent() / 10}% resale royalty${grossSuffix}`
+          : `95% creator payout · 5% protocol share on primary sales${grossSuffix}.`;
       }
     }
     const source = selectedFile || resumeTarget;
@@ -4931,19 +4952,30 @@ function bootCreatorApp() {
           : "Enter price & copies";
       }
     }
+    if (els.reviewAccessValue) {
+      let accessSummary = !isPaidMethod()
+        ? "Free access (no resale)"
+        : accessMethod === "buy_and_resell"
+        ? `Buy & resell (${resellerCutDeciPercent() / 10}% resale royalty)`
+        : "Buy once (no resale)";
+      if (isPaidMethod()) {
+        const rows = collectRoyaltyRows().filter((row) => row?.protocol !== true);
+        if (rows.length > 1) {
+          accessSummary += ` · ${rows.length} royalty recipients`;
+        }
+      }
+      els.reviewAccessValue.textContent = accessSummary;
+    }
     if (els.reviewProceedsValue) {
       els.reviewProceedsValue.textContent = proceedsDisplay;
     }
-    if (els.reviewPreviewValue) {
-      const secs = previewSelection();
-      els.reviewPreviewValue.textContent = secs ? `Public ${secs}s clip` : (customThumbnail ? "Cover image only" : "Off");
-    }
+    renderPreviewSummary();
     if (els.reviewPoolValue) {
       els.reviewPoolValue.textContent = poolLabel;
     }
     if (els.visExplore) {
       const exploreOn = publicMetadataGateState === "ready";
-      els.visExplore.textContent = exploreOn ? "Public Explore + metadata" : "Direct link only (private metadata)";
+      els.visExplore.textContent = exploreOn ? "Public Explore + metadata" : "Link only — not listed in public Feed";
       els.visExplore.classList.toggle("ready", exploreOn);
     }
     const stepStates = [

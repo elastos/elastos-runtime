@@ -306,10 +306,21 @@ async function run() {
     await frame.locator("#channel").selectOption(channel);
     await frame.locator("#btn-to-step-2").click();
     await frame.locator("#desc").fill("Updated once");
-    await frame.locator("#thumb-input").setInputFiles({
+    const poster = {
       name: "poster.png", mimeType: "image/png",
       buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64"),
-    });
+    };
+    const coverInput = frame.locator("#thumb-input");
+    const previewSummary = frame.locator("#review-preview-value");
+    await coverInput.setInputFiles(poster);
+    await frame.locator("#btn-to-step-3").click();
+    assert.equal(await previewSummary.innerText(), "Cover image only");
+    await frame.locator("#btn-back-to-2").click();
+    await frame.locator("#thumb-remove").click();
+    await frame.locator("#btn-to-step-3").click();
+    assert.equal(await previewSummary.innerText(), "Off");
+    await frame.locator("#btn-back-to-2").click();
+    await coverInput.setInputFiles(poster);
     await frame.locator("#btn-to-step-3").click();
     await frame.locator("#legal-attest").check();
     await frame.locator("#btn-back-to-2").click();
