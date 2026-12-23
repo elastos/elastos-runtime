@@ -103,7 +103,7 @@ signing authority stay with their existing owners.
 
 ## Deployment layout
 
-Use a dedicated stateless gateway Home for the public listener. This Home owns
+Use a dedicated gateway Home for the public listener. This Home owns
 the public TLS-facing Runtime identity and short-lived web sessions. Custody
 shares and user applications stay on their existing Homes. Configure the
 gateway's protected-content
@@ -150,6 +150,13 @@ interface and restrict it with the host firewall.
    which scales per-endpoint custody release and pool prepare budgets per minute
    (while keeping node-wide prepare headroom) on holder nodes without modifying
    pool descriptors or provisioning records.
+
+   To open items the gateway does not list, set `ELASTOS_RESOLVE_UNLISTED_ITEMS`
+   to `1`, `true`, or `on` on the gateway Home (default off). The gateway checks
+   wallet access first, finds the pool from the item's signed metadata, and
+   saves the adopted listing on success. If no pool answers, it returns
+   HTTP 503 `pool_unresolved` with `Retry-After: 60`.
+
 2. Configure the viewer with `enabled = true`, the exact
    `https://base.ela.city` origin, SIWE domain `base.ela.city`, Base chain ID
    `8453`, short nonce and session TTLs, and limits sized for the node. Keep

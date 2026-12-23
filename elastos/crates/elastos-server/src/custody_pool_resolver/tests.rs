@@ -178,6 +178,7 @@ fn data_dir() -> (tempfile::TempDir, PathBuf) {
 /// Answers `describe` from a script and records each call.
 #[derive(Default)]
 struct FakeTransport {
+    hang: bool,
     answers: Mutex<VecDeque<Result<Value, PoolTransportError>>>,
     calls: Mutex<Vec<(PoolMemberRouteV2, &'static str, Value)>>,
 }
@@ -185,6 +186,7 @@ struct FakeTransport {
 impl FakeTransport {
     fn answering(answers: Vec<Result<Value, PoolTransportError>>) -> Self {
         Self {
+            hang: false,
             answers: Mutex::new(answers.into()),
             calls: Mutex::default(),
         }
@@ -215,6 +217,9 @@ impl PoolSessionTransport for &FakeTransport {
         body: Value,
     ) -> Result<Value, PoolTransportError> {
         self.calls.lock().unwrap().push((route.clone(), op, body));
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
         self.answers
             .lock()
             .unwrap()
@@ -428,7 +433,7 @@ async fn resolver_sources_order_own_served_known() {
         .iter()
         .map(|source| source.name())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["own", "served", "known"]);
+    assert_eq!(names, ["own", "served", "known", "resolved"]);
 
     // With no pool of its own and none served, a known pool resolves.
     let write = crate::custody_consent::lock_custody_writes().await;
@@ -801,6 +806,9 @@ mod audit_j4_resolver;
 
 // AUDIT-REPRO J3 (red tests, no fix).
 mod audit_j3_known_pool;
+
+// An open waits on known pools only when nothing this Home keeps covers it.
+mod known_pool_open;
 
 /// A peer's public descriptor service. It checks the real receiving Runtime
 /// envelope instead of assuming that a custom test transport admitted it.
@@ -1466,4 +1474,304 @@ async fn expired_known_pool_renews_via_helpers_and_cooldown_bounds_creator_wait(
         mint_pool.used.as_ref().map(|d| d.sequence()),
         Some(renewed.sequence())
     );
+}
+
+fn item_envelope(now: u64) -> KeyEnvelopeIdentityV1 {
+    key_envelope_for(
+        &pool_bundle(xwing, now),
+        &EncryptedContentIdentityV1::new(Digest32::new([0x2b; 32]), 4096).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn resolved_store_caps_and_evicts_lru() {
+    use elastos_protected_content_contracts::test_fixtures::{
+        pool_bundle_signed_by, pool_descriptor_signed_by,
+    };
+    let (_dir, dir) = data_dir();
+    let write = crate::custody_consent::lock_custody_writes().await;
+    let pools: Vec<SignedPoolDescriptorAnyV1> = (0..=MAX_RESOLVED_POOLS)
+        .map(|i| {
+            pool_descriptor_signed_by(
+                &pool_bundle_signed_by(xwing, NOW, None, None, i as u8),
+                1,
+                NOW,
+                i as u8,
+            )
+            .into()
+        })
+        .collect();
+    for d in &pools[..MAX_RESOLVED_POOLS] {
+        remember_resolved_pool(&write, &dir, d, NOW).unwrap();
+    }
+    touch_resolved_pool(&write, &dir, pools[0].pool(), NOW + 1).unwrap();
+    remember_resolved_pool(&write, &dir, pools.last().unwrap(), NOW + 2).unwrap();
+    let kept = resolved_pool_descriptors(&dir);
+    assert_eq!(kept.len(), 64);
+    assert!(kept.contains(&pools[0]));
+    assert!(!kept.contains(&pools[1]));
+    assert!(kept.contains(pools.last().unwrap()));
+}
+
+#[tokio::test]
+async fn resolved_store_refuses_fork_at_same_sequence() {
+    let (_dir, dir) = data_dir();
+    let write = crate::custody_consent::lock_custody_writes().await;
+    let fork = pool_descriptor_with(
+        &pool_bundle(xwing, NOW),
+        1,
+        ServePolicyV1 {
+            max_servers_per_session: 2,
+            ..ServePolicyV1::DEFAULT
+        },
+        None,
+        runtime_issuer(0x43),
+        NOW,
+    )
+    .into();
+    remember_resolved_pool(&write, &dir, &descriptor(1), NOW).unwrap();
+    assert!(remember_resolved_pool(&write, &dir, &fork, NOW).is_err());
+    remember_resolved_pool(&write, &dir, &descriptor(2), NOW).unwrap();
+    assert!(remember_resolved_pool(&write, &dir, &descriptor(1), NOW).is_err());
+    assert_eq!(resolved_pool_descriptors(&dir), vec![descriptor(2)]);
+}
+
+#[tokio::test]
+async fn resolved_pools_never_enter_known_pools() {
+    let (_dir, dir) = data_dir();
+    remember_resolved_pool(
+        &crate::custody_consent::lock_custody_writes().await,
+        &dir,
+        &descriptor(1),
+        NOW,
+    )
+    .unwrap();
+    assert!(load_known_pools(&dir).unwrap().pools.is_empty());
+}
+
+#[tokio::test]
+async fn mint_never_offers_a_resolved_pool() {
+    let (_dir, dir) = data_dir();
+    let now = crate::auth::now_ts();
+    let d = pool_descriptor_with(
+        &pool_bundle(xwing, now),
+        1,
+        ServePolicyV1::DEFAULT,
+        None,
+        runtime_issuer(0x43),
+        now,
+    )
+    .into();
+    remember_resolved_pool(
+        &crate::custody_consent::lock_custody_writes().await,
+        &dir,
+        &d,
+        now,
+    )
+    .unwrap();
+    assert!(crate::protected_content_runtime::runtime_custody_mint_pool_choices(&dir).is_empty());
+}
+
+#[tokio::test]
+async fn resolver_finds_item_in_resolved_pool() {
+    let (_dir, dir) = data_dir();
+    let now = crate::auth::now_ts();
+    let d = pool_descriptor_with(
+        &pool_bundle(xwing, now),
+        1,
+        ServePolicyV1::DEFAULT,
+        None,
+        runtime_issuer(0x43),
+        now,
+    )
+    .into();
+    remember_resolved_pool(
+        &crate::custody_consent::lock_custody_writes().await,
+        &dir,
+        &d,
+        now,
+    )
+    .unwrap();
+    let found = home_pool_resolver(&dir, Arc::new(ProviderRegistry::new()))
+        .resolve_for_release(&item_envelope(now), &[], now)
+        .await
+        .unwrap();
+    assert_eq!(found.source, "resolved");
+}
+
+struct Holders(bool);
+#[async_trait::async_trait]
+impl ItemHolderLookup for Holders {
+    async fn holders(&self, cid: &str, max: usize) -> Vec<String> {
+        assert!(self.0);
+        assert_eq!(cid, "metadata");
+        assert_eq!(max, 4);
+        vec![BOOTSTRAP_DID.into()]
+    }
+}
+async fn discover_test(
+    dir: &Path,
+    transport: &FakeTransport,
+    fallback: bool,
+) -> Result<SignedPoolDescriptorAnyV1, PoolUnresolved> {
+    let key = item_envelope(NOW);
+    let share = elastos_protected_content_contracts::test_fixtures::pool_mint_share(
+        pool_did(),
+        &key,
+        elastos_protected_content_contracts::ContentAccessIdV1::new([3; 16]).unwrap(),
+        0x43,
+    )
+    .into();
+    discover_item_pool(
+        dir,
+        &PoolSessionClient::new(transport),
+        &Holders(fallback),
+        &share,
+        &key,
+        "metadata",
+        NOW,
+    )
+    .await
+}
+#[tokio::test]
+async fn discovers_pool_via_minter() {
+    let (_dir, dir) = data_dir();
+    let t = FakeTransport::describing(&[descriptor(1)]);
+    assert_eq!(discover_test(&dir, &t, false).await.unwrap(), descriptor(1));
+    let minter = iroh::PublicKey::from_bytes(runtime_issuer(0x43).as_bytes()).unwrap();
+    assert_eq!(
+        t.calls.lock().unwrap()[0].0.peer_did(),
+        crate::carrier::public_key_to_did(&minter).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn falls_back_to_holder_when_minter_offline() {
+    let (_dir, dir) = data_dir();
+    let t = FakeTransport::describing(&[descriptor(1)]);
+    t.answers
+        .lock()
+        .unwrap()
+        .push_front(Err(PoolTransportError::Unreachable));
+    assert_eq!(discover_test(&dir, &t, true).await.unwrap(), descriptor(1));
+    assert_eq!(t.calls.lock().unwrap()[1].0.peer_did(), BOOTSTRAP_DID);
+}
+
+#[tokio::test]
+async fn rejects_minter_answer_for_another_pool_then_tries_holder() {
+    let (_dir, dir) = data_dir();
+    let wrong = elastos_protected_content_contracts::test_fixtures::pool_descriptor_signed_by(
+        &elastos_protected_content_contracts::test_fixtures::pool_bundle_signed_by(
+            xwing, NOW, None, None, 0x72,
+        ),
+        1,
+        NOW,
+        0x72,
+    )
+    .into();
+    let t = FakeTransport::describing(&[wrong, descriptor(1)]);
+    assert_eq!(discover_test(&dir, &t, true).await.unwrap(), descriptor(1));
+    assert_eq!(t.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn rejects_pool_without_the_items_epoch() {
+    let (_dir, dir) = data_dir();
+    let wrong = pool_descriptor_with(
+        &pool_bundle(|s| xwing(s + 8), NOW),
+        1,
+        ServePolicyV1::DEFAULT,
+        None,
+        runtime_issuer(0x43),
+        NOW,
+    )
+    .into();
+    let t = FakeTransport::describing(&[wrong]);
+    assert!(discover_test(&dir, &t, true).await.is_err());
+    assert_eq!(t.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn refuses_an_expired_descriptor_from_the_network() {
+    let (_dir, dir) = data_dir();
+    let (expired, _) = sign_v3_window_routed(pool_bundle(xwing, NOW), 1, NOW - 120, NOW - 60);
+    // The only thing wrong with it is its age: a kept copy would still serve.
+    assert_eq!(expired.pool(), descriptor(1).pool());
+    assert!(expired.verify(NOW).is_err());
+    let key = item_envelope(NOW);
+    assert!(expired
+        .verify_for_release_continuity(NOW)
+        .is_ok_and(|v| v.admits_new_release().is_ok() && v.epoch_for(&key).is_some()));
+    let t = FakeTransport::describing(&[expired.clone(), expired]);
+    assert!(discover_test(&dir, &t, true).await.is_err());
+    assert_eq!(
+        t.calls.lock().unwrap().len(),
+        2,
+        "minter and holder both asked"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unresolved_when_no_route_answers_within_budget() {
+    let (_dir, dir) = data_dir();
+    let t = FakeTransport {
+        hang: true,
+        ..Default::default()
+    };
+    let start = tokio::time::Instant::now();
+    assert!(discover_test(&dir, &t, true).await.is_err());
+    assert!(
+        start.elapsed()
+            <= Duration::from_millis(POOL_CONNECT_TIMEOUT_MS + POOL_RELEASE_REPLY_WAIT_MS + 10)
+    );
+    assert_eq!(t.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn local_pool_needs_no_network() {
+    let (_dir, dir) = data_dir();
+    let t = FakeTransport::default();
+    remember_resolved_pool(
+        &crate::custody_consent::lock_custody_writes().await,
+        &dir,
+        &descriptor(1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(discover_test(&dir, &t, false).await.unwrap(), descriptor(1));
+    assert!(t.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn resolved_pool_refresh_follows_epoch_rollover() {
+    let now = crate::auth::now_ts();
+    let (_home, dir) = data_dir();
+    let first = pool_descriptor_with(
+        &pool_bundle(xwing, now),
+        1,
+        ServePolicyV1::DEFAULT,
+        None,
+        runtime_issuer(0x43),
+        now,
+    );
+    let next = pool_bundle(|seed| xwing(seed + 8), now);
+    let current =
+        sign_successor_for_test(&first, next.clone(), first.statement().members().to_vec());
+    remember_resolved_pool(
+        &crate::custody_consent::lock_custody_writes().await,
+        &dir,
+        &first.into(),
+        now,
+    )
+    .unwrap();
+    let (_remote, owner) = data_dir();
+    let (registry, _) = serving_descriptor(owner, current.clone()).await;
+    let key = key_envelope_for(&next, item_envelope(now).encrypted_content());
+    let resolved = home_pool_resolver(&dir, registry)
+        .resolve_for_release(&key, &[], now)
+        .await
+        .unwrap();
+    assert_eq!(resolved.signed, current);
+    assert_eq!(resolved_pool_descriptors(&dir), vec![current]);
+    assert!(known_pool_descriptors(&dir).is_empty());
 }

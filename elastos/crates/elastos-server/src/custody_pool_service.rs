@@ -138,7 +138,7 @@ impl PoolSessionPolicyPort for ServerPoolPolicy {
 
     /// Plan B T2.2: that pool's root key (T3.2's `own_node_key(pool)`).
     fn own_node_key(&self, pool: &PoolDidV1) -> Option<NodePublicKey> {
-        crate::custody_consent::served_node_public_key(&self.data_dir, pool)
+        crate::custody_consent::pool_node_public_key(&self.data_dir, pool)
     }
 
     fn own_endpoint_did(&self) -> &str {

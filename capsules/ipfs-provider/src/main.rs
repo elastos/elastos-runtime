@@ -346,6 +346,12 @@ enum Request {
         cid: String,
         timeout_secs: u64,
     },
+    RuntimePublicCat {
+        cid: String,
+        path: String,
+        max_bytes: u64,
+        timeout_ms: u64,
+    },
     RuntimePublicPeers {},
 }
 
@@ -484,11 +490,7 @@ fn parse_request(line: &str) -> Result<Request, Response> {
                             | "runtime_check_capacity"
                             | "runtime_add_local_object"
                             | "runtime_export_car"
-                            | "runtime_public_import_car"
-                            | "runtime_public_pin"
-                            | "runtime_public_provide"
-                            | "runtime_public_peers"
-                    )
+                    ) || public_store::public_only_op_name(op)
                 })
             })
             .unwrap_or(false);
@@ -926,6 +928,7 @@ impl IpfsProvider {
             Request::RuntimePublicImportCar { .. }
             | Request::RuntimePublicPin { .. }
             | Request::RuntimePublicProvide { .. }
+            | Request::RuntimePublicCat { .. }
             | Request::RuntimePublicPeers {} => public_store::public_op_refused(),
         }
     }
@@ -6785,6 +6788,7 @@ mod tests {
             "runtime_public_import_car",
             "runtime_public_pin",
             "runtime_public_provide",
+            "runtime_public_cat",
             "runtime_public_peers",
         ] {
             let line = serde_json::json!({"op": op, "secret": "descriptor-value"}).to_string();
@@ -7050,6 +7054,8 @@ mod tests {
             serde_json::json!({"op": "runtime_public_pin", "cid": CAR_V1_ROOT}),
             serde_json::json!({"op": "runtime_public_provide", "cid": CAR_V1_ROOT,
                 "timeout_secs": 1}),
+            serde_json::json!({"op":"runtime_public_cat","cid":CAR_V1_ROOT,
+                "path":"metadata.json","max_bytes":2,"timeout_ms":1000}),
             serde_json::json!({"op": "runtime_public_peers"}),
         ] {
             let response = provider.handle(request(op.clone()));
@@ -7879,6 +7885,8 @@ mod tests {
         for op in [
             serde_json::json!({"op": "runtime_public_pin", "cid": CAR_V1_ROOT}),
             serde_json::json!({"op": "runtime_public_provide", "cid": CAR_V1_ROOT, "timeout_secs": 1}),
+            serde_json::json!({"op":"runtime_public_cat","cid":CAR_V1_ROOT,
+                "path":"metadata.json","max_bytes":2,"timeout_ms":1000}),
             serde_json::json!({"op": "runtime_public_peers"}),
         ] {
             assert_eq!(
@@ -7888,6 +7896,35 @@ mod tests {
             );
         }
         assert!(kubo.finish().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn public_cat_reads_only_bounded_market_documents() {
+        let kubo = canned_kubo(|_| now_answer("200 OK", "{}"));
+        let root = tempfile::tempdir().unwrap();
+        let mut provider = public_ready_provider(root.path(), kubo.port);
+        let cat = |path: &str, limit: u64| {
+            request(serde_json::json!({
+                "op":"runtime_public_cat", "cid":CAR_V1_ROOT, "path":path,
+                "max_bytes":limit, "timeout_ms":1000
+            }))
+        };
+        let hit = provider.handle(cat("metadata.json", 2));
+        let oversized = provider.handle(cat("metadata.json", 1));
+        let other = provider.handle(cat("../other", 2));
+        stop_fixture_daemon(&mut provider);
+        let requests = kubo.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].0.starts_with(&format!(
+            "POST /api/v0/cat?arg={CAR_V1_ROOT}%2Fmetadata.json"
+        )));
+        assert_eq!(
+            serde_json::to_value(hit).unwrap()["data"]["data"],
+            BASE64.encode(b"{}")
+        );
+        assert_eq!(error_code(&oversized), "cat_failed");
+        assert_eq!(error_code(&other), "invalid_request");
     }
 
     #[test]
