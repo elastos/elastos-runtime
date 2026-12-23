@@ -1016,22 +1016,24 @@ continuity per minted item via `ProtectionExecutionPolicyV1`:
      `PoolServedV2` mint or policy envelope; pool sealing, share acceptance, and
      runtime open checks fail closed on policy downgrade attempts.
 
-3. **Security parity with Base & honest trust-model delta vs RC4:**
-   - `LocalProviderV1` maintains Base parity for ESP capability scoping,
-     Carrier identity/authentication, non-extractability from `elastos-server`,
-     apps, JS, and disk, 2-of-3 threshold authorization, and bounded renewable
-     sessions.
-   - **Remaining delta vs RC4 (`PoolServedV2`) on ordinary devices:** Under
-     `PoolServedV2`, decrypted frames are assembled on remote custody nodes,
-     trading pool bandwidth and latency for remote key isolation. Under
-     `LocalProviderV1` at `NativeSandboxed` tier, sealed key reconstruction and
-     decryption occur in the local `protected-content-decrypt-provider` process
-     on the buyer's machine: OS user boundaries and core/dump protections resist
-     unprivileged apps, **but a root/privileged attacker on the buyer's own host
-     OS could inspect local decrypt-provider process memory while a viewing
-     session is active**. Preventing local-root key extraction for high-value
-     transferable assets requires upgrading execution to `MicroVmIsolated` or
-     `HardwareAttested` (`#467`/`#662`).
+3. **Local software-decryption trust model & honest delta vs RC4:**
+   - `LocalProviderV1` enforces ESP capability scoping, Carrier identity and
+     authentication, 2-of-3 threshold dKMS authorization, fresh on-chain
+     ownership checks on each open and renewal, OS-confined key handling inside
+     `protected-content-decrypt-provider` (keeping keys out of application
+     capsules, browser JS, `elastos-server`, and disk), zero custody media
+     delivery, and bounded renewable viewing sessions.
+   - **Trust-model limitations on ordinary buyer devices:** Software-only local
+     decryption without hardware-backed attestation cannot prevent a modified
+     buyer client or a user with local control over their own machine from
+     retaining plaintext or extracting keys for content they obtained authorized
+     access to, nor guarantee post-resale revocation against a modified client
+     that already received keys.
+   - **Delta vs RC4 (`PoolServedV2`):** Under `PoolServedV2`, decrypted frames
+     are assembled on remote custody nodes, trading pool bandwidth and latency
+     so the buyer's OS does not hold reconstructed content keys. Stronger
+     host-adversarial guarantees on buyer devices require `PoolServedV2`,
+     `MicroVmIsolated`, or `HardwareAttested` (`#467`/`#662`).
 
 `CustodyEnvelopeV1` is private Runtime provisioning material. Runtime can
 carry the envelope but cannot open the node-sealed shares. Public metadata
