@@ -850,26 +850,6 @@ fn record_runtime_pool_mint(
     device_key: &elastos_runtime::signature::SigningKey,
     local_request_id: Option<Digest32>,
 ) -> anyhow::Result<elastos_protected_content_contracts::SignedPoolMintShareAnyV1> {
-    record_runtime_pool_mint_with_policy(
-        data_dir,
-        draft,
-        descriptor,
-        rights_policy,
-        elastos_protected_content_contracts::ProtectionExecutionPolicyV1::LocalProviderV1,
-        device_key,
-        local_request_id,
-    )
-}
-
-fn record_runtime_pool_mint_with_policy(
-    data_dir: &Path,
-    draft: &RuntimeMintDraft,
-    descriptor: &SignedPoolDescriptorAnyV1,
-    rights_policy: &RightsPolicyBodyV1,
-    execution_policy: elastos_protected_content_contracts::ProtectionExecutionPolicyV1,
-    device_key: &elastos_runtime::signature::SigningKey,
-    local_request_id: Option<Digest32>,
-) -> anyhow::Result<elastos_protected_content_contracts::SignedPoolMintShareAnyV1> {
     use elastos_protected_content_contracts::{
         PoolMintShareStatementV1, SignedPoolMintShareAnyV1, SignedPoolMintShareV1,
     };
@@ -937,13 +917,12 @@ fn record_runtime_pool_mint_with_policy(
             SignedPoolMintShareV1::new(statement, signature.to_bytes().to_vec())?.into()
         } else {
             let key = device_key.clone();
-            elastos_protected_content_runtime::sign_pool_mint_share_with_policy(
+            elastos_protected_content_runtime::sign_pool_mint_share(
                 descriptor,
                 draft.key_envelope(),
                 draft.content_access_id(),
                 rights_policy.chain_id(),
                 *rights_policy.contract_address().as_bytes(),
-                execution_policy,
                 issuer,
                 &move |bytes| key.sign(bytes).to_bytes(),
             )?
@@ -1703,9 +1682,22 @@ pub(crate) struct RuntimeCustodyMintPoolNodeRefused {
 }
 
 impl RuntimeCustodyMintPoolNodeRefused {
+    pub(crate) fn pool_upgrade_required(pool_did: Option<String>) -> Self {
+        Self {
+            code: "pool_upgrade_required",
+            pool_did,
+        }
+    }
+
     pub(crate) fn as_json(&self) -> Value {
         if self.code == "provisioning_refused" {
             return json!({ "code": self.code });
+        }
+        if self.code == "pool_upgrade_required" {
+            return json!({
+                "code": self.code,
+                "pool_did": self.pool_did,
+            });
         }
         json!({
             "code": self.code,
@@ -1720,6 +1712,11 @@ impl std::fmt::Display for RuntimeCustodyMintPoolNodeRefused {
         if self.code == "provisioning_refused" {
             return formatter
                 .write_str("A hosting pool node declined the key share for this file.");
+        }
+        if self.code == "pool_upgrade_required" {
+            return formatter.write_str(
+                "This hosting pool needs to finish upgrading to 2.1 before publishing new local-first items.",
+            );
         }
         let why = if self.code == crate::host_trust::HOST_STORAGE_FULL {
             "its host storage is full"

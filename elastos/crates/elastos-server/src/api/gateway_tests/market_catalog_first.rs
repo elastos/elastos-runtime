@@ -592,3 +592,188 @@ async fn catalog_classified_scan_surfaces_capitalized_and_other_elastos_items_an
     let req_json: Value = serde_json::from_str(req_body).unwrap();
     assert!(req_json["variables"]["query"].get("contentType").is_none());
 }
+
+async fn spawn_paginated_catalog_server(
+    total: usize,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            let body_json: Value = loop {
+                let read = stream.read(&mut buf).await.unwrap_or(0);
+                if read == 0 {
+                    break Value::Null;
+                }
+                request.extend_from_slice(&buf[..read]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break serde_json::from_str(&text[end + 4..]).unwrap_or(Value::Null);
+                    }
+                }
+            };
+            log.lock().unwrap().push(body_json.clone());
+            let limit = body_json["variables"]["filters"]["limit"]
+                .as_u64()
+                .unwrap_or(36) as usize;
+            let offset = body_json["variables"]["filters"]["offset"]
+                .as_u64()
+                .unwrap_or(0) as usize;
+            let end = offset.saturating_add(limit).min(total);
+            let data: Vec<Value> = (offset..end)
+                .map(|i| {
+                    let idx = i + 1;
+                    json!({
+                        "contractAddress": "0x1111111111111111111111111111111111111111",
+                        "hexTokenID": format!("0x{idx:x}"),
+                        "name": format!("Item {idx}"),
+                        "contentType": "document",
+                        "createdAt": 1790138251000u64 + idx as u64,
+                        "metadata": {
+                            "media": {
+                                "contentType": "application/pdf",
+                                "protectionType": ["cenc:elastos-pq-hybrid-threshold-v1"],
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let reply_body =
+                json!({ "data": { "result": { "total": total, "data": data } } }).to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                reply_body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    (format!("http://{addr}/graphql"), seen)
+}
+
+#[tokio::test]
+async fn unfiltered_catalog_pages_directly_past_500_items() {
+    let (endpoint, seen) = spawn_paginated_catalog_server(700).await;
+    let dir = super::market_directory::approved_market_directory();
+    let answer = fetch_market_catalog_classified_at(
+        dir.path(),
+        &base_source(),
+        &endpoint,
+        test_timeouts(),
+        None,
+        MarketCatalogPage::from_query(&MarketCatalogPageQuery {
+            offset: Some(600),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer.total, Some(700));
+    assert_eq!(answer.items.len(), 36);
+    assert_eq!(answer.items[0].display_name, "Item 601");
+    assert_eq!(answer.next_offset, Some(636));
+    assert!(!answer.truncated);
+
+    let reqs = seen.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["variables"]["filters"]["offset"], json!(600));
+    assert_eq!(reqs[0]["variables"]["filters"]["limit"], json!(36));
+    assert!(reqs[0]["variables"]["query"].get("contentType").is_none());
+}
+
+#[tokio::test]
+async fn filtered_shelf_scan_exceeds_500_items_and_reports_truncation_at_cap() {
+    let dir = super::market_directory::approved_market_directory();
+
+    let (ep_550, seen_550) = spawn_paginated_catalog_server(550).await;
+    let docs_550 = fetch_market_catalog_classified_at(
+        dir.path(),
+        &base_source(),
+        &ep_550,
+        test_timeouts(),
+        None,
+        MarketCatalogPage::from_query(&MarketCatalogPageQuery {
+            kind: Some("documents".into()),
+            offset: Some(504),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(docs_550.total, Some(550));
+    assert!(!docs_550.truncated);
+    assert_eq!(docs_550.items.len(), 36);
+    assert_eq!(docs_550.items[0].display_name, "Item 505");
+    assert_eq!(seen_550.lock().unwrap().len(), 6);
+
+    let (ep_2600, seen_2600) = spawn_paginated_catalog_server(2600).await;
+    let docs_2600 = fetch_market_catalog_classified_at(
+        dir.path(),
+        &base_source(),
+        &ep_2600,
+        test_timeouts(),
+        None,
+        MarketCatalogPage::from_query(&MarketCatalogPageQuery {
+            kind: Some("documents".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(docs_2600.total, Some(2500));
+    assert!(docs_2600.truncated);
+    assert_eq!(seen_2600.lock().unwrap().len(), 25);
+}
+
+#[test]
+fn published_pdf_metadata_classifies_into_documents_shelf() {
+    let inputs = crate::protected_content_elacity_metadata::ElacityMetadataInputs {
+        encrypted_content_cid: "bafycidofciphertext",
+        content_type: "application/pdf",
+        plaintext_bytes: 4096,
+        kid_0x: "0x51515151515151515151515151515151",
+        publisher_address: "0xab5028bdbb0826ad6f1885478e421db677b0001a",
+        chain_id: 8453,
+        ledger: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+        authority: "0x00000000000000000000000000000000000000aa",
+        copies: 10,
+        price: "100000",
+        payment_token: "0x0000000000000000000000000000000000000000",
+        payment_decimals: 18,
+        image: "",
+        protection: crate::protected_content_elacity_metadata::runtime_custody_protection(
+            2,
+            3,
+            crate::protected_content_elacity_metadata::ProtectedContentIdentities {
+                rights_policy: "cG9saWN5",
+                key_envelope: "ZW52ZWxvcGU=",
+                content_key_commitment: "Y29tbWl0bWVudA==",
+                content_identity: "aWRlbnRpdHk=",
+                pool_mint_share: None,
+            },
+        ),
+        created_at: "2026-09-22T13:45:00Z",
+        access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce,
+        reseller_cut: None,
+    };
+    let files =
+        crate::protected_content_elacity_metadata::elacity_metadata_files(None, &inputs).unwrap();
+    let metadata: Value = serde_json::from_slice(&files[0].1).unwrap();
+    let media_ct = metadata["media"]["contentType"].as_str().unwrap();
+    assert_eq!(media_ct, "application/pdf");
+    assert_eq!(catalog_shelf_kind(media_ct), "documents");
+}

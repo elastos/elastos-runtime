@@ -12,7 +12,7 @@ use elastos_protected_content_runtime::{
 use elastos_runtime::provider::ProviderRegistry;
 
 use super::super::{
-    record_runtime_pool_mint_with_policy, runtime_mint_journal, RuntimeCustodyAttemptConflict,
+    record_runtime_pool_mint, runtime_mint_journal, RuntimeCustodyAttemptConflict,
     RuntimeCustodyAttemptConflictReason,
 };
 
@@ -28,7 +28,6 @@ pub(crate) struct PreparedPoolMint<'a> {
 }
 
 impl<'a> PreparedPoolMint<'a> {
-    #[cfg(test)]
     pub(crate) fn prepare(
         data_dir: &'a Path,
         registry: &'a Arc<ProviderRegistry>,
@@ -38,38 +37,14 @@ impl<'a> PreparedPoolMint<'a> {
         device_key: &elastos_runtime::signature::SigningKey,
         request_id: Digest32,
     ) -> anyhow::Result<Option<Self>> {
-        Self::prepare_with_policy(
-            data_dir,
-            registry,
-            draft,
-            descriptor,
-            policy,
-            elastos_protected_content_contracts::ProtectionExecutionPolicyV1::LocalProviderV1,
-            device_key,
-            request_id,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_with_policy(
-        data_dir: &'a Path,
-        registry: &'a Arc<ProviderRegistry>,
-        draft: &RuntimeMintDraft,
-        descriptor: Option<&'a SignedPoolDescriptorAnyV1>,
-        policy: &RightsPolicyBodyV1,
-        execution_policy: elastos_protected_content_contracts::ProtectionExecutionPolicyV1,
-        device_key: &elastos_runtime::signature::SigningKey,
-        request_id: Digest32,
-    ) -> anyhow::Result<Option<Self>> {
         let Some(descriptor) = descriptor else {
             return Ok(None);
         };
-        let statement = record_runtime_pool_mint_with_policy(
+        let statement = record_runtime_pool_mint(
             data_dir,
             draft,
             descriptor,
             policy,
-            execution_policy,
             device_key,
             Some(request_id),
         )?;

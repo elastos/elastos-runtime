@@ -1186,6 +1186,7 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
             "items": [],
             "total": null,
             "nextOffset": null,
+            "truncated": false,
             "note": note,
             "finalityLagSecs": 0,
         })
@@ -1344,6 +1345,7 @@ fn test_catalog_answer_carries_runtime_finality_lag() {
                 items: Vec::new(),
                 total: Some(0),
                 next_offset: None,
+                truncated: false,
             },
             MarketCatalogPage::default(),
             true,
@@ -1357,6 +1359,7 @@ fn test_catalog_answer_carries_runtime_finality_lag() {
             "total": 0,
             "offset": 0,
             "nextOffset": null,
+            "truncated": false,
             "finalityLagSecs": 0,
         })
     );

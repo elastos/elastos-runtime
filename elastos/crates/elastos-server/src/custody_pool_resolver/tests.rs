@@ -1902,9 +1902,7 @@ async fn resolved_pool_refresh_follows_epoch_rollover() {
 }
 
 #[tokio::test]
-async fn probe_pool_execution_policy_detects_mixed_rc4_node_and_falls_back_to_v2() {
-    use elastos_protected_content_contracts::ProtectionExecutionPolicyV1;
-
+async fn require_pool_supports_local_provider_v1_refuses_mixed_rc4_pool() {
     struct CapTransport {
         descriptor: SignedPoolDescriptorAnyV1,
         replies: Mutex<Vec<Result<bool, PoolTransportError>>>,
@@ -1938,29 +1936,38 @@ async fn probe_pool_execution_policy_detects_mixed_rc4_node_and_falls_back_to_v2
     let key = key_envelope_for(&bundle, item_envelope(now).encrypted_content());
     let desc_any: SignedPoolDescriptorAnyV1 = desc;
 
-    // 2x RC5 + 1x RC4 (missing / false supports_local_provider_v1) -> PoolServedV2.
+    // 2x RC5 + 1x RC4 (missing / false supports_local_provider_v1) -> fail closed.
     let mixed = CapTransport {
         descriptor: desc_any.clone(),
         replies: Mutex::new(vec![Ok(false), Ok(true), Ok(true)]),
     };
     let client = PoolSessionClient::new(&mixed);
-    assert_eq!(
-        probe_pool_execution_policy_with(&client, &desc_any, &key, now).await,
-        ProtectionExecutionPolicyV1::PoolServedV2
+    let error = require_pool_supports_local_provider_v1_with(&client, &desc_any, &key, now)
+        .await
+        .expect_err("mixed-version pool must fail closed without silent V2 downgrade");
+    let refused = error
+        .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyMintPoolNodeRefused>()
+        .expect("must downcast to RuntimeCustodyMintPoolNodeRefused");
+    assert_eq!(refused.as_json()["code"], "pool_upgrade_required");
+    assert!(refused.as_json().get("action").is_none());
+    assert!(
+        refused
+            .to_string()
+            .contains("upgrading to 2.1 before publishing new local-first items"),
+        "{refused}"
     );
 
-    // 3x RC5 -> LocalProviderV1.
+    // 3x RC5 -> Ok(()).
     let all_rc5 = CapTransport {
         descriptor: desc_any.clone(),
         replies: Mutex::new(vec![Ok(true), Ok(true), Ok(true)]),
     };
     let client = PoolSessionClient::new(&all_rc5);
-    assert_eq!(
-        probe_pool_execution_policy_with(&client, &desc_any, &key, now).await,
-        ProtectionExecutionPolicyV1::LocalProviderV1
-    );
+    require_pool_supports_local_provider_v1_with(&client, &desc_any, &key, now)
+        .await
+        .unwrap();
 
-    // 2x RC5 + 1x offline -> LocalProviderV1.
+    // 2x RC5 + 1x offline -> Ok(()).
     let one_offline = CapTransport {
         descriptor: desc_any.clone(),
         replies: Mutex::new(vec![
@@ -1970,10 +1977,9 @@ async fn probe_pool_execution_policy_detects_mixed_rc4_node_and_falls_back_to_v2
         ]),
     };
     let client = PoolSessionClient::new(&one_offline);
-    assert_eq!(
-        probe_pool_execution_policy_with(&client, &desc_any, &key, now).await,
-        ProtectionExecutionPolicyV1::LocalProviderV1
-    );
+    require_pool_supports_local_provider_v1_with(&client, &desc_any, &key, now)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

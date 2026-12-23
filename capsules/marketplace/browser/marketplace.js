@@ -26,6 +26,7 @@ import {
   downloadRefusalCopy,
   marketItemClaim,
   marketItemKey,
+  offerRightsSummary,
   offersWithRecordedAttempt,
   parseBuyOfferAnswer,
   parseMarketListing,
@@ -3882,15 +3883,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     });
     const offerAvatarInitial = (offerChannel || listing.asset.title || "E").trim().charAt(0).toUpperCase() || "E";
     const opType = Number(listing.opType || catalogRow?.opType) || 0;
-    const rightsSummary = compatibility === "incompatible_lit"
-      ? "Protected with Lit — not playable in ElastOS. Opens on ela.city after purchase."
-      : listing.asset.readability === "foreign"
-      ? "Opens on ela.city after purchase."
-      : opType === 2
-      ? "Authorized local playback in ElastOS. Includes on-chain resale rights (in-app relisting arrives in the next release)."
-      : opType === 1
-      ? "Authorized local playback in ElastOS. Personal license (non-resellable)."
-      : "Authorized local playback in ElastOS. Any on-chain resale rights are preserved (in-app relisting arrives in the next release).";
+    const rightsSummary = offerRightsSummary({
+      compatibility,
+      readability: listing.asset.readability,
+      opType,
+      deliveryMode: listing.deliveryMode,
+    });
     const itemKey = marketItemKey(listing.item);
     if (inlinePreview.isActive() && !inlinePreview.isActive(itemKey)) {
       inlinePreview.close();

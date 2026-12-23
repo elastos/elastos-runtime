@@ -263,8 +263,10 @@ test("a catalog row preserves numeric opType on the row and its offer sheet list
   assert.match(html, /id="search-input"[^>]*aria-label="Search Marketplace"/);
   const mjs = readFileSync(new URL("../marketplace.js", import.meta.url), "utf8");
   assert.match(mjs, /Math\.max\(state\.catalogTotal,\s*sorted\.length\)/);
-  assert.match(mjs, /Includes on-chain resale rights \(in-app relisting arrives in the next release\)\./);
-  assert.match(mjs, /Personal license \(non-resellable\)\./);
+  assert.match(mjs, /offerRightsSummary\(/);
+  const mljs = readFileSync(new URL("./market-listing.js", import.meta.url), "utf8");
+  assert.match(mljs, /Includes on-chain resale rights \(in-app relisting is not available in this app yet\)\./);
+  assert.match(mljs, /Personal license \(non-resellable\)\./);
 });
 
 test("the menu is left out when a card has nothing to put in it", () => {

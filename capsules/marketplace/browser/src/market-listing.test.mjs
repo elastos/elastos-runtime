@@ -9,9 +9,11 @@ import {
   CUSTODY_ELSEWHERE_REFUSAL_COPY,
   CUSTODY_UNRESOLVED_LABEL,
   MARKET_CUSTODY_ROUTES,
+  MARKET_DELIVERY_MODES,
   buyRefusalCopy,
   fundsRefusalCopy,
   offerCompletionMessage,
+  offerRightsSummary,
   DOWNLOAD_CONFIRMING_COPY,
   DOWNLOAD_PROGRESS_COPY,
   DOWNLOAD_SAVED_COPY,
@@ -716,6 +718,51 @@ test("listing_parser_accepts_custody_route", () => {
   }
   // custody_route replaces the Plan A flag: the flag is an unknown key now.
   assert.equal(parseMarketListing(listingFixture({ custody_elsewhere: true })).ok, false);
+});
+
+test("listing parser and rights summary report verified delivery mode honestly", () => {
+  assert.deepEqual(MARKET_DELIVERY_MODES, ["local_provider", "pool_served"]);
+  for (const mode of MARKET_DELIVERY_MODES) {
+    const parsed = parseMarketListing(listingFixture({ delivery_mode: mode }));
+    assert.equal(parsed.ok, true, parsed.reason);
+    assert.equal(parsed.listing.deliveryMode, mode);
+  }
+  assert.equal("deliveryMode" in parseMarketListing(listingFixture()).listing, false);
+  for (const bad of ["", "local", "pool", "PoolServedV2", true, null, 1]) {
+    assert.equal(parseMarketListing(listingFixture({ delivery_mode: bad })).ok, false, String(bad));
+  }
+  const { item, asset } = listingFixture();
+  const card = {
+    schema: MARKET_CARD_ACCESS_SCHEMA_V1,
+    item,
+    asset,
+    access_state: "purchased",
+    access_subject: "ab".repeat(16),
+    delivery_mode: "pool_served",
+  };
+  assert.equal(parseMarketCardAccess(card).listing.deliveryMode, "pool_served");
+  assert.equal(parseMarketCardAccess({ ...card, delivery_mode: "bogus" }).ok, false);
+
+  assert.equal(
+    offerRightsSummary({ compatibility: "elastos", readability: "verified", opType: 1, deliveryMode: "local_provider" }),
+    "Authorized local playback in ElastOS. Personal license (non-resellable).",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "elastos", readability: "verified", opType: 2, deliveryMode: "pool_served" }),
+    "Authorized playback via hosting pool in ElastOS. Includes on-chain resale rights (in-app relisting is not available in this app yet).",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "elastos", readability: "verified", opType: 0 }),
+    "Authorized playback in ElastOS. Any on-chain resale rights are preserved (in-app relisting is not available in this app yet).",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "incompatible_lit", readability: "foreign", opType: 2, deliveryMode: "local_provider" }),
+    "Protected with Lit — not playable in ElastOS. Opens on ela.city after purchase.",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "unknown", readability: "foreign", opType: 1, deliveryMode: "pool_served" }),
+    "Opens on ela.city after purchase.",
+  );
 });
 
 test("access_subject is an opaque 32-hex tag, never anything else", () => {

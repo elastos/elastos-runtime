@@ -481,17 +481,19 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
         items,
         total,
         next_offset: market_catalog_next_offset(page.offset, rows, total),
+        truncated: total.is_some_and(|t| t > u64::from(MARKET_CATALOG_MAX_OFFSET)),
     })
 }
 
 const MARKET_CATALOG_SCAN_LIMIT: u32 = 100;
-const MARKET_CATALOG_MAX_SCAN_PAGES: u32 = 5;
+const MARKET_CATALOG_MAX_SCAN_PAGES: u32 = 25;
 const CATALOG_SCAN_CACHE_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 struct CachedCatalogScan {
     fetched_at: Instant,
     items: Vec<MarketCatalogItem>,
+    truncated: bool,
 }
 
 type CatalogScanCache =
@@ -526,6 +528,38 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_classified_at(
     page: MarketCatalogPage,
 ) -> anyhow::Result<MarketCatalogPageAnswer> {
     MARKET_DIRECTORY.validate_source(data_dir)?;
+    // Unfiltered browsing needs no client-side shelf classification, so it
+    // pages directly against the index up to MARKET_CATALOG_MAX_OFFSET.
+    if page.kind.is_none() {
+        let payload = MARKET_DIRECTORY
+            .post_graphql_signed_at(
+                endpoint,
+                MARKET_CATALOG_QUERY,
+                serde_json::json!({
+                    "query": market_catalog_query_input(&[]),
+                    "filters": {
+                        "limit": MARKET_CATALOG_PAGE_LIMIT,
+                        "offset": page.offset,
+                        "sortBy": page.sort_by,
+                    },
+                }),
+                timeouts,
+                signer,
+            )
+            .await?;
+        let total = payload
+            .get("data")
+            .and_then(|data| data.get("result"))
+            .and_then(|result| result.get("total"))
+            .and_then(serde_json::Value::as_u64);
+        let (items, rows) = market_catalog_from_payload(&payload, source)?;
+        return Ok(MarketCatalogPageAnswer {
+            items,
+            total,
+            next_offset: market_catalog_next_offset(page.offset, rows, total),
+            truncated: total.is_some_and(|t| t > u64::from(MARKET_CATALOG_MAX_OFFSET)),
+        });
+    }
     let key = (
         endpoint.to_string(),
         source.chain_namespace.clone(),
@@ -533,37 +567,33 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_classified_at(
         catalog_signer_cache_key(signer),
         page.sort_by,
     );
-    let all_items = {
+    let cached_scan = {
         let _guard = catalog_scan_inflight_lock().lock().await;
         if let Ok(cache) = catalog_scan_cache().lock() {
-            if let Some(hit) = cache.get(&key) {
-                if hit.fetched_at.elapsed() < CATALOG_SCAN_CACHE_TTL {
-                    Some(hit.items.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            cache
+                .get(&key)
+                .filter(|hit| hit.fetched_at.elapsed() < CATALOG_SCAN_CACHE_TTL)
+                .map(|hit| (hit.items.clone(), hit.truncated))
         } else {
             None
         }
     };
-    let all_items = match all_items {
-        Some(items) => items,
+    let (all_items, truncated) = match cached_scan {
+        Some(hit) => hit,
         None => {
             let _guard = catalog_scan_inflight_lock().lock().await;
             let recheck = catalog_scan_cache().lock().ok().and_then(|cache| {
                 cache
                     .get(&key)
                     .filter(|hit| hit.fetched_at.elapsed() < CATALOG_SCAN_CACHE_TTL)
-                    .map(|hit| hit.items.clone())
+                    .map(|hit| (hit.items.clone(), hit.truncated))
             });
-            if let Some(items) = recheck {
-                items
+            if let Some(hit) = recheck {
+                hit
             } else {
                 let mut collected = Vec::new();
                 let mut scan_offset: u32 = 0;
+                let mut truncated = true;
                 for _ in 0..MARKET_CATALOG_MAX_SCAN_PAGES {
                     let payload = MARKET_DIRECTORY
                         .post_graphql_signed_at(
@@ -590,10 +620,12 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_classified_at(
                     collected.append(&mut page_items);
                     let rows_u32 = u32::try_from(rows).unwrap_or(0);
                     if rows_u32 < MARKET_CATALOG_SCAN_LIMIT {
+                        truncated = false;
                         break;
                     }
                     scan_offset = scan_offset.saturating_add(rows_u32);
                     if total.is_some_and(|t| u64::from(scan_offset) >= t) {
+                        truncated = false;
                         break;
                     }
                 }
@@ -603,10 +635,11 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_classified_at(
                         CachedCatalogScan {
                             fetched_at: Instant::now(),
                             items: collected.clone(),
+                            truncated,
                         },
                     );
                 }
-                collected
+                (collected, truncated)
             }
         }
     };
@@ -633,6 +666,7 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_classified_at(
         items,
         total,
         next_offset,
+        truncated,
     })
 }
 
@@ -741,12 +775,13 @@ pub(in crate::api::gateway) struct MarketCatalogPageAnswer {
     pub total: Option<u64>,
     /// Where the next page starts, or `None` when this page was the last.
     pub next_offset: Option<u32>,
+    /// True when the index holds more items than this scan/offset bound covers.
+    pub truncated: bool,
 }
 
 /// The next page starts after every row the index sent, kept or dropped:
 /// counting only kept rows would ask for a dropped row again. A short page,
 /// or one that reaches `total`, is the last.
-#[cfg(test)]
 pub(in crate::api::gateway) fn market_catalog_next_offset(
     offset: u32,
     rows: usize,
@@ -849,6 +884,7 @@ pub(in crate::api::gateway) fn market_catalog_items_answer(
         "total": answer.total,
         "offset": page.offset,
         "nextOffset": answer.next_offset,
+        "truncated": answer.truncated,
         "finalityLagSecs": 0,
     })
 }
@@ -869,6 +905,7 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
         "items": [],
         "total": null,
         "nextOffset": null,
+        "truncated": false,
         "note": note,
         "finalityLagSecs": 0,
     })

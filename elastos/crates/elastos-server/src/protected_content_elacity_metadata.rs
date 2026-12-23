@@ -291,15 +291,10 @@ pub(crate) fn rfc3339_utc(unix_seconds: u64) -> String {
     )
 }
 
-/// The category word a marketplace indexes on, derived from the MIME.
-///
-/// `media.contentType` in the Elacity asset schema is a category -- "Video",
-/// "Audio", "Image", "Text" and "Other" -- not a MIME, and that enum is
-/// exactly five words, so a 3D model and a PDF are both Other however much a
-/// richer word would suit them. This folder used to
-/// publish the MIME there, so an indexer reading it got `video/mp4` where it
-/// expected `Video` and could not classify the asset at all. The MIME is still
-/// stated, beside it, as `mimeType`.
+/// The top-level category word the asset schema enum accepts: "Video",
+/// "Audio", "Image", "Text", or "Other". `media.contentType` carries the exact
+/// MIME type so indexers classify PDFs, ebooks, comics, and media into the
+/// right Marketplace shelf while `mimeType` stays beside it for Runtime reads.
 fn elacity_content_category(content_type: &str) -> &'static str {
     let mime = content_type.split(';').next().unwrap_or("").trim();
     let (top, _) = mime.split_once('/').unwrap_or((mime, ""));
@@ -345,14 +340,13 @@ fn metadata_json(
         // showing a broken image.
         "image": inputs.image,
         "category": category,
-        // The schema's own top-level field, whose enum is the five words the
-        // category helper returns. `media.contentType` is a free string and
-        // carries the same answer, which is where the PC2 generator puts it.
+        // The schema's top-level enum is the five category words; `media.contentType`
+        // is a free string that `base.ela.city` indexes by MIME type (matching v0/PC2
+        // PDFs, ebooks, comics, and media).
         "contentType": elacity_content_category(inputs.content_type),
         "media": {
             "uri": format!("ipfs://{}", inputs.encrypted_content_cid),
-            // The category word the schema calls for, with the MIME beside it.
-            "contentType": elacity_content_category(inputs.content_type),
+            "contentType": inputs.content_type,
             "mimeType": inputs.content_type,
             "object": "self://content.json",
             // An array with at least one entry, which is what the schema
@@ -621,16 +615,11 @@ mod tests {
         }
     }
 
-    /// `media.contentType` is the category word a marketplace indexes on, not
-    /// the MIME.
-    ///
-    /// The schema's vocabulary is Video, Audio, Image, 3D Model, Document. This
-    /// folder published the MIME there, so an indexer reading it got
-    /// `video/mp4` where it expected `Video` and could not classify the asset.
-    /// The MIME is still stated, as `mimeType`, because it is the fact a viewer
-    /// needs and the category is the fact a shelf needs.
+    /// Top-level `contentType` stays in the asset v1.1 schema's five-word
+    /// enum while `media.contentType` and `media.mimeType` carry the exact
+    /// MIME type so Marketplace indexers classify documents and media cleanly.
     #[test]
-    fn media_states_the_category_a_marketplace_reads_and_the_mime_beside_it() {
+    fn media_states_the_mime_for_indexing_and_top_level_states_the_category() {
         // The schema's enum is exactly these five words.
         for (mime, category, algorithm) in [
             ("video/mp4", "Video", "AES-128-CTR"),
@@ -648,7 +637,7 @@ mod tests {
         inputs.content_type = "video/mp4";
         let files = elacity_metadata_files(None, &inputs).unwrap();
         let metadata = parse(&files, "metadata.json");
-        assert_eq!(metadata["media"]["contentType"], "Video");
+        assert_eq!(metadata["media"]["contentType"], "video/mp4");
         assert_eq!(metadata["media"]["mimeType"], "video/mp4");
         // The schema declares an array with at least one entry.
         let protection_types = metadata["media"]["protectionType"].as_array().unwrap();
@@ -718,14 +707,9 @@ mod tests {
     }
 
     /// The interop facts that break a listing silently when wrong: the kid must
-    /// equal the on-chain contentId at both levels the indexer reads, and the
-    /// media block must state both the category a shelf indexes on and the MIME
-    /// a viewer needs.
-    ///
-    /// This assertion used to require a MIME in `media.contentType`, which is
-    /// the opposite of the asset schema and of the generator every other
-    /// Elacity listing is produced by. The MIME did not stop being stated; it
-    /// moved to `mimeType`, where the rest of the system now reads it.
+    /// equal the on-chain contentId at both levels the indexer reads, top-level
+    /// `contentType` uses the schema enum, and `media.contentType` + `mimeType`
+    /// state the real MIME so indexers place PDFs in Documents rather than Other.
     #[test]
     fn metadata_states_the_contract_kid_and_a_real_mime() {
         let files = elacity_metadata_files(None, &inputs()).unwrap();
@@ -733,7 +717,7 @@ mod tests {
         assert_eq!(metadata["kid"], "0x51515151515151515151515151515151");
         assert_eq!(metadata["properties"]["kid"], metadata["kid"]);
         assert_eq!(metadata["asset"]["kid"], metadata["kid"]);
-        assert_eq!(metadata["media"]["contentType"], "Image");
+        assert_eq!(metadata["media"]["contentType"], "image/png");
         assert_eq!(metadata["contentType"], "Image");
         assert_eq!(metadata["media"]["mimeType"], "image/png");
         assert_eq!(metadata["media"]["uri"], "ipfs://bafycidofciphertext");
@@ -741,6 +725,17 @@ mod tests {
             metadata["properties"]["publisher"],
             "0xab5028bdbb0826ad6f1885478e421db677b0001a"
         );
+    }
+
+    #[test]
+    fn pdf_metadata_emits_application_pdf_in_media_content_type() {
+        let mut pdf = inputs();
+        pdf.content_type = "application/pdf";
+        let files = elacity_metadata_files(None, &pdf).unwrap();
+        let metadata = parse(&files, "metadata.json");
+        assert_eq!(metadata["contentType"], "Other");
+        assert_eq!(metadata["media"]["contentType"], "application/pdf");
+        assert_eq!(metadata["media"]["mimeType"], "application/pdf");
     }
 
     /// Without listing terms the folder is still valid and still indexable: the

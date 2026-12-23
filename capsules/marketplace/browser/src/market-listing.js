@@ -79,11 +79,14 @@ const CONTENT_CID = /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 const ASSET_URI = /^elastos:\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 
 const TOP_KEYS = ["schema", "item", "asset", "offers", "access_state", "source"];
-const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder", "buyer_balances"];
+const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "delivery_mode", "access_subject", "no_reachable_holder", "buyer_balances"];
 // Whether this Home can reach the pool that keeps the item's keys, stated
 // only when Runtime proved it: `pool` -- its own, one it serves or one added
 // in Custody; `unresolved` -- none it knows, so Buy, Open and Download wait.
 export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];
+// How the item's custody committee authorized playback, stated only when
+// verified from the item's signed pool mint share.
+export const MARKET_DELIVERY_MODES = ["local_provider", "pool_served"];
 // Runtime's opaque name for the account whose access the object reports:
 // never the account itself, only a tag that changes when the account does.
 const ACCESS_SUBJECT = /^[0-9a-f]{32}$/;
@@ -186,6 +189,9 @@ export function parseMarketListing(value) {
   if ("custody_route" in value && !MARKET_CUSTODY_ROUTES.includes(value.custody_route)) {
     return fail("invalid market listing custody route");
   }
+  if ("delivery_mode" in value && !MARKET_DELIVERY_MODES.includes(value.delivery_mode)) {
+    return fail("invalid market listing delivery mode");
+  }
   if ("access_subject" in value
     && (typeof value.access_subject !== "string" || !ACCESS_SUBJECT.test(value.access_subject))) {
     return fail("invalid market listing access subject");
@@ -214,6 +220,9 @@ export function parseMarketListing(value) {
   }
   if (MARKET_CUSTODY_ROUTES.includes(value.custody_route)) {
     listing.custodyRoute = value.custody_route;
+  }
+  if (MARKET_DELIVERY_MODES.includes(value.delivery_mode)) {
+    listing.deliveryMode = value.delivery_mode;
   }
   if (typeof value.access_subject === "string") {
     listing.accessSubject = value.access_subject;
@@ -251,12 +260,13 @@ function parseBuyerBalances(value) {
 /** A positive card answer carries no offer terms or purchase authority. */
 export function parseMarketCardAccess(value) {
   const error = keysError(value,
-    ["schema", "item", "asset", "access_state", "access_subject"], ["custody_route", "no_reachable_holder"]);
+    ["schema", "item", "asset", "access_state", "access_subject"], ["custody_route", "delivery_mode", "no_reachable_holder"]);
   if (error) return fail(error);
   if (value.schema !== MARKET_CARD_ACCESS_SCHEMA_V1
     || !["creator", "purchased"].includes(value.access_state)
     || typeof value.access_subject !== "string" || !ACCESS_SUBJECT.test(value.access_subject)
     || ("custody_route" in value && !MARKET_CUSTODY_ROUTES.includes(value.custody_route))
+    || ("delivery_mode" in value && !MARKET_DELIVERY_MODES.includes(value.delivery_mode))
     || ("no_reachable_holder" in value && value.no_reachable_holder !== true)) {
     return fail("invalid market card access");
   }
@@ -272,6 +282,9 @@ export function parseMarketCardAccess(value) {
     accessSubject: value.access_subject,
     custodyRoute: value.custody_route,
   };
+  if (MARKET_DELIVERY_MODES.includes(value.delivery_mode)) {
+    listing.deliveryMode = value.delivery_mode;
+  }
   if (value.no_reachable_holder === true) {
     listing.noReachableHolder = true;
   }
@@ -799,6 +812,30 @@ function boundedDirectoryText(value, maxChars) {
 
 function failedAnswer() {
   return { kind: "failed", stage: "", awaitsPerson: false, connectorId: "" };
+}
+
+/**
+ * Honest delivery and license copy for the Marketplace offer sheet.
+ */
+export function offerRightsSummary({ compatibility, readability, opType, deliveryMode } = {}) {
+  if (compatibility === "incompatible_lit") {
+    return "Protected with Lit — not playable in ElastOS. Opens on ela.city after purchase.";
+  }
+  if (readability === "foreign") {
+    return "Opens on ela.city after purchase.";
+  }
+  const playbackDeliveryCopy = deliveryMode === "local_provider"
+    ? "Authorized local playback in ElastOS."
+    : deliveryMode === "pool_served"
+    ? "Authorized playback via hosting pool in ElastOS."
+    : "Authorized playback in ElastOS.";
+  if (opType === 2) {
+    return `${playbackDeliveryCopy} Includes on-chain resale rights (in-app relisting is not available in this app yet).`;
+  }
+  if (opType === 1) {
+    return `${playbackDeliveryCopy} Personal license (non-resellable).`;
+  }
+  return `${playbackDeliveryCopy} Any on-chain resale rights are preserved (in-app relisting is not available in this app yet).`;
 }
 
 function fail(reason) {

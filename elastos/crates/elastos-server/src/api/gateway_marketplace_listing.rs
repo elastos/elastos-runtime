@@ -572,6 +572,46 @@ pub(crate) fn verified_market_item_custody(
     )
 }
 
+/// Verifies the item's embedded signed pool mint share (when proven bound to
+/// this item) and reports its honest delivery mode without guessing.
+fn verified_market_item_delivery_mode(verified: &VerifiedMarketItem) -> Option<&'static str> {
+    use elastos_protected_content_contracts::{
+        ContentAccessIdV1, KeyEnvelopeIdentityV1, ProtectionExecutionPolicyV1,
+        SignedPoolMintShareAnyV1,
+    };
+
+    let (Some(kid), Some(metadata)) = (verified.item.kid.as_deref(), verified.metadata.as_ref())
+    else {
+        return None;
+    };
+    let Ok(Some(dataset)) = crate::protected_content_market::shared_read_dataset(metadata) else {
+        return None;
+    };
+    let encoded = dataset.pool_mint_share_b64.as_deref()?;
+    let max_bytes = crate::protected_content_runtime::MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize;
+    let key_envelope: KeyEnvelopeIdentityV1 =
+        crate::protected_content_runtime::decode_runtime_portable_contract(
+            &dataset.key_envelope_identity_base64,
+            max_bytes,
+        )
+        .ok()?;
+    let share: SignedPoolMintShareAnyV1 =
+        crate::protected_content_runtime::decode_runtime_portable_contract(encoded, max_bytes)
+            .ok()?;
+    let kid_bytes: [u8; 16] = kid
+        .strip_prefix("0x")
+        .and_then(|raw| hex::decode(raw).ok())
+        .and_then(|bytes| bytes.try_into().ok())?;
+    let content_access_id = ContentAccessIdV1::new(kid_bytes).ok()?;
+    share
+        .verify_for_item(&key_envelope, content_access_id)
+        .ok()?;
+    match share.execution_policy() {
+        ProtectionExecutionPolicyV1::LocalProviderV1 => Some("local_provider"),
+        ProtectionExecutionPolicyV1::PoolServedV2 => Some("pool_served"),
+    }
+}
+
 /// [`MarketItemCustody`] for the answer of the cached pool-route check.
 pub(crate) fn market_item_custody_from_route(route: anyhow::Result<bool>) -> MarketItemCustody {
     match route {
@@ -903,6 +943,9 @@ pub(crate) async fn build_market_listing_object(
     log_market_listing_phase("custody_check", started);
     if let Some(route) = market_custody_route(&custody) {
         object["custody_route"] = serde_json::Value::String(route.to_string());
+    }
+    if let Some(delivery_mode) = verified_market_item_delivery_mode(&verified) {
+        object["delivery_mode"] = serde_json::Value::String(delivery_mode.to_string());
     }
     Ok(object)
 }

@@ -3459,3 +3459,120 @@ async fn listing_balances_bound_stalled_reads_and_purchase_checks_again() {
     assert!(started.elapsed() >= Duration::from_secs(3));
     assert_eq!(env.chain.lock().unwrap().requests.len(), 5);
 }
+
+#[tokio::test]
+async fn listing_object_reports_verified_delivery_mode_from_signed_share() {
+    use ed25519_dalek::Signer as _;
+    use elastos_protected_content_contracts::test_fixtures::{pool_bundle, pool_descriptor};
+    use elastos_protected_content_contracts::{
+        CanonicalContract as _, ContentAccessIdV1, ProtectionExecutionPolicyV1,
+        RuntimeOperationIssuerKeyV1, SignedPoolDescriptorAnyV1, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+    };
+    use elastos_protected_content_runtime::sign_pool_mint_share_with_policy;
+    use x_wing::Decapsulator as _;
+    use x_wing::KeyExport as _;
+
+    let now = 2_000_000_000u64;
+    let xwing = |seed: u8| -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
+        x_wing::DecapsulationKey::from([seed; x_wing::DECAPSULATION_KEY_SIZE])
+            .encapsulation_key()
+            .to_bytes()
+            .into()
+    };
+    let draft = crate::protected_content_runtime::tests::mint_draft_for_composition_journal_test();
+    let bundle = pool_bundle(xwing, now);
+    let signer_key = ed25519_dalek::SigningKey::from_bytes(&[0x43; 32]);
+    let issuer = RuntimeOperationIssuerKeyV1::new(signer_key.verifying_key().to_bytes()).unwrap();
+    let desc: SignedPoolDescriptorAnyV1 = pool_descriptor(&bundle, 3, issuer, now).into();
+    let key_envelope = elastos_protected_content_contracts::test_fixtures::key_envelope_for(
+        &bundle,
+        draft.encrypted_content(),
+    );
+    let kid_bytes: [u8; 16] = hex::decode(LISTING_KID.strip_prefix("0x").unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let content_access_id = ContentAccessIdV1::new(kid_bytes).unwrap();
+    let sign = |bytes: &[u8]| signer_key.sign(bytes).to_bytes();
+
+    let key_env_b64 =
+        base64::engine::general_purpose::STANDARD.encode(key_envelope.canonical_bytes().unwrap());
+    let content_id_bytes = match draft.content_identity() {
+        elastos_protected_content_runtime::RuntimeContentIdentityV1::Media(media) => {
+            media.canonical_bytes().unwrap()
+        }
+        other => other.canonical_bytes().unwrap(),
+    };
+    let content_id_b64 = base64::engine::general_purpose::STANDARD.encode(content_id_bytes);
+    let make_meta = |share_b64: Option<String>| {
+        let mut meta = elastos_v1_metadata(LISTING_KID);
+        meta["properties"]["chainId"] = json!(8453);
+        meta["asset"]["protections"][0]["key_envelope_identity_base64"] = json!(key_env_b64);
+        meta["asset"]["protections"][0]["content_identity_base64"] = json!(content_id_b64);
+        if let Some(share) = share_b64 {
+            meta["asset"]["protections"][0]["pool_mint_share_base64"] = json!(share);
+        }
+        meta
+    };
+
+    for (policy, expected) in [
+        (
+            ProtectionExecutionPolicyV1::LocalProviderV1,
+            Some("local_provider"),
+        ),
+        (
+            ProtectionExecutionPolicyV1::PoolServedV2,
+            Some("pool_served"),
+        ),
+    ] {
+        let share = sign_pool_mint_share_with_policy(
+            &desc,
+            &key_envelope,
+            content_access_id,
+            8453,
+            [0x11; 20],
+            policy,
+            issuer,
+            &sign,
+        )
+        .unwrap();
+        let share_b64 =
+            base64::engine::general_purpose::STANDARD.encode(share.canonical_bytes().unwrap());
+        let env = ListingEnv::new(
+            chain_with_item(LISTING_FOLDER, LISTING_KID),
+            content_with(LISTING_FOLDER, "metadata.json", &make_meta(Some(share_b64))),
+        )
+        .await;
+        let (status, object) = env.post(item_start()).await;
+        assert_eq!(status, StatusCode::OK, "{object}");
+        assert_eq!(
+            object.get("delivery_mode").and_then(Value::as_str),
+            expected,
+            "{object}"
+        );
+    }
+
+    // Absent share -> omitted delivery_mode.
+    let env_absent = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(LISTING_FOLDER, "metadata.json", &make_meta(None)),
+    )
+    .await;
+    let (status, object) = env_absent.post(item_start()).await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert!(object.get("delivery_mode").is_none(), "{object}");
+
+    // Tampered/unparseable share -> omitted delivery_mode.
+    let env_bad = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(
+            LISTING_FOLDER,
+            "metadata.json",
+            &make_meta(Some("not-valid-base64!!!".to_string())),
+        ),
+    )
+    .await;
+    let (status, object) = env_bad.post(item_start()).await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert!(object.get("delivery_mode").is_none(), "{object}");
+}

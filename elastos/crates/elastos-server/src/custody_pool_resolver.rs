@@ -1172,38 +1172,36 @@ pub(crate) async fn discover_item_pool_for_buy_with<T: PoolSessionTransport>(
     Ok(true)
 }
 
-/// Probes the target pool's active committee members before publishing so a
-/// mixed-version RC4/RC5 pool emits `PoolServedV2` (`SignedPoolMintShareV2`,
-/// accepted by both RC4 and RC5 nodes) instead of stalling on an RC4 node's
-/// explicit refusal of `V3`/`LocalProviderV1`.
-pub(crate) async fn probe_pool_execution_policy(
+/// Probes the target pool's active committee members before publishing and
+/// fails closed when any responding member lacks `LocalProviderV1`, so new
+/// publications never silently downgrade to `PoolServedV2`.
+pub(crate) async fn require_pool_supports_local_provider_v1(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
     descriptor: &SignedPoolDescriptorAnyV1,
     key_envelope: &KeyEnvelopeIdentityV1,
     now: u64,
-) -> elastos_protected_content_contracts::ProtectionExecutionPolicyV1 {
+) -> anyhow::Result<()> {
     let client = PoolSessionClient::new(RegistryPoolSessionTransport::new(data_dir, registry));
-    probe_pool_execution_policy_with(&client, descriptor, key_envelope, now).await
+    require_pool_supports_local_provider_v1_with(&client, descriptor, key_envelope, now).await
 }
 
-pub(crate) async fn probe_pool_execution_policy_with<T: PoolSessionTransport>(
+pub(crate) async fn require_pool_supports_local_provider_v1_with<T: PoolSessionTransport>(
     client: &PoolSessionClient<T>,
     descriptor: &SignedPoolDescriptorAnyV1,
     key_envelope: &KeyEnvelopeIdentityV1,
     now: u64,
-) -> elastos_protected_content_contracts::ProtectionExecutionPolicyV1 {
-    use elastos_protected_content_contracts::ProtectionExecutionPolicyV1;
+) -> anyhow::Result<()> {
     use futures_util::{stream::FuturesUnordered, StreamExt as _};
 
     let Ok(verified) = descriptor
         .verify(now)
         .or_else(|_| descriptor.verify_for_release_continuity(now))
     else {
-        return ProtectionExecutionPolicyV1::LocalProviderV1;
+        return Ok(());
     };
     let Some(epoch) = verified.epoch_for(key_envelope) else {
-        return ProtectionExecutionPolicyV1::LocalProviderV1;
+        return Ok(());
     };
     let routes: Vec<PoolMemberRouteV2> = epoch
         .signed_epoch()
@@ -1217,10 +1215,10 @@ pub(crate) async fn probe_pool_execution_policy_with<T: PoolSessionTransport>(
         })
         .collect();
     if routes.is_empty() {
-        return ProtectionExecutionPolicyV1::LocalProviderV1;
+        return Ok(());
     }
     let pool = descriptor.pool();
-    let mut saw_legacy_rc4 = false;
+    let mut saw_legacy_node = false;
     let mut probes: FuturesUnordered<_> = routes
         .iter()
         .map(|route| client.describe_with_capability(route, pool))
@@ -1229,22 +1227,26 @@ pub(crate) async fn probe_pool_execution_policy_with<T: PoolSessionTransport>(
         while let Some(reply) = probes.next().await {
             if let Ok((_desc, supports_local)) = reply {
                 if !supports_local {
-                    saw_legacy_rc4 = true;
+                    saw_legacy_node = true;
                     break;
                 }
             }
         }
     })
     .await;
-    if saw_legacy_rc4 {
+    if saw_legacy_node {
+        let pool_did = pool.to_did_key().ok();
         tracing::warn!(
-            pool = %pool.to_did_key().unwrap_or_default(),
-            "mixed-version custody pool detected (member lacks LocalProviderV1); publishing with PoolServedV2 (V2 mint share)"
+            pool = %pool_did.as_deref().unwrap_or_default(),
+            "mixed-version custody pool detected (member lacks LocalProviderV1); refusing new publish without silent downgrade"
         );
-        ProtectionExecutionPolicyV1::PoolServedV2
-    } else {
-        ProtectionExecutionPolicyV1::LocalProviderV1
+        return Err(anyhow::Error::new(
+            crate::protected_content_runtime::RuntimeCustodyMintPoolNodeRefused::pool_upgrade_required(
+                pool_did,
+            ),
+        ));
     }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
