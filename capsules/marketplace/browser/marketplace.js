@@ -24,9 +24,11 @@ import {
   MAX_MARKET_OFFERS,
   downloadControl,
   downloadRefusalCopy,
+  isMarketplaceOfferBuyBlocked,
   marketItemClaim,
   marketItemKey,
   offerRightsSummary,
+  offerSheetReadabilityCopy,
   offersWithRecordedAttempt,
   parseBuyOfferAnswer,
   parseMarketListing,
@@ -2848,6 +2850,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const actions = catalogSecondaryActions({
       action: effectiveCardAction(listing, override),
       override,
+      compatibility: listing.playbackCompatibility,
       hasLocalCopy: Boolean(localCopyFor(listing)),
       downloading: pendingMarketDownloads.has(catalogLedgerKey(listing)),
       buying: catalogListingLoading.has(catalogLedgerKey(listing)),
@@ -3275,6 +3278,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (buyState.checkOnly) {
       return "Check payment status before trying again.";
     }
+    if (buyState.uncertain) {
+      return "Connection lost while checking this purchase. Check status before trying again.";
+    }
     if (buyState.kind === "declined") {
       return "You declined this in your wallet.";
     }
@@ -3595,27 +3601,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // Explore card's own `(ledger, token_id)`. Readability is advisory
   // (shared-context.md D8) -- shown, never a gate.
 
-  // `verified` needs no note, and `unknown` (R46) has nothing true to say
-  // about where the item opens, so both say nothing; Buy stays enabled.
-  function offerSheetReadabilityCopy(readability, compatibility = "unknown") {
-    if (compatibility === "incompatible_lit") {
-      return "Protected with Lit — not playable in ElastOS";
-    }
-    if (compatibility === "incompatible") {
-      return "Unsupported protection — not playable in ElastOS";
-    }
-    if (compatibility === "elastos_legacy") {
-      return "Older ElastOS format — playback may not be supported";
-    }
-    if (readability === "unverified") {
-      return "Not yet verified to open here";
-    }
-    if (readability === "foreign") {
-      return "Opens on ela.city";
-    }
-    return "";
-  }
-
   function offerSheetIcon(listing) {
     if (listing.asset.coverCid) {
       // `gradient-blue` under the cover: when the cover cannot be read, the
@@ -3836,6 +3821,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // downloaded or opened until the pool is added in Custody, and the sheet
     // says so instead of offering it.
     const elsewhere = listing.custodyRoute === "unresolved";
+    const buyBlockedIncompatible = isMarketplaceOfferBuyBlocked({ compatibility });
     const checkAccess = !elsewhere && !properties && !ownership && !inProgress
       && listing.accessUnknown && Boolean(listing.accessSubject);
     const download = !elsewhere && listing.accessState === "purchased" && listing.asset.readability !== "foreign";
@@ -3863,7 +3849,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // item's pool is unreachable (`custody_elsewhere`), never as an upfront gate.
     const needsPoolConnect = false;
     const pending = pendingOfferBuys.get(offerPurchaseKey(listing));
-    const pendingNote = pending && (!pending.paused || pending.stage === "external_wallet_result")
+    const pendingNote = pending && (!pending.paused || pending.stage === "external_wallet_result" || pending.uncertain || pending.checkOnly)
       ? buyStateNote(pending)
       : "";
     if (pendingNote) {
@@ -3916,7 +3902,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
               ? offers.map((offer) => renderOfferRow(offer, {
                 busy: offerBuyStateFor(listing, offer.seller),
                 highlighted: offer.seller === changedFor && !offer._gone,
-                readOnly: Boolean(ownership) || elsewhere || checkAccess,
+                readOnly: Boolean(ownership) || elsewhere || checkAccess || (buyBlockedIncompatible && !inProgress),
                 inProgress,
                 buyerBalances: listing.buyerBalances,
               })).join("")
@@ -3953,7 +3939,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   // Where a bought item opens, in plain words. `unknown` has nothing true to
   // say, so it says nothing.
-  function itemPropertiesOpensCopy(readability) {
+  function itemPropertiesOpensCopy(readability, compatibility = "unknown") {
+    if (isMarketplaceOfferBuyBlocked({ compatibility })) {
+      return "Not playable in ElastOS";
+    }
     if (readability === "foreign") {
       return "Opens on ela.city";
     }
@@ -3968,6 +3957,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // their full form in the title. Every value is escaped here, once.
   function itemPropertiesSection(listing) {
     const row = state.catalog.find((entry) => catalogLedgerKey(entry) === catalogLedgerKey(listing.item));
+    const compatibility = listing.playbackCompatibility || row?.playbackCompatibility || "unknown";
     const rows = [
       ["Title", listing.asset.title || (row && row.displayName) || "Protected item"],
       ["Description", listing.asset.description],
@@ -3978,7 +3968,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ["Operative", listing.item.operative, true],
       ["KID", listing.item.kid, true],
       ["Media type", listing.asset.mimeType || listing.asset.category],
-      ["Opens", itemPropertiesOpensCopy(listing.asset.readability)],
+      ["Opens", itemPropertiesOpensCopy(listing.asset.readability, compatibility)],
     ].filter(([, value]) => typeof value === "string" && value.length > 0);
     return `
         <section class="modal-section item-properties">
@@ -4157,25 +4147,37 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (inProgress && (inProgress.recorded === null || inProgress.seller !== offer.seller)) {
       return;
     }
+    const compatibility = listing.playbackCompatibility
+      || state.catalog.find((entry) => catalogLedgerKey(entry) === catalogLedgerKey(listing.item))?.playbackCompatibility
+      || "unknown";
+    if (!inProgress && isMarketplaceOfferBuyBlocked({ compatibility })) {
+      return;
+    }
     // Let Runtime verify the item's custody pool read-only before payment;
     // connect the default pool only if Runtime actually answers custody_elsewhere.
     // A reopened sheet may have fresh terms. Keep the original request.
     const body = pending?.body || buyOfferRequestBody(listing, offer);
     const purchase = { seller: offer.seller, offer, body, subject: purchaseSubject(listing) };
     const actionId = newActionId();
-    let active = { ...purchase, kind: "wait", stage: "", awaitsPerson: false, connectorId: "" };
+    let active = { ...purchase, kind: "wait", stage: pending?.stage || "", awaitsPerson: false, connectorId: "" };
     pendingOfferBuys.set(key, active);
     renderOfferSheetIfShowing(listing.item);
     const deadline = Date.now() + BUY_POLL_BUDGET_MS;
     while (pendingOfferBuys.get(key) === active) {
       let answer;
+      let lostResponse = false;
       try {
         answer = await postObjectProvider("buy_offer", body, actionId);
       } catch (error) {
-        answer = error.answer;
+        answer = error?.answer;
+        if (!answer || typeof answer !== "object" || Object.keys(answer).length === 0) {
+          lostResponse = true;
+        }
       }
       if (pendingOfferBuys.get(key) !== active) return;
       const outcome = parseBuyOfferAnswer(answer);
+      const inFlightStage = Boolean(active?.stage);
+      const uncertainResponse = lostResponse || (inFlightStage && (outcome.kind === "unavailable" || (outcome.kind === "failed" && !outcome.stage)));
       if (
         outcome.kind === "complete"
         && (
@@ -4192,6 +4194,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         showToast("Check payment status before trying again.", true);
         return;
       }
+      if (uncertainResponse) {
+        pendingOfferBuys.set(key, { ...active, paused: true, uncertain: true });
+        renderOfferSheetIfShowing(listing.item);
+        showToast(
+          active.stage === "chain_settlement"
+            ? "Waiting to confirm on chain. Check Wallet or retry to refresh status."
+            : "Connection lost while checking this purchase. Check status before trying again.",
+          true,
+        );
+        return;
+      }
       const override = overrideFromBuyOutcome(outcome.kind);
       if (override) {
         // A purchase turns the card Open at once: the index may need time to
@@ -4201,7 +4214,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // A running purchase keeps its recorded terms: a Continue row added
       // for a seller that no longer lists the item must stay on the sheet
       // while that purchase settles, or its progress would have no row.
-      if (outcome.kind !== "attempt_in_progress" && outcome.kind !== "wait") {
+      if (!uncertainResponse && outcome.kind !== "attempt_in_progress" && outcome.kind !== "wait") {
         recordedOfferAttempts.delete(key);
       }
       if (outcome.kind === "attempt_in_progress") {
@@ -4322,7 +4335,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return;
       }
       if (outcome.kind === "wait") {
-        active = { ...purchase, ...outcome };
+        active = { ...purchase, ...outcome, uncertain: false };
         if (active.stage === "external_wallet_result" || Date.now() > deadline) {
           pendingOfferBuys.set(key, { ...active, paused: true });
           renderOfferSheetIfShowing(listing.item);
@@ -4844,7 +4857,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           await loadMediaData();
           return;
         } catch (error) {
-          const outcome = buyOutcomeFromAnswer(error.answer);
+          const current = pendingMediaBuys.get(mintId) || { kind: "waiting", stage: "", awaitsPerson: false, connectorId: "" };
+          const lostResponse = !error?.answer || typeof error.answer !== "object" || Object.keys(error.answer).length === 0;
+          const outcome = buyOutcomeFromAnswer(error?.answer);
+          if (lostResponse || (Boolean(current.stage) && outcome.kind === "failed" && !outcome.stage)) {
+            setBuyState(mintId, { ...current, kind: "waiting", paused: true, uncertain: true });
+            showToast("Connection lost while checking this purchase. Check status before trying again.", true);
+            return;
+          }
           if (outcome.kind === "failed") {
             pendingMediaBuys.delete(mintId);
             showToast(buyRefusalCopy(error.answer) || publicError(error.message, "The purchase did not finish."), true);

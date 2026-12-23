@@ -3,7 +3,13 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { parseBuyOfferAnswer } from "./market-listing.js";
+import {
+  BUY_OFFER_COMPLETE_SCHEMA_V1,
+  BUY_OFFER_PROGRESS_SCHEMA_V1,
+  isMarketplaceOfferBuyBlocked,
+  offerCompletionMessage,
+  parseBuyOfferAnswer,
+} from "./market-listing.js";
 
 const PAGE_JS = readFileSync(
   fileURLToPath(new URL("../marketplace.js", import.meta.url)),
@@ -21,17 +27,18 @@ function extractBuyOffer() {
   throw new Error("unbalanced buyOffer");
 }
 
-function makeHarness({ defaultPoolStatus, buyOfferAnswer }) {
+function makeHarness({ defaultPoolStatus, buyOfferAnswer, buyOfferImpl }) {
   const calls = { buyOffer: [], connectDefaultPool: [], toasts: [], unresolved: [] };
   const pendingOfferBuys = new Map();
   const autoConnectedPoolKeys = new Set();
-  const state = { defaultPoolStatus };
+  const state = { defaultPoolStatus, catalog: [] };
+  const assetUri = "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76";
   const listing = {
     item: {
       chainNamespace: "eip155:8453",
       network: "base-mainnet",
       ledger: `0x${"11".repeat(20)}`,
-      tokenId: "0x01",
+      tokenId: "0x1",
       operative: `0x${"22".repeat(20)}`,
     },
     asset: { title: "Fixture Video" },
@@ -62,6 +69,15 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer }) {
     "overrideFromBuyOutcome",
     "setCardOverride",
     "recordedOfferAttempts",
+    "catalogLedgerKey",
+    "isMarketplaceOfferBuyBlocked",
+    "MARKET_UNREACHABLE_COPY",
+    "offerCompletionMessage",
+    "offerSheetShowingItem",
+    "closeDetail",
+    "loadMediaData",
+    "loadCatalogItems",
+    "window",
     "BUY_POLL_BUDGET_MS",
     "BUY_POLL_MS",
     `${extractBuyOffer()}\nreturn buyOffer;`,
@@ -72,7 +88,7 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer }) {
     (l) => `${l.item.ledger}|${l.item.tokenId}`,
     () => null,
     (l, o) => ({
-      asset_uri: "elastos://bafyfixture",
+      asset_uri: assetUri,
       item: {
         chain_namespace: l.item.chainNamespace,
         network: l.item.network,
@@ -86,6 +102,7 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer }) {
     () => {},
     async (op, body, actionId) => {
       calls.buyOffer.push({ op, body, actionId });
+      if (buyOfferImpl) return buyOfferImpl(calls.buyOffer.length - 1, { op, body, actionId });
       return buyOfferAnswer;
     },
     parseBuyOfferAnswer,
@@ -100,10 +117,19 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer }) {
     () => null,
     () => {},
     new Map(),
+    (item) => `${item.ledger}|${item.tokenId}`,
+    isMarketplaceOfferBuyBlocked,
+    "The market couldn’t be reached. Try again.",
+    offerCompletionMessage,
+    () => false,
+    () => {},
+    async () => {},
+    async () => {},
+    { setTimeout: (fn) => setTimeout(fn, 0) },
     60_000,
     10,
   );
-  return { buyOfferFn, listing, offer, calls };
+  return { buyOfferFn, listing, offer, calls, pendingOfferBuys };
 }
 
 test("buyOffer lets Runtime discover item custody before Buy when defaultPoolStatus is needs_connect", async () => {
@@ -127,4 +153,128 @@ test("buyOffer still falls back to connectDefaultHostingPool once on custody_els
   assert.equal(calls.connectDefaultPool[0].ledger, listing.item.ledger);
   assert.equal(calls.connectDefaultPool[0].tokenId, listing.item.tokenId);
   assert.deepEqual(calls.connectDefaultPool[0].options, { continueOffer: { listing, offer } });
+});
+
+test("buyOffer treats inconclusive pre-payment check as retryable unavailable", async () => {
+  const { buyOfferFn, listing, offer, calls, pendingOfferBuys } = makeHarness({
+    defaultPoolStatus: "ready",
+    buyOfferImpl: async (index) => {
+      if (index === 0) return { code: "unavailable" };
+      return {
+        schema: BUY_OFFER_COMPLETE_SCHEMA_V1,
+        item: {
+          chain_namespace: listing.item.chainNamespace,
+          network: listing.item.network,
+          ledger: listing.item.ledger,
+          token_id: listing.item.tokenId,
+          operative: listing.item.operative,
+          kid: null,
+        },
+        asset_uri: "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76",
+        adoption: "adopted",
+      };
+    },
+  });
+  await buyOfferFn(listing, offer);
+  assert.equal(pendingOfferBuys.size, 0, "pre-payment unavailable should clear busy state for retry");
+  assert.equal(calls.toasts.at(-1), "The market couldn’t be reached. Try again.");
+  await buyOfferFn(listing, offer);
+  assert.equal(calls.buyOffer.length, 2, "immediate retry must dispatch again");
+  assert.equal(calls.toasts.at(-1), "Bought. The item is in your Library.");
+});
+
+test("buyOffer preserves original intent on lost response after approval and before reply", async () => {
+  const complete = {
+    schema: BUY_OFFER_COMPLETE_SCHEMA_V1,
+    item: {
+      chain_namespace: `eip155:8453`,
+      network: "base-mainnet",
+      ledger: `0x${"11".repeat(20)}`,
+      token_id: "0x1",
+      operative: `0x${"22".repeat(20)}`,
+      kid: null,
+    },
+    asset_uri: "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76",
+    adoption: "adopted",
+  };
+  // Case 1: approval stage observed, then transport error with no error.answer
+  {
+    const { buyOfferFn, listing, offer, calls, pendingOfferBuys } = makeHarness({
+      defaultPoolStatus: "ready",
+      buyOfferImpl: async (index) => {
+        if (index === 0) {
+          return {
+            buy_progress: {
+              schema: BUY_OFFER_PROGRESS_SCHEMA_V1,
+              stage: "allowance_approval",
+              resumable: true,
+              awaits_person: true,
+            },
+          };
+        }
+        if (index === 1) {
+          throw new TypeError("Failed to fetch");
+        }
+        return complete;
+      },
+    });
+    await buyOfferFn(listing, offer);
+    const key = `${listing.item.ledger}|${listing.item.tokenId}`;
+    const held = pendingOfferBuys.get(key);
+    assert.ok(held, "lost response after approval must preserve pendingOfferBuys");
+    assert.equal(held.paused, true);
+    assert.equal(held.uncertain, true);
+    assert.deepEqual(held.body, calls.buyOffer[0].body);
+    assert.equal(
+      calls.toasts.at(-1),
+      "Connection lost while checking this purchase. Check status before trying again.",
+    );
+    assert.ok(!calls.toasts.includes("The purchase did not finish."));
+    await buyOfferFn(listing, offer);
+    assert.deepEqual(calls.buyOffer[2].body, calls.buyOffer[0].body);
+    assert.equal(pendingOfferBuys.size, 0);
+    assert.equal(calls.toasts.at(-1), "Bought. The item is in your Library.");
+  }
+  // Case 2: initial buy_offer throws transport error before any reply
+  {
+    const { buyOfferFn, listing, offer, calls, pendingOfferBuys } = makeHarness({
+      defaultPoolStatus: "ready",
+      buyOfferImpl: async (index) => {
+        if (index === 0) throw new TypeError("Failed to fetch");
+        return complete;
+      },
+    });
+    await buyOfferFn(listing, offer);
+    const key = `${listing.item.ledger}|${listing.item.tokenId}`;
+    const held = pendingOfferBuys.get(key);
+    assert.ok(held, "initial lost response must preserve pendingOfferBuys");
+    assert.equal(held.paused, true);
+    assert.equal(held.uncertain, true);
+    assert.equal(
+      calls.toasts.at(-1),
+      "Connection lost while checking this purchase. Check status before trying again.",
+    );
+    await buyOfferFn(listing, offer);
+    assert.deepEqual(calls.buyOffer[1].body, calls.buyOffer[0].body);
+    assert.equal(pendingOfferBuys.size, 0);
+    assert.equal(calls.toasts.at(-1), "Bought. The item is in your Library.");
+  }
+});
+
+test("buyOffer clears pending state on explicit declined and expired refusals", async () => {
+  for (const stage of ["declined", "expired"]) {
+    const { buyOfferFn, listing, offer, pendingOfferBuys } = makeHarness({
+      defaultPoolStatus: "ready",
+      buyOfferAnswer: {
+        buy_progress: {
+          schema: BUY_OFFER_PROGRESS_SCHEMA_V1,
+          stage,
+          resumable: false,
+          awaits_person: false,
+        },
+      },
+    });
+    await buyOfferFn(listing, offer);
+    assert.equal(pendingOfferBuys.size, 0, `${stage} must clear pendingOfferBuys`);
+  }
 });

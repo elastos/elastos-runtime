@@ -12,8 +12,10 @@ import {
   MARKET_DELIVERY_MODES,
   buyRefusalCopy,
   fundsRefusalCopy,
+  isMarketplaceOfferBuyBlocked,
   offerCompletionMessage,
   offerRightsSummary,
+  offerSheetReadabilityCopy,
   DOWNLOAD_CONFIRMING_COPY,
   DOWNLOAD_PROGRESS_COPY,
   DOWNLOAD_SAVED_COPY,
@@ -757,12 +759,38 @@ test("listing parser and rights summary report verified delivery mode honestly",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "incompatible_lit", readability: "foreign", opType: 2, deliveryMode: "local_provider" }),
-    "Protected with Lit — not playable in ElastOS. Opens on ela.city after purchase.",
+    "Protected with Lit — not playable in ElastOS. Purchase and open on ela.city.",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "incompatible", readability: "verified", opType: 2, deliveryMode: "local_provider" }),
+    "Unsupported protection format — not playable in ElastOS.",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "elastos_legacy", readability: "verified", opType: 1, deliveryMode: "local_provider" }),
+    "Older ElastOS protection format — playback in ElastOS is not guaranteed.",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "unknown", readability: "unverified", opType: 2, deliveryMode: "local_provider" }),
+    "Protection metadata could not be verified — ElastOS playback is not guaranteed.",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "unknown", readability: "unknown", opType: 1, deliveryMode: "local_provider" }),
+    "Playback compatibility could not be verified from metadata yet. Personal license (non-resellable).",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "unknown", readability: "foreign", opType: 1, deliveryMode: "pool_served" }),
     "Opens on ela.city after purchase.",
   );
+  assert.equal(offerSheetReadabilityCopy("unknown"), "");
+  assert.equal(offerSheetReadabilityCopy("verified"), "");
+  assert.equal(offerSheetReadabilityCopy("unverified"), "Not yet verified to open here");
+  assert.equal(offerSheetReadabilityCopy("foreign"), "Opens on ela.city");
+  assert.equal(offerSheetReadabilityCopy("verified", "incompatible_lit"), "Protected with Lit — not playable in ElastOS");
+  assert.equal(offerSheetReadabilityCopy("verified", "elastos_legacy"), "Older ElastOS format — playback may not be supported");
+  assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "incompatible_lit" }), true);
+  assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "incompatible" }), true);
+  assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "elastos" }), false);
+  assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "unknown" }), false);
 });
 
 test("access_subject is an opaque 32-hex tag, never anything else", () => {

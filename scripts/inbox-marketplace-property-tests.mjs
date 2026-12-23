@@ -433,7 +433,8 @@ async function testMarketplaceCheckoutControllerProperty() {
       pendingOfferBuys: pending,
       recordedOfferAttempts: recorded,
       autoConnectedPoolKeys: new Set(),
-      state: { defaultPoolStatus: "ready" },
+      state: { defaultPoolStatus: "ready", catalog: [] },
+      catalogLedgerKey: (item) => `${item.ledger}|${item.tokenId}`,
       els: { detailContent: { querySelector: () => null }, detailModal: { classList: { add: noop, contains: () => true } } },
       document: { activeElement: null },
       setCardOverride: (item, value) => overrides.set(item, value),
@@ -449,7 +450,7 @@ async function testMarketplaceCheckoutControllerProperty() {
       OFFER_IN_PROGRESS_COPY: "Pending",
       window: { setTimeout: (wake, ms) => wakes.push({ wake, ms }) },
       Date: { now: () => clock },
-      postObjectProvider: (op, body, id) => new Promise((resolve) => calls.push({ op, body, id, resolve })),
+      postObjectProvider: (op, body, id) => new Promise((resolve, reject) => calls.push({ op, body, id, resolve, reject })),
       BUY_POLL_MS: 4000,
       BUY_POLL_BUDGET_MS: 900000,
     };
@@ -515,8 +516,13 @@ async function testMarketplaceCheckoutControllerProperty() {
         const call = calls[action.index];
         assert.ok(call?.resolve, "missing live request");
         if (action.expired) clock += 901000;
-        call.resolve(answer(action.reply));
+        if (action.reply === "lost_response") {
+          call.reject(new TypeError("Failed to fetch"));
+        } else {
+          call.resolve(answer(action.reply));
+        }
         delete call.resolve;
+        delete call.reject;
       }
       if (action.tick) {
         const timer = wakes.shift();
@@ -541,6 +547,7 @@ async function testMarketplaceCheckoutControllerProperty() {
         open: calls.flatMap((c, i) => (c.resolve ? [i] : [])),
         paused: p?.paused === true,
         checkOnly: p?.checkOnly === true,
+        uncertain: p?.uncertain === true,
         busy: Boolean(p),
         toast: lastToast,
         override: overrides.get(shown.item),
@@ -567,8 +574,29 @@ async function testMarketplaceCheckoutControllerProperty() {
     assert.equal(retry.sent.length, 0);
   }
 
+  // Minimized regression: approval -> lost response -> retry preserves intent and completes.
+  {
+    const run = createHarness();
+    const first = await run({ press: 1 });
+    assert.equal(first.sent.length, 1);
+    const waitingRes = await run({ reply: "allowance_approval", index: 0 });
+    assert.equal(waitingRes.busy, true);
+    const poll = await run({ tick: true });
+    assert.equal(poll.sent.length, 1);
+    const lost = await run({ reply: "lost_response", index: 1 });
+    assert.equal(lost.paused, true);
+    assert.equal(lost.uncertain, true);
+    assert.notEqual(lost.toast, "The purchase did not finish.");
+    const retry = await run({ press: 1 });
+    assert.equal(retry.sent.length, 1);
+    assert.deepEqual(retry.sent[0].seller, first.sent[0].seller);
+    assert.deepEqual(retry.sent[0].price, first.sent[0].price);
+    const done = await run({ reply: "complete", index: 2 });
+    assert.equal(done.override, "already_owned");
+  }
+
   const waiting = ["allowance_approval", "purchase_approval", "chain_settlement"];
-  const answers = ["complete", "declined", "malformed", "terms_changed", "unavailable", "external_wallet_result", "other_item", "other_asset", ...waiting];
+  const answers = ["complete", "declined", "malformed", "terms_changed", "unavailable", "lost_response", "external_wallet_result", "other_item", "other_asset", ...waiting];
   let steps = 0;
   for (let seed = 1; seed <= 180; seed += 1) {
     const rng = makeRng(0xc010a000 + seed);
@@ -623,7 +651,7 @@ async function testMarketplaceCheckoutControllerProperty() {
         if (prev && (prev.hold || !prev.paused || prev.seller !== seller)) {
           checkSnap(res);
         } else {
-          const next = { seller, price: prev ? prev.price : price, id: 0, paused: false, hold: false };
+          const next = { seller, price: prev ? prev.price : price, id: 0, paused: false, hold: false, inFlight: prev ? prev.inFlight : false };
           intents.set(view, next);
           checkSnap(res, next);
         }
@@ -641,7 +669,13 @@ async function testMarketplaceCheckoutControllerProperty() {
           checkSnap(res);
           continue;
         }
-        if (kind === "other_item" || kind === "other_asset") {
+        if (kind === "lost_response" || (intent.inFlight && (kind === "unavailable" || kind === "malformed"))) {
+          intent.paused = true;
+          assert.equal(res.paused, true, `seed=${seed} step=${steps} uncertain reply dropped intent`);
+          assert.equal(res.uncertain, true, `seed=${seed} step=${steps} missing uncertain marker`);
+          assert.notEqual(res.toast, "The purchase did not finish.");
+          checkSnap(res);
+        } else if (kind === "other_item" || kind === "other_asset") {
           intent.paused = true;
           intent.hold = true;
           assert.equal(res.checkOnly, true);
@@ -649,6 +683,7 @@ async function testMarketplaceCheckoutControllerProperty() {
           assert.notEqual(res.toast, "Bought. The item is in your Library.");
           checkSnap(res);
         } else if (waiting.includes(kind)) {
+          intent.inFlight = true;
           if (expired) {
             intent.paused = true;
             assert.equal(res.paused, true);
@@ -657,6 +692,7 @@ async function testMarketplaceCheckoutControllerProperty() {
           }
           checkSnap(res);
         } else if (kind === "external_wallet_result") {
+          intent.inFlight = true;
           intent.paused = true;
           assert.equal(res.paused, true);
           checkSnap(res);
@@ -714,8 +750,113 @@ async function testViewerApprovalMessages() {
   console.log("PASS player/reader approval message properties");
 }
 
+async function testWalletCanonicalSendIntentProperty() {
+  const wallet = await import(
+    pathToFileURL(`${REPO_ROOT}/capsules/wallet/browser/wallet-send-flow.js`).href
+  );
+  const account = {
+    account_id: "wallet:eip155:8453:0x1111111111111111111111111111111111111111",
+    chain_namespace: "eip155:8453",
+  };
+  const toLower = "0x2222222222222222222222222222222222222222";
+  const toUpper = "0x2222222222222222222222222222222222222222".toUpperCase().replace("0X", "0x");
+  const equivGroups = [
+    ["1", "1.0", "1.000", "01", "001.000000000000000000"],
+    [".5", "0.5", "0.50", "00.50000"],
+    ["0.000000000000000001", ".000000000000000001", "00.000000000000000001"],
+    ["12.340", "12.34", "012.3400"],
+  ];
+  const groupKeys = new Set();
+  for (const spellings of equivGroups) {
+    const baseWei = wallet.canonicalSendAmountWei(spellings[0]);
+    const baseKey = wallet.canonicalSendIntentKey(account, spellings[0], toLower);
+    assert.ok(baseWei && /^[1-9]\d*$/.test(baseWei), `Expected canonical wei for ${spellings[0]}`);
+    for (const alt of spellings) {
+      assert.equal(wallet.canonicalSendAmountWei(alt), baseWei, `wei mismatch: ${spellings[0]} vs ${alt}`);
+      assert.equal(wallet.canonicalSendIntentKey(account, alt, toUpper), baseKey, `intent key mismatch: ${alt}`);
+    }
+    assert.ok(!groupKeys.has(baseKey), `distinct amounts collided: ${baseKey}`);
+    groupKeys.add(baseKey);
+  }
+  for (const invalid of ["", "0", "0.0", "-1", "1e2", "1.0000000000000000001"]) {
+    assert.equal(wallet.canonicalSendAmountWei(invalid), null, `invalid amount accepted: ${invalid}`);
+  }
+  console.log("PASS wallet canonical send-intent identity properties");
+}
+
+async function testMarketplacePlaybackCapabilityProperty() {
+  const ml = await import(
+    pathToFileURL(`${REPO_ROOT}/capsules/marketplace/browser/src/market-listing.js`).href
+  );
+  const mc = await import(
+    pathToFileURL(`${REPO_ROOT}/capsules/marketplace/browser/src/market-card.js`).href
+  );
+  const compatibilities = ["elastos", "elastos_legacy", "incompatible_lit", "incompatible", "unknown"];
+  const readabilities = ["verified", "unverified", "foreign", "unknown"];
+  const opTypes = [0, 1, 2];
+  const deliveryModes = ["local_provider", "pool_served", undefined];
+  let checked = 0;
+  for (const compatibility of compatibilities) {
+    const row = {
+      ledger: `0x${"e".repeat(40)}`,
+      tokenId: "0x3e",
+      playbackCompatibility: compatibility,
+    };
+    const cardHtml = mc.catalogCardControl(row, { action: "buy" });
+    const secondary = mc.catalogSecondaryActions({ action: "buy", compatibility });
+    if (compatibility === "incompatible_lit" || compatibility === "incompatible") {
+      assert.doesNotMatch(cardHtml, /data-action="buy-listing"|>Buy</, `${compatibility} card offered Buy: ${cardHtml}`);
+      assert.ok(
+        secondary.every((entry) => entry.action !== "buy-listing" && entry.label !== "Buy"),
+        `${compatibility} menu offered Buy: ${JSON.stringify(secondary)}`,
+      );
+    } else {
+      assert.match(cardHtml, /data-action="buy-listing"|>Buy</, `${compatibility} card missing Buy: ${cardHtml}`);
+      assert.ok(
+        secondary.some((entry) => entry.action === "buy-listing" && entry.label === "Buy"),
+        `${compatibility} menu missing Buy: ${JSON.stringify(secondary)}`,
+      );
+    }
+    for (const readability of readabilities) {
+      for (const opType of opTypes) {
+        for (const deliveryMode of deliveryModes) {
+          const summary = ml.offerRightsSummary({ compatibility, readability, opType, deliveryMode });
+          const note = ml.offerSheetReadabilityCopy(readability, compatibility);
+          const blocked = ml.isMarketplaceOfferBuyBlocked({ compatibility });
+          checked += 1;
+          if (compatibility === "incompatible_lit" || compatibility === "incompatible") {
+            assert.equal(blocked, true, `${compatibility} must block fresh Buy`);
+            assert.doesNotMatch(summary, /Authorized/i, `${compatibility} promised authorized playback`);
+            assert.match(note, /not playable in ElastOS/i, `${compatibility} missing warning: ${note}`);
+          } else {
+            assert.equal(blocked, false, `${compatibility} must not block Buy`);
+          }
+          if (compatibility === "elastos_legacy" || readability !== "verified") {
+            assert.doesNotMatch(
+              summary,
+              /Authorized(?: local| playback)/i,
+              `false authorized promise for ${JSON.stringify({ compatibility, readability, opType, deliveryMode })}: ${summary}`,
+            );
+          }
+          if (readability === "verified" && (compatibility === "elastos" || compatibility === "unknown")) {
+            if (deliveryMode === "local_provider") assert.match(summary, /^Authorized local playback in ElastOS\./);
+            if (deliveryMode === "pool_served") assert.match(summary, /^Authorized playback via hosting pool in ElastOS\./);
+            if (deliveryMode === undefined) assert.match(summary, /^Authorized playback in ElastOS\./);
+          }
+          if (readability === "unknown" && (compatibility === "elastos" || compatibility === "unknown")) {
+            assert.equal(note, "", "R46 unknown readability stays silent in header");
+          }
+        }
+      }
+    }
+  }
+  console.log(`PASS marketplace playback capability matrix (${checked} combinations)`);
+}
+
 testExhaustiveInboxTripleSurfaceParity();
 await testInboxControlCentreProperty();
 await testMarketplaceShelfProperty();
 await testMarketplaceCheckoutControllerProperty();
 await testViewerApprovalMessages();
+await testWalletCanonicalSendIntentProperty();
+await testMarketplacePlaybackCapabilityProperty();

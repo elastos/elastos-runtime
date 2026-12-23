@@ -1,5 +1,10 @@
 use super::*;
 
+#[path = "custody_buy/stage_helpers.rs"]
+mod stage_helpers;
+use stage_helpers::{classify_purchase_completion_error, should_retire_purchase_stage_outcome};
+pub(in crate::api::gateway) use stage_helpers::{pending_stages, runtime_custody_buy_stage_answer};
+
 /// Carry how far a purchase has got out to the caller, keeping the stable
 /// sentence outermost for the consumers that still read it.
 ///
@@ -736,50 +741,6 @@ pub(in crate::api::gateway) enum RuntimeCustodyPurchaseStageOutcome {
     CannotLand,
 }
 
-fn classify_purchase_completion_error(
-    error: &(StatusCode, String),
-) -> Option<RuntimeCustodyPurchaseStageOutcome> {
-    let (status, message) = error;
-    if *status == StatusCode::BAD_REQUEST
-        && message == super::gateway_transaction_effects::TRANSACTION_APPROVAL_REJECTED
-    {
-        return Some(RuntimeCustodyPurchaseStageOutcome::Declined);
-    }
-    if *status == StatusCode::BAD_REQUEST
-        && message == super::gateway_transaction_effects::TRANSACTION_APPROVAL_EXPIRED
-    {
-        return Some(RuntimeCustodyPurchaseStageOutcome::Expired);
-    }
-    if message == super::gateway_transaction_effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED
-        || message == super::gateway_transaction_effects::TRANSACTION_PURCHASE_OUTCOME_UNKNOWN
-    {
-        return Some(RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult);
-    }
-    if *status == StatusCode::CONFLICT
-        && message == super::gateway_transaction_effects::TRANSACTION_EFFECT_CANNOT_LAND
-    {
-        return Some(RuntimeCustodyPurchaseStageOutcome::CannotLand);
-    }
-    if chain_has_not_seen_transaction(error)
-        || (*status == StatusCode::SERVICE_UNAVAILABLE
-            && message.starts_with("Chain reconciliation was unavailable:"))
-    {
-        return Some(RuntimeCustodyPurchaseStageOutcome::AwaitingChainSettlement(
-            None,
-        ));
-    }
-    None
-}
-
-fn should_retire_purchase_stage_outcome(outcome: &RuntimeCustodyPurchaseStageOutcome) -> bool {
-    matches!(
-        outcome,
-        RuntimeCustodyPurchaseStageOutcome::Declined
-            | RuntimeCustodyPurchaseStageOutcome::Expired
-            | RuntimeCustodyPurchaseStageOutcome::CannotLand
-    )
-}
-
 pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -921,86 +882,6 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
     Ok(RuntimeCustodyPurchaseStageOutcome::Confirmed(Box::new(
         completion,
     )))
-}
-
-/// Turn what a stage did into the answer its caller returns.
-///
-/// Only `Confirmed` continues the purchase, and its caller has already taken
-/// that arm; everything else is a wait or a refusal that names the stage it
-/// belongs to, so a buyer is told which approval is outstanding rather than
-/// that something is pending.
-pub(in crate::api::gateway) fn runtime_custody_buy_stage_answer(
-    outcome: RuntimeCustodyPurchaseStageOutcome,
-    stage: crate::protected_content_runtime::RuntimeCustodyBuyStage,
-    buyer_account: &RuntimeCustodyCreatorAccount,
-    line: u32,
-) -> anyhow::Error {
-    match outcome {
-        RuntimeCustodyPurchaseStageOutcome::Confirmed(_) => purchase_unavailable_missing!()(),
-        RuntimeCustodyPurchaseStageOutcome::AwaitingApproval => runtime_custody_buy_progress(
-            crate::protected_content_runtime::RuntimeCustodyBuyProgress::awaiting_approval(
-                stage,
-                buyer_account.external_signer,
-                buyer_account.connector_id.as_deref(),
-            ),
-            line,
-        ),
-        RuntimeCustodyPurchaseStageOutcome::AwaitingChainSettlement(fee_replacement) => {
-            runtime_custody_buy_progress(
-                crate::protected_content_runtime::RuntimeCustodyBuyProgress::waiting(
-                    crate::protected_content_runtime::RuntimeCustodyBuyStage::ChainSettlement,
-                )
-                .with_fee_replacement(fee_replacement),
-                line,
-            )
-        }
-        RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult => {
-            runtime_custody_buy_progress(
-                crate::protected_content_runtime::RuntimeCustodyBuyProgress::waiting(
-                    crate::protected_content_runtime::RuntimeCustodyBuyStage::ExternalWalletResult,
-                ),
-                line,
-            )
-        }
-        RuntimeCustodyPurchaseStageOutcome::CannotLand => {
-            runtime_market_buy_refused(RuntimeMarketBuyRefusal::TransactionCannotLand, line)
-        }
-        // A refusal is not a wait. It keeps the unavailable message rather than
-        // the pending one, so a caller polling for settlement stops.
-        RuntimeCustodyPurchaseStageOutcome::Declined => anyhow::Error::new(
-            crate::protected_content_runtime::RuntimeCustodyBuyProgress::declined(),
-        )
-        .context(crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE),
-        RuntimeCustodyPurchaseStageOutcome::Expired => anyhow::Error::new(
-            crate::protected_content_runtime::RuntimeCustodyBuyProgress::expired(),
-        )
-        .context(crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE),
-    }
-}
-
-/// The confirmed approval and buy stages currently recorded on a `Pending`
-/// purchase. `runtime_custody_buy_via_gateway` returns the terminal response
-/// as soon as it observes `Complete` (before ever reaching a stage-progress
-/// read), so every caller of this function has already ruled that out --
-/// panicking on it rather than defaulting to "nothing confirmed yet" matters,
-/// because `None` here is exactly the value that would re-enable re-driving
-/// an already-confirmed (or already-complete) stage.
-pub(in crate::api::gateway) fn pending_stages(
-    progress: &crate::protected_content_runtime::RuntimeCustodyPurchaseProgress,
-) -> (
-    Option<crate::protected_content_runtime::RuntimeCustodyConfirmedPurchaseStage>,
-    Option<crate::protected_content_runtime::RuntimeCustodyConfirmedPurchaseStage>,
-) {
-    match progress {
-        crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
-            confirmed_approval,
-            confirmed_buy,
-        } => (confirmed_approval.clone(), confirmed_buy.clone()),
-        crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
-        | crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Granted { .. } => {
-            unreachable!("terminal purchases return early before reaching stage-progress reads")
-        }
-    }
 }
 
 /// Rebuild the local copy of an item this principal owns.

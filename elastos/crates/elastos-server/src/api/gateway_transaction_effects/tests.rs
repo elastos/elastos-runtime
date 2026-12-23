@@ -3444,4 +3444,95 @@ mod approved_request_resume_tests {
         .unwrap_err();
         assert_eq!(err_actor.0, StatusCode::FORBIDDEN);
     }
+
+    #[tokio::test]
+    async fn native_send_intent_canonicalizes_decimal_amounts_and_rejects_changes() {
+        use super::super::gateway_wallet_send::native_amount_to_hex_quantity;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(dir.path(), None);
+        let principal_id = "person:local:amount-canon";
+        let from_addr = "0x1111111111111111111111111111111111111111";
+        let account_id = format!("wallet:eip155:8453:{from_addr}");
+        let to = "0x2222222222222222222222222222222222222222";
+        let value_1 = native_amount_to_hex_quantity("1", 18).unwrap();
+        let value_1_0 = native_amount_to_hex_quantity("1.0", 18).unwrap();
+        let value_01_00 = native_amount_to_hex_quantity("01.00", 18).unwrap();
+        assert_eq!(value_1, value_1_0);
+        assert_eq!(value_1, value_01_00);
+        let value_diff = native_amount_to_hex_quantity("1.01", 18).unwrap();
+
+        let effect_id = native_send_intent_effect_id(principal_id, "intent-canon-123456").unwrap();
+        let now = now_ts();
+        let effect: RuntimeTransactionEffect = serde_json::from_value(json!({
+            "schema": TRANSACTION_EFFECT_SCHEMA,
+            "effect_id": effect_id,
+            "source": NATIVE_TRANSACTION_SOURCE,
+            "authority": {
+                "principal_id": principal_id,
+                "session_id": "session:canon",
+                "grant_id": "grant:canon",
+                "actor": WALLET_CAPSULE_ID,
+                "launch_id": "launch:canon",
+            },
+            "request_sha256": "b".repeat(64),
+            "request_binding": {
+                "method": "eth_sendTransaction",
+                "metadata": {}
+            },
+            "approval_request_id": "req:send-canon-1",
+            "wallet_request_sha256": format!("request:sha256:{}", "c".repeat(64)),
+            "approval_expires_at": now.saturating_add(600),
+            "approval_reason": "Wallet send",
+            "account_id": account_id,
+            "address": from_addr,
+            "chain_namespace": "eip155:8453",
+            "network": "base-mainnet",
+            "intent": { "to": to, "value": value_1, "data": "0x" },
+            "state": "approval_pending",
+            "approval_snapshot": { "request_id": "req:send-canon-1", "status": "pending" },
+            "requested_audit_completed": true,
+            "projection_completed": false,
+            "completion_audit_completed": false,
+            "created_at": now,
+            "updated_at": now,
+        }))
+        .unwrap();
+        save_transaction_effect_store(
+            &state,
+            &RuntimeTransactionEffectStore {
+                schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
+                principal_id: principal_id.to_string(),
+                effects: vec![effect],
+            },
+        )
+        .unwrap();
+
+        for equivalent in [&value_1, &value_1_0, &value_01_00] {
+            let retry = find_matching_native_send_intent(
+                &state,
+                principal_id,
+                &effect_id,
+                &account_id,
+                "eip155:8453",
+                "base-mainnet",
+                to,
+                equivalent,
+            )
+            .unwrap();
+            assert_eq!(retry.as_deref(), Some(effect_id.as_str()));
+        }
+
+        let mismatch = find_matching_native_send_intent(
+            &state,
+            principal_id,
+            &effect_id,
+            &account_id,
+            "eip155:8453",
+            "base-mainnet",
+            to,
+            &value_diff,
+        )
+        .unwrap_err();
+        assert_eq!(mismatch.0, StatusCode::CONFLICT);
+    }
 }

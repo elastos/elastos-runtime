@@ -9,6 +9,7 @@ import {
   CUSTODY_UNRESOLVED_LABEL,
   NO_REACHABLE_HOLDER_COPY,
   NO_WALLET_ACCOUNT_LABEL,
+  isMarketplaceOfferBuyBlocked,
 } from "./market-listing.js";
 
 // The format badge: what this item IS, in the shortest true word.
@@ -90,6 +91,10 @@ export function catalogCardControl(listing, ctx = {}) {
     const busy = ctx.downloading ? ' disabled aria-busy="true" aria-disabled="true"' : "";
     return `<button class="btn btn-primary ${size}" type="button" data-action="open-catalog-item" ${item}${busy}>${ctx.downloading ? "Opening…" : "Open"}</button>`;
   }
+  if (isMarketplaceOfferBuyBlocked({ compatibility: listing?.playbackCompatibility })) {
+    const busy = ctx.busy ? ' aria-busy="true" aria-disabled="true"' : "";
+    return `<button class="btn btn-ghost ${size}" type="button" data-action="view-offers" ${item}${busy}>Details</button>`;
+  }
   const busy = ctx.busy ? ' aria-busy="true" aria-disabled="true"' : "";
   return `<button class="btn btn-primary ${size}" type="button" data-action="buy-listing" ${item}${busy}>Buy</button>`;
 }
@@ -110,12 +115,15 @@ const OUT_OF_REACH_OVERRIDES = ["custody_elsewhere", "unavailable", "foreign", "
  * disabled until listing from a card exists. An item they do not own offers
  * Buy only.
  */
-export function catalogSecondaryActions({ action, override = "", hasLocalCopy = false, downloading = false, buying = false }) {
+export function catalogSecondaryActions({ action, override = "", compatibility = "unknown", hasLocalCopy = false, downloading = false, buying = false }) {
   if (OUT_OF_REACH_OVERRIDES.includes(override)) {
     return [];
   }
   const owned = override === "already_owned" || (action === "open" && override !== "no_access");
   if (!owned) {
+    if (isMarketplaceOfferBuyBlocked({ compatibility })) {
+      return [{ action: "view-offers", label: "Details", icon: "i-viewer", busy: buying }];
+    }
     return [{ action: "buy-listing", label: "Buy", icon: "i-shop", busy: buying }];
   }
   return [

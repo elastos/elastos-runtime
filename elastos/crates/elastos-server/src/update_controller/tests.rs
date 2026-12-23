@@ -7991,3 +7991,174 @@ fn controller_receipt_migration_rolls_back_byte_for_byte_after_commit_swap_failu
     assert!(!new_binary.exists());
     assert!(!InstallTransaction::has_pending_recovery(&new_binary));
 }
+
+#[test]
+fn versioned_v5_journal_strict_validation_interruption_and_post_migration_undo() {
+    use crate::install_transaction::{
+        pending_restart_recovery, refuse_pending_home_start, ReleaseFile, RestartPlan,
+    };
+
+    let (fixture, legacy, new_binary, cand) = legacy_upgrade_fixture();
+    let receipt_path = fixture.directory.join(RECEIPT);
+    let original_receipt = fs::read(&receipt_path).unwrap();
+    let original_sources = fs::read(fixture.data.join("sources.json")).unwrap();
+    let journal_path = new_binary
+        .parent()
+        .unwrap()
+        .join(".elastos.update-journal.json");
+    let migration = prepare_legacy_receipt_migration(&fixture.data, &legacy, &new_binary)
+        .unwrap()
+        .unwrap();
+    let release_files = [
+        (ReleaseFile::RuntimeBinary, fs::read(&cand[0]).unwrap()),
+        (ReleaseFile::Sources, fs::read(&cand[1]).unwrap()),
+        (ReleaseFile::ReleaseHead, fs::read(&cand[2]).unwrap()),
+        (ReleaseFile::ReleaseManifest, fs::read(&cand[3]).unwrap()),
+    ];
+    let refs: Vec<(ReleaseFile, &[u8])> = release_files
+        .iter()
+        .map(|(id, bytes)| (*id, bytes.as_slice()))
+        .collect();
+
+    // 1. Interruption on v5 journal refuses Home startup and recovers byte-for-byte.
+    let tx = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    tx.prepare_with_controller_receipt(&refs, Some(&migration))
+        .unwrap();
+    let v5_bytes = fs::read(&journal_path).unwrap();
+    let v5_json: serde_json::Value = serde_json::from_slice(&v5_bytes).unwrap();
+    assert_eq!(v5_json["schema"], "elastos.install-transaction/v5");
+    assert!(v5_json["controller_receipt"].is_object());
+    assert!(!pending_restart_recovery(&fixture.data, &new_binary).unwrap());
+    assert!(refuse_pending_home_start(&fixture.data, &new_binary).is_err());
+
+    // Strict schema checks reject mismatched/unknown fields across v3 and v5.
+    let bad_variants = [
+        // v3 must reject controller_receipt
+        {
+            let mut v = v5_json.clone();
+            v["schema"] = serde_json::json!("elastos.install-transaction/v3");
+            v
+        },
+        // v5 must require controller_receipt
+        {
+            let mut v = v5_json.clone();
+            v.as_object_mut().unwrap().remove("controller_receipt");
+            v
+        },
+        // v5 must reject unknown top-level fields
+        {
+            let mut v = v5_json.clone();
+            v["unexpected_top"] = serde_json::json!(true);
+            v
+        },
+        // v5 must reject unknown fields inside controller_receipt
+        {
+            let mut v = v5_json.clone();
+            v["controller_receipt"]["unexpected_rc"] = serde_json::json!(1);
+            v
+        },
+        // v5 must reject restart state
+        {
+            let mut v = v5_json.clone();
+            v["restart"] = serde_json::json!({
+                "plan": {
+                    "request_id": "req-1",
+                    "controller_sha256": "0".repeat(64),
+                    "launch_plan_sha256": "0".repeat(64),
+                    "support_sha256": "0".repeat(64),
+                    "previous_version": "2.0.2",
+                    "candidate_version": "2.1.0",
+                    "previous_binary_sha256": "0".repeat(64)
+                },
+                "phase": "candidate_pending",
+                "generation": "",
+                "pid": null,
+                "process_start": null
+            });
+            v
+        },
+    ];
+    for bad in bad_variants {
+        let bad_bytes = serde_json::to_vec(&bad).unwrap();
+        fs::write(&journal_path, &bad_bytes).unwrap();
+        let err = refuse_pending_home_start(&fixture.data, &new_binary).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown")
+                || err.to_string().contains("controller_receipt")
+                || err.to_string().contains("restart")
+                || err.to_string().contains("incompatible"),
+            "unexpected strict validation error for {bad}: {err}"
+        );
+    }
+
+    // Restore original v5 journal bytes, recover cleanly, then commit the retry.
+    fs::write(&journal_path, &v5_bytes).unwrap();
+    tx.recover().unwrap();
+    drop(tx);
+    assert_eq!(fs::read(&receipt_path).unwrap(), original_receipt);
+    assert_eq!(
+        fs::read(fixture.data.join("sources.json")).unwrap(),
+        original_sources
+    );
+    assert!(!journal_path.exists());
+
+    let retry = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    retry
+        .prepare_with_controller_receipt(&refs, Some(&migration))
+        .unwrap();
+    retry.commit_checked(|| Ok(())).unwrap();
+    drop(retry);
+    assert!(!journal_path.exists());
+    assert_eq!(fs::read(&receipt_path).unwrap(), migration.migrated_bytes);
+
+    // 2. Post-migration self-update uses RC4-compatible v3 -> v4 journals with NO controller_receipt and supports Undo.
+    let components_path = fixture.data.join("components.json");
+    if !components_path.exists() {
+        fs::write(&components_path, br#"{"schema":"elastos.components/v1"}"#).unwrap();
+    }
+    let prev_binary_bytes = fs::read(&new_binary).unwrap();
+    let prev_sha = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&prev_binary_bytes))
+    };
+    let next_refs = [
+        (ReleaseFile::RuntimeBinary, prev_binary_bytes.as_slice()),
+        (
+            ReleaseFile::Components,
+            b"{\"schema\":\"elastos.components/v1\"}" as &[u8],
+        ),
+        (ReleaseFile::Sources, release_files[1].1.as_slice()),
+        (ReleaseFile::ReleaseHead, release_files[2].1.as_slice()),
+        (ReleaseFile::ReleaseManifest, release_files[3].1.as_slice()),
+    ];
+    let undo_tx = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    undo_tx.prepare(&next_refs).unwrap();
+    let v3_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    assert_eq!(v3_json["schema"], "elastos.install-transaction/v3");
+    assert!(v3_json.get("controller_receipt").is_none());
+
+    undo_tx
+        .prepare_restart(RestartPlan {
+            request_id: "1".repeat(32),
+            controller_sha256: "a".repeat(64),
+            launch_plan_sha256: "b".repeat(64),
+            support_sha256: "c".repeat(64),
+            support_paths: std::collections::BTreeSet::new(),
+            previous_version: "2.1.0-rc.4".to_string(),
+            candidate_version: "2.1.0-rc.5".to_string(),
+            previous_binary_sha256: prev_sha,
+        })
+        .unwrap();
+    let v4_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    assert_eq!(v4_json["schema"], "elastos.install-transaction/v4");
+    assert!(v4_json.get("controller_receipt").is_none());
+    assert!(pending_restart_recovery(&fixture.data, &new_binary).unwrap());
+
+    undo_tx.abort_pre_activation_restart().unwrap();
+    drop(undo_tx);
+    assert!(!journal_path.exists());
+    assert_eq!(fs::read(&new_binary).unwrap(), prev_binary_bytes);
+    assert_eq!(fs::read(&receipt_path).unwrap(), migration.migrated_bytes);
+}

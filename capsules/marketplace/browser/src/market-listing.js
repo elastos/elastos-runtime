@@ -815,27 +815,71 @@ function failedAnswer() {
 }
 
 /**
+ * Advisory readability/compatibility line for the Marketplace offer sheet.
+ * `verified` and `unknown` (R46) with unknown/compatible protection stay silent.
+ */
+export function offerSheetReadabilityCopy(readability, compatibility = "unknown") {
+  if (compatibility === "incompatible_lit") {
+    return "Protected with Lit — not playable in ElastOS";
+  }
+  if (compatibility === "incompatible") {
+    return "Unsupported protection — not playable in ElastOS";
+  }
+  if (compatibility === "elastos_legacy") {
+    return "Older ElastOS format — playback may not be supported";
+  }
+  if (readability === "unverified") {
+    return "Not yet verified to open here";
+  }
+  if (readability === "foreign") {
+    return "Opens on ela.city";
+  }
+  return "";
+}
+
+/**
+ * Returns true when a fresh in-app purchase must be blocked because the
+ * item's protection format cannot play in ElastOS.
+ */
+export function isMarketplaceOfferBuyBlocked({ compatibility } = {}) {
+  return compatibility === "incompatible_lit" || compatibility === "incompatible";
+}
+
+/**
  * Honest delivery and license copy for the Marketplace offer sheet.
+ * Unknown, unverified, legacy, and incompatible items never promise
+ * authorized ElastOS playback.
  */
 export function offerRightsSummary({ compatibility, readability, opType, deliveryMode } = {}) {
   if (compatibility === "incompatible_lit") {
-    return "Protected with Lit — not playable in ElastOS. Opens on ela.city after purchase.";
+    return "Protected with Lit — not playable in ElastOS. Purchase and open on ela.city.";
+  }
+  if (compatibility === "incompatible") {
+    return "Unsupported protection format — not playable in ElastOS.";
+  }
+  if (compatibility === "elastos_legacy") {
+    return "Older ElastOS protection format — playback in ElastOS is not guaranteed.";
   }
   if (readability === "foreign") {
     return "Opens on ela.city after purchase.";
+  }
+  if (readability === "unverified") {
+    return "Protection metadata could not be verified — ElastOS playback is not guaranteed.";
+  }
+  const licenseSuffix = opType === 2
+    ? " Includes on-chain resale rights (in-app relisting is not available in this app yet)."
+    : opType === 1
+    ? " Personal license (non-resellable)."
+    : " Any on-chain resale rights are preserved (in-app relisting is not available in this app yet).";
+  if (readability !== "verified") {
+    return `Playback compatibility could not be verified from metadata yet.${licenseSuffix}`;
   }
   const playbackDeliveryCopy = deliveryMode === "local_provider"
     ? "Authorized local playback in ElastOS."
     : deliveryMode === "pool_served"
     ? "Authorized playback via hosting pool in ElastOS."
     : "Authorized playback in ElastOS.";
-  if (opType === 2) {
-    return `${playbackDeliveryCopy} Includes on-chain resale rights (in-app relisting is not available in this app yet).`;
-  }
-  if (opType === 1) {
-    return `${playbackDeliveryCopy} Personal license (non-resellable).`;
-  }
-  return `${playbackDeliveryCopy} Any on-chain resale rights are preserved (in-app relisting is not available in this app yet).`;
+  return `${playbackDeliveryCopy}${licenseSuffix}`;
 }
 
 function fail(reason) {

@@ -1,3 +1,28 @@
+export function canonicalSendAmountWei(amount) {
+  const value = String(amount ?? "").trim();
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(value) || /^0*(?:\.0*)?$/.test(value)) {
+    return null;
+  }
+  const [whole = "", fraction = ""] = value.split(".");
+  if (fraction.length > 18) {
+    return null;
+  }
+  const significantWhole = whole.replace(/^0+/, "");
+  if (significantWhole.length > 21) {
+    return null;
+  }
+  const wei = BigInt(significantWhole || "0") * 10n ** 18n + BigInt(fraction.padEnd(18, "0"));
+  if (wei <= 0n || wei > (1n << 128n) - 1n) {
+    return null;
+  }
+  return wei.toString();
+}
+
+export function canonicalSendIntentKey(account, amount, to) {
+  const canonicalAmount = canonicalSendAmountWei(amount) ?? String(amount ?? "").trim();
+  return `elastos:wallet:send-intent:${account.account_id}:${account.chain_namespace}:${String(to || "").toLowerCase()}:${canonicalAmount}`;
+}
+
 export function createWalletSendFlow({
   METHOD_LABELS,
   accountDisplayBalance,
@@ -157,8 +182,7 @@ export function createWalletSendFlow({
         showStatus("Amount is too large.", "error", { safe: true });
         return;
       }
-      const wei = BigInt(significantWhole || "0") * 10n ** 18n + BigInt(fraction.padEnd(18, "0"));
-      if (wei > (1n << 128n) - 1n) {
+      if (!canonicalSendAmountWei(amount)) {
         showStatus("Amount is too large.", "error", { safe: true });
         return;
       }
@@ -256,7 +280,7 @@ export function createWalletSendFlow({
   const pendingSendIntents = new Map();
 
   function sendIntentKey(account, amount, to) {
-    return `elastos:wallet:send-intent:${account.account_id}:${account.chain_namespace}:${String(to || "").toLowerCase()}:${String(amount || "").trim()}`;
+    return canonicalSendIntentKey(account, amount, to);
   }
 
   function getOrCreateSendIntentId(account, amount, to) {

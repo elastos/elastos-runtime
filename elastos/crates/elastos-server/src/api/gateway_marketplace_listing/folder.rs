@@ -96,8 +96,16 @@ pub(super) async fn fetch_market_folder_file(
         },
     });
     let fallback = |miss| async move {
+        if !crate::public_ipfs_store::PublicIpfsStore::read_authorized(&state.data_dir) {
+            tracing::debug!(
+                path,
+                "market listing: skipping public IPFS fallback without explicit consent"
+            );
+            return Err(miss);
+        }
         tracing::debug!(path, "market listing: trying public IPFS");
         crate::public_ipfs_store::PublicIpfsStore::cat(
+            &state.data_dir,
             registry,
             folder,
             path,

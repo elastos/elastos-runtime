@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { catalogCardControl, formatBadge } from "./market-card.js";
+import { catalogCardControl, catalogSecondaryActions, formatBadge } from "./market-card.js";
 import { CUSTODY_ELSEWHERE_COPY, NO_REACHABLE_HOLDER_COPY } from "./market-listing.js";
 
 const LEDGER = `0x${"e".repeat(40)}`;
@@ -83,4 +83,25 @@ test("the format badge names a wildcard MIME's kind, and keeps concrete badges",
     ["video/mp4", "video/quicktime", "audio/mpeg", "image/jpeg", "application/epub+zip", ""].map(badge),
     ["MP4", "MOV", "MP3", "JPG", "EPUB", "FILE"],
   );
+});
+
+test("incompatible catalog items render Details (view-offers) instead of Buy", () => {
+  for (const playbackCompatibility of ["incompatible_lit", "incompatible"]) {
+    const control = only(render({ ...item(), playbackCompatibility }));
+    assert.deepEqual([control.text, control.action, control.disabled], ["Details", "view-offers", false]);
+    const actions = catalogSecondaryActions({ action: "buy", compatibility: playbackCompatibility });
+    assert.deepEqual(
+      actions.map((entry) => [entry.action, entry.label]),
+      [["view-offers", "Details"]],
+    );
+  }
+  for (const playbackCompatibility of ["elastos", "unknown", undefined]) {
+    const control = only(render({ ...item(), playbackCompatibility }));
+    assert.deepEqual([control.text, control.action, control.disabled], ["Buy", "buy-listing", false]);
+    const actions = catalogSecondaryActions({ action: "buy", compatibility: playbackCompatibility });
+    assert.deepEqual(
+      actions.map((entry) => [entry.action, entry.label]),
+      [["buy-listing", "Buy"]],
+    );
+  }
 });

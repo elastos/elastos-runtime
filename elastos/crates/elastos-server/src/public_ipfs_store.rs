@@ -677,9 +677,18 @@ impl PublicIpfsStore {
         status
     }
 
-    /// Read from an already running public store. A miss or a stopped store
-    /// leaves the caller's private-plane result intact.
+    /// True only when the Home admin explicitly consented to public IPFS
+    /// metadata sharing and no withdrawal is pending.
+    pub(crate) fn read_authorized(data_dir: &Path) -> bool {
+        matches!(consent::read_withdrawal_marker(data_dir), Ok(None))
+            && consent::consent_enabled(data_dir).unwrap_or(false)
+    }
+
+    /// Read from an already running public store when public IPFS consent is
+    /// explicitly enabled. A missing consent, pending withdrawal, miss, or
+    /// stopped store leaves the caller's private-plane result intact.
     pub(crate) async fn cat(
+        data_dir: &Path,
         registry: &ProviderRegistry,
         cid: &str,
         path: &str,
@@ -687,6 +696,13 @@ impl PublicIpfsStore {
         deadline: tokio::time::Instant,
     ) -> Option<Vec<u8>> {
         use base64::Engine as _;
+        if !Self::read_authorized(data_dir) {
+            tracing::debug!(
+                path,
+                "public IPFS read skipped: public sharing consent is not enabled"
+            );
+            return None;
+        }
         let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
         let read = registry.send_public_ipfs(PublicIpfsOp::Cat {
             cid: cid.into(),

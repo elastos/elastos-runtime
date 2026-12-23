@@ -427,30 +427,17 @@ pub fn install_with_data_dir(
     };
 
     if let Some(current) = &existing_source {
-        let recorded_binary = Path::new(&current.install_path);
-        let candidate_binaries = [
-            runtime_bin.as_path(),
-            command_link.as_path(),
-            recorded_binary,
-        ];
-        if let Some(existing_bin) = candidate_binaries
-            .into_iter()
-            .find(|p| !p.as_os_str().is_empty() && fs::symlink_metadata(p).is_ok())
-        {
-            let same_release = current.head_cid == head_cid
-                && current.publisher_dids == [publisher]
-                && current.installed_version == verified.version;
-            let setup_finished = data_dir.join("components.json").is_file();
-            let pending_recovery =
-                crate::install_transaction::InstallTransaction::has_pending_recovery(existing_bin);
-            if same_release && !setup_finished && !pending_recovery {
-                migrate_principal_roots(data_dir)?;
-                return Ok(InstallOutcome::SetupNeeded(existing_bin.to_path_buf()));
-            }
-            if setup_finished && !pending_recovery {
-                migrate_principal_roots(data_dir)?;
-                return Ok(InstallOutcome::AdoptedExisting(existing_bin.to_path_buf()));
-            }
+        if let Some(outcome) = resolve_and_verify_existing_binary(
+            data_dir,
+            current,
+            &runtime_bin,
+            &command_link,
+            publisher,
+            head_cid,
+            &verified,
+        )? {
+            migrate_principal_roots(data_dir)?;
+            return Ok(outcome);
         }
     } else if fs::symlink_metadata(&runtime_bin).is_ok()
         || fs::symlink_metadata(&command_link).is_ok()
@@ -526,6 +513,79 @@ pub fn install_with_data_dir(
     link_runtime_command(&runtime_bin, &command_link)?;
     migrate_principal_roots(data_dir)?;
     Ok(InstallOutcome::SetupNeeded(runtime_bin))
+}
+
+fn resolve_and_verify_existing_binary(
+    data_dir: &Path,
+    current: &crate::sources::TrustedSource,
+    runtime_bin: &Path,
+    command_link: &Path,
+    publisher: &str,
+    head_cid: &str,
+    verified: &VerifiedReleaseFolder,
+) -> anyhow::Result<Option<InstallOutcome>> {
+    let recorded_binary = Path::new(&current.install_path);
+    let canonical_runtime = fs::canonicalize(runtime_bin).ok();
+    let canonical_recorded = if current.install_path.is_empty() {
+        None
+    } else {
+        fs::canonicalize(recorded_binary).ok()
+    };
+    let candidate_binaries = [runtime_bin, recorded_binary, command_link];
+    let Some(selected) = candidate_binaries
+        .into_iter()
+        .find(|p| !p.as_os_str().is_empty() && fs::symlink_metadata(p).is_ok())
+    else {
+        return Ok(None);
+    };
+    let resolved = fs::canonicalize(selected).with_context(|| {
+        format!(
+            "existing Runtime at {} could not be resolved; repair or remove it before continuing",
+            selected.display()
+        )
+    })?;
+    let resolved_meta = fs::symlink_metadata(&resolved)?;
+    anyhow::ensure!(
+        resolved_meta.is_file() && !resolved_meta.file_type().is_symlink(),
+        "existing Runtime at {} is not a regular file; repair or remove it before continuing",
+        selected.display()
+    );
+    let matches_allowed_target = canonical_runtime.as_ref() == Some(&resolved)
+        || canonical_recorded.as_ref() == Some(&resolved);
+    anyhow::ensure!(
+        matches_allowed_target,
+        "existing Runtime command {} does not point to this installation's Runtime; repair or remove it before continuing",
+        selected.display()
+    );
+    if crate::install_transaction::InstallTransaction::has_pending_recovery(&resolved) {
+        return Ok(None);
+    }
+    let same_release = current.head_cid == head_cid
+        && current.publisher_dids == [publisher]
+        && current.installed_version == verified.version;
+    let setup_finished = data_dir.join("components.json").is_file();
+    if same_release && !setup_finished {
+        let actual_bytes = fs::read(&resolved)
+            .with_context(|| format!("existing Runtime at {} is unreadable", resolved.display()))?;
+        anyhow::ensure!(
+            actual_bytes.len() == verified.runtime.len()
+                && sha256_hex(&actual_bytes) == sha256_hex(&verified.runtime),
+            "existing Runtime at {} does not match the signed release; repair or remove it before resuming setup",
+            resolved.display()
+        );
+        return Ok(Some(InstallOutcome::SetupNeeded(resolved)));
+    }
+    if setup_finished {
+        crate::installed_release::read_without_migration(data_dir, &resolved, current)
+            .with_context(|| {
+                format!(
+                    "existing Runtime at {} failed installed release verification",
+                    resolved.display()
+                )
+            })?;
+        return Ok(Some(InstallOutcome::AdoptedExisting(resolved)));
+    }
+    Ok(None)
 }
 
 fn link_runtime_command(target: &Path, link: &Path) -> anyhow::Result<()> {
@@ -616,6 +676,10 @@ mod tests {
         let runtime_sha = sha256_hex(&runtime);
         fs::write(dir.path().join(&runtime_cid), &runtime).unwrap();
 
+        let components =
+            br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#;
+        let components_cid = raw_cid(components);
+        let components_sha = sha256_hex(components);
         let release_payload = json!({
             "schema": "elastos.release/v1",
             "version": version,
@@ -627,6 +691,11 @@ mod tests {
                         "cid": runtime_cid,
                         "sha256": runtime_sha,
                         "size": runtime.len()
+                    },
+                    "components": {
+                        "cid": components_cid,
+                        "sha256": components_sha,
+                        "size": components.len()
                     }
                 }
             }
@@ -711,7 +780,10 @@ mod tests {
             &fix.sources_sha256,
         )
         .unwrap();
-        assert_eq!(again, InstallOutcome::SetupNeeded(expected_bin));
+        assert_eq!(
+            again,
+            InstallOutcome::SetupNeeded(fs::canonicalize(&expected_bin).unwrap())
+        );
     }
 
     #[test]
@@ -730,7 +802,11 @@ mod tests {
         )
         .unwrap();
         // Simulate completed setup & existing user identity file.
-        fs::write(data.join("components.json"), b"{}").unwrap();
+        fs::write(
+            data.join("components.json"),
+            br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        )
+        .unwrap();
         fs::create_dir_all(data.join("identity")).unwrap();
         fs::write(data.join("identity/marker"), b"keep-me").unwrap();
 
@@ -746,7 +822,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            InstallOutcome::AdoptedExisting(data.join("bin/elastos"))
+            InstallOutcome::AdoptedExisting(fs::canonicalize(data.join("bin/elastos")).unwrap())
         );
         assert_eq!(fs::read(data.join("identity/marker")).unwrap(), b"keep-me");
         let sources = crate::sources::load_trusted_sources(&data).unwrap();
@@ -811,5 +887,76 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("lab"), "{err}");
         assert!(!data.exists());
+    }
+
+    #[test]
+    fn interrupted_setup_verifies_selected_binary_and_rejects_tampered_or_untrusted_link() {
+        let fix = write_fixture("2.1.0-rc.5", "canary");
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let bin = root.path().join("bin");
+        install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap();
+        let expected_bin = data.join("bin/elastos");
+        assert_eq!(fs::read_link(bin.join("elastos")).unwrap(), expected_bin);
+
+        // 1. Valid symlink to genuine verified binary passes and returns canonical target.
+        let ok = install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            InstallOutcome::SetupNeeded(fs::canonicalize(&expected_bin).unwrap())
+        );
+
+        // 2. Modified byte in installed binary fails closed instead of running tampered code.
+        let original = fs::read(&expected_bin).unwrap();
+        let mut tampered = original.clone();
+        tampered[0] ^= 0x01;
+        fs::write(&expected_bin, &tampered).unwrap();
+        let err = install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
+
+        // 3. Missing installed binary with command link pointing to an untrusted file fails closed.
+        fs::remove_file(&expected_bin).unwrap();
+        let evil = root.path().join("evil-elastos");
+        fs::write(&evil, &original).unwrap();
+        fs::remove_file(bin.join("elastos")).unwrap();
+        std::os::unix::fs::symlink(&evil, bin.join("elastos")).unwrap();
+        let err = install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not point to this installation"),
+            "{err}"
+        );
     }
 }

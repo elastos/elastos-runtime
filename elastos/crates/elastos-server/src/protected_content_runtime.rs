@@ -1673,84 +1673,9 @@ pub(crate) struct RuntimeCustodyLibraryPublishFacts {
     pub capsule_uri: Option<String>,
 }
 
-/// A pool node declined the mint's key share. Only a storage refusal carries
-/// the pool identity and a host action.
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeCustodyMintPoolNodeRefused {
-    code: &'static str,
-    pool_did: Option<String>,
-}
-
-impl RuntimeCustodyMintPoolNodeRefused {
-    pub(crate) fn pool_upgrade_required(pool_did: Option<String>) -> Self {
-        Self {
-            code: "pool_upgrade_required",
-            pool_did,
-        }
-    }
-
-    pub(crate) fn as_json(&self) -> Value {
-        if self.code == "provisioning_refused" {
-            return json!({ "code": self.code });
-        }
-        if self.code == "pool_upgrade_required" {
-            return json!({
-                "code": self.code,
-                "pool_did": self.pool_did,
-            });
-        }
-        json!({
-            "code": self.code,
-            "pool_did": self.pool_did,
-            "action": "host_storage",
-        })
-    }
-}
-
-impl std::fmt::Display for RuntimeCustodyMintPoolNodeRefused {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.code == "provisioning_refused" {
-            return formatter
-                .write_str("A hosting pool node declined the key share for this file.");
-        }
-        if self.code == "pool_upgrade_required" {
-            return formatter.write_str(
-                "This hosting pool needs to finish upgrading to 2.1 before publishing new local-first items.",
-            );
-        }
-        let why = if self.code == crate::host_trust::HOST_STORAGE_FULL {
-            "its host storage is full"
-        } else {
-            "its host has no storage maximum set"
-        };
-        write!(
-            formatter,
-            "Runtime custody mint failed: a node in this item's pool refused the key share because {why}"
-        )
-    }
-}
-
-impl std::error::Error for RuntimeCustodyMintPoolNodeRefused {}
-
-/// Project a known share refusal into the public mint error.
-pub(crate) fn runtime_custody_mint_failed(
-    diagnostics: &RuntimeCustodyCallDiagnostics,
-    pool_did: Option<String>,
-) -> anyhow::Error {
-    match diagnostics.mint_share_refusal() {
-        Some(code) => anyhow::Error::new(RuntimeCustodyMintPoolNodeRefused { code, pool_did }),
-        None => anyhow::anyhow!("Runtime custody mint failed"),
-    }
-}
-
-/// The pool a composition mints into, as Creator names it.
-fn runtime_custody_composition_pool_did(composition: &RuntimeCustodyComposition) -> Option<String> {
-    elastos_protected_content_contracts::PoolDidV1::from_issuer(
-        composition.expected_policy_authority,
-    )
-    .to_did_key()
-    .ok()
-}
+#[cfg(test)]
+pub(crate) use publish_engine::runtime_custody_mint_failed;
+pub(crate) use publish_engine::RuntimeCustodyMintPoolNodeRefused;
 
 async fn finish_runtime_custody_remote_mint<
     S: elastos_protected_content_runtime::RemoteSealPartSource,

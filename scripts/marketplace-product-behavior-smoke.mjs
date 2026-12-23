@@ -4,6 +4,11 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { catalogCardControl } from "../capsules/marketplace/browser/src/market-card.js";
 import { effectiveCardAction } from "../capsules/marketplace/browser/src/card-overrides.js";
+import {
+  isMarketplaceOfferBuyBlocked,
+  offerRightsSummary,
+  offerSheetReadabilityCopy,
+} from "../capsules/marketplace/browser/src/market-listing.js";
 
 function assert(condition, message, details = undefined) {
   if (!condition) {
@@ -236,8 +241,8 @@ assert(
     && js.includes("async function buyCatalogItem(ledger, tokenId) {")
     && js.includes("{ item: { ledger, token_id: tokenId } }")
     && js.includes("The seller changed the terms. Review and confirm.")
-    && js.includes("Not yet verified to open here")
-    && js.includes("Opens on ela.city"),
+    && offerSheetReadabilityCopy("unverified") === "Not yet verified to open here"
+    && offerSheetReadabilityCopy("foreign") === "Opens on ela.city",
   "Marketplace must buy a market listing -- from a link or from Explore -- through the offer sheet and buy_offer, never through a mint or an account.",
 );
 assert(
@@ -304,7 +309,18 @@ assert(
     // A click's listing read leaves Open on the card for an item this person
     // holds; only `foreign` says where it opens, so `unknown` says nothing.
     && js.includes('setCardOverride(listing.item, listing.asset.readability === "foreign" ? "foreign" : "already_owned");')
-    && /function offerSheetReadabilityCopy\(readability\) \{\n\s*if \(readability === "unverified"\) \{[\s\S]{0,120}if \(readability === "foreign"\) \{[\s\S]{0,80}\n\s*return "";\n\s*\}/.test(js)
+    && js.includes("offerSheetReadabilityCopy(listing.asset.readability, compatibility)")
+    && js.includes("isMarketplaceOfferBuyBlocked({ compatibility })")
+    && offerSheetReadabilityCopy("unknown") === ""
+    && offerSheetReadabilityCopy("verified") === ""
+    && offerSheetReadabilityCopy("unverified") === "Not yet verified to open here"
+    && offerSheetReadabilityCopy("foreign") === "Opens on ela.city"
+    && !/Authorized/.test(offerRightsSummary({ compatibility: "unknown", readability: "unknown", opType: 1 }))
+    && !/Authorized/.test(offerRightsSummary({ compatibility: "elastos_legacy", readability: "verified", opType: 1 }))
+    && !/Authorized/.test(offerRightsSummary({ compatibility: "unknown", readability: "unverified", opType: 1 }))
+    && isMarketplaceOfferBuyBlocked({ compatibility: "incompatible_lit" }) === true
+    && isMarketplaceOfferBuyBlocked({ compatibility: "incompatible" }) === true
+    && isMarketplaceOfferBuyBlocked({ compatibility: "elastos" }) === false
     && layoutSmoke.includes("An item of unknown readability must say nothing about where it opens and keep every Buy enabled")
     && layoutSmoke.includes("A Buy of an item whose kid is null must name no kid, and a Buy refused as unavailable must stay pressable"),
   "Marketplace must sell an item of unknown readability, name no null kid, and word an unreachable market apart from a failed purchase.",
@@ -369,7 +385,7 @@ assert(
   // A purchase is a sequence of waits. The app reads which one it is in from
   // typed data and keeps asking, instead of posting once and reporting a
   // sentence it filtered away.
-  js.includes("buyOutcomeFromAnswer(error.answer)")
+  js.includes("buyOutcomeFromAnswer(error?.answer)")
     && js.includes("const BUY_POLL_MS = 4000;")
     && js.includes('outcome.kind === "declined"')
     && js.includes('target: "wallet"')
@@ -527,14 +543,14 @@ assert(
 // every surface says to add the pool in Custody instead of offering Buy,
 // Open or Download.
 assert(
-  marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder", "buyer_balances"];')
+  marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "delivery_mode", "access_subject", "no_reachable_holder", "buyer_balances"];')
     && marketListingJs.includes('export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];')
     && marketListingJs.includes("Connect the default hosting pool, then try again.")
     && cardJs.includes('data-action="connect-default-pool"')
     && js.includes('if (action === "connect-default-pool")')
     && js.includes('const elsewhere = listing.custodyRoute === "unresolved";')
     && js.includes("notes.push(CUSTODY_ELSEWHERE_COPY);")
-    && js.includes("readOnly: Boolean(ownership) || elsewhere || checkAccess,")
+    && js.includes("readOnly: Boolean(ownership) || elsewhere || checkAccess || (buyBlockedIncompatible && !inProgress),")
     && cardJs.includes('title="${escapeAttr(CUSTODY_ELSEWHERE_COPY)}">${CUSTODY_UNRESOLVED_LABEL}</span>')
     && cardJs.includes('case "custody_elsewhere":\n      // This Home cannot reach the item\'s pool')
     && cardOverridesJs.includes('case "custody_elsewhere":\n      return "custody_elsewhere";')
