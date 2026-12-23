@@ -971,83 +971,88 @@ impl PoolResolverSource for KnownPoolSource {
         &self,
         key_envelope: &KeyEnvelopeIdentityV1,
     ) -> Vec<SignedPoolDescriptorAnyV1> {
-        let mut file = match load_known_pools(&self.data_dir) {
-            Ok(file) => file,
-            Err(error) => {
-                tracing::debug!(error = %format!("{error:#}"), "known pools unavailable");
-                return Vec::new();
-            }
-        };
         let now = crate::auth::now_ts();
-        // A known epoch can refresh only its matching pool. A new epoch
-        // may also have a different signed pool statement hash, so its
-        // envelope alone cannot identify the stable pool DID. Ask only
-        // previously verified authorities in that case, within the same
-        // aggregate budget. Describe carries only each known pool's DID.
-        let mut targets = Vec::new();
-        for entry in &file.pools {
-            let Some(signed) = entry.descriptor() else {
-                continue;
-            };
-            // Expired v3 descriptors keep continuity metadata/hints so the first open
-            // after a lapse can renew directly from the pool before failing (#692).
-            let Some(verified) = signed
-                .verify(now)
-                .ok()
-                .or_else(|| signed.verify_for_release_continuity(now).ok())
-            else {
-                continue;
-            };
-            if verified.admits_new_release().is_err() {
-                continue;
-            }
-            if verified.epoch_for(key_envelope).is_some() {
-                targets.clear();
-                targets.push(entry.clone());
-                break;
-            }
-            targets.push(entry.clone());
-        }
-        if !targets.is_empty() {
-            let client = PoolSessionClient::new(self.transport.clone());
-            // One existing epoch-node round (5 s connect + 15 s answer)
-            // bounds the entire refresh, including all fallback peers.
-            // An unresponsive first peer can consume this whole budget.
-            let budget = std::time::Duration::from_millis(
-                POOL_CONNECT_TIMEOUT_MS + POOL_RELEASE_REPLY_WAIT_MS,
-            );
-            match tokio::time::timeout(
-                budget,
-                refresh_known_pool_entries(
-                    &self.data_dir,
-                    &client,
-                    targets,
-                    Some(key_envelope),
-                    now,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {
-                    if let Ok(current) = load_known_pools(&self.data_dir) {
-                        file = current;
-                    }
-                }
-                Ok(Err(error)) => {
-                    tracing::debug!(error = %format!("{error:#}"), "the item's known pool was not refreshed")
-                }
-                Err(_) => tracing::debug!("the item's known pool refresh wait passed"),
-            }
-        }
-        // An unreachable or invalid answer leaves the verified cached
-        // descriptor available. Node high-water protection still decides
-        // whether that descriptor can participate in a release.
-        self.refresh_in_background(&file.pools, now);
-        file.pools
+        let client = PoolSessionClient::new(self.transport.clone());
+        let pools = known_pool_candidates(&self.data_dir, &client, key_envelope, now).await;
+        self.refresh_in_background(&pools, now);
+        pools
             .iter()
             .filter_map(KnownPoolEntry::descriptor)
             .collect()
     }
+}
+
+/// The known pools the resolver may use for the item, after refreshing the
+/// item's pool within one epoch-node round when that is needed.
+async fn known_pool_candidates<T: PoolSessionTransport>(
+    data_dir: &Path,
+    client: &PoolSessionClient<T>,
+    key_envelope: &KeyEnvelopeIdentityV1,
+    now: u64,
+) -> Vec<KnownPoolEntry> {
+    let mut file = match load_known_pools(data_dir) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::debug!(error = %format!("{error:#}"), "known pools unavailable");
+            return Vec::new();
+        }
+    };
+    // A known epoch can refresh only its matching pool. A new epoch
+    // may also have a different signed pool statement hash, so its
+    // envelope alone cannot identify the stable pool DID. Ask only
+    // previously verified authorities in that case, within the same
+    // aggregate budget. Describe carries only each known pool's DID.
+    let mut targets = Vec::new();
+    for entry in &file.pools {
+        let Some(signed) = entry.descriptor() else {
+            continue;
+        };
+        // Expired v3 descriptors keep continuity metadata/hints so the first open
+        // after a lapse can renew directly from the pool before failing (#692).
+        let Some(verified) = signed
+            .verify(now)
+            .ok()
+            .or_else(|| signed.verify_for_release_continuity(now).ok())
+        else {
+            continue;
+        };
+        if verified.admits_new_release().is_err() {
+            continue;
+        }
+        if verified.epoch_for(key_envelope).is_some() {
+            targets.clear();
+            targets.push(entry.clone());
+            break;
+        }
+        targets.push(entry.clone());
+    }
+    if !targets.is_empty() {
+        // One existing epoch-node round (5 s connect + 15 s answer)
+        // bounds the entire refresh, including all fallback peers.
+        // An unresponsive first peer can consume this whole budget.
+        let budget =
+            std::time::Duration::from_millis(POOL_CONNECT_TIMEOUT_MS + POOL_RELEASE_REPLY_WAIT_MS);
+        match tokio::time::timeout(
+            budget,
+            refresh_known_pool_entries(data_dir, client, targets, Some(key_envelope), now),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                if let Ok(current) = load_known_pools(data_dir) {
+                    file = current;
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(error = %format!("{error:#}"), "the item's known pool was not refreshed")
+            }
+            Err(_) => tracing::debug!("the item's known pool refresh wait passed"),
+        }
+    }
+    // An unreachable or invalid answer leaves the verified cached
+    // descriptor available. Node high-water protection still decides
+    // whether that descriptor can participate in a release.
+    file.pools
 }
 
 /// The sources in resolve order: own, served, known, resolved.

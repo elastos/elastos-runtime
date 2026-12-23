@@ -807,6 +807,9 @@ mod audit_j4_resolver;
 // AUDIT-REPRO J3 (red tests, no fix).
 mod audit_j3_known_pool;
 
+// An open waits on known pools only when nothing this Home keeps covers it.
+mod known_pool_open;
+
 /// A peer's public descriptor service. It checks the real receiving Runtime
 /// envelope instead of assuming that a custom test transport admitted it.
 struct CurrentDescriptorProvider {
