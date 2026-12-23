@@ -110,6 +110,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     shopsNeedsApproval: false,
     shopsUnavailable: false,
     shopsAwaitingApproval: false,
+    selectedShop: "",
+    importLinkOpen: false,
     // The group a person opened from a "See all" link, or "" for the shelf.
     exploreGroup: "",
     // What anyone has minted, as the index reports it, each with the
@@ -255,6 +257,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     mediaChips: document.querySelector("#media-chips"),
     mediaSort: document.querySelector("#media-sort"),
     importForm: document.querySelector("#import-listing"),
+    importToggle: document.querySelector("#import-listing-toggle"),
     importInput: document.querySelector("#import-listing-uri"),
     importSubmit: document.querySelector("#import-listing-submit"),
     toast: document.querySelector("#toast"),
@@ -340,16 +343,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // The app that makes a listing. Named once: this app launches it, and never
   // pretends to do its work.
   const CREATOR_CAPSULE_ID = "creator";
-  // Currencies written as a mark rather than a name, which is both shorter on
-  // a card and what a person already reads as money. Only the marks in common
-  // use: a token nobody writes as a symbol keeps its name.
-  const CURRENCY_MARKS = {
-    USDC: "$",
-    USDT: "$",
-    USD: "$",
-    ETH: "Ξ",
-    WETH: "Ξ",
-  };
   // A title longer than this is not a title. Bounded because it comes from a
   // document published by whoever minted the item.
   const MAX_LISTING_TITLE_CHARS = 120;
@@ -428,10 +421,26 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   function bindEvents() {
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("pagehide", previewDialog.close);
+    els.importToggle?.addEventListener("click", () => {
+      state.importLinkOpen = !state.importLinkOpen;
+      els.importForm.classList.toggle("is-open", state.importLinkOpen);
+      els.importToggle.setAttribute("aria-expanded", state.importLinkOpen ? "true" : "false");
+      if (state.importLinkOpen) {
+        els.importInput.focus();
+      }
+    });
+    els.importInput.addEventListener("input", () => {
+      els.importInput.removeAttribute("aria-invalid");
+      if (showToast.source === els.importInput) {
+        window.clearTimeout(showToast.timer);
+        els.toast.classList.remove("visible");
+        showToast.source = null;
+      }
+    });
     els.importForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    importListing(els.importInput.value);
-  });
+      event.preventDefault();
+      importListing(els.importInput.value);
+    });
 
   els.searchInput.addEventListener("input", (event) => {
       state.search = event.target.value.trim().toLowerCase();
@@ -1291,11 +1300,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (id === "installed") return "Installed";
     const category = categories.find((entry) => entry.id === id);
     if (category) return category.label;
-    return "Discover";
+    return "Home apps";
   }
 
   function selectDestination(id, options = {}) {
     state.destination = normalizeDestination(id);
+    if (state.destination !== "media") {
+      state.selectedShop = "";
+    }
     if (state.destination === "models" && !state.sharedLoaded) void loadSharedModels();
     document.querySelectorAll("[data-destination]").forEach((node) => {
       const selected = node.dataset.destination === state.destination;
@@ -1404,6 +1416,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     state.mediaTab = next;
     state.exploreGroup = "";
     state.exploreFilter = "all";
+    state.selectedShop = "";
     syncMediaTabSelection();
     syncMediaChrome(true);
     // The surface a person left must not still be in the page while the one
@@ -1426,6 +1439,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   function syncMediaChrome(onMedia) {
     const explore = onMedia && state.mediaTab === "explore";
     els.importForm.classList.toggle("hidden", !explore);
+    els.importToggle?.classList.toggle("hidden", !explore);
+    if (!explore) {
+      state.importLinkOpen = false;
+      els.importForm.classList.remove("is-open");
+      els.importToggle?.setAttribute("aria-expanded", "false");
+    }
     els.mediaToolbar.classList.toggle("hidden", !explore);
     ensureMediaTabData();
   }
@@ -1555,10 +1574,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     els.storeSections.classList.add("hidden");
     els.loadError.classList.remove("hidden");
+    const norm = (text) => String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const errorBody = norm(surface.error) === norm(surface.title)
+      ? "Other Marketplace views are unaffected. Choose Retry to ask this Home for the list again."
+      : surface.error;
     els.loadError.innerHTML = `
       <div class="store-error-card">
         <div class="store-error-title">${escapeHtml(surface.title)}</div>
-        <div class="store-error-body">${escapeHtml(surface.error)}</div>
+        <div class="store-error-body">${escapeHtml(errorBody)}</div>
         <button type="button" class="store-pill" data-action="${surface.retryAction}">Retry</button>
       </div>
     `;
@@ -1787,6 +1810,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     const shops = filteredShops();
+    if (state.selectedShop) {
+      const selected = state.shops.find((entry) => entry.address.toLowerCase() === state.selectedShop.toLowerCase());
+      if (selected) {
+        renderChannelDetail(selected);
+        return;
+      }
+      state.selectedShop = "";
+    }
     if (!shops.length) {
       els.storeSections.innerHTML = emptyState(
         state.search ? "No results" : "No channels listed",
@@ -1806,6 +1837,52 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       </section>
     `;
     bindAppActions(els.storeSections);
+  }
+
+  function channelItemsFor(address) {
+    const target = String(address || "").trim().toLowerCase();
+    if (!target) return [];
+    const seen = new Set();
+    const out = [];
+    for (const entry of [...state.catalog, ...state.mediaListings]) {
+      if (String(entry.ledger || "").trim().toLowerCase() !== target) continue;
+      const key = itemKey(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(entry);
+    }
+    return sortExploreListings(out);
+  }
+
+  function renderChannelDetail(shop) {
+    const itemLabel = shop.itemsCount === 1 ? "1 item" : `${shop.itemsCount} items`;
+    const items = channelItemsFor(shop.address);
+    const categories = shop.categories
+      .map((category) => `<span class="store-row-fact">${escapeHtml(titleCase(category))}</span>`)
+      .join("");
+    els.storeSections.innerHTML = `
+      <section class="store-section channel-detail">
+        <button type="button" class="store-see-all channel-detail-back" data-action="all-channels">&larr; All channels</button>
+        <div class="channel-detail-head">
+          ${shopIconHtml(shop)}
+          <div class="channel-detail-copy">
+            <h2 class="channel-detail-title">${escapeHtml(shop.name || abbreviateAddress(shop.address))}</h2>
+            ${shop.description ? `<p class="channel-detail-sub">${escapeHtml(shop.description)}</p>` : ""}
+            <div class="channel-detail-meta">
+              <span class="mono" title="${escapeAttr(shop.address)}">${escapeHtml(abbreviateAddress(shop.address))}</span>
+              <span>${escapeHtml(itemLabel)}</span>
+              ${categories}
+            </div>
+          </div>
+          ${shopActionMarkup(shop, formatMoney)}
+        </div>
+        ${items.length
+          ? `<div class="grid videos">${items.map(renderMediaCard).join("")}</div>`
+          : emptyState("No items loaded for this channel yet", "Open the Feed tab to browse newly published items.", icons.media)}
+      </section>
+    `;
+    bindAppActions(els.storeSections);
+    if (items.length) requestListingMetadata(items);
   }
 
   function filteredShops() {
@@ -1830,15 +1907,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       .join("");
     return `
       <article class="store-row store-row-static store-row-shop" data-shop="${escapeAttr(shop.address)}">
-        ${shopIconHtml(shop)}
-        <div class="store-row-text">
-          <div class="store-row-title">${escapeHtml(shop.name || abbreviateAddress(shop.address))}</div>
-          <div class="store-row-sub">${escapeHtml(shop.description || abbreviateAddress(shop.address))}</div>
-          <div class="store-row-facts">
-            <span class="store-row-fact">${escapeHtml(itemLabel)}</span>
-            ${categories}
+        <button type="button" class="store-row-open" data-action="open-channel" data-shop="${escapeAttr(shop.address)}">
+          ${shopIconHtml(shop)}
+          <div class="store-row-text">
+            <div class="store-row-title">${escapeHtml(shop.name || abbreviateAddress(shop.address))}</div>
+            <div class="store-row-sub">${escapeHtml(shop.description || abbreviateAddress(shop.address))}</div>
+            <div class="store-row-facts">
+              <span class="store-row-fact">${escapeHtml(itemLabel)}</span>
+              ${categories}
+            </div>
           </div>
-        </div>
+        </button>
         ${shopActionMarkup(shop, formatMoney)}
       </article>
     `;
@@ -1969,8 +2048,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // refused, or whose market still needs approval, is looking at an empty
       // surface that needs an explanation more than a full one does.
       els.storeSections.innerHTML = notice + marketNotice() + emptyState(
-        state.search ? "No results" : "No protected items yet",
-        state.search ? "Try a different search." : "Items listed on this Home appear here.",
+        state.search
+          ? "No results"
+          : state.mediaTab === "mine"
+          ? "No listings yet"
+          : "No items in the catalog yet",
+        state.search
+          ? "Try a different search."
+          : state.mediaTab === "mine"
+          ? "Items you protect and list in Creator appear here."
+          : "Paste a listing link to open a shared item directly, or check back after channels publish.",
         icons.media,
       );
       bindAppActions(els.storeSections);
@@ -2611,12 +2698,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     const exact = trimZeros(shiftDecimal(full, token.decimals));
     const shown = readableAmount(exact);
-    const mark = CURRENCY_MARKS[token.symbol.toUpperCase()];
-    // A token with a mark of its own wears it, which is both shorter and what
-    // a person recognises. One without keeps its name beside the number.
-    return mark
-      ? { value: `${mark}${shown}`, unit: "", title: `${exact} ${token.symbol}` }
-      : { value: shown, unit: token.symbol, title: `${exact} ${token.symbol}` };
+    // Always show the explicit payment token beside the amount so buyers
+    // never mistake USDC, USDT, ETH or WETH for fiat currency.
+    return { value: shown, unit: token.symbol, title: `${exact} ${token.symbol}` };
   }
 
   // The pay token's symbol, when this Home's table names it.
@@ -3743,17 +3827,27 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ? "This offer is no longer available."
         : "The seller changed the terms. Review and confirm.");
     }
+    const offerChannel = channelNameFor({
+      ledger: listing.item.ledger,
+      channelName: listing.asset.channelName,
+    });
+    const offerAvatarInitial = (offerChannel || listing.asset.title || "E").trim().charAt(0).toUpperCase() || "E";
+    const rightsSummary = listing.asset.readability === "foreign"
+      ? "Opens on ela.city after purchase."
+      : "Authorized local playback in ElastOS.";
     els.detailContent.innerHTML = `
       <header class="modal-header">
         ${listing.asset.coverCid ? "" : offerSheetIcon(listing)}
         <div class="modal-title-section">
           <div class="modal-title">${escapeHtml(listing.asset.title || "Protected item")}</div>
+          ${offerChannel ? `<div class="offer-sheet-byline"><span class="offer-sheet-avatar" aria-hidden="true">${escapeHtml(offerAvatarInitial)}</span><span>${escapeHtml(offerChannel)}</span></div>` : ""}
           ${readabilityCopy ? `<div class="modal-developer">${escapeHtml(readabilityCopy)}</div>` : ""}
         </div>
         <button class="modal-close" type="button" data-action="close-detail" aria-label="Close">${icons.close}</button>
       </header>
       <div class="modal-body">
         <div data-offer-preview hidden></div>
+        <p class="offer-sheet-rights"><strong>Rights:</strong> ${escapeHtml(rightsSummary)}${ownership ? ` · ${escapeHtml(ownership)}.` : ""}</p>
         <div class="offer-sheet-status" role="status">${notes
           .map((note) => `<p class="store-inline-note offer-terms-note">${escapeHtml(note)}</p>`)
           .join("")}</div>
@@ -3779,7 +3873,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <div class="modal-footer-price"></div>
         <div class="modal-footer-actions">
           ${elsewhere || needsPoolConnect
-            ? `<button class="modal-btn primary" type="button" data-action="connect-default-pool" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Connect default hosting pool</button>`
+            ? `<button class="modal-btn ${elsewhere ? "primary" : "secondary"}" type="button" data-action="connect-default-pool" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Connect default hosting pool</button>`
             : ""}
           ${listing.walletMissing
             ? `<button class="modal-btn primary" type="button" data-action="open-wallet">Open Wallet</button>`
@@ -4545,7 +4639,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   async function importListing(value) {
     const start = marketListingStartFromInput(value);
     if (!start) {
-      showToast("That does not look like a listing link.", true);
+      els.importInput.setAttribute("aria-invalid", "true");
+      showToast("That does not look like a listing link.", true, els.importInput);
       return;
     }
     if (importInFlight) {
@@ -5203,6 +5298,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "subscribe-channel") {
           openChannelOnElaCity(target.dataset.shop);
         }
+        if (action === "open-channel") {
+          state.selectedShop = String(target.dataset.shop || "");
+          renderSections();
+        }
+        if (action === "all-channels") {
+          state.selectedShop = "";
+          renderSections();
+        }
         if (action === "buy-offer" && currentOfferListing) {
           const seller = target.dataset.seller;
           // A purchase Runtime recorded for this seller continues on the
@@ -5449,7 +5552,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return labels[String(role || "").toLowerCase()] || "App";
   }
 
-  function showToast(message, isError = false) {
+  function showToast(message, isError = false, source = null) {
+    showToast.source = source;
     els.toast.textContent = message;
     els.toast.classList.toggle("error", isError);
     els.toast.classList.add("visible");

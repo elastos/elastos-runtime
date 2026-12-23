@@ -68,6 +68,23 @@ export function cheapestPlan(plans) {
   return best;
 }
 
+export function formatPlanDuration(duration) {
+  if (!duration || !Number.isSafeInteger(duration.value) || duration.value <= 0) {
+    return "";
+  }
+  const unit = String(duration.unit || "").trim().toLowerCase();
+  if (!unit) {
+    return "";
+  }
+  if (duration.value === 1) {
+    if (unit === "month" || unit === "months") return "/ mo";
+    if (unit === "year" || unit === "years") return "/ yr";
+    if (unit === "week" || unit === "weeks") return "/ wk";
+    if (unit === "day" || unit === "days") return "/ day";
+  }
+  return `/ ${duration.value} ${unit}`;
+}
+
 /**
  * The card's control. `formatPrice({price, payToken})` is the page's own
  * price formatter, so a plan reads like every other price on the page.
@@ -81,7 +98,8 @@ export function shopActionMarkup(shop, formatPrice) {
   }
   const plan = cheapestPlan(shop.plans);
   const money = plan ? formatPrice({ price: plan.price, payToken: plan.payToken }) : null;
-  const price = money ? ` · ${money.value}${money.unit ? ` ${money.unit}` : ""}` : "";
+  const interval = plan ? formatPlanDuration(plan.duration) : "";
+  const price = money ? ` · ${money.value}${money.unit ? ` ${money.unit}` : ""}${interval ? ` ${interval}` : ""}` : "";
   return `<button class="store-pill" type="button" data-action="subscribe-channel" data-shop="${escapeAttr(shop.address)}" title="Subscribe on ela.city">Subscribe${escapeHtml(price)}</button>`;
 }
 

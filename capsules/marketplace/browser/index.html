@@ -9,8 +9,8 @@
   <link rel="stylesheet" href="./elastos-ui.css">
   <script type="module" src="./model-management.js?v=download-progress-20261112"></script>
   <script src="./elastos-drawer.js"></script>
-  <link rel="stylesheet" href="media-studio.css?v=marketplace-20261222c">
-  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261222c">
+  <link rel="stylesheet" href="media-studio.css?v=marketplace-20261223a">
+  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261223a">
 </head>
 <body>
   <!-- The design's own icon sprite, from `media-studio.html`, so the shelf
@@ -81,7 +81,7 @@
               <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
             </svg>
           </span>
-          <span class="store-nav-label-text">Discover</span>
+          <span class="store-nav-label-text">Home apps</span>
         </button>
         <button type="button" class="store-nav-item" data-destination="installed">
           <span class="store-nav-icon" aria-hidden="true">
@@ -104,7 +104,7 @@
     <main id="store-main" class="store-main" data-el-drawer-room="store-sidebar">
       <div class="store-main-head">
         <button type="button" class="el-drawer-toggle" data-el-drawer-toggle="store-sidebar" aria-label="Show sidebar"></button>
-        <h1 id="store-title" class="store-title">Discover</h1>
+        <h1 id="store-title" class="store-title">Home apps</h1>
         <div id="store-mode-switch" class="store-mode-switch" role="group" aria-label="Marketplace view" hidden>
           <button type="button" class="store-mode-pill" data-quick-destination="media" aria-pressed="false">Media</button>
           <button type="button" class="store-mode-pill" data-quick-destination="discover" aria-pressed="false">Apps</button>
@@ -116,10 +116,14 @@
            not hide the others. -->
       <div id="media-head" class="page-head media-head hidden">
         <nav id="media-tabs" class="segmented" role="tablist" aria-label="Media views">
-          <button role="tab" aria-selected="true" type="button" data-media-tab="explore">Explore</button>
-          <button role="tab" aria-selected="false" type="button" data-media-tab="shops">Shops</button>
+          <button role="tab" aria-selected="true" type="button" data-media-tab="explore">Feed</button>
+          <button role="tab" aria-selected="false" type="button" data-media-tab="shops">Channels</button>
           <button role="tab" aria-selected="false" type="button" data-media-tab="mine">My listings</button>
         </nav>
+        <button id="import-listing-toggle" class="btn btn-sm import-listing-toggle" type="button" aria-expanded="false" aria-controls="import-listing" title="Open listing link" aria-label="Open link">
+          <svg class="icon" style="width:15px;height:15px" aria-hidden="true"><use href="#i-link"/></svg>
+          <span>Link</span>
+        </button>
         <!-- Items listed on another Home reach this one by their link. The
              control lives in the page rather than in the rendered shelf so
              that a refresh finishing mid-typing cannot empty the field. -->
@@ -127,21 +131,21 @@
           <div class="add-field">
             <label class="add-input" for="import-listing-uri">
               <svg class="icon" style="width:16px;height:16px" aria-hidden="true"><use href="#i-link"/></svg>
-              <span class="sr-only">Open link</span>
+              <span class="sr-only">Listing link</span>
               <input
                 id="import-listing-uri"
                 type="text"
                 name="listing_uri"
                 inputmode="url"
-                placeholder="Paste elastos:// or listing link"
+                placeholder="Paste a listing link"
                 spellcheck="false"
                 autocomplete="off"
                 aria-describedby="import-listing-hint"
               >
             </label>
-            <p id="import-listing-hint" class="add-hint sr-only">Open link to inspect or buy a listing from its share URL.</p>
+            <p id="import-listing-hint" class="add-hint sr-only">Paste an elastos:// link or a listing URL to see the item and available offers.</p>
           </div>
-          <button id="import-listing-submit" class="btn btn-primary btn-sm" type="submit">Open link</button>
+          <button id="import-listing-submit" class="btn btn-sm" type="submit">Open link</button>
         </form>
       </div>
       <div id="media-toolbar" class="toolbar hidden">
@@ -204,6 +208,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="marketplace.js?v=marketplace-20261222c"></script>
+  <script type="module" src="marketplace.js?v=marketplace-20261223a"></script>
 </body>
 </html>

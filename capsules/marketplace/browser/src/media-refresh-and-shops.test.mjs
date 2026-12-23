@@ -51,6 +51,9 @@ test("syncMediaChrome hides Explore link bar and toolbar on both Shops and My li
           if (force) classes.add(name);
           else classes.delete(name);
         },
+        remove(name) {
+          classes.delete(name);
+        },
         contains(name) {
           return classes.has(name);
         },

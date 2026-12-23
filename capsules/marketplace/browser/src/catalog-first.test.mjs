@@ -302,6 +302,10 @@ test("a channel card says Yours, Subscribed, or offers Subscribe at its cheapest
   assert.match(subscribe, />Subscribe · \$5</);
   assert.doesNotMatch(subscribe, /disabled|Checking…|Access unknown/);
   assert.match(shopActionMarkup({ address: CHANNEL, state: "none", plans: [] }, money), />Subscribe</);
+  const monthly = [
+    { planId: 1, label: "Month", price: "0x4c4b40", payToken: USDC, duration: { value: 1, unit: "month" } },
+  ];
+  assert.match(shopActionMarkup({ address: CHANNEL, state: "none", plans: monthly }, money), />Subscribe · \$5 \/ mo</);
 });
 
 test("Subscribe opens the channel's own page on ela.city", () => {

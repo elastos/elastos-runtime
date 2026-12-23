@@ -220,7 +220,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   assert.equal(page.availabilitySummary(page.state.mediaListings[0].availability), "Manifest checked");
   page.state.mediaTab = "mine";
   page.renderExploreSections();
-  assert.equal(page.els.storeSections.innerHTML, "No protected items yet", "My listings remains creator-only");
+  assert.equal(page.els.storeSections.innerHTML, "No listings yet", "My listings remains creator-only");
   page.state.mediaTab = "explore";
   page.state.catalogReady = false;
   page.state.catalogFailed = true;

@@ -683,12 +683,12 @@ function buildShellDocument(appSrc, { creatorLaunch = false } = {}) {
   })();
   const serializedAppSrc = JSON.stringify(appSrc);
   const creatorFrameHtml = creatorLaunch
-    ? `<iframe id="creator" title="Creator" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" srcdoc="<button id='view-in-marketplace'>View in Marketplace</button><script>document.getElementById('view-in-marketplace').addEventListener('click', () => parent.postMessage({ type: 'fixture:creator-open-marketplace' }, '*'));<\/script>" style="border:0;width:100%;height:100vh"></iframe>`
+    ? `<iframe id="creator" title="Creator" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" srcdoc="<button id='view-in-marketplace'>View in Marketplace</button><script>document.getElementById('view-in-marketplace').addEventListener('click', () => parent.postMessage({ type: 'fixture:creator-open-marketplace' }, '*'));<\/script>" style="display:block;border:0;width:100%;height:100vh"></iframe>`
     : "";
   return `<!doctype html>
 <html>
 <body style="margin:0">
-  <iframe id="app" title="Marketplace" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" ${creatorLaunch ? "" : `src="${appSrc}"`} style="border:0;width:100%;height:100vh;${creatorLaunch ? "display:none" : ""}"></iframe>
+  <iframe id="app" title="Marketplace" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" ${creatorLaunch ? "" : `src="${appSrc}"`} style="display:block;border:0;width:100%;height:100vh;${creatorLaunch ? "display:none" : ""}"></iframe>
   ${creatorFrameHtml}
   <script>
     const app = document.getElementById("app");
@@ -746,7 +746,7 @@ function buildFixtureHtml(shellSrc) {
   return `<!doctype html>
 <html>
 <body style="margin:0">
-  <iframe id="shell" title="Home shell" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" src="${shellSrc}" style="border:0;width:100%;height:100vh"></iframe>
+  <iframe id="shell" title="Home shell" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" src="${shellSrc}" style="display:block;border:0;width:100%;height:100vh"></iframe>
   <script>
     window.homeMessages = [];
     window.addEventListener("message", (event) => {
@@ -3171,10 +3171,10 @@ async function run() {
       "A video card fills its frame",
     );
     // A price is shortened only when the short form is exactly the price, and
-    // the exact value travels with it either way.
+    // keeps its explicit payment currency token beside the amount.
     assert(
-      soldOutState.units === "$0.1" && soldOutState.unitsTitle === "0.1 USDC",
-      "A price is shown as money, with the token amount kept exactly",
+      soldOutState.units === "0.1 USDC" && soldOutState.unitsTitle === "0.1 USDC",
+      "A price is shown as money with explicit token symbol, exact",
       soldOutState,
     );
     // A price too small to read in full is written with its significant
@@ -3182,7 +3182,7 @@ async function run() {
     // and the exact amount stays on the element.
     const tiny = await cardState(mediaCreatorMint);
     assert(
-      tiny.units === "$0.0₅5" && tiny.unitsTitle === "0.000005 USDC",
+      tiny.units === "0.0₅5 USDC" && tiny.unitsTitle === "0.000005 USDC",
       "A very small price counts its zeros instead of printing them",
       tiny,
     );
@@ -3190,23 +3190,23 @@ async function run() {
     // Every significant digit survives being shortened.
     const smallMulti = await cardState(mediaAvailableMint);
     assert(
-      smallMulti.units === "$0.0₃123" && smallMulti.unitsTitle === "0.000123 USDC",
+      smallMulti.units === "0.0₃123 USDC" && smallMulti.unitsTitle === "0.000123 USDC",
       "Counting a price's zeros must keep every digit that follows them",
       smallMulti,
     );
 
-    // A currency with a mark wears it instead of its name.
+    // Ether keeps its explicit ETH symbol instead of a shorthand mark.
     const ether = await cardState(mediaSongMint);
     assert(
-      ether.units === "Ξ0.0₁₇9" && ether.unitsTitle === "0.000000000000000009 ETH",
-      "A price in ether is marked, not named",
+      ether.units === "0.0₁₇9 ETH" && ether.unitsTitle === "0.000000000000000009 ETH",
+      "A price in ether shows its explicit ETH symbol",
       ether,
     );
 
     // ...and a price no shorter for being shortened stays as it is.
     const longPrice = await cardState(mediaPaperMint);
     assert(
-      longPrice.units === "$12.345" && longPrice.unitsTitle === "12.345 USDC",
+      longPrice.units === "12.345 USDC" && longPrice.unitsTitle === "12.345 USDC",
       "A price keeps every digit it has: no rounding on the way to the card",
       longPrice,
     );
@@ -3234,13 +3234,25 @@ async function run() {
       nodes.map((node) => node.textContent?.trim() || ""),
     );
     assert(
-      tabsVisible && tabLabels.join("|") === "Explore|Shops|My listings",
-      "Media must offer Explore, Shops and My listings",
+      tabsVisible && tabLabels.join("|") === "Feed|Channels|My listings",
+      "Media must offer Feed, Channels and My listings",
       { tabsVisible, tabLabels },
     );
     assert(
       await frame.locator("#import-listing").isVisible(),
-      "Open link must be offered on Explore",
+      "Open link must be offered on Feed",
+    );
+    const controlBounds = await frame.evaluate(() =>
+      ["#media-tabs", "#import-listing .add-input", "#import-listing-submit"].map((selector) => {
+        const { top, bottom } = document.querySelector(selector).getBoundingClientRect();
+        return { top, bottom };
+      }),
+    );
+    assert(
+      controlBounds.every(({ top, bottom }) =>
+        Math.abs(top - controlBounds[0].top) < 1 && Math.abs(bottom - controlBounds[0].bottom) < 1),
+      "Desktop Media tabs, listing field and Open link must align",
+      { controlBounds },
     );
     await frame.locator('[data-media-tab="shops"]').click();
     assert(
@@ -3326,9 +3338,9 @@ async function run() {
     assert(
       subscribeButtons.length === 1
         && subscribeButtons[0].shop === "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41"
-        && subscribeButtons[0].label === "Subscribe · $3"
+        && subscribeButtons[0].label === "Subscribe · 3 USDC / mo"
         && !subscribeButtons[0].disabled,
-      "Subscribe, priced at the cheapest plan, is offered only on a channel this person neither runs nor subscribes to",
+      "Subscribe, priced at the cheapest plan with explicit currency, is offered only on a channel this person neither runs nor subscribes to",
       subscribeButtons,
     );
     const subscribedRowText = await frame
@@ -3368,6 +3380,14 @@ async function run() {
       "Subscribe must open the channel on ela.city through Home",
       subscribeOpen,
     );
+    await frame.locator('.store-row-shop [data-action="open-channel"]').first().click();
+    await frame.locator(".channel-detail").waitFor();
+    assert(
+      /Test CH-3\.0-rc7/.test((await frame.locator(".channel-detail-title").textContent()) || ""),
+      "Opening a channel must show its publisher page",
+    );
+    await frame.locator('[data-action="all-channels"]').click();
+    await frame.locator(".store-row-shop").first().waitFor();
 
 
     // Making a listing is Creator's job. The tile that launches it belongs to
@@ -3554,6 +3574,11 @@ async function run() {
     const importedMiss = page.waitForResponse((response) =>
       response.url().endsWith(importedMetadataPath) && response.status() === 404);
     await frame.locator("#import-listing-uri").fill(importedListingUri);
+    assert(
+      (await frame.locator(".toast.visible.error").count()) === 0
+        && !(await frame.locator("#import-listing-uri").getAttribute("aria-invalid")),
+      "Editing the listing link must clear its previous validation error",
+    );
     await frame.locator("#import-listing-submit").click();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/import_runtime_custody", 1);
     const importRequest = requestLog.find(
@@ -3636,7 +3661,7 @@ async function run() {
       (nodes) => nodes.map((node) => node.textContent?.trim() || ""),
     );
     assert(
-      offerPrices.some((text) => /\$3\b/.test(text)) && offerPrices.some((text) => /\$2\b/.test(text)),
+      offerPrices.some((text) => /\b3 USDC\b/.test(text)) && offerPrices.some((text) => /\b2 USDC\b/.test(text)),
       "The offer sheet must show each live offer's own price",
       offerPrices,
     );
@@ -3657,7 +3682,7 @@ async function run() {
     const goneRowText = await frame.locator(`#detail-modal .offer-row[data-seller="${marketSellerB}"]`).textContent();
     const goneSheetText = await frame.locator("#detail-modal").textContent();
     assert(
-      !/\d+ available|new terms|\$2/.test(goneRowText || "")
+      !/\d+ available|new terms|\b2 USDC\b/.test(goneRowText || "")
         && !/Review and confirm/.test(goneSheetText || "")
         && (await frame.locator(`#detail-modal .offer-row[data-seller="${marketSellerB}"].offer-row-changed`).count()) === 0,
       "A gone offer's row must say it is no longer available and nothing that contradicts it",
@@ -3687,7 +3712,7 @@ async function run() {
     const termsChangedText = await frame.locator("#detail-modal").textContent();
     assert(
       /The seller changed the terms\. Review and confirm\./.test(termsChangedText || "")
-        && /\$5\b/.test(termsChangedText || ""),
+        && /\b5 USDC\b/.test(termsChangedText || ""),
       "A terms_changed answer must re-render the sheet with the seller's fresh terms",
       { termsChangedText },
     );
@@ -4023,7 +4048,7 @@ async function run() {
     const slowRowText = await offerRow(marketSellerSlow).textContent();
     const focusAfterSlow = await frame.evaluate(() => document.activeElement?.closest(".offer-row")?.dataset.seller || "");
     assert(
-      /\$8\b/.test(slowRowText || "") && !/\$6\b/.test(slowRowText || "") && /new terms/.test(slowRowText || ""),
+      /\b8 USDC\b/.test(slowRowText || "") && !/\b6 USDC\b/.test(slowRowText || "") && /new terms/.test(slowRowText || ""),
       "New terms answered after the sheet was reopened must reach the reopened sheet, not only the closed one",
       { slowRowText },
     );
@@ -4050,7 +4075,7 @@ async function run() {
     assert(
       recordedRow?.inProgress
         && /Purchase in progress/.test(recordedRow.text)
-        && /\$4\b/.test(recordedRow.text)
+        && /\b4 USDC\b/.test(recordedRow.text)
         && JSON.stringify(recordedRow.buy) === JSON.stringify(["Continue"])
         && afterRace.filter((row) => row.seller !== marketSellerRecorded).every((row) =>
           row.buy.length === 0 && !row.inProgress && /Another purchase of this item is in progress/.test(row.text)),
@@ -4124,7 +4149,7 @@ async function run() {
     const accessBefore = itemBuyOfferCount("0x3f");
     await retryAccess.click();
     await newBuyer.waitFor();
-    assert((await offerRow(marketSellerGoneOther).innerText()).includes("You have $2")
+    assert((await offerRow(marketSellerGoneOther).innerText()).includes("You have 2 USDC")
       && itemBuyOfferCount("0x3f") === accessBefore, "Checking access reads the balance without buying");
     await closeSheet();
     delete state[normalToken].refreshedListing;
@@ -4143,7 +4168,7 @@ async function run() {
     assert(
       goneRecordedRows.length === 2
         && /Purchase in progress/.test(goneRecordedRow?.text || "")
-        && /\$4\b/.test(goneRecordedRow?.text || "")
+        && /\b4 USDC\b/.test(goneRecordedRow?.text || "")
         && JSON.stringify(goneRecordedRow?.buy) === JSON.stringify(["Continue"])
         && goneOtherRow?.buy.length === 0
         && /Another purchase of this item is in progress/.test(goneOtherRow?.text || ""),
@@ -4501,7 +4526,7 @@ async function run() {
     await frame.locator("#search-input").focus();
     await page.keyboard.press("ArrowDown");
     currentDestination = await frame.locator('[aria-current="page"]').textContent();
-    assert(/Discover/.test(currentDestination || ""), "Marketplace sidebar keys must not steal ArrowDown from inputs", { currentDestination });
+    assert(/Home apps/.test(currentDestination || ""), "Marketplace sidebar keys must not steal ArrowDown from inputs", { currentDestination });
 
     const countsBeforeInvalidRefresh = {
       catalog: requestLog.filter((entry) => entry.token === normalToken && entry.path === "/api/capsules/catalog").length,
@@ -4570,6 +4595,8 @@ async function run() {
       (entry) => entry.token === normalToken && entry.path === "/api/provider/object/download_owned_copy",
     ).length;
     await ensureCard(mediaPurchasedMint);
+    // Focus the resized nested sandboxed iframe so Brave refreshes its OOPIF hit-test before scrolling.
+    await frame.locator("#store-title").click();
     await frame.locator(`.store-row-media[data-mint="${mediaPurchasedMint}"] [data-action="download-copy"]`).click();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/download_owned_copy", downloadsBefore + 1);
     const downloadRequest = requestLog.filter(
@@ -4693,6 +4720,22 @@ async function run() {
     });
 
     await frame.evaluate(() => document.querySelector('[data-destination="media"]')?.click());
+    await frame.locator(".card.video").first().waitFor();
+    const phoneLinkCollapsed = !(await frame.locator("#import-listing").isVisible());
+    const phoneCardTop = await frame.locator(".card.video").first().evaluate((card) =>
+      Math.round(card.getBoundingClientRect().top),
+    );
+    const phoneLinkToggleRect = await frame.locator("#import-listing-toggle").evaluate((btn) => {
+      const rect = btn.getBoundingClientRect();
+      return { visible: rect.width > 0 && rect.height > 0, height: Math.round(rect.height) };
+    });
+    assert(
+      phoneLinkCollapsed && phoneLinkToggleRect.visible && phoneLinkToggleRect.height >= PHONE_TOUCH_TARGET_PX && phoneCardTop <= 210,
+      "phone Feed must collapse Open link behind a 44 px Link toggle and keep artwork high",
+      { phoneLinkCollapsed, phoneLinkToggleRect, phoneCardTop },
+    );
+    await frame.locator("#import-listing-toggle").click();
+    await frame.locator("#import-listing-uri").waitFor({ state: "visible" });
     await frame.locator("#import-listing-uri").fill(marketUnresolvedLink);
     await frame.locator("#import-listing-submit").click();
     const connectPoolBtn = frame.locator('#detail-content .modal-footer-actions [data-action="connect-default-pool"]');
@@ -4762,6 +4805,7 @@ async function run() {
       // A card is read for access only near the viewport, so the person
       // scrolls to it first, as they would to press it.
       // The shelf may repaint meanwhile, so the card is found afresh.
+      await pendingBuyFrame.locator("#store-title").click();
       await pendingBuyFrame.waitForFunction((mint) => {
         const card = document.querySelector(`.store-row-media[data-mint="${mint}"]`);
         card?.scrollIntoView({ block: "center" });
@@ -4893,8 +4937,8 @@ async function run() {
         JSON.stringify(r.body) === JSON.stringify(offerRequests[0].body)),
         "The status check must send the original seller and terms once");
 
-      assert((await price.getAttribute("title")) === "8 USDC" && (await sellerRow.textContent()).includes("You have $2"),
-        "After decline the current offer must show its own price and balance");
+      assert((await price.getAttribute("title")) === "8 USDC" && (await sellerRow.textContent()).includes("You have 2 USDC"),
+        "After decline the current offer must show its own price and explicit balance currency");
       for (const [code, text] of [
         ["insufficient_balance", "enough USDC"],
         ["insufficient_allowance", "USDC spending approval"],
@@ -4930,7 +4974,7 @@ async function run() {
     await mediaEmptyFrame.locator('[data-destination="media"]').click();
     await mediaEmptyFrame.locator(".empty-state").waitFor();
     const mediaEmptyText = await mediaEmptyFrame.locator("#store-main").textContent();
-    assert(/No protected items yet/.test(mediaEmptyText || ""), "Marketplace must keep a clear empty state for the protected shelf", { mediaEmptyText });
+    assert(/No items in the catalog yet/.test(mediaEmptyText || ""), "Marketplace must keep a clear empty state for the protected shelf", { mediaEmptyText });
 
     // A row this app cannot read is refused on its own. It never reaches the
     // shelf, and the person is told one item is hidden rather than losing the
