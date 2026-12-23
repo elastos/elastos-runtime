@@ -415,7 +415,7 @@ async function runInboxHomeChromeSmoke() {
     const actions = new FakeElement("div");
     context.fillEntryActions(actions, entry);
     const end = actions.children.find(node => node.dataset.actionId === "model-egress-end:model-egress-fixture");
-    assert.equal(Boolean(end), status === "pending" || status === "approved");
+    assert.equal(Boolean(end), status === "approved");
     if (end) assert.equal(end.type, "button");
   }
   // Community presence: four answers, no Dismiss; the Runtime keeps the card

@@ -817,13 +817,44 @@
           : state.filter === "history"
           ? "No decision history yet"
           : "No requests";
-      setStatus(requestedSelectionMissing && state.requestedSelectionId.startsWith("wallet-approval-request:")
-        ? WALLET_REQUEST_UNAVAILABLE : pendingCount === 0 ? "" : `${pendingCount} pending.`);
+      setStatus(
+        requestedSelectionMissing && state.requestedSelectionId.startsWith("wallet-approval-request:")
+          ? WALLET_REQUEST_UNAVAILABLE
+          : state.filter === "permissions"
+          ? permissionsCount === 0
+            ? "No active permissions."
+            : `${permissionsCount} active ${permissionsCount === 1 ? "permission" : "permissions"}.`
+          : state.filter === "history"
+          ? historyCount === 0
+            ? "No decision history yet."
+            : `${historyCount} ${historyCount === 1 ? "decision" : "decisions"} in history.`
+          : pendingCount === 0
+          ? ""
+          : `${pendingCount} pending.`,
+      );
       notifyRailChrome();
     }
 
     function entryId(entry) {
       return entry && typeof entry.id === "string" ? entry.id : "";
+    }
+
+    function rowSummaryText(entry) {
+      const full = inboxEntryText(entry, "body", "This request needs your review.");
+      const lines = full
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (lines.length <= 1) {
+        return lines[0] || "This request needs your review.";
+      }
+      // Show a short summary in the list instead of repeating every fact shown in Detail.
+      const nonFact = lines.find((line) => !/^[A-Z][A-Za-z0-9 -]{0,32}: /.test(line));
+      if (nonFact) {
+        return nonFact;
+      }
+      const keyFacts = lines.filter((line) => /^(Recipient|Origin|Action|Provider|App|Amount|Asset): /.test(line));
+      return (keyFacts.length ? keyFacts.slice(0, 2) : lines.slice(0, 2)).join(" · ");
     }
 
     function createRow(entry) {
@@ -847,7 +878,7 @@
 
       const snippet = document.createElement("span");
       snippet.className = "entry-row-snippet";
-      snippet.textContent = inboxEntryText(entry, "body", "This request needs your review.");
+      snippet.textContent = rowSummaryText(entry);
 
       row.append(top, snippet);
       row.addEventListener("click", () => {
@@ -1129,7 +1160,6 @@
       } else if (typeof actionId === "string" && actionId.startsWith("model-egress-approve:")) {
         actions.appendChild(createActionButton("Approve", actionId, "primary"));
         actions.appendChild(createActionButton("Deny", "model-egress-deny:" + actionId.slice("model-egress-approve:".length), "danger"));
-        actions.appendChild(createActionButton("End", "model-egress-end:" + actionId.slice("model-egress-approve:".length), "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("model-egress-end:")) {
         actions.appendChild(createActionButton("End", actionId, "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("hosted-http-approve:")) {
@@ -1209,16 +1239,16 @@
       const actions = document.createElement("div");
       actions.className = "entry-actions";
       fillEntryActions(actions, entry);
-      elements.entryDetail.append(titleRow, time, body);
+      elements.entryDetail.append(titleRow, time);
+      const site = walletRequestSite(entry);
+      if (site) elements.entryDetail.appendChild(site);
       if (typeof entry.outcome === "string" && entry.outcome.trim()) {
         const outcome = document.createElement("p");
         outcome.className = "entry-outcome";
         outcome.textContent = `Outcome: ${entry.outcome.trim()}`;
         elements.entryDetail.appendChild(outcome);
       }
-      elements.entryDetail.appendChild(actions);
-      const site = walletRequestSite(entry);
-      if (site) elements.entryDetail.insertBefore(site, actions);
+      elements.entryDetail.append(actions, body);
       if (entry.localAcknowledgement) {
         focusWalletAcknowledgement(actions);
       }

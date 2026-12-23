@@ -329,11 +329,14 @@
     }
 
     .entry-row-snippet {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
       overflow-wrap: anywhere;
       color: var(--muted);
       font-size: 12px;
       letter-spacing: 0;
-      white-space: pre-line;
     }
 
     .entry-row-unread .entry-row-title::before {
