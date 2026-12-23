@@ -138,15 +138,15 @@ export function accountCard(account, displayedAccountId = "", { privacyMode, pri
   identity.className = "wallet-account-identity";
   const title = document.createElement("div");
   title.className = "wallet-card-title";
-  const addressText = account.network
-    ? `${shortAddress(account.address)} (${account.network})`
-    : shortAddress(account.address);
+  const sub = document.createElement("div");
+  sub.className = "wallet-card-sub";
+  sub.append(textNode("span", shortAddress(account.address), "wallet-card-address"));
+  if (account.network) {
+    sub.append(textNode("span", account.network, "wallet-card-network"));
+  }
   const accountLabel = textNode("strong", accountDisplayName(account), "wallet-card-name");
   accountLabel.dir = "auto";
-  title.append(
-    accountLabel,
-    textNode("span", addressText, "wallet-card-address"),
-  );
+  title.append(accountLabel, sub);
   const display = walletDisplay(account);
   if (!isPasskeyManagedAccount(account) && display.name !== accountDisplayName(account)) {
     const name = textNode("span", display.name, "wallet-display-name");

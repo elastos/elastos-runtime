@@ -137,8 +137,12 @@ export function accountDisplayBalance(account, prices, displayCurrency) {
     return "—";
   }
   if (account.amount > 0 && (!account.priceAvailable || !Number.isFinite(account.usd) || account.usd === 0)) {
-    return account.symbol
-      ? `${formatAmount(account.amount)} ${account.symbol}`
+    const primaryAsset = Array.isArray(account.assets) && account.assets.length === 1 ? account.assets[0] : null;
+    const symbol = (account.network === "Base" && account.symbol === "ELA" && primaryAsset?.symbol)
+      ? primaryAsset.symbol
+      : account.symbol;
+    return symbol
+      ? `${formatAmount(account.amount)} ${symbol}`
       : formatAmount(account.amount);
   }
   if (account.priceAvailable || Object.keys(prices).length > 0) {
