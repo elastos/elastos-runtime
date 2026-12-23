@@ -146,8 +146,35 @@ test("the All landing reads each kind's own first page, and counts each kind the
     const kind = new URL(url, "http://home").searchParams.get("kind");
     return pages[kind] ? { ok: true, json: async () => pages[kind] } : { ok: false, json: async () => ({}) };
   };
-  const reread = explorePage(state);
-  assert.equal(await reread.readCatalogOnce(() => true), false, "a landing missing a kind is not passed off as the market");
+  const partial = explorePage(state);
+  assert.equal(await partial.readCatalogOnce(() => true), true, "one failed shelf must not clear the shelves that answered");
+  assert.equal(state.catalogReady, true);
+  assert.deepEqual(state.catalogFailedShelves, ["images"]);
+  assert.equal(state.catalogShelves.get("videos").total, 71);
+  assert.equal(state.catalogShelves.get("documents").total, 20);
+  assert.equal(state.catalog.length, 3);
+
+  state.fetch = async () => ({ ok: false, json: async () => ({}) });
+  const allDown = explorePage(state);
+  assert.equal(await allDown.readCatalogOnce(() => true), false, "only total catalog failure clears shelves");
   assert.equal(state.catalogReady, false);
   assert.equal(state.catalogShelves, null);
+  assert.deepEqual(state.catalogFailedShelves, []);
+});
+
+test("Lit-protected catalog rows carry honest incompatibility metadata before payment", () => {
+  const lit = catalogItemFromAnswer({
+    ledger: LEDGER,
+    tokenId: "0x10",
+    displayName: "Lit Film",
+    contentCategory: "video",
+    protectionTypes: ["cenc:lit-aes-gcm-v3"],
+    playbackCompatibility: "incompatible_lit",
+    price: "1000000",
+    quantity: 1,
+    item: { chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: "0x10" },
+    cardAction: "buy",
+  });
+  assert.equal(lit.playbackCompatibility, "incompatible_lit");
+  assert.deepEqual(lit.protectionTypes, ["cenc:lit-aes-gcm-v3"]);
 });

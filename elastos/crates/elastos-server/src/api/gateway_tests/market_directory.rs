@@ -1318,6 +1318,8 @@ fn test_catalog_channel_names_enrichment() {
         metadata_cid: String::new(),
         display_name: "Demo".to_string(),
         content_category: "video/mp4".to_string(),
+        protection_types: Vec::new(),
+        playback_compatibility: "unknown",
         price: "1".to_string(),
         pay_token: RUNTIME_CUSTODY_NATIVE_PAY_TOKEN.to_string(),
         quantity: 1,

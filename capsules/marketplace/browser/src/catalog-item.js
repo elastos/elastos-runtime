@@ -28,6 +28,13 @@ export function catalogItemFromAnswer(entry) {
     return null;
   }
   const item = itemClaim(entry.item, ledger, tokenId);
+  const protectionTypes = Array.isArray(entry.protectionTypes)
+    ? entry.protectionTypes.map((value) => String(value || "").trim()).filter(Boolean).slice(0, 8)
+    : [];
+  const compatibilityAllowed = ["elastos", "elastos_legacy", "incompatible_lit", "incompatible", "unknown"];
+  const playbackCompatibility = compatibilityAllowed.includes(entry.playbackCompatibility)
+    ? entry.playbackCompatibility
+    : "unknown";
   return {
     mintId: "",
     catalogId: `${ledger}:${tokenId}`,
@@ -43,6 +50,8 @@ export function catalogItemFromAnswer(entry) {
     cardAction: entry.cardAction === "open" ? "open" : "buy",
     displayName: String(entry.displayName || "").slice(0, 256),
     mimeType: catalogMimeType(String(entry.contentCategory || "")),
+    protectionTypes,
+    playbackCompatibility,
     codecs: "",
     quantity: `0x${Math.max(0, Math.floor(Number(entry.quantity) || 0)).toString(16)}`,
     opType: Number(entry?.opType) || 0,
@@ -124,9 +133,13 @@ export function offerListingFromCatalogRow(row, presentation = {}) {
   if (catalogNeedsListingRead(row)) {
     return null;
   }
+  const readability = row.playbackCompatibility === "incompatible_lit" || row.playbackCompatibility === "incompatible"
+    ? "foreign"
+    : "unknown";
   return {
     item: { ...row.item, operative: row.operative },
     opType: Number(row.opType) || 0,
+    playbackCompatibility: row.playbackCompatibility || "unknown",
     asset: {
       uri: row.assetUri,
       title: String(presentation.title || row.displayName || ""),
@@ -134,7 +147,7 @@ export function offerListingFromCatalogRow(row, presentation = {}) {
       coverCid: presentation.coverCid || null,
       category: "",
       mimeType: row.mimeType,
-      readability: "unknown",
+      readability,
     },
     offers: row.offers.map((offer) => ({ ...offer })),
     accessState: "available",

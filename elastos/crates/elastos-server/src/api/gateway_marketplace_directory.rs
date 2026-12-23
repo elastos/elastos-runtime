@@ -279,7 +279,7 @@ async fn marketplace_catalog_items_inner(
         "Marketplace requested approved external HTTP catalog fetch",
     );
     let has_wallet_account = signer.is_some();
-    let fetched = fetch_market_catalog_at(
+    let fetched = fetch_market_catalog_classified_at(
         &state.data_dir,
         &source,
         &MARKET_DIRECTORY.endpoint(),
@@ -432,6 +432,7 @@ pub(in crate::api::gateway) struct MarketCatalogSource {
 /// Asks the index for one page of the catalog, naming `signer` when this Home
 /// has a wallet account. Parsing is separate, so the answer can be read once
 /// the source that prices it is known.
+#[cfg(test)]
 pub(in crate::api::gateway) async fn fetch_market_catalog_payload_at(
     data_dir: &FsPath,
     endpoint: &str,
@@ -459,6 +460,7 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_payload_at(
 }
 
 /// `fetch_market_catalog_payload_at` read into one page of items.
+#[cfg(test)]
 pub(in crate::api::gateway) async fn fetch_market_catalog_at(
     data_dir: &FsPath,
     source: &MarketCatalogSource,
@@ -482,6 +484,254 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
     })
 }
 
+const MARKET_CATALOG_SCAN_LIMIT: u32 = 100;
+const MARKET_CATALOG_MAX_SCAN_PAGES: u32 = 5;
+const CATALOG_SCAN_CACHE_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+struct CachedCatalogScan {
+    fetched_at: Instant,
+    items: Vec<MarketCatalogItem>,
+}
+
+type CatalogScanCache =
+    std::sync::Mutex<HashMap<(String, String, String, String, &'static str), CachedCatalogScan>>;
+
+fn catalog_scan_cache() -> &'static CatalogScanCache {
+    static CACHE: std::sync::OnceLock<CatalogScanCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn catalog_scan_inflight_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn catalog_signer_cache_key(signer: Option<&DirectorySigner>) -> String {
+    signer
+        .map(|s| s.address().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Fetches the index unfiltered (avoiding the live index's lossy `contentType`
+/// filter, which drops capitalized `'Video'`, `'Image'`, and `'Other'` items),
+/// classifies every item in Runtime, and slices the requested kind/page.
+/// Parallel landing shelf requests coalesce behind a single 15 s cache entry.
+pub(in crate::api::gateway) async fn fetch_market_catalog_classified_at(
+    data_dir: &FsPath,
+    source: &MarketCatalogSource,
+    endpoint: &str,
+    timeouts: OnchainDirectoryTimeouts,
+    signer: Option<&DirectorySigner>,
+    page: MarketCatalogPage,
+) -> anyhow::Result<MarketCatalogPageAnswer> {
+    MARKET_DIRECTORY.validate_source(data_dir)?;
+    let key = (
+        endpoint.to_string(),
+        source.chain_namespace.clone(),
+        source.network.clone(),
+        catalog_signer_cache_key(signer),
+        page.sort_by,
+    );
+    let all_items = {
+        let _guard = catalog_scan_inflight_lock().lock().await;
+        if let Ok(cache) = catalog_scan_cache().lock() {
+            if let Some(hit) = cache.get(&key) {
+                if hit.fetched_at.elapsed() < CATALOG_SCAN_CACHE_TTL {
+                    Some(hit.items.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let all_items = match all_items {
+        Some(items) => items,
+        None => {
+            let _guard = catalog_scan_inflight_lock().lock().await;
+            let recheck = catalog_scan_cache().lock().ok().and_then(|cache| {
+                cache
+                    .get(&key)
+                    .filter(|hit| hit.fetched_at.elapsed() < CATALOG_SCAN_CACHE_TTL)
+                    .map(|hit| hit.items.clone())
+            });
+            if let Some(items) = recheck {
+                items
+            } else {
+                let mut collected = Vec::new();
+                let mut scan_offset: u32 = 0;
+                for _ in 0..MARKET_CATALOG_MAX_SCAN_PAGES {
+                    let payload = MARKET_DIRECTORY
+                        .post_graphql_signed_at(
+                            endpoint,
+                            MARKET_CATALOG_QUERY,
+                            serde_json::json!({
+                                "query": market_catalog_query_input(&[]),
+                                "filters": {
+                                    "limit": MARKET_CATALOG_SCAN_LIMIT,
+                                    "offset": scan_offset,
+                                    "sortBy": page.sort_by,
+                                },
+                            }),
+                            timeouts,
+                            signer,
+                        )
+                        .await?;
+                    let total = payload
+                        .get("data")
+                        .and_then(|data| data.get("result"))
+                        .and_then(|result| result.get("total"))
+                        .and_then(serde_json::Value::as_u64);
+                    let (mut page_items, rows) = market_catalog_from_payload(&payload, source)?;
+                    collected.append(&mut page_items);
+                    let rows_u32 = u32::try_from(rows).unwrap_or(0);
+                    if rows_u32 < MARKET_CATALOG_SCAN_LIMIT {
+                        break;
+                    }
+                    scan_offset = scan_offset.saturating_add(rows_u32);
+                    if total.is_some_and(|t| u64::from(scan_offset) >= t) {
+                        break;
+                    }
+                }
+                if let Ok(mut cache) = catalog_scan_cache().lock() {
+                    cache.insert(
+                        key,
+                        CachedCatalogScan {
+                            fetched_at: Instant::now(),
+                            items: collected.clone(),
+                        },
+                    );
+                }
+                collected
+            }
+        }
+    };
+    let filtered: Vec<MarketCatalogItem> = match page.kind {
+        Some(kind) => all_items
+            .into_iter()
+            .filter(|item| catalog_shelf_kind(&item.content_category) == kind)
+            .collect(),
+        None => all_items,
+    };
+    let total = u64::try_from(filtered.len()).ok();
+    let start = usize::try_from(page.offset).unwrap_or(usize::MAX);
+    let limit = usize::try_from(MARKET_CATALOG_PAGE_LIMIT).unwrap_or(36);
+    let items = if start < filtered.len() {
+        filtered.into_iter().skip(start).take(limit).collect()
+    } else {
+        Vec::new()
+    };
+    let next_offset = total.and_then(|t| {
+        let end = u64::from(page.offset).saturating_add(u64::try_from(items.len()).unwrap_or(0));
+        (end < t && end <= u64::from(MARKET_CATALOG_MAX_OFFSET)).then_some(end as u32)
+    });
+    Ok(MarketCatalogPageAnswer {
+        items,
+        total,
+        next_offset,
+    })
+}
+
+/// Canonical Marketplace shelf kind from a lowercased content category or MIME type.
+pub(in crate::api::gateway) fn catalog_shelf_kind(content_category: &str) -> &'static str {
+    let c = content_category
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if c == "video" || c == "videos" || c.starts_with("video/") {
+        return "videos";
+    }
+    if c == "audio" || c == "audios" || c == "music" || c.starts_with("audio/") {
+        return "musics";
+    }
+    if c == "image" || c == "images" || c.starts_with("image/") {
+        return "images";
+    }
+    if matches!(
+        c.as_str(),
+        "document"
+            | "documents"
+            | "text"
+            | "comic"
+            | "comics"
+            | "ebook"
+            | "ebooks"
+            | "application/pdf"
+            | "application/epub+zip"
+            | "application/msword"
+            | "application/x-cbz"
+            | "application/x-cbr"
+    ) || c.starts_with("text/")
+        || c.starts_with("application/vnd.comicbook")
+        || c.starts_with("application/vnd.openxmlformats-officedocument")
+        || c.starts_with("application/vnd.oasis.opendocument")
+    {
+        return "documents";
+    }
+    "other"
+}
+
+pub(in crate::api::gateway) fn parse_protection_types(
+    value: Option<&serde_json::Value>,
+) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let push_clean = |out: &mut Vec<String>, raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && out.len() < 8 {
+            out.push(trimmed.chars().take(128).collect());
+        }
+    };
+    let mut out = Vec::new();
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    push_clean(&mut out, s);
+                }
+            }
+        }
+        serde_json::Value::String(s) => push_clean(&mut out, s),
+        _ => {}
+    }
+    out
+}
+
+pub(in crate::api::gateway) fn classify_playback_compatibility(
+    protection_types: &[String],
+) -> &'static str {
+    if protection_types.is_empty() {
+        return "unknown";
+    }
+    let lowered: Vec<String> = protection_types
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    if lowered
+        .iter()
+        .any(|s| s == "cenc:elastos-pq-hybrid-threshold-v1")
+    {
+        return "elastos";
+    }
+    if lowered
+        .iter()
+        .any(|s| s.starts_with("cenc:elastos-") || s.starts_with("elastos-"))
+    {
+        return "elastos_legacy";
+    }
+    if lowered.iter().any(|s| s.contains("lit")) {
+        return "incompatible_lit";
+    }
+    "incompatible"
+}
+
 /// One page of the catalog as the index answered it.
 #[derive(Debug)]
 pub(in crate::api::gateway) struct MarketCatalogPageAnswer {
@@ -496,6 +746,7 @@ pub(in crate::api::gateway) struct MarketCatalogPageAnswer {
 /// The next page starts after every row the index sent, kept or dropped:
 /// counting only kept rows would ask for a dropped row again. A short page,
 /// or one that reaches `total`, is the last.
+#[cfg(test)]
 pub(in crate::api::gateway) fn market_catalog_next_offset(
     offset: u32,
     rows: usize,
@@ -534,6 +785,9 @@ pub(in crate::api::gateway) struct MarketCatalogPage {
     pub sort_by: &'static str,
     /// The index's content buckets; empty for every kind.
     pub content_types: &'static [&'static str],
+    /// Canonical Marketplace shelf kind (`videos`, `musics`, `documents`,
+    /// `images`, `other`), or `None` for all kinds.
+    pub kind: Option<&'static str>,
     pub offset: u32,
 }
 
@@ -542,6 +796,7 @@ impl Default for MarketCatalogPage {
         Self {
             sort_by: "createdAt$desc",
             content_types: &[],
+            kind: None,
             offset: 0,
         }
     }
@@ -557,17 +812,19 @@ impl MarketCatalogPage {
         };
         // The page's sections, named as the page names them, as the index's
         // buckets (`LIST_CONTENT_TYPES` in the index service).
-        let content_types: &'static [&'static str] = match query.kind.as_deref() {
-            Some("videos") => &["video"],
-            Some("musics") => &["audio"],
-            Some("documents") => &["document", "text", "comic"],
-            Some("images") => &["image"],
-            Some("other") => &["3d-model"],
-            _ => &[],
-        };
+        let (content_types, kind): (&'static [&'static str], Option<&'static str>) =
+            match query.kind.as_deref() {
+                Some("videos") => (&["video"], Some("videos")),
+                Some("musics") => (&["audio"], Some("musics")),
+                Some("documents") => (&["document", "text", "comic"], Some("documents")),
+                Some("images") => (&["image"], Some("images")),
+                Some("other") => (&["3d-model"], Some("other")),
+                _ => (&[], None),
+            };
         Self {
             sort_by,
             content_types,
+            kind,
             offset: query.offset.unwrap_or(0).min(MARKET_CATALOG_MAX_OFFSET),
         }
     }
@@ -636,7 +893,7 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
 /// None of it is authority. A price shown here is the index's claim; the terms
 /// of a sale are read from chain before anything is signed, exactly as they
 /// are for a listing this Home already holds.
-pub(in crate::api::gateway) const MARKET_CATALOG_QUERY: &str = "query FetchNFTItems($query: NFTItemQueryInput, $filters: FilterPaginationInput) { result: fetchNFTItems(query: $query, filters: $filters) { total data { __typename ... on ProtectedAsset { contractAddress hexTokenID name description tokenURI imageURL price paymentToken priceInUSD views createdAt unpublished access { haveAccess entitlement } metadata { kid media { uri contentType size } } operative { address opType contentId owner access { totalSupply listings { seller price quantity payToken } } } } } } }";
+pub(in crate::api::gateway) const MARKET_CATALOG_QUERY: &str = "query FetchNFTItems($query: NFTItemQueryInput, $filters: FilterPaginationInput) { result: fetchNFTItems(query: $query, filters: $filters) { total data { __typename ... on ProtectedAsset { contractAddress hexTokenID name description contentType tokenURI imageURL price paymentToken priceInUSD views createdAt unpublished access { haveAccess entitlement } channel { address name } metadata { kid media { uri contentType size protectionType previewURL } } operative { address opType contentId owner access { totalSupply listings { seller price quantity payToken } } } } } } }";
 
 const MARKET_CHANNEL_NAMES_QUERY: &str = "query FetchChannelNames($query: ChannelQueryInput, $filters: FilterPaginationInput) { result: fetchChannels(query: $query, filters: $filters) { total data { address name } } }";
 const CHANNEL_NAMES_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -846,6 +1103,27 @@ fn market_catalog_item(
         .and_then(serde_json::Value::as_array)
         .map(|listings| listings.iter().filter_map(market_catalog_offer).collect())
         .unwrap_or_default();
+    let media_category = bounded_directory_text(
+        metadata
+            .and_then(|value| value.get("media"))
+            .and_then(|value| value.get("contentType")),
+    )
+    .to_ascii_lowercase();
+    let top_category = bounded_directory_text(entry.get("contentType")).to_ascii_lowercase();
+    let content_category = if media_category.is_empty()
+        || (media_category == "other" && !top_category.is_empty() && top_category != "other")
+    {
+        top_category
+    } else {
+        media_category
+    };
+    let protection_types = parse_protection_types(
+        metadata
+            .and_then(|value| value.get("media"))
+            .and_then(|value| value.get("protectionType")),
+    );
+    let playback_compatibility = classify_playback_compatibility(&protection_types);
+    let channel_name = bounded_directory_text(entry.pointer("/channel/name"));
     Some(MarketCatalogItem {
         item,
         asset_uri: if metadata_cid.is_empty() {
@@ -856,7 +1134,7 @@ fn market_catalog_item(
         offers,
         card_action: CardAction::from_index_access(entry.get("access")),
         ledger,
-        channel_name: String::new(),
+        channel_name,
         token_id,
         operative: evm_address(operative.and_then(|value| value.get("address")))
             .unwrap_or_default(),
@@ -875,12 +1153,9 @@ fn market_catalog_item(
         .unwrap_or_default(),
         metadata_cid,
         display_name: bounded_directory_text(entry.get("name")),
-        content_category: bounded_directory_text(
-            metadata
-                .and_then(|value| value.get("media"))
-                .and_then(|value| value.get("contentType")),
-        )
-        .to_ascii_lowercase(),
+        content_category,
+        protection_types,
+        playback_compatibility,
         price,
         pay_token,
         quantity: listing
@@ -1145,6 +1420,14 @@ pub(in crate::api::gateway) struct MarketCatalogItem {
     pub display_name: String,
     #[serde(rename = "contentCategory")]
     pub content_category: String,
+    #[serde(
+        rename = "protectionTypes",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub protection_types: Vec<String>,
+    #[serde(rename = "playbackCompatibility")]
+    pub playback_compatibility: &'static str,
     pub price: String,
     #[serde(rename = "payToken")]
     pub pay_token: String,

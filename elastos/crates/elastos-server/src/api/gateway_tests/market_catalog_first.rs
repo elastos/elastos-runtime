@@ -459,3 +459,136 @@ async fn catalog_page_request_carries_the_sort_kind_and_offset() {
     );
     assert_eq!(body["variables"]["query"]["contentType"], json!(["video"]));
 }
+
+#[tokio::test]
+async fn catalog_classified_scan_surfaces_capitalized_and_other_elastos_items_and_tags_lit() {
+    let items = json!([
+        {
+            "contractAddress": "0x1111111111111111111111111111111111111111",
+            "hexTokenID": "0x1",
+            "name": "Other PDF V1",
+            "contentType": "Other",
+            "tokenURI": "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/metadata.json",
+            "createdAt": 1790138251000u64,
+            "channel": { "address": "0x1111111111111111111111111111111111111111", "name": "Studio Alpha" },
+            "metadata": { "media": { "contentType": "Other", "protectionType": ["cenc:elastos-pq-hybrid-threshold-v1"] } }
+        },
+        {
+            "contractAddress": "0x1111111111111111111111111111111111111111",
+            "hexTokenID": "0x2",
+            "name": "Cap Video V1",
+            "contentType": "Video",
+            "createdAt": 1790138252000u64,
+            "metadata": { "media": { "contentType": "Video", "protectionType": ["cenc:elastos-pq-hybrid-threshold-v1"] } }
+        },
+        {
+            "contractAddress": "0x1111111111111111111111111111111111111111",
+            "hexTokenID": "0x3",
+            "name": "Cap Image V1",
+            "contentType": "Image",
+            "createdAt": 1790138253000u64,
+            "metadata": { "media": { "contentType": "Image", "protectionType": ["cenc:elastos-pq-hybrid-threshold-v1"] } }
+        },
+        {
+            "contractAddress": "0x1111111111111111111111111111111111111111",
+            "hexTokenID": "0x4",
+            "name": "Lit Film",
+            "contentType": "video",
+            "createdAt": 1790138254000u64,
+            "metadata": { "media": { "contentType": "video", "protectionType": ["cenc:lit-aes-gcm-v3"] } }
+        },
+        {
+            "contractAddress": "0x1111111111111111111111111111111111111111",
+            "hexTokenID": "0x5",
+            "name": "Legacy V0",
+            "contentType": "document",
+            "createdAt": 1790138255000u64,
+            "metadata": { "media": { "contentType": "application/pdf", "protectionType": ["cenc:elastos-pq-hybrid-threshold-v0"] } }
+        }
+    ]);
+    let body =
+        serde_json::json!({ "data": { "result": { "total": 5, "data": items } } }).to_string();
+    let reply: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_boxed_str(),
+    );
+    let (endpoint, seen) = spawn_recording_server(reply).await;
+    let dir = super::market_directory::approved_market_directory();
+
+    let other = fetch_market_catalog_classified_at(
+        dir.path(),
+        &base_source(),
+        &endpoint,
+        test_timeouts(),
+        None,
+        MarketCatalogPage::from_query(&MarketCatalogPageQuery {
+            kind: Some("other".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(other.total, Some(1));
+    assert_eq!(other.items[0].display_name, "Other PDF V1");
+    assert_eq!(other.items[0].channel_name, "Studio Alpha");
+    assert_eq!(other.items[0].playback_compatibility, "elastos");
+
+    let videos = fetch_market_catalog_classified_at(
+        dir.path(),
+        &base_source(),
+        &endpoint,
+        test_timeouts(),
+        None,
+        MarketCatalogPage::from_query(&MarketCatalogPageQuery {
+            kind: Some("videos".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(videos.total, Some(2));
+    assert_eq!(videos.items[0].playback_compatibility, "elastos");
+    assert_eq!(videos.items[1].playback_compatibility, "incompatible_lit");
+
+    let images = fetch_market_catalog_classified_at(
+        dir.path(),
+        &base_source(),
+        &endpoint,
+        test_timeouts(),
+        None,
+        MarketCatalogPage::from_query(&MarketCatalogPageQuery {
+            kind: Some("images".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(images.total, Some(1));
+    assert_eq!(images.items[0].display_name, "Cap Image V1");
+
+    let docs = fetch_market_catalog_classified_at(
+        dir.path(),
+        &base_source(),
+        &endpoint,
+        test_timeouts(),
+        None,
+        MarketCatalogPage::from_query(&MarketCatalogPageQuery {
+            kind: Some("documents".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(docs.total, Some(1));
+    assert_eq!(docs.items[0].playback_compatibility, "elastos_legacy");
+
+    // All four shelf reads coalesced onto a single unfiltered index scan.
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    let (_, req_body) = requests[0].split_once("\r\n\r\n").unwrap();
+    let req_json: Value = serde_json::from_str(req_body).unwrap();
+    assert!(req_json["variables"]["query"].get("contentType").is_none());
+}
