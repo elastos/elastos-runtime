@@ -588,6 +588,13 @@ pub(in crate::api::gateway) async fn creator_channel_create(
             }))
             .into_response();
         }
+        Ok(StageOutcome::Expired) => {
+            return Json(serde_json::json!({
+                "status": "expired",
+                "effect_id": tx_request.effect_id,
+            }))
+            .into_response();
+        }
         Ok(StageOutcome::CannotLand) => {
             return creator_channel_error_response(
                 StatusCode::CONFLICT,

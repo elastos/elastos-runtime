@@ -13,6 +13,7 @@ pub(crate) enum RuntimeCustodyBuyStage {
     ChainSettlement,
     AccessEvidence,
     Declined,
+    Expired,
 }
 
 impl RuntimeCustodyBuyStage {
@@ -24,6 +25,7 @@ impl RuntimeCustodyBuyStage {
             Self::ChainSettlement => "chain_settlement",
             Self::AccessEvidence => "access_evidence",
             Self::Declined => "declined",
+            Self::Expired => "expired",
         }
     }
 
@@ -35,7 +37,7 @@ impl RuntimeCustodyBuyStage {
             | Self::ExternalWalletResult
             | Self::ChainSettlement
             | Self::AccessEvidence => true,
-            Self::Declined => false,
+            Self::Declined | Self::Expired => false,
         }
     }
 
@@ -90,6 +92,15 @@ impl RuntimeCustodyBuyProgress {
     pub(crate) const fn declined() -> Self {
         Self {
             stage: RuntimeCustodyBuyStage::Declined,
+            approval: None,
+            fee_replacement_effect_id: None,
+        }
+    }
+
+    /// An unanswered unsigned approval expired before anything was signed.
+    pub(crate) const fn expired() -> Self {
+        Self {
+            stage: RuntimeCustodyBuyStage::Expired,
             approval: None,
             fee_replacement_effect_id: None,
         }
@@ -185,6 +196,10 @@ impl std::fmt::Display for RuntimeCustodyBuyProgress {
             RuntimeCustodyBuyStage::Declined => write!(
                 formatter,
                 "This purchase was declined in the wallet, so it did not go ahead"
+            ),
+            RuntimeCustodyBuyStage::Expired => write!(
+                formatter,
+                "This purchase approval expired before anything was signed. Try again."
             ),
         }
     }

@@ -431,7 +431,7 @@ fn effect_outcomes_and_service_access_history_persist_across_restarts() {
     );
     assert_eq!(
         effect_outcome_for_state(TransactionEffectState::Indeterminate, false, false),
-        Some(("approved", "Check wallet or network status"))
+        Some(("unknown", "Outcome unknown — check network status"))
     );
     assert_eq!(
         effect_outcome_for_state(TransactionEffectState::Prepared, false, false),

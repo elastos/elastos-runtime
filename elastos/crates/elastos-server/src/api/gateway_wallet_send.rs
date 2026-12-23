@@ -25,13 +25,20 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
         );
         return (status, public_wallet_send_error_message(status, &raw)).into_response();
     }
+    let client_intent_id = match validate_client_intent_id(input.client_intent_id.as_deref()) {
+        Ok(id) => id,
+        Err((status, message)) => return (status, message).into_response(),
+    };
     let context = launch.context.clone();
-    let step_up_request = serde_json::json!({
+    let mut step_up_request = serde_json::json!({
         "account_id": input.account_id,
         "chain_namespace": input.chain_namespace,
         "to": input.to,
         "amount": input.amount,
     });
+    if let Some(intent_id) = client_intent_id {
+        step_up_request["client_intent_id"] = serde_json::Value::String(intent_id.to_string());
+    }
     let step_up = match consume_or_recover_passkey_step_up_effect(
         &state.data_dir,
         &input.step_up_token,
@@ -49,16 +56,27 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
             return system_error_response(err);
         }
     };
-    let effect_id = match runtime_transaction_effect_id(
-        NATIVE_TRANSACTION_SOURCE,
-        &authority,
-        &serde_json::json!({
-            "step_up_id": step_up.step_up_id,
-            "request_sha256": step_up.request_sha256,
-        }),
-    ) {
-        Ok(effect_id) => effect_id,
-        Err(err) => return system_error_response(err),
+    let effect_id = match client_intent_id {
+        Some(intent_id) => {
+            match native_send_intent_effect_id(
+                authority.verified_context().principal_id(),
+                intent_id,
+            ) {
+                Ok(effect_id) => effect_id,
+                Err(err) => return system_error_response(err),
+            }
+        }
+        None => match runtime_transaction_effect_id(
+            NATIVE_TRANSACTION_SOURCE,
+            &authority,
+            &serde_json::json!({
+                "step_up_id": step_up.step_up_id,
+                "request_sha256": step_up.request_sha256,
+            }),
+        ) {
+            Ok(effect_id) => effect_id,
+            Err(err) => return system_error_response(err),
+        },
     };
     match wallet_send_transaction(&state, &context, &authority, &input, &effect_id, &step_up).await
     {
@@ -73,6 +91,51 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
             (status, public_wallet_send_error_message(status, &message)).into_response()
         }
     }
+}
+
+fn validate_client_intent_id(
+    raw: Option<&str>,
+) -> Result<Option<&str>, (StatusCode, &'static str)> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if (16..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Ok(Some(value))
+    } else {
+        Err((StatusCode::BAD_REQUEST, "Invalid send intent identifier."))
+    }
+}
+
+pub(in crate::api::gateway) fn wallet_send_outcome(
+    completion: &RuntimeTransactionCompletion,
+) -> &'static str {
+    let receipt_status = completion
+        .receipt
+        .as_ref()
+        .and_then(|r| r.pointer("/receipt/status").or_else(|| r.get("status")))
+        .and_then(serde_json::Value::as_str);
+    if receipt_status == Some("0x0") {
+        return "reverted";
+    }
+    if !completion.completion_pending && receipt_status == Some("0x1") {
+        return "confirmed";
+    }
+    if completion.completion_error.as_deref().is_some_and(|err| {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("indeterminate")
+            || lower.contains("reconciliation was unavailable")
+            || lower.contains("could not independently determine")
+    }) {
+        return "unknown";
+    }
+    if !completion.transaction_hash.trim().is_empty() {
+        return "submitted";
+    }
+    "approved"
 }
 
 fn validate_wallet_send_request_inputs(
@@ -128,6 +191,9 @@ fn public_wallet_send_error_message(status: StatusCode, raw: &str) -> &'static s
     {
         return "Enter a valid amount greater than zero.";
     }
+    if status == StatusCode::CONFLICT && lower.contains("intent identifier was reused") {
+        return "This send request does not match an earlier send with the same intent.";
+    }
     if lower.contains("not linked") {
         return "Selected wallet address is not linked on this Home.";
     }
@@ -168,7 +234,25 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
     step_up: &PasskeyStepUpEffectIdentity,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     let (network, value) = validate_wallet_send_request_inputs(input)?;
-    let approval = if step_up.recovered {
+    let existing_intent = if input.client_intent_id.is_some() {
+        find_matching_native_send_intent(
+            state,
+            authority.verified_context().principal_id(),
+            effect_id,
+            &input.account_id,
+            &input.chain_namespace,
+            network,
+            &input.to,
+            &value,
+        )?
+    } else {
+        None
+    };
+    let approval_effect_id = if let Some(existing_id) = existing_intent {
+        // Reconcile the existing send effect on retry/lost-response/restart
+        // without creating a second approval or broadcasting again.
+        existing_id
+    } else if step_up.recovered {
         resume_runtime_native_transaction_approval(
             state,
             authority,
@@ -177,6 +261,7 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
             &step_up.request_sha256,
         )
         .await?
+        .effect_id
     } else {
         let accounts = system_wallet_accounts_summary(state, authority).await;
         let Some(account) = accounts.accounts.iter().find(|account| {
@@ -219,11 +304,17 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
             },
         )
         .await?
+        .effect_id
+    };
+    let lookup = if input.client_intent_id.is_some() {
+        RuntimeTransactionLookup::NativeSendIntentEffectId(&approval_effect_id)
+    } else {
+        RuntimeTransactionLookup::EffectId(&approval_effect_id)
     };
     let completion = complete_runtime_transaction_effect(
         state,
         authority,
-        RuntimeTransactionLookup::EffectId(&approval.effect_id),
+        lookup,
         None,
         Some(RuntimeManagedTransactionApproval {
             context,
@@ -232,6 +323,7 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
         }),
     )
     .await?;
+    let send_outcome = wallet_send_outcome(&completion);
     let public_completion_error = completion
         .completion_error
         .as_deref()
@@ -243,6 +335,7 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
         "approval_request": completion.approval_request,
         "signed_result": completion.signed_result,
         "receipt": completion.receipt,
+        "send_outcome": send_outcome,
         "completion_status": if completion.completion_pending { "pending" } else { "complete" },
         "completion_error": public_completion_error,
     }))

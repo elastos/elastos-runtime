@@ -67,7 +67,7 @@ pub(in crate::api::gateway) fn effect_outcome_for_state(
         }
         TransactionEffectState::Signed => Some(("approved", "Signed — awaiting broadcast")),
         TransactionEffectState::Indeterminate => {
-            Some(("approved", "Check wallet or network status"))
+            Some(("unknown", "Outcome unknown — check network status"))
         }
         TransactionEffectState::Prepared | TransactionEffectState::ApprovalPending => None,
     }
@@ -88,11 +88,63 @@ pub(in crate::api::gateway) fn approval_effect_outcomes(
                         || effect
                             .receipt
                             .as_ref()
-                            .and_then(|r| r.get("status"))
+                            .and_then(|r| r.pointer("/receipt/status").or_else(|| r.get("status")))
                             .and_then(Value::as_str)
                             == Some("0x0");
                     effect_outcome_for_state(effect.state, reverted, effect.stale_nonce_retired)
                         .map(|outcome| (effect.approval_request_id, outcome))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(in crate::api::gateway) fn wallet_activity_outcome_for_effect(
+    state: TransactionEffectState,
+    reverted: bool,
+    stale_nonce_retired: bool,
+) -> Option<&'static str> {
+    if reverted {
+        return Some("reverted");
+    }
+    if stale_nonce_retired {
+        return Some("expired");
+    }
+    match state {
+        TransactionEffectState::Complete => Some("confirmed"),
+        TransactionEffectState::Indeterminate => Some("unknown"),
+        TransactionEffectState::ReceiptConfirmed
+        | TransactionEffectState::CompletionPending
+        | TransactionEffectState::BroadcastInFlight => Some("submitted"),
+        TransactionEffectState::Signed => Some("approved"),
+        TransactionEffectState::Prepared | TransactionEffectState::ApprovalPending => None,
+    }
+}
+
+pub(in crate::api::gateway) fn approval_wallet_activity_outcomes(
+    state: &GatewayState,
+    principal_id: &str,
+) -> std::collections::HashMap<String, &'static str> {
+    load_transaction_effect_store(state, principal_id)
+        .ok()
+        .map(|store| {
+            store
+                .effects
+                .into_iter()
+                .filter_map(|effect| {
+                    let reverted = effect.finalized_creator_revert
+                        || effect
+                            .receipt
+                            .as_ref()
+                            .and_then(|r| r.pointer("/receipt/status").or_else(|| r.get("status")))
+                            .and_then(Value::as_str)
+                            == Some("0x0");
+                    wallet_activity_outcome_for_effect(
+                        effect.state,
+                        reverted,
+                        effect.stale_nonce_retired,
+                    )
+                    .map(|outcome| (effect.approval_request_id, outcome))
                 })
                 .collect()
         })
@@ -155,8 +207,10 @@ pub(in crate::api::gateway) struct RuntimeManagedTransactionApproval<'a> {
     pub(in crate::api::gateway) capsule_id: &'static str,
 }
 
+#[allow(clippy::enum_variant_names)]
 pub(in crate::api::gateway) enum RuntimeTransactionLookup<'a> {
     EffectId(&'a str),
+    NativeSendIntentEffectId(&'a str),
     ApprovalId(&'a str),
 }
 
@@ -205,6 +259,63 @@ pub(in crate::api::gateway) fn runtime_transaction_effect_id(
         "stable_binding": stable_binding,
     }))?;
     Ok(format!("transaction-effect:sha256:{digest}"))
+}
+
+pub(in crate::api::gateway) fn native_send_intent_effect_id(
+    principal_id: &str,
+    client_intent_id: &str,
+) -> anyhow::Result<String> {
+    if !valid_bounded_text(principal_id, 256) || !valid_bounded_text(client_intent_id, 64) {
+        anyhow::bail!("invalid native send intent binding");
+    }
+    let digest = runtime_transaction_request_sha256(&json!({
+        "domain": "elastos.wallet.native-send-intent/v1",
+        "source": NATIVE_TRANSACTION_SOURCE,
+        "principal_id": principal_id,
+        "client_intent_id": client_intent_id,
+    }))?;
+    Ok(format!("transaction-effect:sha256:{digest}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::api::gateway) fn find_matching_native_send_intent(
+    state: &GatewayState,
+    principal_id: &str,
+    effect_id: &str,
+    account_id: &str,
+    chain_namespace: &str,
+    network: &str,
+    to: &str,
+    value: &str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let store = match load_transaction_effect_store(state, principal_id) {
+        Ok(store) => store,
+        Err(_) => return Ok(None),
+    };
+    let Some(existing) = store
+        .effects
+        .into_iter()
+        .find(|effect| effect.effect_id == effect_id)
+    else {
+        return Ok(None);
+    };
+    let existing_to = existing.intent.get("to").and_then(Value::as_str);
+    let existing_value = existing.intent.get("value").and_then(Value::as_str);
+    let existing_data = existing.intent.get("data").and_then(Value::as_str);
+    if existing.source != NATIVE_TRANSACTION_SOURCE
+        || existing.account_id != account_id
+        || existing.chain_namespace != chain_namespace
+        || existing.network != network
+        || !existing_to.is_some_and(|v| v.eq_ignore_ascii_case(to))
+        || existing_value != Some(value)
+        || existing_data != Some("0x")
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Send intent identifier was reused with different transaction details".to_string(),
+        ));
+    }
+    Ok(Some(existing.effect_id))
 }
 
 pub(in crate::api::gateway) fn exact_runtime_transaction_effect_id(
@@ -1029,7 +1140,11 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
             validate_transaction_request(authority, request)?;
             Some((*approval_request_id, request))
         }
-        (RuntimeTransactionLookup::EffectId(_), Some(_)) => {
+        (
+            RuntimeTransactionLookup::EffectId(_)
+            | RuntimeTransactionLookup::NativeSendIntentEffectId(_),
+            Some(_),
+        ) => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "exact approved-request recovery requires approval-id lookup".to_string(),
@@ -1051,7 +1166,8 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                     create_browser_effect_from_approval(state, authority, &mut store, request_id)
                         .await?
                 }
-                RuntimeTransactionLookup::EffectId(_) => {
+                RuntimeTransactionLookup::EffectId(_)
+                | RuntimeTransactionLookup::NativeSendIntentEffectId(_) => {
                     return Err((
                         StatusCode::NOT_FOUND,
                         "Runtime transaction effect not found".to_string(),
@@ -1061,6 +1177,19 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
         }
     };
     if approval_resume.is_some() {
+        require_effect_principal(&store.effects[effect_index], authority)?;
+    } else if matches!(
+        lookup,
+        RuntimeTransactionLookup::NativeSendIntentEffectId(_)
+    ) {
+        if store.effects[effect_index].source != NATIVE_TRANSACTION_SOURCE
+            || authority.verified_context().actor() != WALLET_CAPSULE_ID
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "native send intent recovery is restricted to Wallet native sends".to_string(),
+            ));
+        }
         require_effect_principal(&store.effects[effect_index], authority)?;
     } else {
         require_effect_authority(&store.effects[effect_index], authority)?;

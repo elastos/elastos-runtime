@@ -21,7 +21,10 @@ pub(in crate::api::gateway::gateway_transaction_effects) fn find_effect_index(
     lookup: &RuntimeTransactionLookup<'_>,
 ) -> Option<usize> {
     store.effects.iter().position(|effect| match lookup {
-        RuntimeTransactionLookup::EffectId(effect_id) => effect.effect_id == *effect_id,
+        RuntimeTransactionLookup::EffectId(effect_id)
+        | RuntimeTransactionLookup::NativeSendIntentEffectId(effect_id) => {
+            effect.effect_id == *effect_id
+        }
         RuntimeTransactionLookup::ApprovalId(request_id) => {
             effect.approval_request_id == *request_id
         }

@@ -399,10 +399,20 @@ pub(in crate::api::gateway) async fn wallet_app_external_approval_complete(
     .await
     {
         Ok(mut summary) => {
-            summary.note = Some("Signed by Wallet.".to_string());
+            apply_default_wallet_completion_note(&mut summary);
             Json(summary).into_response()
         }
         Err(err) => system_error_response(err),
+    }
+}
+
+fn apply_default_wallet_completion_note(summary: &mut SystemWalletApprovalsSummary) {
+    let declined_or_dismissed = matches!(
+        summary.receipt_status.as_deref(),
+        Some("declined" | "sent_after_dismissal" | "dismissed")
+    );
+    if summary.note.is_none() && !declined_or_dismissed {
+        summary.note = Some("Signed by Wallet.".to_string());
     }
 }
 
@@ -462,5 +472,35 @@ mod wallet_app_removal_tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn wallet_completion_note_preserves_declined_and_dismissed_notes() {
+        for status in ["declined", "sent_after_dismissal", "dismissed"] {
+            let mut s = SystemWalletApprovalsSummary {
+                receipt_status: Some(status.to_string()),
+                note: None,
+                ..Default::default()
+            };
+            apply_default_wallet_completion_note(&mut s);
+            assert!(
+                s.note.is_none(),
+                "{status} must not be overwritten with Signed by Wallet"
+            );
+            let mut with_note = SystemWalletApprovalsSummary {
+                receipt_status: Some(status.to_string()),
+                note: Some("Original reason".to_string()),
+                ..Default::default()
+            };
+            apply_default_wallet_completion_note(&mut with_note);
+            assert_eq!(with_note.note.as_deref(), Some("Original reason"));
+        }
+        let mut completed = SystemWalletApprovalsSummary {
+            receipt_status: Some("completed".to_string()),
+            note: None,
+            ..Default::default()
+        };
+        apply_default_wallet_completion_note(&mut completed);
+        assert_eq!(completed.note.as_deref(), Some("Signed by Wallet."));
     }
 }

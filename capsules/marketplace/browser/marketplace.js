@@ -140,6 +140,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // { total }), so each shelf is that kind's newest, not a slice of one
     // mixed page. Null when the rows answer one kind or one mixed page.
     catalogShelves: null,
+    catalogFailedShelves: [],
     catalogNextOffset: null,
     catalogLoadingMore: false,
     // The read the rows in `catalog` answer. Rows of another order or kind
@@ -935,9 +936,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const answers = kinds
       ? await Promise.all(kinds.map((kind) => fetchCatalogPage(catalogItemsUrl(0, kind))))
       : [await fetchCatalogPage(catalogItemsUrl(append ? state.catalogNextOffset : 0))];
-    // A landing missing a kind would pass a partial market off as the whole:
-    // it is read whole, or reported unreachable and retried like any read.
-    const answer = answers.every(Boolean) ? answers[0] : null;
+    const answer = answers.some(Boolean) ? (answers.find(Boolean) || null) : null;
     if (!current()) {
       return answer !== null;
     }
@@ -951,6 +950,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       state.catalog = [];
       state.catalogTotal = null;
       state.catalogShelves = null;
+      state.catalogFailedShelves = [];
       state.catalogNextOffset = null;
       state.catalogQuery = "";
       state.catalogReady = false;
@@ -964,29 +964,39 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       .filter(Boolean);
     if (kinds) {
       // Each row keeps the kind the market filed it under; an item filed
-      // under two is shown once, under the first.
+      // under two is shown once, under the first. A single failed shelf is
+      // reported alone without clearing the shelves that answered.
       const seen = new Set();
       state.catalog = [];
       state.catalogShelves = new Map();
+      state.catalogFailedShelves = [];
       kinds.forEach((kind, index) => {
-        for (const row of rowsOf(answers[index])) {
+        const page = answers[index];
+        if (!page) {
+          state.catalogFailedShelves.push(kind);
+          return;
+        }
+        for (const row of rowsOf(page)) {
           const key = cardIdentityKey(row);
           if (!seen.has(key)) {
             seen.add(key);
             state.catalog.push({ ...row, shelfKind: kind });
           }
         }
-        state.catalogShelves.set(kind, { total: catalogCount(answers[index].total) });
+        state.catalogShelves.set(kind, { total: catalogCount(page.total) });
       });
       const totals = [...state.catalogShelves.values()].map((shelf) => shelf.total);
-      state.catalogTotal = totals.every((total) => total !== null) ? totals.reduce((sum, total) => sum + total, 0) : null;
+      state.catalogTotal = totals.length > 0 && totals.every((total) => total !== null)
+        ? totals.reduce((sum, total) => sum + total, 0)
+        : null;
       state.catalogNextOffset = null;
       state.catalogQuery = asked;
-      state.catalogNeedsApproval = answers.some((page) => page.needsApproval === true);
+      state.catalogNeedsApproval = answers.some((page) => page?.needsApproval === true);
       state.catalogReady = true;
       return true;
     }
     state.catalogShelves = null;
+    state.catalogFailedShelves = [];
     // Rows of one kind's view are filed under that kind, as on the landing.
     const rows = rowsOf(answer).map((row) => (state.exploreGroup ? { ...row, shelfKind: state.exploreGroup } : row));
     // A later page may repeat a row the market moved while a person read the
@@ -2256,6 +2266,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         </section>
       `;
     }
+    if (Array.isArray(state.catalogFailedShelves) && state.catalogFailedShelves.length > 0) {
+      const names = state.catalogFailedShelves
+        .map((id) => EXPLORE_GROUPS.find((group) => group.id === id)?.title || id)
+        .join(", ");
+      return `
+        <div class="store-inline-note market-partial-warning" role="status">
+          Couldn’t load ${escapeHtml(names)}. Showing the shelves that answered.
+          <button type="button" class="store-pill" data-action="retry-market">Try again</button>
+        </div>
+      `;
+    }
     return "";
   }
 
@@ -2652,6 +2673,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     if (state === "soldout") {
       return `<span class="tag right sold">Sold out</span>`;
+    }
+    if (listing?.playbackCompatibility === "incompatible_lit") {
+      return `<span class="tag right sold">Lit · not playable</span>`;
+    }
+    if (listing?.playbackCompatibility === "incompatible") {
+      return `<span class="tag right sold">Not playable here</span>`;
+    }
+    if (listing?.playbackCompatibility === "elastos_legacy") {
+      return `<span class="tag right">Legacy format</span>`;
     }
     return "";
   }
@@ -3566,7 +3596,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   // `verified` needs no note, and `unknown` (R46) has nothing true to say
   // about where the item opens, so both say nothing; Buy stays enabled.
-  function offerSheetReadabilityCopy(readability) {
+  function offerSheetReadabilityCopy(readability, compatibility = "unknown") {
+    if (compatibility === "incompatible_lit") {
+      return "Protected with Lit — not playable in ElastOS";
+    }
+    if (compatibility === "incompatible") {
+      return "Unsupported protection — not playable in ElastOS";
+    }
+    if (compatibility === "elastos_legacy") {
+      return "Older ElastOS format — playback may not be supported";
+    }
     if (readability === "unverified") {
       return "Not yet verified to open here";
     }
@@ -3783,7 +3822,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // offers are for a person who does not own it yet.
     const properties = listing.accessState === "purchased";
     // The properties say where the item opens, so the header does not.
-    const readabilityCopy = properties ? "" : offerSheetReadabilityCopy(listing.asset.readability);
+    const catalogRow = state.catalog.find((entry) => catalogLedgerKey(entry) === catalogLedgerKey(listing.item));
+    const compatibility = listing.playbackCompatibility || catalogRow?.playbackCompatibility || "unknown";
+    const readabilityCopy = properties ? "" : offerSheetReadabilityCopy(listing.asset.readability, compatibility);
     const ownership = offerSheetOwnershipCopy(listing.accessState);
     const inProgress = ownership ? null : offerItemPurchaseInProgress(listing);
     // A purchase Runtime recorded keeps its row even when its seller no
@@ -3802,6 +3843,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (elsewhere) {
       notes.push(CUSTODY_ELSEWHERE_COPY);
     }
+    if (!properties && compatibility === "incompatible_lit") {
+      notes.push("Protected with Lit. This item cannot be played or opened in ElastOS yet.");
+    } else if (!properties && compatibility === "incompatible") {
+      notes.push("This item uses a protection format ElastOS cannot play or open yet.");
+    } else if (!properties && compatibility === "elastos_legacy") {
+      notes.push("This item uses an older ElastOS protection format; playback may not be supported.");
+    }
     if (ownership) {
       notes.push(`${ownership}.`);
     } else if (checkAccess) {
@@ -3810,11 +3858,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (downloadState.status) {
       notes.push(downloadState.status);
     }
-    const needsPoolConnect = !elsewhere && !ownership && !properties
-      && state.defaultPoolStatus === "needs_connect";
-    if (needsPoolConnect) {
-      notes.push("First-time setup: connect the default hosting pool so this Home can download and play your purchase.");
-    }
+    // Only offer default-pool connection when Runtime actually reports this
+    // item's pool is unreachable (`custody_elsewhere`), never as an upfront gate.
+    const needsPoolConnect = false;
     const pending = pendingOfferBuys.get(offerPurchaseKey(listing));
     const pendingNote = pending && (!pending.paused || pending.stage === "external_wallet_result")
       ? buyStateNote(pending)
@@ -3835,9 +3881,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       channelName: listing.asset.channelName,
     });
     const offerAvatarInitial = (offerChannel || listing.asset.title || "E").trim().charAt(0).toUpperCase() || "E";
-    const catalogRow = state.catalog.find((entry) => catalogLedgerKey(entry) === catalogLedgerKey(listing.item));
     const opType = Number(listing.opType || catalogRow?.opType) || 0;
-    const rightsSummary = listing.asset.readability === "foreign"
+    const rightsSummary = compatibility === "incompatible_lit"
+      ? "Protected with Lit — not playable in ElastOS. Opens on ela.city after purchase."
+      : listing.asset.readability === "foreign"
       ? "Opens on ela.city after purchase."
       : opType === 2
       ? "Authorized local playback in ElastOS. Includes on-chain resale rights (in-app relisting arrives in the next release)."
@@ -4265,6 +4312,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return;
       }
       if (outcome.kind === "unavailable") {
+        // Keep an already-broadcast/reconciling purchase open so the buyer can
+        // refresh its settlement state instead of assuming nothing was paid.
+        if (active && (active.stage === "chain_settlement" || active.stage === "external_wallet_result")) {
+          pendingOfferBuys.set(key, { ...active, paused: true });
+          showToast("Waiting to confirm on chain. Check Wallet or retry to refresh status.", true);
+          renderOfferSheetIfShowing(listing.item);
+          return;
+        }
         // Runtime could not reach the market or the chain (R48). Nothing
         // was bought; the same Buy tries again.
         pendingOfferBuys.delete(key);
@@ -4284,13 +4339,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         await new Promise((resolve) => { window.setTimeout(resolve, BUY_POLL_MS); });
         continue;
       }
-      // failed -- a real failed purchase, including a declined approval,
-      // which is the person's own decision and nothing this loop retries on
-      // their behalf.
+      // failed -- a real failed purchase, including a declined or expired
+      // unsigned approval, which stops polling cleanly.
       pendingOfferBuys.delete(key);
       showToast(
         outcome.stage === "declined"
           ? "You declined this in your wallet."
+          : outcome.stage === "expired"
+          ? "Approval expired before anything was signed. Try again."
           : buyRefusalCopy(answer) || "The purchase did not finish.",
         true,
       );

@@ -253,15 +253,53 @@ export function createWalletSendFlow({
     return sendUnavailableReason(account) || "Ready to sign on this device.";
   }
 
+  const pendingSendIntents = new Map();
+
+  function sendIntentKey(account, amount, to) {
+    return `elastos:wallet:send-intent:${account.account_id}:${account.chain_namespace}:${String(to || "").toLowerCase()}:${String(amount || "").trim()}`;
+  }
+
+  function getOrCreateSendIntentId(account, amount, to) {
+    const key = sendIntentKey(account, amount, to);
+    for (const store of [window.localStorage, window.sessionStorage]) {
+      try {
+        const saved = store?.getItem(key);
+        if (saved && /^[A-Za-z0-9_-]{16,64}$/.test(saved)) return saved;
+      } catch {}
+    }
+    if (pendingSendIntents.has(key)) return pendingSendIntents.get(key);
+    const created = (window.crypto?.randomUUID?.() || `send-${Date.now()}-${Math.random().toString(16).slice(2)}`).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+    const id = created.length >= 16 ? created : `${created}${"0".repeat(16 - created.length)}`;
+    pendingSendIntents.set(key, id);
+    for (const store of [window.localStorage, window.sessionStorage]) {
+      try {
+        store?.setItem(key, id);
+      } catch {}
+    }
+    return id;
+  }
+
+  function clearSendIntentId(account, amount, to) {
+    const key = sendIntentKey(account, amount, to);
+    pendingSendIntents.delete(key);
+    for (const store of [window.localStorage, window.sessionStorage]) {
+      try {
+        store?.removeItem(key);
+      } catch {}
+    }
+  }
+
   async function sendTransactionFromReview(account, amount, to, button) {
     setBusy(button, true);
     showStatus("Confirm with your passkey to sign.", "muted");
     try {
+      const clientIntentId = getOrCreateSendIntentId(account, amount, to);
       const intent = {
         account_id: account.account_id,
         chain_namespace: account.chain_namespace,
         to,
         amount,
+        client_intent_id: clientIntentId,
       };
       const stepUpToken = await requestPasskeyStepUp("wallet.send", intent);
       const payload = await fetchJson("/api/apps/wallet/wallet/send", {
@@ -273,13 +311,24 @@ export function createWalletSendFlow({
         }),
       });
       const hash = readText(payload.transaction_hash);
+      const outcome = readText(payload.send_outcome)
+        || (payload.completion_status === "complete" ? "confirmed" : "submitted");
+      if (outcome === "confirmed" || outcome === "reverted") {
+        clearSendIntentId(account, amount, to);
+      }
       closeModal();
-      showStatus(
-        hash ? `Transaction sent: ${shortAddress(hash)}` : "Transaction sent.",
-        "success",
-      );
+      const [message, tone] = outcome === "reverted"
+        ? [hash ? `Transaction reverted: ${shortAddress(hash)}` : "Transaction reverted.", "error"]
+        : outcome === "unknown"
+        ? ["Transaction outcome unknown — check network status before retrying.", "muted"]
+        : outcome === "submitted"
+        ? [hash ? `Transaction submitted: ${shortAddress(hash)}` : "Transaction submitted — awaiting confirmation.", "muted"]
+        : outcome === "approved"
+        ? ["Approved — awaiting broadcast.", "muted"]
+        : [hash ? `Transaction confirmed: ${shortAddress(hash)}` : "Transaction confirmed.", "success"];
+      showStatus(message, tone);
       notifyHomeSummaryChanged();
-      recordCompletedSendActivity(payload, account);
+      recordSendActivity(payload, account, outcome);
       await refreshWalletState();
       schedulePostSendBalanceRefresh();
     } catch (error) {
@@ -289,23 +338,31 @@ export function createWalletSendFlow({
     }
   }
 
-  function recordCompletedSendActivity(payload, account) {
+  function recordSendActivity(payload, account, outcome) {
     const request = payload && payload.approval_request;
     if (!request || !request.request_id) {
       return;
     }
-    const completed = {
+    const status = outcome === "confirmed"
+      ? "completed"
+      : outcome === "reverted"
+      ? "failed"
+      : "approved";
+    const entry = {
       ...request,
-      status: "completed",
+      status,
+      effect_outcome: outcome,
       capsule_id: "wallet",
       address: request.address || account.address,
-      completed_at: Math.floor(Date.now() / 1000),
+      completed_at: outcome === "confirmed" || outcome === "reverted"
+        ? Math.floor(Date.now() / 1000)
+        : request.completed_at,
       transaction_hash: readText(payload.transaction_hash),
     };
     const currentRequests = getCurrentRequests();
     const nextRequests = [
-      completed,
-      ...currentRequests.filter((item) => item.request_id !== completed.request_id),
+      entry,
+      ...currentRequests.filter((item) => item.request_id !== entry.request_id),
     ];
     setCurrentRequests(nextRequests);
     renderActivity(nextRequests);

@@ -103,6 +103,7 @@ const BUY_OFFER_STAGES = [
   "chain_settlement",
   "access_evidence",
   "declined",
+  "expired",
 ];
 // The typed answers that carry `current`: an offer, or `null`.
 // `terms_changed`: the seller's fresh offer, `null` once it is gone.

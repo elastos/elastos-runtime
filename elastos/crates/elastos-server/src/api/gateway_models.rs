@@ -487,6 +487,8 @@ struct WalletSendTransactionRequest {
     to: String,
     amount: String,
     step_up_token: String,
+    #[serde(default)]
+    client_intent_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -676,6 +678,8 @@ struct SystemWalletApprovalsSummary {
 struct SystemWalletApprovalSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     wallet_outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effect_outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requesting_app_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1342,6 +1342,7 @@ async fn drive_runtime_market_purchase(
                 if matches!(
                     outcome,
                     RuntimeCustodyPurchaseStageOutcome::Declined
+                        | RuntimeCustodyPurchaseStageOutcome::Expired
                         | RuntimeCustodyPurchaseStageOutcome::CannotLand
                 ) {
                     retire_runtime_market_attempt(state, &purchase)?;
@@ -1428,6 +1429,7 @@ async fn drive_runtime_market_purchase(
                 if matches!(
                     outcome,
                     RuntimeCustodyPurchaseStageOutcome::Declined
+                        | RuntimeCustodyPurchaseStageOutcome::Expired
                         | RuntimeCustodyPurchaseStageOutcome::CannotLand
                 ) {
                     retire_runtime_market_attempt(state, &purchase)?;

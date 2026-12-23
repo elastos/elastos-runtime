@@ -41,8 +41,33 @@ function decisionWasDismissed(request) {
   return request.wallet_outcome !== "declined" && (Boolean(request.approved_at) || request.localDecisionKind === "dismissed");
 }
 
+export function activityOutcome(request) {
+  const explicit = readText(request.effect_outcome || request.outcome).toLowerCase();
+  if (["approved", "submitted", "confirmed", "reverted", "unknown"].includes(explicit)) {
+    return explicit;
+  }
+  const receiptStatus = readText(
+    request.receipt?.receipt?.status ?? request.receipt?.status ?? request.receipt_status,
+  ).toLowerCase();
+  if (receiptStatus === "0x0" || receiptStatus === "reverted" || receiptStatus === "failed") {
+    return "reverted";
+  }
+  if (receiptStatus === "0x1" || receiptStatus === "confirmed") {
+    return "confirmed";
+  }
+  const status = readText(request.status);
+  if (request.transaction_hash && status === "completed") return "confirmed";
+  if (request.transaction_hash) return "submitted";
+  return "";
+}
+
 export function activityIcon(request) {
   const status = readText(request.status);
+  const outcome = activityOutcome(request);
+  if (outcome === "reverted") return "×";
+  if (outcome === "unknown") return "?";
+  if (outcome === "submitted" || outcome === "approved") return "…";
+  if (outcome === "confirmed") return "✓";
   if (request.transaction_hash || status === "completed") return "✓";
   if (status === "rejected" && decisionWasDismissed(request)) return "·";
   if (status === "rejected" || status === "expired") return "×";
@@ -52,11 +77,27 @@ export function activityIcon(request) {
 export function activityTitle(request) {
   const status = readText(request.status);
   const capsule = requestingAppName(request);
+  const outcome = activityOutcome(request);
   if (request.transaction_hash && status === "rejected" && decisionWasDismissed(request)) {
     return `${capsule} · Dismissed, but your wallet reported it as sent`;
   }
+  if (outcome === "reverted") {
+    return `${capsule} · Transaction reverted`;
+  }
+  if (outcome === "unknown") {
+    return `${capsule} · Outcome unknown — check network status`;
+  }
+  if (outcome === "submitted") {
+    return `${capsule} · Submitted — awaiting confirmation`;
+  }
+  if (outcome === "approved") {
+    return `${capsule} · Approved — awaiting broadcast`;
+  }
+  if (outcome === "confirmed" && request.transaction_hash) {
+    return `${capsule} · Confirmed transaction`;
+  }
   if (request.transaction_hash) {
-    return `${capsule} · Sent transaction`;
+    return `${capsule} · Submitted — awaiting confirmation`;
   }
   if (status === "completed") {
     return `${capsule} · Approved ${requestOutcomeName(request)}`;

@@ -677,6 +677,7 @@
       if (status === "revoked") return "Revoked";
       if (status === "expired") return "Expired";
       if (status === "failed") return "Failed";
+      if (status === "unknown") return "Unknown";
       return entry?.severity === "attention" ? "Pending" : "";
     }
 

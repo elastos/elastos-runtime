@@ -10,6 +10,7 @@ fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets(
         |request_id: &str, capsule_id: &str, proof_type: &str, connector_id: Option<&str>| {
             SystemWalletApprovalSummary {
                 wallet_outcome: None,
+                effect_outcome: None,
                 requesting_app_name: None,
                 requesting_origin: None,
                 request_id: request_id.to_string(),
