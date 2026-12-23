@@ -618,6 +618,14 @@ textarea {
   gap: 14px;
 }
 
+.file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: -6px;
+}
+
 .drop {
   border: 1.5px dashed var(--line-strong);
   border-radius: var(--radius);
@@ -1198,7 +1206,42 @@ textarea {
 }
 
 .recovery-bundle-nudge {
-  padding: 14px 16px;
+  padding: 10px 14px;
+}
+
+.recovery-bundle-nudge .nudge-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.recovery-bundle-nudge .nudge-summary::-webkit-details-marker {
+  display: none;
+}
+
+.recovery-bundle-nudge .nudge-summary .eyebrow {
+  margin: 0;
+}
+
+.recovery-bundle-nudge .nudge-summary-hint {
+  color: var(--muted);
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.recovery-bundle-nudge .nudge-summary-hint::after {
+  content: " ▾";
+}
+
+.recovery-bundle-nudge[open] .nudge-summary-hint::after {
+  content: " ▴";
+}
+
+.recovery-bundle-nudge .nudge-body {
+  margin-top: 10px;
 }
 
 .recovery-bundle-nudge .nudge-text {

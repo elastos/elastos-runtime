@@ -77,6 +77,7 @@ async function run() {
   let payTokens = [originalToken];
   const progressStarted = Promise.withResolvers();
   const finishProgress = Promise.withResolvers();
+  let customPublishHandler = null;
   const server = createServer(async (req, res) => {
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
@@ -209,7 +210,12 @@ async function run() {
       return;
     }
     if (url.pathname === "/api/provider/object/publish") {
-      publishes.push(await readJsonBody(req));
+      const body = await readJsonBody(req);
+      if (customPublishHandler) {
+        await customPublishHandler(body, req, res);
+        return;
+      }
+      publishes.push(body);
       await progressStarted.promise;
       json(res, { status: "ok", data: {
         listing_uri, content_security: { mint_id, asset_mime, status: "runtime_custody_available" },
@@ -369,17 +375,28 @@ async function run() {
     await recover.click();
     await frame.locator("#drafts-dialog").waitFor({ state: "hidden" });
     assert.equal(await frame.locator("#drop-title").innerText(), "Choose a file");
+    // Missing-file guard: Continue without a file stays on Step 1 and focuses #drop.
+    await frame.locator("#btn-to-step-2").click();
+    assert.equal(await frame.locator("#step-choose").isVisible(), true);
+    assert.equal(await frame.locator("#status-text.err").innerText(), "Choose a file before continuing.");
+    assert.equal(await frame.evaluate(() => document.activeElement?.id), "drop");
+    // Details-only recovery kept title/desc/cover; verify after choosing a replacement file.
+    fileRevision = "rev1";
+    await handoff("details-check.mp4");
     await frame.locator('[data-step-target="step-describe"]').click();
     assert.equal(await frame.locator("#title").inputValue(), "Partial film");
     assert.equal(await frame.locator("#desc").inputValue(), "Another window");
     assert(await frame.locator("#thumb-preview-img").isVisible());
     await frame.locator('[data-step-target="step-publish"]').click();
     assert.equal(await frame.locator("#legal-attest").isChecked(), false);
+    assert(await frame.locator("#submit-button").isDisabled(), "Unchecked rights confirmation must disable submit");
     await frame.locator('[data-step-target="step-choose"]').click();
     assert.equal(await frame.locator("#price-input").inputValue(), "0.");
     assert.equal(await frame.locator("#channel").inputValue(), channel);
     assert.equal(await frame.locator("#preview-enabled").isChecked(), false);
+    await frame.locator("#file-remove-button").click();
     assert(await frame.locator("#preview-panel").isHidden());
+    assert.equal(await frame.locator("#drop-title").innerText(), "Choose a file");
     assert(await save.isDisabled() && await frame.locator("#submit-button").isDisabled());
     assert.equal(drafts.size, 1);
     fileRevision = "rev1";
@@ -415,13 +432,21 @@ async function run() {
     assert.equal(await frame.locator("#currency").inputValue(), "", "A duplicate symbol cannot reprice the saved amount");
     assert(await frame.locator("#submit-button").isDisabled());
     await frame.locator('[data-method="free"]').click();
+    assert(await frame.locator("#submit-button").isDisabled(), "Free waits for rights confirmation");
+    await frame.locator('[data-step-target="step-publish"]').click();
+    await frame.locator("#legal-attest").check();
     assert(await frame.locator("#submit-button").isEnabled(), "Free can use a current token");
+    await frame.locator('[data-step-target="step-choose"]').click();
     assert.equal(await frame.locator("#price-input").inputValue(), "");
     record.draft.fields.access_method = "free";
     payTokens = [replacementToken];
     await browse.click();
     await open.click();
     await frame.locator("#drafts-dialog").waitFor({ state: "hidden" });
+    await frame.locator('[data-step-target="step-publish"]').click();
+    assert.equal(await frame.locator("#legal-attest").isChecked(), false);
+    assert(await frame.locator("#submit-button").isDisabled(), "Free draft must wait for rights confirmation");
+    await frame.locator("#legal-attest").check();
     assert(await frame.locator("#submit-button").isEnabled(), "A saved Free draft can continue when the token changed");
     record.draft.fields.access_method = "buy_once";
     payTokens = [originalToken];
@@ -592,6 +617,84 @@ async function run() {
     await save.click();
     await saved.waitFor({ timeout: 5000 });
     assert.match(uploads.at(-1), /\/Archive \([a-f0-9]{32}\)\.TAR\.GZ$/);
+
+    // Verify Step 1 drop position on 390px phone with compact Recovery Kit nudge.
+    await frame.locator('[data-step-target="step-choose"]').click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const dropBox = await frame.locator("#drop").boundingBox();
+    assert(dropBox && dropBox.y < 430, `Expected Step 1 drop near top on 390px phone, got y=${dropBox?.y}`);
+    console.log(`creator step-1 dropBox.y at 390px = ${dropBox.y}`);
+
+    // Verify recovery controls stay clickable during finalityPending (not trapped in inert #creator-form).
+    const effectId = `transaction-effect:sha256:${"b".repeat(64)}`;
+    let pendingPublishCalls = 0;
+    customPublishHandler = async (_body, _req, res) => {
+      pendingPublishCalls += 1;
+      if (pendingPublishCalls <= 2) {
+        json(res, {
+          status: "error",
+          code: "library_error",
+          message: "Waiting for network confirmation",
+          effect_pending: {
+            schema: "elastos.protected-content.effect-pending/v1",
+            reason: "chain_settlement",
+            awaits_person: false,
+            wait: "finality",
+            fee_replacement: { effect_id: effectId },
+          },
+        });
+        return;
+      }
+      json(res, {
+        status: "ok",
+        data: {
+          listing_uri,
+          terms: { access_method: "free", copies: "0x0", price: "0x0" },
+          content_security: { mint_id, asset_mime, status: "runtime_custody_available" },
+          object: { uri: "localhost://Users/test/Videos/demo.ddrm", metadata: { protected_content: { mint_id, asset_mime } } },
+        },
+      });
+    };
+    await frame.locator("#reset-button").click().catch(() => {});
+    await frame.locator('[data-step-target="step-choose"]').click();
+    await frame.locator("#file-input").setInputFiles({
+      name: "timeout-free.mp4", mimeType: "video/mp4", buffer: Buffer.from("fixture"),
+    });
+    await frame.locator("#channel").selectOption(channel);
+    await frame.locator('[data-method="free"]').click();
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#title").fill("Timeout Free Resume");
+    await frame.locator("#btn-to-step-3").click();
+    await frame.locator("#legal-attest").check();
+    // Simulate clock jump past polling deadline using Date.now override inside frame.
+    await frame.evaluate(() => {
+      const origNow = Date.now.bind(Date);
+      let calls = 0;
+      Date.now = () => {
+        calls += 1;
+        return origNow() + (calls >= 2 ? 35 * 60 * 1000 : 0);
+      };
+    });
+    await frame.locator("#submit-button").click();
+    const checkAgainBtn = frame.locator("#recovery-actions").getByRole("button", { name: "Check again" });
+    await checkAgainBtn.waitFor({ state: "visible", timeout: 10000 });
+    const feeSummary = frame.locator("#fee-replacement summary");
+    await feeSummary.waitFor({ state: "visible", timeout: 5000 });
+    const inertCheck = await frame.evaluate(() => ({
+      recoveryInert: Boolean(document.querySelector("#recovery-actions")?.closest("[inert]")),
+      feeInert: Boolean(document.querySelector("#fee-replacement")?.closest("[inert]")),
+      formInert: Boolean(document.querySelector("#creator-form")?.inert),
+    }));
+    assert.deepEqual(inertCheck, { recoveryInert: false, feeInert: false, formInert: false });
+    await feeSummary.click();
+    assert(await frame.locator("#fee-replacement-hash").isVisible(), "Fee replacement input must open during finalityPending");
+    await checkAgainBtn.click();
+    await checkAgainBtn.click().catch(() => {});
+    await frame.locator("#step-done.active #success-title").waitFor({ state: "visible", timeout: 10000 });
+    assert.equal(await frame.locator("#success-title").innerText(), "Published.");
+    const receiptText = await frame.locator("#receipt-summary-grid").innerText();
+    assert(receiptText.includes("Free") && !receiptText.includes("copies ·"), `Expected Free receipt, got: ${receiptText}`);
+
     assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join("; ")}`);
     console.log("creator-dialog-layout-smoke: OK");
   } finally {

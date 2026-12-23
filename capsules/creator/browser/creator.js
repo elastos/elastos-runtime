@@ -751,6 +751,7 @@ export function protectSubmitDisabled({
   royaltiesValid = true,
   poolReady = true,
   fileRefusal = false,
+  legalAttested = true,
 } = {}) {
   return Boolean(
     submitting ||
@@ -761,7 +762,8 @@ export function protectSubmitDisabled({
     !termsValid ||
     !resellerValid ||
     !royaltiesValid ||
-    !poolReady,
+    !poolReady ||
+    !legalAttested,
   );
 }
 
@@ -978,6 +980,91 @@ export function computeNetCreatorAmount(priceText, token) {
   } catch {
     return "";
   }
+}
+
+export function resaleSplitCopy(resellerCutUnits) {
+  const units = Number.isFinite(resellerCutUnits) ? resellerCutUnits : 900;
+  if (units < 0 || units > 950) {
+    return "Maximum reseller share is 95% (contract limit).";
+  }
+  const resellerPct = Number((units / 10).toFixed(1));
+  const royaltyPct = Number(((1000 - units) / 10).toFixed(1));
+  return `Reseller keeps ${resellerPct}% · royalty holders share ${royaltyPct}% on resales`;
+}
+
+export function computePayoutBreakdown(priceText, token, rows) {
+  const empty = { netText: "Enter a price", detailText: "", summaryText: "Enter a price", perPayee: [], isMultiPayee: false };
+  if (!token || !Number.isInteger(token.decimals)) return empty;
+  let base;
+  try {
+    base = BigInt(scaleAmountToBaseUnits(priceText, token.decimals, token.symbol));
+  } catch {
+    return empty;
+  }
+  const list = Array.isArray(rows) ? rows : [];
+  const creatorRows = list.filter((row) => row && !row.protocol);
+  const perPayee = list
+    .filter((row) => row && row.royalty !== "" && Number.isFinite(Number(row.royalty)))
+    .map((row) => {
+      const pct = Number(row.royalty);
+      const units = BigInt(Math.round(pct * 10));
+      const amount = (base * units) / 1000n;
+      const rawAddr = String(row.address || "").trim();
+      const label = row.protocol
+        ? "Protocol"
+        : /^0x[0-9a-fA-F]{40}$/.test(rawAddr)
+        ? `${rawAddr.slice(0, 6)}…${rawAddr.slice(-4)}`
+        : rawAddr || "Payee";
+      return {
+        label,
+        pct,
+        units: Number(units),
+        protocol: Boolean(row.protocol),
+        amount: `${formatBaseUnits(amount.toString(), token.decimals)} ${token.symbol}`,
+      };
+    });
+  const isMultiPayee = creatorRows.length > 1;
+  const totalNet = `${formatBaseUnits(((base * 95n) / 100n).toString(), token.decimals)} ${token.symbol}`;
+  if (isMultiPayee && perPayee.length) {
+    const parts = perPayee.map((p) => `${p.label}: ${p.amount} (${p.pct}%)`).join(" · ");
+    return {
+      netText: `${totalNet} creator pool`,
+      detailText: parts,
+      summaryText: parts,
+      perPayee,
+      isMultiPayee: true,
+    };
+  }
+  return {
+    netText: `${totalNet} per copy`,
+    detailText: "95% creator payout · 5% protocol share on primary sales",
+    summaryText: `${totalNet} per copy`,
+    perPayee,
+    isMultiPayee: false,
+  };
+}
+
+export function formatReceiptTerms(published, terms, payTokens, fallback = {}) {
+  const recorded = published?.terms || published?.content_security?.terms || null;
+  const recordedText = formatRecordedTerms(recorded, payTokens);
+  if (recordedText) return recordedText;
+  if (terms && typeof terms === "object") {
+    const copiesRaw = String(terms.copies ?? "").trim();
+    if (copiesRaw === "0x0" || copiesRaw === "0" || terms.access_method === "free") {
+      return "Free";
+    }
+    const directText = formatRecordedTerms(terms, payTokens);
+    if (directText) return directText;
+  }
+  if (fallback.isPaid === false) return "Free";
+  const copies = String(fallback.copies || "").trim();
+  const price = String(fallback.price || "").trim();
+  const symbol = String(fallback.symbol || "").trim();
+  if (copies && price && symbol) {
+    return `${copies} ${copies === "1" ? "copy" : "copies"} · ${price} ${symbol}`;
+  }
+  if (published?.content_security?.copies === "0x0") return "Free";
+  return "Published";
 }
 
 export function resolveOfferedPayToken(payTokens, displayedSymbol) {
@@ -2181,6 +2268,9 @@ function bootCreatorApp() {
     dropTitle: document.querySelector("#drop-title"),
     dropMetaText: document.querySelector("#drop-meta-text"),
     dropBadge: document.querySelector("#drop-badge"),
+    fileActions: document.querySelector("#file-actions"),
+    fileReplaceButton: document.querySelector("#file-replace-button"),
+    fileRemoveButton: document.querySelector("#file-remove-button"),
     fileInput: document.querySelector("#file-input"),
 
     title: document.querySelector("#title"),
@@ -2214,6 +2304,7 @@ function bootCreatorApp() {
     channelApprove: document.querySelector("#channel-approve"),
     resellField: document.querySelector("#resell-field"),
     resellerCut: document.querySelector("#reseller-cut"),
+    resellerCutHint: document.querySelector("#reseller-cut-hint"),
 
     royaltyField: document.querySelector("#royalty-field"),
     royaltyRows: document.querySelector("#royalty-rows"),
@@ -2821,6 +2912,14 @@ function bootCreatorApp() {
       const file = els.fileInput.files?.[0];
       if (file) onFile(file);
     });
+    els.fileReplaceButton?.addEventListener("click", () => {
+      if (submitting || finalityPending || drafts.busy) return;
+      els.fileInput.click();
+    });
+    els.fileRemoveButton?.addEventListener("click", () => {
+      if (submitting || finalityPending || drafts.busy) return;
+      clearSelectedFile();
+    });
 
     els.thumbDrop.addEventListener("click", () => els.thumbInput.click());
     els.thumbDrop.addEventListener("keydown", (event) => {
@@ -2894,11 +2993,27 @@ function bootCreatorApp() {
       if (!btn || btn.disabled) return;
       const targetId = btn.dataset.stepTarget;
       if (targetId === "step-done" && !listed) return;
+      if ((targetId === "step-describe" || targetId === "step-publish") && !selectedFile && !resumeTarget && !listed) {
+        requireSourceFile();
+        return;
+      }
       setActiveStep(targetId);
     });
-    els.btnToStep2?.addEventListener("click", () => setActiveStep("step-describe"));
+    els.btnToStep2?.addEventListener("click", () => {
+      if (!selectedFile && !resumeTarget) {
+        requireSourceFile();
+        return;
+      }
+      setActiveStep("step-describe");
+    });
     els.btnBackTo1?.addEventListener("click", () => setActiveStep("step-choose"));
-    els.btnToStep3?.addEventListener("click", () => setActiveStep("step-publish"));
+    els.btnToStep3?.addEventListener("click", () => {
+      if (!selectedFile && !resumeTarget) {
+        requireSourceFile();
+        return;
+      }
+      setActiveStep("step-publish");
+    });
     els.btnBackTo2?.addEventListener("click", () => setActiveStep("step-describe"));
     els.btnCreateChannel?.addEventListener("click", () => {
       if (!els.channelCreateConfig) return;
@@ -3021,6 +3136,41 @@ function bootCreatorApp() {
       }
     }
     setStatus("Select and copy the listing link from the success panel.", "err");
+  }
+
+  const DEFAULT_DROP_META =
+    "Video, audio, images, PDFs & text open in Player/Reader; archives download for offline use · click or drop";
+
+  function clearSelectedFile() {
+    selectedFile = null;
+    resumeTarget = null;
+    retryLast = null;
+    termsEditedAfterFailure = false;
+    libraryHandoffRevision = "";
+    libraryHandoffActive = false;
+    lastTargetUri = "";
+    lastPublishedObjectUri = "";
+    finalityPending = false;
+    listed = false;
+    els.fileInput.value = "";
+    els.dropTitle.textContent = "Choose a file";
+    els.dropMetaText.textContent = DEFAULT_DROP_META;
+    els.dropBadge.textContent = "";
+    els.dropBadge.classList.add("hidden");
+    els.drop.classList.remove("over");
+    restorePreviewSelection(0);
+    if (coverAutoGenerated) clearCustomThumbnail();
+    autoCoverSeq += 1;
+    clearFailureDetails();
+    resetStages();
+    setStatus("");
+    refreshSubmitEnabled();
+  }
+
+  function requireSourceFile() {
+    setActiveStep("step-choose");
+    setStatus("Choose a file before continuing.", "err");
+    els.drop?.focus();
   }
 
   function onFile(file) {
@@ -3460,12 +3610,10 @@ function bootCreatorApp() {
 
   // -- Submission gate -------------------------------------------------------
 
-  // The resale royalty in deci-percent, the unit the operative factory decodes
-  // (90% is 900), so nothing converts between the number shown and the number
-  // encoded. An empty field means the default rather than nothing: a creator
-  // who cleared it has not thereby chosen to earn zero on every resale.
+  // The resale share in deci-percent, the unit the operative factory decodes
+  // (90% is 900). OperativeBuyableSellable caps MAX_RESELLER_CUT at 950 (95%).
   const RESELLER_CUT_DEFAULT = 900;
-  const RESELLER_CUT_MAX = 1000;
+  const RESELLER_CUT_MAX = 950;
 
   // Asks the host which channels this creator may publish into, and what a
   // sale may be priced in.
@@ -3715,14 +3863,30 @@ function bootCreatorApp() {
     const blocked = submitting || finalityPending;
     drafts.update({
       blocked,
-      ready: Boolean(selectedFile || (libraryHandoffActive && resumeTarget)) && !fileTypeRefusal(source.name),
+      ready: Boolean(source && (selectedFile || libraryHandoffActive) && !fileTypeRefusal(source.name)),
       listed,
     });
     document.querySelector("#draft-note").hidden = !selectedFile || listed;
-    document.querySelector("#creator-form").inert = drafts.busy || blocked;
-    if (els.previewPanel) els.previewPanel.inert = drafts.busy || blocked;
-    if (els.reviewTerms) els.reviewTerms.inert = drafts.busy || blocked;
+    // Keep #recovery-actions, #fee-replacement, and #failure-details interactive
+    // while waiting on finality so creators can check status or replace a fee hash.
+    const lockInputs = drafts.busy || blocked;
+    const stepChoose = document.querySelector("#step-choose");
+    const stepDescribe = document.querySelector("#step-describe");
+    const stepPublishBack = document.querySelector("#btn-back-to-2")?.parentElement;
+    if (stepChoose) stepChoose.inert = lockInputs;
+    if (stepDescribe) stepDescribe.inert = lockInputs;
+    if (els.previewPanel) els.previewPanel.inert = lockInputs;
+    if (els.reviewTerms) els.reviewTerms.inert = lockInputs;
+    if (stepPublishBack) stepPublishBack.inert = lockInputs;
+    if (els.recoveryActions) els.recoveryActions.inert = drafts.busy || submitting;
+    const feeReplacementPanel = document.querySelector("#fee-replacement");
+    if (feeReplacementPanel) feeReplacementPanel.inert = drafts.busy || submitting;
     els.drop.inert = drafts.busy;
+    if (els.fileActions) {
+      els.fileActions.classList.toggle("hidden", !source || listed);
+      if (els.fileReplaceButton) els.fileReplaceButton.disabled = lockInputs;
+      if (els.fileRemoveButton) els.fileRemoveButton.disabled = lockInputs;
+    }
     updateStudioChrome();
     els.submitButton.disabled = protectSubmitDisabled({
       submitting: submitting || drafts.busy,
@@ -3734,6 +3898,7 @@ function bootCreatorApp() {
       resellerValid: validResellerCut(),
       royaltiesValid: !isPaidMethod() || royaltySplitValidation(collectRoyaltyRows()).ok,
       poolReady: poolsReady && Boolean(selectedPoolDid()),
+      legalAttested: Boolean(els.legalAttest?.checked),
     });
   }
 
@@ -3816,6 +3981,12 @@ function bootCreatorApp() {
     }
     if (!poolsReady || offeredPools.length === 0) {
       setStatus("Connect a hosting pool before uploading this file.", "err");
+      return;
+    }
+    if (!els.legalAttest?.checked) {
+      setActiveStep("step-publish");
+      setStatus("Confirm that you own or have the rights to distribute this content.", "err");
+      els.legalAttest?.focus();
       return;
     }
     const terms = validCopiesAndPrice();
@@ -4169,9 +4340,14 @@ function bootCreatorApp() {
       els.successDetail.textContent = settledDetail(settled);
       els.successDetail.hidden = false;
     } else {
-      // A resumed request may have no terms. Only describe a sale when
-      // this submission offered copies.
-      els.successTitle.textContent = terms.copies && terms.copies !== "0x0" ? "Listed for sale." : "Published.";
+      // Prefer Runtime's recorded terms when resuming; only describe a sale when
+      // authoritative terms (or submitted terms) offered copies.
+      const recordedTerms = published?.terms || published?.content_security?.terms || terms;
+      const isFree = recordedTerms?.access_method === "free"
+        || recordedTerms?.copies === "0x0"
+        || recordedTerms?.copies === "0";
+      const hasCopies = Boolean(recordedTerms?.copies && recordedTerms.copies !== "0x0" && recordedTerms.copies !== "0");
+      els.successTitle.textContent = !isFree && hasCopies ? "Listed for sale." : "Published.";
       els.successDetail.textContent = "";
       els.successDetail.hidden = true;
     }
@@ -4511,7 +4687,7 @@ function bootCreatorApp() {
     finalityPending = false;
     els.fileInput.value = "";
     els.dropTitle.textContent = "Choose a file";
-    els.dropMetaText.textContent = "Supported file types · click or drop";
+    els.dropMetaText.textContent = DEFAULT_DROP_META;
     els.dropBadge.textContent = "";
     els.dropBadge.classList.add("hidden");
     els.drop.classList.remove("over");
@@ -4904,14 +5080,21 @@ function bootCreatorApp() {
     document.querySelectorAll("[data-copies-preset]").forEach((btn) => {
       btn.classList.toggle("active", copiesText === (btn.dataset.copiesPreset || ""));
     });
+    const royaltyRows = collectRoyaltyRows();
+    const resellerUnits = resellerCutDeciPercent();
+    if (els.resellerCutHint) {
+      els.resellerCutHint.textContent = resaleSplitCopy(resellerUnits);
+    }
     let proceedsDisplay = "Enter a price";
+    let reviewProceedsDisplay = "Enter a price";
     if (els.proceedsPreview && els.proceedsNetText && els.proceedsDetail) {
       if (!isPaidMethod()) {
         els.proceedsPreview.hidden = true;
         proceedsDisplay = "Free release";
+        reviewProceedsDisplay = "Free release";
       } else {
         els.proceedsPreview.hidden = false;
-        const netDisplay = token ? computeNetCreatorAmount(els.priceInput?.value || "", token) : "";
+        const breakdown = computePayoutBreakdown(els.priceInput?.value || "", token, royaltyRows);
         let grossSuffix = "";
         try {
           const copiesRaw = (els.copiesInput?.value || "").trim();
@@ -4923,11 +5106,13 @@ function bootCreatorApp() {
             }
           }
         } catch {}
-        proceedsDisplay = netDisplay ? `${netDisplay} per copy` : "Enter a price";
+        proceedsDisplay = breakdown.netText;
+        reviewProceedsDisplay = breakdown.summaryText;
         els.proceedsNetText.textContent = proceedsDisplay;
+        const primaryDetail = breakdown.detailText || "95% creator payout · 5% protocol share on primary sales";
         els.proceedsDetail.textContent = accessMethod === "buy_and_resell"
-          ? `95% creator payout · 5% protocol share · ${resellerCutDeciPercent() / 10}% resale royalty${grossSuffix}`
-          : `95% creator payout · 5% protocol share on primary sales${grossSuffix}.`;
+          ? `${primaryDetail} · ${resaleSplitCopy(resellerUnits)}${grossSuffix}`
+          : `${primaryDetail}${grossSuffix}.`;
       }
     }
     const source = selectedFile || resumeTarget;
@@ -4936,7 +5121,7 @@ function bootCreatorApp() {
     const chooseReady = mediaReady && Boolean(channelAddr)
       && Boolean(validCopiesAndPrice()) && poolsReady && Boolean(selectedPoolDid());
     const describeReady = Boolean(els.title?.value.trim())
-      && validResellerCut() && (!isPaidMethod() || royaltySplitValidation(collectRoyaltyRows()).ok);
+      && validResellerCut() && (!isPaidMethod() || royaltySplitValidation(royaltyRows).ok);
     const poolLabel = !poolsReady
       ? "Checking pools…"
       : offeredPools.find((p) => p.poolDid === selectedPoolDid())?.label || (selectedPoolDid() ? "Default pool ready" : "Connect a hosting pool");
@@ -4956,10 +5141,10 @@ function bootCreatorApp() {
       let accessSummary = !isPaidMethod()
         ? "Free access (no resale)"
         : accessMethod === "buy_and_resell"
-        ? `Buy & resell (${resellerCutDeciPercent() / 10}% resale royalty)`
+        ? `Buy & resell (${resaleSplitCopy(resellerUnits)})`
         : "Buy once (no resale)";
       if (isPaidMethod()) {
-        const rows = collectRoyaltyRows().filter((row) => row?.protocol !== true);
+        const rows = royaltyRows.filter((row) => row?.protocol !== true);
         if (rows.length > 1) {
           accessSummary += ` · ${rows.length} royalty recipients`;
         }
@@ -4967,7 +5152,7 @@ function bootCreatorApp() {
       els.reviewAccessValue.textContent = accessSummary;
     }
     if (els.reviewProceedsValue) {
-      els.reviewProceedsValue.textContent = proceedsDisplay;
+      els.reviewProceedsValue.textContent = reviewProceedsDisplay;
     }
     renderPreviewSummary();
     if (els.reviewPoolValue) {
@@ -4996,13 +5181,27 @@ function bootCreatorApp() {
   function renderReceiptSummary(published, terms) {
     if (!els.receiptSummaryGrid) return;
     const token = selectedPayToken();
+    const recordedTitle = String(
+      published?.title || published?.metadata?.name || published?.listing?.title || "",
+    ).trim();
+    const recordedChannel = String(published?.channel || published?.terms?.channel || "").trim();
+    const channelMatch = recordedChannel
+      ? offeredChannels.find((ch) => String(ch.address || "").toLowerCase() === recordedChannel.toLowerCase())
+      : null;
+    const channelLabel = recordedChannel
+      ? (channelMatch?.name ? `${channelMatch.name} (${shortAddress(recordedChannel)})` : shortAddress(recordedChannel))
+      : formatSelectedChannelLabel();
+    const termsText = formatReceiptTerms(published, terms, offeredPayTokens, {
+      isPaid: isPaidMethod(),
+      copies: els.copiesInput?.value,
+      price: els.priceInput?.value,
+      symbol: token?.symbol,
+    });
     const entries = [
-      ["Title", els.title?.value.trim() || "Protected content"],
-      ["Channel", formatSelectedChannelLabel()],
+      ["Title", recordedTitle || els.title?.value.trim() || "Protected content"],
+      ["Channel", channelLabel],
       ["Network", displayNetworkLabel()],
-      ["Terms", !isPaidMethod()
-        ? "Free"
-        : (terms && token ? `${els.copiesInput?.value.trim() || ""} copies · ${els.priceInput?.value.trim() || ""} ${token.symbol}` : "Published")],
+      ["Terms", termsText],
       ["Listing link", lastListingShareLink ? "Ready to share" : "Saved in Library"],
       ["Explore visibility", publicMetadataGateState === "ready" ? "Public metadata published" : "Direct link"],
     ];

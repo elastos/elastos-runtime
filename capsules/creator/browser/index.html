@@ -7,7 +7,7 @@
   <title>Elacity Creator · ElastOS</title>
   <script src="./elastos-theme.js"></script>
   <link rel="stylesheet" href="./elastos-ui.css">
-  <link rel="stylesheet" href="style.css?v=creator-20261222b">
+  <link rel="stylesheet" href="style.css?v=creator-20261223a">
 </head>
 <body>
   <section id="locked-shell" class="locked-shell hidden">
@@ -59,14 +59,19 @@
       </nav>
     </header>
 
-    <section id="recovery-bundle-nudge" class="card recovery-bundle-nudge hidden" aria-live="polite">
-      <p id="recovery-bundle-nudge-heading" class="eyebrow">Before your first mint</p>
-      <p id="recovery-bundle-nudge-text" class="nudge-text">Save your Recovery Kit before your first mint. It backs up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.</p>
-      <div class="success-actions nudge-actions">
-        <button id="recovery-bundle-open-system" class="btn btn-primary" type="button">Open Recovery settings</button>
-        <button id="recovery-bundle-dismiss" class="btn btn-secondary" type="button">Dismiss for now</button>
+    <details id="recovery-bundle-nudge" class="card recovery-bundle-nudge hidden" aria-live="polite">
+      <summary class="nudge-summary">
+        <span id="recovery-bundle-nudge-heading" class="eyebrow">Before your first mint</span>
+        <span class="nudge-summary-hint">Back up Recovery Kit</span>
+      </summary>
+      <div class="nudge-body">
+        <p id="recovery-bundle-nudge-text" class="nudge-text">Save your Recovery Kit before your first mint. It backs up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.</p>
+        <div class="success-actions nudge-actions">
+          <button id="recovery-bundle-open-system" class="btn btn-primary" type="button">Open Recovery settings</button>
+          <button id="recovery-bundle-dismiss" class="btn btn-secondary" type="button">Dismiss for now</button>
+        </div>
       </div>
-    </section>
+    </details>
 
     <section id="public-ipfs-gate" class="card public-ipfs-gate" aria-live="polite">
       <p class="eyebrow">Public metadata on IPFS</p>
@@ -83,6 +88,33 @@
           <div>
             <h2 class="step-title">Choose Asset &amp; Terms</h2>
             <p class="hint">Pick your destination channel, upload a file, and set your price.</p>
+          </div>
+        </div>
+
+        <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose a file to protect and list">
+          <strong id="drop-title" class="drop-title">Choose a file</strong>
+          <p id="drop-meta" class="drop-meta">
+            <span id="drop-meta-text">Video, audio, images, PDFs &amp; text open in Player/Reader; archives download for offline use · click or drop</span>
+            <span id="drop-badge" class="badge hidden"></span>
+          </p>
+          <input id="file-input" class="hidden" type="file" aria-label="Choose a file">
+        </div>
+        <div id="file-actions" class="file-actions hidden">
+          <button id="file-replace-button" class="btn btn-sm btn-secondary" type="button">Replace file</button>
+          <button id="file-remove-button" class="btn btn-sm btn-secondary" type="button">Remove</button>
+        </div>
+
+        <div id="preview-panel" hidden>
+          <label class="check">
+            <input id="preview-enabled" type="checkbox" aria-controls="preview-options" aria-describedby="preview-public">
+            Share a public preview clip
+          </label>
+          <p class="hint" id="preview-public">Anyone can play and keep the opening clip, even before you approve the mint.</p>
+          <div id="preview-options" hidden>
+            <label for="preview-duration">Clip length <output id="preview-length" for="preview-duration">15 seconds</output></label>
+            <input id="preview-duration" type="range" min="5" max="60" step="5" value="15" aria-describedby="preview-note">
+            <div id="preview-player"></div>
+            <p class="hint" id="preview-note" role="status"></p>
           </div>
         </div>
 
@@ -118,29 +150,6 @@
           <p id="channel-create-status" class="status" role="status"></p>
           <div class="channel-create-actions">
             <button id="btn-deploy-channel" class="btn btn-primary" type="button">Create Channel</button>
-          </div>
-        </div>
-
-        <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose a file to protect and list">
-          <strong id="drop-title" class="drop-title">Choose a file</strong>
-          <p id="drop-meta" class="drop-meta">
-            <span id="drop-meta-text">Video, audio, images, PDFs, archives · click or drop</span>
-            <span id="drop-badge" class="badge hidden"></span>
-          </p>
-          <input id="file-input" class="hidden" type="file" aria-label="Choose a file">
-        </div>
-
-        <div id="preview-panel" hidden>
-          <label class="check">
-            <input id="preview-enabled" type="checkbox" aria-controls="preview-options" aria-describedby="preview-public">
-            Share a public preview clip
-          </label>
-          <p class="hint" id="preview-public">Anyone can play and keep the opening clip, even before you approve the mint.</p>
-          <div id="preview-options" hidden>
-            <label for="preview-duration">Clip length <output id="preview-length" for="preview-duration">15 seconds</output></label>
-            <input id="preview-duration" type="range" min="5" max="60" step="5" value="15" aria-describedby="preview-note">
-            <div id="preview-player"></div>
-            <p class="hint" id="preview-note" role="status"></p>
           </div>
         </div>
 
@@ -286,9 +295,9 @@
           <summary>Royalties &amp; licensing options</summary>
           <div class="details-body">
             <div id="resell-field" class="field hidden">
-              <label for="reseller-cut">Resale royalty (RRL %)</label>
-              <input id="reseller-cut" type="number" min="0" max="100" step="0.1" value="90">
-              <p class="hint">What you earn each time an owner resells their copy. Defaults to 90%.</p>
+              <label for="reseller-cut">Reseller share (%)</label>
+              <input id="reseller-cut" type="number" min="0" max="95" step="0.1" value="90">
+              <p id="reseller-cut-hint" class="hint">Reseller keeps 90% on each resale; royalty holders (you + protocol) share 10% (max 95%).</p>
             </div>
 
             <div id="royalty-field" class="field">
@@ -460,6 +469,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="creator.js?v=creator-20261222a"></script>
+  <script type="module" src="creator.js?v=creator-20261223a"></script>
 </body>
 </html>

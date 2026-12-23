@@ -42,6 +42,9 @@ import {
   creatorRecoveryCoverageNotice,
   listingShareLink,
   protectSubmitDisabled,
+  computePayoutBreakdown,
+  resaleSplitCopy,
+  formatReceiptTerms,
   dismissRecoveryBundleNudge,
   publicIpfsPortNotice,
   resolveOfferedPayToken,
@@ -2729,4 +2732,85 @@ test("computeNetCreatorAmount calculates 95% creator payout accurately across to
   assert.equal(creator.computeNetCreatorAmount("0", usdc), "");
   assert.equal(creator.computeNetCreatorAmount("0.0000001", usdc), "");
   assert.equal(creator.computeNetCreatorAmount("1", null), "");
+});
+
+test("protectSubmitDisabled refuses submission without rights attestation", () => {
+  assert.equal(protectSubmitDisabled({ sourceReady: true, legalAttested: false }), true);
+  assert.equal(protectSubmitDisabled({ sourceReady: true, legalAttested: true }), false);
+  const source = readFileSync(new URL("./creator.js", import.meta.url), "utf8");
+  assert.match(source, /legalAttested:\s*Boolean\(els\.legalAttest\?\.checked\)/);
+  assert.match(source, /if \(!els\.legalAttest\?\.checked\)/);
+  assert.doesNotMatch(source, /querySelector\("#creator-form"\)\.inert/);
+});
+
+test("resaleSplitCopy reflects verified on-chain reseller share and 95% cap", () => {
+  assert.equal(
+    resaleSplitCopy(900),
+    "Reseller keeps 90% · royalty holders share 10% on resales",
+  );
+  assert.equal(
+    resaleSplitCopy(950),
+    "Reseller keeps 95% · royalty holders share 5% on resales",
+  );
+  assert.equal(
+    resaleSplitCopy(951),
+    "Maximum reseller share is 95% (contract limit).",
+  );
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /for="reseller-cut">Reseller share \(%\)/);
+  assert.match(html, /id="reseller-cut"[^>]*max="95"/);
+  assert.doesNotMatch(html, /What you earn each time an owner resells/);
+});
+
+test("computePayoutBreakdown reports exact per-payee splits for multi-payee releases", () => {
+  const eth = { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 };
+  const split = computePayoutBreakdown("0.01", eth, [
+    { address: "0xab5028bdbb0826ad6f1885478e421db677b0001a", royalty: 60, protocol: false },
+    { address: "0x7ba979fa244b930c01bdc84de851e5bca64b9f81", royalty: 35, protocol: false },
+    { address: "Elacity", royalty: 5, protocol: true },
+  ]);
+  assert.equal(split.isMultiPayee, true);
+  assert.equal(split.netText, "0.0095 ETH creator pool");
+  assert.equal(
+    split.detailText,
+    "0xab50…001a: 0.006 ETH (60%) · 0x7ba9…9f81: 0.0035 ETH (35%) · Protocol: 0.0005 ETH (5%)",
+  );
+  assert.equal(split.summaryText, split.detailText);
+  const single = computePayoutBreakdown("0.01", eth, [
+    { address: "You", royalty: 95, protocol: false },
+    { address: "Elacity", royalty: 5, protocol: true },
+  ]);
+  assert.equal(single.isMultiPayee, false);
+  assert.equal(single.netText, "0.0095 ETH per copy");
+});
+
+test("formatReceiptTerms uses authoritative Runtime terms and never emits blank copies", () => {
+  const eth = { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 };
+  assert.equal(
+    formatReceiptTerms(
+      { terms: { access_method: "free", copies: "0x0", price: "0x0" } },
+      { resume: true },
+      [eth],
+      { isPaid: true, copies: "", price: "", symbol: "ETH" },
+    ),
+    "Free",
+  );
+  assert.equal(
+    formatReceiptTerms(
+      {},
+      { resume: true },
+      [eth],
+      { isPaid: true, copies: "", price: "", symbol: "ETH" },
+    ),
+    "Published",
+  );
+  assert.equal(
+    formatReceiptTerms(
+      { terms: { access_method: "buy_once", copies: "0x3", price: "1000000000000000", pay_token: eth.address } },
+      { resume: true },
+      [eth],
+      { isPaid: false, copies: "", price: "", symbol: "" },
+    ),
+    "3 copies at 0.001 ETH",
+  );
 });
