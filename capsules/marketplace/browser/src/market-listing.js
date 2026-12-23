@@ -120,7 +120,6 @@ const BUY_OFFER_BARE_CODES = [
   "asset_mismatch",
   // The item is not one this market can sell (no binding on its chain).
   "unbound",
-  "custody_elsewhere",
   "transaction_reverted",
   "allowance_reverted",
   "transaction_cannot_land",
@@ -296,7 +295,7 @@ export function parseMarketCardAccess(value) {
  * the failure `error.answer` `postObjectProvider` throws (see
  * `marketplace.js`'s `postObjectProvider` / `providerFailure`).
  *
- * @returns {{kind: "complete"|"wait"|"terms_changed"|"attempt_in_progress"|"own_offer"|"already_owned"|"asset_mismatch"|"custody_elsewhere"|"transaction_reverted"|"allowance_reverted"|"transaction_cannot_land"|"insufficient_balance"|"insufficient_allowance"|"insufficient_gas"|"wallet_default"|"unavailable"|"failed", ...}}
+ * @returns {{kind: "complete"|"wait"|"terms_changed"|"attempt_in_progress"|"own_offer"|"already_owned"|"asset_mismatch"|"transaction_reverted"|"allowance_reverted"|"transaction_cannot_land"|"insufficient_balance"|"insufficient_allowance"|"insufficient_gas"|"wallet_default"|"unavailable"|"failed", ...}}
  */
 export function parseBuyOfferAnswer(value) {
   const answer = value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -476,9 +475,22 @@ export const CUSTODY_UNRESOLVED_LABEL = "Pool not connected";
 /** What a completed purchase of such an item says. */
 export const CUSTODY_ELSEWHERE_PURCHASE_COPY =
   "Bought. This item's hosting pool is not connected to this Home yet. Connect the default hosting pool to open it.";
-/** What a buy refused before payment, for the same reason, says. */
+/** What a listing-package buy refused before payment, for the same reason, says. */
 export const CUSTODY_ELSEWHERE_REFUSAL_COPY =
   "Nothing was paid. This item's hosting pool is not connected to this Home yet. Connect the default hosting pool, then try again.";
+
+/** The Buy sheet's note when no pool this Home knows keeps the item. */
+export const BUY_OPEN_UNRESOLVED_WARNING = "This item's hosting pool is not connected to this Home yet.";
+
+/**
+ * The Buy sheet's note for an item this person does not hold whose listing
+ * says `custody_route: "unresolved"`, else "". It never blocks the Buy (D1)
+ * and reads nothing: it uses the listing the sheet shows.
+ */
+export function buyOpenWarning(listing) {
+  const held = listing.accessState === "purchased" || listing.accessState === "creator";
+  return !held && listing.custodyRoute === "unresolved" ? BUY_OPEN_UNRESOLVED_WARNING : "";
+}
 
 /**
  * What a completed `buy_offer` says, by how far adoption got: only an

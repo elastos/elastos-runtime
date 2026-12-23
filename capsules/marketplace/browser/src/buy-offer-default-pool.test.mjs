@@ -30,7 +30,6 @@ function extractBuyOffer() {
 function makeHarness({ defaultPoolStatus, buyOfferAnswer, buyOfferImpl }) {
   const calls = { buyOffer: [], connectDefaultPool: [], toasts: [], unresolved: [] };
   const pendingOfferBuys = new Map();
-  const autoConnectedPoolKeys = new Set();
   const state = { defaultPoolStatus, catalog: [] };
   const assetUri = "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76";
   const listing = {
@@ -51,7 +50,6 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer, buyOfferImpl }) {
   };
   const buyOfferFn = new Function(
     "state",
-    "autoConnectedPoolKeys",
     "pendingOfferBuys",
     "offerPurchaseKey",
     "offerItemPurchaseInProgress",
@@ -61,8 +59,6 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer, buyOfferImpl }) {
     "renderOfferSheetIfShowing",
     "postObjectProvider",
     "parseBuyOfferAnswer",
-    "connectDefaultHostingPool",
-    "markListingCustodyUnresolved",
     "buyRefusalCopy",
     "showToast",
     "render",
@@ -83,7 +79,6 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer, buyOfferImpl }) {
     `${extractBuyOffer()}\nreturn buyOffer;`,
   )(
     state,
-    autoConnectedPoolKeys,
     pendingOfferBuys,
     (l) => `${l.item.ledger}|${l.item.tokenId}`,
     () => null,
@@ -106,11 +101,6 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer, buyOfferImpl }) {
       return buyOfferAnswer;
     },
     parseBuyOfferAnswer,
-    async (ledger, tokenId, options) => {
-      calls.connectDefaultPool.push({ ledger, tokenId, options });
-      return true;
-    },
-    (l) => calls.unresolved.push(l),
     () => "Hosting pool unavailable.",
     (msg) => calls.toasts.push(msg),
     () => {},
@@ -140,19 +130,6 @@ test("buyOffer lets Runtime discover item custody before Buy when defaultPoolSta
   await buyOfferFn(listing, offer);
   assert.equal(calls.buyOffer.length, 1, "expected direct buy_offer call");
   assert.equal(calls.connectDefaultPool.length, 0, "must not proactively connect default pool before buy_offer");
-});
-
-test("buyOffer still falls back to connectDefaultHostingPool once on custody_elsewhere", async () => {
-  const { buyOfferFn, listing, offer, calls } = makeHarness({
-    defaultPoolStatus: "needs_connect",
-    buyOfferAnswer: { status: "error", code: "custody_elsewhere" },
-  });
-  await buyOfferFn(listing, offer);
-  assert.equal(calls.buyOffer.length, 1, "expected buy_offer call first");
-  assert.equal(calls.connectDefaultPool.length, 1, "expected one default-pool fallback after custody_elsewhere");
-  assert.equal(calls.connectDefaultPool[0].ledger, listing.item.ledger);
-  assert.equal(calls.connectDefaultPool[0].tokenId, listing.item.tokenId);
-  assert.deepEqual(calls.connectDefaultPool[0].options, { continueOffer: { listing, offer } });
 });
 
 test("buyOffer treats inconclusive pre-payment check as retryable unavailable", async () => {

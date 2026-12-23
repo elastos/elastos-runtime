@@ -16367,15 +16367,14 @@ async fn adoption_refuses_a_decodable_envelope_from_another_asset() {
             serde_json::to_vec(&document).unwrap(),
         );
     }
-    // The buyer runs the pool the forged envelope names, so the custody
-    // guard lets the purchase through and adoption's own check of the
-    // envelope against the asset is what refuses it.
+    // The buyer runs the pool the forged envelope names, and adoption's own
+    // check of the envelope against the asset is what refuses it.
     let buyer = adoption_buyer_on(&asset, BuyerPool::SharedWith(&other.process_fixture)).await;
     let complete = complete_adoption_market_purchase(&buyer, &package).await;
     assert_eq!(complete["adoption"], "pending", "{complete}");
     // What refused it is the envelope's own check against the asset's
     // content identity (`decode_and_validate`), which runs before anything
-    // is pinned: the custody guard would have answered `custody_elsewhere`,
+    // is pinned: a pool route check would have answered `custody_elsewhere`,
     // and a later failure would have pinned the content first.
     assert_eq!(
         foreign_pool_ensures(&buyer, &package.content_cid),
@@ -20404,10 +20403,10 @@ async fn foreign_pool_granted_download_answers_custody_elsewhere() {
 
 /// The market tells the buyer before they pay: the listing object states
 /// `custody_route: "unresolved"` (Plan B T4.7: no pool this Home knows keeps
-/// the item), and `buy_offer` refuses it as `custody_elsewhere` before any
-/// Wallet request is raised.
+/// the item), which the Buy sheet shows as a warning. The person can still
+/// buy: `buy_offer` raises its Wallet request (D1).
 #[tokio::test]
-async fn foreign_pool_market_buy_is_refused_before_payment() {
+async fn foreign_pool_market_buy_reaches_the_wallet_with_the_listing_warning() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
@@ -20429,21 +20428,21 @@ async fn foreign_pool_market_buy_is_refused_before_payment() {
     assert!(listing.get("custody_elsewhere").is_none(), "{listing}");
 
     buyer.wallet.clear_requests().await;
-    let (_, refused) = post_library(
+    let (_, started) = post_library(
         buyer.app.clone(),
         &buyer.market_token,
         "buy_offer",
         adoption_buy_offer_body(&package),
     )
     .await;
-    assert_eq!(refused["status"], "error", "{refused}");
-    assert_eq!(refused["code"], "custody_elsewhere", "{refused}");
-    // Reading which account would pay is not a request; asking for an
-    // approval is, and none was raised.
+    assert_eq!(
+        started["buy_progress"]["stage"], "purchase_approval",
+        "{started}"
+    );
     let raised = buyer.wallet.recorded_v2_operation_kinds().await;
     assert!(
-        !raised.contains(&WalletOperationKind::RequestApproval),
-        "a refused buy raised a Wallet request: {raised:?}"
+        raised.contains(&WalletOperationKind::RequestApproval),
+        "the buy raised no Wallet request: {raised:?}"
     );
     assert!(
         crate::protected_content_market::load_runtime_market_purchase_by_key(
@@ -20454,7 +20453,7 @@ async fn foreign_pool_market_buy_is_refused_before_payment() {
             &package.token_id,
         )
         .unwrap()
-        .is_none()
+        .is_some()
     );
 }
 
@@ -20585,11 +20584,10 @@ async fn foreign_pool_import_answers_custody_elsewhere() {
     assert_eq!(foreign_pool_ensures(&buyer, &package.content_cid), 0);
 }
 
-/// The buy guard fails closed: when the item's own document cannot be read,
-/// nothing says the keys are held here, so the buy is refused as
-/// unavailable -- before any Wallet request -- and the same Buy tries again.
+/// D1: when the item's own document cannot be read, the buy still goes to
+/// the Wallet; what the document says matters to the open, after payment.
 #[tokio::test]
-async fn market_buy_is_unavailable_while_custody_cannot_be_compared() {
+async fn market_buy_reaches_the_wallet_while_the_document_cannot_be_read() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
@@ -20600,7 +20598,7 @@ async fn market_buy_is_unavailable_while_custody_cannot_be_compared() {
     let asset = publish_two_runtime_market_asset().await;
     let package = asset.package.clone();
     let buyer = adoption_buyer(&asset).await;
-    let metadata = asset
+    asset
         .shared_content
         .lock()
         .unwrap()
@@ -20609,33 +20607,6 @@ async fn market_buy_is_unavailable_while_custody_cannot_be_compared() {
         .remove("metadata.json")
         .expect("the creator published its metadata document");
     buyer.wallet.clear_requests().await;
-    let (_, refused) = post_library(
-        buyer.app.clone(),
-        &buyer.market_token,
-        "buy_offer",
-        adoption_buy_offer_body(&package),
-    )
-    .await;
-    assert_eq!(refused["status"], "error", "{refused}");
-    assert_eq!(
-        refused["message"],
-        crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE,
-        "{refused}"
-    );
-    let raised = buyer.wallet.recorded_v2_operation_kinds().await;
-    assert!(
-        !raised.contains(&WalletOperationKind::RequestApproval),
-        "an unreadable document raised a Wallet request: {raised:?}"
-    );
-
-    // The document is back: the same Buy goes ahead.
-    asset
-        .shared_content
-        .lock()
-        .unwrap()
-        .get_mut(&package.metadata_cid)
-        .unwrap()
-        .insert("metadata.json".to_string(), metadata);
     let (_, started) = post_library(
         buyer.app.clone(),
         &buyer.market_token,
@@ -20647,13 +20618,18 @@ async fn market_buy_is_unavailable_while_custody_cannot_be_compared() {
         started["buy_progress"]["stage"], "purchase_approval",
         "{started}"
     );
+    let raised = buyer.wallet.recorded_v2_operation_kinds().await;
+    assert!(
+        raised.contains(&WalletOperationKind::RequestApproval),
+        "the buy raised no Wallet request: {raised:?}"
+    );
 }
 
-/// An earlier attempt whose first Wallet request was never raised is not yet
-/// a payment, so resuming it is guarded like a new one: an item another
-/// pool now holds is refused before the request is raised.
+/// An earlier attempt whose first Wallet request was never raised resumes
+/// like a new buy: an item another pool now holds still raises its Wallet
+/// request (D1).
 #[tokio::test]
-async fn foreign_pool_resumed_unraised_attempt_is_refused_before_payment() {
+async fn foreign_pool_resumed_unraised_attempt_raises_its_wallet_request() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
@@ -20680,52 +20656,35 @@ async fn foreign_pool_resumed_unraised_attempt_is_refused_before_payment() {
         "{pending}"
     );
     // The attempt as a Home holds it when its record was written and the
-    // Wallet request never raised: the stage names a request the Wallet has
-    // no record of.
-    let item = crate::protected_content_market::load_runtime_market_purchase_by_key(
+    // Wallet request never raised: its stage is intact, and no transaction
+    // effect exists for its request.
+    let root = crate::auth::principal_localhost_root(&buyer.buyer.principal_id);
+    let effects = rooted_localhost_fs_path(
         buyer.runtime.path(),
-        &buyer.buyer.principal_id,
-        &package.chain_namespace,
-        &package.ledger,
-        &package.token_id,
+        &format!("{root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json"),
     )
-    .unwrap()
-    .unwrap()
-    .item;
-    let mut attempt = crate::protected_content_market::load_runtime_market_purchase(
-        buyer.runtime.path(),
-        &buyer.buyer.principal_id,
-        &item,
-    )
-    .unwrap()
     .unwrap();
-    attempt.acquisition_stage.approval_request_id =
-        "wallet-request:0123456789abcdef0123456789abcdef".to_string();
-    assert!(
-        crate::protected_content_market::update_runtime_market_purchase(
-            buyer.runtime.path(),
-            &attempt,
-        )
-        .unwrap()
-    );
+    std::fs::remove_file(&effects).expect("the first press recorded its effect");
     crate::protected_content_runtime::tests::install_runtime_custody_composition_for_test(
         buyer._own_pool.as_ref().unwrap(),
         buyer.runtime.path(),
     );
     buyer.wallet.clear_requests().await;
-    let (_, refused) = post_library(
+    let (_, resumed) = post_library(
         buyer.app.clone(),
         &buyer.market_token,
         "buy_offer",
         adoption_buy_offer_body(&package),
     )
     .await;
-    assert_eq!(refused["status"], "error", "{refused}");
-    assert_eq!(refused["code"], "custody_elsewhere", "{refused}");
+    assert_eq!(
+        resumed["buy_progress"]["stage"], "purchase_approval",
+        "{resumed}"
+    );
     let raised = buyer.wallet.recorded_v2_operation_kinds().await;
     assert!(
-        !raised.contains(&WalletOperationKind::RequestApproval),
-        "a refused resume raised a Wallet request: {raised:?}"
+        raised.contains(&WalletOperationKind::RequestApproval),
+        "the resume raised no Wallet request: {raised:?}"
     );
 }
 

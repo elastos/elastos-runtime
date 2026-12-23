@@ -432,7 +432,6 @@ async function testMarketplaceCheckoutControllerProperty() {
       knownAccessSubjects: new Map(),
       pendingOfferBuys: pending,
       recordedOfferAttempts: recorded,
-      autoConnectedPoolKeys: new Set(),
       state: { defaultPoolStatus: "ready", catalog: [] },
       catalogLedgerKey: (item) => `${item.ledger}|${item.tokenId}`,
       els: { detailContent: { querySelector: () => null }, detailModal: { classList: { add: noop, contains: () => true } } },

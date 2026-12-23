@@ -200,7 +200,7 @@ async fn market_purchase_adoption_state(
     registry: &Arc<ProviderRegistry>,
     purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
 ) -> &'static str {
-    match adopt_runtime_market_purchase(state, registry, &purchase.principal_id, purchase, false)
+    match adopt_runtime_market_purchase(state, registry, &purchase.principal_id, purchase, true)
         .await
     {
         Ok(outcome) => {
@@ -360,7 +360,12 @@ pub(crate) async fn adopt_runtime_market_purchase(
     .await
     {
         Ok(listing) => listing,
-        Err(error) if crate::protected_content_runtime::RuntimeCustodyElsewhere::is(&error) => {
+        Err(error)
+            if crate::protected_content_runtime::RuntimeCustodyElsewhere::is(&error)
+                || error
+                    .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyUnresolved>()
+                    .is_some() =>
+        {
             return Ok(AdoptionOutcome::CustodyElsewhere)
         }
         Err(error) => return Ok(AdoptionOutcome::NotYet(format!("{error:#}"))),
@@ -1042,9 +1047,6 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     line!(),
                 ));
             }
-            // Before anything is asked of the Wallet: an item whose pool this
-            // Home cannot reach could not be opened here (Plan B T4.7).
-            runtime_market_buy_custody_guard(state, &item, &asset_uri).await?;
             let plan = read_runtime_custody_purchase_plan(state, &item, &agreed.seller).await?;
             if let Some(refusal) = runtime_market_terms_changed(&agreed, plan.as_ref()) {
                 return Err(runtime_market_buy_refused(refusal, line!()));
@@ -1160,43 +1162,6 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
         resuming,
     )
     .await
-}
-
-/// Refuse a buy, before any Wallet request, unless this Home can reach the
-/// pool that keeps the item's keys (Plan B T4.7: its own, one it serves or
-/// one it added) -- or the item is not one this Home would hold at all. It
-/// fails closed: a document, KID binding or custody state that cannot be
-/// read now is `unavailable`, and the same Buy tries again; a pool this Home
-/// cannot reach is `custody_elsewhere`.
-pub(super) async fn runtime_market_buy_custody_guard(
-    state: &GatewayState,
-    item: &crate::protected_content_market::RuntimeMarketItem,
-    asset_uri: &str,
-) -> anyhow::Result<()> {
-    let folder_cid = asset_uri
-        .strip_prefix("elastos://")
-        .ok_or_else(purchase_unavailable_missing!())?;
-    runtime_market_buy_custody_verdict(
-        runtime_market_buy_item_custody(state, item, folder_cid).await,
-    )
-}
-
-/// The guard's answer for one [`MarketItemCustody`]: only `Unresolved` is
-/// `custody_elsewhere`; `Unknown` is `unavailable` and the same Buy retries.
-pub(crate) fn runtime_market_buy_custody_verdict(custody: MarketItemCustody) -> anyhow::Result<()> {
-    match custody {
-        MarketItemCustody::Pool | MarketItemCustody::NotHeldHere => Ok(()),
-        MarketItemCustody::Unresolved => Err(runtime_market_buy_refused(
-            RuntimeMarketBuyRefusal::CustodyElsewhere,
-            line!(),
-        )),
-        MarketItemCustody::Unknown => {
-            tracing::debug!(
-                "market purchase: custody cannot be compared now; refused before payment"
-            );
-            Err(purchase_unavailable_missing!()())
-        }
-    }
 }
 
 /// Whether `attempt` has asked the Wallet for nothing yet: no stage

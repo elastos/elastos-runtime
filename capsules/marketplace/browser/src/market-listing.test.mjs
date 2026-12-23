@@ -4,12 +4,14 @@ import test from "node:test";
 import {
   BUY_OFFER_COMPLETE_SCHEMA_V1,
   BUY_OFFER_PROGRESS_SCHEMA_V1,
+  BUY_OPEN_UNRESOLVED_WARNING,
   CUSTODY_ELSEWHERE_COPY,
   CUSTODY_ELSEWHERE_PURCHASE_COPY,
   CUSTODY_ELSEWHERE_REFUSAL_COPY,
   CUSTODY_UNRESOLVED_LABEL,
   MARKET_CUSTODY_ROUTES,
   MARKET_DELIVERY_MODES,
+  buyOpenWarning,
   buyRefusalCopy,
   fundsRefusalCopy,
   isMarketplaceOfferBuyBlocked,
@@ -803,8 +805,23 @@ test("access_subject is an opaque 32-hex tag, never anything else", () => {
   }
 });
 
-test("a buy refused because the item's pool cannot be reached is its own answer", () => {
-  assert.deepEqual(parseBuyOfferAnswer({ status: "error", code: "custody_elsewhere" }), { kind: "custody_elsewhere" });
+test("a buy is never refused because the item's pool cannot be reached", () => {
+  // D1: buy_offer has no such refusal; the code is not a buy outcome.
+  assert.notEqual(parseBuyOfferAnswer({ status: "error", code: "custody_elsewhere" }).kind, "custody_elsewhere");
+});
+
+test("the Buy sheet notes, without blocking, an item whose pool is not connected", () => {
+  const listing = (extra) => ({ accessState: "available", asset: { readability: "verified" }, ...extra });
+  assert.equal(buyOpenWarning(listing({ custodyRoute: "unresolved" })), BUY_OPEN_UNRESOLVED_WARNING);
+  assert.equal(BUY_OPEN_UNRESOLVED_WARNING, "This item's hosting pool is not connected to this Home yet.");
+  // A route not stated, or a known pool, says nothing.
+  assert.equal(buyOpenWarning(listing({})), "");
+  assert.equal(buyOpenWarning(listing({ asset: { readability: "unknown" } })), "");
+  assert.equal(buyOpenWarning(listing({ custodyRoute: "pool" })), "");
+  // An item this person holds is not for them to buy.
+  for (const accessState of ["purchased", "creator"]) {
+    assert.equal(buyOpenWarning(listing({ accessState, custodyRoute: "unresolved" })), "", accessState);
+  }
 });
 
 test("a completed purchase of an item whose pool cannot be reached says so as its adoption", () => {

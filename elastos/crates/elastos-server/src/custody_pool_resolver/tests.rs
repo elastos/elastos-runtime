@@ -807,6 +807,9 @@ mod audit_j4_resolver;
 // AUDIT-REPRO J3 (red tests, no fix).
 mod audit_j3_known_pool;
 
+// An open waits on known pools only when nothing this Home keeps covers it.
+mod known_pool_open;
+
 /// A peer's public descriptor service. It checks the real receiving Runtime
 /// envelope instead of assuming that a custom test transport admitted it.
 struct CurrentDescriptorProvider {
@@ -1980,32 +1983,4 @@ async fn require_pool_supports_local_provider_v1_refuses_mixed_rc4_pool() {
     require_pool_supports_local_provider_v1_with(&client, &desc_any, &key, now)
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn discover_item_pool_for_buy_learns_matching_pool_without_prior_connect() {
-    let (_dir, data_dir) = data_dir();
-    assert!(known_pools(&data_dir).unwrap().is_empty());
-    let desc = descriptor(1);
-    let addr = address_for(*desc.pool());
-    let enc = EncryptedContentIdentityV1::new(Digest32::new([0x33; 32]), 100).unwrap();
-    let matching_key = key_envelope_for(&pool_bundle(xwing, NOW), &enc);
-    let transport = FakeTransport::describing(std::slice::from_ref(&desc));
-    let client = PoolSessionClient::new(&transport);
-    let found = discover_item_pool_for_buy_with(&data_dir, &client, &addr, &matching_key, NOW)
-        .await
-        .unwrap();
-    assert!(found);
-    // Read-only discovery must not mutate user's connected `known_pools`; it
-    // caches only the verified descriptor in `resolved_pool_descriptors`.
-    assert!(known_pools(&data_dir).unwrap().is_empty());
-    assert_eq!(resolved_pool_descriptors(&data_dir).len(), 1);
-    let foreign_key = key_envelope_for(&pool_bundle(|seed| xwing(seed + 11), NOW), &enc);
-    let foreign_transport = FakeTransport::describing(&[desc]);
-    let foreign_client = PoolSessionClient::new(&foreign_transport);
-    let foreign =
-        discover_item_pool_for_buy_with(&data_dir, &foreign_client, &addr, &foreign_key, NOW)
-            .await
-            .unwrap();
-    assert!(!foreign);
 }
