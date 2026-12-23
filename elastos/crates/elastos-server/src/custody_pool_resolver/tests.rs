@@ -1900,3 +1900,106 @@ async fn resolved_pool_refresh_follows_epoch_rollover() {
     assert_eq!(resolved_pool_descriptors(&dir), vec![current]);
     assert!(known_pool_descriptors(&dir).is_empty());
 }
+
+#[tokio::test]
+async fn probe_pool_execution_policy_detects_mixed_rc4_node_and_falls_back_to_v2() {
+    use elastos_protected_content_contracts::ProtectionExecutionPolicyV1;
+
+    struct CapTransport {
+        descriptor: SignedPoolDescriptorAnyV1,
+        replies: Mutex<Vec<Result<bool, PoolTransportError>>>,
+    }
+    #[async_trait::async_trait]
+    impl PoolSessionTransport for &CapTransport {
+        async fn call(
+            &self,
+            _route: &PoolMemberRouteV2,
+            _op: &'static str,
+            _class: PoolCallClass,
+            _body: Value,
+        ) -> Result<Value, PoolTransportError> {
+            let next = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or(Err(PoolTransportError::Unreachable))?;
+            Ok(serde_json::json!({
+                "descriptor_b64": base64::engine::general_purpose::STANDARD
+                    .encode(self.descriptor.canonical_bytes().unwrap()),
+                "supports_local_provider_v1": next,
+            }))
+        }
+    }
+
+    let now = crate::auth::now_ts();
+    let bundle = pool_bundle(xwing, now);
+    let (desc, _) = sign_v3_window_routed(bundle.clone(), 1, now - 60, now + 86_400);
+    let key = key_envelope_for(&bundle, item_envelope(now).encrypted_content());
+    let desc_any: SignedPoolDescriptorAnyV1 = desc;
+
+    // 2x RC5 + 1x RC4 (missing / false supports_local_provider_v1) -> PoolServedV2.
+    let mixed = CapTransport {
+        descriptor: desc_any.clone(),
+        replies: Mutex::new(vec![Ok(false), Ok(true), Ok(true)]),
+    };
+    let client = PoolSessionClient::new(&mixed);
+    assert_eq!(
+        probe_pool_execution_policy_with(&client, &desc_any, &key, now).await,
+        ProtectionExecutionPolicyV1::PoolServedV2
+    );
+
+    // 3x RC5 -> LocalProviderV1.
+    let all_rc5 = CapTransport {
+        descriptor: desc_any.clone(),
+        replies: Mutex::new(vec![Ok(true), Ok(true), Ok(true)]),
+    };
+    let client = PoolSessionClient::new(&all_rc5);
+    assert_eq!(
+        probe_pool_execution_policy_with(&client, &desc_any, &key, now).await,
+        ProtectionExecutionPolicyV1::LocalProviderV1
+    );
+
+    // 2x RC5 + 1x offline -> LocalProviderV1.
+    let one_offline = CapTransport {
+        descriptor: desc_any.clone(),
+        replies: Mutex::new(vec![
+            Err(PoolTransportError::Unreachable),
+            Ok(true),
+            Ok(true),
+        ]),
+    };
+    let client = PoolSessionClient::new(&one_offline);
+    assert_eq!(
+        probe_pool_execution_policy_with(&client, &desc_any, &key, now).await,
+        ProtectionExecutionPolicyV1::LocalProviderV1
+    );
+}
+
+#[tokio::test]
+async fn discover_item_pool_for_buy_learns_matching_pool_without_prior_connect() {
+    let (_dir, data_dir) = data_dir();
+    assert!(known_pools(&data_dir).unwrap().is_empty());
+    let desc = descriptor(1);
+    let addr = address_for(*desc.pool());
+    let enc = EncryptedContentIdentityV1::new(Digest32::new([0x33; 32]), 100).unwrap();
+    let matching_key = key_envelope_for(&pool_bundle(xwing, NOW), &enc);
+    let transport = FakeTransport::describing(std::slice::from_ref(&desc));
+    let client = PoolSessionClient::new(&transport);
+    let found = discover_item_pool_for_buy_with(&data_dir, &client, &addr, &matching_key, NOW)
+        .await
+        .unwrap();
+    assert!(found);
+    // Read-only discovery must not mutate user's connected `known_pools`; it
+    // caches only the verified descriptor in `resolved_pool_descriptors`.
+    assert!(known_pools(&data_dir).unwrap().is_empty());
+    assert_eq!(resolved_pool_descriptors(&data_dir).len(), 1);
+    let foreign_key = key_envelope_for(&pool_bundle(|seed| xwing(seed + 11), NOW), &enc);
+    let foreign_transport = FakeTransport::describing(&[desc]);
+    let foreign_client = PoolSessionClient::new(&foreign_transport);
+    let foreign =
+        discover_item_pool_for_buy_with(&data_dir, &foreign_client, &addr, &foreign_key, NOW)
+            .await
+            .unwrap();
+    assert!(!foreign);
+}

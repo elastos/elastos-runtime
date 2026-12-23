@@ -687,12 +687,26 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
     }
     protected.persist_creator_recovery_wrap(data_dir, &mint_draft)?;
 
-    let mut replicas = PreparedPoolMint::prepare(
+    let execution_policy = match used_pool.as_ref() {
+        Some(descriptor) => {
+            crate::custody_pool_resolver::probe_pool_execution_policy(
+                data_dir,
+                Arc::clone(&registry),
+                descriptor,
+                mint_draft.key_envelope(),
+                crate::auth::now_ts(),
+            )
+            .await
+        }
+        None => elastos_protected_content_contracts::ProtectionExecutionPolicyV1::LocalProviderV1,
+    };
+    let mut replicas = PreparedPoolMint::prepare_with_policy(
         data_dir,
         &registry,
         &mint_draft,
         used_pool.as_ref(),
         policy.body(),
+        execution_policy,
         &device_key,
         mint_intent.request_id(),
     )?;

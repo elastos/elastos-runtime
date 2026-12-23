@@ -1108,5 +1108,144 @@ pub(crate) fn home_pool_resolver(data_dir: &Path, registry: Arc<ProviderRegistry
     PoolResolver::new(home_pool_sources(data_dir, registry))
 }
 
+/// Read-only item-pool discovery for `buy_offer` before any Wallet request.
+/// If the buyer has not pinned the default pool yet, resolves and verifies the
+/// item's own pool descriptor read-only when the configured default pool's id
+/// matches `key_envelope.pool()`. Returns:
+/// - `Ok(true)` when this Home holds/knows the pool OR read-only discovery verified it;
+/// - `Ok(false)` when the item belongs to a different (foreign) pool;
+/// - `Err(_)` when the item's matching pool could not be reached right now.
+pub(crate) async fn discover_item_pool_for_buy(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    key_envelope: &KeyEnvelopeIdentityV1,
+    now: u64,
+) -> anyhow::Result<bool> {
+    if crate::protected_content_runtime::runtime_custody_pool_route_for_key_envelope(
+        data_dir,
+        &registry,
+        key_envelope,
+        now,
+    )? {
+        return Ok(true);
+    }
+    let Some(candidate) =
+        crate::protected_content_config::configured_or_default_custody_pool_address()
+    else {
+        return Ok(false);
+    };
+    let client = PoolSessionClient::new(RegistryPoolSessionTransport::new(data_dir, registry));
+    discover_item_pool_for_buy_with(data_dir, &client, &candidate, key_envelope, now).await
+}
+
+pub(crate) async fn discover_item_pool_for_buy_with<T: PoolSessionTransport>(
+    data_dir: &Path,
+    client: &PoolSessionClient<T>,
+    candidate: &str,
+    key_envelope: &KeyEnvelopeIdentityV1,
+    now: u64,
+) -> anyhow::Result<bool> {
+    let Ok(parsed) = crate::custody_pool_descriptor::parse_pool_address(candidate) else {
+        return Ok(false);
+    };
+    let bootstrap = PoolMemberRouteV2::new(parsed.peer_did().to_string())
+        .map_err(|error| anyhow::anyhow!("invalid default pool bootstrap route: {error:?}"))?;
+    let signed = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.describe(&bootstrap, parsed.pool()),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("item custody pool discovery timed out"))?
+    .map_err(|error| anyhow::anyhow!("item custody pool unreachable: {error}"))?;
+    let verified = signed
+        .verify(now)
+        .map_err(|error| anyhow::anyhow!("item custody pool descriptor invalid: {error:?}"))?;
+    if verified.epoch_for(key_envelope).is_none() {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        verified.admits_new_release().is_ok(),
+        "item custody pool is not admitting new releases"
+    );
+    let write = crate::custody_consent::lock_custody_writes().await;
+    remember_resolved_pool(&write, data_dir, &signed, now)?;
+    Ok(true)
+}
+
+/// Probes the target pool's active committee members before publishing so a
+/// mixed-version RC4/RC5 pool emits `PoolServedV2` (`SignedPoolMintShareV2`,
+/// accepted by both RC4 and RC5 nodes) instead of stalling on an RC4 node's
+/// explicit refusal of `V3`/`LocalProviderV1`.
+pub(crate) async fn probe_pool_execution_policy(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    descriptor: &SignedPoolDescriptorAnyV1,
+    key_envelope: &KeyEnvelopeIdentityV1,
+    now: u64,
+) -> elastos_protected_content_contracts::ProtectionExecutionPolicyV1 {
+    let client = PoolSessionClient::new(RegistryPoolSessionTransport::new(data_dir, registry));
+    probe_pool_execution_policy_with(&client, descriptor, key_envelope, now).await
+}
+
+pub(crate) async fn probe_pool_execution_policy_with<T: PoolSessionTransport>(
+    client: &PoolSessionClient<T>,
+    descriptor: &SignedPoolDescriptorAnyV1,
+    key_envelope: &KeyEnvelopeIdentityV1,
+    now: u64,
+) -> elastos_protected_content_contracts::ProtectionExecutionPolicyV1 {
+    use elastos_protected_content_contracts::ProtectionExecutionPolicyV1;
+    use futures_util::{stream::FuturesUnordered, StreamExt as _};
+
+    let Ok(verified) = descriptor
+        .verify(now)
+        .or_else(|_| descriptor.verify_for_release_continuity(now))
+    else {
+        return ProtectionExecutionPolicyV1::LocalProviderV1;
+    };
+    let Some(epoch) = verified.epoch_for(key_envelope) else {
+        return ProtectionExecutionPolicyV1::LocalProviderV1;
+    };
+    let routes: Vec<PoolMemberRouteV2> = epoch
+        .signed_epoch()
+        .statement()
+        .nodes()
+        .iter()
+        .filter_map(|node| {
+            verified
+                .member(node.node_public_key())
+                .map(|m| m.route().clone())
+        })
+        .collect();
+    if routes.is_empty() {
+        return ProtectionExecutionPolicyV1::LocalProviderV1;
+    }
+    let pool = descriptor.pool();
+    let mut saw_legacy_rc4 = false;
+    let mut probes: FuturesUnordered<_> = routes
+        .iter()
+        .map(|route| client.describe_with_capability(route, pool))
+        .collect();
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(reply) = probes.next().await {
+            if let Ok((_desc, supports_local)) = reply {
+                if !supports_local {
+                    saw_legacy_rc4 = true;
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    if saw_legacy_rc4 {
+        tracing::warn!(
+            pool = %pool.to_did_key().unwrap_or_default(),
+            "mixed-version custody pool detected (member lacks LocalProviderV1); publishing with PoolServedV2 (V2 mint share)"
+        );
+        ProtectionExecutionPolicyV1::PoolServedV2
+    } else {
+        ProtectionExecutionPolicyV1::LocalProviderV1
+    }
+}
+
 #[cfg(all(test, unix))]
 pub(crate) mod tests;

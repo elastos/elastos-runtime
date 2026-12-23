@@ -13,11 +13,11 @@ use elastos_protected_content_contracts::{
     validate_custody_epoch_against_pool_at, CanonicalContract, ContentAccessIdV1, ContractError,
     CustodyCommitteeAuthorizationIdentityV1, CustodyEnvelopeV1, CustodyEpochIssuerKeyV1,
     CustodyNodeProvisioningRecordV1, Digest32, NodeCustodyPublicKeyV1, NodePublicKey,
-    PoolMintShareStatementV3, ProtectionExecutionPolicyV1, RemoteShareAdmissionV1,
-    RuntimeCustodyProvisioningIdV1, RuntimeCustodyProvisioningStatementV1,
+    PoolMintShareStatementV2, PoolMintShareStatementV3, ProtectionExecutionPolicyV1,
+    RemoteShareAdmissionV1, RuntimeCustodyProvisioningIdV1, RuntimeCustodyProvisioningStatementV1,
     RuntimeOperationIssuerKeyV1, SignedCustodyCommitteeAuthorizationV1, SignedCustodyEpochV1,
     SignedCustodyPoolV1, SignedPoolDescriptorAnyV1, SignedPoolMintShareAnyV1,
-    SignedPoolMintShareV3, SignedRuntimeCustodyProvisioningV1,
+    SignedPoolMintShareV2, SignedPoolMintShareV3, SignedRuntimeCustodyProvisioningV1,
     MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS, PQ_HYBRID_SEALED_SHARE_MIN_BYTES,
 };
 use elastos_protected_content_provider_contracts::{
@@ -397,8 +397,8 @@ pub fn sign_pool_mint_share(
     )
 }
 
-/// Signs a V3 pool mint share binding an explicit [`ProtectionExecutionPolicyV1`]
-/// (or a V2 statement when callers request explicit legacy compatibility).
+/// Signs a V3 pool mint share for `LocalProviderV1`, or a V2 pool mint share
+/// (accepted by both RC4 and RC5 custody nodes) for `PoolServedV2`.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_pool_mint_share_with_policy(
     descriptor: &SignedPoolDescriptorAnyV1,
@@ -410,6 +410,22 @@ pub fn sign_pool_mint_share_with_policy(
     issuer: RuntimeOperationIssuerKeyV1,
     sign_statement: &(dyn Fn(&[u8]) -> [u8; 64] + Send + Sync),
 ) -> Result<SignedPoolMintShareAnyV1, RuntimeMintCoordinatorError> {
+    if execution_policy == ProtectionExecutionPolicyV1::PoolServedV2 {
+        let statement = PoolMintShareStatementV2::new(
+            *descriptor.pool(),
+            issuer,
+            key_envelope.clone(),
+            content_access_id,
+            origin_chain_id,
+            rights_contract,
+        )?;
+        let signature = sign_statement(
+            &statement
+                .canonical_bytes()
+                .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?,
+        );
+        return Ok(SignedPoolMintShareV2::new(statement, signature.to_vec())?.into());
+    }
     let statement = PoolMintShareStatementV3::new(
         *descriptor.pool(),
         issuer,
@@ -2881,5 +2897,48 @@ mod tests {
     mod audit_j1_mint_retry;
     mod handoff_pair_tests {
         include!("mint/tests/handoff_pair.rs");
+    }
+
+    #[test]
+    fn sign_pool_mint_share_with_policy_emits_v2_for_pool_served_and_v3_for_local() {
+        let env = envelope();
+        let draft = draft_for(&env);
+        let pool = pool_provisioning(&draft);
+        let issuer = runtime_issuer();
+        let access = draft.content_access_id();
+        let contract = [0x44; 20];
+        let v2 = sign_pool_mint_share_with_policy(
+            pool.descriptor(),
+            draft.key_envelope(),
+            access,
+            8453,
+            contract,
+            ProtectionExecutionPolicyV1::PoolServedV2,
+            issuer,
+            &|_| [0x55; 64],
+        )
+        .unwrap();
+        assert!(matches!(v2, SignedPoolMintShareAnyV1::V2(_)));
+        assert_eq!(
+            v2.execution_policy(),
+            ProtectionExecutionPolicyV1::PoolServedV2
+        );
+
+        let v3 = sign_pool_mint_share_with_policy(
+            pool.descriptor(),
+            draft.key_envelope(),
+            access,
+            8453,
+            contract,
+            ProtectionExecutionPolicyV1::LocalProviderV1,
+            issuer,
+            &|_| [0x55; 64],
+        )
+        .unwrap();
+        assert!(matches!(v3, SignedPoolMintShareAnyV1::V3(_)));
+        assert_eq!(
+            v3.execution_policy(),
+            ProtectionExecutionPolicyV1::LocalProviderV1
+        );
     }
 }

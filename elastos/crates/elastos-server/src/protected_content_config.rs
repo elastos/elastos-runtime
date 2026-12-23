@@ -1081,7 +1081,7 @@ pub fn ensure_default_chain_provider_config(data_dir: &Path) -> anyhow::Result<b
 /// own and have not pinned one. The value is a generic `elastos-pool:`
 /// address; deployments may point it at any pool.
 pub(crate) const DEFAULT_CUSTODY_POOL_ADDRESS_ENV: &str = "ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS";
-pub(crate) const DEFAULT_WCI_RC2_POOL_ADDRESS: &str = "elastos-pool:ZWxhc3Rvcy5wcm90ZWN0ZWQtY29udGVudC5wb29sLWFkZHJlc3MvdjIAPazunw7Fp_auaKXR_eJRJcWp9p3fGFAu7lUjbDX9fnMAOGRpZDprZXk6ejZNa282ZXZUcVB4eVhvRHdKVXBxdFZwR3VCWXZLekRnZ1k3VDFzeEhYYVI3M3Z2";
+pub(crate) const DEFAULT_WCI_RC2_POOL_ADDRESS: &str = "elastos-pool:ZWxhc3Rvcy5wcm90ZWN0ZWQtY29udGVudC5wb29sLWFkZHJlc3MvdjIAqsleIOd2tSbfTX7Oqo9-q8RYHDPHj4MGRPyTbkezyvAAOGRpZDprZXk6ejZNa3FlcVBRenZSWUJzTlhCaHpwZHQyV1RSb3FCdjFLSDlOUkVYNnBDM0Q5OGg1";
 
 pub(crate) fn configured_or_default_custody_pool_address() -> Option<String> {
     configured_or_default_custody_pool_address_with_env(|key| std::env::var(key))

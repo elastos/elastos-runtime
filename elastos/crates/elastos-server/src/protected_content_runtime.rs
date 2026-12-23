@@ -841,12 +841,32 @@ pub(crate) fn load_runtime_custody_mint_pool(
     Ok(pool)
 }
 
-/// Writes the pool mint record once; a record already there is kept.
+pub(crate) use listing::{decode_runtime_portable_contract, MAX_RUNTIME_PORTABLE_LISTING_BYTES};
 fn record_runtime_pool_mint(
     data_dir: &Path,
     draft: &RuntimeMintDraft,
     descriptor: &SignedPoolDescriptorAnyV1,
     rights_policy: &RightsPolicyBodyV1,
+    device_key: &elastos_runtime::signature::SigningKey,
+    local_request_id: Option<Digest32>,
+) -> anyhow::Result<elastos_protected_content_contracts::SignedPoolMintShareAnyV1> {
+    record_runtime_pool_mint_with_policy(
+        data_dir,
+        draft,
+        descriptor,
+        rights_policy,
+        elastos_protected_content_contracts::ProtectionExecutionPolicyV1::LocalProviderV1,
+        device_key,
+        local_request_id,
+    )
+}
+
+fn record_runtime_pool_mint_with_policy(
+    data_dir: &Path,
+    draft: &RuntimeMintDraft,
+    descriptor: &SignedPoolDescriptorAnyV1,
+    rights_policy: &RightsPolicyBodyV1,
+    execution_policy: elastos_protected_content_contracts::ProtectionExecutionPolicyV1,
     device_key: &elastos_runtime::signature::SigningKey,
     local_request_id: Option<Digest32>,
 ) -> anyhow::Result<elastos_protected_content_contracts::SignedPoolMintShareAnyV1> {
@@ -917,12 +937,13 @@ fn record_runtime_pool_mint(
             SignedPoolMintShareV1::new(statement, signature.to_bytes().to_vec())?.into()
         } else {
             let key = device_key.clone();
-            elastos_protected_content_runtime::sign_pool_mint_share(
+            elastos_protected_content_runtime::sign_pool_mint_share_with_policy(
                 descriptor,
                 draft.key_envelope(),
                 draft.content_access_id(),
                 rights_policy.chain_id(),
                 *rights_policy.contract_address().as_bytes(),
+                execution_policy,
                 issuer,
                 &move |bytes| key.sign(bytes).to_bytes(),
             )?

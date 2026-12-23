@@ -928,9 +928,10 @@ where
                     crate::custody_pool_descriptor::describe(&self.data_dir, &pool, now)
                         .map_err(|_| PoolSessionRefusal::NotReady.code())?
                         .ok_or(PoolSessionRefusal::NotEligible.code())?;
-                Ok(
-                    json!({ "descriptor_b64": b64(&descriptor.canonical_bytes().map_err(|_| INVALID_REQUEST)?) }),
-                )
+                Ok(json!({
+                    "descriptor_b64": b64(&descriptor.canonical_bytes().map_err(|_| INVALID_REQUEST)?),
+                    "supports_local_provider_v1": true,
+                }))
             }
             OP_CUSTODY_POOL_SESSION_PREPARE => {
                 let endpoint = if source.local {

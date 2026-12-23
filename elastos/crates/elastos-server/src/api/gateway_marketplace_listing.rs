@@ -626,15 +626,49 @@ pub(crate) async fn runtime_market_buy_item_custody(
     }
     let mut verified_item = item.clone();
     verified_item.kid = proven;
-    verified_market_item_custody(
-        state,
-        &VerifiedMarketItem {
-            item: verified_item,
-            folder_cid: folder_cid.to_string(),
-            metadata: Some(metadata),
-            kid_unreadable: false,
-        },
-    )
+    let verified = VerifiedMarketItem {
+        item: verified_item,
+        folder_cid: folder_cid.to_string(),
+        metadata: Some(metadata),
+        kid_unreadable: false,
+    };
+    let cached = verified_market_item_custody(state, &verified);
+    if cached != MarketItemCustody::Unresolved {
+        return cached;
+    }
+    // Without requiring an upfront "Connect default hosting pool" step-up,
+    // verify the item's matching pool read-only when possible.
+    if let (Some(registry), Some(meta)) =
+        (state.provider_registry.as_ref(), verified.metadata.as_ref())
+    {
+        if let Ok(Some(dataset)) = crate::protected_content_market::shared_read_dataset(meta) {
+            if let Ok(key_envelope) =
+                crate::protected_content_runtime::decode_runtime_portable_contract::<
+                    elastos_protected_content_contracts::KeyEnvelopeIdentityV1,
+                >(
+                    &dataset.key_envelope_identity_base64,
+                    crate::protected_content_runtime::MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize,
+                )
+            {
+                return match crate::custody_pool_resolver::discover_item_pool_for_buy(
+                    &state.data_dir,
+                    Arc::clone(registry),
+                    &key_envelope,
+                    crate::auth::now_ts(),
+                )
+                .await
+                {
+                    Ok(true) => MarketItemCustody::Pool,
+                    Ok(false) => MarketItemCustody::Unresolved,
+                    Err(error) => {
+                        tracing::debug!(%error, "market buy: matching item pool unavailable");
+                        MarketItemCustody::Unknown
+                    }
+                };
+            }
+        }
+    }
+    cached
 }
 
 /// Where a start leads before any document is read: an item the chain has

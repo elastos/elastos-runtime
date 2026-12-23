@@ -29,7 +29,7 @@ const RUNTIME_PORTABLE_LISTING_SCHEMA_V2: &str = "elastos.protected-content.port
 pub(super) const RUNTIME_PORTABLE_LISTING_SCHEMA_V3: &str =
     "elastos.protected-content.portable-listing/v3";
 
-pub(super) const MAX_RUNTIME_PORTABLE_LISTING_BYTES: u64 = 128 * 1024;
+pub(crate) const MAX_RUNTIME_PORTABLE_LISTING_BYTES: u64 = 128 * 1024;
 
 /// V3 carries the base64-encoded signed completion and its file CID table.
 pub(crate) const MAX_RUNTIME_REMOTE_PORTABLE_LISTING_BYTES: u64 = 1024 * 1024;
@@ -1024,7 +1024,7 @@ fn decode_runtime_portable_base64(value: &str, max: usize) -> anyhow::Result<Vec
         .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))
 }
 
-fn decode_runtime_portable_contract<T: CanonicalContract>(
+pub(crate) fn decode_runtime_portable_contract<T: CanonicalContract>(
     value: &str,
     max: usize,
 ) -> anyhow::Result<T> {
