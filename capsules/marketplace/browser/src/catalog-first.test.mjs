@@ -10,6 +10,7 @@ import {
   createCardOverrides,
   effectiveCardAction,
   overrideFromBuyOutcome,
+  overrideFromListing,
   overrideFromOpenRefusal,
 } from "./card-overrides.js";
 import {
@@ -89,10 +90,23 @@ test("Refresh forgets what a click learned about reach, but a purchase stays Ope
   assert.equal(overrides.get(elsewhere), "");
 });
 
+test("a listing read leaves custody_elsewhere only on an item this person holds", () => {
+  const listing = (accessState, extra = {}) => ({ accessState, asset: { readability: "verified" }, ...extra });
+  // D1: an item not owned keeps its Buy, whatever its pool route says.
+  assert.equal(overrideFromListing(listing("available", { custodyRoute: "unresolved" })), "");
+  assert.equal(overrideFromListing(listing("available")), "");
+  for (const owned of ["purchased", "creator"]) {
+    assert.equal(overrideFromListing(listing(owned, { custodyRoute: "unresolved" })), "custody_elsewhere", owned);
+    assert.equal(overrideFromListing(listing(owned, { custodyRoute: "pool" })), "already_owned", owned);
+    assert.equal(overrideFromListing(listing(owned, { asset: { readability: "foreign" } })), "foreign", owned);
+  }
+});
+
 test("Buy and Open answers name the override the card shows next", () => {
   assert.equal(overrideFromBuyOutcome("already_owned"), "already_owned");
   assert.equal(overrideFromBuyOutcome("complete"), "already_owned");
-  assert.equal(overrideFromBuyOutcome("custody_elsewhere"), "custody_elsewhere");
+  // A Buy no longer stops on custody (D1): it leaves nothing on the card.
+  assert.equal(overrideFromBuyOutcome("custody_elsewhere"), "");
   assert.equal(overrideFromBuyOutcome("wallet_default"), "no_wallet");
   assert.equal(overrideFromBuyOutcome("insufficient_balance"), "");
   assert.equal(overrideFromOpenRefusal("no_access"), "no_access");
