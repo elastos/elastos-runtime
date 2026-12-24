@@ -93,7 +93,7 @@ test("a local listing's card offers Open or Buy by its mint, from the catalog's 
 // --- Step 3: the Buy click -------------------------------------------------
 
 function buyPage({ catalog = [row()], mediaListings = [], listing = null, readError = null } = {}) {
-  const calls = { toasts: [], opened: [], sheets: [], reads: [], downloads: [] };
+  const calls = { toasts: [], opened: [], sheets: [], reads: [], downloads: [], nextListing: listing };
   const state = { catalog, mediaListings };
   const deps = {
     state,
@@ -101,6 +101,7 @@ function buyPage({ catalog = [row()], mediaListings = [], listing = null, readEr
     cardIdentityKey,
     catalogLedgerKey,
     catalogListingLoading: new Set(),
+    catalogQuoteInvalidated: new Set(),
     downloadedMints: new Map(),
     listingMetadata: new Map(),
     itemKey: (item) => item.mintId || item.catalogId || "",
@@ -110,7 +111,7 @@ function buyPage({ catalog = [row()], mediaListings = [], listing = null, readEr
     readMarketListing: async (start, actionId) => {
       calls.reads.push({ start, actionId });
       if (readError) throw readError;
-      return { legacy: false, listing };
+      return { legacy: false, listing: calls.nextListing };
     },
     noteListingOnCard: () => {},
     openOfferSheet: (sheet) => calls.sheets.push(sheet),
@@ -165,6 +166,26 @@ test("Buy says Not for sale when the listing read finds no offer either", async 
   await page.api.buyCatalogItem(LEDGER, "0x2a");
   assert.equal(page.calls.sheets.length, 0);
   assert.equal(page.calls.toasts[0].text, "This item is not for sale right now.");
+});
+
+test("Check availability forces a live read, shows sold-out cleanly, then refreshes restocked offers", async () => {
+  const soldOut = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a" }, offers: [], accessState: "available" };
+  const page = buyPage({ catalog: [row()], listing: soldOut });
+  await page.api.buyCatalogItem(LEDGER, "0x2a", { forceLive: true });
+  assert.equal(page.calls.reads.length, 1, "forceLive bypasses cached catalog offer");
+  assert.equal(page.calls.sheets.length, 1);
+  assert.equal(page.calls.sheets[0].checkAvailability, true);
+  assert.deepEqual(page.calls.sheets[0].offers, []);
+  assert.equal(page.deps.state.catalog[0].offers.length, 0);
+  assert.equal(page.calls.toasts[0].text, "No copies are currently listed.");
+
+  const restocked = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a" }, offers: [{ seller: SELLER, price: "0xf4240", payToken: USDC, quantity: "0x2" }], accessState: "available" };
+  page.calls.nextListing = restocked;
+  await page.api.buyCatalogItem(LEDGER, "0x2a", { forceLive: true });
+  assert.equal(page.calls.reads.length, 2);
+  assert.equal(page.calls.sheets[1].offers.length, 1);
+  assert.equal(page.deps.state.catalog[0].offers.length, 1);
+  assert.equal(page.calls.sheets[1].checkAvailability, undefined);
 });
 
 // --- Step 4: the Open click ------------------------------------------------

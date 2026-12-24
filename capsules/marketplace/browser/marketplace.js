@@ -222,6 +222,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // Which items a click is reading now, keyed by `catalogLedgerKey`, so a
   // second press on the same Explore card cannot start a second read.
   const catalogListingLoading = new Set();
+  // Items whose cached quote reverted on chain, keyed by `catalogLedgerKey`.
+  // Forces a live `readMarketListing` call before Buy can be offered again.
+  const catalogQuoteInvalidated = new Set();
   // Which market items' copies are being fetched now, keyed by
   // `catalogLedgerKey`, so a second press asks nothing more.
   const pendingMarketDownloads = new Set();
@@ -3823,6 +3826,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // still be bought (D1), and the sheet warns instead.
     const elsewhere = listing.custodyRoute === "unresolved";
     const buyBlockedIncompatible = isMarketplaceOfferBuyBlocked({ compatibility });
+    const quoteInvalidated = Boolean(listing.quoteInvalidated);
     const checkAccess = !properties && !ownership && !inProgress
       && listing.accessUnknown && Boolean(listing.accessSubject);
     const checkAvailability = Boolean(listing.checkAvailability && !checkAccess && !ownership && !properties);
@@ -3910,6 +3914,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
                 busy: offerBuyStateFor(listing, offer.seller),
                 highlighted: offer.seller === changedFor && !offer._gone,
                 readOnly: Boolean(ownership) || checkAccess || (buyBlockedIncompatible && !inProgress),
+                quoteInvalidated,
                 inProgress,
                 buyerBalances: listing.buyerBalances,
               })).join("")
@@ -3933,7 +3938,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             ? `<button class="modal-btn primary" type="button" data-action="view-offers" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check access</button>`
             : ""}
           ${checkAvailability
-            ? `<button class="modal-btn primary" type="button" data-action="view-offers" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check availability</button>`
+            ? `<button class="modal-btn primary" type="button" data-action="refresh-availability" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check availability</button>`
             : ""}
           ${download
             ? `<button class="modal-btn primary" type="button" data-action="download-market-copy"${downloadState.busy ? ' disabled aria-busy="true" aria-disabled="true"' : ""}>${escapeHtml(downloadState.label)}</button>`
@@ -4032,7 +4037,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A control that cannot act right now is `aria-disabled`, not `disabled`:
   // it keeps focus through a repaint, and it carries no `data-action`, so
   // pressing it does nothing.
-  function renderOfferRow(offer, { busy, highlighted, readOnly, inProgress, buyerBalances } = {}) {
+  function renderOfferRow(offer, { busy, highlighted, readOnly, quoteInvalidated, inProgress, buyerBalances } = {}) {
     // A seller can change the pay token while a purchase settles. Use the
     // recorded terms for both the price and the balance on that row.
     const terms = inProgress?.recorded?.seller === offer.seller ? inProgress.recorded : offer;
@@ -4045,6 +4050,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (offer._gone) {
       meta = "This offer is no longer available";
       rowClass = " offer-row-gone";
+    } else if (quoteInvalidated || offer._stale) {
+      meta = "Availability changed — check availability before buying again";
+      rowClass = " offer-row-gone";
+      action = `<button class="modal-btn secondary" type="button" disabled aria-disabled="true" data-seller="${seller}">Buy</button>`;
     } else if (readOnly) {
       action = "";
     } else if (busy && !busy.paused) {
@@ -4301,9 +4310,22 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ) {
         pendingOfferBuys.delete(key);
         if (outcome.kind === "transaction_reverted") {
+          catalogQuoteInvalidated.add(catalogLedgerKey(listing.item));
+          const staleRow = catalogRowFor(listing.item.ledger, listing.item.tokenId);
+          if (staleRow) {
+            staleRow.offers = [];
+          }
           listing.checkAvailability = true;
-          if (offerSheetShowingItem(listing.item)) {
+          listing.quoteInvalidated = true;
+          for (const entry of listing.offers || []) {
+            if (entry && entry.seller === offer.seller) entry._stale = true;
+          }
+          if (offerSheetShowingItem(listing.item) && currentOfferListing !== listing) {
             currentOfferListing.checkAvailability = true;
+            currentOfferListing.quoteInvalidated = true;
+            for (const entry of currentOfferListing.offers || []) {
+              if (entry && entry.seller === offer.seller) entry._stale = true;
+            }
           }
         }
         showToast(offerBareOutcomeMessage(outcome.kind, offer.payToken), true);
@@ -4394,13 +4416,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // listing read only when the row names no offer, asset or claim. Confirm
   // then asks Runtime, which checks item, ownership, price and funds on
   // chain (`buyOffer`). The chain's own key, never an account (D14).
-  async function buyCatalogItem(ledger, tokenId) {
+  async function buyCatalogItem(ledger, tokenId, { forceLive = false } = {}) {
     const key = catalogLedgerKey({ ledger, tokenId });
     if (catalogListingLoading.has(key)) {
       return;
     }
     const row = catalogRowFor(ledger, tokenId);
-    if (row) {
+    if (row && !forceLive) {
       const local = localListingFor(row);
       if (local && local.accessState === "creator") {
         showToast("This is your item.", false);
@@ -4411,10 +4433,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         await openCatalogItem(ledger, tokenId);
         return;
       }
-      const fromCatalog = offerListingFromCatalogRow(row, listingMetadata.get(itemKey(row)) || {});
-      if (fromCatalog) {
-        openOfferSheet(fromCatalog);
-        return;
+      if (!catalogQuoteInvalidated.has(key)) {
+        const fromCatalog = offerListingFromCatalogRow(row, listingMetadata.get(itemKey(row)) || {});
+        if (fromCatalog) {
+          openOfferSheet(fromCatalog);
+          return;
+        }
       }
     }
     const actionId = newActionId();
@@ -4426,6 +4450,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         showToast("That item could not be loaded.", true);
         return;
       }
+      catalogQuoteInvalidated.delete(key);
+      if (row) {
+        row.offers = Array.isArray(result.listing.offers)
+          ? result.listing.offers.map((entry) => ({ ...entry }))
+          : [];
+      }
       noteListingOnCard(result.listing);
       // The person moved on while the listing was read -- another sheet or
       // detail is open now. This late answer must not replace it.
@@ -4434,6 +4464,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       // An item this person owns or listed opens its sheet, which says so.
       if (!offerSheetOwnershipCopy(result.listing.accessState) && !result.listing.offers.length) {
+        if (forceLive) {
+          result.listing.checkAvailability = true;
+          showToast("No copies are currently listed.", false);
+          openOfferSheet(result.listing);
+          return;
+        }
         showToast(NOT_FOR_SALE_COPY, false);
         return;
       }
@@ -5388,6 +5424,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           leaveCardMenu(target);
           if (els.detailContent.contains(target)) closeDetail();
           buyCatalogItem(target.dataset.ledger, target.dataset.token);
+        }
+        if (action === "refresh-availability") {
+          leaveCardMenu(target);
+          if (els.detailContent.contains(target)) closeDetail();
+          buyCatalogItem(target.dataset.ledger, target.dataset.token, { forceLive: true });
         }
         if (action === "open-catalog-item") {
           leaveCardMenu(target);

@@ -245,7 +245,7 @@ assert(
     && js.includes("parseBuyOfferAnswer(")
     && js.includes("marketItemKey(listing.item)")
     && js.includes('data-action="buy-listing"')
-    && js.includes("async function buyCatalogItem(ledger, tokenId) {")
+    && js.includes("async function buyCatalogItem(ledger, tokenId")
     && js.includes("{ item: { ledger, token_id: tokenId } }")
     && js.includes("The seller changed the terms. Review and confirm.")
     && offerSheetReadabilityCopy("unverified") === "Not yet verified to open here"
@@ -505,7 +505,7 @@ assert(
     && cardOverridesJs.includes("export function overrideFromOpenRefusal(code) {")
     && cardJs.includes('data-action="open-catalog-item"')
     && cardJs.includes('data-action="buy-listing"')
-    && js.includes("async function buyCatalogItem(ledger, tokenId) {")
+    && js.includes("async function buyCatalogItem(ledger, tokenId")
     && js.includes("async function openCatalogItem(ledger, tokenId, actionId = newActionId()) {")
     && js.includes("await downloadMarketCopy(item, { open: true, actionId });")
     && js.includes('"x-elastos-action-id": actionId || newActionId(),')
