@@ -460,6 +460,26 @@ window.addEventListener("message", (event) => {
     postToHome({ type: "home:refresh-summary" });
     return;
   }
+  if (message.type === "home:shell-pointer-fallback") {
+    const { x, y } = message;
+    if (
+      typeof x !== "number" ||
+      typeof y !== "number" ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y)
+    ) {
+      return;
+    }
+    const hit = document.elementFromPoint(x, y);
+    const control = hit?.closest?.(
+      'button:not(:disabled), a[href], [role="button"]:not([aria-disabled="true"])',
+    );
+    if (control && !control.closest("iframe")) {
+      control.focus?.();
+      control.click();
+    }
+    return;
+  }
   if (message.type === "home:gui-command") {
     Promise.resolve()
       .then(() => handleGuiCommand(message))

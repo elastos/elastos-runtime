@@ -2948,6 +2948,36 @@ function startShellTimers() {
       ensureHomeEventChannel();
     });
   }
+  if (!shellState.pointerFallbackBound) {
+    shellState.pointerFallbackBound = true;
+    document.addEventListener("click", (event) => {
+      if (
+        !event.isTrusted ||
+        event.button !== 0 ||
+        event.target !== activeShellFrame ||
+        !activeShellFrame ||
+        activeShellFrame.closest("[hidden]")
+      ) {
+        return;
+      }
+      const rect = activeShellFrame.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      if (
+        rect.width <= 0 ||
+        rect.height <= 0 ||
+        !Number.isFinite(x) ||
+        !Number.isFinite(y) ||
+        x < 0 ||
+        y < 0 ||
+        x > rect.width ||
+        y > rect.height
+      ) {
+        return;
+      }
+      postToActiveShell({ type: "home:shell-pointer-fallback", x, y });
+    });
+  }
 }
 
 function requestShellSummaryRefresh({ reason = "request", delay = SUMMARY_REFRESH_DEBOUNCE_MS } = {}) {
