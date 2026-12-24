@@ -716,11 +716,18 @@ function viewAccountForGroup(group) {
   const assets = namespaces
     .map((namespace) => assetForNamespace(group.records, namespace))
     .filter(Boolean);
+  const fundedAssets = assets.filter((asset) => asset.available && asset.rawValue > 0n);
+  const unpricedFundedAssets = fundedAssets.filter((asset) => !asset.priceAvailable);
   const usd = assets.reduce((sum, asset) => sum + asset.usd, 0);
-  const amount = assets.reduce((sum, asset) => sum + asset.amount, 0);
-  const symbol = assets[0]?.symbol || BALANCE_NETWORKS[primary.chain_namespace]?.symbol || "";
+  const amount = fundedAssets.length === 1 ? fundedAssets[0].amount : 0;
+  const symbol = fundedAssets.length === 1
+    ? fundedAssets[0].symbol
+    : fundedAssets.length > 1
+      ? ""
+      : (assets[0]?.symbol || BALANCE_NETWORKS[primary.chain_namespace]?.symbol || "");
   const balanceAvailable = assets.some((asset) => asset.available);
-  const priceAvailable = assets.some((asset) => asset.priceAvailable);
+  const priceAvailable = assets.some((asset) => asset.available && asset.priceAvailable)
+    && unpricedFundedAssets.length === 0;
   return {
     ...primary,
     account_id: primary.account_id,
@@ -733,10 +740,12 @@ function viewAccountForGroup(group) {
     monogram: METHOD_MONOGRAMS[group.method] || "?",
     balanceAvailable,
     priceAvailable,
+    allFundedPriced: unpricedFundedAssets.length === 0,
+    unpricedAssets: unpricedFundedAssets,
     symbol,
     amount,
     usd,
-    assets: assets.filter((asset) => asset.rawValue > 0n),
+    assets: fundedAssets,
   };
 }
 
@@ -793,9 +802,45 @@ function balanceKey(namespace, address) {
   return `${readText(namespace)}:${readText(address).toLowerCase()}`;
 }
 
+function fundedAssetsForTotal(accounts) {
+  const out = [];
+  for (const account of accounts) {
+    if (Array.isArray(account.assets) && account.assets.length > 0) {
+      for (const asset of account.assets) {
+        if (asset && asset.available !== false && (asset.rawValue > 0n || asset.amount > 0)) {
+          out.push(asset);
+        }
+      }
+    } else if (account.balanceAvailable && account.amount > 0) {
+      out.push({
+        symbol: account.symbol,
+        amount: account.amount,
+        priceAvailable: account.priceAvailable,
+        rawValue: 1n,
+        available: true,
+      });
+    }
+  }
+  return out;
+}
+
+function formatPerSymbolTotals(fundedAssets) {
+  const totalsBySymbol = new Map();
+  for (const asset of fundedAssets) {
+    const key = readText(asset.symbol);
+    totalsBySymbol.set(key, (totalsBySymbol.get(key) || 0) + Number(asset.amount || 0));
+  }
+  return [...totalsBySymbol.entries()]
+    .map(([symbol, amount]) => (symbol ? `${formatAmount(amount)} ${symbol}` : formatAmount(amount)))
+    .join(" · ");
+}
+
 function renderHero(accounts) {
   const totalUsd = accounts.reduce((sum, account) => sum + account.usd, 0);
-  const pricedAssets = accounts.filter((account) => account.balanceAvailable && account.priceAvailable);
+  const allFunded = fundedAssetsForTotal(accounts);
+  const unpricedAssets = allFunded.filter((asset) => !asset.priceAvailable && !currentPrices[asset.symbol]);
+  const missingPrices = unpricedAssets.length;
+  const pricedAssets = allFunded.filter((asset) => asset.priceAvailable || Boolean(currentPrices[asset.symbol]));
   if (accounts.length === 0) {
     totalBalanceNode.textContent = "—";
     totalBalanceNode.classList.remove("is-loading");
@@ -806,39 +851,36 @@ function renderHero(accounts) {
   }
   if (getPrivacyMode()) {
     totalBalanceNode.textContent = "••••••";
+    totalBalanceNode.classList.remove("is-loading", "is-multi-asset");
+  } else if (missingPrices > 0) {
+    const nativeText = formatPerSymbolTotals(allFunded);
+    totalBalanceNode.textContent = nativeText;
     totalBalanceNode.classList.remove("is-loading");
+    totalBalanceNode.classList.toggle("is-multi-asset", nativeText.length > 10);
   } else if (pricedAssets.length === 0 && Object.keys(currentPrices).length === 0 && pricesUnavailable) {
     totalBalanceNode.textContent = "$—,———";
-    totalBalanceNode.classList.remove("is-loading");
+    totalBalanceNode.classList.remove("is-loading", "is-multi-asset");
   } else if (pricedAssets.length === 0 && Object.keys(currentPrices).length === 0) {
     totalBalanceNode.textContent = "$—,———";
     totalBalanceNode.classList.add("is-loading");
+    totalBalanceNode.classList.remove("is-multi-asset");
   } else if (totalUsd === 0) {
-    const funded = accounts.filter((account) => account.balanceAvailable && account.amount > 0);
-    const elaAmount = funded
-      .filter((account) => account.symbol === "ELA")
-      .reduce((sum, account) => sum + account.amount, 0);
-    if (elaAmount > 0) {
-      totalBalanceNode.textContent = `${formatAmount(elaAmount)} ELA`;
-    } else if (funded[0]) {
-      totalBalanceNode.textContent = funded[0].symbol
-        ? `${formatAmount(funded[0].amount)} ${funded[0].symbol}`
-        : formatAmount(funded[0].amount);
-    } else {
-      totalBalanceNode.textContent = formatMoney(totalUsd, getDisplayCurrency(), currentPrices);
-    }
+    const nativeText = allFunded.length > 0
+      ? formatPerSymbolTotals(allFunded)
+      : formatMoney(totalUsd, getDisplayCurrency(), currentPrices);
+    totalBalanceNode.textContent = nativeText;
     totalBalanceNode.classList.remove("is-loading");
+    totalBalanceNode.classList.toggle("is-multi-asset", allFunded.length > 0 && nativeText.length > 10);
   } else {
     totalBalanceNode.textContent = formatMoney(totalUsd, getDisplayCurrency(), currentPrices);
-    totalBalanceNode.classList.remove("is-loading");
+    totalBalanceNode.classList.remove("is-loading", "is-multi-asset");
   }
   const delta = delta24h(accounts, currentPrices);
-  deltaNode.hidden = pricedAssets.length === 0;
+  deltaNode.hidden = pricedAssets.length === 0 || missingPrices > 0;
   deltaNode.classList.toggle("is-negative", delta < 0);
   if (deltaValueNode) {
     deltaValueNode.textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}% · 24h`;
   }
-  const missingPrices = accounts.filter((account) => account.balanceAvailable && account.amount > 0 && !account.priceAvailable).length;
   if (missingPrices > 0) {
     balanceStateNode.textContent = `${missingPrices} asset${missingPrices === 1 ? "" : "s"} without price; total may be incomplete.`;
   } else if (pricesUnavailable && Object.keys(currentPrices).length === 0) {

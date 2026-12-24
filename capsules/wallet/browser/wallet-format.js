@@ -136,6 +136,18 @@ export function accountDisplayBalance(account, prices, displayCurrency) {
   if (!account.balanceAvailable) {
     return "—";
   }
+  const funded = Array.isArray(account.assets)
+    ? account.assets.filter((asset) => asset && asset.available !== false && (asset.rawValue > 0n || asset.amount > 0))
+    : [];
+  if (funded.length > 0) {
+    const anyUnpriced = funded.some((asset) => !asset.priceAvailable && !prices?.[asset.symbol]);
+    if (anyUnpriced) {
+      return funded
+        .map((asset) => (asset.symbol ? `${formatAmount(asset.amount)} ${asset.symbol}` : formatAmount(asset.amount)))
+        .join(" · ");
+    }
+    return formatMoney(account.usd, displayCurrency, prices);
+  }
   if (account.amount > 0 && (!account.priceAvailable || !Number.isFinite(account.usd) || account.usd === 0)) {
     const primaryAsset = Array.isArray(account.assets) && account.assets.length === 1 ? account.assets[0] : null;
     const symbol = (account.network === "Base" && account.symbol === "ELA" && primaryAsset?.symbol)
@@ -145,7 +157,7 @@ export function accountDisplayBalance(account, prices, displayCurrency) {
       ? `${formatAmount(account.amount)} ${symbol}`
       : formatAmount(account.amount);
   }
-  if (account.priceAvailable || Object.keys(prices).length > 0) {
+  if (account.priceAvailable || Object.keys(prices || {}).length > 0) {
     return formatMoney(account.usd, displayCurrency, prices);
   }
   return `${formatAmount(account.amount)} ${account.symbol}`;

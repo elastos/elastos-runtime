@@ -34,3 +34,44 @@ test("wallet activity distinguishes confirmed, submitted, approved, reverted, an
   assert.equal(activityIcon({ ...base, effect_outcome: "unknown" }), "?");
   assert.match(activityTitle({ ...base, effect_outcome: "unknown" }), /Outcome unknown/);
 });
+
+test("accountDisplayBalance never shows partial USD or mixes symbols across EVM chains", async () => {
+  const { accountDisplayBalance } = await import("./wallet-format.js");
+  const partial = {
+    balanceAvailable: true,
+    priceAvailable: false,
+    usd: 3,
+    symbol: "",
+    amount: 0,
+    assets: [
+      { symbol: "ELA", amount: 1.5, rawValue: 15n * 10n ** 17n, available: true, priceAvailable: true, usd: 3 },
+      { symbol: "ETH", amount: 9.997858, rawValue: 9997858n * 10n ** 12n, available: true, priceAvailable: false, usd: 0 },
+    ],
+  };
+  assert.equal(accountDisplayBalance(partial, { ELA: { usd: 2 } }, "usd"), "1.5 ELA · 9.997858 ETH");
+
+  const ethOnly = {
+    balanceAvailable: true,
+    priceAvailable: false,
+    usd: 0,
+    symbol: "ETH",
+    amount: 0.5,
+    assets: [
+      { symbol: "ETH", amount: 0.5, rawValue: 5n * 10n ** 17n, available: true, priceAvailable: false, usd: 0 },
+    ],
+  };
+  assert.equal(accountDisplayBalance(ethOnly, {}, "usd"), "0.5 ETH");
+
+  const allPriced = {
+    balanceAvailable: true,
+    priceAvailable: true,
+    usd: 1503,
+    symbol: "",
+    amount: 0,
+    assets: [
+      { symbol: "ELA", amount: 1.5, rawValue: 15n * 10n ** 17n, available: true, priceAvailable: true, usd: 3 },
+      { symbol: "ETH", amount: 0.5, rawValue: 5n * 10n ** 17n, available: true, priceAvailable: true, usd: 1500 },
+    ],
+  };
+  assert.equal(accountDisplayBalance(allPriced, { ELA: { usd: 2 }, ETH: { usd: 3000 } }, "usd"), "$1,503");
+});

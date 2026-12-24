@@ -684,6 +684,16 @@ html:not([data-wallet-presentation="rail"]) .wallet-hero-face-front {
   line-height: 1;
 }
 
+.wallet-total-value.is-multi-asset {
+  display: flex;
+  align-items: flex-end;
+  font-size: clamp(18px, 4.8vw, 32px);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .wallet-total-value.is-loading {
   color: var(--ink-mute);
 }
