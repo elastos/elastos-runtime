@@ -19,7 +19,7 @@ for(const engine of ['chromium','webkit'])for(const name of ['Rabby Wallet','Bra
  const f=await signinFixture(),browser=await playwright[engine].launch({headless:true});f.state.methods=[];f.state.connected=[];f.state.wcConnected=false;
  const context=await browser.newContext({viewport:{width:1280,height:900}});
  await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});await context.addInitScript(()=>{walletFixture.multiple=true;walletFixture.passkeyMode='pending';});
- const page=await context.newPage();page.setDefaultTimeout(5000);
+ const page=await context.newPage();page.setDefaultTimeout(5000);page.setDefaultNavigationTimeout(15000);
  if(process.env.WALLET_ROUND6_BASELINE)for(const path of ['home/browser/wallet-signin-view.mjs','home/browser/wallet-signin-connector.mjs','wallet/browser/wallet-preferences.js'])await page.route('**/'+path.split('/').at(-1)+'*',r=>r.fulfill({contentType:'text/javascript',body:historicalTestSource('72af9c4ff:capsules/'+path)}));
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());

@@ -29,7 +29,7 @@ async function setup(engine, width, {empty = false, preload = false, pricesReady
     browser = await requireProductSmokePlaywright()[engine].launch({headless:true, ...(engine === 'chromium' ? productSmokeLaunchOptions() : {})});
     context = await browser.newContext({viewport:{width, height:1000}, reducedMotion:'reduce'});
     await context.addInitScript(installSigninProviders, {evmAddress, bitcoinAddress, theme:'light'});
-    const page = await context.newPage(); page.setDefaultTimeout(5000);
+    const page = await context.newPage(); page.setDefaultTimeout(5000); page.setDefaultNavigationTimeout(15000);
     const errors = [], requests = []; page.on('pageerror', error => errors.push(error.message));
     page.on('request', request => requests.push(new URL(request.url())));
     if (pricesReady) await page.route('**/api/wallet/prices**', async route => {

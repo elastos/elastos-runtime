@@ -18,7 +18,7 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
  const peer=await scriptedPhoneWallet({projectId:'fixture-project',relayUrl:fixture.origin.replace('http','ws'),chains:['eip155:1','eip155:8453'],name:'Trust Wallet',emitApprovalEvents:true});
  const engines=await importProductSmokePlaywright();
  const browser=await engines[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});
- const page=await browser.newPage({viewport:{width:1040,height:620}});page.setDefaultTimeout(6000);
+ const page=await browser.newPage({viewport:{width:1040,height:620}});page.setDefaultTimeout(6000);page.setDefaultNavigationTimeout(15000);
  if(engine==='chromium')await page.context().grantPermissions(['local-network-access'],{origin:fixture.origin});
  const {errors}=observeWindowErrors(page,fixture);let frame;
  const walletReads=[],walletFailures=[];

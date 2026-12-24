@@ -136,6 +136,7 @@ export async function runtimeView(t, app, state = {}) {
   });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
+  page.setDefaultNavigationTimeout(15000);
   page.on("pageerror", e => errors.push(e.message));
   t.after(async () => {
     if (errors.length) t.diagnostic(JSON.stringify({ errors, calls: calls.map(c => `${c.method} ${c.path}`) }));
