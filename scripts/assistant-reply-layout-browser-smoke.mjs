@@ -604,12 +604,12 @@ try {
   seen.scrollbarMovedPx = await readerMovesUp("an overlay scrollbar drag", async (pushChunk) => {
     const box = await room.locator("#agent-harness-stream").boundingBox();
     assert.ok(box && box.width > 40 && box.height > 200, `the transcript can show a scrollbar: ${JSON.stringify(box)}`);
-    // Target the interior of the overlay thumb on Linux Aura (6 px unhovered /
-    // 10 px hovered, bottom 8 px non-draggable) and macOS overlay scrollbars.
-    const x = Math.round(box.x + box.width - 5);
-    const startY = Math.round(box.y + box.height - 14);
+    // Restore the proven overlay thumb coordinates on Linux Aura (6 px
+    // unhovered / 10 px hovered, bottom 8 px non-draggable) and macOS.
+    const x = Math.round(box.x + box.width - 6);
+    const startY = Math.round(box.y + box.height - 20);
     const endY = Math.round(box.y + Math.max(24, box.height * 0.12));
-    await frame.evaluate(() => {
+    const resetDragProbe = () => frame.evaluate(() => {
       const scroller = document.querySelector("#agent-harness-stream");
       window.__nativeDrag = {
         startTop: scroller.scrollTop,
@@ -618,7 +618,10 @@ try {
         scrollEvents: 0,
         moved: false,
       };
-      scroller.addEventListener("scroll", function moved() {
+      if (window.__nativeDragListener) {
+        scroller.removeEventListener("scroll", window.__nativeDragListener);
+      }
+      const moved = () => {
         const drag = window.__nativeDrag;
         const top = scroller.scrollTop;
         drag.scrollEvents += 1;
@@ -628,21 +631,50 @@ try {
           drag.moved = true;
           scroller.removeEventListener("scroll", moved);
         }
-      });
+      };
+      window.__nativeDragListener = moved;
+      scroller.addEventListener("scroll", moved);
     });
-    await page.mouse.move(x, startY);
-    await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
-    await page.mouse.down();
+    const runNativeDrag = async (dragY) => {
+      await atEnd();
+      await resetDragProbe();
+      await page.mouse.move(Math.round(box.x + box.width - 40), dragY);
+      await page.mouse.move(x, dragY);
+      await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await page.mouse.down();
+      try {
+        await page.mouse.move(x, endY, { steps: 14 });
+        await frame.waitForFunction(() => window.__nativeDrag.moved, null, { timeout: 5000 });
+      } finally {
+        await page.mouse.up();
+      }
+    };
     try {
-      await page.mouse.move(x, endY, { steps: 14 });
-      // A real upward scroll proves the native thumb took the drag. Keep
-      // the final position and per-frame pull checks even after this event.
-      await frame.waitForFunction(() => window.__nativeDrag.moved, null, { timeout: 5000 }).catch(async (error) => {
+      await runNativeDrag(startY);
+    } catch (firstError) {
+      const firstDrag = await frame.evaluate(() => window.__nativeDrag).catch(() => null);
+      if (firstDrag?.scrollEvents !== 0) {
+        throw new Error(`${firstError.message} (nativeDrag=${JSON.stringify(firstDrag)})`, { cause: firstError });
+      }
+      // If the overlay thumb faded out under CI load before pointer down,
+      // re-reveal it once with wheel + Jump to latest and retry the exact drag.
+      await page.mouse.move(Math.round(box.x + box.width - 40), Math.round(box.y + box.height / 2));
+      await page.mouse.wheel(0, -40);
+      await frame.waitForFunction(() => {
+        const scroller = document.querySelector("#agent-harness-stream");
+        return !scroller.classList.contains("is-follow-bottom")
+          && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 10;
+      }, null, { timeout: 5000 });
+      await room.locator("[data-agent-jump-latest]").click();
+      await frame.waitForFunction(() => {
+        const scroller = document.querySelector("#agent-harness-stream");
+        return scroller.classList.contains("is-follow-bottom")
+          && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 8;
+      }, null, { timeout: 5000 });
+      await runNativeDrag(Math.round(box.y + box.height - 24)).catch(async (error) => {
         const drag = await frame.evaluate(() => window.__nativeDrag).catch(() => null);
-        throw new Error(`${error.message} (nativeDrag=${JSON.stringify(drag)})`, { cause: error });
+        throw new Error(`${error.message} (nativeDrag=${JSON.stringify(drag)}, firstDrag=${JSON.stringify(firstDrag)})`, { cause: error });
       });
-    } finally {
-      await page.mouse.up();
     }
     await settled();
     const dragged = await scrollState();
