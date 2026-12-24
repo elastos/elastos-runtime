@@ -7,9 +7,16 @@ use elastos_common::CapsuleRole;
 
 use super::*;
 
+#[path = "gateway_home_system/events_signal.rs"]
+mod events_signal;
 #[path = "gateway_home_system/service_history.rs"]
 mod service_history;
 
+pub(in crate::api::gateway) use self::events_signal::notify_home_events_changed;
+use self::events_signal::{
+    next_home_events_stream_response, next_home_events_stream_response_with_signal,
+    HomeEventsSignal, GLOBAL_HOME_EVENTS_SIGNAL,
+};
 use self::service_history::home_services_request_notification_copy;
 pub(in crate::api::gateway) use self::service_history::resolved_home_service_access_history;
 
@@ -19,52 +26,6 @@ const HOME_EVENTS_MAX_WAIT_MS: u64 = 30_000;
 const HOME_EVENTS_POLL_MS: u64 = 1_000;
 const HOME_EVENTS_RETRY_MS: u64 = 250;
 const HOME_EVENTS_STREAM_KEEPALIVE_SECS: u64 = 15;
-
-struct HomeEventsSignal {
-    version: std::sync::atomic::AtomicU64,
-    notify: OnceLock<tokio::sync::Notify>,
-}
-
-impl HomeEventsSignal {
-    const fn new() -> Self {
-        Self {
-            version: std::sync::atomic::AtomicU64::new(0),
-            notify: OnceLock::new(),
-        }
-    }
-
-    fn notifier(&self) -> &tokio::sync::Notify {
-        self.notify.get_or_init(tokio::sync::Notify::new)
-    }
-
-    fn version(&self) -> u64 {
-        self.version.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn notify(&self) {
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.notifier().notify_waiters();
-    }
-
-    async fn wait_for_change_or_poll(&self, seen_version: u64) {
-        let notified = self.notifier().notified();
-        tokio::pin!(notified);
-        if self.version() != seen_version {
-            return;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(HOME_EVENTS_POLL_MS)) => {}
-            _ = &mut notified => {}
-        }
-    }
-}
-
-static GLOBAL_HOME_EVENTS_SIGNAL: HomeEventsSignal = HomeEventsSignal::new();
-
-pub(in crate::api::gateway) fn notify_home_events_changed() {
-    GLOBAL_HOME_EVENTS_SIGNAL.notify();
-}
 const HOME_DESKTOP_OBJECTS_SCHEMA: &str = "elastos.home.desktop-objects/v1";
 const HOME_SYSTEM_DESKTOP_OBJECT_SCHEMA: &str = "elastos.home.system-desktop-object/v1";
 const HOME_ACTIVE_SHELL_SCHEMA: &str = "elastos.home.active-shell/v1";
@@ -5816,20 +5777,12 @@ pub(super) async fn home_events(
             .into_response();
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining >= Duration::from_millis(HOME_EVENTS_POLL_MS) {
-            GLOBAL_HOME_EVENTS_SIGNAL
-                .wait_for_change_or_poll(seen_version)
-                .await;
-        } else {
-            let notified = GLOBAL_HOME_EVENTS_SIGNAL.notifier().notified();
-            tokio::pin!(notified);
-            if GLOBAL_HOME_EVENTS_SIGNAL.version() == seen_version {
-                tokio::select! {
-                    _ = tokio::time::sleep(remaining) => {}
-                    _ = &mut notified => {}
-                }
-            }
-        }
+        GLOBAL_HOME_EVENTS_SIGNAL
+            .wait_for_change_or_timeout(
+                seen_version,
+                remaining.min(Duration::from_millis(HOME_EVENTS_POLL_MS)),
+            )
+            .await;
     }
 }
 
@@ -5882,54 +5835,6 @@ pub(super) async fn home_events_stream(
         axum::http::HeaderValue::from_static("no"),
     );
     response
-}
-
-/// Waits one poll interval (or an explicit change notification) before every
-/// snapshot after the first, so a snapshot that changes on every call cannot
-/// turn the stream into a busy loop.
-async fn next_home_events_stream_response<F, Fut>(
-    cursor: &mut String,
-    take_snapshot: F,
-) -> HomeEventsResponse
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = HomeRealtimeSnapshot>,
-{
-    next_home_events_stream_response_with_signal(cursor, &GLOBAL_HOME_EVENTS_SIGNAL, take_snapshot)
-        .await
-}
-
-async fn next_home_events_stream_response_with_signal<F, Fut>(
-    cursor: &mut String,
-    signal: &HomeEventsSignal,
-    mut take_snapshot: F,
-) -> HomeEventsResponse
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = HomeRealtimeSnapshot>,
-{
-    let mut seen_version = signal.version();
-    loop {
-        if !cursor.is_empty() {
-            signal.wait_for_change_or_poll(seen_version).await;
-        }
-        seen_version = signal.version();
-        let snapshot = take_snapshot().await;
-        let next = home_realtime_cursor(&snapshot);
-        if cursor.is_empty() {
-            *cursor = next;
-        } else if next != *cursor {
-            let events = home_realtime_events(cursor, &snapshot);
-            *cursor = next.clone();
-            return HomeEventsResponse {
-                schema: HOME_EVENTS_SCHEMA.to_string(),
-                cursor: next,
-                keepalive: false,
-                retry_after_ms: HOME_EVENTS_RETRY_MS,
-                events,
-            };
-        }
-    }
 }
 
 struct HomeEventsStreamState {
