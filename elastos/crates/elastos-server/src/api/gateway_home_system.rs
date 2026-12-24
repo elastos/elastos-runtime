@@ -19,6 +19,52 @@ const HOME_EVENTS_MAX_WAIT_MS: u64 = 30_000;
 const HOME_EVENTS_POLL_MS: u64 = 1_000;
 const HOME_EVENTS_RETRY_MS: u64 = 250;
 const HOME_EVENTS_STREAM_KEEPALIVE_SECS: u64 = 15;
+
+struct HomeEventsSignal {
+    version: std::sync::atomic::AtomicU64,
+    notify: OnceLock<tokio::sync::Notify>,
+}
+
+impl HomeEventsSignal {
+    const fn new() -> Self {
+        Self {
+            version: std::sync::atomic::AtomicU64::new(0),
+            notify: OnceLock::new(),
+        }
+    }
+
+    fn notifier(&self) -> &tokio::sync::Notify {
+        self.notify.get_or_init(tokio::sync::Notify::new)
+    }
+
+    fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn notify(&self) {
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.notifier().notify_waiters();
+    }
+
+    async fn wait_for_change_or_poll(&self, seen_version: u64) {
+        let notified = self.notifier().notified();
+        tokio::pin!(notified);
+        if self.version() != seen_version {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(HOME_EVENTS_POLL_MS)) => {}
+            _ = &mut notified => {}
+        }
+    }
+}
+
+static GLOBAL_HOME_EVENTS_SIGNAL: HomeEventsSignal = HomeEventsSignal::new();
+
+pub(in crate::api::gateway) fn notify_home_events_changed() {
+    GLOBAL_HOME_EVENTS_SIGNAL.notify();
+}
 const HOME_DESKTOP_OBJECTS_SCHEMA: &str = "elastos.home.desktop-objects/v1";
 const HOME_SYSTEM_DESKTOP_OBJECT_SCHEMA: &str = "elastos.home.system-desktop-object/v1";
 const HOME_ACTIVE_SHELL_SCHEMA: &str = "elastos.home.active-shell/v1";
@@ -5745,6 +5791,7 @@ pub(super) async fn home_events(
         .min(HOME_EVENTS_MAX_WAIT_MS);
     let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
     loop {
+        let seen_version = GLOBAL_HOME_EVENTS_SIGNAL.version();
         let snapshot = home_realtime_snapshot(&state, &context, &authority).await;
         let cursor = home_realtime_cursor(&snapshot);
         if previous_cursor.trim().is_empty() || cursor != previous_cursor {
@@ -5768,7 +5815,21 @@ pub(super) async fn home_events(
             })
             .into_response();
         }
-        tokio::time::sleep(Duration::from_millis(HOME_EVENTS_POLL_MS)).await;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining >= Duration::from_millis(HOME_EVENTS_POLL_MS) {
+            GLOBAL_HOME_EVENTS_SIGNAL
+                .wait_for_change_or_poll(seen_version)
+                .await;
+        } else {
+            let notified = GLOBAL_HOME_EVENTS_SIGNAL.notifier().notified();
+            tokio::pin!(notified);
+            if GLOBAL_HOME_EVENTS_SIGNAL.version() == seen_version {
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining) => {}
+                    _ = &mut notified => {}
+                }
+            }
+        }
     }
 }
 
@@ -5823,20 +5884,36 @@ pub(super) async fn home_events_stream(
     response
 }
 
-/// Waits one poll interval before every snapshot after the first, so a
-/// snapshot that changes on every call cannot turn the stream into a busy loop.
+/// Waits one poll interval (or an explicit change notification) before every
+/// snapshot after the first, so a snapshot that changes on every call cannot
+/// turn the stream into a busy loop.
 async fn next_home_events_stream_response<F, Fut>(
     cursor: &mut String,
+    take_snapshot: F,
+) -> HomeEventsResponse
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = HomeRealtimeSnapshot>,
+{
+    next_home_events_stream_response_with_signal(cursor, &GLOBAL_HOME_EVENTS_SIGNAL, take_snapshot)
+        .await
+}
+
+async fn next_home_events_stream_response_with_signal<F, Fut>(
+    cursor: &mut String,
+    signal: &HomeEventsSignal,
     mut take_snapshot: F,
 ) -> HomeEventsResponse
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = HomeRealtimeSnapshot>,
 {
+    let mut seen_version = signal.version();
     loop {
         if !cursor.is_empty() {
-            tokio::time::sleep(Duration::from_millis(HOME_EVENTS_POLL_MS)).await;
+            signal.wait_for_change_or_poll(seen_version).await;
         }
+        seen_version = signal.version();
         let snapshot = take_snapshot().await;
         let next = home_realtime_cursor(&snapshot);
         if cursor.is_empty() {
@@ -9427,10 +9504,13 @@ mod home_events_pacing_tests {
             };
             std::future::ready(snapshot_with_browser_session(browser_session(phase, 0)))
         };
+        let signal = HomeEventsSignal::new();
         let start = tokio::time::Instant::now();
         let mut cursor = String::new();
         for _ in 0..5 {
-            let response = next_home_events_stream_response(&mut cursor, take_snapshot).await;
+            let response =
+                next_home_events_stream_response_with_signal(&mut cursor, &signal, take_snapshot)
+                    .await;
             assert!(!response.events.is_empty());
             let elapsed_secs = u32::try_from(start.elapsed().as_secs()).unwrap();
             assert!(
@@ -9439,6 +9519,36 @@ mod home_events_pacing_tests {
                 snapshots.load(Ordering::SeqCst)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wallet_change_notification_wakes_stream_before_poll_interval() {
+        let signal = Arc::new(HomeEventsSignal::new());
+        let trigger = signal.clone();
+        let snapshots = AtomicU32::new(0);
+        let initial = home_realtime_cursor(&snapshot_with_browser_session(browser_session(
+            "active", 0,
+        )));
+        let mut cursor = initial;
+        let start = std::time::Instant::now();
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            trigger.notify();
+        });
+        let response =
+            next_home_events_stream_response_with_signal(&mut cursor, &signal, || {
+                let n = snapshots.fetch_add(1, Ordering::SeqCst);
+                let phase = if n == 0 { "closing" } else { "active" };
+                std::future::ready(snapshot_with_browser_session(browser_session(phase, 0)))
+            })
+            .await;
+        wake.await.unwrap();
+        assert!(!response.events.is_empty());
+        assert!(
+            start.elapsed() < Duration::from_millis(300),
+            "expected immediate wake, took {:?}",
+            start.elapsed()
+        );
     }
 }
 

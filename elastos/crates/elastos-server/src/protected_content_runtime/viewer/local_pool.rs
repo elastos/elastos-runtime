@@ -331,7 +331,7 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
     ) {
         Ok(coordinator) => coordinator
             .with_response_clock(crate::auth::now_ts)
-            .with_failover_hedge(|| tokio::time::sleep(std::time::Duration::from_millis(1_500))),
+            .with_failover_hedge(|| tokio::time::sleep(std::time::Duration::from_millis(400))),
         Err(error) => {
             let _ = cleanup(open_pending).await;
             return Err(release_unavailable!()(error));
