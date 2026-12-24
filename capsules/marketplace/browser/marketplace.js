@@ -3825,6 +3825,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const buyBlockedIncompatible = isMarketplaceOfferBuyBlocked({ compatibility });
     const checkAccess = !properties && !ownership && !inProgress
       && listing.accessUnknown && Boolean(listing.accessSubject);
+    const checkAvailability = Boolean(listing.checkAvailability && !checkAccess && !ownership && !properties);
     const download = !elsewhere && listing.accessState === "purchased" && listing.asset.readability !== "foreign";
     const downloadState = downloadControl(download && pendingMarketDownloads.has(catalogLedgerKey(listing.item)));
     const notes = [];
@@ -3930,6 +3931,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             : ""}
           ${checkAccess
             ? `<button class="modal-btn primary" type="button" data-action="view-offers" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check access</button>`
+            : ""}
+          ${checkAvailability
+            ? `<button class="modal-btn primary" type="button" data-action="view-offers" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check availability</button>`
             : ""}
           ${download
             ? `<button class="modal-btn primary" type="button" data-action="download-market-copy"${downloadState.busy ? ' disabled aria-busy="true" aria-disabled="true"' : ""}>${escapeHtml(downloadState.label)}</button>`
@@ -4296,6 +4300,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         || outcome.kind === "insufficient_gas"
       ) {
         pendingOfferBuys.delete(key);
+        if (outcome.kind === "transaction_reverted") {
+          listing.checkAvailability = true;
+          if (offerSheetShowingItem(listing.item)) {
+            currentOfferListing.checkAvailability = true;
+          }
+        }
         showToast(offerBareOutcomeMessage(outcome.kind, offer.payToken), true);
         renderOfferSheetIfShowing(listing.item);
         render();
@@ -4781,7 +4791,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <button class="modal-close" type="button" data-action="close-detail" aria-label="Close">${icons.close}</button>
       </header>
       <div class="modal-body">
-        <p class="store-inline-note offer-terms-note">${escapeHtml(CUSTODY_ELSEWHERE_COPY)} Approve the passkey prompt to connect this Home and open the listing.</p>
+        <p class="store-inline-note offer-terms-note">To open this shared listing, this Home needs to connect to its hosting pool first. After you approve with your passkey, Marketplace will open the listing automatically.</p>
       </div>
       <footer class="modal-footer">
         <div class="modal-footer-price"></div>

@@ -548,7 +548,7 @@ export function noWalletAccountCopy(chainNamespace) {
 
 const BUY_OFFER_FAILURE_COPIES = {
   custody_elsewhere: CUSTODY_ELSEWHERE_REFUSAL_COPY,
-  transaction_reverted: "The purchase transaction failed on chain. Nothing was bought — choose Buy to try again.",
+  transaction_reverted: "The purchase transaction failed on chain (the last copy may have sold out). Nothing was bought, though the reverted transaction may have used a small network fee. Check availability before trying again.",
   allowance_reverted: "The token spending approval failed on chain. Choose Buy to try again.",
   transaction_cannot_land: "The earlier purchase transaction can no longer land because its wallet nonce was already used. Choose Buy to make a new request.",
   insufficient_gas: "Your wallet needs a little ETH for the network fee. Add a small amount, then press Buy again.",

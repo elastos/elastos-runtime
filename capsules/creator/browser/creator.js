@@ -2342,6 +2342,7 @@ function bootCreatorApp() {
     copyListingLinkButton: document.querySelector("#copy-listing-link-button"),
     openViewerButton: document.querySelector("#open-viewer-button"),
     openLibraryButton: document.querySelector("#open-library-button"),
+    openWalletButton: document.querySelector("#open-wallet-button"),
     openMarketplaceButton: document.querySelector("#open-marketplace-button"),
     resetButton: document.querySelector("#reset-button"),
 
@@ -3119,6 +3120,7 @@ function bootCreatorApp() {
     });
     els.openViewerButton.addEventListener("click", openViewer);
     els.openLibraryButton.addEventListener("click", openLibrary);
+    els.openWalletButton?.addEventListener("click", openWallet);
     els.openMarketplaceButton?.addEventListener("click", openMarketplace);
     els.resetButton.addEventListener("click", resetForAnotherFile);
   }
@@ -4772,6 +4774,15 @@ function bootCreatorApp() {
     }
   }
 
+  function openWallet() {
+    if (homeParentOrigin && window.top && window.top !== window) {
+      window.top.postMessage(
+        { type: "home:open-target", target: "wallet", homeToken },
+        homeParentOrigin,
+      );
+    }
+  }
+
   function openMarketplace() {
     if (!lastListingShareLink || !homeParentOrigin || !window.top || window.top === window) return;
     window.top.postMessage({
@@ -5238,11 +5249,15 @@ function bootCreatorApp() {
       price: els.priceInput?.value,
       symbol: token?.symbol,
     });
+    const payoutAddress = String(
+      published?.creator_account || published?.creator || published?.payout_address || "",
+    ).trim();
     const entries = [
       ["Title", recordedTitle || els.title?.value.trim() || "Protected content"],
       ["Channel", channelLabel],
       ["Network", displayNetworkLabel()],
       ["Terms", termsText],
+      ["Proceeds", payoutAddress ? `${shortAddress(payoutAddress)} (view in Wallet)` : "Your payout wallet (view in Wallet)"],
       ["Listing link", lastListingShareLink ? "Ready to share" : "Saved in Library"],
       ["Explore visibility", publicMetadataGateState === "ready" ? "Public metadata published" : "Direct link"],
     ];

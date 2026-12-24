@@ -2486,6 +2486,28 @@ button {
   .media-studio .add-form.is-open:not(.hidden) {
     display: flex;
   }
+
+  .media-studio .chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+
+  .media-studio .chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .media-studio .chip {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .media-studio .store-main,
+  .store-main.media-studio {
+    padding-top: 4px;
+  }
 }
 
 @media (max-width: 900px) {
