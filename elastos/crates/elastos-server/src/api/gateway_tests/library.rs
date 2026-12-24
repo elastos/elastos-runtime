@@ -1657,6 +1657,69 @@ async fn test_library_chunked_upload_session_writes_object_and_emits_receipt() {
 }
 
 #[tokio::test]
+async fn test_library_chunked_upload_accepts_over_100_mib_and_rejects_over_200_mib() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+
+    let (too_big_status, too_big) = post_library_upload_start(
+        app.clone(),
+        &token,
+        json!({
+            "uri": format!("{root}/Videos/too-big.mp4"),
+            "mime": "video/mp4",
+            "size_bytes": LIBRARY_CHUNKED_UPLOAD_MAX_BYTES + 1,
+        }),
+    )
+    .await;
+    assert_eq!(too_big_status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(too_big["code"], "object_too_large");
+
+    let uri = format!("{root}/Videos/over-100-mib.bin");
+    let total_bytes: usize = 102 * 1024 * 1024;
+    let chunk_size: usize = 768 * 1024;
+    let (start_status, start) = post_library_upload_start(
+        app.clone(),
+        &token,
+        json!({
+            "uri": uri,
+            "mime": "application/octet-stream",
+            "size_bytes": total_bytes,
+        }),
+    )
+    .await;
+    assert_eq!(start_status, StatusCode::OK, "{start}");
+    assert_eq!(
+        start["data"]["max_bytes"],
+        LIBRARY_CHUNKED_UPLOAD_MAX_BYTES
+    );
+    let upload_id = start["data"]["upload_id"].as_str().unwrap();
+
+    static CHUNK_BUF: [u8; 768 * 1024] = [0x5a_u8; 768 * 1024];
+    let mut offset: usize = 0;
+    while offset < total_bytes {
+        let len = (total_bytes - offset).min(chunk_size);
+        let (chunk_status, chunk_reply) = put_library_upload_chunk(
+            app.clone(),
+            &token,
+            upload_id,
+            offset as u64,
+            &CHUNK_BUF[..len],
+        )
+        .await;
+        assert_eq!(chunk_status, StatusCode::OK, "{chunk_reply}");
+        offset += len;
+    }
+
+    let (finish_status, _headers, finish) =
+        post_library_upload_finish(app.clone(), &token, upload_id).await;
+    assert_eq!(finish_status, StatusCode::OK, "{finish}");
+    assert_eq!(finish["data"]["object"]["size"], total_bytes);
+}
+
+#[tokio::test]
 async fn test_documents_viewer_route_can_read_and_save_library_file_only() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);

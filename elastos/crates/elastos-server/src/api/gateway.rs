@@ -370,6 +370,9 @@ pub(super) use gateway_wallet_adapter::RuntimeWalletAdapter;
 /// reads ask the local store for at most this, below the transfer ceiling.
 const MAX_GATEWAY_FILE_SIZE: usize = 100 * 1024 * 1024;
 const _: () = assert!(MAX_GATEWAY_FILE_SIZE <= elastos_common::MAX_WHOLE_CONTENT_BYTES);
+/// Largest file accepted through Library/Creator chunked HTTP upload sessions (200 MiB).
+pub(in crate::api::gateway) const LIBRARY_CHUNKED_UPLOAD_MAX_BYTES: usize =
+    elastos_common::MAX_WHOLE_CONTENT_BYTES;
 const LIBRARY_UPLOAD_CHUNK_MAX_BYTES: usize = 768 * 1024;
 const BROWSER_FILE_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 const BROWSER_INPUT_BODY_MAX_BYTES: usize = (BROWSER_FILE_UPLOAD_BYTES.div_ceil(3) * 4) + 64 * 1024;

@@ -189,7 +189,7 @@ export function createLibraryRuntime({ getHomeToken }) {
   function uploadFailureMessage(xhr, envelope) {
     const body = String(envelope.message || envelope.error || xhr.responseText || "");
     if (xhr.status === 413 || /request entity too large|nginx/i.test(body)) {
-      return "This file is too large for the current upload service.";
+      return "This file exceeds the 200 MiB upload limit.";
     }
     return body || `Library upload failed: ${xhr.status}`;
   }

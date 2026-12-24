@@ -205,13 +205,13 @@ pub(in crate::api::gateway) async fn gateway_library_upload_start(
         );
     }
     if let Some(size) = body.size_bytes {
-        if size as usize > MAX_GATEWAY_FILE_SIZE {
+        if size as usize > LIBRARY_CHUNKED_UPLOAD_MAX_BYTES {
             return library_upload_json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "object_too_large",
                 format!(
-                    "Library upload exceeds Runtime object upload limit of {} bytes",
-                    MAX_GATEWAY_FILE_SIZE
+                    "Library upload exceeds Runtime chunked upload limit of {} bytes",
+                    LIBRARY_CHUNKED_UPLOAD_MAX_BYTES
                 ),
             );
         }
@@ -351,13 +351,13 @@ pub(in crate::api::gateway) async fn gateway_library_upload_chunk(
         );
     }
     let projected = session.received_bytes.saturating_add(body.len() as u64);
-    if projected as usize > MAX_GATEWAY_FILE_SIZE {
+    if projected as usize > LIBRARY_CHUNKED_UPLOAD_MAX_BYTES {
         return library_upload_json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "object_too_large",
             format!(
-                "Library upload exceeds Runtime object upload limit of {} bytes",
-                MAX_GATEWAY_FILE_SIZE
+                "Library upload exceeds Runtime chunked upload limit of {} bytes",
+                LIBRARY_CHUNKED_UPLOAD_MAX_BYTES
             ),
         );
     }
@@ -1191,6 +1191,7 @@ fn library_upload_session_status(session: &LibraryUploadSession) -> serde_json::
         "total_bytes": session.total_bytes,
         "chunk_count": session.chunk_count,
         "chunk_size": LIBRARY_UPLOAD_CHUNK_MAX_BYTES,
+        "max_bytes": LIBRARY_CHUNKED_UPLOAD_MAX_BYTES,
         "transport": "http-chunk-session",
         "backpressure": "client_waits_for_chunk_ack",
         "cancel": "DELETE /api/provider/object/upload/:upload_id",

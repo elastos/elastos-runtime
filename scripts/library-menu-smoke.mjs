@@ -2725,7 +2725,7 @@ async function run() {
       mimeType: "text/plain",
       buffer: Buffer.from("edge proxy should reject this synthetic upload"),
     });
-    await page.locator("#status-text").filter({ hasText: "too large for the current upload service" }).first().waitFor();
+    await page.locator("#status-text").filter({ hasText: "exceeds the 200 MiB upload limit" }).first().waitFor();
     assert(
       !ops.some((entry) => entry.op === "upload" && entry.payload.uri.endsWith("/TooLarge.txt")),
       "413 uploads must fail before object-provider commit",

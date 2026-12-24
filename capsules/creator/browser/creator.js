@@ -3149,7 +3149,7 @@ function bootCreatorApp() {
   }
 
   const DEFAULT_DROP_META =
-    "Video, audio, images, PDFs & text open in Player/Reader; archives download for offline use · click or drop";
+    "Video, audio, images, PDFs & text open in Player/Reader; archives download for offline use · up to 200 MiB · click or drop";
 
   function clearSelectedFile() {
     selectedFile = null;
@@ -5261,7 +5261,7 @@ function bootCreatorApp() {
   function uploadFailureMessage(xhr, envelope) {
     const body = String(envelope.message || envelope.error || xhr.responseText || "");
     if (xhr.status === 413 || /request entity too large|nginx/i.test(body)) {
-      return "This file is too large for the current upload service.";
+      return "This file exceeds the 200 MiB upload limit.";
     }
     return body || `Upload failed: ${xhr.status}`;
   }
