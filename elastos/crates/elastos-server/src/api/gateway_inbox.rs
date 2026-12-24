@@ -275,7 +275,7 @@ fn wallet_approval_history_entries(
                     request.capsule_id.clone()
                 },
                 kind: "wallet_approval_history".to_string(),
-                title: wallet_approval_title(&request.intent, &request.reason),
+                title: wallet_approval_display_title(&request.intent, &request.reason),
                 body: format!("{capsule} · {}. {outcome}.", request.reason),
                 action_ref: None,
                 severity: "info".to_string(),
@@ -404,7 +404,7 @@ pub(super) fn append_wallet_approval_notifications(
             id: format!("wallet-approval-request:{}", request.request_id),
             source_app,
             kind: "wallet_approval_request".to_string(),
-            title: wallet_approval_title(&request.intent, &request.reason),
+            title: wallet_approval_display_title(&request.intent, &request.reason),
             body: format!(
                 "{} requests wallet approval for {}.{}",
                 capsule,
@@ -503,7 +503,23 @@ fn capability_request_title(action: &str) -> String {
     }
 }
 
-fn wallet_approval_title(intent: &str, reason: &str) -> String {
+fn wallet_approval_title(intent: &str) -> String {
+    match intent {
+        "auth_challenge" => "Review sign-in request".to_string(),
+        "capability_grant" => "Review access request".to_string(),
+        "credential" => "Sign a credential".to_string(),
+        "publish_envelope" => "Review publishing request".to_string(),
+        "transaction_intent" => "Send transaction".to_string(),
+        "browser_account_access" => "Share your wallet address with this site".to_string(),
+        "browser_personal_sign" => "Sign a message".to_string(),
+        "browser_typed_data_sign" => "Sign typed data".to_string(),
+        "bitcoin_bip322_proof" => "Confirm this Bitcoin account is yours".to_string(),
+        "revocation" => "Review request".to_string(),
+        _ => "Review request".to_string(),
+    }
+}
+
+fn wallet_approval_display_title(intent: &str, reason: &str) -> String {
     let lower = reason.trim().to_ascii_lowercase();
     if intent == "transaction_intent" {
         if lower.contains("spending allowance") || lower.contains("spending limit") {
@@ -515,7 +531,7 @@ fn wallet_approval_title(intent: &str, reason: &str) -> String {
         if reason.trim() == RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON {
             return "Publish release".to_string();
         }
-        return "Send transaction".to_string();
+        return wallet_approval_title(intent);
     }
     if lower.contains("playback")
         || lower.contains("viewer release")
@@ -524,18 +540,7 @@ fn wallet_approval_title(intent: &str, reason: &str) -> String {
     {
         return "Playback access".to_string();
     }
-    match intent {
-        "auth_challenge" => "Review sign-in request".to_string(),
-        "capability_grant" => "Review access request".to_string(),
-        "credential" => "Sign a credential".to_string(),
-        "publish_envelope" => "Review publishing request".to_string(),
-        "browser_account_access" => "Share your wallet address with this site".to_string(),
-        "browser_personal_sign" => "Sign a message".to_string(),
-        "browser_typed_data_sign" => "Sign typed data".to_string(),
-        "bitcoin_bip322_proof" => "Confirm this Bitcoin account is yours".to_string(),
-        "revocation" => "Review request".to_string(),
-        _ => "Review request".to_string(),
-    }
+    wallet_approval_title(intent)
 }
 
 pub(super) async fn inbox_action(
@@ -1171,33 +1176,37 @@ mod wallet_approval_title_tests {
     #[test]
     fn distinguishes_spending_limit_purchase_publish_and_playback_titles() {
         assert_eq!(
-            wallet_approval_title(
+            wallet_approval_display_title(
                 "transaction_intent",
                 "Approve 0.15 USDC spending allowance (step 1 of 2) for protected content purchase"
             ),
             "Spending limit"
         );
         assert_eq!(
-            wallet_approval_title(
+            wallet_approval_display_title(
                 "transaction_intent",
                 "Buy protected content access for 0.15 USDC"
             ),
             "Purchase payment"
         );
         assert_eq!(
-            wallet_approval_title(
+            wallet_approval_display_title(
                 "transaction_intent",
                 RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON
             ),
             "Publish release"
         );
         assert_eq!(
-            wallet_approval_title("transaction_intent", "Send 0.01 ETH"),
+            wallet_approval_display_title("transaction_intent", "Send 0.01 ETH"),
             "Send transaction"
         );
         assert_eq!(
-            wallet_approval_title("protected_content_rights", "Approve playback access"),
+            wallet_approval_display_title("protected_content_rights", "Approve playback access"),
             "Playback access"
+        );
+        assert_eq!(
+            wallet_approval_title("transaction_intent"),
+            "Send transaction"
         );
     }
 }

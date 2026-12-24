@@ -13,10 +13,9 @@ mod events_signal;
 mod service_history;
 
 pub(in crate::api::gateway) use self::events_signal::notify_home_events_changed;
-use self::events_signal::{
-    next_home_events_stream_response, next_home_events_stream_response_with_signal,
-    HomeEventsSignal, GLOBAL_HOME_EVENTS_SIGNAL,
-};
+use self::events_signal::{next_home_events_stream_response, GLOBAL_HOME_EVENTS_SIGNAL};
+#[cfg(test)]
+use self::events_signal::{next_home_events_stream_response_with_signal, HomeEventsSignal};
 use self::service_history::home_services_request_notification_copy;
 pub(in crate::api::gateway) use self::service_history::resolved_home_service_access_history;
 
