@@ -1691,10 +1691,7 @@ async fn test_library_chunked_upload_accepts_over_100_mib_and_rejects_over_200_m
     )
     .await;
     assert_eq!(start_status, StatusCode::OK, "{start}");
-    assert_eq!(
-        start["data"]["max_bytes"],
-        LIBRARY_CHUNKED_UPLOAD_MAX_BYTES
-    );
+    assert_eq!(start["data"]["max_bytes"], LIBRARY_CHUNKED_UPLOAD_MAX_BYTES);
     let upload_id = start["data"]["upload_id"].as_str().unwrap();
 
     static CHUNK_BUF: [u8; 768 * 1024] = [0x5a_u8; 768 * 1024];

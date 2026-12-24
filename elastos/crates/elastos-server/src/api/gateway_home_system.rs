@@ -9430,22 +9430,20 @@ mod home_events_pacing_tests {
         let signal = Arc::new(HomeEventsSignal::new());
         let trigger = signal.clone();
         let snapshots = AtomicU32::new(0);
-        let initial = home_realtime_cursor(&snapshot_with_browser_session(browser_session(
-            "active", 0,
-        )));
+        let initial =
+            home_realtime_cursor(&snapshot_with_browser_session(browser_session("active", 0)));
         let mut cursor = initial;
         let start = std::time::Instant::now();
         let wake = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(25)).await;
             trigger.notify();
         });
-        let response =
-            next_home_events_stream_response_with_signal(&mut cursor, &signal, || {
-                let n = snapshots.fetch_add(1, Ordering::SeqCst);
-                let phase = if n == 0 { "closing" } else { "active" };
-                std::future::ready(snapshot_with_browser_session(browser_session(phase, 0)))
-            })
-            .await;
+        let response = next_home_events_stream_response_with_signal(&mut cursor, &signal, || {
+            let n = snapshots.fetch_add(1, Ordering::SeqCst);
+            let phase = if n == 0 { "closing" } else { "active" };
+            std::future::ready(snapshot_with_browser_session(browser_session(phase, 0)))
+        })
+        .await;
         wake.await.unwrap();
         assert!(!response.events.is_empty());
         assert!(
