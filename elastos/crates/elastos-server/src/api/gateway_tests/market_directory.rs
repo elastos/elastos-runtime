@@ -865,6 +865,10 @@ fn test_market_catalog_query_satisfies_the_index_validator() {
             "catalog needs {field}"
         );
     }
+    assert!(
+        !MARKET_CATALOG_QUERY.contains("totalSupply"),
+        "catalog query must omit unsupported totalSupply field"
+    );
 }
 
 /// Exponent notation is written out rather than multiplied, so no step of a
