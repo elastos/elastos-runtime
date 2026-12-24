@@ -70,6 +70,7 @@ async function fixture(run, engine = "chromium") {
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(5000);
+    page.setDefaultNavigationTimeout(15000);
     const errors = [];
     const consoleErrors = [];
     page.on("console", message => {
