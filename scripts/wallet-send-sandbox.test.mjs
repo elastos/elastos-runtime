@@ -40,7 +40,20 @@ async function startWalletSandboxFixture() {
     usdcRawHex: `0x${(5_000_000n).toString(16)}`,
   };
   let origin = '';
+  let activeRequests = 0;
+  const idleWaiters = [];
   const server = http.createServer(async (req, res) => {
+    activeRequests += 1;
+    let settled = false;
+    const finishRequest = () => {
+      if (settled) return;
+      settled = true;
+      activeRequests -= 1;
+      if (activeRequests === 0) {
+        while (idleWaiters.length) idleWaiters.shift()();
+      }
+    };
+    res.once('close', finishRequest);
     res.setHeader('access-control-allow-origin', '*');
     res.setHeader('access-control-allow-headers', 'content-type,x-elastos-home-token');
     res.setHeader('access-control-allow-methods', 'GET,POST,OPTIONS');
@@ -53,7 +66,11 @@ async function startWalletSandboxFixture() {
     const url = new URL(req.url, origin);
     const path = url.pathname;
     const sendJson = (body, status = 200) => {
-      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+      const payload = JSON.stringify(body);
+      res.writeHead(status, {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+      }).end(payload);
     };
     try {
       if (path.startsWith('/api/')) {
@@ -123,7 +140,11 @@ async function startWalletSandboxFixture() {
           state.sendCalls.push(body);
           if (state.failNextSend) {
             state.failNextSend = false;
-            res.writeHead(503, { 'content-type': 'text/plain' }).end('Wallet network service is temporarily unavailable.');
+            const message = 'Wallet network service is temporarily unavailable.';
+            res.writeHead(503, {
+              'content-type': 'text/plain',
+              'content-length': Buffer.byteLength(message),
+            }).end(message);
             return;
           }
           const outcome = state.nextOutcome;
@@ -197,7 +218,7 @@ async function startWalletSandboxFixture() {
       }
 
       if (path === '/home/') {
-        res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html>
+        const html = `<!doctype html>
 <html><body style="margin:0">
 <iframe id="wallet-frame" title="wallet" sandbox="allow-scripts allow-forms" style="width:100vw;height:100vh;border:0"
   src="/apps/wallet/?home_origin=${encodeURIComponent(origin)}#home_token=fixture-wallet"></iframe>
@@ -219,7 +240,11 @@ window.addEventListener('message', (event) => {
   }
 });
 </script>
-</body></html>`);
+</body></html>`;
+        res.writeHead(200, {
+          'content-type': 'text/html',
+          'content-length': Buffer.byteLength(html),
+        }).end(html);
         return;
       }
 
@@ -229,9 +254,20 @@ window.addEventListener('message', (event) => {
       const file = resolve(ROOT, 'capsules', capsule, 'browser', asset || 'index.html');
       if (!file.startsWith(resolve(ROOT, 'capsules') + '/')) return sendJson({}, 404);
       const content = await readFile(file);
-      res.writeHead(200, { 'content-type': CONTENT_TYPES[extname(file)] || 'application/octet-stream' }).end(content);
+      res.writeHead(200, {
+        'content-type': CONTENT_TYPES[extname(file)] || 'application/octet-stream',
+        'content-length': content.length,
+      }).end(content);
     } catch (error) {
-      res.writeHead(500).end(String(error));
+      if (!res.headersSent) {
+        const message = String(error);
+        res.writeHead(500, {
+          'content-type': 'text/plain',
+          'content-length': Buffer.byteLength(message),
+        }).end(message);
+      } else {
+        res.end();
+      }
     }
   });
   await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
@@ -241,6 +277,15 @@ window.addEventListener('message', (event) => {
   return {
     origin,
     state,
+    async waitForIdle() {
+      while (true) {
+        if (activeRequests > 0) {
+          await new Promise((resolveIdle) => idleWaiters.push(resolveIdle));
+        }
+        await new Promise((resolveSettle) => setTimeout(resolveSettle, 50));
+        if (activeRequests === 0) return;
+      }
+    },
     async close() {
       server.closeAllConnections();
       await new Promise((resolveClose) => server.close(resolveClose));
@@ -262,6 +307,7 @@ for (const engine of ['chromium', 'webkit']) {
     const fixture = await startWalletSandboxFixture();
     let browser;
     let context;
+    let reloadedPage;
     try {
       browser = await requireProductSmokePlaywright()[engine].launch({
         headless: true,
@@ -274,7 +320,7 @@ for (const engine of ['chromium', 'webkit']) {
       page.on('pageerror', (error) => errors.push(String(error)));
 
       await page.goto(`${fixture.origin}/home/`);
-      const wallet = page.frameLocator('iframe[title="wallet"]');
+      let wallet = page.frameLocator('iframe[title="wallet"]');
       await wallet.locator('#wallet-account-state').filter({ hasText: '1 address' }).waitFor();
       await wallet.locator('.wallet-chip', { hasText: '5 USDC' }).waitFor();
 
@@ -341,7 +387,15 @@ for (const engine of ['chromium', 'webkit']) {
       assert.equal(fixture.state.sendCalls[beforeRetry + 1].client_intent_id, pendingIntentId);
 
       // Reload opaque sandbox (zero storage): Runtime summary exposes pending send.
-      await page.evaluate(() => window.reloadWallet());
+      await fixture.waitForIdle();
+      const passkeyCountBeforeReload = await page.evaluate(() => window.passkeyCalls.length);
+      assert.deepEqual(errors, [], `${engine}: unexpected sandbox page errors before reload`);
+      await page.close();
+      reloadedPage = await context.newPage();
+      reloadedPage.setDefaultTimeout(10000);
+      reloadedPage.on('pageerror', (error) => errors.push(String(error)));
+      await reloadedPage.goto(`${fixture.origin}/home/`);
+      wallet = reloadedPage.frameLocator('iframe[title="wallet"]');
       await wallet.locator('#wallet-account-state').filter({ hasText: '1 address' }).waitFor();
       await wallet.locator('#wallet-activity-open').click();
       const checkStatusButton = wallet.locator(`[data-wallet-reconcile-intent="${pendingIntentId}"]`);
@@ -431,10 +485,12 @@ for (const engine of ['chromium', 'webkit']) {
       assert.equal(fixture.state.sendCalls.length, sendCallsBeforeRepeat + 2);
       assert.notEqual(fixture.state.sendCalls[sendCallsBeforeRepeat + 1].client_intent_id, repeatDroppedId);
 
-      const passkeyCount = await page.evaluate(() => window.passkeyCalls.length);
+      await fixture.waitForIdle();
+      const passkeyCount = passkeyCountBeforeReload + await reloadedPage.evaluate(() => window.passkeyCalls.length);
       assert.ok(passkeyCount >= 8, `expected real passkey step-up calls, got ${passkeyCount}`);
       assert.deepEqual(errors, [], `${engine}: unexpected sandbox page errors`);
     } finally {
+      await reloadedPage?.close();
       await context?.close();
       await browser?.close();
       await fixture.close();

@@ -37,7 +37,7 @@ export async function signinFixture({port = 0, walletPreload = false} = {}) {
   const server=http.createServer(async(req,res)=>{
     res.setHeader('access-control-allow-origin','*');res.setHeader('access-control-expose-headers','etag');res.setHeader('access-control-allow-headers','content-type,x-elastos-home-token,x-elastos-step-up-token,x-elastos-wallet-attempt,x-elastos-wallet-instance,if-match');res.setHeader('access-control-allow-methods','GET,POST,DELETE,OPTIONS');res.setHeader('access-control-max-age','600');res.setHeader('connection','close');
     const wire=body=>JSON.stringify(body,(key,value)=>key==='connector'&&['metamask','unisat','walletconnect'].includes(value)?`wallet-${value}`:key==='wallet_signin_connectors'?value.map(v=>`wallet-${v}`):value);
-    let call;const json=(body,status=200)=>{if(call)call.status=status;res.writeHead(status,{'content-type':'application/json'}).end(wire(body));};
+    let call;const json=(body,status=200)=>{if(call)call.status=status;const payload=wire(body);res.writeHead(status,{'content-type':'application/json','content-length':Buffer.byteLength(payload)}).end(payload);};
     if(req.method==='OPTIONS'){res.writeHead(204).end();return;}
     const url=new URL(req.url,origin),path=url.pathname;
     try {

@@ -112,6 +112,7 @@ for (const engine of ['chromium','webkit']) {
       await f.show('wallet'); await f.refresh();
       const total=f.wallet.locator('#wallet-total-balance');
       await total.filter({hasText:'9.997858 ETH'}).waitFor();
+      await f.wallet.locator('#wallet-balance-state').filter({hasText:'1 asset without price; total may be incomplete.'}).waitFor();
       const heroText=await total.textContent();
       assert.equal(heroText,'1.5 ELA · 9.997858 ETH');
       assert.doesNotMatch(heroText,/\$3/);
