@@ -1120,7 +1120,8 @@ assert(
 assert(
   homeSetupSheetScript.includes('const PROFILE_READINESS_SCHEMA = "elastos.profile.readiness/v1";') &&
     homeSetupSheetScript.includes('const RECOVERY_READINESS_SCHEMA = "elastos.recovery.readiness/v1";') &&
-    homeSetupSheetScript.includes("saved = await openSystemRecoverySave();") &&
+    homeSetupSheetScript.includes('openTarget("system", { query: { settings: "security" } });') &&
+    !homeSetupSheetScript.includes("openSystemRecoverySave") &&
     !homeSetupSheetScript.includes('openTarget("people");') &&
     homeSetupSheetScript.includes('const SETUP_HOLD_TARGETS = new Set(["chat-room"]);') &&
     homeSetupSheetScript.includes('return status !== "signed_out" && !setupFinished(summary);') &&
@@ -1136,7 +1137,7 @@ assert(
 );
 assert(
   homeSetupSheetScript.includes(': profileReady ? "Save Recovery Kit" : "Finish setup";') &&
-    homeSetupSheetScript.includes('recoveryButton.disabled = recoveryActBusy || complete || !targetById(summary, "system");') &&
+    homeSetupSheetScript.includes('recoveryButton.disabled = complete || !targetById(summary, "system");') &&
     homeSetupSheetScript.includes('recoveryButton : closeButton)?.focus();'),
   "Setup must focus its one admitted System action",
 );

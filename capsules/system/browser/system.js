@@ -330,7 +330,7 @@ function configureHomeRecoverySave() {
           if (query.focus === "update" && query.settings === "about") focusUpdateCard();
           if (query.settings === "security") {
             (query.recovery === "import" ? recoveryImportInput
-              : (recoveryProfileRequired ? recoveryProfileName : recoveryDownloadButton))?.focus();
+              : (recoveryProfileRequired ? recoveryProfileName : recoveryPasswordInput || recoveryDownloadButton))?.focus();
           }
           ok = true;
         }
@@ -402,12 +402,13 @@ function focusRequestedSettingsAction() {
   }
   const action = readQueryParam("recovery") === "import"
     ? recoveryImportInput
-    : (recoveryProfileRequired ? recoveryProfileName : recoveryDownloadButton);
+    : (recoveryProfileRequired ? recoveryProfileName : recoveryPasswordInput || recoveryDownloadButton);
   if (
     requestedSettingsActionFocused
     || requestedSettingsTab !== "security"
     || !action
     || action.disabled
+    || (action === recoveryPasswordInput && recoveryDownloadButton?.disabled)
   ) {
     return;
   }

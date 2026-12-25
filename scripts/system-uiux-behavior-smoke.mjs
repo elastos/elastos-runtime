@@ -493,7 +493,8 @@ async function main() {
     await frame.waitForFunction(
       () =>
         document.querySelector(".settings-sidebar-item.active")?.dataset.settings === "security"
-        && document.activeElement?.id === "recovery-download",
+        && !document.querySelector("#recovery-download")?.disabled
+        && document.activeElement?.id === "recovery-password",
     );
     // Chain networks is held, so its read is in flight, never answered, here.
     for (let tries = 0; tries < 250 && !requestOrder.includes("/api/provider/chain/networks"); tries += 1) {
@@ -501,8 +502,8 @@ async function main() {
     }
     const securityFocusOrder = [...requestOrder];
     assert(
-      await frame.evaluate(() => document.activeElement?.id === "recovery-download"),
-      "System should keep Recovery focused while later reads run",
+      await frame.evaluate(() => document.activeElement?.id === "recovery-password"),
+      "System should keep Recovery password focused while later reads run",
     );
     assert(
       securityFocusOrder.indexOf("/api/auth/recovery/status") >= 0
@@ -539,7 +540,7 @@ async function main() {
     await frame.waitForFunction(
       () =>
         document.querySelector(".settings-sidebar-item.active")?.dataset.settings === "about"
-        && document.activeElement?.id !== "recovery-download",
+        && document.activeElement?.id !== "recovery-password",
     );
 
     requestOrder.length = 0;

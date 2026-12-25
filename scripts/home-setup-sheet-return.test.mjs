@@ -19,7 +19,7 @@ function fixture() {
     profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" },
     recovery_readiness: { schema: "elastos.recovery.readiness/v1", status: "setup_required" },
   } };
-  const f = { classes, sheet, summary, opened: [], saveResult: true };
+  const f = { classes, sheet, summary, opened: [] };
   f.card = { style: {}, attributes: {}, classList: { add() {}, remove() {} },
     setAttribute(name, value) { this.attributes[name] = value; }, removeAttribute(name) { delete this.attributes[name]; },
     getBoundingClientRect: () => ({ left: 900, top: 40, width: 360, height: 200 }) };
@@ -30,16 +30,11 @@ function fixture() {
     shellState: { currentSummary: summary, shellLayoutState: {} },
     sheet, card: f.card, recoveryBody: { textContent: "" }, recoveryButton: { disabled: false, focus() { f.focused = "recovery"; } },
     closeButton: { focus() { f.focused = "close"; } },
-    recoveryActBusy: false, dismissedThisSession: false, drag: null,
+    dismissedThisSession: false, drag: null,
     window: { innerWidth: 1400, innerHeight: 900 },
     targetById: () => ({ id: "system" }), setTimeout, queueMicrotask,
     renderSetupSheet() { f.context.recoveryButton.disabled = f.context.setupFinished(summary); }, forgetChromeNotification() {}, rememberChromeNotification() {}, showSetupSheet() {}, saveShellLayoutState() {},
     openTarget: (id, options) => f.opened.push([id, options]),
-    openSystemRecoverySave: async () => {
-      assert(classes.has("is-yielded"), "System is in front while it saves");
-      if (f.saveResult) summary.identity.recovery_readiness.status = "ready";
-      return f.saveResult;
-    },
   });
   vm.runInContext(["typedReadinessStatus", "homeSetupStatus", "homeRecoveryStatus", "setupFinished",
     "homeSetupNeedsAct", "setupSheetOpen", "yieldSetupSheet", "yieldSetupSheetIfOverlay", "restoreSetupSheetOverlay", "openRecoveryAct",
@@ -50,20 +45,18 @@ function fixture() {
   return f;
 }
 
-test("Save Recovery Kit brings the onboarding sheet back, done or for Retry", async () => {
+test("Save Recovery Kit opens System Security without auto-saving and returns when setup finishes", async () => {
   const f = fixture();
-  f.saveResult = false;
-  await f.context.openRecoveryAct();
-  assert(f.shown(), "failed save brings the sheet back for Retry");
-  assert.match(f.context.recoveryBody.textContent, /not saved/);
-  assert.equal(f.focused, "recovery", "Retry has keyboard focus");
-  f.saveResult = true;
-  await f.context.openRecoveryAct();
-  assert(f.shown(), "saved kit brings the sheet back");
+  const previous = structuredClone(f.summary);
+  f.context.openRecoveryAct();
+  assert.equal(JSON.stringify(f.opened), JSON.stringify([["system", { query: { settings: "security" } }]]));
+  assert(f.classes.has("is-yielded") && !f.sheet.hidden, "System Security opens in front while the sheet yields");
+  assert.equal(f.summary.identity.recovery_readiness.status, "setup_required", "opening System does not save a kit automatically");
+  f.summary.identity.recovery_readiness.status = "ready";
+  f.context.syncSetupSheet(previous, f.summary);
+  assert(f.shown(), "completing export in System brings the sheet back");
+  assert.equal(f.context.recoveryButton.disabled, true, "completed step is disabled");
   assert.equal(f.focused, "close", "focus leaves System for the enabled sheet control");
-  f.context.syncSetupSheet(null, f.summary);
-  await new Promise((resolve) => setTimeout(resolve, 1500));
-  assert(f.shown(), "step 1 done keeps the sheet open with the next steps");
   f.focused = "next step";
   f.context.syncSetupSheet(f.summary, f.summary);
   assert.equal(f.focused, "next step", "a routine refresh keeps focus on the chosen next step");

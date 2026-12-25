@@ -37,6 +37,10 @@ function hostFixture({ invalid = false, fail = false, ordinary = false } = {}) {
   const context = vm.createContext({
     pendingSystemRecoverySave: null, SYSTEM_APP_ID: "system", shellState: state,
     HOME_AGENT_TARGET_ID: "assistant", windowHooks: hooks,
+    CATALOG_GATED_TARGETS: ["custody"],
+    catalogListsTarget: () => false,
+    yieldSetupSheetIfOverlay: () => {},
+    activateWindowEntry: () => { focusCount += 1; },
     requireWindowHooks: () => hooks,
     targetById: () => target,
     pendingWindowLaunches: new Map(), ignoreRepeatedAction: () => false,
@@ -178,6 +182,7 @@ function systemFixture(nonce = "document-one", download = async () => true) {
   let initialized;
   let exports = 0;
   let focused = 0;
+  let passwordFocused = 0;
   let activeTab = "account";
   let importFocused = 0;
   const parent = { postMessage: (data, origin) => messages.push({ data, origin }) };
@@ -187,6 +192,8 @@ function systemFixture(nonce = "document-one", download = async () => true) {
     initialRecoveryState: new Promise((resolve) => { initialized = resolve; }),
     window: { parent, top: {}, addEventListener: (name, callback) => listeners.set(name, callback) },
     activateSettingsTab: (tab) => { activeTab = tab; },
+    recoveryProfileRequired: false,
+    recoveryPasswordInput: { focus: () => { passwordFocused += 1; } },
     recoveryDownloadButton: { focus: () => { focused += 1; } },
     recoveryImportInput: { focus: () => { importFocused += 1; } },
     onRecoveryDownload: async () => { exports += 1; return download(); },
@@ -196,6 +203,7 @@ function systemFixture(nonce = "document-one", download = async () => true) {
     + ["readText", "normalizedRequestedSettingsTab", "hasExactKeys", "configureHomeRecoverySave"].map(name => fn(system, name)).join('\n'), context);
   context.configureHomeRecoverySave();
   return { context, initialized, messages, exports: () => exports, focused: () => focused,
+    passwordFocused: () => passwordFocused,
     activeTab: () => activeTab, importFocused: () => importFocused,
     hide: () => listeners.get("pagehide")(),
     send: (data, overrides = {}) => listeners.get("message")({ source: parent, origin: "null", data, ...overrides }),
@@ -293,6 +301,7 @@ test("an old document unload cannot cancel a request bound to the new document",
 
 for (const [query, valid] of [
   [{ settings: 'about' }, true],
+  [{ settings: 'security' }, true],
   [{ settings: 'security', recovery: 'import' }, true],
   [{ settings: 'unknown' }, false],
   [{ settings: ' security ' }, false],
@@ -308,6 +317,7 @@ for (const [query, valid] of [
     assert.equal(f.messages.at(-1).data.ok, valid);
     assert.equal(f.activeTab(), valid ? query.settings : 'account');
     assert.equal(f.importFocused(), valid && query.recovery === 'import' ? 1 : 0);
+    assert.equal(f.passwordFocused(), valid && query.settings === 'security' && !query.recovery ? 1 : 0);
     assert.equal(f.exports(), 0, 'navigation never exports a kit');
   });
 }
