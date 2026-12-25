@@ -550,7 +550,7 @@ assert(
 // Buy sheet warns without blocking, and only an item this person holds gets
 // the card's connect-pool state instead of Open or Download.
 assert(
-  marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "delivery_mode", "access_subject", "no_reachable_holder", "buyer_balances"];')
+  marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "delivery_mode", "playback_compatibility", "access_subject", "no_reachable_holder", "buyer_balances"];')
     && marketListingJs.includes('export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];')
     && marketListingJs.includes("Connect the default hosting pool, then try again.")
     && cardJs.includes('data-action="connect-default-pool"')

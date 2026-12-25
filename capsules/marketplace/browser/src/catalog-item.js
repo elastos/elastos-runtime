@@ -116,10 +116,11 @@ export function catalogMimeType(category) {
 
 /**
  * True when a Buy click must read the item's listing first: the row names no
- * live offer, no asset to buy, or no claim (the market chain was unknown).
+ * live offer, no asset to buy, no claim (the market chain was unknown), or
+ * unverified (`unknown`) protection compatibility.
  */
 export function catalogNeedsListingRead(row) {
-  return !row.item || !row.assetUri || row.offers.length === 0;
+  return !row.item || !row.assetUri || row.offers.length === 0 || row.playbackCompatibility === "unknown";
 }
 
 /**

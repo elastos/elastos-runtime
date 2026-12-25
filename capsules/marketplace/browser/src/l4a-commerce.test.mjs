@@ -13,7 +13,7 @@ function pageFunction(name) {
   const start = page.indexOf(`function ${name}(`);
   assert.ok(start >= 0, `${name} is present`);
   let depth = 0;
-  for (let index = page.indexOf("{", start); index < page.length; index += 1) {
+  for (let index = page.indexOf(") {", start) + 2; index < page.length; index += 1) {
     if (page[index] === "{") depth += 1;
     if (page[index] === "}" && --depth === 0) return page.slice(start, index + 1);
   }

@@ -46,6 +46,7 @@ function row(overrides = {}) {
     quantity: 3,
     item: { chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: "0x2a" },
     assetUri: `elastos://${CID}`,
+    playbackCompatibility: "elastos",
     offers: [{ seller: SELLER, price: "0xf4240", payToken: USDC, quantity: "0x3" }],
     cardAction: "buy",
     ...overrides,

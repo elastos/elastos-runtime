@@ -918,11 +918,19 @@ test("reverted and unlandable purchase transactions parse as typed refusals, nev
     ["transaction_reverted", /purchase transaction failed on chain/i],
     ["allowance_reverted", /spending approval failed on chain/i],
     ["transaction_cannot_land", /wallet nonce was already used/i],
+    ["unsupported_protection", /cannot play or open yet/i],
+    ["compatibility_unverified", /could not verify this item's protection format/i],
   ]) {
     const answer = { status: "error", code, message: "Runtime custody purchase was denied" };
     assert.equal(parseBuyOfferAnswer(answer).kind, code);
     assert.match(buyRefusalCopy(answer) || "", match);
   }
+  for (const compat of ["elastos", "elastos_legacy", "incompatible_lit", "incompatible", "unknown"]) {
+    const parsed = parseMarketListing(listingFixture({ playback_compatibility: compat }));
+    assert.equal(parsed.ok, true, compat);
+    assert.equal(parsed.listing.playbackCompatibility, compat);
+  }
+  assert.equal(parseMarketListing(listingFixture({ playback_compatibility: "bogus" })).ok, false);
 });
 
 test("buyer balances parse to a pay-token map, and only in their exact shape", () => {

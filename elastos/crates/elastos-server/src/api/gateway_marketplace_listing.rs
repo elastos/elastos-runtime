@@ -861,6 +861,15 @@ pub(crate) async fn build_market_listing_object(
     if let Some(delivery_mode) = verified_market_item_delivery_mode(&verified) {
         object["delivery_mode"] = serde_json::Value::String(delivery_mode.to_string());
     }
+    if object.get("offers").is_some() {
+        let playback_compatibility = verified
+            .metadata
+            .as_ref()
+            .map(classify_metadata_playback_compatibility)
+            .unwrap_or("unknown");
+        object["playback_compatibility"] =
+            serde_json::Value::String(playback_compatibility.to_string());
+    }
     Ok(object)
 }
 
@@ -1232,6 +1241,40 @@ fn canonical_market_uint256(value: &str) -> Option<String> {
     })
 }
 
+pub(in crate::api::gateway) fn classify_metadata_playback_compatibility(
+    metadata: &serde_json::Value,
+) -> &'static str {
+    if !metadata.is_object() {
+        return "unknown";
+    }
+    let mut protection_types = Vec::new();
+    for entry in metadata
+        .pointer("/asset/protections")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for item in super::gateway_marketplace_directory::parse_protection_types(
+            entry.get("protectionType"),
+        ) {
+            if protection_types.len() < 8 {
+                protection_types.push(item);
+            }
+        }
+    }
+    for item in super::gateway_marketplace_directory::parse_protection_types(
+        metadata.pointer("/media/protectionType"),
+    ) {
+        if protection_types.len() < 8 {
+            protection_types.push(item);
+        }
+    }
+    if protection_types.is_empty() {
+        return "incompatible";
+    }
+    super::gateway_marketplace_directory::classify_playback_compatibility(&protection_types)
+}
+
 /// Advisory, from the shared document only (D8, R12).
 fn market_listing_readability(metadata: &serde_json::Value) -> &'static str {
     if !metadata.is_object() {
@@ -1333,7 +1376,7 @@ fn market_listing_cover_cid(value: Option<&serde_json::Value>) -> Option<String>
 /// `listing.json` is asked for only when the folder has no `metadata.json`
 /// (R30): a document that is slow, oversized or unreadable is `unavailable`,
 /// never a reason to read a second file.
-async fn fetch_market_shared_metadata(
+pub(in crate::api::gateway) async fn fetch_market_shared_metadata(
     state: &GatewayState,
     folder: &str,
 ) -> Result<serde_json::Value, MarketListingRefusal> {

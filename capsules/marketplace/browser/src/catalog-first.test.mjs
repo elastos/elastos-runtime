@@ -53,6 +53,7 @@ function answerRow(overrides = {}) {
     publishedAt: 1800000000,
     item: { chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: "0x2a", kid: `0x${"9".repeat(32)}` },
     assetUri: `elastos://${CID}`,
+    playbackCompatibility: "elastos",
     offers: [{ seller: SELLER, price: "0xf4240", payToken: USDC, quantity: "0x3" }],
     cardAction: "buy",
     ...overrides,
@@ -160,8 +161,10 @@ test("a claim, offer or asset the row cannot vouch for is dropped, never trusted
 
 // --- Step 3: what a Buy click needs ---------------------------------------
 
-test("Buy reads the listing only when the row has no offer, no asset or no claim", () => {
+test("Buy reads the listing only when the row has no offer, no asset, no claim, or unknown compatibility", () => {
   assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow())), false);
+  assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ playbackCompatibility: "elastos_legacy" }))), false);
+  assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ playbackCompatibility: "unknown" }))), true);
   assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ offers: [] }))), true);
   assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ assetUri: "" }))), true);
   assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ item: undefined }))), true);
@@ -182,7 +185,8 @@ test("the offer sheet opens from the catalog row and buys exactly the row's clai
   assert.notEqual(listing.offers, row.offers, "the sheet may rewrite its offers; the row keeps its own");
   assert.equal("buyerBalances" in listing, false, "no balance is shown before Confirm");
   assert.equal(offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ offers: [] })), {}), null);
-  for (const compatibility of ["elastos", "elastos_legacy", "unknown"]) {
+  assert.equal(offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ playbackCompatibility: "unknown" })), {}), null);
+  for (const compatibility of ["elastos", "elastos_legacy"]) {
     const compatListing = offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ playbackCompatibility: compatibility })));
     assert.equal(compatListing.custodyRoute, "unknown", compatibility);
     assert.equal(buyOpenWarning(compatListing), BUY_OPEN_UNKNOWN_WARNING, compatibility);

@@ -27,6 +27,11 @@
     "message": "Runtime custody purchase is denied before buy",
     "status": "error"
   },
+  "compatibility_unverified": {
+    "code": "compatibility_unverified",
+    "message": "Runtime custody purchase is denied before buy",
+    "status": "error"
+  },
   "complete": {
     "adoption": "pending",
     "asset_uri": "elastos://QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2",
@@ -112,6 +117,11 @@
       "quantity": "0x1",
       "seller": "0x34daf31b99b5a59ceb18e424dbc112fa6e5f3dc3"
     },
+    "message": "Runtime custody purchase is denied before buy",
+    "status": "error"
+  },
+  "unsupported_protection": {
+    "code": "unsupported_protection",
     "message": "Runtime custody purchase is denied before buy",
     "status": "error"
   },

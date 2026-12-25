@@ -4307,6 +4307,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         || outcome.kind === "insufficient_balance"
         || outcome.kind === "insufficient_allowance"
         || outcome.kind === "insufficient_gas"
+        || outcome.kind === "unsupported_protection"
+        || outcome.kind === "compatibility_unverified"
       ) {
         pendingOfferBuys.delete(key);
         if (outcome.kind === "transaction_reverted") {

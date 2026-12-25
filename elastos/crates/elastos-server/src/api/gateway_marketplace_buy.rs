@@ -48,6 +48,10 @@ pub(crate) enum RuntimeMarketBuyRefusal {
     InsufficientAllowance,
     /// The buyer's wallet holds no native coin to pay network fees.
     InsufficientGas,
+    /// Fresh purchase blocked because metadata declares an unsupported protection format.
+    UnsupportedProtection,
+    /// Fresh purchase blocked because protection compatibility could not be verified.
+    CompatibilityUnverified,
 }
 
 impl RuntimeMarketBuyRefusal {
@@ -67,6 +71,8 @@ impl RuntimeMarketBuyRefusal {
             Self::InsufficientBalance => "insufficient_balance",
             Self::InsufficientAllowance => "insufficient_allowance",
             Self::InsufficientGas => "insufficient_gas",
+            Self::UnsupportedProtection => "unsupported_protection",
+            Self::CompatibilityUnverified => "compatibility_unverified",
         }
     }
 
@@ -1061,6 +1067,40 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     RuntimeMarketBuyRefusal::OwnOffer,
                     line!(),
                 ));
+            }
+            // Enforce one purchase eligibility rule for fresh purchases before
+            // raising any Wallet request. Existing and interrupted attempts
+            // resumed above are never blocked. Temporary hosting pool
+            // uncertainty stays non-blocking (warning only).
+            let folder_cid = asset_uri.strip_prefix("elastos://").unwrap_or(&asset_uri);
+            match super::gateway_marketplace_listing::fetch_market_shared_metadata(
+                state, folder_cid,
+            )
+            .await
+            {
+                Ok(metadata) => {
+                    match super::gateway_marketplace_listing::classify_metadata_playback_compatibility(&metadata) {
+                        "elastos" | "elastos_legacy" => {}
+                        "incompatible_lit" | "incompatible" => {
+                            return Err(runtime_market_buy_refused(
+                                RuntimeMarketBuyRefusal::UnsupportedProtection,
+                                line!(),
+                            ));
+                        }
+                        _ => {
+                            return Err(runtime_market_buy_refused(
+                                RuntimeMarketBuyRefusal::CompatibilityUnverified,
+                                line!(),
+                            ));
+                        }
+                    }
+                }
+                Err(_) => {
+                    return Err(runtime_market_buy_refused(
+                        RuntimeMarketBuyRefusal::CompatibilityUnverified,
+                        line!(),
+                    ));
+                }
             }
             // The agreed terms, as the chain spells them: equal to what the
             // buyer agreed to (checked just above), canonical, and carrying

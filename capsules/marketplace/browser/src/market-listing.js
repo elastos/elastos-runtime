@@ -79,7 +79,7 @@ const CONTENT_CID = /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 const ASSET_URI = /^elastos:\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 
 const TOP_KEYS = ["schema", "item", "asset", "offers", "access_state", "source"];
-const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "delivery_mode", "access_subject", "no_reachable_holder", "buyer_balances"];
+const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "delivery_mode", "playback_compatibility", "access_subject", "no_reachable_holder", "buyer_balances"];
 // Whether this Home can reach the pool that keeps the item's keys, stated
 // only when Runtime proved it: `pool` -- its own, one it serves or one added
 // in Custody; `unresolved` -- none it knows, so Buy, Open and Download wait.
@@ -87,6 +87,8 @@ export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];
 // How the item's custody committee authorized playback, stated only when
 // verified from the item's signed pool mint share.
 export const MARKET_DELIVERY_MODES = ["local_provider", "pool_served"];
+// One canonical playback compatibility vocabulary shared with catalog and Runtime.
+export const MARKET_PLAYBACK_COMPATIBILITIES = ["elastos", "elastos_legacy", "incompatible_lit", "incompatible", "unknown"];
 // Runtime's opaque name for the account whose access the object reports:
 // never the account itself, only a tag that changes when the account does.
 const ACCESS_SUBJECT = /^[0-9a-f]{32}$/;
@@ -126,6 +128,8 @@ const BUY_OFFER_BARE_CODES = [
   "insufficient_balance",
   "insufficient_allowance",
   "insufficient_gas",
+  "unsupported_protection",
+  "compatibility_unverified",
 ];
 // R48: a `buy_offer` refused because Runtime could not reach the market or
 // the chain. `provider_error_from` carries it under the generic
@@ -191,6 +195,9 @@ export function parseMarketListing(value) {
   if ("delivery_mode" in value && !MARKET_DELIVERY_MODES.includes(value.delivery_mode)) {
     return fail("invalid market listing delivery mode");
   }
+  if ("playback_compatibility" in value && !MARKET_PLAYBACK_COMPATIBILITIES.includes(value.playback_compatibility)) {
+    return fail("invalid market listing playback compatibility");
+  }
   if ("access_subject" in value
     && (typeof value.access_subject !== "string" || !ACCESS_SUBJECT.test(value.access_subject))) {
     return fail("invalid market listing access subject");
@@ -222,6 +229,9 @@ export function parseMarketListing(value) {
   }
   if (MARKET_DELIVERY_MODES.includes(value.delivery_mode)) {
     listing.deliveryMode = value.delivery_mode;
+  }
+  if (MARKET_PLAYBACK_COMPATIBILITIES.includes(value.playback_compatibility)) {
+    listing.playbackCompatibility = value.playback_compatibility;
   }
   if (typeof value.access_subject === "string") {
     listing.accessSubject = value.access_subject;
@@ -283,6 +293,9 @@ export function parseMarketCardAccess(value) {
   };
   if (MARKET_DELIVERY_MODES.includes(value.delivery_mode)) {
     listing.deliveryMode = value.delivery_mode;
+  }
+  if (MARKET_PLAYBACK_COMPATIBILITIES.includes(value.playback_compatibility)) {
+    listing.playbackCompatibility = value.playback_compatibility;
   }
   if (value.no_reachable_holder === true) {
     listing.noReachableHolder = true;
@@ -552,6 +565,8 @@ const BUY_OFFER_FAILURE_COPIES = {
   allowance_reverted: "The token spending approval failed on chain. Choose Buy to try again.",
   transaction_cannot_land: "The earlier purchase transaction can no longer land because its wallet nonce was already used. Choose Buy to make a new request.",
   insufficient_gas: "Your wallet needs a little ETH for the network fee. Add a small amount, then press Buy again.",
+  unsupported_protection: "Nothing was paid. This item uses a protection format ElastOS cannot play or open yet.",
+  compatibility_unverified: "Nothing was paid. ElastOS could not verify this item's protection format yet. Try again later.",
 };
 
 /**
