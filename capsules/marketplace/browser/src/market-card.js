@@ -12,6 +12,9 @@ import {
   isMarketplaceOfferBuyBlocked,
 } from "./market-listing.js";
 
+// What a card says once a Buy click found that this market cannot sell its item.
+export const NOT_FOR_SALE_CARD_COPY = "This market cannot sell this item. Refresh to check again.";
+
 // The format badge: what this item IS, in the shortest true word.
 //
 // Taken from the MIME's subtype rather than from a table of names, so an
@@ -84,6 +87,10 @@ export function catalogCardControl(listing, ctx = {}) {
       return `<span class="store-row-state">Opens on ela.city</span>`;
     case "no_wallet":
       return `<button class="btn btn-ghost ${size}" type="button" data-action="open-wallet">${NO_WALLET_ACCOUNT_LABEL}</button>`;
+    case "not_for_sale":
+      // A Buy click on this card already got the final answer: this market
+      // cannot sell the item. Offering Buy again would repeat the refusal.
+      return `<button class="btn btn-ghost ${size}" type="button" disabled aria-disabled="true" title="${escapeAttr(NOT_FOR_SALE_CARD_COPY)}">Not for sale</button>`;
     default:
       break;
   }
@@ -101,8 +108,8 @@ export function catalogCardControl(listing, ctx = {}) {
 
 // A card whose click found the item out of reach has its own main control
 // for that state (Connect, Unavailable, Opens on ela.city, Add a Wallet
-// account) and no "More actions".
-const OUT_OF_REACH_OVERRIDES = ["custody_elsewhere", "unavailable", "foreign", "no_wallet"];
+// account, Not for sale) and no "More actions".
+const OUT_OF_REACH_OVERRIDES = ["custody_elsewhere", "unavailable", "foreign", "no_wallet", "not_for_sale"];
 
 /**
  * The secondary actions of a catalog card, in menu order. Each entry is

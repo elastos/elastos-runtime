@@ -390,6 +390,14 @@ async function startServer() {
         json(response, 200, { status: "error", message: "Unknown fixture balance target" });
         return;
       }
+      // Since 9e4976497 the Wallet reads token balances (Base USDC) through its
+      // own Runtime route. This fixture holds no token: Runtime's answer for a
+      // zero balance.
+      if (url.pathname === "/api/apps/wallet/wallet/token-balance" && request.method === "POST") {
+        await readBody(request);
+        json(response, 200, { status: "ok", data: { balance_hex: "0x0" } });
+        return;
+      }
       if (url.pathname === "/api/wallet/qr" && request.method === "POST") {
         const body = await readBody(request);
         state.qrCalls.push(body);
@@ -603,6 +611,19 @@ async function run(engine) {
     await frame.locator('input[name="amount"]').fill('0.25');await frame.locator('input[name="to"]').fill(sendAddress);await frame.getByRole('button',{name:'Review',exact:true}).click();await frame.getByRole('button',{name:'Sign',exact:true}).click();
     await waitForCondition(()=>server.state.sendBodies.length===1,5000,'exact Base send');assert(server.state.sendBodies[0].account_id==='acc-base'&&server.state.sendBodies[0].chain_namespace==='eip155:8453','Send binds the selected Base record');
     await frame.locator('#wallet-receive').click();await frame.locator('.wallet-qr').waitFor();assert(server.state.qrCalls[0].address===groupAddress,'Receive binds the shared address');
+    for(const receiveWidth of [1280,390]){
+      await page.setViewportSize({width:receiveWidth,height:900});
+      const receiveCheck=await frame.evaluate((full)=>{
+        const shown=(el)=>{if(!el)return false;const s=getComputedStyle(el);const r=el.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)!==0&&r.width>0&&r.height>0;};
+        const dialog=document.querySelector('[role="dialog"][aria-label="Receive"]')||document.querySelector('.wallet-hero-face-back')||document.body;
+        const addr=[...dialog.querySelectorAll('.wallet-qr-address')].find((el)=>el.textContent.replace(/\s+/g,'').toLowerCase().includes(full.toLowerCase()));
+        const copy=dialog.querySelector('[data-wallet-copy-address]');
+        return {addrVisible:shown(addr),copyLabel:copy?.getAttribute('aria-label')||'',copyTitle:copy?.getAttribute('title')||''};
+      },groupAddress);
+      assert(receiveCheck.addrVisible,`Receive must display the full address at ${receiveWidth}px`,receiveCheck);
+      assert(receiveCheck.copyLabel.startsWith('Copy address ')&&receiveCheck.copyTitle==='Copy address',`Receive copy button must expose descriptive aria-label and title at ${receiveWidth}px`,receiveCheck);
+    }
+    await page.setViewportSize({width:1280,height:900});
     assert((await frame.locator('.wallet-flow-hint').last().innerText()).includes('Always choose the correct chain'),'Receive retains its network warning');await frame.getByRole('button',{name:'Done',exact:true}).click();
     await frame.locator('.wallet-account').first().click();await frame.getByRole('button',{name:'Open settings',exact:true}).click();await frame.locator('#wallet-settings-drawer').waitFor();
     await frame.locator('#wallet-currency-settings [data-wallet-currency="usd"]').click();assert(await frame.evaluate(()=>localStorage.getItem('wallet.displayCurrency'))==='usd','currency remains a display preference');await frame.getByRole('button',{name:'Close settings',exact:true}).click();

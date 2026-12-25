@@ -238,6 +238,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   const downloadedMints = new Map();
   // What a Buy click says when neither the catalog nor the listing names an offer.
   const NOT_FOR_SALE_COPY = "This item is not for sale right now.";
+  // The Inbox id of the market catalog approval request, as Runtime files it
+  // (notifications.rs `external_http_request_notification_id` with
+  // MARKETPLACE_DIRECTORY_HTTP_REQUEST_ID). Home accepts this one id from
+  // Marketplace, beside wallet approval ids.
+  const MARKET_CATALOG_INBOX_REQUEST = "external-http-request:marketplace-directory";
   // The listing the offer sheet is currently showing, so a click on one of
   // its rows knows which offer it is buying.
   let currentOfferListing = null;
@@ -2281,7 +2286,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             Approve Marketplace requests the channel list in your Inbox to browse items from other Homes.
           </p>
           <div class="store-empty-actions">
-            <button type="button" class="btn btn-primary" data-action="open-inbox">Open Inbox</button>
+            <button type="button" class="btn btn-primary" data-action="open-inbox" data-inbox-request="catalog">Open Inbox</button>
             <button type="button" class="store-pill" data-action="retry-market">Check again</button>
           </div>
         </section>
@@ -4487,6 +4492,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       openOfferSheet(result.listing);
     } catch (error) {
       if (!notePendingFinality(error)) {
+        // `unbound` is final for this item (gateway_marketplace_listing.rs:
+        // the answer "which the page never asks again"). The click's answer
+        // stays on the card. A read that failed for any other reason leaves
+        // Buy to try again.
+        if (error?.code === "unbound") {
+          setCardOverride(row || { ledger, tokenId }, "not_for_sale");
+        }
         showToast(publicError(error.message, "That item could not be loaded."), true);
       }
     } finally {
@@ -4853,13 +4865,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     els.detailContent.querySelector("[data-action='close-detail']")?.focus();
   }
 
-  function openInboxFromMarketplace(requestId = "") {
+  // `catalogRequest`: the caller is the catalog approval notice. Inbox then
+  // opens on the market catalog request. Without a named request Inbox opens
+  // on whichever request is first, which can be another app's.
+  function openInboxFromMarketplace(requestId = "", { catalogRequest = false } = {}) {
     if (window.top === window || !homeParentOrigin) {
       showToast("Open Marketplace from Home to open Inbox.", true);
       return;
     }
     const cleanId = typeof requestId === "string" ? requestId.trim() : "";
-    const query = /^[a-zA-Z0-9._-]{1,128}$/.test(cleanId)
+    const query = catalogRequest
+      ? { notification_id: MARKET_CATALOG_INBOX_REQUEST }
+      : /^[a-zA-Z0-9._-]{1,128}$/.test(cleanId)
       ? { notification_id: `wallet-approval-request:${cleanId}` }
       : undefined;
     window.top.postMessage({
@@ -5338,7 +5355,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           openApp(CREATOR_CAPSULE_ID);
         }
         if (action === "open-inbox") {
-          openInboxFromMarketplace(target.dataset.requestId || "");
+          openInboxFromMarketplace(target.dataset.requestId || "", {
+            catalogRequest: target.dataset.inboxRequest === "catalog",
+          });
         }
         if (action === "explore-filter") {
           state.exploreFilter = String(target.dataset.filter || "all");

@@ -445,10 +445,6 @@ html[data-wallet-presentation="rail"] .wallet-hero-face-back {
   flex: 1 1 auto;
 }
 
-.wallet-hero-face-back .wallet-qr-address {
-  display: none;
-}
-
 .wallet-receive-compact {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);

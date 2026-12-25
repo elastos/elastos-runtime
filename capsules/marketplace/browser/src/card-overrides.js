@@ -18,6 +18,9 @@
  * - `unavailable`: no reachable Home serves the item's document now.
  * - `foreign`: the item opens on ela.city, not here.
  * - `no_wallet`: this Home has no Wallet account to buy with.
+ * - `not_for_sale`: a Buy click read the listing and Runtime answered
+ *   `unbound`: this market cannot sell the item. Runtime calls that answer
+ *   final, so the card stops offering Buy until a Refresh asks again.
  */
 export const CARD_OVERRIDES = Object.freeze([
   "already_owned",
@@ -26,6 +29,7 @@ export const CARD_OVERRIDES = Object.freeze([
   "unavailable",
   "foreign",
   "no_wallet",
+  "not_for_sale",
 ]);
 
 // A purchase is a chain fact the index will report in time; everything else

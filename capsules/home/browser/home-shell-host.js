@@ -2457,9 +2457,16 @@ window.addEventListener("message", (event) => {
     && data.query !== undefined) {
     if (!data.query || typeof data.query !== "object" || Array.isArray(data.query)) return;
     const keys = Object.keys(data.query);
-    if (keys.length > 0 && !(keys.length === 1 && keys[0] === "notification_id"
-      && typeof data.query.notification_id === "string"
-      && /^wallet-approval-request:[a-zA-Z0-9._-]{1,128}$/.test(data.query.notification_id))) return;
+    const namesOneRequest = keys.length === 1 && keys[0] === "notification_id"
+      && typeof data.query.notification_id === "string";
+    const walletApproval = namesOneRequest
+      && /^wallet-approval-request:[a-zA-Z0-9._-]{1,128}$/.test(data.query.notification_id);
+    // Marketplace's catalog approval notice names its own request: the one
+    // fixed id Runtime files the market directory read under. No other app
+    // and no other id.
+    const marketCatalogApproval = namesOneRequest && context.targetId === "marketplace"
+      && data.query.notification_id === "external-http-request:marketplace-directory";
+    if (keys.length > 0 && !walletApproval && !marketCatalogApproval) return;
   }
   if (context.targetId === "chat-room" && ["people", "inbox"].includes(target)) {
     if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])

@@ -84,7 +84,7 @@ test("an override replaces the catalog's answer for one card, and only its own v
   assert.throws(() => overrides.set(row, "checking"));
   assert.deepEqual(
     [...CARD_OVERRIDES].sort(),
-    ["already_owned", "custody_elsewhere", "foreign", "no_access", "no_wallet", "unavailable"],
+    ["already_owned", "custody_elsewhere", "foreign", "no_access", "no_wallet", "not_for_sale", "unavailable"],
   );
 });
 
@@ -271,7 +271,7 @@ test("an item this person does not own offers Buy only, and never Details", () =
 });
 
 test("a card a click found out of reach has no menu", () => {
-  for (const override of ["custody_elsewhere", "unavailable", "foreign", "no_wallet"]) {
+  for (const override of ["custody_elsewhere", "unavailable", "foreign", "no_wallet", "not_for_sale"]) {
     assert.deepEqual(menuIds({ action: "open", override, hasLocalCopy: false }), [], override);
     assert.deepEqual(menuIds({ action: "buy", override, hasLocalCopy: false }), [], override);
   }

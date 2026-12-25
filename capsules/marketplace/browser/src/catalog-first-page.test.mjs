@@ -128,7 +128,7 @@ function buyPage({ catalog = [row()], mediaListings = [], listing = null, readEr
     NOT_FOR_SALE_COPY: "This item is not for sale right now.",
   };
   const names = Object.keys(deps);
-  const functions = ["catalogRowFor", "localListingFor", "localCopyFor", "buyCatalogItem", "openCatalogItem", "catalogItemClaimFor"]
+  const functions = ["catalogRowFor", "localListingFor", "localCopyFor", "setCardOverride", "buyCatalogItem", "openCatalogItem", "catalogItemClaimFor"]
     .map(pageFunction).join("\n");
   const api = new Function(...names, `${functions}\nreturn { buyCatalogItem, openCatalogItem };`)(...names.map((name) => deps[name]));
   return { api, calls, deps };
@@ -168,6 +168,26 @@ test("Buy says Not for sale when the listing read finds no offer either", async 
   assert.equal(page.calls.sheets.length, 1);
   assert.equal(page.calls.sheets[0].checkAvailability, true);
   assert.equal(page.calls.toasts[0].text, "This item is not for sale right now.");
+});
+
+test("Buy keeps the final answer unbound on the card, and a failed read leaves Buy to try again", async () => {
+  // `unbound` (404 from Runtime): this market cannot sell the item. Final.
+  const unbound = buyPage({
+    catalog: [row({ offers: [] })],
+    readError: Object.assign(new Error("This isn’t an item this market can sell."), { code: "unbound" }),
+  });
+  await unbound.api.buyCatalogItem(LEDGER, "0x2a");
+  assert.equal(unbound.calls.sheets.length, 0);
+  assert.deepEqual(unbound.calls.toasts, [{ text: "This isn’t an item this market can sell.", error: true }]);
+  assert.equal(unbound.deps.cardOverrides.get(unbound.deps.state.catalog[0]), "not_for_sale");
+
+  // The market could not be reached: not an answer about the item.
+  const unreachable = buyPage({
+    catalog: [row({ offers: [] })],
+    readError: Object.assign(new Error("The market couldn’t be reached. Try again."), { code: "unavailable" }),
+  });
+  await unreachable.api.buyCatalogItem(LEDGER, "0x2a");
+  assert.equal(unreachable.deps.cardOverrides.get(unreachable.deps.state.catalog[0]), "");
 });
 
 test("Check availability forces a live read, shows sold-out cleanly, then refreshes restocked offers", async () => {

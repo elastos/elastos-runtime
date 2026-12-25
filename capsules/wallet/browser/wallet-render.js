@@ -290,6 +290,10 @@ export function copyButton(value) {
   button.className = "wallet-copy-button";
   button.type = "button";
   button.textContent = shortAddress(value);
+  // The visible text is a shortened address: the name says what the button
+  // does and keeps the visible text in it.
+  button.setAttribute("aria-label", `Copy address ${shortAddress(value)}`);
+  button.title = "Copy address";
   button.dataset.walletCopyAddress = value;
   return button;
 }

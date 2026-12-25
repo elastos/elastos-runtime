@@ -1671,6 +1671,41 @@ for (const actor of ["assistant", "home-agent"]) {
   await settleLinks();
   assert((await launch("market-archive", "archive-manager", query)).error === "Home denied the shell launch",
     "Marketplace gained a hidden non-viewer launch");
+
+  // Only Marketplace may open Inbox directly to the market directory approval request.
+  const catalogNotif = "external-http-request:marketplace-directory";
+  const walletNotif = "wallet-approval-request:req-123";
+  const inboxBefore = count();
+  sendChildMessage("null", creatorSource, {
+    type: "home:open-target", homeToken: "creator-token", target: "inbox",
+    query: { notification_id: catalogNotif },
+  });
+  sendChildMessage("null", marketSource, {
+    type: "home:open-target", homeToken: "marketplace-token", target: "inbox",
+    query: { notification_id: "external-http-request:other-request" },
+  });
+  await settleLinks();
+  assert(count() === inboxBefore,
+    "Non-marketplace sender or unrelated external-http-request id must not reach Inbox");
+  sendChildMessage("null", marketSource, {
+    type: "home:open-target", homeToken: "marketplace-token", target: "inbox",
+    query: { notification_id: catalogNotif },
+  });
+  sendChildMessage("null", creatorSource, {
+    type: "home:open-target", homeToken: "creator-token", target: "inbox",
+    query: { notification_id: walletNotif },
+  });
+  await settleLinks();
+  const inboxOpens = shellMessages.filter(m => m.payload?.command === "open-target").slice(inboxBefore);
+  assert(
+    inboxOpens.length === 2
+      && inboxOpens[0].payload.target === "inbox"
+      && inboxOpens[0].payload.query.notification_id === catalogNotif
+      && inboxOpens[1].payload.target === "inbox"
+      && inboxOpens[1].payload.query.notification_id === walletNotif,
+    "Marketplace catalog approval and wallet approval Inbox deep-links must forward intact",
+    inboxOpens,
+  );
 }
 
 // Open a published listing or return to Library through the actual shell listener.

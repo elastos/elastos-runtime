@@ -2572,6 +2572,89 @@ async function runUnknownCompatibilityScenario(browser, port, state, requestLog)
   }
 }
 
+async function runCatalogApprovalInboxScenario(browser, port) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
+  try {
+    let reads = 0;
+    await context.route("**/api/apps/marketplace/items?*", (route) => {
+      reads += 1;
+      return route.fulfill({
+        contentType: "application/json",
+        body: JSON.stringify({
+          asOf: 1_790_000_000, unavailable: true, needsApproval: true, hasWalletAccount: true,
+          items: [], total: null, nextOffset: null, truncated: false,
+          note: "approval required", finalityLagSecs: 0,
+        }),
+      });
+    });
+    await page.goto(`http://127.0.0.1:${port}/fixture-media-empty`);
+    const frame = await waitForMarketplaceFrame(page);
+    await frame.locator('[data-destination="media"]').click();
+    await frame.locator(".store-catalog-approval").waitFor({ timeout: 15000 });
+    const text = (await frame.locator("#store-sections").innerText()).replace(/\s+/g, " ");
+    assert(reads > 0, "Catalog approval scenario must read the catalog");
+    assert(!/No items in the catalog yet/i.test(text),
+      "Feed must not claim the catalog is empty while approval is pending", text);
+    const before = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target").length;
+    await frame.locator('.store-catalog-approval [data-action="open-inbox"]').click();
+    await page.waitForFunction(
+      (count) => window.homeMessages.filter((entry) => entry.message?.type === "home:open-target").length > count,
+      before,
+      { timeout: 5000 },
+    );
+    const open = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target").at(-1);
+    assert(
+      open && open.target === "inbox" && open.query?.notification_id === "external-http-request:marketplace-directory",
+      "Catalog approval Open Inbox must target external-http-request:marketplace-directory",
+      open,
+    );
+  } finally {
+    await context.close();
+  }
+}
+
+async function runUnsellableCatalogCardScenario(browser, port) {
+  for (const [label, answer, toast, expectNotForSale] of [
+    ["unbound", { status: 404, json: { code: "unbound" } }, "This isn’t an item this market can sell.", true],
+    ["unavailable", { status: 503, json: { code: "unavailable" } }, "The market couldn’t be reached. Try again.", false],
+  ]) {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    try {
+      let reads = 0;
+      await context.route("**/api/apps/marketplace/listing", (route) => {
+        reads += 1;
+        return route.fulfill(answer);
+      });
+      await page.goto(`http://127.0.0.1:${port}/fixture-token/${marketUnpricedToken}`);
+      const frame = await waitForMarketplaceFrame(page);
+      await frame.locator('[data-destination="media"]').click();
+      const card = frame.locator(`[data-id="${marketExploreLedger}:${marketExploreTokenId}"]`);
+      const buy = card.locator('.card-actions > [data-action="buy-listing"]');
+      await buy.waitFor({ timeout: 15000 });
+      await buy.click();
+      await waitForToastText(frame, toast);
+      assert(reads === 1, `${label}: expected one listing read`, reads);
+      const activeBuys = await card.locator('[data-action="buy-listing"]:not([disabled])').count();
+      const mainBuys = await card.locator('.card-actions > [data-action="buy-listing"]:not([disabled])').count();
+      if (expectNotForSale) {
+        const disabledNotForSale = await card.locator('.card-actions > button[disabled]').innerText();
+        const menuButtons = await card.locator('[role="menuitem"]').count();
+        assert(
+          activeBuys === 0 && disabledNotForSale.trim() === "Not for sale" && menuButtons === 0,
+          "A final unbound refusal must replace Buy with disabled Not for sale and drop the menu",
+          { activeBuys, disabledNotForSale, menuButtons },
+        );
+      } else {
+        assert(mainBuys === 1, "A transient 503 must keep Buy active for retry", { mainBuys, activeBuys });
+      }
+    } finally {
+      await context.close();
+    }
+  }
+}
+
 async function run() {
   const { notFoundPaths, requestLog, server, state } = startServer();
   const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
@@ -2593,6 +2676,8 @@ async function run() {
     await runFinalityScenario(browser, port, state, requestLog, notFoundPaths);
     await runCatalogCardScenario(browser, port, state, requestLog);
     await runUnknownCompatibilityScenario(browser, port, state, requestLog);
+    await runCatalogApprovalInboxScenario(browser, port);
+    await runUnsellableCatalogCardScenario(browser, port);
 
     page.on("pageerror", (error) => {
       pageErrors.push(error?.stack || String(error));

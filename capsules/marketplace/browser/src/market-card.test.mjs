@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { catalogCardControl, catalogSecondaryActions, formatBadge } from "./market-card.js";
+import { NOT_FOR_SALE_CARD_COPY, catalogCardControl, catalogSecondaryActions, formatBadge } from "./market-card.js";
 import { CUSTODY_ELSEWHERE_COPY, NO_REACHABLE_HOLDER_COPY } from "./market-listing.js";
 
 const LEDGER = `0x${"e".repeat(40)}`;
@@ -57,6 +57,17 @@ test("an Open that found no reachable holder is a disabled Unavailable", () => {
   const control = only(render(item(), { action: "open", override: "unavailable" }));
   assert.deepEqual([control.text, control.action, control.disabled], ["Unavailable", null, true]);
   assert.equal(control.title, NO_REACHABLE_HOLDER_COPY);
+});
+
+// A Buy click that got the final answer `unbound` is that click's answer:
+// the card does not offer the same Buy again.
+test("a Buy that found an item this market cannot sell leaves a disabled Not for sale, never Buy", () => {
+  for (const action of ["buy", "open"]) {
+    const control = only(render(item(), { action, override: "not_for_sale" }));
+    assert.deepEqual([control.text, control.action, control.disabled], ["Not for sale", null, true]);
+    assert.equal(control.title, NOT_FOR_SALE_CARD_COPY);
+    assert.deepEqual(catalogSecondaryActions({ action, override: "not_for_sale" }), []);
+  }
 });
 
 test("an item whose pool is not connected offers the default pool connect action", () => {
