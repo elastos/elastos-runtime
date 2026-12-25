@@ -331,6 +331,21 @@ fn metadata_json(
     tags: &[String],
     listing: Option<&RuntimeCustodyListingTerms>,
 ) -> Value {
+    let mut attributes = vec![
+        json!({ "trait_type": "Content-Type", "value": elacity_content_category(inputs.content_type) }),
+        json!({ "trait_type": "Size", "value": inputs.plaintext_bytes }),
+        json!({ "trait_type": "Encrypted", "value": true }),
+        // The operation type the mint encodes, matching the distribution
+        // stated above. Stated as a string because that is the shape the
+        // indexer reads these traits in.
+        json!({ "trait_type": "OpType", "value": inputs.access_method.op_type_code().to_string() }),
+        json!({ "trait_type": "Resell-Allowed", "value": elacity_resell_allowed(inputs.access_method).to_string() }),
+        json!({ "trait_type": "Algorithm", "value": elacity_content_algorithm(inputs.content_type) }),
+        json!({ "trait_type": "Supply", "value": inputs.copies }),
+    ];
+    if listing.is_some_and(|listing| listing.adult) {
+        attributes.push(json!({ "trait_type": "Adult Content", "value": "18+" }));
+    }
     let mut document = json!({
         "schema": ELACITY_ASSET_SCHEMA,
         "version": "1.1",
@@ -378,18 +393,7 @@ fn metadata_json(
             "adult": listing.is_some_and(|listing| listing.adult),
             "kid": inputs.kid_0x,
         },
-        "attributes": [
-            { "trait_type": "Content-Type", "value": elacity_content_category(inputs.content_type) },
-            { "trait_type": "Size", "value": inputs.plaintext_bytes },
-            { "trait_type": "Encrypted", "value": true },
-            // The operation type the mint encodes, matching the distribution
-            // stated above. Stated as a string because that is the shape the
-            // indexer reads these traits in.
-            { "trait_type": "OpType", "value": inputs.access_method.op_type_code().to_string() },
-            { "trait_type": "Resell-Allowed", "value": elacity_resell_allowed(inputs.access_method).to_string() },
-            { "trait_type": "Algorithm", "value": elacity_content_algorithm(inputs.content_type) },
-            { "trait_type": "Supply", "value": inputs.copies },
-        ],
+        "attributes": attributes,
         // The indexer keys on `metadata.kid || metadata.properties.kid`, so it
         // is stated at both levels deliberately rather than by duplication.
         "kid": inputs.kid_0x,
@@ -750,6 +754,14 @@ mod tests {
         assert_eq!(metadata["category"], "");
         assert_eq!(metadata["properties"]["tags"], json!([]));
         assert_eq!(metadata["properties"]["adult"], false);
+        assert!(
+            !metadata["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|attr| attr["trait_type"] == "Adult Content"),
+            "non-adult metadata must omit the Adult Content attribute"
+        );
         assert_eq!(metadata["properties"]["licensing"], Value::Null);
     }
 
@@ -927,6 +939,14 @@ mod tests {
         assert_eq!(metadata["category"], "art");
         assert_eq!(metadata["properties"]["tags"], json!(["one", "two"]));
         assert_eq!(metadata["properties"]["adult"], true);
+        assert!(
+            metadata["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|attr| attr == &json!({ "trait_type": "Adult Content", "value": "18+" })),
+            "adult metadata must emit Adult Content = 18+ attribute"
+        );
         assert_eq!(
             metadata["properties"]["licensing"],
             json!({ "ai_training": true })

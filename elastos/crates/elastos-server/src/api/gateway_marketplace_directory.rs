@@ -657,7 +657,7 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
 /// None of it is authority. A price shown here is the index's claim; the terms
 /// of a sale are read from chain before anything is signed, exactly as they
 /// are for a listing this Home already holds.
-pub(in crate::api::gateway) const MARKET_CATALOG_QUERY: &str = "query FetchNFTItems($query: NFTItemQueryInput, $filters: FilterPaginationInput) { result: fetchNFTItems(query: $query, filters: $filters) { total data { __typename ... on ProtectedAsset { contractAddress hexTokenID name description contentType tokenURI imageURL price paymentToken priceInUSD views createdAt unpublished isAppropriate access { haveAccess entitlement } channel { address name } metadata { kid media { uri contentType size protectionType previewURL } } operative { address opType contentId owner access { listings { seller price quantity payToken } } } } } } }";
+pub(in crate::api::gateway) const MARKET_CATALOG_QUERY: &str = "query FetchNFTItems($query: NFTItemQueryInput, $filters: FilterPaginationInput) { result: fetchNFTItems(query: $query, filters: $filters) { total data { __typename ... on ProtectedAsset { contractAddress hexTokenID name description contentType tokenURI imageURL price paymentToken priceInUSD views createdAt unpublished isAppropriate access { haveAccess entitlement } channel { address name } metadata { kid attributes { trait_type value } media { uri contentType size protectionType previewURL } } operative { address opType contentId owner access { listings { seller price quantity payToken } } } } } } }";
 
 const MARKET_CHANNEL_NAMES_QUERY: &str = "query FetchChannelNames($query: ChannelQueryInput, $filters: FilterPaginationInput) { result: fetchChannels(query: $query, filters: $filters) { total data { address name } } }";
 const CHANNEL_NAMES_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -795,17 +795,25 @@ pub(in crate::api::gateway) fn market_catalog_from_payload(
                 .and_then(serde_json::Value::as_bool)
                 == Some(false)
             || entry
-                .pointer("/metadata/adult")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            || entry
                 .pointer("/metadata/attributes")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|attrs| {
                     attrs.iter().any(|attr| {
-                        attr.get("trait_type").and_then(serde_json::Value::as_str)
-                            == Some("Adult Content")
-                            && attr.get("value").and_then(serde_json::Value::as_str) == Some("18+")
+                        let is_adult_trait = attr
+                            .get("trait_type")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|value| value.trim().eq_ignore_ascii_case("adult content"));
+                        if !is_adult_trait {
+                            return false;
+                        }
+                        match attr.get("value") {
+                            Some(serde_json::Value::Bool(flag)) => *flag,
+                            Some(serde_json::Value::String(value)) => matches!(
+                                value.trim().to_ascii_lowercase().as_str(),
+                                "18+" | "true" | "yes"
+                            ),
+                            _ => false,
+                        }
                     })
                 })
         {

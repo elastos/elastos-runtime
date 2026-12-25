@@ -816,6 +816,44 @@ test("buildPublishBody carries listing terms when given", () => {
   assert.equal(body.protection.listing.licensing.ai_training, true);
 });
 
+test("collectListing and buildPublishBody preserve the adult flag", async () => {
+  const vm = await import("node:vm");
+  const source = readFileSync(new URL("./creator.js", import.meta.url), "utf8");
+  const start = source.indexOf("  async function collectListing()");
+  assert(start >= 0, "collectListing must exist in creator.js");
+  const end = source.indexOf("\n  }", start);
+  const fnSource = source.slice(start, end + 4);
+  for (const adultChecked of [true, false]) {
+    const context = vm.createContext({
+      els: {
+        title: { value: "Film" },
+        desc: { value: "Desc" },
+        category: { value: "video" },
+        adultFlag: { checked: adultChecked },
+        aiLicensing: { checked: false },
+        legalAttest: { checked: true },
+      },
+      previewSelection: () => 0,
+      customThumbnail: null,
+      accessMethod: "buy_once",
+      isPaidMethod: () => true,
+      collectRoyaltyUnits: () => null,
+      resellerCutDeciPercent: () => 900,
+    });
+    vm.runInContext(fnSource, context);
+    const listing = await context.collectListing();
+    assert.equal(listing.adult, adultChecked);
+    const body = buildPublishBody({
+      uri: "localhost://root/Creator/clip.mp4",
+      ifRevision: 1,
+      copies: "0x1",
+      price: "0x1",
+      listing,
+    });
+    assert.equal(body.protection.listing.adult, adultChecked);
+  }
+});
+
 test("buildPublishBody omits the listing entirely when there is none", () => {
   const body = buildPublishBody({
     uri: "localhost://root/Creator/clip.png",
