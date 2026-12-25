@@ -1079,9 +1079,15 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
             .await
             {
                 Ok(metadata) => {
-                    match super::gateway_marketplace_listing::classify_metadata_playback_compatibility(&metadata) {
-                        "elastos" | "elastos_legacy" => {}
-                        "incompatible_lit" | "incompatible" => {
+                    let compatibility =
+                        super::gateway_marketplace_listing::classify_metadata_playback_compatibility(
+                            &metadata,
+                        );
+                    let readability =
+                        super::gateway_marketplace_listing::market_listing_readability(&metadata);
+                    match (compatibility, readability) {
+                        ("elastos", "verified") => {}
+                        ("elastos_legacy" | "incompatible_lit" | "incompatible", _) => {
                             return Err(runtime_market_buy_refused(
                                 RuntimeMarketBuyRefusal::UnsupportedProtection,
                                 line!(),

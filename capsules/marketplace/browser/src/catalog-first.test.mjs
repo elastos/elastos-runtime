@@ -186,15 +186,20 @@ test("the offer sheet opens from the catalog row and buys exactly the row's clai
   assert.equal("buyerBalances" in listing, false, "no balance is shown before Confirm");
   assert.equal(offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ offers: [] })), {}), null);
   assert.equal(offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ playbackCompatibility: "unknown" })), {}), null);
-  for (const compatibility of ["elastos", "elastos_legacy"]) {
-    const compatListing = offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ playbackCompatibility: compatibility })));
-    assert.equal(compatListing.custodyRoute, "unknown", compatibility);
-    assert.equal(buyOpenWarning(compatListing), BUY_OPEN_UNKNOWN_WARNING, compatibility);
+  {
+    const compatListing = offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ playbackCompatibility: "elastos" })));
+    assert.equal(compatListing.custodyRoute, "unknown", "elastos");
+    assert.equal(buyOpenWarning(compatListing), BUY_OPEN_UNKNOWN_WARNING, "elastos");
   }
-  for (const compatibility of ["incompatible_lit", "incompatible"]) {
+  for (const compatibility of ["elastos_legacy", "incompatible_lit", "incompatible"]) {
     const blockedListing = offerListingFromCatalogRow(catalogItemFromAnswer(answerRow({ playbackCompatibility: compatibility })));
     assert.equal("custodyRoute" in blockedListing, false, compatibility);
     assert.equal(buyOpenWarning(blockedListing), "", compatibility);
+    assert.equal(
+      blockedListing.asset.readability,
+      compatibility === "elastos_legacy" ? "unverified" : "foreign",
+      compatibility,
+    );
   }
 });
 

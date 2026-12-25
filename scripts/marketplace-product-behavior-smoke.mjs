@@ -327,6 +327,7 @@ assert(
     && !/Authorized/.test(offerRightsSummary({ compatibility: "unknown", readability: "unverified", opType: 1 }))
     && isMarketplaceOfferBuyBlocked({ compatibility: "incompatible_lit" }) === true
     && isMarketplaceOfferBuyBlocked({ compatibility: "incompatible" }) === true
+    && isMarketplaceOfferBuyBlocked({ compatibility: "elastos_legacy" }) === true
     && isMarketplaceOfferBuyBlocked({ compatibility: "elastos" }) === false
     && layoutSmoke.includes("An item of unknown readability must say nothing about where it opens and keep every Buy enabled")
     && layoutSmoke.includes("A Buy of an item whose kid is null must name no kid, and a Buy refused as unavailable must stay pressable"),

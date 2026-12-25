@@ -754,6 +754,102 @@ async fn buy_offer_closes_a_stale_unsigned_allowance_approval() {
     assert!(chain_ops(&env, "broadcast_transaction").is_empty());
 }
 
+/// Fresh buys refuse decode-only `elastos_legacy` (v0) books (EPUB/PDF) and
+/// unverified v1 metadata before raising any Wallet request, while an already
+/// started attempt continues cleanly.
+#[tokio::test]
+async fn buy_offer_refuses_fresh_elastos_legacy_v0_epub_and_pdf_while_preserving_existing_attempts()
+{
+    for (name, mime) in [
+        ("Leaves Ebook Test", "application/epub+zip"),
+        ("Test PDF Quorum", "application/pdf"),
+    ] {
+        let legacy_doc = json!({
+            "schema": "elacity.asset/v1",
+            "name": name,
+            "contentType": "document",
+            "media": {
+                "uri": "ipfs://QmdAtTaLgucnJtMM2HXZqndtqJ475vMKLycLHMkGcoue6n",
+                "contentType": mime,
+                "mimeType": mime,
+                "protectionType": ["cenc:elastos-pq-hybrid-threshold-v0"],
+            },
+            "asset": {
+                "cid": "QmdAtTaLgucnJtMM2HXZqndtqJ475vMKLycLHMkGcoue6n",
+                "mimeType": mime,
+                "protections": [{
+                    "protectionType": "cenc:elastos-pq-hybrid-threshold-v0",
+                }],
+                "kid": LISTING_KID.trim_start_matches("0x"),
+            },
+            "kid": LISTING_KID,
+        });
+        let legacy_env = ListingEnv::new(
+            chain_with_item(LISTING_FOLDER, LISTING_KID),
+            content_with(LISTING_FOLDER, "metadata.json", &legacy_doc),
+        )
+        .await;
+        let (_, refused) = legacy_env.buy_offer(native_buy_body()).await;
+        assert_refused(&refused, "unsupported_protection");
+        assert_eq!(legacy_env.wallet_transaction_requests().await, 0, "{name}");
+        assert!(legacy_env.market_purchase().is_none(), "{name}");
+    }
+
+    let mut unverified_v1 = elastos_v1_metadata(LISTING_KID);
+    unverified_v1["asset"]["protections"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("content_identity_base64");
+    let unverified_env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(LISTING_FOLDER, "metadata.json", &unverified_v1),
+    )
+    .await;
+    let (_, refused) = unverified_env.buy_offer(native_buy_body()).await;
+    assert_refused(&refused, "compatibility_unverified");
+    assert_eq!(unverified_env.wallet_transaction_requests().await, 0);
+    assert!(unverified_env.market_purchase().is_none());
+
+    // An existing attempt started while the document was verified still resumes.
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(
+            LISTING_FOLDER,
+            "metadata.json",
+            &elastos_v1_metadata(LISTING_KID),
+        ),
+    )
+    .await;
+    let (_, first) = env.buy_offer(native_buy_body()).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "purchase_approval",
+        "{first}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+    let legacy_after = json!({
+        "schema": "elacity.asset/v1",
+        "name": "Leaves Ebook Test",
+        "contentType": "document",
+        "media": {
+            "uri": "ipfs://QmdAtTaLgucnJtMM2HXZqndtqJ475vMKLycLHMkGcoue6n",
+            "contentType": "application/epub+zip",
+            "protectionType": ["cenc:elastos-pq-hybrid-threshold-v0"],
+        },
+        "kid": LISTING_KID,
+    });
+    add_file(
+        &mut env.content.lock().unwrap(),
+        LISTING_FOLDER,
+        "metadata.json",
+        &legacy_after,
+    );
+    let (_, resumed) = env.buy_offer(native_buy_body()).await;
+    assert_eq!(
+        resumed["buy_progress"]["stage"], "purchase_approval",
+        "{resumed}"
+    );
+}
+
 /// Fresh buys refuse foreign (Lit) assets before raising any Wallet request;
 /// an already-started attempt whose document is foreign still completes with
 /// `adoption: "foreign"` and nothing read-side invented for it.

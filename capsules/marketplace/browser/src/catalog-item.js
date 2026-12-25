@@ -136,8 +136,12 @@ export function offerListingFromCatalogRow(row, presentation = {}) {
   if (catalogNeedsListingRead(row)) {
     return null;
   }
-  const blocked = row.playbackCompatibility === "incompatible_lit" || row.playbackCompatibility === "incompatible";
-  const readability = blocked ? "foreign" : "unknown";
+  const blocked = row.playbackCompatibility === "incompatible_lit"
+    || row.playbackCompatibility === "incompatible"
+    || row.playbackCompatibility === "elastos_legacy";
+  const readability = row.playbackCompatibility === "elastos_legacy"
+    ? "unverified"
+    : blocked ? "foreign" : "unknown";
   return {
     item: { ...row.item, operative: row.operative },
     opType: Number(row.opType) || 0,

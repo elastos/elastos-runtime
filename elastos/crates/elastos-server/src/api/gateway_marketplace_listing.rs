@@ -1276,7 +1276,9 @@ pub(in crate::api::gateway) fn classify_metadata_playback_compatibility(
 }
 
 /// Advisory, from the shared document only (D8, R12).
-fn market_listing_readability(metadata: &serde_json::Value) -> &'static str {
+pub(in crate::api::gateway) fn market_listing_readability(
+    metadata: &serde_json::Value,
+) -> &'static str {
     if !metadata.is_object() {
         return "unverified";
     }

@@ -824,10 +824,13 @@ async function testMarketplacePlaybackCapabilityProperty() {
       cardAction: "buy",
     });
     const offerListing = ci.offerListingFromCatalogRow(catalogRow);
+    const blockedCompat = compatibility === "incompatible_lit"
+      || compatibility === "incompatible"
+      || compatibility === "elastos_legacy";
     if (compatibility === "unknown") {
       assert.equal(ci.catalogNeedsListingRead(catalogRow), true, "unknown must require listing read before Buy");
       assert.equal(offerListing, null, "unknown must not open offer sheet straight from catalog row");
-    } else if (compatibility === "incompatible_lit" || compatibility === "incompatible") {
+    } else if (blockedCompat) {
       assert.equal("custodyRoute" in offerListing, false, `${compatibility} must omit custodyRoute`);
       assert.equal(ml.buyOpenWarning(offerListing), "", `${compatibility} must omit availability warning`);
     } else {
@@ -838,7 +841,7 @@ async function testMarketplacePlaybackCapabilityProperty() {
         `${compatibility} must emit BUY_OPEN_UNKNOWN_WARNING`,
       );
     }
-    if (compatibility === "incompatible_lit" || compatibility === "incompatible") {
+    if (blockedCompat) {
       assert.doesNotMatch(cardHtml, /data-action="buy-listing"|>Buy</, `${compatibility} card offered Buy: ${cardHtml}`);
       assert.ok(
         secondary.every((entry) => entry.action !== "buy-listing" && entry.label !== "Buy"),
@@ -858,10 +861,14 @@ async function testMarketplacePlaybackCapabilityProperty() {
           const note = ml.offerSheetReadabilityCopy(readability, compatibility);
           const blocked = ml.isMarketplaceOfferBuyBlocked({ compatibility });
           checked += 1;
-          if (compatibility === "incompatible_lit" || compatibility === "incompatible") {
+          if (blockedCompat) {
             assert.equal(blocked, true, `${compatibility} must block fresh Buy`);
             assert.doesNotMatch(summary, /Authorized/i, `${compatibility} promised authorized playback`);
-            assert.match(note, /not playable in ElastOS/i, `${compatibility} missing warning: ${note}`);
+            if (compatibility === "elastos_legacy") {
+              assert.match(note, /not eligible for new purchases in ElastOS/i, `${compatibility} missing warning: ${note}`);
+            } else {
+              assert.match(note, /not playable in ElastOS/i, `${compatibility} missing warning: ${note}`);
+            }
           } else {
             assert.equal(blocked, false, `${compatibility} must not block Buy`);
           }

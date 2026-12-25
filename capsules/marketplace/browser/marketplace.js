@@ -2999,9 +2999,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // name is kept, and a type that is not a MIME type is dropped.
     const media = source.media && typeof source.media === "object" ? source.media : {};
     const properties = source.properties && typeof source.properties === "object" ? source.properties : {};
+    const asset = source.asset && typeof source.asset === "object" ? source.asset : {};
     const originalName = typeof media.originalName === "string" ? media.originalName.trim() : "";
     const fileName = originalName.split(/[\\/]/).pop().slice(0, MAX_LISTING_TITLE_CHARS);
-    const mimeType = [media.contentType, properties.mimeType]
+    const mimeType = [media.contentType, media.mimeType, asset.mimeType, properties.mimeType]
       .map((value) => (typeof value === "string" ? value.trim().toLowerCase() : ""))
       .find((value) => /^[a-z0-9][a-z0-9.+-]{0,62}\/[a-z0-9][a-z0-9.+-]{0,126}$/.test(value)) || "";
     return {

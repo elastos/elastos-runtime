@@ -770,7 +770,7 @@ test("listing parser and rights summary report verified delivery mode honestly",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "elastos_legacy", readability: "verified", opType: 1, deliveryMode: "local_provider" }),
-    "Older ElastOS protection format — playback in ElastOS is not guaranteed.",
+    "Older ElastOS protection format — not eligible for new purchases in ElastOS. Existing owners keep access.",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "unknown", readability: "unverified", opType: 2, deliveryMode: "local_provider" }),
@@ -789,9 +789,10 @@ test("listing parser and rights summary report verified delivery mode honestly",
   assert.equal(offerSheetReadabilityCopy("unverified"), "Not yet verified to open here");
   assert.equal(offerSheetReadabilityCopy("foreign"), "Opens on ela.city");
   assert.equal(offerSheetReadabilityCopy("verified", "incompatible_lit"), "Protected with Lit — not playable in ElastOS");
-  assert.equal(offerSheetReadabilityCopy("verified", "elastos_legacy"), "Older ElastOS format — playback may not be supported");
+  assert.equal(offerSheetReadabilityCopy("verified", "elastos_legacy"), "Older ElastOS format — not eligible for new purchases in ElastOS");
   assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "incompatible_lit" }), true);
   assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "incompatible" }), true);
+  assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "elastos_legacy" }), true);
   assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "elastos" }), false);
   assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "unknown" }), false);
 });

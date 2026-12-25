@@ -873,7 +873,7 @@ export function offerSheetReadabilityCopy(readability, compatibility = "unknown"
     return "Unsupported protection — not playable in ElastOS";
   }
   if (compatibility === "elastos_legacy") {
-    return "Older ElastOS format — playback may not be supported";
+    return "Older ElastOS format — not eligible for new purchases in ElastOS";
   }
   if (readability === "unverified") {
     return "Not yet verified to open here";
@@ -889,7 +889,9 @@ export function offerSheetReadabilityCopy(readability, compatibility = "unknown"
  * item's protection format cannot play in ElastOS.
  */
 export function isMarketplaceOfferBuyBlocked({ compatibility } = {}) {
-  return compatibility === "incompatible_lit" || compatibility === "incompatible";
+  return compatibility === "incompatible_lit"
+    || compatibility === "incompatible"
+    || compatibility === "elastos_legacy";
 }
 
 /**
@@ -905,7 +907,7 @@ export function offerRightsSummary({ compatibility, readability, opType, deliver
     return "Unsupported protection format — not playable in ElastOS.";
   }
   if (compatibility === "elastos_legacy") {
-    return "Older ElastOS protection format — playback in ElastOS is not guaranteed.";
+    return "Older ElastOS protection format — not eligible for new purchases in ElastOS. Existing owners keep access.";
   }
   if (readability === "foreign") {
     return "Opens on ela.city after purchase.";
