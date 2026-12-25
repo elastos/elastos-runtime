@@ -75,7 +75,7 @@ pub(crate) fn node_set() -> NodeSetV1 {
 
 pub(crate) fn wallet(seed: u8) -> WalletAddress {
     let key = WalletSigningKey::from_slice(&[seed; 32]).unwrap();
-    let encoded = key.verifying_key().to_encoded_point(false);
+    let encoded = key.verifying_key().to_sec1_point(false);
     let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
     WalletAddress::new(digest[12..].try_into().unwrap())
 }

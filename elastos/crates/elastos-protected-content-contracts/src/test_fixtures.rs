@@ -81,7 +81,7 @@ pub fn wallet_signing_key(seed: u8) -> WalletSigningKey {
 pub fn wallet_address(seed: u8) -> WalletAddress {
     let encoded = wallet_signing_key(seed)
         .verifying_key()
-        .to_encoded_point(false);
+        .to_sec1_point(false);
     let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
     WalletAddress::new(
         digest[12..]
@@ -900,8 +900,7 @@ pub fn pool_release_fixture(spec: &PoolReleaseSpecV1) -> PoolReleaseFixtureV1 {
     .expect("fixture rights request is valid");
     let (wallet_signature, recovery_id) =
         wallet_signing_key(spec.wallet_signer_seed.unwrap_or(spec.wallet_seed))
-            .sign_prehash_recoverable(&rights_request.signing_hash().expect("signing hash"))
-            .expect("fixture wallet signs");
+            .sign_prehash_recoverable(&rights_request.signing_hash().expect("signing hash"));
     let mut wallet_signature_bytes = wallet_signature.to_bytes().to_vec();
     wallet_signature_bytes.push(recovery_id.to_byte());
     let signed_rights = WalletSignedRightsRequestV2::new(rights_request, wallet_signature_bytes)

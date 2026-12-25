@@ -21,7 +21,7 @@ mod exact_signed_transaction_tests {
     }
 
     fn address_for_key(key: &SigningKey) -> String {
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let digest = Keccak256::digest(&point.as_bytes()[1..]);
         format!("0x{}", hex::encode(&digest[12..]))
     }
@@ -47,7 +47,7 @@ mod exact_signed_transaction_tests {
             rlp_encode_bytes(&[]),
         ]);
         let signing_hash = Keccak256::digest(signing_payload);
-        let (signature, recovery_id) = key.sign_prehash_recoverable(&signing_hash).unwrap();
+        let (signature, recovery_id) = key.sign_prehash_recoverable(&signing_hash);
         let signature = signature.to_bytes();
         let v = chain_id * 2 + 35 + u64::from(recovery_id.to_byte());
         let v_bytes = v.to_be_bytes();
@@ -757,7 +757,7 @@ mod approved_request_resume_tests {
     }
 
     fn address_for_key(key: &SigningKey) -> String {
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let digest = Keccak256::digest(&point.as_bytes()[1..]);
         format!("0x{}", hex::encode(&digest[12..]))
     }
@@ -783,7 +783,7 @@ mod approved_request_resume_tests {
             rlp_encode_bytes(&[]),
         ]);
         let signing_hash = Keccak256::digest(signing_payload);
-        let (signature, recovery_id) = key.sign_prehash_recoverable(&signing_hash).unwrap();
+        let (signature, recovery_id) = key.sign_prehash_recoverable(&signing_hash);
         let signature = signature.to_bytes();
         let v = chain_id * 2 + 35 + u64::from(recovery_id.to_byte());
         let v_bytes = v.to_be_bytes();

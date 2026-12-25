@@ -463,9 +463,8 @@ fn rights_request_v2_on_chain(
 
 fn wallet_signed(request: RightsRequestV2) -> WalletSignedRightsRequestV2 {
     let wallet_key = WalletSigningKey::from_slice(&[WALLET; 32]).unwrap();
-    let (signature, recovery_id) = wallet_key
-        .sign_prehash_recoverable(&request.signing_hash().unwrap())
-        .unwrap();
+    let (signature, recovery_id) =
+        wallet_key.sign_prehash_recoverable(&request.signing_hash().unwrap());
     let mut bytes = signature.to_bytes().to_vec();
     bytes.push(recovery_id.to_byte());
     WalletSignedRightsRequestV2::new(request, bytes).unwrap()

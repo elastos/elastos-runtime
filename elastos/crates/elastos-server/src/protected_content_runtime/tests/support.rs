@@ -637,7 +637,7 @@ pub(super) fn content_access_id(seed: u8) -> ContentAccessIdV1 {
 
 pub(super) fn wallet(seed: u8) -> WalletAddress {
     let key = WalletSigningKey::from_slice(&[seed; 32]).unwrap();
-    let encoded = key.verifying_key().to_encoded_point(false);
+    let encoded = key.verifying_key().to_sec1_point(false);
     let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
     WalletAddress::new(digest[12..].try_into().unwrap())
 }
@@ -2118,9 +2118,8 @@ pub(super) fn release_operation_assembly_input(
         )
         .unwrap();
         let key = WalletSigningKey::from_slice(&[7; 32]).unwrap();
-        let (signature, recovery_id) = key
-            .sign_prehash_recoverable(&request.signing_hash().unwrap())
-            .unwrap();
+        let (signature, recovery_id) =
+            key.sign_prehash_recoverable(&request.signing_hash().unwrap());
         let mut signature_bytes = signature.to_bytes().to_vec();
         signature_bytes.push(recovery_id.to_byte());
         WalletSignedRightsRequestV1::new(request, signature_bytes).unwrap()
@@ -2204,9 +2203,8 @@ pub(super) fn make_signed_runtime_release_operation_for_envelope_and_epoch_and_r
         )
         .unwrap();
         let key = WalletSigningKey::from_slice(&[7; 32]).unwrap();
-        let (signature, recovery_id) = key
-            .sign_prehash_recoverable(&request.signing_hash().unwrap())
-            .unwrap();
+        let (signature, recovery_id) =
+            key.sign_prehash_recoverable(&request.signing_hash().unwrap());
         let mut signature_bytes = signature.to_bytes().to_vec();
         signature_bytes.push(recovery_id.to_byte());
         WalletSignedRightsRequestV1::new(request, signature_bytes).unwrap()
@@ -5257,13 +5255,11 @@ impl Provider for LibraryReleaseWalletProvider {
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
         let key = WalletSigningKey::from_slice(&[7; 32])
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
-        let (signature, recovery_id) = key
-            .sign_prehash_recoverable(
-                &rights_request
-                    .signing_hash()
-                    .map_err(|error| ProviderError::Provider(format!("{error:?}")))?,
-            )
-            .map_err(|error| ProviderError::Provider(error.to_string()))?;
+        let (signature, recovery_id) = key.sign_prehash_recoverable(
+            &rights_request
+                .signing_hash()
+                .map_err(|error| ProviderError::Provider(format!("{error:?}")))?,
+        );
         let mut signature_bytes = signature.to_bytes().to_vec();
         signature_bytes.push(recovery_id.to_byte());
         let signed = WalletSignedRightsRequestV1::new(rights_request, signature_bytes)
@@ -5405,13 +5401,11 @@ impl Provider for ManagedReleaseWalletProvider {
                 .map_err(|error| ProviderError::Provider(error.to_string()))?;
             let key = WalletSigningKey::from_slice(&[7; 32])
                 .map_err(|error| ProviderError::Provider(error.to_string()))?;
-            let (signature, recovery_id) = key
-                .sign_prehash_recoverable(
-                    &rights_request
-                        .signing_hash()
-                        .map_err(|error| ProviderError::Provider(format!("{error:?}")))?,
-                )
-                .map_err(|error| ProviderError::Provider(error.to_string()))?;
+            let (signature, recovery_id) = key.sign_prehash_recoverable(
+                &rights_request
+                    .signing_hash()
+                    .map_err(|error| ProviderError::Provider(format!("{error:?}")))?,
+            );
             let mut signature_bytes = signature.to_bytes().to_vec();
             signature_bytes.push(recovery_id.to_byte());
             let signed = WalletSignedRightsRequestV1::new(rights_request, signature_bytes)

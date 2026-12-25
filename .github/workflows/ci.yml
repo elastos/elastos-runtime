@@ -232,6 +232,11 @@ jobs:
           done
           python3 ../scripts/check-carrier-vendor.py --audit --db "$db" || failed=1
           exit "$failed"
+      - name: enforce audit exception pins and review deadlines
+        working-directory: elastos
+        run: |
+          set -euo pipefail
+          python3 ../scripts/check-cargo-audit-policy.py --db "$RUNNER_TEMP/advisory-db"
 
   # One reviewed input per Linux architecture. PRs restore their develop base's cache;
   # only a develop push can save a verified recipe result in this namespace.

@@ -704,7 +704,7 @@ fn runtime_wallet_authority_for_app_token(
 
 fn evm_test_address(signing_key: &EvmSigningKey) -> String {
     let verifying_key = signing_key.verifying_key();
-    let encoded = verifying_key.to_encoded_point(false);
+    let encoded = verifying_key.to_sec1_point(false);
     let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
     format!("0x{}", hex::encode(&digest[12..]))
 }
@@ -716,8 +716,7 @@ fn evm_test_display_address(address: &str) -> String {
 fn evm_sign_message(signing_key: &EvmSigningKey, message: &str) -> String {
     let hash = elastos_runtime::auth::ethereum_signed_message_hash(message.as_bytes());
     let (signature, recovery_id) = signing_key
-        .sign_prehash_recoverable(&hash)
-        .expect("test EVM signature should be recoverable");
+        .sign_prehash_recoverable(&hash);
     let mut bytes = Vec::from(signature.to_bytes().as_slice());
     bytes.push(recovery_id.to_byte());
     format!("0x{}", hex::encode(bytes))

@@ -125,9 +125,7 @@ fn sign_wallet_rights(
     request: &elastos_protected_content_contracts::RightsRequestV2,
 ) -> WalletSignedRightsRequestV2 {
     let digest = request.signing_hash().unwrap();
-    let (sig, rec) = wallet_signing_key(WALLET_SEED)
-        .sign_prehash_recoverable(&digest)
-        .unwrap();
+    let (sig, rec) = wallet_signing_key(WALLET_SEED).sign_prehash_recoverable(&digest);
     let mut sig_bytes = sig.to_bytes().to_vec();
     sig_bytes.push(rec.to_byte());
     WalletSignedRightsRequestV2::new(request.clone(), sig_bytes).unwrap()

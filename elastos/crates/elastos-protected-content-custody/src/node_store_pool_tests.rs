@@ -1038,8 +1038,7 @@ fn direct_operation_for(
     )
     .unwrap();
     let (sig, rec) = elastos_protected_content_contracts::test_fixtures::wallet_signing_key(7)
-        .sign_prehash_recoverable(&rights.signing_hash().unwrap())
-        .unwrap();
+        .sign_prehash_recoverable(&rights.signing_hash().unwrap());
     let mut sig_bytes = sig.to_bytes().to_vec();
     sig_bytes.push(rec.to_byte());
     let signed_rights = WalletSignedRightsRequestV2::new(rights, sig_bytes).unwrap();

@@ -452,9 +452,8 @@ mod tests {
             item.policy.chain_id(),
         )
         .unwrap();
-        let (sig, rec) = wallet_signing_key(7)
-            .sign_prehash_recoverable(&rights.signing_hash().unwrap())
-            .unwrap();
+        let (sig, rec) =
+            wallet_signing_key(7).sign_prehash_recoverable(&rights.signing_hash().unwrap());
         let mut sig_bytes = sig.to_bytes().to_vec();
         sig_bytes.push(rec.to_byte());
         let signed_rights = WalletSignedRightsRequestV2::new(rights, sig_bytes).unwrap();

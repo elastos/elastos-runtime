@@ -443,9 +443,8 @@ impl<'a> FakePorts<'a> {
 }
 
 fn wallet_sign(request: &RightsRequestV2) -> WalletSignedRightsRequestV2 {
-    let (signature, recovery_id) = wallet_signing_key(WALLET_SEED)
-        .sign_prehash_recoverable(&request.signing_hash().unwrap())
-        .unwrap();
+    let (signature, recovery_id) =
+        wallet_signing_key(WALLET_SEED).sign_prehash_recoverable(&request.signing_hash().unwrap());
     let mut bytes = signature.to_bytes().to_vec();
     bytes.push(recovery_id.to_byte());
     WalletSignedRightsRequestV2::new(request.clone(), bytes).unwrap()

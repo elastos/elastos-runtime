@@ -735,8 +735,15 @@ def validate_dependency_audit(source):
     job_steps = steps("cargo-audit", workflow_jobs)
     install, = [step for step in job_steps if step.startswith("name: install checksummed cargo-audit\n")]
     audit, = [step for step in job_steps if step.startswith("name: audit every Cargo.lock\n")]
+    policy, = [step for step in job_steps if step.startswith("name: enforce audit exception pins and review deadlines\n")]
     if job_steps.index(install) >= job_steps.index(audit):
         raise AssertionError("cargo-audit is installed before the audit")
+    if job_steps.index(audit) >= job_steps.index(policy):
+        raise AssertionError("audit exception policy runs after the advisory database fetch")
+    if field(policy, "working-directory") != "elastos" or "../scripts/check-cargo-audit-policy.py" not in policy:
+        raise AssertionError("cargo-audit enforces version pins and review deadlines via check-cargo-audit-policy.py")
+    if '--db "$RUNNER_TEMP/advisory-db"' not in policy:
+        raise AssertionError("audit exception policy reuses the fresh advisory database")
     digest = '| sha256sum -c -'
     if not (f"{AUDIT_ARCHIVE_SHA256}  " in install and digest in install
             and install.index(digest) < install.index("tar -xzf") < install.index("GITHUB_PATH")):
@@ -2026,7 +2033,8 @@ class ReleasePolicyTests(unittest.TestCase):
                 ("| sha256sum -c -", "| cat", "pinned digest"),
                 (' || failed=1', '', "every tracked Cargo.lock"),
                 ('exit "$failed"', 'exit 0', "result ignores Cargo.lock"),
-                ('audit --db "$db" --file', 'audit --db "$db" --no-fetch --file', "online yanked")):
+                ('audit --db "$db" --file', 'audit --db "$db" --no-fetch --file', "online yanked"),
+                ('python3 ../scripts/check-cargo-audit-policy.py --db "$RUNNER_TEMP/advisory-db"', 'true', "check-cargo-audit-policy.py")):
             with self.subTest(new=new):
                 self.assertIn(old, SOURCE)
                 with self.assertRaisesRegex(AssertionError, message):

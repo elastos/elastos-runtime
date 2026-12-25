@@ -2184,7 +2184,7 @@ mod public_web_viewer_gateway_tests {
 
     fn wallet_key(byte: u8) -> (SigningKey, String) {
         let key = SigningKey::from_bytes((&[byte; 32]).into()).unwrap();
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let wallet = format!(
             "0x{}",
             hex::encode(&Keccak256::digest(&point.as_bytes()[1..])[12..])
@@ -2194,7 +2194,7 @@ mod public_web_viewer_gateway_tests {
 
     fn sign(key: &SigningKey, message: &str) -> String {
         let hash = elastos_runtime::auth::ethereum_signed_message_hash(message.as_bytes());
-        let (signature, recovery_id) = key.sign_prehash_recoverable(&hash).unwrap();
+        let (signature, recovery_id) = key.sign_prehash_recoverable(&hash);
         let mut bytes = signature.to_bytes().to_vec();
         bytes.push(recovery_id.to_byte() + 27);
         format!("0x{}", hex::encode(bytes))

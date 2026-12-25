@@ -1,4 +1,4 @@
-use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+use k256::ecdsa::{signature::hazmat::PrehashVerifier, RecoveryId, Signature, VerifyingKey};
 use serde::Serialize;
 use sha3::{Digest as _, Keccak256};
 use thiserror::Error;
@@ -586,14 +586,18 @@ fn recover_wallet(
     }
     let signature = Signature::from_slice(&signature_bytes[..64])
         .map_err(|_| RightsError::InvalidWalletSignature)?;
-    if signature.normalize_s().is_some() {
+    if signature.normalize_s() != signature {
         return Err(RightsError::InvalidWalletSignature);
     }
     let recovery_id =
         RecoveryId::from_byte(signature_bytes[64]).ok_or(RightsError::InvalidWalletSignature)?;
     let verifying_key = VerifyingKey::recover_from_prehash(signing_hash, &signature, recovery_id)
         .map_err(|_| RightsError::InvalidWalletSignature)?;
-    let encoded = verifying_key.to_encoded_point(false);
+    // ecdsa 0.17 dropped internal verify_prehash from recover_from_prehash.
+    verifying_key
+        .verify_prehash(signing_hash, &signature)
+        .map_err(|_| RightsError::InvalidWalletSignature)?;
+    let encoded = verifying_key.to_sec1_point(false);
     let public_key = encoded.as_bytes();
     if public_key.len() != 65 || public_key[0] != 4 {
         return Err(RightsError::InvalidWalletSignature);
@@ -1146,9 +1150,8 @@ mod tests {
     }
 
     fn signature(request: &RightsRequestV1, seed: u8) -> Vec<u8> {
-        let (signature, recovery_id) = wallet_key(seed)
-            .sign_prehash_recoverable(&request.signing_hash().unwrap())
-            .unwrap();
+        let (signature, recovery_id) =
+            wallet_key(seed).sign_prehash_recoverable(&request.signing_hash().unwrap());
         let mut bytes = signature.to_bytes().to_vec();
         bytes.push(recovery_id.to_byte());
         bytes
