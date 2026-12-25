@@ -66,7 +66,7 @@ fn catalog_card_action_is_open_only_when_the_index_grants_access() {
 /// listings, so the index answers it for the signer.
 #[test]
 fn catalog_query_asks_the_item_s_own_access() {
-    let item_access = "unpublished access { haveAccess entitlement }";
+    let item_access = "unpublished isAppropriate access { haveAccess entitlement }";
     assert!(
         MARKET_CATALOG_QUERY.contains(item_access),
         "{MARKET_CATALOG_QUERY}"

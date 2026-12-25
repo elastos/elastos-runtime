@@ -20684,8 +20684,8 @@ async fn foreign_pool_import_answers_custody_elsewhere() {
     assert_eq!(foreign_pool_ensures(&buyer, &package.content_cid), 0);
 }
 
-/// D1: when the item's own document cannot be read, the buy still goes to
-/// the Wallet; what the document says matters to the open, after payment.
+/// When the item's own metadata document cannot be read, the unified RC5
+/// purchase eligibility gate refuses before raising any Wallet request.
 #[tokio::test]
 async fn market_buy_reaches_the_wallet_while_the_document_cannot_be_read() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
@@ -20714,14 +20714,11 @@ async fn market_buy_reaches_the_wallet_while_the_document_cannot_be_read() {
         adoption_buy_offer_body(&package),
     )
     .await;
-    assert_eq!(
-        started["buy_progress"]["stage"], "purchase_approval",
-        "{started}"
-    );
+    assert_eq!(started["code"], "compatibility_unverified", "{started}");
     let raised = buyer.wallet.recorded_v2_operation_kinds().await;
     assert!(
-        raised.contains(&WalletOperationKind::RequestApproval),
-        "the buy raised no Wallet request: {raised:?}"
+        !raised.contains(&WalletOperationKind::RequestApproval),
+        "unverified compatibility must not raise a Wallet request: {raised:?}"
     );
 }
 

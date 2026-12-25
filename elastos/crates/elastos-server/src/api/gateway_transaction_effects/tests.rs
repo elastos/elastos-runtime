@@ -3537,4 +3537,55 @@ mod approved_request_resume_tests {
         .unwrap_err();
         assert_eq!(mismatch.0, StatusCode::CONFLICT);
     }
+
+    #[tokio::test]
+    async fn external_connector_native_tx_absent_on_chain_becomes_indeterminate_without_rebroadcast(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let principal = "principal:test";
+        let authority =
+            test_authority(principal, "session:test", CREATOR_CAPSULE_ID, "launch:test");
+        let (_, mut effect, _, hash) = exact_resume_fixture(&authority);
+        effect.source = NATIVE_TRANSACTION_SOURCE.to_string();
+        effect.state = TransactionEffectState::BroadcastInFlight;
+        effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ExternalConnector {
+            connector_id: "wallet-walletconnect".to_string(),
+            originating_address: effect.address.clone(),
+        });
+        effect.wallet_transaction_hash = Some(hash.clone());
+        effect.requested_audit_completed = true;
+
+        let chain = Arc::new(MockReconcileChainProvider {
+            expected_hash: hash,
+            broadcast_results: Mutex::new(vec![]),
+            receipt_answer: Mutex::new(Value::Null),
+            tx_answer: Mutex::new(Value::Null),
+            nonce_spent: Mutex::new(false),
+            broadcast_calls: AtomicUsize::new(0),
+        });
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider("chain", chain.clone())
+            .await
+            .unwrap();
+        let state = test_gateway_state(root.path(), Some(registry));
+        let mut store = RuntimeTransactionEffectStore::empty(principal);
+        store.effects.push(effect);
+        save_transaction_effect_store(&state, &store).unwrap();
+
+        let err = reconcile_transaction_effect(&state, &mut store, 0, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE, "{err:?}");
+        assert!(
+            err.1.contains("never rebroadcasts connector transactions"),
+            "{}",
+            err.1
+        );
+        assert_eq!(
+            store.effects[0].state,
+            TransactionEffectState::Indeterminate
+        );
+        assert_eq!(chain.broadcast_calls.load(Ordering::SeqCst), 0);
+    }
 }

@@ -219,7 +219,6 @@ pub(super) async fn reconcile_transaction_effect(
     }
     let legacy_ack = store.effects[effect_index].legacy_protected_content_acknowledgement();
     let keep_projection = store.effects[effect_index].has_confirmed_chain_outcome() && !legacy_ack;
-    let is_native = store.effects[effect_index].source == NATIVE_TRANSACTION_SOURCE;
     let network = store.effects[effect_index].network.clone();
     let expected_hash = store.effects[effect_index]
         .required_wallet_hash()
@@ -234,6 +233,8 @@ pub(super) async fn reconcile_transaction_effect(
     let external_originating_address = store.effects[effect_index]
         .external_originating_address()
         .map(ToString::to_string);
+    let is_native_managed = store.effects[effect_index].source == NATIVE_TRANSACTION_SOURCE
+        && external_originating_address.is_none();
     let retry = store.effects[effect_index]
         .exact_protected_content_retry()
         .map_err(bad_gateway_error)?;
@@ -307,13 +308,14 @@ pub(super) async fn reconcile_transaction_effect(
                         continue;
                     }
                     if *op == "receipt"
-                        && is_native
+                        && is_native_managed
                         && !managed_receipt_looks_mined(&result, &expected_hash)
                     {
                         seen_unmined = true;
                         continue;
                     }
-                    if *op == "transaction" && (retry.is_some() || legacy_ack || is_native) {
+                    if *op == "transaction" && (retry.is_some() || legacy_ack || is_native_managed)
+                    {
                         seen_unmined = true;
                         continue;
                     }
@@ -415,7 +417,7 @@ pub(super) async fn reconcile_transaction_effect(
         }
     }
 
-    if is_native
+    if is_native_managed
         && retry.is_none()
         && (seen_unmined || !allow_exact_resend || lookup_errors.is_empty())
     {
