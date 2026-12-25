@@ -3865,7 +3865,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     } else if (!properties && compatibility === "incompatible") {
       notes.push("This item uses a protection format ElastOS cannot play or open yet.");
     } else if (!properties && compatibility === "elastos_legacy") {
-      notes.push("This item uses an older ElastOS protection format; playback may not be supported.");
+      notes.push("This item uses an older ElastOS protection format and is not eligible for new purchases in ElastOS. Existing owners keep access.");
     }
     if (ownership) {
       notes.push(`${ownership}.`);

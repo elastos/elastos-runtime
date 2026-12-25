@@ -85,6 +85,7 @@ const PROTECTABLE_MIME = {
   jpeg: "image/jpeg",
   gif: "image/gif",
   pdf: "application/pdf",
+  epub: "application/epub+zip",
   tar: "application/x-tar",
   zip: "application/zip",
   mp4: "video/mp4",
@@ -128,7 +129,6 @@ export const RUNTIME_PROTECTABLE_EXTENSIONS = new Set(Object.keys(PROTECTABLE_MI
 // Display types for other files stay separate from what Runtime can protect.
 const EXT_MIME = {
   ...PROTECTABLE_MIME,
-  epub: "application/epub+zip",
   cbz: "application/vnd.comicbook+zip",
   svg: "image/svg+xml",
   markdown: "text/markdown",
@@ -140,7 +140,7 @@ const EXT_MIME = {
 };
 
 const UNSUPPORTED_TYPE_MESSAGE =
-  "This file type cannot be protected yet. Use an image (PNG, JPG, GIF), a PDF, or a video.";
+  "This file type cannot be protected yet. Use an image (PNG, JPG, GIF), a PDF or EPUB book, audio, or a video.";
 
 // The real default primary-sale split applied when an asset is listed: the
 // creator receives 950 of 1000 royalty units and the protocol owner 50. The
@@ -536,8 +536,8 @@ const MEDIA_TYPES = new Set(Object.values(PROTECTABLE_MIME).filter((type) => cla
 // Reader supports a subset of the objects Runtime can protect. Keep this
 // list in sync with the Reader renderer through creator.test.mjs.
 const READER_TYPES = new Set([
-  "application/json", "application/pdf", "image/gif", "image/jpeg", "image/png",
-  "text/markdown", "text/plain",
+  "application/epub+zip", "application/json", "application/pdf", "image/gif",
+  "image/jpeg", "image/png", "text/markdown", "text/plain",
 ]);
 
 export function creatorViewerForMime(mime) {

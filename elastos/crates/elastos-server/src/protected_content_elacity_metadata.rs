@@ -742,6 +742,27 @@ mod tests {
         assert_eq!(metadata["media"]["mimeType"], "application/pdf");
     }
 
+    #[test]
+    fn epub_metadata_emits_application_epub_in_media_content_type() {
+        let mut epub = inputs();
+        epub.content_type = "application/epub+zip";
+        let files = elacity_metadata_files(None, &epub).unwrap();
+        let metadata = parse(&files, "metadata.json");
+        assert_eq!(metadata["contentType"], "Other");
+        assert_eq!(metadata["media"]["contentType"], "application/epub+zip");
+        assert_eq!(metadata["media"]["mimeType"], "application/epub+zip");
+        assert_eq!(metadata["asset"]["mimeType"], "application/epub+zip");
+        assert_eq!(
+            metadata["media"]["protectionType"],
+            json!(["cenc:elastos-pq-hybrid-threshold-v1"])
+        );
+        assert!(metadata["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|attr| attr["trait_type"] == "Algorithm" && attr["value"] == "AES-256-GCM"));
+    }
+
     /// Without listing terms the folder is still valid and still indexable: the
     /// name falls back to `"Untitled"`, and nothing claims a description or
     /// cover the creator never gave (#698).

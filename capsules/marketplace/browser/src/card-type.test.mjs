@@ -66,6 +66,21 @@ test("an item's published document gives its file name and type, screened", () =
     metadataFacts({ media: { contentType: "<b>pdf</b>" }, properties: { mimeType: "text/plain" } }),
     { title: "", coverCid: "", fileName: "", mimeType: "text/plain" },
   );
+  // Live ElastOS v1 `Other` items (e.g. Kidpreneur Playbook) put "Other" in
+  // `media.contentType` and the real MIME in `media.mimeType` / `asset.mimeType`.
+  const playbookFacts = metadataFacts({
+    name: "Kidpreneur Playbook",
+    contentType: "Other",
+    media: { contentType: "Other", mimeType: "application/pdf" },
+    asset: { mimeType: "application/pdf" },
+  });
+  assert.deepEqual(playbookFacts, {
+    title: "Kidpreneur Playbook",
+    coverCid: "",
+    fileName: "",
+    mimeType: "application/pdf",
+  });
+  assert.equal(formatBadge(playbookFacts), "PDF");
 });
 
 function cardPage(meta = null) {

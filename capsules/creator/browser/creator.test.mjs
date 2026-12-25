@@ -445,7 +445,7 @@ test("resolveMime falls back to octet-stream when nothing else is known", () => 
 });
 
 const UNSUPPORTED_TYPE_COPY =
-  "This file type cannot be protected yet. Use an image (PNG, JPG, GIF), a PDF, or a video.";
+  "This file type cannot be protected yet. Use an image (PNG, JPG, GIF), a PDF or EPUB book, audio, or a video.";
 
 test("fileTypeRefusal refuses a .webp pick before anything is uploaded", () => {
   assert.equal(fileTypeRefusal("cover.webp"), UNSUPPORTED_TYPE_COPY);
@@ -455,6 +455,8 @@ test("fileTypeRefusal allows the types Runtime can protect", () => {
   assert.equal(fileTypeRefusal("photo.png"), "");
   assert.equal(fileTypeRefusal("clip.mp4"), "");
   assert.equal(fileTypeRefusal("paper.pdf"), "");
+  assert.equal(fileTypeRefusal("book.epub"), "");
+  assert.equal(creator.creatorViewerForMime("application/epub+zip"), "elacity-reader");
   assert.equal(fileTypeRefusal("song.mp3"), "");
 });
 
@@ -466,7 +468,8 @@ test("fileTypeRefusal reads the extension case-insensitively, as Runtime does", 
 
 test("fileTypeRefusal refuses a name Runtime cannot type", () => {
   assert.equal(fileTypeRefusal("mystery"), UNSUPPORTED_TYPE_COPY);
-  assert.equal(fileTypeRefusal("book.epub"), UNSUPPORTED_TYPE_COPY);
+  assert.equal(fileTypeRefusal("book.cbz"), UNSUPPORTED_TYPE_COPY);
+  assert.equal(fileTypeRefusal("model.glb"), UNSUPPORTED_TYPE_COPY);
   assert.equal(fileTypeRefusal("archive.gz"), UNSUPPORTED_TYPE_COPY);
   assert.equal(fileTypeRefusal(""), UNSUPPORTED_TYPE_COPY);
   assert.equal(fileTypeRefusal(undefined), UNSUPPORTED_TYPE_COPY);

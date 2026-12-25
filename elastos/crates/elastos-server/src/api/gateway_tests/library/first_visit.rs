@@ -35,11 +35,110 @@ fn gateway_state_for_buyer(buyer: &AdoptionBuyer) -> GatewayState {
     }
 }
 
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn minimal_epub_fixture() -> Vec<u8> {
+    let files: &[(&str, &[u8])] = &[
+        ("mimetype", b"application/epub+zip"),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#,
+        ),
+        (
+            "OEBPS/content.opf",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:uuid:11111111-1111-1111-1111-111111111111</dc:identifier><dc:title>Book Proof</dc:title><dc:language>en</dc:language></metadata>
+  <manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#,
+        ),
+        (
+            "OEBPS/ch1.xhtml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter 1</title></head><body><h1>Chapter 1</h1><p>Protected EPUB proof.</p></body></html>"#,
+        ),
+    ];
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in files {
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let len = data.len() as u32;
+        let offset = out.len() as u32;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
 #[tokio::test]
 async fn public_viewer_reads_every_part_through_disposable_pool_nodes() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let pdf = b"%PDF-1.4\nfirst visit\n%%EOF\n".as_slice();
-    for (name, source) in [("paid.pdf", pdf), ("paid.mp4", b"media".as_slice())] {
+    let epub = minimal_epub_fixture();
+    for (name, source) in [
+        ("paid.pdf", pdf),
+        ("paid.epub", epub.as_slice()),
+        ("paid.mp4", b"media".as_slice()),
+    ] {
         reset_mock_chain_raw_requests();
         reset_mock_protected_content_chain_mode();
         reset_mock_protected_content_purchase_fixture();
@@ -120,7 +219,7 @@ async fn public_viewer_reads_every_part_through_disposable_pool_nodes() {
             token_id: asset.package.token_id.clone(),
             metadata_uri: None,
         };
-        let parts = if name.ends_with(".pdf") {
+        let parts = if name.ends_with(".pdf") || name.ends_with(".epub") {
             vec![(
                 CustodyPartRequest::ObjectChunk { chunk_index: 0 },
                 source.to_vec(),
