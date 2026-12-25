@@ -802,7 +802,9 @@ pub(in crate::api::gateway) fn market_catalog_from_payload(
                         let is_adult_trait = attr
                             .get("trait_type")
                             .and_then(serde_json::Value::as_str)
-                            .is_some_and(|value| value.trim().eq_ignore_ascii_case("adult content"));
+                            .is_some_and(|value| {
+                                value.trim().eq_ignore_ascii_case("adult content")
+                            });
                         if !is_adult_trait {
                             return false;
                         }
