@@ -17,7 +17,7 @@ elastos-auth = { path = "../../elastos/crates/elastos-auth" }
 elastos-protected-content-contracts = { path = "../../elastos/crates/elastos-protected-content-contracts" }
 elastos-wallet-contract = { path = "../../elastos/crates/elastos-wallet-contract" }
 hex = "0.4"
-k256 = { version = "0.13", features = ["ecdsa"] }
+k256 = { version = "0.14", features = ["ecdsa"] }
 rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

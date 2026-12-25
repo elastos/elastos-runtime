@@ -1739,7 +1739,7 @@ pub(super) fn recover_wallet_strict(
     let bytes = hex::decode(encoded).map_err(|_| PublicWebViewerError::Unauthorized)?;
     let parsed = k256::ecdsa::Signature::try_from(&bytes[..64])
         .map_err(|_| PublicWebViewerError::Unauthorized)?;
-    if parsed.normalize_s().is_some() || !matches!(bytes[64], 0 | 1 | 27 | 28) {
+    if parsed.normalize_s() != parsed || !matches!(bytes[64], 0 | 1 | 27 | 28) {
         return Err(PublicWebViewerError::Unauthorized);
     }
     let (wallet, _) = elastos_runtime::auth::recover_evm_address(message, signature)
@@ -2192,7 +2192,7 @@ pub(in crate::api) mod tests {
 
     fn wallet_key(byte: u8) -> (SigningKey, String) {
         let key = SigningKey::from_bytes((&[byte; 32]).into()).unwrap();
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let wallet = format!(
             "0x{}",
             hex::encode(&Keccak256::digest(&point.as_bytes()[1..])[12..])
@@ -2202,7 +2202,7 @@ pub(in crate::api) mod tests {
 
     fn sign(key: &SigningKey, message: &str) -> String {
         let hash = elastos_runtime::auth::ethereum_signed_message_hash(message.as_bytes());
-        let (signature, recovery_id) = key.sign_prehash_recoverable(&hash).unwrap();
+        let (signature, recovery_id) = key.sign_prehash_recoverable(&hash);
         let mut bytes = signature.to_bytes().to_vec();
         bytes.push(recovery_id.to_byte() + 27);
         format!("0x{}", hex::encode(bytes))
@@ -2231,7 +2231,7 @@ pub(in crate::api) mod tests {
             recovery_id => panic!("unexpected recovery id {recovery_id}"),
         };
         let parsed = k256::ecdsa::Signature::try_from(&bytes[..64]).unwrap();
-        assert!(parsed.normalize_s().is_some());
+        assert!(parsed.normalize_s() != parsed);
         format!("0x{}", hex::encode(bytes))
     }
 

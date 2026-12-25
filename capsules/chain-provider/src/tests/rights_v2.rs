@@ -195,8 +195,7 @@ fn signed_runtime_operation_v2_statement_over(
         .unwrap()
         .sign_prehash_recoverable(&elastos_auth::ethereum_signed_message_hash(
             text(&rights_request).as_bytes(),
-        ))
-        .unwrap();
+        ));
     let mut wallet_signature_bytes = wallet_signature.to_bytes().to_vec();
     wallet_signature_bytes.push(recovery_id.to_byte());
     let signed_rights =

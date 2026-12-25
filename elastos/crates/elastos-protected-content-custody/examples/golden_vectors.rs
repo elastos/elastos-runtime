@@ -195,15 +195,13 @@ fn eip191_recover() -> Value {
     for (seed_byte, message) in [(0x21u8, "elastos golden vector message"), (0x9cu8, "")] {
         let signing_key = SigningKey::from_bytes(&[seed_byte; 32].into()).expect("signing key");
         let hash = elastos_auth::ethereum_signed_message_hash(message.as_bytes());
-        let (signature, recovery_id) = signing_key
-            .sign_prehash_recoverable(&hash)
-            .expect("recoverable signature");
+        let (signature, recovery_id) = signing_key.sign_prehash_recoverable(&hash);
         let mut signature_bytes = signature.to_bytes().to_vec();
         signature_bytes.push(recovery_id.to_byte());
 
         let encoded = signing_key
             .verifying_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
         let address = &Keccak256::digest(&encoded[1..])[12..];

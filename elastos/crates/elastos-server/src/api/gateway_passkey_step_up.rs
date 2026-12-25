@@ -2845,7 +2845,7 @@ mod tests {
     }
 
     fn es256_cose_public_key_b64(signing_key: &p256::ecdsa::SigningKey) -> String {
-        let point = signing_key.verifying_key().to_encoded_point(false);
+        let point = signing_key.verifying_key().to_sec1_point(false);
         let x = point.x().unwrap();
         let y = point.y().unwrap();
         // Minimal CBOR map: {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: bstr(32), -3: bstr(32)}
