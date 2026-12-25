@@ -2554,20 +2554,12 @@ button {
 /* The Media surface's controls (media-studio.css is a vendored design and is
    not hand-edited) take the same 44 px targets, and its fields 16 px text so
    focusing one does not zoom the page. */
-:root[data-el-form-factor="phone"] .media-studio .segmented button,
-:root[data-el-form-factor="phone"] .media-studio .chip,
-:root[data-el-form-factor="phone"] .media-studio .select,
 :root[data-el-form-factor="phone"] .media-studio .btn,
 :root[data-el-form-factor="phone"] .media-studio .menu-list button {
   min-height: var(--el-touch-target);
 }
 
-:root[data-el-form-factor="phone"] .media-studio .btn-icon {
-  min-width: var(--el-touch-target);
-}
-
-:root[data-el-form-factor="phone"] .media-studio .add-input input,
-:root[data-el-form-factor="phone"] .media-studio .select {
+:root[data-el-form-factor="phone"] .media-studio .add-input input {
   font-size: 16px;
 }
 
@@ -2807,6 +2799,12 @@ button {
   min-height: var(--el-touch-target);
   min-width: 58px;
   padding: 0 12px;
+  font-size: 13px;
+}
+
+:root[data-el-form-factor="phone"] .store-main-head {
+  margin: 0 -12px 2px;
+  padding: 0 12px 0 4px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .grid.videos,
@@ -2827,12 +2825,74 @@ button {
 }
 
 :root[data-el-form-factor="phone"] .media-studio .media-head {
-  gap: 6px;
-  margin-bottom: 2px;
+  gap: 4px;
+  margin: 0 0 3px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .segmented button {
+  min-height: var(--el-touch-target);
+  height: var(--el-touch-target);
+  padding: 0 6px;
+  font-size: 13px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .btn.import-listing-toggle:not(.hidden) {
+  min-height: var(--el-touch-target);
+  height: var(--el-touch-target);
+  padding: 0 10px;
+  font-size: 13px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .toolbar {
-  margin-bottom: 4px;
+  flex-wrap: nowrap;
+  align-items: center;
+  margin: 0 0 6px;
+  gap: 4px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .chips {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 4px;
+  padding-bottom: 0;
+  scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
+}
+
+:root[data-el-form-factor="phone"] .media-studio .chips::-webkit-scrollbar {
+  display: none;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .chip {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .btn-icon {
+  min-width: 32px;
+  width: 32px;
+  min-height: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .toolbar-sort {
+  flex: 0 0 auto;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .select {
+  min-height: 32px;
+  height: 32px;
+  max-width: 96px;
+  padding: 0 20px 0 7px;
+  font-size: 12px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .section {
@@ -2840,8 +2900,70 @@ button {
 }
 
 :root[data-el-form-factor="phone"] .media-studio .section-head h2 {
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1.2;
+}
+
+@media (max-width: 520px) {
+  .media-studio .media-head {
+    gap: 4px;
+    margin: 0 0 3px;
+  }
+
+  .media-studio .segmented button {
+    min-height: 34px;
+    height: 34px;
+    padding: 0 6px;
+    font-size: 12.5px;
+  }
+
+  .media-studio .btn.import-listing-toggle:not(.hidden) {
+    min-height: 34px;
+    height: 34px;
+    padding: 0 9px;
+    font-size: 12.5px;
+  }
+
+  .media-studio .toolbar {
+    flex-wrap: nowrap;
+    align-items: center;
+    margin: 0 0 6px;
+    gap: 4px;
+  }
+
+  .media-studio .chips {
+    gap: 4px;
+    padding-bottom: 0;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
+  }
+
+  .media-studio .chip {
+    min-height: 32px;
+    height: 32px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+
+  .media-studio .btn-icon {
+    min-width: 32px;
+    width: 32px;
+    min-height: 32px;
+    height: 32px;
+    flex: 0 0 auto;
+  }
+
+  .media-studio .toolbar-sort {
+    flex: 0 0 auto;
+  }
+
+  .media-studio .select {
+    min-height: 32px;
+    height: 32px;
+    max-width: 96px;
+    padding: 0 20px 0 7px;
+    font-size: 12px;
+  }
 }
 
 /* Channel publisher view and offer-sheet identity/rights */
