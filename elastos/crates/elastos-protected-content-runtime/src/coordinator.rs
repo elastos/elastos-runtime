@@ -1607,7 +1607,7 @@ mod tests {
 
     fn wallet(seed: u8) -> WalletAddress {
         let key = wallet_key(seed);
-        let encoded = key.verifying_key().to_encoded_point(false);
+        let encoded = key.verifying_key().to_sec1_point(false);
         let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
         WalletAddress::new(digest[12..].try_into().unwrap())
     }
@@ -1822,9 +1822,8 @@ mod tests {
                 ReplayNonce16::new([wallet_seed; 16]),
             )
             .unwrap();
-            let (signature, recovery_id) = wallet_key(wallet_seed)
-                .sign_prehash_recoverable(&request.signing_hash().unwrap())
-                .unwrap();
+            let (signature, recovery_id) =
+                wallet_key(wallet_seed).sign_prehash_recoverable(&request.signing_hash().unwrap());
             let mut signature_bytes = signature.to_bytes().to_vec();
             signature_bytes.push(recovery_id.to_byte());
             WalletSignedRightsRequestV1::new(request, signature_bytes).unwrap()
@@ -2095,9 +2094,8 @@ mod tests {
         };
         // The fixture binding names wallet 7.
         let signed_by = |wallet_seed: u8, request: &RightsRequestV2| {
-            let (signature, recovery_id) = wallet_key(wallet_seed)
-                .sign_prehash_recoverable(&request.signing_hash().unwrap())
-                .unwrap();
+            let (signature, recovery_id) =
+                wallet_key(wallet_seed).sign_prehash_recoverable(&request.signing_hash().unwrap());
             let mut signature_bytes = signature.to_bytes().to_vec();
             signature_bytes.push(recovery_id.to_byte());
             WalletSignedRightsRequestV2::new(request.clone(), signature_bytes).unwrap()

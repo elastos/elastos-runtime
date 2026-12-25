@@ -1218,7 +1218,7 @@ mod tests {
     ) -> RegistrationResponse {
         use ciborium::Value;
         let signing_key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
-        let point = signing_key.verifying_key().to_encoded_point(false);
+        let point = signing_key.verifying_key().to_sec1_point(false);
         let cose = Value::Map(vec![
             (Value::Integer(1.into()), Value::Integer(2.into())),
             (Value::Integer(3.into()), Value::Integer((-7).into())),

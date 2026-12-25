@@ -195,13 +195,13 @@ fn eip191_recovery_matches_recorded_addresses_and_rejects_high_s() {
         assert_eq!(signature_bytes.len(), 65, "signature must be 65 bytes");
         let signature = Signature::from_slice(&signature_bytes[..64]).expect("signature");
         assert!(
-            signature.normalize_s().is_none(),
+            signature.normalize_s() == signature,
             "recorded signature must already be low-S, as the rights contract requires"
         );
         let recovery_id = RecoveryId::from_byte(signature_bytes[64]).expect("recovery id");
         let verifying_key =
             VerifyingKey::recover_from_prehash(&hash, &signature, recovery_id).expect("recover");
-        let encoded = verifying_key.to_encoded_point(false);
+        let encoded = verifying_key.to_sec1_point(false);
         let address = format!(
             "0x{}",
             hex::encode(&Keccak256::digest(&encoded.as_bytes()[1..])[12..])

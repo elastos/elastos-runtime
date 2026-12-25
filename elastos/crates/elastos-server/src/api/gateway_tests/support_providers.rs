@@ -485,7 +485,7 @@ fn mock_managed_evm_signing_key(index: usize) -> Result<EvmSigningKey, ProviderE
 
 fn mock_managed_evm_address(index: usize) -> Result<String, ProviderError> {
     let key = mock_managed_evm_signing_key(index)?;
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     let digest = Keccak256::digest(&point.as_bytes()[1..]);
     Ok(format!("0x{}", hex::encode(&digest[12..])))
 }
@@ -533,9 +533,7 @@ fn mock_sign_eip155_transaction(payload: &Value) -> Result<String, ProviderError
     let from = required_test_str(payload, "from")?;
     let signing_key = mock_managed_evm_key_for_address(from)?;
     let signing_hash = Keccak256::digest(signing_payload);
-    let (signature, recovery_id) = signing_key
-        .sign_prehash_recoverable(&signing_hash)
-        .map_err(|err| ProviderError::Provider(err.to_string()))?;
+    let (signature, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash);
     let signature = signature.to_bytes();
     let v = chain_id
         .checked_mul(2)
@@ -6553,8 +6551,7 @@ impl MockWalletProvider {
                         &rights_request
                             .signing_hash()
                             .map_err(|err| ProviderError::Provider(format!("{err:?}")))?,
-                    )
-                    .map_err(|err| ProviderError::Provider(err.to_string()))?;
+                    );
                 let mut signature_bytes = signature.to_bytes().to_vec();
                 signature_bytes.push(recovery_id.to_byte());
                 let signed = elastos_protected_content_contracts::WalletSignedRightsRequestV1::new(
