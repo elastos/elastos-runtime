@@ -61,6 +61,29 @@ test("wallet activity distinguishes confirmed, submitted, approved, reverted, an
   assert.match(activityTitle({ ...base, effect_outcome: "unknown" }), /Outcome unknown/);
 });
 
+test("wallet activity keeps completed WalletConnect transaction pending until mined outcome", () => {
+  const base = {
+    request_id: "req-wc-1",
+    capsule_id: "creator",
+    intent: "transaction_intent",
+    connector_id: "wallet-walletconnect",
+    status: "completed",
+    transaction_hash: "0x" + "ef".repeat(32),
+  };
+
+  assert.equal(activityOutcome({ ...base, effect_outcome: "submitted" }), "submitted");
+  assert.equal(activityIcon({ ...base, effect_outcome: "submitted" }), "…");
+  assert.match(activityTitle({ ...base, effect_outcome: "submitted" }), /Submitted — awaiting confirmation/);
+
+  assert.equal(activityOutcome({ ...base, effect_outcome: "confirmed" }), "confirmed");
+  assert.equal(activityIcon({ ...base, effect_outcome: "confirmed" }), "✓");
+  assert.match(activityTitle({ ...base, effect_outcome: "confirmed" }), /Confirmed transaction/);
+
+  assert.equal(activityOutcome({ ...base, effect_outcome: "reverted" }), "reverted");
+  assert.equal(activityIcon({ ...base, effect_outcome: "reverted" }), "×");
+  assert.match(activityTitle({ ...base, effect_outcome: "reverted" }), /Transaction reverted/);
+});
+
 test("publicWalletText preserves all five sendOutcomeStatus messages with and without hashes", () => {
   const hash = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
   for (const outcome of ["confirmed", "reverted", "submitted", "approved", "unknown"]) {

@@ -73,6 +73,25 @@ pub(in crate::api::gateway) fn effect_outcome_for_state(
     }
 }
 
+fn effect_display_state_and_reverted(
+    effect: &RuntimeTransactionEffect,
+) -> (TransactionEffectState, bool) {
+    let reverted = effect.finalized_creator_revert
+        || effect.mined_receipt_status() == Some("0x0")
+        || effect
+            .receipt
+            .as_ref()
+            .and_then(|r| r.pointer("/receipt/status").or_else(|| r.get("status")))
+            .and_then(Value::as_str)
+            == Some("0x0");
+    let effective_state = if !reverted && effect.external_awaiting_mined_receipt() {
+        TransactionEffectState::BroadcastInFlight
+    } else {
+        effect.state
+    };
+    (effective_state, reverted)
+}
+
 pub(in crate::api::gateway) fn approval_effect_outcomes(
     state: &GatewayState,
     principal_id: &str,
@@ -84,14 +103,8 @@ pub(in crate::api::gateway) fn approval_effect_outcomes(
                 .effects
                 .into_iter()
                 .filter_map(|effect| {
-                    let reverted = effect.finalized_creator_revert
-                        || effect
-                            .receipt
-                            .as_ref()
-                            .and_then(|r| r.pointer("/receipt/status").or_else(|| r.get("status")))
-                            .and_then(Value::as_str)
-                            == Some("0x0");
-                    effect_outcome_for_state(effect.state, reverted, effect.stale_nonce_retired)
+                    let (effective_state, reverted) = effect_display_state_and_reverted(&effect);
+                    effect_outcome_for_state(effective_state, reverted, effect.stale_nonce_retired)
                         .map(|outcome| (effect.approval_request_id, outcome))
                 })
                 .collect()
@@ -132,15 +145,9 @@ pub(in crate::api::gateway) fn approval_wallet_activity_outcomes(
                 .effects
                 .into_iter()
                 .filter_map(|effect| {
-                    let reverted = effect.finalized_creator_revert
-                        || effect
-                            .receipt
-                            .as_ref()
-                            .and_then(|r| r.pointer("/receipt/status").or_else(|| r.get("status")))
-                            .and_then(Value::as_str)
-                            == Some("0x0");
+                    let (effective_state, reverted) = effect_display_state_and_reverted(&effect);
                     wallet_activity_outcome_for_effect(
-                        effect.state,
+                        effective_state,
                         reverted,
                         effect.stale_nonce_retired,
                     )

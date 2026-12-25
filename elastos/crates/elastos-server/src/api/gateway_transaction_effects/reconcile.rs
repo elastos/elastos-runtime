@@ -99,7 +99,7 @@ pub(super) async fn refresh_external_chain_observation(
     state: &GatewayState,
     effect: &mut super::store::RuntimeTransactionEffect,
 ) -> Result<(), (StatusCode, String)> {
-    if !effect.allows_external_fee_recovery() || effect.has_fee_replacement() {
+    if !effect.externally_completed() || effect.has_fee_replacement() {
         return Ok(());
     }
     let Some(stored) = effect.receipt.as_ref() else {
@@ -111,9 +111,10 @@ pub(super) async fn refresh_external_chain_observation(
     // A previous release could save just the receipt, or an incomplete transaction.
     // Repair Runtime evidence even when Wallet has already accepted its projection.
     let mut repaired = None;
-    if effect
-        .validate_external_transaction_intent(&stored["transaction"], hash)
-        .is_err()
+    if effect.allows_external_fee_recovery()
+        && effect
+            .validate_external_transaction_intent(&stored["transaction"], hash)
+            .is_err()
     {
         let pending = || {
             (

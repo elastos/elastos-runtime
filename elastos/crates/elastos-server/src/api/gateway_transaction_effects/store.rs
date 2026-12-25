@@ -793,6 +793,55 @@ impl RuntimeTransactionEffect {
             Some(RuntimeTransactionWalletBinding::ExternalConnector { .. })
         )
     }
+
+    /// Returns the mined receipt execution status (`"0x1"` or `"0x0"`) when Chain
+    /// has confirmed execution of this effect (directly or via a validated fee
+    /// replacement). Returns `None` while only an unmined mempool observation exists.
+    pub(super) fn mined_receipt_status(&self) -> Option<&str> {
+        if self.finalized_creator_revert {
+            return Some("0x0");
+        }
+        if let Some(replacement) = self
+            .external_fee_recovery
+            .as_ref()
+            .and_then(|recovery| recovery.replacement.as_ref())
+        {
+            let status = replacement
+                .pointer("/receipt/status")
+                .and_then(Value::as_str);
+            let has_block = replacement
+                .pointer("/receipt/blockNumber")
+                .and_then(Value::as_str)
+                .is_some();
+            if has_block && matches!(status, Some("0x0" | "0x1")) {
+                return status;
+            }
+        }
+        let observation = self.receipt.as_ref()?;
+        let receipt = observation
+            .get("receipt")
+            .filter(|value| value.is_object())?;
+        let status = receipt.get("status").and_then(Value::as_str)?;
+        let has_block = receipt.get("blockNumber").and_then(Value::as_str).is_some();
+        if has_block && matches!(status, "0x0" | "0x1") {
+            return Some(status);
+        }
+        None
+    }
+
+    /// True when an external-connector transaction has been observed on chain
+    /// (e.g. in the mempool via `transaction`) without a mined receipt yet.
+    pub(super) fn external_awaiting_mined_receipt(&self) -> bool {
+        self.externally_completed()
+            && !self.stale_nonce_retired
+            && matches!(
+                self.state,
+                TransactionEffectState::ReceiptConfirmed
+                    | TransactionEffectState::CompletionPending
+                    | TransactionEffectState::Complete
+            )
+            && self.mined_receipt_status().is_none()
+    }
 }
 
 impl RuntimeTransactionWalletBinding {

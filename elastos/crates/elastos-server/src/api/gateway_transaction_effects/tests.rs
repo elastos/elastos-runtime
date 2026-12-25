@@ -3588,4 +3588,133 @@ mod approved_request_resume_tests {
         );
         assert_eq!(chain.broadcast_calls.load(Ordering::SeqCst), 0);
     }
+
+    #[tokio::test]
+    async fn external_walletconnect_unmined_tx_stays_pending_until_mined_receipt() {
+        for (mined_status, expected_wallet, expected_inbox_status, expected_inbox_outcome) in [
+            ("0x1", "confirmed", "completed", "Transaction confirmed"),
+            ("0x0", "reverted", "failed", "Transaction reverted"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let principal = "principal:test-wc";
+            let authority =
+                test_authority(principal, "session:wc", CREATOR_CAPSULE_ID, "launch:wc");
+
+            let (_request, mut effect, mut approval, hash) = exact_resume_fixture(&authority);
+            effect.request_binding["metadata"]["product_operation"] =
+                json!("protected_content_creator_mint");
+            effect.state = TransactionEffectState::ApprovalPending;
+            effect.requested_audit_completed = true;
+            approval["capsule_id"] = json!(CREATOR_CAPSULE_ID);
+            approval["proof_type"] = json!("walletconnect");
+            approval["connector_id"] = json!("wallet-walletconnect");
+            approval["approved_at"] = json!(effect.created_at);
+            approval["completed_at"] = json!(effect.created_at);
+            let signed_result = approval["signed_result"].as_object_mut().unwrap();
+            signed_result.remove("signed_transaction");
+            signed_result.insert(
+                "schema".to_string(),
+                json!("elastos.wallet.external-transaction-result/v1"),
+            );
+            signed_result.insert("connector_id".to_string(), json!("wallet-walletconnect"));
+
+            let tx_answer = json!({
+                "hash": hash,
+                "from": effect.address,
+                "to": effect.intent["to"],
+                "value": effect.intent["value"],
+                "input": effect.intent["data"],
+                "nonce": effect.intent["nonce"],
+                "type": "0x2",
+                "chainId": "0x2105",
+                "v": "0x1",
+            });
+            let chain = Arc::new(MockReconcileChainProvider {
+                expected_hash: hash.clone(),
+                broadcast_results: Mutex::new(vec![]),
+                receipt_answer: Mutex::new(Value::Null),
+                tx_answer: Mutex::new(tx_answer),
+                nonce_spent: Mutex::new(false),
+                broadcast_calls: AtomicUsize::new(0),
+            });
+            let wallet = Arc::new(MockApprovedWalletProvider::new(vec![approval]));
+            let registry = Arc::new(ProviderRegistry::new());
+            registry
+                .register_sub_provider("chain", chain.clone())
+                .await
+                .unwrap();
+            registry
+                .register_sub_provider("wallet", wallet.clone())
+                .await
+                .unwrap();
+            let state = test_gateway_state(root.path(), Some(registry));
+
+            let approval_request_id = effect.approval_request_id.clone();
+            let effect_id = effect.effect_id.clone();
+            let mut store = RuntimeTransactionEffectStore::empty(principal);
+            store.effects.push(effect);
+            save_transaction_effect_store(&state, &store).unwrap();
+
+            // 1. Visible on chain (mempool) with no mined receipt yet.
+            complete_runtime_transaction_effect(
+                &state,
+                &authority,
+                RuntimeTransactionLookup::EffectId(&effect_id),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                chain.broadcast_calls.load(Ordering::SeqCst),
+                0,
+                "{mined_status}: external connector tx must never rebroadcast"
+            );
+            assert_eq!(
+                approval_wallet_activity_outcomes(&state, principal)
+                    .get(&approval_request_id)
+                    .copied(),
+                Some("submitted"),
+                "{mined_status}"
+            );
+            assert_eq!(
+                approval_effect_outcomes(&state, principal)
+                    .get(&approval_request_id)
+                    .copied(),
+                Some(("approved", "Approved — awaiting network confirmation")),
+                "{mined_status}"
+            );
+
+            // 2. Chain mines receipt (success "0x1" or revert "0x0").
+            *chain.receipt_answer.lock().await = json!({
+                "transactionHash": hash,
+                "blockNumber": "0x21",
+                "status": mined_status,
+            });
+            complete_runtime_transaction_effect(
+                &state,
+                &authority,
+                RuntimeTransactionLookup::EffectId(&effect_id),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(chain.broadcast_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                approval_wallet_activity_outcomes(&state, principal)
+                    .get(&approval_request_id)
+                    .copied(),
+                Some(expected_wallet),
+                "{mined_status}"
+            );
+            assert_eq!(
+                approval_effect_outcomes(&state, principal)
+                    .get(&approval_request_id)
+                    .copied(),
+                Some((expected_inbox_status, expected_inbox_outcome)),
+                "{mined_status}"
+            );
+        }
+    }
 }
