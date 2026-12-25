@@ -6,6 +6,24 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ## [Unreleased]
 
+### Changed
+
+- Marketplace loads catalog listings faster by omitting an unsupported supply field during catalog browsing, and applies one purchase rule across catalog cards, shared links, and checkout: unsupported protection formats are blocked before payment, unverified formats are checked before payment, and temporary hosting uncertainty shows a clear warning without blocking buyer choice.
+- Wallet groups multi-asset EVM balances per currency and never shows a partial USD total when any held asset is missing a price.
+- Inbox derives approval labels for spending limits, purchase payments, release publishing, channel creation, and playback access from authoritative request metadata instead of message text.
+- Creator release receipts display recorded terms and net payout details from Runtime state rather than editable form inputs.
+
+### Fixed
+
+- When a purchase transaction reverts on chain, Marketplace invalidates the stale offer quote, disables stale Buy actions, and fetches live offers when you choose Check availability.
+- Playback checks current on-chain ownership before asking Wallet for approval on completed purchases and shows accurate reasons when an item belongs in another viewer app or access is no longer held.
+- Unrecognized Wallet send or activity outcomes are reported as unknown and keep the retry request identity intact instead of appearing confirmed.
+
+### Security
+
+- Playback still requires explicit approval per bounded viewing session (up to 30 minutes). Local decryption cannot prevent a modified client from retaining data it already decrypted.
+- Replacement pool member catch-up remains tracked for 2.2 (#647). The cryptographic library migration (#489) is tracked separately ahead of release signing. The public web viewer for wallet-only playback remains supported.
+
 ### Developer detail
 
 - The behaviour gate rejects incomplete or missing test results, early exits

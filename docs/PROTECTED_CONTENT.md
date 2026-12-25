@@ -1548,6 +1548,30 @@ pool policy.
 installed proof and acceptance. The source interfaces described here do not
 replace that gate.
 
+## Coordinated custody rollout and session renewal
+
+- **Single canonical publication architecture:** New RC5 publications require
+  `LocalProviderV1` across the entire selected custody pool. Incompatible or
+  mixed pools fail closed before publishing with actionable update guidance;
+  Runtime never silently downgrades a new release to `PoolServedV2`.
+- **Existing RC4 entitlements and rollback:** Existing `PoolServedV2` records
+  remain read-only pending a separate pre-2.1-stable retirement decision. No
+  production custody node upgrades run without explicit operator approval and a
+  coordinated rollout window.
+- **Explicit playback approvals and renewal:** RC5 keeps explicit per-session
+  playback approvals (no blanket standing permissions). Viewing sessions are
+  bounded (`<= 30` minutes); mid-playback session renewal preserves playback
+  position and buffered content and explains the required approval in Inbox or
+  Wallet.
+- **Local-decryption trust boundary:** Local decryption protects access at key
+  release and enforces revocation on future opens and renewals, but without
+  hardware-backed attestation it cannot prevent a modified client from
+  retaining data it already decrypted.
+- **Deferred 2.2 scope:** Replacement pool member catch-up remains tracked in
+  `#647`, and desktop installer packaging (`#520`/`#521`) stays on its
+  parallel 2.2 track. The existing public web viewer (`base.ela.city`
+  wallet-only playback) remains supported.
+
 ## Provisional retirement (completed)
 
 The provisional `drm-provider`, `rights-provider`, `key-provider`, and

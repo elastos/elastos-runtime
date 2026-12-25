@@ -4458,4 +4458,103 @@ pub(in crate::api) mod tests {
         .unwrap();
         assert_eq!(close.status(), StatusCode::NO_CONTENT);
     }
+
+    #[tokio::test]
+    async fn rc5_public_web_viewer_siwe_stream_expiry_and_origin_guards() {
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let (app, state) =
+            app_and_state(enabled_config(), MockBackend::new(true), Arc::clone(&now));
+        let (key, wallet) = wallet_key(31);
+        let address = peer(10);
+
+        // Cross-origin requests fail closed before issuing a challenge.
+        let cross_origin = app
+            .clone()
+            .oneshot(json_request(
+                "/siwe/challenge",
+                json!({ "wallet": wallet }),
+                "https://untrusted.example",
+                address,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+
+        // Wallet-only SIWE login + prepare + open + authorized read succeeds.
+        let challenge = challenge_for(&app, &wallet, None, address).await;
+        let verified = verify_for(&app, &key, &challenge, None, address).await;
+        assert_eq!(verified.status(), StatusCode::OK);
+        let session: VerifyResponse = response_json(verified).await;
+        let prepared = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/prepare",
+                &session.token,
+                json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                ORIGIN_VALUE,
+                address,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(prepared.status(), StatusCode::OK);
+        let prepared: CustodyPrepareResponse = response_json(prepared).await;
+        let opened = app
+            .clone()
+            .oneshot(authed_json_request(
+                "/custody/open",
+                &session.token,
+                json!({
+                    "prepare_id": prepared.prepare_id,
+                    "signature": sign(&key, &prepared.signing_message),
+                }),
+                ORIGIN_VALUE,
+                address,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(opened.status(), StatusCode::OK);
+        let opened: CustodyOpenResponse = response_json(opened).await;
+
+        let allowed = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/object/{CUSTODY_MINT}/0"),
+                &opened.token,
+                address,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+
+        // Once the bounded viewing session expires, further reads fail closed.
+        now.store(opened.expires_at.saturating_add(1), Ordering::Release);
+        let expired = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/object/{CUSTODY_MINT}/0"),
+                &opened.token,
+                address,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+
+        // Missing auth fails closed even on a fresh session window.
+        let unauth = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/object/{CUSTODY_MINT}/0"))
+                    .header(ORIGIN, ORIGIN_VALUE)
+                    .extension(ConnectInfo(address))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let _ = state;
+    }
 }
