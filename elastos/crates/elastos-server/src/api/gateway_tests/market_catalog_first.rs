@@ -777,3 +777,237 @@ fn published_pdf_metadata_classifies_into_documents_shelf() {
     assert_eq!(media_ct, "application/pdf");
     assert_eq!(catalog_shelf_kind(media_ct), "documents");
 }
+
+#[tokio::test]
+async fn v1_other_pdf_like_kidpreneur_playbook_classifies_under_documents_and_caches_by_cid() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingContentProvider {
+        files: std::collections::HashMap<(String, String), Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for CountingContentProvider {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider("raw requests only".into()))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["content"]
+        }
+
+        fn name(&self) -> &'static str {
+            "counting-content-provider"
+        }
+
+        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let cid = request.get("cid").and_then(Value::as_str).unwrap_or("");
+            let path = request.get("path").and_then(Value::as_str).unwrap_or("");
+            if let Some(bytes) = self.files.get(&(cid.to_string(), path.to_string())) {
+                use base64::Engine as _;
+                Ok(json!({
+                    "status": "ok",
+                    "data": {
+                        "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                    }
+                }))
+            } else {
+                Ok(json!({
+                    "status": "error",
+                    "error": { "code": "not_found", "message": "not_found" }
+                }))
+            }
+        }
+    }
+
+    let playbook_cid = "bafybeih37cbibcrpulolrmppzsuqabm3is4pcwu5pvo4uoj45jxnvu5ctm";
+    let real_other_cid = "bafybeigvnnulsmbnexrvyspkzpem6qjcgsbu4zjkefisghju6vuo7c7rs4";
+    let missing_cid = "bafybeicpqftfjqjpgd27ztwkmcltt5pdhis2vmke5ys4qqotm33eshq6t4";
+    let items = json!([
+        {
+            "contractAddress": "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+            "hexTokenID": "0x1",
+            "name": "Kidpreneur Playbook",
+            "contentType": "Other",
+            "tokenURI": format!("ipfs://{playbook_cid}/metadata.json"),
+            "createdAt": 1790138255000u64,
+            "metadata": {
+                "media": {
+                    "contentType": "Other",
+                    "protectionType": ["cenc:elastos-pq-hybrid-threshold-v1"]
+                }
+            }
+        },
+        {
+            "contractAddress": "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+            "hexTokenID": "0x2",
+            "name": "Archive Bundle",
+            "contentType": "Other",
+            "tokenURI": format!("ipfs://{real_other_cid}/metadata.json"),
+            "createdAt": 1790138254000u64,
+            "metadata": {
+                "media": {
+                    "contentType": "Other",
+                    "protectionType": ["cenc:elastos-pq-hybrid-threshold-v1"]
+                }
+            }
+        },
+        {
+            "contractAddress": "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+            "hexTokenID": "0x3",
+            "name": "Unavailable Other",
+            "contentType": "Other",
+            "tokenURI": format!("ipfs://{missing_cid}/metadata.json"),
+            "createdAt": 1790138253000u64,
+            "metadata": {
+                "media": {
+                    "contentType": "Other",
+                    "protectionType": ["cenc:elastos-pq-hybrid-threshold-v1"]
+                }
+            }
+        },
+        {
+            "contractAddress": "0x807f9eb55a165c2daa74a5baefc6f47324a2825d",
+            "hexTokenID": "0x4",
+            "name": "Test PDF Quorum",
+            "contentType": "document",
+            "createdAt": 1790138252000u64,
+            "metadata": {
+                "media": {
+                    "contentType": "application/pdf",
+                    "protectionType": ["cenc:elastos-pq-hybrid-threshold-v0"]
+                }
+            }
+        }
+    ]);
+    let body =
+        serde_json::json!({ "data": { "result": { "total": 4, "data": items } } }).to_string();
+    let reply: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_boxed_str(),
+    );
+    let (endpoint, _) = spawn_recording_server(reply).await;
+    let dir = super::market_directory::approved_market_directory();
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        (playbook_cid.to_string(), "metadata.json".to_string()),
+        serde_json::to_vec(&json!({
+            "name": "Kidpreneur Playbook",
+            "contentType": "Other",
+            "media": { "contentType": "Other", "mimeType": "application/pdf" },
+            "asset": { "mimeType": "application/pdf" }
+        }))
+        .unwrap(),
+    );
+    files.insert(
+        (real_other_cid.to_string(), "metadata.json".to_string()),
+        serde_json::to_vec(&json!({
+            "name": "Archive Bundle",
+            "contentType": "Other",
+            "media": { "contentType": "Other", "mimeType": "application/zip" }
+        }))
+        .unwrap(),
+    );
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register_sub_provider(
+            "content",
+            Arc::new(CountingContentProvider {
+                files,
+                reads: reads.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Documents shelf includes Kidpreneur Playbook (resolved via metadata.json) + v0 PDF.
+    let docs = fetch_market_catalog_classified_with_registry_at(
+        dir.path(),
+        &base_source(),
+        &endpoint,
+        test_timeouts(),
+        None,
+        MarketCatalogPage::from_query(&MarketCatalogPageQuery {
+            kind: Some("documents".into()),
+            ..Default::default()
+        }),
+        Some(&registry),
+    )
+    .await
+    .unwrap();
+    let playbook = docs
+        .items
+        .iter()
+        .find(|item| item.display_name == "Kidpreneur Playbook")
+        .expect("Kidpreneur Playbook must appear under Documents");
+    assert_eq!(playbook.content_category, "application/pdf");
+    assert_eq!(playbook.playback_compatibility, "elastos");
+    assert!(docs
+        .items
+        .iter()
+        .any(|item| item.display_name == "Test PDF Quorum"));
+
+    // Other shelf excludes Kidpreneur Playbook and keeps real non-document items
+    // plus unresolvable items (no unauthorized public IPFS fallback).
+    let other = fetch_market_catalog_classified_with_registry_at(
+        dir.path(),
+        &base_source(),
+        &endpoint,
+        test_timeouts(),
+        None,
+        MarketCatalogPage::from_query(&MarketCatalogPageQuery {
+            kind: Some("other".into()),
+            ..Default::default()
+        }),
+        Some(&registry),
+    )
+    .await
+    .unwrap();
+    assert!(!other
+        .items
+        .iter()
+        .any(|item| item.display_name == "Kidpreneur Playbook"));
+    assert!(other
+        .items
+        .iter()
+        .any(|item| item.display_name == "Archive Bundle"));
+    assert!(other
+        .items
+        .iter()
+        .any(|item| item.display_name == "Unavailable Other"));
+
+    // Fresh endpoint bypasses CatalogScanCache; immutable CID cache must prevent
+    // re-reading Kidpreneur Playbook or Archive Bundle metadata, and negative TTL
+    // prevents re-reading Unavailable Other.
+    let reads_before_second = reads.load(Ordering::SeqCst);
+    let (endpoint2, _) = spawn_recording_server(reply).await;
+    let all = fetch_market_catalog_classified_with_registry_at(
+        dir.path(),
+        &base_source(),
+        &endpoint2,
+        test_timeouts(),
+        None,
+        MarketCatalogPage::from_query(&MarketCatalogPageQuery::default()),
+        Some(&registry),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), reads_before_second);
+    let playbook_all = all
+        .items
+        .iter()
+        .find(|item| item.display_name == "Kidpreneur Playbook")
+        .unwrap();
+    assert_eq!(playbook_all.content_category, "application/pdf");
+}

@@ -279,13 +279,14 @@ async fn marketplace_catalog_items_inner(
         "Marketplace requested approved external HTTP catalog fetch",
     );
     let has_wallet_account = signer.is_some();
-    let fetched = fetch_market_catalog_classified_at(
+    let fetched = fetch_market_catalog_classified_with_registry_at(
         &state.data_dir,
         &source,
         &MARKET_DIRECTORY.endpoint(),
         OnchainDirectoryTimeouts::DEFAULT,
         signer.as_ref(),
         page,
+        state.provider_registry.as_ref(),
     )
     .await;
     let index_ms = started.elapsed().as_millis() - source_ms - account_ms;
@@ -488,9 +489,10 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
 #[path = "gateway_marketplace_directory/scan.rs"]
 mod scan;
 #[cfg(test)]
-pub(in crate::api::gateway) use scan::catalog_shelf_kind;
+pub(in crate::api::gateway) use scan::{catalog_shelf_kind, fetch_market_catalog_classified_at};
 pub(in crate::api::gateway) use scan::{
-    classify_playback_compatibility, fetch_market_catalog_classified_at, parse_protection_types,
+    classify_playback_compatibility, fetch_market_catalog_classified_with_registry_at,
+    parse_protection_types,
 };
 
 /// One page of the catalog as the index answered it.
