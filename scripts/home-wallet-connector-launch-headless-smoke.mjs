@@ -359,6 +359,11 @@ async function handleApi(req, res, url) {
     else json(res,200,value);
     return true;
   }
+  if (url.pathname === "/api/apps/wallet/wallet/token-balance" && req.method === "POST") {
+    await readBody(req);
+    json(res, 200, { status: "ok", data: { balance_hex: "0x0" } });
+    return true;
+  }
   if (url.pathname === "/api/wallet/prices" && req.method === "GET") {
     if (!requireToken(req, walletToken, res)) {
       return true;

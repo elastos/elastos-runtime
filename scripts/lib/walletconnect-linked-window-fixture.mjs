@@ -45,6 +45,7 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
   }
   if(path==='/api/wallet/prices')return json({prices:{},unavailable:true});
   if(path==='/api/provider/chain/balance')return json({status:'unavailable'});
+  if(path==='/api/apps/wallet/wallet/token-balance')return json({status:'ok',data:{balance_hex:'0x0'}});
   if(path.endsWith('/verify')){
    // The provider replaces the same network/address row, regardless of method.
    const prior=[...fixture.state.accounts],response=await route.fetch();

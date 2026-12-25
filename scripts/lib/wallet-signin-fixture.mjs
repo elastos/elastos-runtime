@@ -182,6 +182,7 @@ export async function signinFixture({port = 0, walletPreload = false} = {}) {
           state.revokedAccounts=[...(state.revokedAccounts||[]),...state.connected.filter(a=>ids.includes(a.account_id))];state.connected=state.connected.filter(a=>!ids.includes(a.account_id));return json({});
         }
         if(path==='/api/provider/chain/balance')return json({status:'ok',data:{balance_hex:'0x'+BigInt(state.balanceValues?.[body.address]?.[body.network] || 0).toString(16)}});
+        if(path==='/api/apps/wallet/wallet/token-balance')return json({status:'ok',data:{balance_hex:'0x0'}});
         if(path==='/api/wallet/prices')return json({prices:{},stale:false});
         if(path==='/api/apps/wallet/wallet/inventory') {
           if(state.inventoryFailed)return json({},503);
