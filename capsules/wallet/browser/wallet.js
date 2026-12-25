@@ -127,7 +127,12 @@ const {
   accountsBackNode,
   showStatus,
 });
-const { renderActivity } = createWalletActivity({ activityNode, textNode });
+let reconcileSendByIntentId = null;
+const { renderActivity } = createWalletActivity({
+  activityNode,
+  textNode,
+  onReconcileSend: (intentId, button) => reconcileSendByIntentId?.(intentId, button),
+});
 const { loadBalanceRows, loadPrices } = createWalletStateLoader({ fetchJson, shellHeaders });
 const {
   applyCurrencySelection,
@@ -212,7 +217,7 @@ const { onCreateManagedWallet, openCreateAccountFlow, openImportRecoveryKeyFlow 
   shellHeaders,
   showStatus,
 });
-const { canSendFromAccount, openSendFlow } = createWalletSendFlow({
+const { canSendFromAccount, openSendFlow, reconcileSendByIntentId: reconcileSend } = createWalletSendFlow({
   METHOD_LABELS,
   accountDisplayBalance,
   buildViewAccounts,
@@ -243,6 +248,7 @@ const { canSendFromAccount, openSendFlow } = createWalletSendFlow({
   textNode,
   validateAddress,
 });
+reconcileSendByIntentId = reconcileSend;
 const { onAccountClick, onDocumentClick } = createWalletAccountActions({
   buildViewAccounts,
   clearAccountSelection,
@@ -713,9 +719,12 @@ function accountGroupKey(account, method) {
 function viewAccountForGroup(group) {
   const primary = primaryAccountRecord(group.records);
   const namespaces = namespacesForAccountGroup(group.records);
-  const assets = namespaces
-    .map((namespace) => assetForNamespace(group.records, namespace))
-    .filter(Boolean);
+  const assets = [
+    ...namespaces
+      .map((namespace) => assetForNamespace(group.records, namespace))
+      .filter(Boolean),
+    ...tokenAssetsForGroup(group.records, namespaces),
+  ];
   const fundedAssets = assets.filter((asset) => asset.available && asset.rawValue > 0n);
   const unpricedFundedAssets = fundedAssets.filter((asset) => !asset.priceAvailable);
   const usd = assets.reduce((sum, asset) => sum + asset.usd, 0);
@@ -766,6 +775,40 @@ function accountNetworkLabel(records) {
     return "EVM";
   }
   return chainLabel(records[0]?.chain_namespace);
+}
+
+function tokenAssetsForGroup(records, namespaces) {
+  const allowedNamespaces = new Set(namespaces);
+  const addresses = new Set(
+    records.map((item) => readText(item.address).toLowerCase()).filter(Boolean),
+  );
+  const seen = new Set();
+  const out = [];
+  for (const row of currentBalanceRows) {
+    if (!row?.token_address || !row.available) continue;
+    const ns = readText(row.account?.chain_namespace);
+    const addr = readText(row.account?.address).toLowerCase();
+    if (!allowedNamespaces.has(ns) || !addresses.has(addr)) continue;
+    const key = row.balance_key || `${ns}:${addr}:${row.token_address.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const matching = records.find((item) => item.chain_namespace === ns) || records[0];
+    const amount = row.amount;
+    const usd = amount * (currentPrices[row.symbol]?.usd || 0);
+    out.push({
+      symbol: row.symbol,
+      token_address: row.token_address,
+      amount,
+      usd,
+      rawValue: row.rawValue || 0n,
+      available: true,
+      priceAvailable: Boolean(currentPrices[row.symbol]),
+      chain_namespace: ns,
+      account_id: matching.account_id,
+      network: chainLabel(ns),
+    });
+  }
+  return out;
 }
 
 function assetForNamespace(records, namespace) {

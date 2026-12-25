@@ -595,6 +595,21 @@ fn mock_chain_uncertain_broadcasts() -> &'static std::sync::Mutex<HashSet<String
     TRANSACTIONS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
 }
 
+fn mock_chain_reverted_receipt_hashes() -> &'static std::sync::Mutex<HashSet<String>> {
+    static HASHES: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    HASHES.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn mark_mock_chain_receipt_reverted(transaction_hash: &str, reverted: bool) {
+    let mut hashes = mock_chain_reverted_receipt_hashes().lock().unwrap();
+    if reverted {
+        hashes.insert(transaction_hash.to_ascii_lowercase());
+    } else {
+        hashes.remove(&transaction_hash.to_ascii_lowercase());
+    }
+}
+
 fn mock_chain_hidden_transaction_hashes() -> &'static std::sync::Mutex<HashSet<String>> {
     static HASHES: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
         std::sync::OnceLock::new();
@@ -1395,6 +1410,10 @@ impl Provider for MockChainProvider {
                         }
                     }));
                 }
+                let reverted = mock_chain_reverted_receipt_hashes()
+                    .lock()
+                    .unwrap()
+                    .contains(&hash.to_ascii_lowercase());
                 Ok(json!({
                     "status": "ok",
                     "data": {
@@ -1405,7 +1424,7 @@ impl Provider for MockChainProvider {
                         "hash": hash,
                         "receipt": {
                             "transactionHash": hash,
-                            "status": "0x1",
+                            "status": if reverted { "0x0" } else { "0x1" },
                             "blockNumber": "0x2a",
                             "logs": []
                         }

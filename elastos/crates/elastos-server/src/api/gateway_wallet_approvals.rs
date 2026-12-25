@@ -470,6 +470,10 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
                 state,
                 authority.verified_context().principal_id(),
             );
+            let native_send_intents = gateway_transaction_effects::approval_native_send_intents(
+                state,
+                authority.verified_context().principal_id(),
+            );
             let approval_requests = data
                 .get("approval_requests")
                 .and_then(|value| value.as_array())
@@ -482,6 +486,11 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
                         .map(|value| (*value).to_string());
                     summary.product_operation =
                         product_operations.get(&summary.request_id).cloned();
+                    if let Some(meta) = native_send_intents.get(&summary.request_id) {
+                        summary.client_intent_id = Some(meta.client_intent_id.clone());
+                        summary.send_to = meta.to.clone();
+                        summary.send_value_hex = meta.value_hex.clone();
+                    }
                     let actor = authority.verified_context().actor();
                     let private_audience = matches!(actor, WALLET_CAPSULE_ID | INBOX_CAPSULE_ID)
                         || (!is_managed_wallet_proof_type(&summary.proof_type)
@@ -643,6 +652,9 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
         )),
         requesting_origin: None,
         request_id: value.get("request_id")?.as_str()?.to_string(),
+        client_intent_id: None,
+        send_to: None,
+        send_value_hex: None,
         status: value.get("status")?.as_str()?.to_string(),
         intent: value.get("intent")?.as_str()?.to_string(),
         capsule_id: value

@@ -31,6 +31,9 @@ fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets(
                 completed_at: None,
                 approved_at: None,
                 transaction_hash: None,
+                client_intent_id: None,
+                send_to: None,
+                send_value_hex: None,
             }
         };
     let mut notifications = HomeNotificationsSummary::default();

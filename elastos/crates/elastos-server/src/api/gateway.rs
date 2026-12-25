@@ -1246,10 +1246,7 @@ fn gateway_router_with_public_viewer(
             "/api/apps/wallet/wallet/managed-approvals/:request_id/approve",
             post(wallet_app_managed_approval_approve),
         )
-        .route(
-            "/api/apps/wallet/wallet/send",
-            post(wallet_app_send_transaction),
-        )
+        .merge(wallet_send_and_token_routes())
         .route(
             "/api/apps/browser/summary",
             get(gateway_browser::browser_app_summary),

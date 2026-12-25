@@ -151,6 +151,65 @@ pub(in crate::api::gateway) fn approval_wallet_activity_outcomes(
         .unwrap_or_default()
 }
 
+pub(in crate::api::gateway) struct NativeSendIntentMeta {
+    pub(in crate::api::gateway) client_intent_id: String,
+    pub(in crate::api::gateway) to: Option<String>,
+    pub(in crate::api::gateway) value_hex: Option<String>,
+}
+
+pub(in crate::api::gateway) fn approval_native_send_intents(
+    state: &GatewayState,
+    principal_id: &str,
+) -> std::collections::HashMap<String, NativeSendIntentMeta> {
+    load_transaction_effect_store(state, principal_id)
+        .ok()
+        .map(|store| {
+            store
+                .effects
+                .into_iter()
+                .filter_map(|effect| {
+                    if effect.source != NATIVE_TRANSACTION_SOURCE
+                        || !matches!(
+                            effect.state,
+                            TransactionEffectState::Signed
+                                | TransactionEffectState::BroadcastInFlight
+                                | TransactionEffectState::Indeterminate
+                                | TransactionEffectState::CompletionPending
+                        )
+                    {
+                        return None;
+                    }
+                    let client_intent_id = effect
+                        .request_binding
+                        .pointer("/metadata/client_intent_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())?
+                        .to_string();
+                    let to = effect
+                        .intent
+                        .get("to")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let value_hex = effect
+                        .intent
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    Some((
+                        effect.approval_request_id,
+                        NativeSendIntentMeta {
+                            client_intent_id,
+                            to,
+                            value_hex,
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(in crate::api::gateway) fn approval_product_operations(
     state: &GatewayState,
     principal_id: &str,
@@ -1235,7 +1294,9 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
         reconcile_transaction_effect(state, &mut store, effect_index, true).await?;
     }
 
-    if !store.effects[effect_index].has_confirmed_chain_outcome() {
+    if !store.effects[effect_index].has_confirmed_chain_outcome()
+        && store.effects[effect_index].state != TransactionEffectState::BroadcastInFlight
+    {
         let approval = if let Some(managed) = managed_approval.as_ref() {
             match approve_managed_wallet_request(
                 state,
@@ -1421,7 +1482,19 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                     format!("Chain broadcast result failed exact validation: {err}"),
                 ));
             }
-            if retry && !reconcile::managed_receipt_looks_mined(&receipt, &expected_hash) {
+            let is_native = store.effects[effect_index].source == NATIVE_TRANSACTION_SOURCE;
+            if (retry || is_native)
+                && !reconcile::managed_receipt_looks_mined(&receipt, &expected_hash)
+            {
+                if is_native && !retry {
+                    let effect = &mut store.effects[effect_index];
+                    effect.receipt = Some(receipt);
+                    effect.signed_transaction = None;
+                    effect.state = TransactionEffectState::BroadcastInFlight;
+                    effect.completion_error = None;
+                    effect.updated_at = now_ts();
+                    save_transaction_effect_store(state, &store)?;
+                }
                 reconcile_transaction_effect(state, &mut store, effect_index, false).await?;
             } else {
                 let effect = &mut store.effects[effect_index];
@@ -1440,16 +1513,18 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
     }
     refresh_external_chain_observation(state, &mut store.effects[effect_index]).await?;
 
-    if !store.effects[effect_index].projection_completed
-        || !store.effects[effect_index].completion_audit_completed
-    {
-        // Prove the v2 principal-root store is writable before mutating Wallet
-        // projection or auth audit state (e.g., readable legacy v1 store on a
-        // protected root must fail closed with no side effects).
-        save_transaction_effect_store(state, &store)?;
-    }
+    if store.effects[effect_index].has_confirmed_chain_outcome() {
+        if !store.effects[effect_index].projection_completed
+            || !store.effects[effect_index].completion_audit_completed
+        {
+            // Prove the v2 principal-root store is writable before mutating Wallet
+            // projection or auth audit state (e.g., readable legacy v1 store on a
+            // protected root must fail closed with no side effects).
+            save_transaction_effect_store(state, &store)?;
+        }
 
-    finish_transaction_completion(state, authority, &mut store, effect_index).await;
+        finish_transaction_completion(state, authority, &mut store, effect_index).await;
+    }
     let effect = &store.effects[effect_index];
     let product_outcome = product_chain_outcome(effect).ok();
     let completion = RuntimeTransactionCompletion {
@@ -1468,7 +1543,8 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
             .unwrap_or_else(|| json!({})),
         receipt: product_outcome
             .as_ref()
-            .map(|outcome| outcome.chain_observation.clone()),
+            .map(|outcome| outcome.chain_observation.clone())
+            .or_else(|| effect.receipt.clone()),
         validated_chain_outcome: product_outcome,
         signed_result: effect.signed_result.clone(),
         completion_pending: effect.state != TransactionEffectState::Complete,

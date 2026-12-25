@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { activityIcon, activityOutcome, activityTitle } from "./wallet-activity.js";
-import { resolveSendOutcome, sendOutcomeStatus } from "./wallet-send-flow.js";
+import { activityIcon, activityOutcome, activityTitle, isReconcilableNativeSend } from "./wallet-activity.js";
+import { publicWalletText } from "./wallet-render.js";
+import { createSendIntentId, resolveSendOutcome, sendOutcomeStatus } from "./wallet-send-flow.js";
+import { shortAddress } from "./wallet-format.js";
 
 test("unexpected wallet outcomes fail closed to unknown instead of confirmed", () => {
   const base = {
@@ -57,6 +59,50 @@ test("wallet activity distinguishes confirmed, submitted, approved, reverted, an
   assert.equal(activityOutcome({ ...base, effect_outcome: "unknown" }), "unknown");
   assert.equal(activityIcon({ ...base, effect_outcome: "unknown" }), "?");
   assert.match(activityTitle({ ...base, effect_outcome: "unknown" }), /Outcome unknown/);
+});
+
+test("publicWalletText preserves all five sendOutcomeStatus messages with and without hashes", () => {
+  const hash = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+  for (const outcome of ["confirmed", "reverted", "submitted", "approved", "unknown"]) {
+    for (const txHash of ["", hash]) {
+      const [message] = sendOutcomeStatus(outcome, txHash, shortAddress);
+      assert.equal(
+        publicWalletText(message),
+        message,
+        `publicWalletText must preserve ${outcome} message (hash=${Boolean(txHash)})`,
+      );
+      assert.notEqual(publicWalletText(message), "Wallet action could not be completed.");
+    }
+  }
+  assert.equal(
+    publicWalletText("request failed: 409 This send request does not match an earlier send with the same intent."),
+    "This send request does not match an earlier send with the same intent.",
+  );
+  assert.equal(
+    publicWalletText("request failed: 400 Invalid send intent identifier."),
+    "Invalid send intent identifier.",
+  );
+  assert.equal(
+    publicWalletText("No earlier payment was recorded. You can send again."),
+    "No earlier payment was recorded. You can send again.",
+  );
+});
+
+test("isReconcilableNativeSend and createSendIntentId enforce distinct restart-safe intents", () => {
+  const idA = createSendIntentId();
+  const idB = createSendIntentId();
+  assert.match(idA, /^[A-Za-z0-9_-]{16,64}$/);
+  assert.match(idB, /^[A-Za-z0-9_-]{16,64}$/);
+  assert.notEqual(idA, idB);
+
+  const base = { capsule_id: "wallet", client_intent_id: idA };
+  assert.equal(isReconcilableNativeSend({ ...base, effect_outcome: "submitted" }), true);
+  assert.equal(isReconcilableNativeSend({ ...base, effect_outcome: "approved" }), true);
+  assert.equal(isReconcilableNativeSend({ ...base, effect_outcome: "unknown" }), true);
+  assert.equal(isReconcilableNativeSend({ ...base, effect_outcome: "confirmed" }), false);
+  assert.equal(isReconcilableNativeSend({ ...base, effect_outcome: "reverted" }), false);
+  assert.equal(isReconcilableNativeSend({ capsule_id: "wallet", effect_outcome: "submitted" }), false);
+  assert.equal(isReconcilableNativeSend({ ...base, capsule_id: "marketplace", effect_outcome: "submitted" }), false);
 });
 
 test("accountDisplayBalance never shows partial USD or mixes symbols across EVM chains", async () => {

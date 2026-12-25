@@ -93,6 +93,96 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api::gateway) struct WalletSendReconcileRequest {
+    client_intent_id: String,
+}
+
+pub(in crate::api::gateway) fn wallet_send_and_token_routes() -> Router<GatewayState> {
+    Router::new()
+        .route(
+            "/api/apps/wallet/wallet/send",
+            post(wallet_app_send_transaction),
+        )
+        .route(
+            "/api/apps/wallet/wallet/send/reconcile",
+            post(wallet_app_reconcile_send),
+        )
+        .route(
+            "/api/apps/wallet/wallet/token-balance",
+            post(wallet_app_token_balance),
+        )
+}
+
+pub(in crate::api::gateway) async fn wallet_app_reconcile_send(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<WalletSendReconcileRequest>,
+) -> Response {
+    let launch =
+        match require_home_launch_token_binding(&state.data_dir, &headers, &[WALLET_CAPSULE_ID]) {
+            Ok(launch) => launch,
+            Err(err) => return system_error_response(err),
+        };
+    let authority = match runtime_wallet_authority(&launch) {
+        Ok(authority) => authority,
+        Err(err) => return system_error_response(err),
+    };
+    let Some(client_intent_id) = (match validate_client_intent_id(Some(&input.client_intent_id)) {
+        Ok(id) => id,
+        Err((status, message)) => return (status, message).into_response(),
+    }) else {
+        return (StatusCode::BAD_REQUEST, "Invalid send intent identifier.").into_response();
+    };
+    let effect_id = match native_send_intent_effect_id(
+        authority.verified_context().principal_id(),
+        client_intent_id,
+    ) {
+        Ok(effect_id) => effect_id,
+        Err(err) => return system_error_response(err),
+    };
+    match complete_runtime_transaction_effect(
+        &state,
+        &authority,
+        RuntimeTransactionLookup::NativeSendIntentEffectId(&effect_id),
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(completion) => Json(wallet_send_completion_payload(&completion)).into_response(),
+        Err((status, message)) => {
+            let reason_code = classify_wallet_send_error_code(status, &message);
+            tracing::warn!(
+                status = %status,
+                reason_code = reason_code,
+                "wallet send reconcile rejected"
+            );
+            (status, public_wallet_send_error_message(status, &message)).into_response()
+        }
+    }
+}
+
+fn wallet_send_completion_payload(completion: &RuntimeTransactionCompletion) -> serde_json::Value {
+    let send_outcome = wallet_send_outcome(completion);
+    let public_completion_error = completion
+        .completion_error
+        .as_deref()
+        .map(|err| public_wallet_send_error_message(StatusCode::BAD_REQUEST, err));
+    serde_json::json!({
+        "schema": "elastos.wallet.send-transaction-result/v1",
+        "request_id": completion.approval_request_id,
+        "transaction_hash": completion.transaction_hash,
+        "approval_request": completion.approval_request,
+        "signed_result": completion.signed_result,
+        "receipt": completion.receipt,
+        "send_outcome": send_outcome,
+        "completion_status": if completion.completion_pending { "pending" } else { "complete" },
+        "completion_error": public_completion_error,
+    })
+}
+
 fn validate_client_intent_id(
     raw: Option<&str>,
 ) -> Result<Option<&str>, (StatusCode, &'static str)> {
@@ -300,7 +390,15 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
                     "Wallet sends {} native units on {}",
                     input.amount, network
                 ),
-                metadata: serde_json::json!({}),
+                metadata: match input
+                    .client_intent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(intent_id) => serde_json::json!({ "client_intent_id": intent_id }),
+                    None => serde_json::json!({}),
+                },
             },
         )
         .await?
@@ -323,22 +421,7 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
         }),
     )
     .await?;
-    let send_outcome = wallet_send_outcome(&completion);
-    let public_completion_error = completion
-        .completion_error
-        .as_deref()
-        .map(|err| public_wallet_send_error_message(StatusCode::BAD_REQUEST, err));
-    Ok(serde_json::json!({
-        "schema": "elastos.wallet.send-transaction-result/v1",
-        "request_id": completion.approval_request_id,
-        "transaction_hash": completion.transaction_hash,
-        "approval_request": completion.approval_request,
-        "signed_result": completion.signed_result,
-        "receipt": completion.receipt,
-        "send_outcome": send_outcome,
-        "completion_status": if completion.completion_pending { "pending" } else { "complete" },
-        "completion_error": public_completion_error,
-    }))
+    Ok(wallet_send_completion_payload(&completion))
 }
 
 pub(in crate::api::gateway) fn wallet_chain_namespace_network(

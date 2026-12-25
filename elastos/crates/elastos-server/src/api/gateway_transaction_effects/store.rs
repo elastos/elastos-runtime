@@ -704,7 +704,13 @@ impl RuntimeTransactionEffect {
     }
 
     pub(super) fn has_confirmed_chain_outcome(&self) -> bool {
-        self.receipt.is_some() || self.has_fee_replacement()
+        self.has_fee_replacement()
+            || (self.receipt.is_some()
+                && !matches!(
+                    self.state,
+                    TransactionEffectState::BroadcastInFlight
+                        | TransactionEffectState::Indeterminate
+                ))
     }
 
     /// Exact persisted signed transaction available for idempotent resend on

@@ -635,6 +635,8 @@ mod approved_request_resume_tests {
                 "transaction_hash": self.expected_hash,
                 "receipt": {
                     "transactionHash": self.expected_hash,
+                    "blockNumber": "0x2a",
+                    "status": "0x1",
                 }
             }))
         }

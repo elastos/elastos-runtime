@@ -1,6 +1,13 @@
 import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20260523a";
 
-export function createWalletActivity({ activityNode, textNode }) {
+export function isReconcilableNativeSend(request) {
+  if (readText(request?.capsule_id) !== "wallet") return false;
+  if (!readText(request?.client_intent_id)) return false;
+  const outcome = activityOutcome(request);
+  return outcome === "submitted" || outcome === "approved" || outcome === "unknown";
+}
+
+export function createWalletActivity({ activityNode, textNode, onReconcileSend = null }) {
   function renderActivity(requests) {
     activityNode.replaceChildren();
     if (requests.length === 0) {
@@ -18,6 +25,17 @@ export function createWalletActivity({ activityNode, textNode }) {
         textNode("small", activitySubtitle(request)),
       );
       row.append(body);
+      if (typeof onReconcileSend === "function" && isReconcilableNativeSend(request)) {
+        const checkButton = document.createElement("button");
+        checkButton.className = "wallet-button wallet-button-secondary";
+        checkButton.type = "button";
+        checkButton.textContent = "Check status";
+        checkButton.dataset.walletReconcileIntent = readText(request.client_intent_id);
+        checkButton.addEventListener("click", () => {
+          Promise.resolve(onReconcileSend(readText(request.client_intent_id), checkButton)).catch(() => {});
+        });
+        row.append(checkButton);
+      }
       activityNode.append(row);
     }
   }

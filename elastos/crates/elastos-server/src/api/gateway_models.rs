@@ -708,6 +708,12 @@ struct SystemWalletApprovalSummary {
     approved_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transaction_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_intent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_value_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

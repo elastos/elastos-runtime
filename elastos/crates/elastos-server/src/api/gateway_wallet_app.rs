@@ -1,5 +1,62 @@
 use super::*;
 
+const BASE_USDC_TOKEN_ADDRESS: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api::gateway) struct WalletTokenBalanceRequest {
+    network: String,
+    address: String,
+    token_address: String,
+}
+
+pub(in crate::api::gateway) async fn wallet_app_token_balance(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<WalletTokenBalanceRequest>,
+) -> Response {
+    if let Err(err) =
+        require_home_launch_token_binding(&state.data_dir, &headers, &[WALLET_CAPSULE_ID])
+    {
+        return system_error_response(err);
+    }
+    if input.network.trim() != "base-mainnet"
+        || !input
+            .token_address
+            .trim()
+            .eq_ignore_ascii_case(BASE_USDC_TOKEN_ADDRESS)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Unsupported token balance request.".to_string(),
+        )
+            .into_response();
+    }
+    if let Err((status, message)) = validate_wallet_evm_address(input.address.trim(), "address") {
+        return (status, message).into_response();
+    }
+    match read_market_pay_token_balance(
+        &state,
+        "base-mainnet",
+        BASE_USDC_TOKEN_ADDRESS,
+        input.address.trim(),
+    )
+    .await
+    {
+        Ok(balance_hex) => Json(serde_json::json!({
+            "status": "ok",
+            "data": {
+                "network": "base-mainnet",
+                "token_address": BASE_USDC_TOKEN_ADDRESS,
+                "address": input.address.trim(),
+                "balance_hex": balance_hex,
+            }
+        }))
+        .into_response(),
+        Err((status, message)) => (status, message).into_response(),
+    }
+}
+
 pub(in crate::api::gateway) async fn wallet_app_managed_create(
     State(state): State<GatewayState>,
     headers: HeaderMap,

@@ -16,6 +16,16 @@ export const BALANCE_NETWORKS = Object.freeze({
   "bip122:000000000019d6689c085ae165831e93": { network: "btc-mainnet", symbol: "BTC", decimals: 8 },
 });
 
+export const ERC20_BALANCE_TOKENS = Object.freeze([
+  Object.freeze({
+    chainNamespace: "eip155:8453",
+    network: "base-mainnet",
+    tokenAddress: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    symbol: "USDC",
+    decimals: 6,
+  }),
+]);
+
 export const CHAIN_LABELS = Object.freeze({
   "eip155:1": "Ethereum",
   "eip155:20": "Elastos Smart Chain",
