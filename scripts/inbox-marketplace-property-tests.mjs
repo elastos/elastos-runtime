@@ -824,7 +824,10 @@ async function testMarketplacePlaybackCapabilityProperty() {
       cardAction: "buy",
     });
     const offerListing = ci.offerListingFromCatalogRow(catalogRow);
-    if (compatibility === "incompatible_lit" || compatibility === "incompatible") {
+    if (compatibility === "unknown") {
+      assert.equal(ci.catalogNeedsListingRead(catalogRow), true, "unknown must require listing read before Buy");
+      assert.equal(offerListing, null, "unknown must not open offer sheet straight from catalog row");
+    } else if (compatibility === "incompatible_lit" || compatibility === "incompatible") {
       assert.equal("custodyRoute" in offerListing, false, `${compatibility} must omit custodyRoute`);
       assert.equal(ml.buyOpenWarning(offerListing), "", `${compatibility} must omit availability warning`);
     } else {
