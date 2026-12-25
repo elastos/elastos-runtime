@@ -2062,9 +2062,22 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     if (!listings.length) {
       renderExploreChips(new Map(), 0);
-      // The notes ride with the empty shelf too. A person whose only item was
-      // refused, or whose market still needs approval, is looking at an empty
-      // surface that needs an explanation more than a full one does.
+      // An unapproved market directory shows its approval action alone,
+      // without an empty-shelf message beneath it.
+      if (state.mediaTab === "explore" && state.catalogNeedsApproval) {
+        els.storeSections.innerHTML = notice + marketNotice();
+        bindAppActions(els.storeSections);
+        return;
+      }
+      if (state.mediaTab === "explore" && !state.catalogReady) {
+        els.storeSections.innerHTML = notice + marketNotice() + emptyState(
+          "Couldn’t reach the catalog",
+          "Check your connection and try again, or paste a listing link to open a shared item directly.",
+          icons.media,
+        ) + `<div class="store-empty-actions"><button type="button" class="store-pill" data-action="retry-market">Try again</button></div>`;
+        bindAppActions(els.storeSections);
+        return;
+      }
       els.storeSections.innerHTML = notice + marketNotice() + emptyState(
         state.search
           ? "No results"
@@ -4466,13 +4479,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       // An item this person owns or listed opens its sheet, which says so.
       if (!offerSheetOwnershipCopy(result.listing.accessState) && !result.listing.offers.length) {
-        if (forceLive) {
-          result.listing.checkAvailability = true;
-          showToast("No copies are currently listed.", false);
-          openOfferSheet(result.listing);
-          return;
-        }
-        showToast(NOT_FOR_SALE_COPY, false);
+        result.listing.checkAvailability = true;
+        showToast(forceLive ? "No copies are currently listed." : NOT_FOR_SALE_COPY, false);
+        openOfferSheet(result.listing);
         return;
       }
       openOfferSheet(result.listing);
@@ -4844,14 +4853,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     els.detailContent.querySelector("[data-action='close-detail']")?.focus();
   }
 
-  function openInboxFromMarketplace() {
+  function openInboxFromMarketplace(requestId = "") {
     if (window.top === window || !homeParentOrigin) {
       showToast("Open Marketplace from Home to open Inbox.", true);
       return;
     }
+    const cleanId = typeof requestId === "string" ? requestId.trim() : "";
+    const query = /^[a-zA-Z0-9._-]{1,128}$/.test(cleanId)
+      ? { notification_id: `wallet-approval-request:${cleanId}` }
+      : undefined;
     window.top.postMessage({
       type: "home:open-target",
       target: "inbox",
+      ...(query ? { query } : {}),
       homeToken,
     }, homeParentOrigin);
   }
@@ -5324,7 +5338,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           openApp(CREATOR_CAPSULE_ID);
         }
         if (action === "open-inbox") {
-          openInboxFromMarketplace();
+          openInboxFromMarketplace(target.dataset.requestId || "");
         }
         if (action === "explore-filter") {
           state.exploreFilter = String(target.dataset.filter || "all");

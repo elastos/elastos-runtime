@@ -165,7 +165,8 @@ test("Buy says Not for sale when the listing read finds no offer either", async 
   const listing = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a" }, offers: [], accessState: "available" };
   const page = buyPage({ catalog: [row({ offers: [] })], listing });
   await page.api.buyCatalogItem(LEDGER, "0x2a");
-  assert.equal(page.calls.sheets.length, 0);
+  assert.equal(page.calls.sheets.length, 1);
+  assert.equal(page.calls.sheets[0].checkAvailability, true);
   assert.equal(page.calls.toasts[0].text, "This item is not for sale right now.");
 });
 
@@ -206,6 +207,75 @@ test("Open uses this Home's own copy first, else downloads with the row's claim 
     chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: "0x2a",
   });
   assert.deepEqual(remote.calls.downloads[0].options, { open: true, actionId: "action-1" });
+});
+
+test("renderExploreSections distinguishes approval-required, unreachable, and truly empty catalog", () => {
+  function runEmptyExplore(state) {
+    const els = { storeSections: { innerHTML: "" } };
+    const api = new Function(
+      "state",
+      "els",
+      "filteredMediaListings",
+      "shelfNotice",
+      "marketPendingMarkup",
+      "renderExploreChips",
+      "bindAppActions",
+      "catalogShelf",
+      "catalogItemsUrl",
+      "marketNotice",
+      "emptyState",
+      "icons",
+      `${pageFunction("renderExploreSections")}\nreturn renderExploreSections;`,
+    )(
+      state,
+      els,
+      () => [],
+      () => "",
+      () => state.catalogFailed
+        ? "<div><h3>Couldn’t reach the catalog</h3><button data-action=\"retry-market\">Try again</button></div>"
+        : "",
+      () => {},
+      () => {},
+      () => false,
+      () => "",
+      () => state.catalogNeedsApproval ? "<section>Allow Elacity Marketplace catalog access</section>" : "",
+      (title, copy) => `<div><h3>${title}</h3><p>${copy}</p></div>`,
+      { media: "" },
+    );
+    api();
+    return els.storeSections.innerHTML;
+  }
+
+  const needsApprovalHtml = runEmptyExplore({
+    mediaTab: "explore",
+    catalogReady: true,
+    catalogNeedsApproval: true,
+    mediaListings: [],
+    search: "",
+  });
+  assert.match(needsApprovalHtml, /Allow Elacity Marketplace catalog access/);
+  assert.doesNotMatch(needsApprovalHtml, /No items in the catalog yet/);
+
+  const unreachableHtml = runEmptyExplore({
+    mediaTab: "explore",
+    catalogReady: false,
+    catalogFailed: true,
+    catalogNeedsApproval: false,
+    mediaListings: [],
+    search: "",
+  });
+  assert.match(unreachableHtml, /Couldn’t reach the catalog/);
+  assert.match(unreachableHtml, /data-action="retry-market"/);
+  assert.doesNotMatch(unreachableHtml, /No items in the catalog yet/);
+
+  const emptyHtml = runEmptyExplore({
+    mediaTab: "explore",
+    catalogReady: true,
+    catalogNeedsApproval: false,
+    mediaListings: [],
+    search: "",
+  });
+  assert.match(emptyHtml, /No items in the catalog yet/);
 });
 
 test("Open reads the listing for its claim only when the catalog named none", async () => {

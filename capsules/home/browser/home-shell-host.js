@@ -114,8 +114,8 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
   "chat-room": new Set(["library", "people", "inbox"]),
   // META-PUBLIC A4: consent and Stop sharing live in Inbox.
   creator: new Set(["library", "inbox", "marketplace", "system", "elacity-player", "elacity-reader"]),
-  "elacity-player": new Set(["library"]),
-  "elacity-reader": new Set(["library"]),
+  "elacity-player": new Set(["library", "inbox"]),
+  "elacity-reader": new Set(["library", "inbox"]),
   "gba-emulator": new Set(["library"]),
   "home-cli": "visible-target",
   "home-gui": "visible-target",
@@ -2442,6 +2442,24 @@ window.addEventListener("message", (event) => {
       || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
       || !hasExactMessageKeys(data.query, ["notification_id"])
       || data.query.notification_id !== "walletconnect-internet:permission") return;
+  }
+  if (["elacity-player", "elacity-reader"].includes(context.targetId) && target === "inbox") {
+    const plainOpen = hasExactMessageKeys(openValidateData, ["type", "target", "homeToken"]);
+    const notifOpen = hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
+      && data.query && typeof data.query === "object" && !Array.isArray(data.query)
+      && (Object.keys(data.query).length === 0
+        || (hasExactMessageKeys(data.query, ["notification_id"])
+          && typeof data.query.notification_id === "string"
+          && /^wallet-approval-request:[a-zA-Z0-9._-]{1,128}$/.test(data.query.notification_id)));
+    if (!plainOpen && !notifOpen) return;
+  }
+  if (["marketplace", "creator"].includes(context.targetId) && target === "inbox"
+    && data.query !== undefined) {
+    if (!data.query || typeof data.query !== "object" || Array.isArray(data.query)) return;
+    const keys = Object.keys(data.query);
+    if (keys.length > 0 && !(keys.length === 1 && keys[0] === "notification_id"
+      && typeof data.query.notification_id === "string"
+      && /^wallet-approval-request:[a-zA-Z0-9._-]{1,128}$/.test(data.query.notification_id))) return;
   }
   if (context.targetId === "chat-room" && ["people", "inbox"].includes(target)) {
     if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])

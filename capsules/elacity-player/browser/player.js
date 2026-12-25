@@ -166,11 +166,16 @@ export function readOpenProgress(payload) {
   const stage = String(value.stage || "");
   if (!stage) return null;
   const connectorId = typeof value.connector_id === "string" ? value.connector_id.trim() : "";
+  const approvalRequestId = typeof value.approval_request_id === "string"
+    && /^[a-zA-Z0-9._-]{1,128}$/.test(value.approval_request_id.trim())
+    ? value.approval_request_id.trim()
+    : "";
   return {
     stage,
     resumable: value.resumable === true && RESUME_POLICY.has(stage),
     awaitsPerson: value.awaits_person === true,
     connectorId,
+    approvalRequestId,
     expiresAt: Number.isInteger(value.expires_at) && value.expires_at > 0 ? value.expires_at : 0,
     readyAt: Number.isInteger(value.ready_at) && value.ready_at > 0 ? value.ready_at : 0,
   };
@@ -255,6 +260,22 @@ export function readLaunchContext(locationLike) {
     mintId: readSearchParam(locationLike, "mint_id").trim(),
     homeToken: readHashParam(locationLike, "home_token").trim(),
   };
+}
+
+export function buildInboxOpenMessage({ homeToken, approvalRequestId = "" }) {
+  const cleanId = typeof approvalRequestId === "string" ? approvalRequestId.trim() : "";
+  const query = /^[a-zA-Z0-9._-]{1,128}$/.test(cleanId)
+    ? { notification_id: `wallet-approval-request:${cleanId}` }
+    : {};
+  return { type: "home:open-target", target: "inbox", query, homeToken };
+}
+
+function requestOpenInbox({ windowObject, locationObject, homeToken, approvalRequestId = "" }) {
+  const homeOrigin = readSearchParam(locationObject, "home_origin");
+  if (windowObject.top !== windowObject && homeToken && /^https?:\/\//.test(homeOrigin)
+    && homeOrigin === locationObject.origin) {
+    windowObject.top.postMessage(buildInboxOpenMessage({ homeToken, approvalRequestId }), homeOrigin);
+  }
 }
 
 function requestOpenLibrary({ windowObject, locationObject, homeToken }) {
@@ -945,7 +966,18 @@ export function createPlayerController({
     // Runtime says when the wallet request lapses. Stopping with it means the
     // player stops asking at the moment there is nothing left to answer.
     if (progress.expiresAt && nowSeconds() >= progress.expiresAt) return false;
-    showOverlay(waitingMessage(progress, nowSeconds()));
+    const approvalAction = progress.stage === "rights_approval" && progress.awaitsPerson && !progress.connectorId
+      ? {
+          label: "Open Inbox",
+          run: () => requestOpenInbox({
+            windowObject,
+            locationObject,
+            homeToken,
+            approvalRequestId: progress.approvalRequestId,
+          }),
+        }
+      : null;
+    showOverlay(waitingMessage(progress, nowSeconds()), "info", approvalAction);
     cancelResume();
     const delayMs = progress.stage === "rights_approval" && rightsApprovalWakeQueued ? 0 : policy.intervalMs;
     if (progress.stage === "rights_approval") rightsApprovalWakeQueued = false;
@@ -1075,7 +1107,18 @@ export function createPlayerController({
           status.textContent = message;
           status.hidden = false;
         } else {
-          showOverlay(message);
+          const approvalAction = progress.stage === "rights_approval" && progress.awaitsPerson && !progress.connectorId
+            ? {
+                label: "Open Inbox",
+                run: () => requestOpenInbox({
+                  windowObject,
+                  locationObject,
+                  homeToken,
+                  approvalRequestId: progress.approvalRequestId,
+                }),
+              }
+            : null;
+          showOverlay(message, "info", approvalAction);
         }
         const delayMs = progress.stage === "rights_approval" && rightsApprovalWakeQueued ? 0 : policy.intervalMs;
         if (progress.stage === "rights_approval") rightsApprovalWakeQueued = false;

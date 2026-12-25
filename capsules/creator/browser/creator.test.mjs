@@ -117,6 +117,30 @@ test("formatReceiptProceeds renders authoritative free, USDC, ETH, and resumed p
     { isPaid: true, price: "0.01", symbol: "USDC" },
   );
   assert.equal(eth, "0x1234…abcd · 0.95 ETH per copy (95% creator payout)");
+
+  const split = formatReceiptProceeds(
+    {
+      content_security: {
+        seller_address: seller,
+        terms: {
+          copies: "0x2",
+          price: "10000000",
+          pay_token: tokens[0].address,
+          royalties: [
+            { address: "0x1111111111111111111111111111111111111111", units: 600 },
+            { address: "0x2222222222222222222222222222222222222222", units: 350 },
+            { address: "0x3333333333333333333333333333333333333333", units: 50, protocol: true },
+          ],
+        },
+      },
+    },
+    null,
+    tokens,
+    { isPaid: true },
+  );
+  assert.match(split, /0x1111…1111: 6 USDC \(60%\)/);
+  assert.match(split, /0x2222…2222: 3\.5 USDC \(35%\)/);
+  assert.match(split, /Protocol: 0\.5 USDC \(5%\)/);
 });
 
 test("targetUriFor builds a Creator-folder object URI", () => {

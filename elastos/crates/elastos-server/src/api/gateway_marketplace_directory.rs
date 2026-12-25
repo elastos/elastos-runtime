@@ -657,7 +657,7 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
 /// None of it is authority. A price shown here is the index's claim; the terms
 /// of a sale are read from chain before anything is signed, exactly as they
 /// are for a listing this Home already holds.
-pub(in crate::api::gateway) const MARKET_CATALOG_QUERY: &str = "query FetchNFTItems($query: NFTItemQueryInput, $filters: FilterPaginationInput) { result: fetchNFTItems(query: $query, filters: $filters) { total data { __typename ... on ProtectedAsset { contractAddress hexTokenID name description contentType tokenURI imageURL price paymentToken priceInUSD views createdAt unpublished access { haveAccess entitlement } channel { address name } metadata { kid media { uri contentType size protectionType previewURL } } operative { address opType contentId owner access { listings { seller price quantity payToken } } } } } } }";
+pub(in crate::api::gateway) const MARKET_CATALOG_QUERY: &str = "query FetchNFTItems($query: NFTItemQueryInput, $filters: FilterPaginationInput) { result: fetchNFTItems(query: $query, filters: $filters) { total data { __typename ... on ProtectedAsset { contractAddress hexTokenID name description contentType tokenURI imageURL price paymentToken priceInUSD views createdAt unpublished isAppropriate access { haveAccess entitlement } channel { address name } metadata { kid media { uri contentType size protectionType previewURL } } operative { address opType contentId owner access { listings { seller price quantity payToken } } } } } } }";
 
 const MARKET_CHANNEL_NAMES_QUERY: &str = "query FetchChannelNames($query: ChannelQueryInput, $filters: FilterPaginationInput) { result: fetchChannels(query: $query, filters: $filters) { total data { address name } } }";
 const CHANNEL_NAMES_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -785,11 +785,29 @@ pub(in crate::api::gateway) fn market_catalog_from_payload(
     let entries = MARKET_DIRECTORY.rows(payload, "result")?;
     let mut items = Vec::with_capacity(entries.len());
     for entry in entries {
-        // An item the index has withdrawn is not on anyone's shelf.
+        // An item the index has withdrawn or marked adult/inappropriate is not on anyone's shelf.
         if entry
             .get("unpublished")
             .and_then(serde_json::Value::as_bool)
             == Some(true)
+            || entry
+                .get("isAppropriate")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            || entry
+                .pointer("/metadata/adult")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            || entry
+                .pointer("/metadata/attributes")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|attrs| {
+                    attrs.iter().any(|attr| {
+                        attr.get("trait_type").and_then(serde_json::Value::as_str)
+                            == Some("Adult Content")
+                            && attr.get("value").and_then(serde_json::Value::as_str) == Some("18+")
+                    })
+                })
         {
             continue;
         }

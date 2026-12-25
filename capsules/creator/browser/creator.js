@@ -1130,9 +1130,20 @@ export function formatReceiptProceeds(published, terms, payTokens, fallback = {}
     token = wantedSymbol ? resolveOfferedPayToken(tokens, wantedSymbol) : null;
   }
 
+  const rawRoyalties = recorded?.royalties || terms?.royalties || null;
+  const royaltyRows = Array.isArray(rawRoyalties) && rawRoyalties.length
+    ? rawRoyalties
+      .filter((entry) => entry && Number.isFinite(Number(entry.units)))
+      .map((entry) => ({
+        address: entry.address || "",
+        royalty: Number((Number(entry.units) / 10).toFixed(2)),
+        protocol: Boolean(entry.protocol),
+      }))
+    : null;
   const splits = published?.content_security?.payout_splits
     || published?.payout_splits
     || terms?.payoutSplits
+    || royaltyRows
     || null;
   const breakdown = token && priceText ? computePayoutBreakdown(priceText, token, splits) : null;
   const hasNet = Boolean(breakdown && breakdown.summaryText && breakdown.summaryText !== "Enter a price");
@@ -2792,9 +2803,18 @@ function bootCreatorApp() {
   }
 
   // Consent and Stop live in Inbox: Home opens it for the Creator.
-  function openInboxFromHome() {
+  function openInboxFromHome(requestId = "") {
     if (!homeParentOrigin || window.top === window) return;
-    window.top.postMessage({ type: "home:open-target", target: "inbox", homeToken }, homeParentOrigin);
+    const cleanId = typeof requestId === "string" ? requestId.trim() : "";
+    const query = /^[a-zA-Z0-9._-]{1,128}$/.test(cleanId)
+      ? { notification_id: `wallet-approval-request:${cleanId}` }
+      : undefined;
+    window.top.postMessage({
+      type: "home:open-target",
+      target: "inbox",
+      ...(query ? { query } : {}),
+      homeToken,
+    }, homeParentOrigin);
   }
 
   function readText(value) {

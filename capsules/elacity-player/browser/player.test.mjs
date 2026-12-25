@@ -15,6 +15,7 @@ import {
   OPEN_PROGRESS_SCHEMA,
   PRESENTATION_CONTROLS_ONLY,
   PRESENTATION_IMAGE_TRACK,
+  buildInboxOpenMessage,
   buildViewerMimeType,
   createPlayerController,
   EARLY_READ_RETRIES,
@@ -139,6 +140,7 @@ test("the typed open state is read from the answer, never from its sentence", ()
     resumable: true,
     awaitsPerson: true,
     connectorId: "metamask",
+    approvalRequestId: "approval-7",
     expiresAt: 1_000_290,
     readyAt: 0,
   });
@@ -2844,4 +2846,44 @@ test("wallet.requests.changed immediately wakes pending rights_approval wait", a
   assert.equal(opensOf(world).length, 2);
   assert.equal(world.controller.getState().waiting, false);
   assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0"]);
+});
+
+test("readOpenProgress extracts approvalRequestId and builds request-specific Inbox target payload", () => {
+  const progress = readOpenProgress({
+    open_progress: {
+      schema: OPEN_PROGRESS_SCHEMA,
+      stage: "rights_approval",
+      resumable: true,
+      awaits_person: true,
+      connector_id: "",
+      approval_request_id: "req-play-42",
+      expires_at: 1_000_290,
+    },
+  });
+  assert.equal(progress.approvalRequestId, "req-play-42");
+  assert.deepEqual(
+    buildInboxOpenMessage({ homeToken: TOKEN, approvalRequestId: progress.approvalRequestId }),
+    {
+      type: "home:open-target",
+      target: "inbox",
+      query: { notification_id: "wallet-approval-request:req-play-42" },
+      homeToken: TOKEN,
+    },
+  );
+  const invalid = readOpenProgress({
+    open_progress: {
+      schema: OPEN_PROGRESS_SCHEMA,
+      stage: "rights_approval",
+      resumable: true,
+      awaits_person: true,
+      connector_id: "",
+      approval_request_id: "bad/id with spaces",
+      expires_at: 1_000_290,
+    },
+  });
+  assert.equal(invalid.approvalRequestId, "");
+  assert.deepEqual(
+    buildInboxOpenMessage({ homeToken: TOKEN, approvalRequestId: "bad/id" }),
+    { type: "home:open-target", target: "inbox", query: {}, homeToken: TOKEN },
+  );
 });

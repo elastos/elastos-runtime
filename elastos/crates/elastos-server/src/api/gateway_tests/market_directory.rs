@@ -1380,3 +1380,49 @@ fn usdc_source(pay_tokens: &[(String, u8)]) -> MarketCatalogSource {
         ..MarketCatalogSource::default()
     }
 }
+
+#[test]
+fn test_catalog_query_and_filter_exclude_adult_and_inappropriate_items() {
+    assert!(MARKET_CATALOG_QUERY.contains("isAppropriate"));
+    assert!(!MARKET_CATALOG_QUERY.contains("totalSupply"));
+    let ledger = "0xabcdef0123456789012345678901234567890123";
+    let base_entry = |token_id: &str, name: &str| {
+        json!({
+            "contractAddress": ledger,
+            "hexTokenID": token_id,
+            "name": name,
+            "contentType": "video/mp4",
+            "price": "1",
+            "paymentToken": RUNTIME_CUSTODY_NATIVE_PAY_TOKEN,
+            "unpublished": false,
+            "isAppropriate": true,
+            "metadata": { "kid": "" },
+            "operative": { "opType": 1, "access": { "listings": [] } },
+        })
+    };
+    let mut inappropriate = base_entry("0x2", "Flagged");
+    inappropriate["isAppropriate"] = json!(false);
+    let mut adult_flag = base_entry("0x3", "AdultFlag");
+    adult_flag["metadata"]["adult"] = json!(true);
+    let mut adult_attr = base_entry("0x4", "AdultAttr");
+    adult_attr["metadata"]["attributes"] =
+        json!([{ "trait_type": "Adult Content", "value": "18+" }]);
+
+    let payload = json!({
+        "data": {
+            "result": {
+                "total": 4,
+                "data": [
+                    base_entry("0x1", "Appropriate"),
+                    inappropriate,
+                    adult_flag,
+                    adult_attr,
+                ]
+            }
+        }
+    });
+    let (items, rows) = market_catalog_from_payload(&payload, &usdc_source(&[])).unwrap();
+    assert_eq!(rows, 4);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].display_name, "Appropriate");
+}
