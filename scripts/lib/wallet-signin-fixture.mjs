@@ -296,6 +296,8 @@ export async function disconnectWalletConnectEvm(){}
     }catch(error){res.writeHead(500).end('Fixture failed: '+error.code);}
   });
   await new Promise(resolve=>server.listen(port,'127.0.0.1',resolve));origin=`http://127.0.0.1:${server.address().port}`;
+  server.keepAliveTimeout = 60_000;
+  server.headersTimeout = 65_000;
   return {origin,state,async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};
 }
 

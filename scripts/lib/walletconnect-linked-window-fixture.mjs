@@ -27,7 +27,7 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
  async function waitWalletRead(){let timer;try{await Promise.race([walletReadStarted,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Wallet did not start its account read: '+JSON.stringify(walletFailures))),6000);})]);}finally{clearTimeout(timer);}}
  const settle=await walletWindowLifetime(page,fixture);
  page.on('framenavigated',next=>{if(next.parentFrame()===page.mainFrame()&&next.url().includes('/apps/wallet-walletconnect/'))frame=next;});
- t.after(async()=>{try{await settle(frame);}finally{await peer.stop();await browser.close();await fixture.stop();}assert.deepEqual(errors,[]);});
+ t.after(async()=>{try{await settle(frame);}finally{await browser.close();await peer.stop();await fixture.stop();}assert.deepEqual(errors,[]);});
  await page.route('**/*',route=>new URL(route.request().url()).origin===fixture.origin?route.continue():route.abort());
  const readFileSyncClipboard=await readFile(new URL('../../capsules/home/browser/home-clipboard-client.js',import.meta.url));
  const cors={'access-control-allow-origin':'*','access-control-allow-headers':'content-type,x-elastos-home-token','access-control-allow-methods':'GET,POST,OPTIONS'};

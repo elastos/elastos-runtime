@@ -21,7 +21,7 @@ async function setup(t){
  if(mutation)await page.route(`**/${mutation.file}*`,async route=>{const source=await readFile(new URL('../capsules/wallet-walletconnect/browser/'+mutation.file,import.meta.url),'utf8');assert.ok(source.includes(mutation.from),'review break matches current source');await route.fulfill({contentType:'text/javascript',body:source.replace(mutation.from,mutation.to)});});
 
  const settle=await walletWindowLifetime(page,fixture,{holdRetirement:t.name==='round19 Turn Off cancels a silent ownership wait before the SDK deadline'});let frame;
- t.after(async()=>{try{await settle(frame);}finally{await peer.stop();await browser.close();await fixture.stop();}assert.deepEqual(errors,[],'every phone walk rejects unexpected page errors');});
+ t.after(async()=>{try{await settle(frame);}finally{await browser.close();await peer.stop();await fixture.stop();}assert.deepEqual(errors,[],'every phone walk rejects unexpected page errors');});
  const reopen=async({ready=true}={})=>{await settle(frame);await page.goto(fixture.origin);frame=page.frames().find(f=>f.url().includes('/apps/wallet-walletconnect/'));if(ready)await frame.locator('main[data-state]').waitFor();return frame;};
  await reopen();
  const pair=async()=>{
