@@ -275,7 +275,11 @@ fn wallet_approval_history_entries(
                     request.capsule_id.clone()
                 },
                 kind: "wallet_approval_history".to_string(),
-                title: wallet_approval_display_title(&request.intent, &request.reason),
+                title: wallet_approval_display_title(
+                    &request.intent,
+                    &request.resource,
+                    request.product_operation.as_deref(),
+                ),
                 body: format!("{capsule} · {}. {outcome}.", request.reason),
                 action_ref: None,
                 severity: "info".to_string(),
@@ -404,13 +408,20 @@ pub(super) fn append_wallet_approval_notifications(
             id: format!("wallet-approval-request:{}", request.request_id),
             source_app,
             kind: "wallet_approval_request".to_string(),
-            title: wallet_approval_display_title(&request.intent, &request.reason),
+            title: wallet_approval_display_title(
+                &request.intent,
+                &request.resource,
+                request.product_operation.as_deref(),
+            ),
             body: format!(
                 "{} requests wallet approval for {}.{}",
                 capsule,
                 request.reason,
                 // Display only: the hashed approval request is unchanged.
-                if metadata_public_line && request.reason == RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON
+                if metadata_public_line
+                    && (request.product_operation.as_deref()
+                        == Some("protected_content_creator_mint")
+                        || request.reason == RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON)
                 {
                     " This asset's metadata is public on IPFS."
                 } else {
@@ -519,26 +530,24 @@ fn wallet_approval_title(intent: &str) -> String {
     }
 }
 
-fn wallet_approval_display_title(intent: &str, reason: &str) -> String {
-    let lower = reason.trim().to_ascii_lowercase();
-    if intent == "transaction_intent" {
-        if lower.contains("spending allowance") || lower.contains("spending limit") {
-            return "Spending limit".to_string();
-        }
-        if reason.trim().starts_with("Buy protected content") {
-            return "Purchase payment".to_string();
-        }
-        if reason.trim() == RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON {
-            return "Publish release".to_string();
-        }
-        return wallet_approval_title(intent);
-    }
-    if lower.contains("playback")
-        || lower.contains("viewer release")
-        || lower.starts_with("play ")
-        || (lower.contains("rights") && lower.contains("view"))
+fn wallet_approval_display_title(
+    intent: &str,
+    resource: &str,
+    product_operation: Option<&str>,
+) -> String {
+    if intent == elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT
+        || resource == elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_RESOURCE
     {
         return "Playback access".to_string();
+    }
+    if intent == "transaction_intent" {
+        return match product_operation {
+            Some("protected_content_purchase_approval") => "Spending limit".to_string(),
+            Some("protected_content_purchase_buy") => "Purchase payment".to_string(),
+            Some("protected_content_creator_mint") => "Publish release".to_string(),
+            Some("protected_content_channel_create") => "Create channel".to_string(),
+            _ => wallet_approval_title(intent),
+        };
     }
     wallet_approval_title(intent)
 }
@@ -1178,31 +1187,50 @@ mod wallet_approval_title_tests {
         assert_eq!(
             wallet_approval_display_title(
                 "transaction_intent",
-                "Approve 0.15 USDC spending allowance (step 1 of 2) for protected content purchase"
+                "elastos://wallet/transaction",
+                Some("protected_content_purchase_approval"),
             ),
             "Spending limit"
         );
         assert_eq!(
             wallet_approval_display_title(
                 "transaction_intent",
-                "Buy protected content access for 0.15 USDC"
+                "elastos://wallet/transaction",
+                Some("protected_content_purchase_buy"),
             ),
             "Purchase payment"
         );
         assert_eq!(
             wallet_approval_display_title(
                 "transaction_intent",
-                RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON
+                "elastos://wallet/transaction",
+                Some("protected_content_creator_mint"),
             ),
             "Publish release"
         );
         assert_eq!(
-            wallet_approval_display_title("transaction_intent", "Send 0.01 ETH"),
-            "Send transaction"
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_channel_create"),
+            ),
+            "Create channel"
         );
         assert_eq!(
-            wallet_approval_display_title("protected_content_rights", "Approve playback access"),
+            wallet_approval_display_title(
+                elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT,
+                elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_RESOURCE,
+                None,
+            ),
             "Playback access"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                None,
+            ),
+            "Send transaction"
         );
         assert_eq!(
             wallet_approval_title("transaction_intent"),

@@ -1255,6 +1255,19 @@ pub(crate) fn runtime_custody_open_denied() -> anyhow::Error {
         .context(RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE)
 }
 
+pub(crate) fn runtime_custody_open_denied_with_reason(reason: &'static str) -> anyhow::Error {
+    anyhow::Error::new(RuntimeCustodyOpenProgress::denied_with_reason(reason))
+        .context(RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE)
+}
+
+fn wrong_viewer_capsule_denial_reason(expected_viewer: &str) -> &'static str {
+    if expected_viewer == ELACITY_PLAYER_CAPSULE_ID {
+        "Open this item in Elacity Player"
+    } else {
+        "Open this item in Elacity Reader"
+    }
+}
+
 /// An open blocked by something absent for now, carried as data so a viewer
 /// offers the person a retry. The original cause rides the detail chain.
 pub(crate) fn runtime_custody_open_unavailable(
@@ -1477,8 +1490,11 @@ pub(crate) async fn open_runtime_custody_viewer(
     // freshly verified mint draft stays further down (the draft is rebuilt
     // from re-fetched, re-verified content); this one only makes sure a
     // cross-kind actor can never reach a shortcut that returns a session.
-    if input.executable_actor != expected_runtime_custody_viewer_capsule(&asset.content_identity) {
-        return Err(runtime_custody_open_denied());
+    let expected_viewer = expected_runtime_custody_viewer_capsule(&asset.content_identity);
+    if input.executable_actor != expected_viewer {
+        return Err(runtime_custody_open_denied_with_reason(
+            wrong_viewer_capsule_denial_reason(expected_viewer),
+        ));
     }
     // An open-pending record that still waits on the Wallet approval of its
     // rights-signature request is resumed for the same runtime session
@@ -1621,8 +1637,11 @@ pub(crate) async fn open_runtime_custody_viewer(
     // `record.matches_runtime_session_binding(...)`, and the binding is
     // derived over `executable_actor`, so a cross-kind actor can never match a
     // session opened by the correct one.
-    if input.executable_actor != expected_runtime_custody_viewer_capsule(draft.content_identity()) {
-        return Err(runtime_custody_open_denied());
+    let expected_viewer = expected_runtime_custody_viewer_capsule(draft.content_identity());
+    if input.executable_actor != expected_viewer {
+        return Err(runtime_custody_open_denied_with_reason(
+            wrong_viewer_capsule_denial_reason(expected_viewer),
+        ));
     }
     if fresh_availability.content_cid() != purchase.cid {
         return Err(runtime_custody_open_unavailable(
@@ -1638,11 +1657,20 @@ pub(crate) async fn open_runtime_custody_viewer(
     };
     let mut chain_grant_check_ms = 0u64;
     if resumed_pending_release.is_none() {
-        // A granted copy rests on nothing but the grant, so the grant is read
-        // again, at corroborated `latest`, before anything is asked of the
-        // Wallet: an admin removed from the channel is refused here, not after
-        // approving.
-        if let RuntimeCustodyPurchaseProgress::Granted { .. } = &purchase.progress {
+        // Before asking Wallet for a rights signature, check current on-chain
+        // access at corroborated `latest` for both granted and completed
+        // purchases so revoked or transferred access stops before any approval
+        // prompt. Only a lapsed grant record is retired; completed purchase
+        // history is always preserved.
+        if matches!(
+            &purchase.progress,
+            RuntimeCustodyPurchaseProgress::Granted { .. }
+                | RuntimeCustodyPurchaseProgress::Complete { .. }
+        ) {
+            let is_granted = matches!(
+                &purchase.progress,
+                RuntimeCustodyPurchaseProgress::Granted { .. }
+            );
             let chain_start = std::time::Instant::now();
             match runtime_custody_access_at(
                 registry.as_ref(),
@@ -1664,16 +1692,21 @@ pub(crate) async fn open_runtime_custody_viewer(
                         "runtime custody open stage: availability_and_chain_check"
                     );
                     tracing::debug!("runtime custody open: the chain no longer grants this copy");
-                    // IND F9: the copy goes back to Buy on the card and the
-                    // catalog join; a later grant records it again.
-                    if let Err(error) = retire_runtime_custody_granted_purchase(data_dir, &purchase)
-                    {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "runtime custody open: a lapsed grant record was not removed"
-                        );
+                    if is_granted {
+                        // IND F9: the copy goes back to Buy on the card and the
+                        // catalog join; a later grant records it again.
+                        if let Err(error) =
+                            retire_runtime_custody_granted_purchase(data_dir, &purchase)
+                        {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "runtime custody open: a lapsed grant record was not removed"
+                            );
+                        }
                     }
-                    return Err(runtime_custody_open_denied());
+                    return Err(runtime_custody_open_denied_with_reason(
+                        "This account no longer holds access to this item",
+                    ));
                 }
                 // A chain that cannot answer here leaves the answer to
                 // custody, which reads the same grant before any release.

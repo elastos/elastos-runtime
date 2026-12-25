@@ -2,6 +2,30 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { activityIcon, activityOutcome, activityTitle } from "./wallet-activity.js";
+import { resolveSendOutcome, sendOutcomeStatus } from "./wallet-send-flow.js";
+
+test("unexpected wallet outcomes fail closed to unknown instead of confirmed", () => {
+  const base = {
+    request_id: "req-unexpected",
+    capsule_id: "wallet",
+    intent: "transaction_intent",
+    status: "completed",
+    transaction_hash: "0x" + "cd".repeat(32),
+  };
+  assert.equal(activityOutcome({ ...base, effect_outcome: "mystery_state" }), "unknown");
+  assert.equal(activityIcon({ ...base, effect_outcome: "mystery_state" }), "?");
+  assert.match(activityTitle({ ...base, effect_outcome: "mystery_state" }), /Outcome unknown/);
+
+  const resolved = resolveSendOutcome(
+    { send_outcome: "unexpected_backend_status", transaction_hash: base.transaction_hash },
+    base.transaction_hash,
+  );
+  assert.equal(resolved, "unknown");
+  assert.deepEqual(
+    sendOutcomeStatus(resolved, base.transaction_hash, (h) => h.slice(0, 6)),
+    ["Transaction outcome unknown — check network status before retrying.", "muted"],
+  );
+});
 
 test("wallet activity distinguishes confirmed, submitted, approved, reverted, and unknown outcomes", () => {
   const base = {

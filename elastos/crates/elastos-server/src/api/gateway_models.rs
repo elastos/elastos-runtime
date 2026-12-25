@@ -681,6 +681,8 @@ struct SystemWalletApprovalSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     effect_outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    product_operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     requesting_app_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requesting_origin: Option<String>,

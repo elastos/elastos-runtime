@@ -11,6 +11,7 @@ fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets(
             SystemWalletApprovalSummary {
                 wallet_outcome: None,
                 effect_outcome: None,
+                product_operation: None,
                 requesting_app_name: None,
                 requesting_origin: None,
                 request_id: request_id.to_string(),

@@ -466,6 +466,10 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
                 state,
                 authority.verified_context().principal_id(),
             );
+            let product_operations = gateway_transaction_effects::approval_product_operations(
+                state,
+                authority.verified_context().principal_id(),
+            );
             let approval_requests = data
                 .get("approval_requests")
                 .and_then(|value| value.as_array())
@@ -476,6 +480,8 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
                     summary.effect_outcome = effect_outcomes
                         .get(&summary.request_id)
                         .map(|value| (*value).to_string());
+                    summary.product_operation =
+                        product_operations.get(&summary.request_id).cloned();
                     let actor = authority.verified_context().actor();
                     let private_audience = matches!(actor, WALLET_CAPSULE_ID | INBOX_CAPSULE_ID)
                         || (!is_managed_wallet_proof_type(&summary.proof_type)
@@ -628,6 +634,7 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
         wallet_outcome: (value["status"] == "rejected" && value["wallet_outcome"] == "declined")
             .then(|| "declined".to_string()),
         effect_outcome: None,
+        product_operation: None,
         requesting_app_name: Some(gateway_home_runtime::app_shell_title(
             value
                 .get("requested_by_actor")

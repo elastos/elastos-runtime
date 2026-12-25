@@ -1,3 +1,31 @@
+const KNOWN_SEND_OUTCOMES = new Set(["confirmed", "reverted", "submitted", "approved", "unknown"]);
+
+export function resolveSendOutcome(payload, hash = "") {
+  const rawOutcome = String(payload?.send_outcome ?? "").trim().toLowerCase();
+  if (rawOutcome) {
+    return KNOWN_SEND_OUTCOMES.has(rawOutcome) ? rawOutcome : "unknown";
+  }
+  if (payload?.completion_status === "complete") return "confirmed";
+  if (payload?.completion_status === "pending" || hash) return "submitted";
+  return "unknown";
+}
+
+export function sendOutcomeStatus(outcome, hash, shortAddress) {
+  if (outcome === "reverted") {
+    return [hash ? `Transaction reverted: ${shortAddress(hash)}` : "Transaction reverted.", "error"];
+  }
+  if (outcome === "submitted") {
+    return [hash ? `Transaction submitted: ${shortAddress(hash)}` : "Transaction submitted — awaiting confirmation.", "muted"];
+  }
+  if (outcome === "approved") {
+    return ["Approved — awaiting broadcast.", "muted"];
+  }
+  if (outcome === "confirmed") {
+    return [hash ? `Transaction confirmed: ${shortAddress(hash)}` : "Transaction confirmed.", "success"];
+  }
+  return ["Transaction outcome unknown — check network status before retrying.", "muted"];
+}
+
 export function canonicalSendAmountWei(amount) {
   const value = String(amount ?? "").trim();
   if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(value) || /^0*(?:\.0*)?$/.test(value)) {
@@ -335,21 +363,12 @@ export function createWalletSendFlow({
         }),
       });
       const hash = readText(payload.transaction_hash);
-      const outcome = readText(payload.send_outcome)
-        || (payload.completion_status === "complete" ? "confirmed" : "submitted");
+      const outcome = resolveSendOutcome(payload, hash);
       if (outcome === "confirmed" || outcome === "reverted") {
         clearSendIntentId(account, amount, to);
       }
       closeModal();
-      const [message, tone] = outcome === "reverted"
-        ? [hash ? `Transaction reverted: ${shortAddress(hash)}` : "Transaction reverted.", "error"]
-        : outcome === "unknown"
-        ? ["Transaction outcome unknown — check network status before retrying.", "muted"]
-        : outcome === "submitted"
-        ? [hash ? `Transaction submitted: ${shortAddress(hash)}` : "Transaction submitted — awaiting confirmation.", "muted"]
-        : outcome === "approved"
-        ? ["Approved — awaiting broadcast.", "muted"]
-        : [hash ? `Transaction confirmed: ${shortAddress(hash)}` : "Transaction confirmed.", "success"];
+      const [message, tone] = sendOutcomeStatus(outcome, hash, shortAddress);
       showStatus(message, tone);
       notifyHomeSummaryChanged();
       recordSendActivity(payload, account, outcome);

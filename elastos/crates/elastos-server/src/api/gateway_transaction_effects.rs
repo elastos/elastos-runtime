@@ -151,6 +151,29 @@ pub(in crate::api::gateway) fn approval_wallet_activity_outcomes(
         .unwrap_or_default()
 }
 
+pub(in crate::api::gateway) fn approval_product_operations(
+    state: &GatewayState,
+    principal_id: &str,
+) -> std::collections::HashMap<String, String> {
+    load_transaction_effect_store(state, principal_id)
+        .ok()
+        .map(|store| {
+            store
+                .effects
+                .into_iter()
+                .filter_map(|effect| {
+                    effect
+                        .request_binding
+                        .pointer("/metadata/product_operation")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                        .map(|value| (effect.approval_request_id, value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A wallet approval that will never complete. Callers that poll for
 /// completion match on these to stop waiting, so they are constants rather
 /// than literals repeated at each end.

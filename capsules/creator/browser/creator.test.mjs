@@ -45,6 +45,7 @@ import {
   computePayoutBreakdown,
   resaleSplitCopy,
   formatReceiptTerms,
+  formatReceiptProceeds,
   dismissRecoveryBundleNudge,
   publicIpfsPortNotice,
   resolveOfferedPayToken,
@@ -73,6 +74,50 @@ import {
 } from "./creator.js";
 import * as creator from "./creator.js";
 import { kindFor as readerKindFor } from "../../elacity-reader/browser/render.js";
+
+test("formatReceiptProceeds renders authoritative free, USDC, ETH, and resumed payout receipts", () => {
+  const tokens = [
+    { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6 },
+    { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 },
+  ];
+  const seller = "0x1234567890abcdef1234567890abcdef1234abcd";
+
+  assert.equal(
+    formatReceiptProceeds(
+      { content_security: { terms: { copies: "0x0", price: "0x0", pay_token: tokens[1].address } } },
+      { copies: "5", price: "1", payToken: tokens[0].address },
+      tokens,
+      { isPaid: true, price: "1", symbol: "USDC" },
+    ),
+    "No payment (free release)",
+  );
+
+  const usdc = formatReceiptProceeds(
+    {
+      content_security: {
+        seller_address: seller,
+        terms: { copies: "0x3", price: "5000000", pay_token: tokens[0].address },
+      },
+    },
+    { copies: "99", price: "999", payToken: tokens[1].address },
+    tokens,
+    { isPaid: false, price: "999", symbol: "ETH" },
+  );
+  assert.equal(usdc, "0x1234…abcd · 4.75 USDC per copy (95% creator payout)");
+
+  const eth = formatReceiptProceeds(
+    {
+      content_security: {
+        seller_address: seller,
+        terms: { copies: "0x2", price: "1000000000000000000", pay_token: tokens[1].address },
+      },
+    },
+    null,
+    tokens,
+    { isPaid: true, price: "0.01", symbol: "USDC" },
+  );
+  assert.equal(eth, "0x1234…abcd · 0.95 ETH per copy (95% creator payout)");
+});
 
 test("targetUriFor builds a Creator-folder object URI", () => {
   assert.equal(

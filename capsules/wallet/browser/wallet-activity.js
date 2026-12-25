@@ -43,8 +43,10 @@ function decisionWasDismissed(request) {
 
 export function activityOutcome(request) {
   const explicit = readText(request.effect_outcome || request.outcome).toLowerCase();
-  if (["approved", "submitted", "confirmed", "reverted", "unknown"].includes(explicit)) {
-    return explicit;
+  if (explicit) {
+    return ["approved", "submitted", "confirmed", "reverted", "unknown"].includes(explicit)
+      ? explicit
+      : "unknown";
   }
   const receiptStatus = readText(
     request.receipt?.receipt?.status ?? request.receipt?.status ?? request.receipt_status,

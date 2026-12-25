@@ -845,6 +845,7 @@ fn public_inbox_card_states_public_metadata() {
     let request = |reason: &str| SystemWalletApprovalSummary {
         wallet_outcome: None,
         effect_outcome: None,
+        product_operation: None,
         requesting_app_name: None,
         requesting_origin: None,
         request_id: format!("wallet-request:{}", reason.len()),
@@ -896,6 +897,7 @@ fn public_inbox_line_only_when_offered() {
         vec![SystemWalletApprovalSummary {
             wallet_outcome: None,
             effect_outcome: None,
+            product_operation: None,
             requesting_app_name: None,
             requesting_origin: None,
             request_id: "wallet-request:closed".to_string(),

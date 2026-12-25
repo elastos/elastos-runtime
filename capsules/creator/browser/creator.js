@@ -1077,6 +1077,80 @@ export function formatReceiptTerms(published, terms, payTokens, fallback = {}) {
   return "Published";
 }
 
+function shortPayoutAddress(address) {
+  const text = String(address || "").trim();
+  return /^0x[0-9a-fA-F]{40}$/.test(text) ? `${text.slice(0, 6)}…${text.slice(-4)}` : text;
+}
+
+export function formatReceiptProceeds(published, terms, payTokens, fallback = {}) {
+  const recorded = published?.terms || published?.content_security?.terms || null;
+  const recordedCopiesRaw = String(recorded?.copies ?? "").trim();
+  const recordedFree = recorded?.access_method === "free"
+    || recordedCopiesRaw === "0x0"
+    || recordedCopiesRaw === "0"
+    || published?.content_security?.copies === "0x0";
+  const recordedHasPaidCopies = Boolean(recordedCopiesRaw && recordedCopiesRaw !== "0x0" && recordedCopiesRaw !== "0");
+  const clientCopiesRaw = String(terms?.copies ?? "").trim();
+  const clientFree = clientCopiesRaw === "0x0"
+    || clientCopiesRaw === "0"
+    || terms?.access_method === "free";
+  if (recordedFree || (!recordedHasPaidCopies && (clientFree || fallback.isPaid === false))) {
+    return "No payment (free release)";
+  }
+
+  const payoutAddress = String(
+    published?.content_security?.seller_address
+      || published?.content_security?.settled_seller_address
+      || published?.seller_address
+      || published?.creator_account
+      || published?.creator
+      || published?.payout_address
+      || "",
+  ).trim();
+  const tokens = Array.isArray(payTokens) ? payTokens : [];
+  let priceText = "";
+  let token = null;
+  if (recorded && recorded.price !== undefined && recorded.price !== null) {
+    const wanted = String(recorded.pay_token || "").trim().toLowerCase();
+    token = wanted
+      ? tokens.find((candidate) => String(candidate.address || "").toLowerCase() === wanted)
+      : tokens[0];
+    if (token && Number.isInteger(token.decimals)) {
+      priceText = formatBaseUnits(recorded.price, token.decimals);
+    }
+  } else if (terms && typeof terms === "object" && terms.price !== undefined && terms.price !== null) {
+    const wanted = String(terms.payToken || "").trim().toLowerCase();
+    token = wanted
+      ? tokens.find((candidate) => String(candidate.address || "").toLowerCase() === wanted)
+      : null;
+    priceText = String(terms.price).trim();
+  } else {
+    priceText = String(fallback.price || "").trim();
+    const wantedSymbol = String(fallback.symbol || "").trim();
+    token = wantedSymbol ? resolveOfferedPayToken(tokens, wantedSymbol) : null;
+  }
+
+  const splits = published?.content_security?.payout_splits
+    || published?.payout_splits
+    || terms?.payoutSplits
+    || null;
+  const breakdown = token && priceText ? computePayoutBreakdown(priceText, token, splits) : null;
+  const hasNet = Boolean(breakdown && breakdown.summaryText && breakdown.summaryText !== "Enter a price");
+  const addrLabel = payoutAddress ? shortPayoutAddress(payoutAddress) : "";
+  if (addrLabel && hasNet) {
+    return breakdown.isMultiPayee
+      ? `${addrLabel} · ${breakdown.summaryText}`
+      : `${addrLabel} · ${breakdown.summaryText} (95% creator payout)`;
+  }
+  if (addrLabel) return `${addrLabel} (view in Wallet)`;
+  if (hasNet) {
+    return breakdown.isMultiPayee
+      ? breakdown.summaryText
+      : `${breakdown.summaryText} (95% creator payout)`;
+  }
+  return "Your payout wallet (view in Wallet)";
+}
+
 export function resolveOfferedPayToken(payTokens, displayedSymbol) {
   const list = Array.isArray(payTokens) ? payTokens : [];
   const selected = String(displayedSymbol || "");
@@ -5249,15 +5323,17 @@ function bootCreatorApp() {
       price: els.priceInput?.value,
       symbol: token?.symbol,
     });
-    const payoutAddress = String(
-      published?.creator_account || published?.creator || published?.payout_address || "",
-    ).trim();
+    const proceedsText = formatReceiptProceeds(published, terms, offeredPayTokens, {
+      isPaid: isPaidMethod(),
+      price: els.priceInput?.value,
+      symbol: token?.symbol,
+    });
     const entries = [
       ["Title", recordedTitle || els.title?.value.trim() || "Protected content"],
       ["Channel", channelLabel],
       ["Network", displayNetworkLabel()],
       ["Terms", termsText],
-      ["Proceeds", payoutAddress ? `${shortAddress(payoutAddress)} (view in Wallet)` : "Your payout wallet (view in Wallet)"],
+      ["Proceeds", proceedsText],
       ["Listing link", lastListingShareLink ? "Ready to share" : "Saved in Library"],
       ["Explore visibility", publicMetadataGateState === "ready" ? "Public metadata published" : "Direct link"],
     ];

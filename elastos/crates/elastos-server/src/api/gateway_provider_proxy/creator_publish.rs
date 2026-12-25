@@ -2546,6 +2546,7 @@ async fn publish_runtime_custody_creator_terminal(
         .flatten()
         .and_then(|owned| owned.capsule_uri);
     }
+    facts.content_security["seller_address"] = serde_json::Value::from(terminal.seller());
     if settled_before_request {
         facts.content_security["settled_before_this_request"] = serde_json::Value::Bool(true);
         facts.content_security["settled_at"] = serde_json::Value::from(terminal.published_at());

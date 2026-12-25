@@ -2707,19 +2707,21 @@ async fn library_publish(
             }),
         )?;
         let mut security = record.content_security;
-        if security.get("terms").is_none() {
-            if let Ok(Some(listing)) =
-                crate::protected_content_runtime::load_runtime_custody_listing(
-                    data_dir,
-                    facts.mint_id,
-                )
-            {
+        if let Ok(Some(listing)) =
+            crate::protected_content_runtime::load_runtime_custody_listing(data_dir, facts.mint_id)
+        {
+            if security.get("terms").is_none() {
                 apply_listing_package_terms(
                     &mut security,
                     &listing.package.quantity,
                     &listing.package.price,
                     &listing.package.pay_token,
                 );
+            }
+            if security.get("seller_address").is_none()
+                && !listing.package.seller_address.trim().is_empty()
+            {
+                security["seller_address"] = json!(listing.package.seller_address);
             }
         }
         if crate::api::gateway::creator_publish_continuation_completed(

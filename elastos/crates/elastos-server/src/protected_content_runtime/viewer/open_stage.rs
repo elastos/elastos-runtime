@@ -89,6 +89,8 @@ pub(crate) struct RuntimeCustodyOpenProgress {
     /// When a finalizing open is expected to succeed. An estimate for the
     /// viewer to show, never a bound on how long it may keep asking.
     ready_at: Option<u64>,
+    /// Optional specific explanation for a denied open.
+    denied_reason: Option<&'static str>,
 }
 
 impl RuntimeCustodyOpenProgress {
@@ -108,6 +110,7 @@ impl RuntimeCustodyOpenProgress {
             }),
             expires_at: Some(expires_at),
             ready_at: None,
+            denied_reason: None,
         }
     }
 
@@ -118,6 +121,7 @@ impl RuntimeCustodyOpenProgress {
             approval: None,
             expires_at: None,
             ready_at: None,
+            denied_reason: None,
         }
     }
 
@@ -128,6 +132,18 @@ impl RuntimeCustodyOpenProgress {
             approval: None,
             expires_at: None,
             ready_at: None,
+            denied_reason: None,
+        }
+    }
+
+    /// This principal may not open this item, with an accurate user-facing reason.
+    pub(crate) const fn denied_with_reason(reason: &'static str) -> Self {
+        Self {
+            stage: RuntimeCustodyOpenStage::Denied,
+            approval: None,
+            expires_at: None,
+            ready_at: None,
+            denied_reason: Some(reason),
         }
     }
 
@@ -139,6 +155,7 @@ impl RuntimeCustodyOpenProgress {
             approval: None,
             expires_at: None,
             ready_at: Some(ready_at),
+            denied_reason: None,
         }
     }
 
@@ -151,6 +168,7 @@ impl RuntimeCustodyOpenProgress {
             approval: None,
             expires_at: None,
             ready_at: None,
+            denied_reason: None,
         }
     }
 
@@ -227,7 +245,12 @@ impl std::fmt::Display for RuntimeCustodyOpenProgress {
                 "This item is unavailable for now; opening it again later can succeed"
             ),
             RuntimeCustodyOpenStage::Denied => {
-                write!(formatter, "This item belongs to a different account")
+                write!(
+                    formatter,
+                    "{}",
+                    self.denied_reason
+                        .unwrap_or("This item belongs to a different account")
+                )
             }
             RuntimeCustodyOpenStage::Finalizing => write!(
                 formatter,
