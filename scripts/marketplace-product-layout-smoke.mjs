@@ -1014,6 +1014,7 @@ function startServer() {
             token_id: "0x5",
           },
           assetUri: marketAssetLink,
+          playbackCompatibility: "elastos",
           offers: [{ seller: firstLoadMarketItem.sellerAddress, price: "0x4c4b40", payToken: mediaPayToken, quantity: "0x2" }],
           cardAction: "buy",
         },
@@ -2515,6 +2516,62 @@ async function runCreatorNavigationScenario(browser, port, state, requestLog) {
   }
 }
 
+async function runUnknownCompatibilityScenario(browser, port, state, requestLog) {
+  const token = "marketplace-unknown-compatibility-token";
+  const baseListing = marketListingFixture();
+  state[token] = {
+    catalogFailuresRemaining: 0,
+    mediaListings: [],
+    refreshedListing: {
+      ...baseListing,
+      item: {
+        ...baseListing.item,
+        ledger: firstLoadMarketItem.ledger,
+        token_id: "0x6",
+      },
+      source: { start: "item", read_at_block: "0x2c" },
+    },
+    catalogItems: [
+      {
+        ...firstLoadMarketItem,
+        tokenId: "0x6",
+        displayName: "Market Unknown Film",
+        playbackCompatibility: "unknown",
+        item: {
+          chain_namespace: "eip155:8453",
+          network: "base",
+          ledger: firstLoadMarketItem.ledger,
+          token_id: "0x6",
+        },
+        assetUri: marketAssetLink,
+        offers: [{ seller: firstLoadMarketItem.sellerAddress, price: "0x4c4b40", payToken: mediaPayToken, quantity: "0x2" }],
+        cardAction: "buy",
+      },
+    ],
+  };
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${token}`);
+    const frame = await waitForMarketplaceFrame(page);
+    await frame.locator('[data-destination="media"]').waitFor({ state: "visible" });
+    await frame.locator('[data-destination="media"]').click();
+    const buyCard = frame.locator(`[data-id="${firstLoadMarketItem.ledger}:0x6"]`);
+    await buyCard.locator('.card-actions > [data-action="buy-listing"]').waitFor();
+    const listingReads = () => requestLog.filter((entry) =>
+      entry.token === token && entry.path === "/api/apps/marketplace/listing").length;
+    assert(listingReads() === 0, "Unknown-compatibility card must not read /listing before click");
+    await buyCard.locator('.card-actions > [data-action="buy-listing"]').click();
+    await frame.locator("#detail-modal.active").waitFor();
+    assert(
+      listingReads() === 1,
+      "Clicking Buy on an unknown-compatibility catalog row must verify /api/apps/marketplace/listing first",
+      listingReads(),
+    );
+  } finally {
+    await page.close();
+  }
+}
+
 async function run() {
   const { notFoundPaths, requestLog, server, state } = startServer();
   const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
@@ -2535,6 +2592,7 @@ async function run() {
     await runUnpricedOffersScenario(browser, port);
     await runFinalityScenario(browser, port, state, requestLog, notFoundPaths);
     await runCatalogCardScenario(browser, port, state, requestLog);
+    await runUnknownCompatibilityScenario(browser, port, state, requestLog);
 
     page.on("pageerror", (error) => {
       pageErrors.push(error?.stack || String(error));

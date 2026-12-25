@@ -340,11 +340,22 @@ async function repairJourney(assistant, offer) {
   results.model_interrupted_get_retry = "passed";
 }
 
+async function ensureMarketplaceModelsVisible(marketplace) {
+  const modelCard = marketplace.locator('[data-action="model-detail"]').first();
+  if (await modelCard.isVisible().catch(() => false)) return;
+  const discover = marketplace.locator('[data-destination="discover"]').first();
+  if (await discover.isVisible().catch(() => false)) {
+    await discover.click();
+    await modelCard.waitFor({ state: "visible", timeout: 30000 });
+  }
+}
+
 // The Marketplace detail reads the model each time it opens (Refresh shows only
 // after a failed read), so reopening it is the fresh read.
 async function showModelDetail(marketplace, modelCid) {
   const close = marketplace.locator('[data-action="close-detail"]').first();
   if (await close.isVisible()) await close.click();
+  await ensureMarketplaceModelsVisible(marketplace);
   await marketplace.locator(`[data-action="model-detail"][data-app="model:${modelCid}"]`).click();
   await marketplace.locator('#detail-modal.active [data-model-management] li[role="status"]:not(:has-text("Loading models…"))')
     .waitFor({ state: "attached", timeout: 60000 });
@@ -438,6 +449,7 @@ try {
     assert.equal(initialModel?.model_memory_fit, "fits", "signed minimum fits; dynamic run admission remains separate");
   }
   assert.equal(initialModel?.model_runtime?.dispatch_ready, false, "fresh Home starts before model admission");
+  await ensureMarketplaceModelsVisible(marketplace);
   await marketplace.locator(`[data-action="model-detail"][data-app="model:${cid}"]`).click();
   const get = marketplace.locator('[data-model-control="use"]');
   await get.waitFor({ state: "visible", timeout: 30000 });
