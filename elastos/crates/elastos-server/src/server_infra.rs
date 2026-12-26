@@ -1814,6 +1814,10 @@ async fn setup_server_infrastructure_impl(
         .and_then(|service| service.endpoint());
 
     maybe_spawn_content_repair_scheduler(provider_registry.clone());
+    elastos_server::custody_default_pool_startup::maybe_spawn_default_custody_pool_autoconnect(
+        data_dir.clone(),
+        provider_registry.clone(),
+    );
 
     let namespace_path = data_dir.join("namespaces");
     std::fs::create_dir_all(&namespace_path).ok();

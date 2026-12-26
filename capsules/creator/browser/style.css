@@ -84,34 +84,41 @@ textarea {
 
 .header-top {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
 }
 
+.header-title-group {
+  min-width: 0;
+}
+
 .header-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
+  flex: none;
 }
 
 .wallet-context-pill {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 6px 12px;
+  gap: 6px;
+  padding: 5px 10px;
   border-radius: 999px;
   border: 1px solid var(--line);
   background: var(--panel);
   color: var(--ink);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
 }
 
 .wallet-context-pill .net-dot {
@@ -122,16 +129,15 @@ textarea {
   flex: none;
 }
 
-/* Continuous 4-step progress bar (PC2 Studio style) */
+/* Light unboxed 4-step progress bar (PC2 Studio style) */
 .studio-stepper {
   display: flex;
   align-items: center;
   gap: 0;
-  margin-top: 14px;
-  padding: 10px 14px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
+  margin-top: 10px;
+  padding: 4px 0;
+  background: transparent;
+  border: none;
 }
 
 .stepper-item {
@@ -518,8 +524,17 @@ textarea {
     padding: 12px 14px 56px;
   }
 
+  .header-top {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .wallet-context-pill {
+    max-width: 100%;
+  }
+
   .studio-stepper {
-    padding: 8px 8px;
+    padding: 4px 0;
     align-items: flex-start;
   }
 
@@ -597,9 +612,23 @@ textarea {
   color: var(--danger);
 }
 
+.studio-draft-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.studio-draft-footer #draft-status {
+  margin: 0;
+  min-height: 0;
+}
+
 .creator-header h1 {
   margin: 0;
-  font-size: 1.4rem;
+  font-size: 1.32rem;
   letter-spacing: -0.01em;
 }
 
@@ -629,7 +658,12 @@ textarea {
 .drop {
   border: 1.5px dashed var(--line-strong);
   border-radius: var(--radius);
-  padding: 26px 18px;
+  min-height: 148px;
+  padding: 34px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
   text-align: center;
   color: var(--muted);
   cursor: pointer;
@@ -637,6 +671,7 @@ textarea {
 }
 
 .drop-compact {
+  min-height: 0;
   padding: 16px;
 }
 
@@ -1196,13 +1231,43 @@ textarea {
 }
 
 .public-ipfs-gate .gate-text {
-  margin: 0 0 12px;
+  margin: 0 0 8px;
   white-space: pre-line;
   line-height: 1.5;
 }
 
+.public-ipfs-gate.is-warming {
+  padding: 10px 14px;
+  background: var(--panel-soft);
+  border-color: var(--line);
+}
+
+.public-ipfs-gate.is-warming .gate-text {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+
+.public-ipfs-gate.is-warming .status {
+  margin: 4px 0 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.public-ipfs-gate.is-error {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+}
+
 .public-ipfs-gate .status {
   margin: 0 0 12px;
+}
+
+.public-ipfs-gate .status:empty {
+  display: none;
+}
+
+.public-ipfs-gate .failure-details {
+  margin-bottom: 10px;
 }
 
 .recovery-bundle-nudge {

@@ -837,6 +837,7 @@ test("collectListing and buildPublishBody preserve the adult flag", async () => 
         legalAttest: { checked: true },
       },
       previewSelection: () => 0,
+      coverPreparePromise: null,
       customThumbnail: null,
       accessMethod: "buy_once",
       isPaidMethod: () => true,
@@ -1679,7 +1680,7 @@ test("the starting gate shows store unavailable detail", async (t) => {
   await h.flow.start();
   const starting = h.views.find((view) => view.gate === "starting");
   assert.ok(starting, "expected a starting gate view");
-  assert.match(starting.detail, /configured public IPFS swarm port/);
+  assert.match(starting.detail, /local network port needed for public sharing/);
 });
 
 test("unknown liveness stays starting", () => {
@@ -1749,7 +1750,7 @@ test("the stage list includes public_metadata between publish and assemble", () 
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   const stages = [...html.matchAll(/<li data-stage="([a-z_]+)"/g)].map((match) => match[1]);
   assert.deepEqual(stages, ["analyze", "transcode", "encrypt", "publish", "public_metadata", "assemble"]);
-  assert.match(html, /<li data-stage="public_metadata"[^>]*>[\s\S]*?Publish metadata on IPFS<\/li>/);
+  assert.match(html, /<li data-stage="public_metadata"[^>]*>[\s\S]*?Publish listing details<\/li>/);
   // The page reloads the new module, not a cached one.
   assert.doesNotMatch(html, /creator\.js\?v=creator-20261110a/);
   // resetStages clears the new row with the others.
@@ -2174,7 +2175,7 @@ test("a principal who is not the admin is asked to ask the admin", async (t) => 
   const h = gateHarness(t, [ipfsStatus({ admin: false })]);
   await h.flow.start();
   assert.equal(h.last().gate, "admin_required");
-  assert.equal(h.last().text, "Ask the Home admin to enable public metadata sharing.");
+  assert.equal(h.last().text, "Ask the Home admin to enable public listing sharing.");
   assert.deepEqual(h.last().actions, []);
   assert.equal(h.calls.offered, 1, "unfinished-mint recovery is still offered");
 });
@@ -2192,7 +2193,7 @@ test("waitForPublicIpfsGate after Stop waits for withdrawal to finish", async (t
   const h = gateHarness(t, [withdrawing, withdrawing, withdrawing, withdrawn]);
   await h.flow.start();
   const stopping = h.views.find((view) => view.gate === "stopping");
-  assert.equal(stopping.text, "Stopping…");
+  assert.equal(stopping.text, "Turning off public listing sharing…");
   assert.deepEqual(stopping.actions, [], "stopping is read-only in the Creator");
   assert.equal(h.last().gate, "consent");
   assert.deepEqual(h.last().actions, ["open_inbox"]);
@@ -2243,7 +2244,7 @@ test("waitForPublicIpfsGate times out to a retryable state", async (t) => {
   const h = gateHarness(t, [new Error("Home is restarting"), NOT_READY, READY]);
   await h.flow.start();
   assert.equal(h.last().gate, "timeout");
-  assert.equal(h.last().text, "Your public IPFS node isn't ready yet.");
+  assert.equal(h.last().text, "Could not connect to the listing network yet.");
   assert.deepEqual(h.last().actions, ["retry"]);
   await h.flow.retry();
   assert.equal(h.last().gate, "ready");
@@ -2952,4 +2953,50 @@ test("formatReceiptTerms uses authoritative Runtime terms and never emits blank 
     ),
     "2 copies at 0.15 USDC",
   );
+});
+
+test("computeCoverDimensions follows PC2 1280px cap without upscaling", () => {
+  assert.deepEqual(creator.computeCoverDimensions(2560, 1440), { width: 1280, height: 720 });
+  assert.deepEqual(creator.computeCoverDimensions(1500, 3000), { width: 640, height: 1280 });
+  assert.deepEqual(creator.computeCoverDimensions(2000, 2000), { width: 1280, height: 1280 });
+  assert.deepEqual(creator.computeCoverDimensions(800, 600), { width: 800, height: 600 });
+  assert.deepEqual(creator.computeCoverDimensions(1280, 720), { width: 1280, height: 720 });
+  assert.throws(() => creator.computeCoverDimensions(0, 100), /couldn't be prepared/i);
+});
+
+test("creatorHttpErrorMessage explains HTTP 413 in plain language", () => {
+  assert.match(creator.creatorHttpErrorMessage(413, {}), /cover image.*too large/i);
+  assert.doesNotMatch(creator.creatorHttpErrorMessage(413, {}), /Creator request failed: 413/);
+  assert.equal(creator.creatorHttpErrorMessage(500, { message: "Server offline" }), "Server offline");
+  assert.equal(creator.creatorHttpErrorMessage(502, {}), "Creator request failed: 502");
+});
+
+test("publicIpfsGateUiMode keeps startup warm-up non-blocking and reserves error for timeouts", () => {
+  assert.equal(creator.publicIpfsGateUiMode("ready"), "open");
+  assert.equal(creator.publicIpfsGateUiMode("off"), "open");
+  assert.equal(creator.publicIpfsGateUiMode("starting"), "warming");
+  assert.equal(creator.publicIpfsGateUiMode("timeout"), "error");
+  assert.equal(creator.publicIpfsGateUiMode("consent"), "blocking");
+  assert.equal(creator.publicIpfsGateUiMode("admin_required"), "blocking");
+  assert.equal(creator.publicIpfsGateUiMode("stopping"), "blocking");
+  assert.equal(protectSubmitDisabled({ sourceReady: true, publicSharingReady: false }), true);
+  assert.equal(protectSubmitDisabled({ sourceReady: true, publicSharingReady: true }), false);
+});
+
+test("Creator HTML restores clean PC2 header, hidden pool fallback, and collapsed technical review", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.doesNotMatch(html, /Elacity Studio/);
+  assert.match(html, /id="pool-readiness" class="field hidden"/);
+  assert.doesNotMatch(html, /Default hosting pool connected/);
+  assert.match(html, /id="public-ipfs-gate-detail" class="status hidden"/);
+  assert.match(html, /id="public-ipfs-gate-tech" class="failure-details hidden"/);
+  assert.match(html, /id="review-technical-details" class="tech-progress"/);
+  assert.doesNotMatch(html, /id="review-technical-details"[^>]*\bopen\b/);
+  assert.match(html, /id="publish-progress-panel" class="tech-progress hidden"/);
+  assert.doesNotMatch(html, /id="publish-progress-panel"[^>]*\bopen\b/);
+  const reviewSummary = html.slice(html.indexOf('id="review-summary"'), html.indexOf("</dl>", html.indexOf('id="review-summary"')));
+  assert.doesNotMatch(reviewSummary, /Hosting pool/i);
+  assert.doesNotMatch(html, /id="visibility-badges"/);
+  assert.doesNotMatch(html, /Public metadata on IPFS/);
+  assert.match(html, /id="drafts-dialog"[\s\S]*?id="draft-note"/);
 });

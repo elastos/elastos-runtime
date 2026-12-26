@@ -695,6 +695,107 @@ async function run() {
     const receiptText = await frame.locator("#receipt-summary-grid").innerText();
     assert(receiptText.includes("Free") && !receiptText.includes("copies ·"), `Expected Free receipt, got: ${receiptText}`);
 
+    // PC2 restoration + realistic >2.4 MB cover resize (no gateway body-limit widening).
+    await frame.locator("#reset-button").click();
+    await frame.locator("#file-input").setInputFiles({
+      name: "large-cover-report.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"),
+    });
+    await frame.locator("#channel").selectOption(channel);
+    await frame.locator('[data-method="free"]').click();
+    await page.setViewportSize({ width: 1040, height: 720 });
+    const headerCheckDesktop = await frame.evaluate(() => {
+      const h = document.querySelector(".creator-header");
+      const stepper = document.querySelector("#studio-stepper");
+      const poolReadiness = document.querySelector("#pool-readiness");
+      const hOverflow = h ? h.scrollWidth > h.clientWidth + 1 : true;
+      const sOverflow = stepper ? stepper.scrollWidth > stepper.clientWidth + 1 : true;
+      return {
+        hasStudioEyebrow: document.body.innerText.includes("Elacity Studio"),
+        hOverflow,
+        sOverflow,
+        poolHidden: Boolean(poolReadiness?.classList.contains("hidden")),
+      };
+    });
+    assert.deepEqual(headerCheckDesktop, {
+      hasStudioEyebrow: false,
+      hOverflow: false,
+      sOverflow: false,
+      poolHidden: true,
+    });
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#title").fill("Large Cover Report");
+    // Synthesize a noisy 2000x1500 PNG (>2.4 MB) inside the browser page and feed it to #thumb-input.
+    const rawCoverBytes = await frame.evaluate(async () => {
+      const c = document.createElement("canvas");
+      c.width = 2000;
+      c.height = 1500;
+      const ctx = c.getContext("2d");
+      const img = ctx.createImageData(c.width, c.height);
+      const data = img.data;
+      let seed = 0x12345678;
+      for (let i = 0; i < data.length; i += 4) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        data[i] = seed & 255;
+        data[i + 1] = (seed >>> 8) & 255;
+        data[i + 2] = (seed >>> 16) & 255;
+        data[i + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+      const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      const dt = new DataTransfer();
+      dt.items.add(new File([buf], "noisy-cover.png", { type: "image/png" }));
+      const input = document.querySelector("#thumb-input");
+      input.files = dt.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return buf.length;
+    });
+    assert(rawCoverBytes > 2_400_000, `Expected synthetic PNG cover > 2.4 MB, got ${rawCoverBytes} bytes`);
+    await frame.locator("#thumb-preview-wrap").waitFor({ state: "visible", timeout: 15000 });
+    const preparedMeta = await frame.evaluate(async () => {
+      const img = document.querySelector("#thumb-preview-img");
+      if (!img.complete) await new Promise((r) => { img.onload = r; });
+      return { width: img.naturalWidth, height: img.naturalHeight };
+    });
+    assert(
+      Math.max(preparedMeta.width, preparedMeta.height) <= 1280,
+      `Expected resized cover <= 1280px, got ${JSON.stringify(preparedMeta)}`,
+    );
+    await frame.locator("#btn-to-step-3").click();
+    const reviewCheck = await frame.evaluate(() => {
+      const summaryText = document.querySelector("#review-summary")?.innerText || "";
+      const tech = document.querySelector("#review-technical-details");
+      const progress = document.querySelector("#publish-progress-panel");
+      return {
+        channelText: document.querySelector("#review-channel")?.innerText || "",
+        hasHexInSummary: /0x[0-9a-fA-F]{4}/.test(summaryText),
+        hasPoolInSummary: /hosting pool|pool\s/i.test(summaryText),
+        techCollapsed: tech ? !tech.open : false,
+        progressHidden: Boolean(progress?.classList.contains("hidden")),
+      };
+    });
+    assert.deepEqual(reviewCheck, {
+      channelText: "Studio",
+      hasHexInSummary: false,
+      hasPoolInSummary: false,
+      techCollapsed: true,
+      progressHidden: true,
+    });
+    const publishCountBefore = publishes.length;
+    customPublishHandler = null;
+    await frame.locator("#legal-attest").check();
+    await frame.locator("#submit-button").click();
+    await frame.locator("#step-done.active #success-title").waitFor({ state: "visible", timeout: 10000 });
+    assert.equal(publishes.length, publishCountBefore + 1);
+    const largeCoverPayload = publishes.at(-1)?.protection?.listing?.thumbnail;
+    assert.equal(largeCoverPayload?.mime, "image/jpeg", `Expected JPEG cover payload, got ${largeCoverPayload?.mime}`);
+    assert(
+      typeof largeCoverPayload?.bytes_base64 === "string" && largeCoverPayload.bytes_base64.length < 1_700_000,
+      `Expected base64 cover payload < 1.7 MB, got ${largeCoverPayload?.bytes_base64?.length}`,
+    );
+    const decodedCoverBytes = Buffer.from(largeCoverPayload.bytes_base64, "base64").length;
+    console.log(`large cover resize check: ${rawCoverBytes}B PNG -> ${decodedCoverBytes}B JPEG (${largeCoverPayload.bytes_base64.length} base64 chars, ${preparedMeta.width}x${preparedMeta.height})`);
+
     assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join("; ")}`);
     console.log("creator-dialog-layout-smoke: OK");
   } finally {

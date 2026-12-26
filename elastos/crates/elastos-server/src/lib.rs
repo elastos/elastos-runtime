@@ -47,6 +47,7 @@ pub mod crypto;
 pub mod custody_cmd;
 pub(crate) mod custody_consent;
 pub(crate) mod custody_consent_protocol;
+pub mod custody_default_pool_startup;
 pub(crate) mod custody_node_card;
 pub(crate) mod custody_owner_requests;
 pub(crate) mod custody_pool_descriptor;

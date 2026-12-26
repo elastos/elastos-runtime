@@ -7,7 +7,7 @@
   <title>Elacity Creator · ElastOS</title>
   <script src="./elastos-theme.js"></script>
   <link rel="stylesheet" href="./elastos-ui.css">
-  <link rel="stylesheet" href="style.css?v=creator-20261223a">
+  <link rel="stylesheet" href="style.css?v=creator-20261226a">
 </head>
 <body>
   <section id="locked-shell" class="locked-shell hidden">
@@ -22,19 +22,13 @@
     <header class="creator-header">
       <div class="header-top">
         <div class="header-title-group">
-          <p class="eyebrow">Elacity Studio</p>
           <h1>Elacity Creator</h1>
         </div>
         <div class="header-actions">
           <div id="wallet-context-pill" class="wallet-context-pill" aria-live="polite">Checking wallet…</div>
-          <div class="draft-toolbar gated-hide">
-            <button id="save-draft-button" class="btn btn-sm" type="button" disabled>Save draft</button>
-            <button id="drafts-button" class="btn btn-sm btn-secondary" type="button" aria-haspopup="dialog">Drafts</button>
-          </div>
+          <button id="drafts-button" class="btn btn-sm btn-secondary gated-hide" type="button" aria-haspopup="dialog">Drafts</button>
         </div>
       </div>
-      <p id="draft-note" class="hint gated-hide" hidden>Saving a draft keeps a private copy in your Library.</p>
-      <p id="draft-status" class="status" role="status"></p>
 
       <nav id="studio-stepper" class="studio-stepper gated-hide" aria-label="Creator steps">
         <button type="button" class="stepper-item active" data-step-target="step-choose" aria-current="step">
@@ -74,9 +68,13 @@
     </details>
 
     <section id="public-ipfs-gate" class="card public-ipfs-gate" aria-live="polite">
-      <p class="eyebrow">Public metadata on IPFS</p>
-      <p id="public-ipfs-gate-text" class="gate-text">Checking public metadata sharing…</p>
-      <p id="public-ipfs-gate-detail" class="status err hidden"></p>
+      <p class="eyebrow">Public listing sharing</p>
+      <p id="public-ipfs-gate-text" class="gate-text">Checking listing sharing…</p>
+      <p id="public-ipfs-gate-detail" class="status hidden"></p>
+      <details id="public-ipfs-gate-tech" class="failure-details hidden">
+        <summary>Technical details</summary>
+        <p id="public-ipfs-gate-tech-text" class="hint"></p>
+      </details>
       <div id="public-ipfs-gate-actions" class="success-actions"></div>
     </section>
 
@@ -85,16 +83,13 @@
       <section id="step-choose" class="card studio-card form-card step-panel active gated-hide" role="tabpanel">
         <div class="step-head">
           <span class="step-badge">1</span>
-          <div>
-            <h2 class="step-title">Choose Asset &amp; Terms</h2>
-            <p class="hint">Pick your destination channel, upload a file, and set your price.</p>
-          </div>
+          <h2 class="step-title">Choose file &amp; pricing</h2>
         </div>
 
         <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose a file to protect and list">
           <strong id="drop-title" class="drop-title">Choose a file</strong>
           <p id="drop-meta" class="drop-meta">
-            <span id="drop-meta-text">Video, audio, images, PDFs &amp; text open in Player/Reader; archives download for offline use · up to 200 MiB · click or drop</span>
+            <span id="drop-meta-text">Video, audio, images, PDFs &amp; books · up to 200 MiB · click or drop</span>
             <span id="drop-badge" class="badge hidden"></span>
           </p>
           <input id="file-input" class="hidden" type="file" aria-label="Choose a file">
@@ -220,9 +215,9 @@
           </div>
         </div>
 
-        <div id="pool-readiness" class="field">
-          <p class="hint">Connect a hosting pool before uploading a file.</p>
-          <button id="pool-connect-button" class="btn" type="button">Connect default hosting pool</button>
+        <div id="pool-readiness" class="field hidden">
+          <p class="hint">Hosting network isn't connected yet.</p>
+          <button id="pool-connect-button" class="btn" type="button">Connect hosting pool</button>
         </div>
 
         <div id="pool-refresh" class="field hidden">
@@ -279,10 +274,10 @@
         </div>
 
         <div class="field">
-          <label for="thumb-input">Cover artwork <span class="optional-tag">(optional · max 2 MB)</span></label>
+          <label for="thumb-input">Cover artwork <span class="optional-tag">(optional)</span></label>
           <div id="thumb-drop" class="drop drop-compact" tabindex="0" role="button" aria-label="Choose a cover image">
             <strong id="thumb-drop-title" class="drop-title">Add a cover image</strong>
-            <p id="thumb-drop-meta" class="drop-meta">1280×720 recommended · click or drop</p>
+            <p id="thumb-drop-meta" class="drop-meta">1280×720 recommended · auto-optimized · click or drop</p>
             <input id="thumb-input" class="hidden" type="file" accept="image/*" aria-label="Choose a cover image">
           </div>
           <div id="thumb-preview-wrap" class="thumb-preview-wrap hidden">
@@ -346,17 +341,21 @@
             <div><dt>Title</dt><dd id="review-title">Protected content</dd></div>
             <div><dt>Channel</dt><dd id="review-channel">Choose a channel</dd></div>
             <div><dt>Terms</dt><dd id="review-terms-value">Enter price &amp; copies</dd></div>
-            <div><dt>Access &amp; rights</dt><dd id="review-access-value">Buy once (no resale)</dd></div>
-            <div><dt>Expected proceeds</dt><dd id="review-proceeds-value">—</dd></div>
+            <div><dt>Access</dt><dd id="review-access-value">Buy once (no resale)</dd></div>
+            <div><dt>Your proceeds</dt><dd id="review-proceeds-value">—</dd></div>
             <div><dt>Preview</dt><dd id="review-preview-value">Off</dd></div>
-            <div><dt>Hosting pool</dt><dd id="review-pool-value">Checking…</dd></div>
+            <div><dt>Visibility</dt><dd id="review-visibility-value">Shareable link only</dd></div>
           </dl>
 
-          <div id="visibility-badges" class="visibility-badges" aria-label="Publish destinations">
-            <span class="vis-pill" id="vis-chain">Base mint</span>
-            <span class="vis-pill" id="vis-link">Shareable elastos:// link</span>
-            <span class="vis-pill" id="vis-explore">Explore discovery</span>
-          </div>
+          <details id="review-technical-details" class="tech-progress">
+            <summary>Technical details</summary>
+            <dl class="failure-details-list">
+              <div><dt>Network</dt><dd id="review-network-value">Base</dd></div>
+              <div><dt>Channel contract</dt><dd id="review-channel-address">—</dd></div>
+              <div><dt>Hosting pool</dt><dd id="review-pool-value">Checking…</dd></div>
+              <div><dt>Sharing format</dt><dd id="review-share-format">Shareable elastos:// link</dd></div>
+            </dl>
+          </details>
 
           <div class="field">
             <label class="check">
@@ -370,15 +369,15 @@
         <button id="submit-button" class="btn btn-primary gated-hide" type="button" disabled>Protect and list</button>
         <p id="mint-permanence-hint" class="hint gated-hide">Minting on Base is permanent and cannot be undone once confirmed.</p>
 
-        <details class="tech-progress" open>
-          <summary>Protection progress</summary>
+        <details id="publish-progress-panel" class="tech-progress hidden">
+          <summary>Publishing progress</summary>
           <ul id="progress-steps" class="steps" aria-label="Progress">
-            <li data-stage="analyze"><span class="dot"></span> Analyze source</li>
-            <li data-stage="transcode" class="hidden"><span class="dot"></span> Prepare protected copy</li>
-            <li data-stage="encrypt"><span class="dot"></span> Encrypt and protect access</li>
-            <li data-stage="publish"><span class="dot"></span> Store on your Home</li>
-            <li data-stage="public_metadata"><span class="dot"></span> Publish metadata on IPFS</li>
-            <li data-stage="assemble"><span class="dot"></span> Assemble listing</li>
+            <li data-stage="analyze"><span class="dot"></span> Prepare file</li>
+            <li data-stage="transcode" class="hidden"><span class="dot"></span> Prepare playback copy</li>
+            <li data-stage="encrypt"><span class="dot"></span> Protect access</li>
+            <li data-stage="publish"><span class="dot"></span> Save on your Home</li>
+            <li data-stage="public_metadata"><span class="dot"></span> Publish listing details</li>
+            <li data-stage="assemble"><span class="dot"></span> Finish listing</li>
           </ul>
         </details>
 
@@ -405,6 +404,11 @@
           <button id="btn-back-to-2" class="btn btn-secondary" type="button">Back</button>
         </div>
       </section>
+    </div>
+
+    <div class="studio-draft-footer gated-hide">
+      <button id="save-draft-button" class="btn btn-sm btn-secondary" type="button" disabled>Save draft</button>
+      <p id="draft-status" class="status" role="status"></p>
     </div>
 
     <!-- Screen 4: Done Receipt -->
@@ -439,6 +443,7 @@
         <details class="result-tech-details">
           <summary>Technical Details</summary>
           <div class="details-body">
+            <p id="receipt-channel-address" class="mint-id"></p>
             <p id="mint-id-text" class="mint-id"></p>
             <p id="custody-delivery-status" class="hint" aria-live="polite" hidden></p>
             <button id="check-custody-delivery" class="btn" type="button" hidden>Check custody delivery</button>
@@ -457,6 +462,7 @@
 
   <dialog id="drafts-dialog" class="unfinished-dialog" aria-labelledby="draft-title">
     <h2 id="draft-title" class="unfinished-heading">Drafts</h2>
+    <p id="draft-note" class="hint">Saving a draft keeps a private copy in your Library.</p>
     <p id="draft-dialog-status" class="status" role="status"></p>
     <ul id="draft-list" class="unfinished-list"></ul>
     <button id="drafts-close" class="btn" type="button">Close</button>
@@ -470,6 +476,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="creator.js?v=creator-20261223a"></script>
+  <script type="module" src="creator.js?v=creator-20261226a"></script>
 </body>
 </html>
