@@ -254,6 +254,19 @@ function stlBytes() {
   return bytes;
 }
 
+/** A real CSV table with >50 data rows, quoted commas, and a searchable entry. */
+function csvBytes() {
+  const lines = ["Title,Location,Notes"];
+  for (let i = 1; i <= 75; i += 1) {
+    if (i === 62) {
+      lines.push('"Dawn chorus","Forest, north","Recorded ""early"""');
+    } else {
+      lines.push(`Track ${i},"Studio, room ${i}",Sample row ${i}`);
+    }
+  }
+  return Buffer.from(`${lines.join("\r\n")}\r\n`, "utf8");
+}
+
 const FIXTURES = new Map([
   [
     "11".repeat(32),
@@ -290,6 +303,10 @@ const FIXTURES = new Map([
   [
     "88".repeat(32),
     { label: "book right to left", contentType: "application/epub+zip", bytes: bookBytes({ direction: "rtl" }) },
+  ],
+  [
+    "aa".repeat(32),
+    { label: "table", contentType: "text/csv", bytes: csvBytes() },
   ],
 ]);
 
@@ -586,15 +603,36 @@ async function run() {
     let frame = await openCase(page, "11".repeat(32), port);
     let state = await frame.evaluate(() => ({
       kind: document.getElementById("reader-kind").textContent,
+      format: document.getElementById("reader-format").textContent,
+      formatHidden: document.getElementById("reader-format").hidden,
+      toolsHidden: document.getElementById("reader-view-tools").hidden,
+      zoomValue: document.getElementById("reader-zoom-value").textContent,
+      fullscreenDisabled: document.getElementById("reader-fullscreen").disabled,
+      fullscreenVisible: !document.getElementById("reader-fullscreen").hidden,
       status: document.getElementById("reader-status").textContent,
       controlsHidden: document.getElementById("reader-controls").hidden,
       source: document.querySelector(".image-sheet")?.getAttribute("src") || "",
       width: document.querySelector(".image-sheet")?.naturalWidth || 0,
+      renderedWidth: document.querySelector(".image-sheet")?.getBoundingClientRect().width || 0,
     }));
     assert(state.kind === "Picture", "a picture must be named a picture", state);
+    assert(!state.formatHidden && state.format === "PNG", "a PNG picture must show its PNG format badge", state);
+    assert(!state.toolsHidden && state.zoomValue === "100%", "a picture must expose zoom controls at 100%", state);
+    assert(state.fullscreenVisible && !state.fullscreenDisabled, "a picture must expose an enabled Fullscreen control", state);
     assert(state.source.startsWith("blob:"), "a picture must be drawn from a source this page minted", state);
     assert(state.width === 24, "the picture the reader drew must be the picture that was sent", state);
     assert(state.controlsHidden, "a picture has no pages to step through", state);
+    await frame.click("#reader-zoom-in");
+    const zoomedPic = await frame.evaluate(() => ({
+      zoomValue: document.getElementById("reader-zoom-value").textContent,
+      renderedWidth: document.querySelector(".image-sheet")?.getBoundingClientRect().width || 0,
+    }));
+    assert(zoomedPic.zoomValue === "125%", "clicking zoom in must show 125% for a picture", zoomedPic);
+    assert(
+      zoomedPic.renderedWidth > state.renderedWidth,
+      "zooming in a picture must increase its rendered width",
+      { before: state.renderedWidth, after: zoomedPic.renderedWidth },
+    );
 
     // --- words over more than one part ------------------------------------
     frame = await openCase(page, "22".repeat(32), port);
@@ -626,9 +664,13 @@ async function run() {
     frame = await openCase(page, "33".repeat(32), port);
     state = await frame.evaluate(() => ({
       kind: document.getElementById("reader-kind").textContent,
+      format: document.getElementById("reader-format").textContent,
+      formatHidden: document.getElementById("reader-format").hidden,
+      toolsHidden: document.getElementById("reader-view-tools").hidden,
       position: document.getElementById("reader-position").textContent,
       width: document.querySelector(".page-sheet")?.width || 0,
       height: document.querySelector(".page-sheet")?.height || 0,
+      renderedWidth: document.querySelector(".page-sheet")?.getBoundingClientRect().width || 0,
       previousDisabled: document.getElementById("reader-previous").disabled,
       nextDisabled: document.getElementById("reader-next").disabled,
       drawn: (() => {
@@ -643,10 +685,29 @@ async function run() {
       })(),
     }));
     assert(state.kind === "Document", "a document must be named a document", state);
+    assert(!state.formatHidden && state.format === "PDF", "a PDF document must show its PDF format badge", state);
+    assert(!state.toolsHidden, "a PDF document must expose zoom controls", state);
     assert(state.position === "Page 1 of 2", "a two-page document opens on its first page", state);
     assert(state.width > 0 && state.height > 0, "a document page must be drawn at a real size", state);
     assert(state.drawn > 0, "a document page must actually have something drawn on it", state);
     assert(state.previousDisabled && !state.nextDisabled, "the first page steps forward only", state);
+    await frame.click("#reader-zoom-in");
+    await frame.waitForFunction(() => document.getElementById("reader-zoom-value")?.textContent === "125%");
+    const pdfZoomIn = await frame.evaluate(() => document.querySelector(".page-sheet")?.getBoundingClientRect().width || 0);
+    assert(
+      pdfZoomIn > state.renderedWidth,
+      "zooming in a PDF must increase its rendered width",
+      { before: state.renderedWidth, after: pdfZoomIn },
+    );
+    await frame.click("#reader-zoom-out");
+    await frame.click("#reader-zoom-out");
+    await frame.waitForFunction(() => document.getElementById("reader-zoom-value")?.textContent === "75%");
+    const pdfZoomOut = await frame.evaluate(() => document.querySelector(".page-sheet")?.getBoundingClientRect().width || 0);
+    assert(
+      pdfZoomOut < state.renderedWidth,
+      "zooming out a PDF to 75% must decrease its rendered width",
+      { before: state.renderedWidth, after: pdfZoomOut },
+    );
     await frame.click("#reader-next");
     await frame.waitForFunction(
       () => document.getElementById("reader-position").textContent === "Page 2 of 2",
@@ -657,6 +718,38 @@ async function run() {
       nextDisabled: document.getElementById("reader-next").disabled,
     }));
     assert(!state.previousDisabled && state.nextDisabled, "the last page steps back only", state);
+
+    // --- a CSV table with pagination and search ---------------------------
+    frame = await openCase(page, "aa".repeat(32), port);
+    state = await frame.evaluate(() => ({
+      format: document.getElementById("reader-format").textContent,
+      formatHidden: document.getElementById("reader-format").hidden,
+      headers: Array.from(document.querySelectorAll(".csv-table thead th")).map((th) => th.textContent),
+      rowCount: document.querySelectorAll(".csv-table tbody tr").length,
+      summary: document.querySelector(".csv-summary")?.textContent || "",
+      pageStatus: document.querySelector(".csv-page-status")?.textContent || "",
+      nextDisabled: document.querySelector(".csv-pager button:last-of-type")?.disabled ?? true,
+    }));
+    assert(!state.formatHidden && state.format === "CSV", "a CSV file must show its CSV format badge", state);
+    assert(state.headers.join(",") === "Title,Location,Notes", "CSV headers must match the first row", state);
+    assert(state.rowCount === 50, "CSV page 1 must render 50 paginated rows", state);
+    assert(state.summary.includes("75 rows"), "CSV summary must report total row count", state);
+    assert(state.pageStatus === "Page 1 of 2" && !state.nextDisabled, "CSV pager must enable Next on page 1 of 2", state);
+    await frame.fill(".csv-search", "Dawn chorus");
+    const csvFiltered = await frame.evaluate(() => ({
+      rowCount: document.querySelectorAll(".csv-table tbody tr").length,
+      cells: Array.from(document.querySelectorAll(".csv-table tbody tr td")).map((td) => td.textContent),
+      summary: document.querySelector(".csv-summary")?.textContent || "",
+    }));
+    assert(csvFiltered.rowCount === 1, "CSV search must filter across all pages down to Dawn chorus", csvFiltered);
+    assert(
+      csvFiltered.cells[0] === "Dawn chorus" &&
+        csvFiltered.cells[1] === "Forest, north" &&
+        csvFiltered.cells[2] === 'Recorded "early"',
+      "CSV quoted commas and escaped quotes must round-trip cleanly",
+      csvFiltered,
+    );
+    assert(csvFiltered.summary.includes("1 match"), "CSV summary must show match count after search", csvFiltered);
 
     // --- a comic, in reading order ----------------------------------------
     frame = await openCase(page, "44".repeat(32), port);

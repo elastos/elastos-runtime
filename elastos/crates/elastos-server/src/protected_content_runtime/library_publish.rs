@@ -695,6 +695,7 @@ pub(super) fn load_runtime_prepared_media_v2(
 
 #[derive(Clone)]
 pub(crate) struct RuntimeCustodyLibrarySourceInput {
+    pub expected_revision: Option<String>,
     pub object_uri: String,
     pub principal_id: String,
     pub source_file_path: PathBuf,
@@ -752,7 +753,15 @@ pub(super) async fn prepare_runtime_custody_library_source(
         &source.object_uri,
         &source.source_file_path,
     )?;
+    // The source may change while this request waits for the lock or Wallet.
+    // Check the snapshot that will actually be encrypted and excerpted.
     let source_object_digest = runtime_media_source_digest(&source_bytes);
+    if let Some(revision) = &source.expected_revision {
+        anyhow::ensure!(
+            revision == &format!("rev:{}", hex::encode(source_object_digest.as_bytes())),
+            "library object revision precondition failed"
+        );
+    }
     let expected = RuntimeMediaPreparationRecord::new(
         &source.principal_id,
         &source.object_uri,
@@ -935,7 +944,15 @@ pub(super) async fn prepare_runtime_custody_library_source(
     journal
         .mark_media_preparation_effect_started(record.request_id())
         .map_err(|_| anyhow::anyhow!(RUNTIME_MEDIA_PREPARATION_RECONCILIATION_MESSAGE))?;
-    let output = match invoke_runtime_media_provider_prepare(registry, record.operation_id()).await
+    let output = match invoke_runtime_media_provider_prepare(
+        registry,
+        record.operation_id(),
+        source
+            .listing
+            .as_ref()
+            .and_then(|listing| listing.preview_seconds),
+    )
+    .await
     {
         Ok(output) => output,
         Err(RuntimeMediaProviderPrepareError::Settled(failure)) => {
@@ -1010,7 +1027,8 @@ pub(crate) async fn publish_runtime_custody_library_source(
 )> {
     match prepare_runtime_custody_library_source(data_dir, registry.as_ref(), &source).await? {
         RuntimeLibraryMediaPreparation::Prepared(prepared) => {
-            let input = prepared.input;
+            let mut input = prepared.input;
+            pending_terms::preview::attach(data_dir, &mut input, &prepared.operation_root, false)?;
             let facts = publish_runtime_custody_library_object(
                 data_dir,
                 Arc::clone(&registry),
@@ -1051,7 +1069,7 @@ pub(crate) async fn publish_runtime_custody_library_source(
             {
                 anyhow::bail!("Runtime custody mint draft is not a media identity");
             }
-            let input = RuntimeCustodyLibraryPublishInput {
+            let mut input = RuntimeCustodyLibraryPublishInput {
                 object_uri: source.object_uri,
                 principal_id: source.principal_id,
                 listing: source.listing,
@@ -1066,6 +1084,9 @@ pub(crate) async fn publish_runtime_custody_library_source(
                 source_storage: source.source_storage,
                 pool_did: source.pool_did,
             };
+            if persisted.creator_state().is_none() {
+                pending_terms::preview::attach(data_dir, &mut input, &operation_root, true)?;
+            }
             let facts = load_completed_runtime_mint_facts(&journal, &input, mint_id)?;
             if operation_root.exists() {
                 fs::remove_dir_all(&operation_root)

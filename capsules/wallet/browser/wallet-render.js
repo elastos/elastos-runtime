@@ -59,7 +59,7 @@ export function createWalletRender({ statusNode }) {
   };
 }
 
-const SAFE_WALLET_UI_COPY = /^(?:Transaction sent(?:\.|:\s*0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4})|Confirm with your passkey to sign\.|Confirm with your passkey to allow account access\.|Use a dot \(\.\) for decimals\.|Enter a valid amount(?: and address| greater than zero)?\.|Enter an address name\.|Amount supports at most 18 decimal places\.|Amount is too large\.|Address copied\.|Nothing to copy\.|Account access allowed\.|Request signed\.|Request rejected\.|Request dismissed\. This does not cancel the transaction in your wallet\. Check your wallet before making a new request\.|Rejecting request\.|Dismissing request\.|Wallet could not load your requests\.|Wallet could not refresh other requests\.|Could not open this request\. Refresh Wallet and try again\.|Review this request\.|This request is unavailable\. Check Activity and any wallet you used, then go back to the app and start a new request\.|This address type is not available yet\.|This is not a valid Wallet recovery key\.|Open Wallet from Home(?:\s+to verify your passkey)?\.|Paste a Wallet recovery key\.|Recovery key must be valid JSON\.|Wallet recovery key imported\. Save a new Recovery Kit in System to include this address\.|Home returned an invalid wallet result\.|Approval method added\.|Passkey verification (?:timed out|failed|returned an invalid result|is unavailable in this browser|returned an invalid challenge|did not return step-up proof)\.|Create an account before receiving funds\.|This EVM address can receive assets on supported EVM networks\. Always choose the correct chain in the sending wallet\.|Send only (?:Bitcoin|EVM|[A-Za-z0-9 -]{1,24}) assets to this address\. Other assets may be lost\.)$/;
+const SAFE_WALLET_UI_COPY = /^(?:Transaction (?:sent|confirmed|reverted)(?:\.|:\s*0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4})|Transaction submitted(?:\s*—\s*awaiting confirmation\.|:\s*0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4})|Approved — awaiting broadcast\.|Transaction outcome unknown — check network status before retrying\.|No earlier payment was recorded\. You can send again\.|Confirm with your passkey to sign\.|Confirm with your passkey to allow account access\.|Use a dot \(\.\) for decimals\.|Enter a valid amount(?: and address| greater than zero)?\.|Enter an address name\.|Amount supports at most 18 decimal places\.|Amount is too large\.|Address copied\.|Nothing to copy\.|Account access allowed\.|Request signed\.|Request rejected\.|Request dismissed\. This does not cancel the transaction in your wallet\. Check your wallet before making a new request\.|Rejecting request\.|Dismissing request\.|Wallet could not load your requests\.|Wallet could not refresh other requests\.|Could not open this request\. Refresh Wallet and try again\.|Review this request\.|This request is unavailable\. Check Activity and any wallet you used, then go back to the app and start a new request\.|This address type is not available yet\.|This is not a valid Wallet recovery key\.|Open Wallet from Home(?:\s+to verify your passkey)?\.|Paste a Wallet recovery key\.|Recovery key must be valid JSON\.|Wallet recovery key imported\. Save a new Recovery Kit in System to include this address\.|Home returned an invalid wallet result\.|Approval method added\.|Passkey verification (?:timed out|failed|returned an invalid result|is unavailable in this browser|returned an invalid challenge|did not return step-up proof)\.|Create an account before receiving funds\.|This EVM address can receive assets on supported EVM networks\. Always choose the correct chain in the sending wallet\.|Send only (?:Bitcoin|EVM|[A-Za-z0-9 -]{1,24}) assets to this address\. Other assets may be lost\.)$/;
 
 const SAFE_RUNTIME_WALLET_HTTP_ERRORS = new Set([
   "Not enough funds to cover this amount plus network gas.",
@@ -70,6 +70,8 @@ const SAFE_RUNTIME_WALLET_HTTP_ERRORS = new Set([
   "Amount is too large.",
   "Amount supports at most 18 decimal places.",
   "Enter a valid amount greater than zero.",
+  "This send request does not match an earlier send with the same intent.",
+  "Invalid send intent identifier.",
   "Selected wallet address is not linked on this Home.",
   "This address requires passkey signing on this device.",
   "Wallet network service is temporarily unavailable.",
@@ -138,15 +140,15 @@ export function accountCard(account, displayedAccountId = "", { privacyMode, pri
   identity.className = "wallet-account-identity";
   const title = document.createElement("div");
   title.className = "wallet-card-title";
-  const addressText = account.network
-    ? `${shortAddress(account.address)} (${account.network})`
-    : shortAddress(account.address);
+  const sub = document.createElement("div");
+  sub.className = "wallet-card-sub";
+  sub.append(textNode("span", shortAddress(account.address), "wallet-card-address"));
+  if (account.network) {
+    sub.append(textNode("span", account.network, "wallet-card-network"));
+  }
   const accountLabel = textNode("strong", accountDisplayName(account), "wallet-card-name");
   accountLabel.dir = "auto";
-  title.append(
-    accountLabel,
-    textNode("span", addressText, "wallet-card-address"),
-  );
+  title.append(accountLabel, sub);
   const display = walletDisplay(account);
   if (!isPasskeyManagedAccount(account) && display.name !== accountDisplayName(account)) {
     const name = textNode("span", display.name, "wallet-display-name");
@@ -288,6 +290,10 @@ export function copyButton(value) {
   button.className = "wallet-copy-button";
   button.type = "button";
   button.textContent = shortAddress(value);
+  // The visible text is a shortened address: the name says what the button
+  // does and keeps the visible text in it.
+  button.setAttribute("aria-label", `Copy address ${shortAddress(value)}`);
+  button.title = "Copy address";
   button.dataset.walletCopyAddress = value;
   return button;
 }

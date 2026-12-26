@@ -1,5 +1,10 @@
 use super::*;
 
+#[path = "custody_buy/stage_helpers.rs"]
+mod stage_helpers;
+use stage_helpers::{classify_purchase_completion_error, should_retire_purchase_stage_outcome};
+pub(in crate::api::gateway) use stage_helpers::{pending_stages, runtime_custody_buy_stage_answer};
+
 /// Carry how far a purchase has got out to the caller, keeping the stable
 /// sentence outermost for the consumers that still read it.
 ///
@@ -163,6 +168,7 @@ fn merge_json_object(target: &mut serde_json::Value, extra: serde_json::Value) {
     }
 }
 
+#[cfg(test)]
 pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request(
     principal_id: &str,
     buyer_account: &RuntimeCustodyCreatorAccount,
@@ -170,6 +176,48 @@ pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request(
     offer: &crate::protected_content_market::RuntimeMarketOffer,
     binding: &RuntimePurchaseBinding<'_>,
     stage: &ResolvedProtectedContentPurchaseStep,
+) -> anyhow::Result<RuntimeTransactionRequest> {
+    runtime_custody_purchase_transaction_request_with_token(
+        principal_id,
+        buyer_account,
+        item,
+        offer,
+        binding,
+        stage,
+        None,
+    )
+}
+
+pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request_with_token(
+    principal_id: &str,
+    buyer_account: &RuntimeCustodyCreatorAccount,
+    item: &crate::protected_content_market::RuntimeMarketItem,
+    offer: &crate::protected_content_market::RuntimeMarketOffer,
+    binding: &RuntimePurchaseBinding<'_>,
+    stage: &ResolvedProtectedContentPurchaseStep,
+    token_display: Option<&(String, u8)>,
+) -> anyhow::Result<RuntimeTransactionRequest> {
+    let token_ref = token_display.as_ref().map(|(s, d)| (s.as_str(), *d));
+    let approval_reason = purchase_approval_reason(&stage.stage, &offer.price, token_ref, binding);
+    runtime_custody_purchase_transaction_request_with_reason(
+        principal_id,
+        buyer_account,
+        item,
+        offer,
+        binding,
+        stage,
+        approval_reason,
+    )
+}
+
+fn runtime_custody_purchase_transaction_request_with_reason(
+    principal_id: &str,
+    buyer_account: &RuntimeCustodyCreatorAccount,
+    item: &crate::protected_content_market::RuntimeMarketItem,
+    offer: &crate::protected_content_market::RuntimeMarketOffer,
+    binding: &RuntimePurchaseBinding<'_>,
+    stage: &ResolvedProtectedContentPurchaseStep,
+    approval_reason: String,
 ) -> anyhow::Result<RuntimeTransactionRequest> {
     let (domain, binding_stable_fields, binding_metadata_fields) = match binding {
         RuntimePurchaseBinding::ListingPackage {
@@ -245,7 +293,7 @@ pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request(
         to: stage.to.clone(),
         value: stage.value.clone(),
         data: stage.data.clone(),
-        approval_reason: "Buy protected content access".to_string(),
+        approval_reason,
         metadata,
     };
     let request_binding = transaction_request_binding(&request);
@@ -258,7 +306,8 @@ pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request(
     Ok(request)
 }
 
-pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request_with_token(
     principal_id: &str,
     buyer_account: &RuntimeCustodyCreatorAccount,
     item: &crate::protected_content_market::RuntimeMarketItem,
@@ -266,20 +315,38 @@ pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request(
     binding: &RuntimePurchaseBinding<'_>,
     stage: &crate::protected_content_runtime::RuntimeCustodyPurchaseStageRecord,
     expected_stage: &str,
+    token_display: Option<&(String, u8)>,
 ) -> anyhow::Result<RuntimeTransactionRequest> {
-    let request = runtime_custody_purchase_transaction_request(
+    let step = ResolvedProtectedContentPurchaseStep {
+        stage: stage.stage.clone(),
+        to: stage.to.clone(),
+        value: stage.value.clone(),
+        data: stage.data.clone(),
+    };
+    let mut request = runtime_custody_purchase_transaction_request_with_token(
         principal_id,
         buyer_account,
         item,
         offer,
         binding,
-        &ResolvedProtectedContentPurchaseStep {
-            stage: stage.stage.clone(),
-            to: stage.to.clone(),
-            value: stage.value.clone(),
-            data: stage.data.clone(),
-        },
+        &step,
+        token_display,
     )?;
+    if stage.effect_id != request.effect_id {
+        // Pre-upgrade in-flight purchases persisted the legacy shared reason.
+        let legacy = runtime_custody_purchase_transaction_request_with_reason(
+            principal_id,
+            buyer_account,
+            item,
+            offer,
+            binding,
+            &step,
+            "Buy protected content access".to_string(),
+        )?;
+        if stage.effect_id == legacy.effect_id {
+            request = legacy;
+        }
+    }
     if stage.stage != expected_stage
         || stage.effect_id != request.effect_id
         || stage.approval_request_id != wallet_request_id(&request.effect_id, "approval")
@@ -474,7 +541,7 @@ pub(in crate::api::gateway) async fn resolve_runtime_custody_purchase_access(
         &listing.network,
         &listing.chain_namespace,
         content_access_id_hex,
-        buyer_account,
+        &buyer_account.address,
         request_id,
         None,
     )
@@ -522,7 +589,7 @@ pub(in crate::api::gateway) async fn resolve_runtime_custody_item_access(
         network,
         chain_namespace,
         kid,
-        buyer_account,
+        &buyer_account.address,
         request_id,
         None,
     )
@@ -554,7 +621,7 @@ pub(in crate::api::gateway) async fn resolve_runtime_custody_finalized_grant(
         network,
         chain_namespace,
         kid,
-        buyer_account,
+        &buyer_account.address,
         request_id,
         None,
     )
@@ -565,56 +632,9 @@ pub(in crate::api::gateway) async fn resolve_runtime_custody_finalized_grant(
     Ok(RuntimeCustodyFinalizedGrant::NotGranted)
 }
 
-/// Whether `buyer_account` holds access to `item` itself -- asked by the item
-/// (`AuthorityGateway.hasAccess(accessor, ledger, tokenId)`, R50), so it
-/// needs no KID -- corroborated exactly like the KID-keyed read and at the
-/// same block (`latest`, pinned and agreed across sources).
-///
-/// `Ok(None)` only for a real "no access". A chain that could not answer is
-/// `RuntimeCustodyAccessUnanswered`, as for the KID-keyed read.
-pub(in crate::api::gateway) async fn resolve_runtime_market_item_access(
-    state: &GatewayState,
-    item: &crate::protected_content_market::RuntimeMarketItem,
-    buyer_account: &RuntimeCustodyCreatorAccount,
-    request_id: &str,
-) -> anyhow::Result<Option<ResolvedProtectedContentPurchaseAccess>> {
-    let response = wallet_chain_provider_data(
-        state,
-        serde_json::json!({
-            "op": "resolve_protected_content_item_access",
-            "request_id": request_id,
-            "network": item.network,
-            "wallet": buyer_account.address,
-            "ledger": item.ledger,
-            "token_id": item.token_id,
-            "block": "latest",
-        }),
-    )
-    .await
-    .map_err(|(status, message)| {
-        anyhow::Error::new(RuntimeCustodyAccessUnanswered { status, message })
-    })?;
-    let access: ResolvedProtectedContentPurchaseAccess =
-        serde_json::from_value(response).map_err(purchase_unavailable!())?;
-    if access.schema != "elastos.chain.protected-content-item-access/v1"
-        || access.request_id != request_id
-        || access.network != item.network
-        || access.chain_id != runtime_custody_purchase_chain_id(&item.chain_namespace)?
-        || !access.wallet.eq_ignore_ascii_case(&buyer_account.address)
-        || access.content_access_id.is_some()
-        || !access
-            .ledger
-            .as_deref()
-            .is_some_and(|ledger| ledger.eq_ignore_ascii_case(&item.ledger))
-        || !access
-            .token_id
-            .as_deref()
-            .is_some_and(|token_id| token_id.eq_ignore_ascii_case(&item.token_id))
-    {
-        return Err(purchase_unavailable_missing!()());
-    }
-    Ok(access.has_access.then_some(access))
-}
+#[path = "unlisted.rs"]
+mod unlisted;
+pub(in crate::api::gateway) use unlisted::*;
 
 /// The chain provider could not answer an access question at all. Distinct
 /// from an answer of "no", which is `Ok(None)`.
@@ -645,7 +665,7 @@ async fn runtime_custody_access_on_chain(
     network: &str,
     chain_namespace: &str,
     content_access_id_hex: &str,
-    buyer_account: &RuntimeCustodyCreatorAccount,
+    wallet: &str,
     request_id: &str,
     block: Option<&'static str>,
 ) -> anyhow::Result<Option<ResolvedProtectedContentPurchaseAccess>> {
@@ -653,13 +673,13 @@ async fn runtime_custody_access_on_chain(
         "op": "resolve_protected_content_purchase_access",
         "request_id": request_id,
         "network": network,
-        "wallet": buyer_account.address,
+        "wallet": wallet,
         "content_access_id": content_access_id_hex,
     });
     if let Some(block) = block {
         request["block"] = serde_json::Value::String(block.to_string());
     }
-    let response = wallet_chain_provider_data(state, request).await;
+    let response = market_chain_provider_data(state, request).await;
     let response = match response {
         Ok(response) => response,
         Err((status, message)) => {
@@ -685,7 +705,7 @@ async fn runtime_custody_access_on_chain(
         || access.request_id != request_id
         || access.network != network
         || access.chain_id != runtime_custody_purchase_chain_id(chain_namespace)?
-        || !access.wallet.eq_ignore_ascii_case(&buyer_account.address)
+        || !access.wallet.eq_ignore_ascii_case(wallet)
         || !access
             .content_access_id
             .as_deref()
@@ -713,6 +733,8 @@ pub(in crate::api::gateway) enum RuntimeCustodyPurchaseStageOutcome {
     AwaitingChainSettlement(Option<String>),
     /// The person declined. Nothing was signed, so nothing can arrive later.
     Declined,
+    /// An unanswered unsigned approval expired before anything was signed.
+    Expired,
     /// The request reached an external wallet and its result is unknown.
     AwaitingExternalWalletResult,
     /// The transaction can no longer land because its wallet nonce was spent.
@@ -740,6 +762,16 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
                 == super::gateway_transaction_effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED =>
         {
             return Ok(RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult);
+        }
+        Err((status, message))
+            if status == StatusCode::BAD_REQUEST
+                && message == super::gateway_transaction_effects::TRANSACTION_APPROVAL_EXPIRED =>
+        {
+            tracing::warn!(
+                effect_id = %request.effect_id,
+                "runtime custody purchase: unsigned approval expired before signing"
+            );
+            return Ok(RuntimeCustodyPurchaseStageOutcome::Expired);
         }
         Err(error) => {
             if let Some(refusal) =
@@ -781,53 +813,47 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
         // its own id, so a window that closed becomes a fresh ask rather than
         // a dead end; a refusal is never re-raised, and saying so lets an app
         // offer a new purchase instead of a retry that cannot work.
-        Err((status, message))
-            if status == StatusCode::BAD_REQUEST
-                && (message
-                    == super::gateway_transaction_effects::TRANSACTION_APPROVAL_REJECTED
-                    || message
-                        == super::gateway_transaction_effects::TRANSACTION_APPROVAL_EXPIRED) =>
-        {
-            tracing::warn!(
-                effect_id = %request.effect_id,
-                "runtime custody purchase: wallet approval closed without completing"
-            );
-            return Ok(RuntimeCustodyPurchaseStageOutcome::Declined);
-        }
-        Err((_, message))
-            if message
-                == super::gateway_transaction_effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED
-                || message
-                    == super::gateway_transaction_effects::TRANSACTION_PURCHASE_OUTCOME_UNKNOWN =>
-        {
-            return Ok(RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult);
-        }
-        Err((status, message))
-            if status == StatusCode::CONFLICT
-                && message
-                    == super::gateway_transaction_effects::TRANSACTION_EFFECT_CANNOT_LAND =>
-        {
-            return Ok(RuntimeCustodyPurchaseStageOutcome::CannotLand);
-        }
-        // Signed and sent, and the Chain's sources have not seen it yet. Asking
-        // again reconciles the same transaction; nothing is signed or sent.
-        Err(error) if chain_has_not_seen_transaction(&error) => {
-            tracing::warn!(
-                effect_id = %request.effect_id,
-                error = %error.1,
-                "runtime custody purchase: the Chain has not seen the transaction yet"
-            );
-            return Ok(awaiting_chain());
-        }
-        Err((status, message)) => {
-            tracing::warn!(
-                effect_id = %request.effect_id,
-                %status,
-                %message,
-                "runtime custody purchase: transaction effect completion failed"
-            );
-            return Err(purchase_unavailable!()(format!("{status}: {message}")));
-        }
+        Err(error) => match classify_purchase_completion_error(&error) {
+            Some(RuntimeCustodyPurchaseStageOutcome::Declined) => {
+                tracing::warn!(
+                    effect_id = %request.effect_id,
+                    "runtime custody purchase: wallet approval was rejected"
+                );
+                return Ok(RuntimeCustodyPurchaseStageOutcome::Declined);
+            }
+            Some(RuntimeCustodyPurchaseStageOutcome::Expired) => {
+                tracing::warn!(
+                    effect_id = %request.effect_id,
+                    "runtime custody purchase: unsigned wallet approval expired"
+                );
+                return Ok(RuntimeCustodyPurchaseStageOutcome::Expired);
+            }
+            Some(RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult) => {
+                return Ok(RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult);
+            }
+            Some(RuntimeCustodyPurchaseStageOutcome::CannotLand) => {
+                return Ok(RuntimeCustodyPurchaseStageOutcome::CannotLand);
+            }
+            Some(RuntimeCustodyPurchaseStageOutcome::AwaitingChainSettlement(_)) => {
+                tracing::warn!(
+                    effect_id = %request.effect_id,
+                    error = %error.1,
+                    "runtime custody purchase: awaiting Chain reconciliation for broadcast transaction"
+                );
+                return Ok(awaiting_chain());
+            }
+            Some(other) => return Ok(other),
+            None => {
+                let (status, message) = error;
+                tracing::warn!(
+                    effect_id = %request.effect_id,
+                    %status,
+                    %message,
+                    "runtime custody purchase: transaction effect completion failed"
+                );
+                return Err(purchase_unavailable!()(format!("{status}: {message}")));
+            }
+        },
     };
     if completion.receipt.is_none()
         || completion.completion_pending
@@ -856,82 +882,6 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
     Ok(RuntimeCustodyPurchaseStageOutcome::Confirmed(Box::new(
         completion,
     )))
-}
-
-/// Turn what a stage did into the answer its caller returns.
-///
-/// Only `Confirmed` continues the purchase, and its caller has already taken
-/// that arm; everything else is a wait or a refusal that names the stage it
-/// belongs to, so a buyer is told which approval is outstanding rather than
-/// that something is pending.
-pub(in crate::api::gateway) fn runtime_custody_buy_stage_answer(
-    outcome: RuntimeCustodyPurchaseStageOutcome,
-    stage: crate::protected_content_runtime::RuntimeCustodyBuyStage,
-    buyer_account: &RuntimeCustodyCreatorAccount,
-    line: u32,
-) -> anyhow::Error {
-    match outcome {
-        RuntimeCustodyPurchaseStageOutcome::Confirmed(_) => purchase_unavailable_missing!()(),
-        RuntimeCustodyPurchaseStageOutcome::AwaitingApproval => runtime_custody_buy_progress(
-            crate::protected_content_runtime::RuntimeCustodyBuyProgress::awaiting_approval(
-                stage,
-                buyer_account.external_signer,
-                buyer_account.connector_id.as_deref(),
-            ),
-            line,
-        ),
-        RuntimeCustodyPurchaseStageOutcome::AwaitingChainSettlement(fee_replacement) => {
-            runtime_custody_buy_progress(
-                crate::protected_content_runtime::RuntimeCustodyBuyProgress::waiting(
-                    crate::protected_content_runtime::RuntimeCustodyBuyStage::ChainSettlement,
-                )
-                .with_fee_replacement(fee_replacement),
-                line,
-            )
-        }
-        RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult => {
-            runtime_custody_buy_progress(
-                crate::protected_content_runtime::RuntimeCustodyBuyProgress::waiting(
-                    crate::protected_content_runtime::RuntimeCustodyBuyStage::ExternalWalletResult,
-                ),
-                line,
-            )
-        }
-        RuntimeCustodyPurchaseStageOutcome::CannotLand => {
-            runtime_market_buy_refused(RuntimeMarketBuyRefusal::TransactionCannotLand, line)
-        }
-        // A refusal is not a wait. It keeps the unavailable message rather than
-        // the pending one, so a caller polling for settlement stops.
-        RuntimeCustodyPurchaseStageOutcome::Declined => anyhow::Error::new(
-            crate::protected_content_runtime::RuntimeCustodyBuyProgress::declined(),
-        )
-        .context(crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE),
-    }
-}
-
-/// The confirmed approval and buy stages currently recorded on a `Pending`
-/// purchase. `runtime_custody_buy_via_gateway` returns the terminal response
-/// as soon as it observes `Complete` (before ever reaching a stage-progress
-/// read), so every caller of this function has already ruled that out --
-/// panicking on it rather than defaulting to "nothing confirmed yet" matters,
-/// because `None` here is exactly the value that would re-enable re-driving
-/// an already-confirmed (or already-complete) stage.
-pub(in crate::api::gateway) fn pending_stages(
-    progress: &crate::protected_content_runtime::RuntimeCustodyPurchaseProgress,
-) -> (
-    Option<crate::protected_content_runtime::RuntimeCustodyConfirmedPurchaseStage>,
-    Option<crate::protected_content_runtime::RuntimeCustodyConfirmedPurchaseStage>,
-) {
-    match progress {
-        crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
-            confirmed_approval,
-            confirmed_buy,
-        } => (confirmed_approval.clone(), confirmed_buy.clone()),
-        crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
-        | crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Granted { .. } => {
-            unreachable!("terminal purchases return early before reaching stage-progress reads")
-        }
-    }
 }
 
 /// Rebuild the local copy of an item this principal owns.
@@ -1093,28 +1043,32 @@ async fn runtime_custody_market_copy_mint(
         &item.token_id,
     )
     .map_err(download_unavailable!())?;
-    let purchase = match purchase {
-        Some(purchase)
-            if matches!(
-                purchase.progress,
-                crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
-            ) =>
-        {
-            purchase
-        }
-        Some(_) => return Err(download_denied_missing!()()),
-        None => {
-            return runtime_custody_granted_copy_mint(
-                state,
-                authority,
-                registry,
-                principal_id,
-                item,
-            )
-            .await
-        }
-    };
-    match adopt_runtime_market_purchase(state, registry, principal_id, &purchase)
+    if purchase.as_ref().is_some_and(|p| {
+        !matches!(
+            p.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+        )
+    }) {
+        return Err(download_denied_missing!()());
+    }
+    unlisted::open_home_item(
+        state,
+        authority,
+        registry,
+        principal_id,
+        item,
+        purchase.as_ref(),
+    )
+    .await
+}
+
+async fn open_completed_copy(
+    state: &GatewayState,
+    registry: &Arc<ProviderRegistry>,
+    principal_id: &str,
+    purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
+) -> anyhow::Result<String> {
+    match adopt_runtime_market_purchase(state, registry, principal_id, purchase, true)
         .await
         .map_err(download_unavailable!())?
     {
@@ -1146,7 +1100,7 @@ async fn runtime_custody_market_copy_mint(
 /// that cannot answer is unavailable; only its "no" is `no_access`.
 async fn runtime_custody_granted_copy_mint(
     state: &GatewayState,
-    authority: &RuntimeWalletAuthority,
+    account: &RuntimeCustodyCreatorAccount,
     registry: &Arc<ProviderRegistry>,
     principal_id: &str,
     claim: &crate::protected_content_market::RuntimeMarketBuyItemClaim,
@@ -1197,15 +1151,12 @@ async fn runtime_custody_granted_copy_mint(
         tracing::debug!("runtime custody download: the request misnames the item");
         return Err(download_denied_missing!()());
     }
-    let account = resolve_runtime_custody_buyer_account(state, authority, &item.chain_namespace)
-        .await
-        .map_err(download_denied!())?;
     let access = runtime_custody_download_grant(
         state,
         &item.chain_namespace,
         &item.network,
         kid,
-        &account,
+        account,
         &format!("download-grant:{}:{}", item.ledger, item.token_id),
     )
     .await?;
@@ -1414,15 +1365,20 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
                     .await?;
             let purchase_plan = resolve_runtime_custody_purchase_plan(state, &item, &offer).await?;
             let mut steps = purchase_plan.steps.iter();
+            let token_display =
+                resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token)
+                    .await;
+            let token_display_ref = token_display.as_ref();
             let approval_request = match purchase_plan.steps.as_slice() {
                 [approval, buy] if approval.stage == "approval" && buy.stage == "buy" => {
-                    Some(runtime_custody_purchase_transaction_request(
+                    Some(runtime_custody_purchase_transaction_request_with_token(
                         &input.principal_id,
                         &buyer_account,
                         &item,
                         &offer,
                         &binding,
                         approval,
+                        token_display_ref,
                     )?)
                 }
                 [buy] if buy.stage == "buy" => None,
@@ -1431,13 +1387,14 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
             let buy_step = steps
                 .next_back()
                 .ok_or_else(purchase_unavailable_missing!())?;
-            let buy_request = runtime_custody_purchase_transaction_request(
+            let buy_request = runtime_custody_purchase_transaction_request_with_token(
                 &input.principal_id,
                 &buyer_account,
                 &item,
                 &offer,
                 &binding,
                 buy_step,
+                token_display_ref,
             )?;
             let purchase = crate::protected_content_runtime::RuntimeCustodyPurchaseRecord {
                 attempt_id: attempt_id.clone(),
@@ -1496,11 +1453,14 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         _ => return Err(purchase_denied_missing!()()),
     };
 
+    let token_display =
+        resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token).await;
+    let token_display_ref = token_display.as_ref();
     let approval_request = purchase
         .approval_stage
         .as_ref()
         .map(|stage| {
-            validate_runtime_custody_purchase_stage_request(
+            validate_runtime_custody_purchase_stage_request_with_token(
                 &input.principal_id,
                 &buyer_account,
                 &item,
@@ -1508,10 +1468,11 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
                 &binding,
                 stage,
                 "approval",
+                token_display_ref,
             )
         })
         .transpose()?;
-    let buy_request = validate_runtime_custody_purchase_stage_request(
+    let buy_request = validate_runtime_custody_purchase_stage_request_with_token(
         &input.principal_id,
         &buyer_account,
         &item,
@@ -1519,6 +1480,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         &binding,
         &purchase.acquisition_stage,
         "buy",
+        token_display_ref,
     )?;
 
     let fresh_receipt_digest = runtime_custody_purchase_availability_digest(&fresh_availability);
@@ -1547,11 +1509,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
             RuntimeCustodyPurchaseStageOutcome::Confirmed(completion) => *completion,
             outcome => {
                 // Keep the same stage while its external wallet result is unknown.
-                if matches!(
-                    outcome,
-                    RuntimeCustodyPurchaseStageOutcome::Declined
-                        | RuntimeCustodyPurchaseStageOutcome::CannotLand
-                ) {
+                if should_retire_purchase_stage_outcome(&outcome) {
                     retire_runtime_listing_attempt(state, &purchase)?;
                 } else {
                     purchase.updated_at = crate::auth::now_ts();
@@ -1601,11 +1559,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         let buy_completion = match buy_completion {
             RuntimeCustodyPurchaseStageOutcome::Confirmed(completion) => *completion,
             outcome => {
-                if matches!(
-                    outcome,
-                    RuntimeCustodyPurchaseStageOutcome::Declined
-                        | RuntimeCustodyPurchaseStageOutcome::CannotLand
-                ) {
+                if should_retire_purchase_stage_outcome(&outcome) {
                     retire_runtime_listing_attempt(state, &purchase)?;
                 } else {
                     purchase.updated_at = crate::auth::now_ts();
@@ -1768,4 +1722,54 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
     )
     .await;
     Ok(runtime_custody_buy_terminal_response(&purchase))
+}
+
+#[cfg(test)]
+mod purchase_recovery_classification_tests {
+    use super::*;
+
+    #[test]
+    fn expired_unsigned_retires_while_external_handoff_and_reconciliation_stay_open() {
+        let expired = classify_purchase_completion_error(&(
+            StatusCode::BAD_REQUEST,
+            super::gateway_transaction_effects::TRANSACTION_APPROVAL_EXPIRED.to_string(),
+        ))
+        .expect("expired unsigned approval must classify");
+        assert!(matches!(
+            expired,
+            RuntimeCustodyPurchaseStageOutcome::Expired
+        ));
+        assert!(should_retire_purchase_stage_outcome(&expired));
+        assert_eq!(
+            crate::protected_content_runtime::RuntimeCustodyBuyProgress::expired().as_json()
+                ["resumable"],
+            false
+        );
+        assert_eq!(
+            crate::protected_content_runtime::RuntimeCustodyBuyProgress::expired().stage_label(),
+            "expired"
+        );
+
+        let handoff = classify_purchase_completion_error(&(
+            StatusCode::BAD_REQUEST,
+            super::gateway_transaction_effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED.to_string(),
+        ))
+        .expect("expired external handoff must classify");
+        assert!(matches!(
+            handoff,
+            RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult
+        ));
+        assert!(!should_retire_purchase_stage_outcome(&handoff));
+
+        let unavailable = classify_purchase_completion_error(&(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Chain reconciliation was unavailable: rpc timeout".to_string(),
+        ))
+        .expect("chain reconciliation unavailability must stay pending");
+        assert!(matches!(
+            unavailable,
+            RuntimeCustodyPurchaseStageOutcome::AwaitingChainSettlement(_)
+        ));
+        assert!(!should_retire_purchase_stage_outcome(&unavailable));
+    }
 }

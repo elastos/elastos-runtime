@@ -132,7 +132,7 @@ test("update notice uses real Inbox, bell and System navigation; switch saves an
       assert.deepEqual(await inbox.locator("#entry-detail button").allTextContents(), ["Open System", "Dismiss"]);
       assert.equal(await inbox.locator("#pending-count").textContent(),"0");
       assert.equal(await inbox.locator("#review-count").textContent(),"0");
-      await inbox.getByRole("button",{name:"Needs Review"}).click();
+      await inbox.locator('[data-filter="review"]').click();
       assert.equal(await inbox.getByRole("button",{name:"Open System",exact:true}).count(),0);
       await inbox.getByRole("button",{name:/^All/}).click();
       assert.equal(await inbox.locator(".entry-row-unread").count(),1);

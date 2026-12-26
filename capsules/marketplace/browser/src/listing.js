@@ -435,6 +435,7 @@ const BUY_STAGES = [
   "chain_settlement",
   "access_evidence",
   "declined",
+  "expired",
 ];
 
 export function feeReplacementEffectFrom(progress) {

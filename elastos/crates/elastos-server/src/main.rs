@@ -347,6 +347,10 @@ enum Commands {
         json: bool,
     },
 
+    /// Run Home in the background as this user's service
+    #[command(subcommand)]
+    Service(elastos_server::home_service::ServiceCommand),
+
     #[command(name = "__update-controller", hide = true)]
     UpdateController {
         #[arg(long)]
@@ -531,7 +535,14 @@ enum Commands {
         /// `--host-trust wci-operated`.
         #[arg(long, hide = true, requires = "host_trust")]
         max_storage_bytes: Option<u64>,
+
+        /// Read the release from this folder (artifacts named by CID) instead of the network
+        #[arg(long, value_name = "DIR")]
+        from: Option<PathBuf>,
     },
+
+    /// Install ElastOS from a signed release folder on this computer
+    Install(setup::release_dir::InstallArgs),
 
     /// Manage trusted release sources
     #[command(subcommand)]
@@ -586,6 +597,9 @@ enum Commands {
         /// Installed Runtime binary path
         #[arg(long)]
         binary: PathBuf,
+        /// Command path that will point at the binary; a pre-0.8 install moves into the binary path
+        #[arg(long)]
+        link: Option<PathBuf>,
         /// Verified candidate Runtime, trusted sources, release head and release
         #[arg(long, num_args = 4, value_names = ["RUNTIME", "SOURCES", "HEAD", "RELEASE"])]
         candidate: Vec<PathBuf>,
@@ -1331,6 +1345,8 @@ fn main() -> anyhow::Result<()> {
     let nofile = raise_nofile_soft_limit();
     #[cfg(unix)]
     NOFILE_RAISE.set(nofile).ok();
+    #[cfg(target_os = "macos")]
+    elastos_server::home_service::exec_canonical_binary();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -1420,7 +1436,20 @@ async fn run() -> anyhow::Result<()> {
         status: false,
         json: false,
     });
-    if matches!(&command, Commands::Home { browser: true, .. }) {
+    if let Commands::Home {
+        browser: true,
+        no_open,
+        ..
+    } = &command
+    {
+        if elastos_server::home_service::service_mode() {
+            if elastos_server::home_service::start_refused_by_pending_install() {
+                eprintln!("Home did not start: an install or update must finish first. Run the installer or `elastos update` to complete it.");
+                return Ok(());
+            }
+        } else if gateway_entry::reopen_running_home(*no_open).await? {
+            return Ok(());
+        }
         // A pending Home restart belongs to the retained controller; this execs it.
         elastos_server::update_controller::resume_restart_recovery()?;
     }
@@ -1498,6 +1527,10 @@ async fn run() -> anyhow::Result<()> {
                 return gateway_entry::run_browser_home(no_open).await;
             }
             return home_cmd::run(status, json).await;
+        }
+
+        Commands::Service(command) => {
+            return elastos_server::home_service::run_service_command(command).await;
         }
 
         Commands::UpdateController { receipt } => {
@@ -1660,6 +1693,7 @@ async fn run() -> anyhow::Result<()> {
             isolated,
             host_trust,
             max_storage_bytes,
+            from,
         } => {
             if browser {
                 setup::enable_browser_for_data_dir(&data_dir).await?;
@@ -1678,6 +1712,9 @@ async fn run() -> anyhow::Result<()> {
             if isolated {
                 setup::choose_isolated_collaboration_for_data_dir(&data_dir)?;
             }
+            if let Some(from) = from {
+                setup::release_dir::select(&from)?;
+            }
             setup::run_with_data_dir(
                 data_dir,
                 profile,
@@ -1688,6 +1725,10 @@ async fn run() -> anyhow::Result<()> {
                 media_tools_dir,
             )
             .await?;
+        }
+
+        Commands::Install(args) => {
+            setup::release_dir::run_install_command(&data_dir, args)?;
         }
 
         Commands::Source(cmd) => {
@@ -1741,15 +1782,17 @@ async fn run() -> anyhow::Result<()> {
         Commands::InstallRelease {
             data_dir,
             binary,
+            link,
             candidate,
             check,
         } => {
             let [runtime, sources, head, release] = candidate.as_slice() else {
                 anyhow::bail!("install-release requires four candidate files");
             };
-            elastos_server::update::install_release(
+            elastos_server::update::install_release_at(
                 &data_dir,
                 &binary,
+                link.as_deref(),
                 [runtime, sources, head, release].map(PathBuf::as_path),
                 check,
             )?;
@@ -2347,32 +2390,7 @@ fn find_free_local_addr() -> anyhow::Result<String> {
     Ok(format!("127.0.0.1:{}", addr.port()))
 }
 
-/// Try to open a URL in the default browser.
-pub(crate) fn open_browser(url: &str) {
-    #[cfg(target_os = "linux")]
-    {
-        // Try WSL browser opener first, then xdg-open
-        for cmd in &["wslview", "xdg-open"] {
-            if std::process::Command::new(cmd)
-                .arg(url)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .is_ok()
-            {
-                return;
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open")
-            .arg(url)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-}
+pub(crate) use elastos_server::home_service::open_browser;
 
 pub(crate) async fn create_runtime(
     storage_path: impl AsRef<std::path::Path>,

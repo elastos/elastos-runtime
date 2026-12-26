@@ -27,6 +27,11 @@
     "message": "Runtime custody purchase is denied before buy",
     "status": "error"
   },
+  "compatibility_unverified": {
+    "code": "compatibility_unverified",
+    "message": "Runtime custody purchase is denied before buy",
+    "status": "error"
+  },
   "complete": {
     "adoption": "pending",
     "asset_uri": "elastos://QmcKGaG3CsCw93bc5JgDehrQTM7h1LMF1BQQiLXCvPvfz2",
@@ -115,9 +120,14 @@
     "message": "Runtime custody purchase is denied before buy",
     "status": "error"
   },
+  "unsupported_protection": {
+    "code": "unsupported_protection",
+    "message": "Runtime custody purchase is denied before buy",
+    "status": "error"
+  },
   "wait": {
     "buy_progress": {
-      "awaits_person": false,
+      "awaits_person": true,
       "connector_id": null,
       "external_signer": false,
       "resumable": true,
@@ -125,7 +135,7 @@
       "stage": "purchase_approval"
     },
     "code": "library_error",
-    "detail": "The wallet approval is still completing; nothing else is needed",
+    "detail": "Approve this purchase in Inbox or Wallet; the purchase continues on its own once you do",
     "message": "Runtime custody purchase is pending exact Wallet or Chain settlement",
     "status": "error"
   },

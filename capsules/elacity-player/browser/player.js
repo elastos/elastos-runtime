@@ -166,11 +166,16 @@ export function readOpenProgress(payload) {
   const stage = String(value.stage || "");
   if (!stage) return null;
   const connectorId = typeof value.connector_id === "string" ? value.connector_id.trim() : "";
+  const approvalRequestId = typeof value.approval_request_id === "string"
+    && /^[a-zA-Z0-9._-]{1,128}$/.test(value.approval_request_id.trim())
+    ? value.approval_request_id.trim()
+    : "";
   return {
     stage,
     resumable: value.resumable === true && RESUME_POLICY.has(stage),
     awaitsPerson: value.awaits_person === true,
     connectorId,
+    approvalRequestId,
     expiresAt: Number.isInteger(value.expires_at) && value.expires_at > 0 ? value.expires_at : 0,
     readyAt: Number.isInteger(value.ready_at) && value.ready_at > 0 ? value.ready_at : 0,
   };
@@ -191,7 +196,7 @@ export function terminalOpenDetail(progress) {
  * sentence: that sentence is Runtime's stable wording for its operators, and it
  * names internal machinery a player should never put on screen.
  */
-export function waitingMessage(progress, now = Math.floor(Date.now() / 1000)) {
+export function waitingMessage(progress, now = Math.floor(Date.now() / 1000), { renewal = false } = {}) {
   if (progress?.stage === "finalizing") {
     const minutes = Math.ceil((progress.readyAt - now) / 60);
     const when = progress.readyAt && minutes > 0 ? `in about ${minutes} min` : "any moment now";
@@ -200,20 +205,23 @@ export function waitingMessage(progress, now = Math.floor(Date.now() / 1000)) {
   if (progress?.stage !== "rights_approval") {
     return "This is not ready yet. Trying again...";
   }
-  return approvalMessage(progress);
+  return approvalMessage(progress, { renewal });
 }
 
-function approvalMessage(progress) {
+function approvalMessage(progress, { renewal = false } = {}) {
   if (!progress.awaitsPerson) {
-    return "Your wallet is approving this. It plays on its own.";
+    return renewal
+      ? "Your viewing session expired. Renewing access automatically."
+      : "Your wallet is approving this. It plays on its own.";
   }
   const connector = new Map([
     ["metamask", "MetaMask"],
     ["walletconnect", "WalletConnect"],
   ]).get(progress.connectorId);
-  return connector
-    ? `Approve playing this in ${connector}. It plays on its own once you do.`
-    : "Approve playing this in your wallet app. It plays on its own once you do.";
+  const where = connector || "Inbox or Wallet";
+  return renewal
+    ? `Your viewing session expired. Approve continuing playback in ${where}.`
+    : `Approve playing this in ${where}. It plays on its own once you do.`;
 }
 
 /**
@@ -254,6 +262,22 @@ export function readLaunchContext(locationLike) {
   };
 }
 
+export function buildInboxOpenMessage({ homeToken, approvalRequestId = "" }) {
+  const cleanId = typeof approvalRequestId === "string" ? approvalRequestId.trim() : "";
+  const query = /^[a-zA-Z0-9._-]{1,128}$/.test(cleanId)
+    ? { notification_id: `wallet-approval-request:${cleanId}` }
+    : {};
+  return { type: "home:open-target", target: "inbox", query, homeToken };
+}
+
+function requestOpenInbox({ windowObject, locationObject, homeToken, approvalRequestId = "" }) {
+  const homeOrigin = readSearchParam(locationObject, "home_origin");
+  if (windowObject.top !== windowObject && homeToken && /^https?:\/\//.test(homeOrigin)
+    && homeOrigin === locationObject.origin) {
+    windowObject.top.postMessage(buildInboxOpenMessage({ homeToken, approvalRequestId }), homeOrigin);
+  }
+}
+
 function requestOpenLibrary({ windowObject, locationObject, homeToken }) {
   const homeOrigin = readSearchParam(locationObject, "home_origin");
   if (windowObject.top !== windowObject && homeToken && /^https?:\/\//.test(homeOrigin)
@@ -270,10 +294,6 @@ function parseJsonObject(text) {
     throw new Error("Viewer response is unavailable.");
   }
   return value;
-}
-
-async function readResponseText(response) {
-  return typeof response?.text === "function" ? response.text() : "";
 }
 
 /**
@@ -313,7 +333,7 @@ function finalRefusal(message) {
 }
 
 async function readProviderEnvelope(response, fallback) {
-  const text = await readResponseText(response);
+  const text = typeof response?.text === "function" ? await response.text() : "";
   let payload = null;
   if (text) {
     try {
@@ -645,13 +665,42 @@ export function createPlayerController({
   const overlay = documentObject.getElementById("player-overlay");
   const overlayText = documentObject.getElementById("player-overlay-text");
   const openLibraryButton = documentObject.getElementById("player-open-library");
+  const titleBar = documentObject.getElementById("player-title-bar");
   const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
+  const playerTitle = (
+    readSearchParam(locationObject, "title") ||
+    readSearchParam(locationObject, "name") ||
+    ""
+  ).trim().slice(0, 120);
+  let titleHideTimer = null;
+  function showPlayerTitle(autoHide = false) {
+    if (!titleBar || !playerTitle) return;
+    titleBar.textContent = playerTitle;
+    titleBar.hidden = false;
+    titleBar.classList?.remove?.("is-idle");
+    if (titleHideTimer !== null) {
+      clearTimeoutImpl(titleHideTimer);
+      titleHideTimer = null;
+    }
+    if (autoHide && !video.paused && !video.ended) {
+      titleHideTimer = setTimeoutImpl(() => {
+        titleHideTimer = null;
+        if (!video.paused && !video.ended) {
+          titleBar.classList?.add?.("is-idle");
+        }
+      }, 2500);
+    }
+  }
+  showPlayerTitle(false);
+  const homeOrigin = readSearchParam(locationObject, "home_origin").trim();
   // Home renews this frame's launch authority before it expires; every
   // request reads the current token.
   let homeToken = launchHomeToken;
   let session = null;
+  let sessionUsed = false;
   let objectUrl = "";
   let closed = false;
+  let closedAtEnd = false;
   let closePromise = null;
   const pendingReads = new Set();
   let failed = false;
@@ -660,18 +709,23 @@ export function createPlayerController({
   let resumeTimer = null;
   let resumeStage = "";
   let attempts = 0;
+  let rightsApprovalWakeQueued = false;
   let disposed = false;
   let retryButton = null;
+  let overlayRevision = 0;
   let mediaSource = null;
   let lookaheadResolve = null;
   // Plan B T4.5: lets a reopen waiting on the Wallet go when the page does.
   let reopenWake = null;
-  // J3-F8 (STAB-39): a v2 seek into a range the browser no longer holds. The
+  // J3-F8 (STAB-39): a seek into a range the browser no longer holds. The
   // segment it lands in, read again on a reopened session; `null` otherwise.
   let seekTo = null;
-  // The v2 SourceBuffers, one per rendition, while a v2 session plays.
+  // Until the replacement segment lands, a drag back into the old buffer
+  // can look continuous even though the next read would leave a gap.
+  let refillingSeek = false;
+  // The SourceBuffers, one per rendition, while a v2 session plays.
   let renditionBuffers = [];
-  // Whether the v2 read loop is running (a seek after it ended restarts it).
+  // Whether the read loop is running (a seek after it ended restarts it).
   let reading = false;
 
   /** Lets a read waiting on the playhead go and look at the page again. */
@@ -702,6 +756,7 @@ export function createPlayerController({
   }
 
   function showOverlay(message, state = "info", action = null) {
+    overlayRevision += 1;
     setStatus(message, state);
     overlay.hidden = false;
     setOpenLibraryVisible(false);
@@ -733,6 +788,7 @@ export function createPlayerController({
     status.textContent = message;
     status.dataset.state = "ready";
     overlay.hidden = true;
+    clearRetry();
     setOpenLibraryVisible(false);
   }
 
@@ -800,12 +856,28 @@ export function createPlayerController({
     }
   }
 
+  function playbackStatus() {
+    if (video.ended) return "Playback ended";
+    if (video.paused) return "Paused";
+    return video.seeking ? "Loading media..." : "Playing";
+  }
+
+  function updatePlaybackStatus() {
+    if (!disposed && !failed && overlay.hidden) status.textContent = playbackStatus();
+  }
+
+  // A browser can wait for more bytes before resolving play(). Keep feeding
+  // it, and leave any newer approval, retry or seek message in place.
   async function startMediaPlayback() {
+    const revision = overlayRevision;
+    let blocked = false;
     try {
       await video.play?.();
-      hideOverlay("Playing");
     } catch {
-      hideOverlay("Tap Play to start");
+      blocked = true;
+    }
+    if (!disposed && !closed && !failed && revision === overlayRevision) {
+      hideOverlay(blocked ? "Tap Play to start" : playbackStatus());
     }
   }
 
@@ -813,10 +885,14 @@ export function createPlayerController({
     // A reopen waiting on the Wallet stops with the session (Plan B T4.5).
     wakeReopen();
     for (const read of pendingReads) read.abort();
-    if (closePromise || closed || !session) {
+    if (!options.ended) closedAtEnd = false;
+    if (closed || !session) {
       return closePromise || Promise.resolve();
     }
     closed = true;
+    closedAtEnd = options.ended === true;
+    releaseLookahead();
+    if (closePromise) return closePromise;
     closePromise = postProvider(
       "close_viewer",
       {
@@ -859,10 +935,12 @@ export function createPlayerController({
     if (disposed) return;
     failed = false;
     closed = false;
+    closedAtEnd = false;
     closePromise = null;
     session = null;
     attempts = 0;
     resumeStage = "";
+    rightsApprovalWakeQueued = false;
     clearRetry();
     await attemptPlayback();
   }
@@ -888,12 +966,25 @@ export function createPlayerController({
     // Runtime says when the wallet request lapses. Stopping with it means the
     // player stops asking at the moment there is nothing left to answer.
     if (progress.expiresAt && nowSeconds() >= progress.expiresAt) return false;
-    showOverlay(waitingMessage(progress, nowSeconds()));
+    const approvalAction = progress.stage === "rights_approval" && progress.awaitsPerson && !progress.connectorId
+      ? {
+          label: "Open Inbox",
+          run: () => requestOpenInbox({
+            windowObject,
+            locationObject,
+            homeToken,
+            approvalRequestId: progress.approvalRequestId,
+          }),
+        }
+      : null;
+    showOverlay(waitingMessage(progress, nowSeconds()), "info", approvalAction);
     cancelResume();
+    const delayMs = progress.stage === "rights_approval" && rightsApprovalWakeQueued ? 0 : policy.intervalMs;
+    if (progress.stage === "rights_approval") rightsApprovalWakeQueued = false;
     resumeTimer = setTimeoutImpl(() => {
       resumeTimer = null;
       void attemptPlayback();
-    }, policy.intervalMs);
+    }, delayMs);
     return true;
   }
 
@@ -983,11 +1074,14 @@ export function createPlayerController({
         }
         // Kept first, so a refusal below still closes what this opened.
         session = next;
+        sessionUsed = false;
+        closePromise = null;
         cancelResume();
         resumeStage = "";
         attempts = 0;
+        rightsApprovalWakeQueued = false;
         if (!sameShape(next, stale)) throw new Error(MEDIA_UNAVAILABLE);
-        hideOverlay("Playing");
+        hideOverlay(playbackStatus());
         return;
       } catch (error) {
         if (error?.stopped) throw error;
@@ -1004,8 +1098,31 @@ export function createPlayerController({
         }
         resumeStage = progress.stage;
         attempts = tries;
-        showOverlay(waitingMessage(progress, nowSeconds()));
-        await waitBeforeReopen(policy.intervalMs);
+        const message = waitingMessage(progress, nowSeconds(), { renewal: true });
+        const bufferedAhead = renditionBuffers.length > 0 && renditionBuffers.every((buffer) => {
+          const range = bufferedRange(buffer, Number(video.currentTime) || 0);
+          return Boolean(range && range.end - (Number(video.currentTime) || 0) > 1);
+        });
+        if (bufferedAhead && !video.paused && !video.ended) {
+          status.textContent = message;
+          status.hidden = false;
+        } else {
+          const approvalAction = progress.stage === "rights_approval" && progress.awaitsPerson && !progress.connectorId
+            ? {
+                label: "Open Inbox",
+                run: () => requestOpenInbox({
+                  windowObject,
+                  locationObject,
+                  homeToken,
+                  approvalRequestId: progress.approvalRequestId,
+                }),
+              }
+            : null;
+          showOverlay(message, "info", approvalAction);
+        }
+        const delayMs = progress.stage === "rights_approval" && rightsApprovalWakeQueued ? 0 : policy.intervalMs;
+        if (progress.stage === "rights_approval") rightsApprovalWakeQueued = false;
+        await waitBeforeReopen(delayMs);
       }
     }
   }
@@ -1047,8 +1164,7 @@ export function createPlayerController({
    * segment at rendition 0 (D6), so a renewal met at a later rendition asks
    * the caller to restart the segment (`error.restartSegment`).
    */
-  async function readPart(segmentIndex = null, rendition = 0) {
-    let renewed = false;
+  async function readPart(segmentIndex = null, rendition = 0, originalSession = session) {
     let stalled = false;
     let earlyWakes = 0;
     let lateWakes = 0;
@@ -1062,6 +1178,7 @@ export function createPlayerController({
       }
       const current = session;
       try {
+        sessionUsed = true;
         const data = await postProvider("read_viewer", {
           mint_id: current.mintId,
           viewer_session_handle: current.viewerSessionHandle,
@@ -1070,7 +1187,7 @@ export function createPlayerController({
         const part = parseViewerPartData(data, current.mintId, current.viewerSessionHandle);
         if (stalled) {
           clearRetry();
-          hideOverlay("Playing");
+          hideOverlay(playbackStatus());
         }
         return part;
       } catch (error) {
@@ -1079,10 +1196,9 @@ export function createPlayerController({
         // A seek that arrived during this request uses its own reopen,
         // rather than first renewing the part the person left behind.
         if (segmentIndex !== null && seekTo !== null) continue;
-        // Only the Runtime's typed end of the session reopens, once per part.
+        // One renewal covers the whole segment, including every rendition.
         if (error?.code === POOL_SESSION_RENEWAL_REQUIRED) {
-          if (renewed) throw error;
-          renewed = true;
+          if (current !== originalSession) throw error;
           if (session === current) await reopenOnce();
           if (rendition > 0) {
             const restart = new Error(MEDIA_UNAVAILABLE);
@@ -1143,20 +1259,34 @@ export function createPlayerController({
     await attemptPlayback();
   }
 
-  /** Seconds of this rendition already buffered ahead of the playhead. */
-  function bufferedAhead(sourceBuffer) {
+  /** Only continuous media from the playhead can satisfy the lookahead. */
+  function bufferedRange(sourceBuffer, time) {
     const ranges = sourceBuffer.buffered;
-    if (!ranges || !ranges.length) return 0;
-    return ranges.end(ranges.length - 1) - (Number(video.currentTime) || 0);
+    for (let i = 0; i < ranges?.length; i += 1) {
+      const start = typeof ranges.start === "function" ? ranges.start(i) : 0;
+      const end = ranges.end(i);
+      // A track can start a frame late. Ignore only a small initial offset
+      // so a paused player with encoder padding keeps its read limit.
+      const startsAtZero = i === 0 && start <= 0.05;
+      if ((startsAtZero || start <= time) && time < end) return { end, hasGap: i + 1 < ranges.length };
+    }
+    return null;
   }
 
-  async function waitForLookahead(sourceBuffer) {
+  // Runtime interleaves the tracks. Pause between complete segments only
+  // when every track has enough continuous data to keep playing.
+  function enoughAhead(buffers) {
+    const time = Number(video.currentTime) || 0;
+    return buffers.every((buffer) => bufferedRange(buffer, time)?.end > time + LOOKAHEAD_SECONDS);
+  }
+
+  async function waitForLookahead(buffers) {
     while (
       !disposed &&
       !closed &&
       !failed &&
       seekTo === null &&
-      bufferedAhead(sourceBuffer) > LOOKAHEAD_SECONDS
+      enoughAhead(buffers)
     ) {
       await new Promise((resolve) => {
         lookaheadResolve = resolve;
@@ -1164,25 +1294,20 @@ export function createPlayerController({
     }
   }
 
-  /** Whether `time` lies inside one of the ranges this SourceBuffer holds. */
-  function isBuffered(sourceBuffer, time) {
-    const ranges = sourceBuffer.buffered;
-    if (!ranges || !ranges.length) return false;
-    for (let index = 0; index < ranges.length; index += 1) {
-      const start = typeof ranges.start === "function" ? ranges.start(index) : 0;
-      if (start <= time && time <= ranges.end(index)) return true;
-    }
-    return false;
+  // A legacy media session interleaves its tracks in a single buffer.
+  // Both formats can start a fresh session at any media segment.
+  function tracks() {
+    return session.renditions ?? [session];
   }
 
   /**
-   * The segment a v2 seek lands in, one back to be safe: segments are near
+   * The segment a seek lands in, one back to be safe: segments are near
    * enough equal in length that `duration / segmentCount` places it, and a
    * segment read too early costs one read where one read too late leaves a
    * gap the playhead cannot cross. Segment 0 when the duration is not known.
    */
   function segmentFor(time) {
-    const count = session.renditions[0].segmentCount;
+    const count = tracks()[0].segmentCount;
     const duration = Number(video.duration);
     if (!(duration > 0) || !Number.isFinite(duration) || count < 1) return 0;
     const landed = Math.floor((Math.max(0, time) / duration) * count);
@@ -1190,16 +1315,33 @@ export function createPlayerController({
   }
 
   /**
-   * J3-F8 (STAB-39): a v2 seek into a range the browser evicted. Runtime
+   * J3-F8 (STAB-39): a seek into a range the browser evicted. Runtime
    * releases a session's parts in order and never again, so the range is
    * read on a reopened session, which starts where its first read asks
    * (D6): the same path a renewal takes, the Wallet prompt included.
    */
   function onSeeking() {
-    if (disposed || closed || failed || !session?.renditions || !renditionBuffers.length) return;
+    if (disposed || (closed && !closedAtEnd) || failed || !session || !renditionBuffers.length) return;
     const time = Number(video.currentTime) || 0;
-    if (renditionBuffers.every((sourceBuffer) => isBuffered(sourceBuffer, time))) return;
-    seekTo = segmentFor(time);
+    if (time === video.duration && mediaSource?.readyState === "ended") return;
+    // After jumping forward, a return to an earlier buffered range can
+    // strand playback at its end. Refill the first gap on either track.
+    let refillAt = Infinity;
+    for (const buffer of renditionBuffers) {
+      const range = bufferedRange(buffer, time);
+      if (!range) {
+        refillAt = time;
+        break;
+      }
+      if (range.hasGap) refillAt = Math.min(refillAt, range.end);
+    }
+    if (refillAt === Infinity && seekTo === null && !refillingSeek) return;
+    // During a pending reopen, even a return to buffered media replaces
+    // the old request. Only the latest position can choose its first read.
+    seekTo = segmentFor(refillAt === Infinity ? time : refillAt);
+    // Keep an existing wallet prompt and its polling interval. The first
+    // read on that session can start at the latest seek position.
+    if (resumeStage) return;
     showOverlay("Loading media...");
     // A read waiting on the playhead, or stalled, looks at the seek now.
     releaseLookahead();
@@ -1209,28 +1351,43 @@ export function createPlayerController({
 
   /** The old session is handed back and a new one opened, as at a renewal. */
   async function reopenAtSeek() {
+    if (sessionUsed || closed) {
+      // Replay may have already handed back the session on 'ended'. Wait
+      // for that close before reopening, including when Play follows at once.
+      closePromise ??= closeHandle(session);
+      await closePromise;
+      if (disposed || failed || (closed && !closedAtEnd)) throw stopped();
+      closed = false;
+      closedAtEnd = false;
+      await reopenOnce();
+    } else {
+      // A second drag can reuse an idle session without another open
+      // response to clear its loading message.
+      hideOverlay(playbackStatus());
+    }
+    // A drag can move the target again while the wallet is open.
     const target = seekTo;
     seekTo = null;
-    await closeHandle(session);
-    await reopenOnce();
     return target;
   }
 
   /**
-   * Segment `segmentIndex` of every rendition that has it, in Runtime's
-   * order. `false` when the loop must stop here (the page went away, or a
-   * seek asks for another segment).
+   * Every rendition of a segment (or its initialization, for null). A
+   * seek waits for initialization and can interrupt any later segment.
    */
   async function readSegment(buffers, segmentIndex) {
+    const originalSession = session;
+    const init = segmentIndex === null;
+    if (!init && segmentIndex > 0 && enoughAhead(buffers)) await waitForLookahead(buffers);
+    let lastAppended = -1;
     for (let index = 0; index < buffers.length; index += 1) {
-      if (segmentIndex >= session.renditions[index].segmentCount) continue;
-      await waitForLookahead(buffers[index]);
+      if (!init && segmentIndex >= tracks()[index].segmentCount) continue;
       // A page that closed part way through stops reading rather than
       // appending into a source nobody is watching.
-      if (disposed || closed || failed || seekTo !== null) return false;
+      if (disposed || closed || failed || (!init && seekTo !== null)) return false;
       let part;
       try {
-        part = await readPart(segmentIndex, index);
+        part = await readPart(segmentIndex, index, originalSession);
       } catch (error) {
         if (error?.seekRequested) return false;
         // A renewal met past rendition 0: the segment restarts at 0.
@@ -1240,37 +1397,73 @@ export function createPlayerController({
         }
         throw error;
       }
-      if (seekTo !== null) return false;
+      if (disposed || closed || failed || (!init && seekTo !== null)) return false;
+      // A renewed session serves the first rendition again. Its bytes
+      // are already in the buffer and belong there only once.
+      if (index <= lastAppended) continue;
       await appendBytes(buffers[index], part);
+      lastAppended = index;
     }
     return true;
   }
 
-  /** The v2 segment loop from `start`; a seek moves it to another segment. */
-  async function readSegmentsFrom(buffers, start) {
+  // A fragmented MP4 can open with infinite duration. Native controls then
+  // clamp every forward seek to the end of the buffered prefix. Use the
+  // first full segment and the segment count for a provisional timeline.
+  // The last segment can be shorter. endOfStream sets the exact duration.
+  function setInitialTimeline(buffer, index, firstEnd) {
+    if (mediaSource?.readyState !== "open" || mediaSource.duration !== Infinity) return;
+    const { segmentCount } = tracks()[0];
+    if (index + 1 >= segmentCount || buffer.buffered?.length !== 1) return;
+    const end = buffer.buffered.end(0);
+    const interval = end - firstEnd;
+    const duration = end + interval * (segmentCount - index - 1);
+    if (Number.isFinite(duration) && interval > 0) mediaSource.duration = duration;
+  }
+
+  /** The segment loop from `start`; a seek moves it to another segment. */
+  async function readSegmentsFrom(buffers, start, autoplay = false) {
     reading = true;
     try {
-      const longest = Math.max(...session.renditions.map((rendition) => rendition.segmentCount));
+      const longest = Math.max(...tracks().map((rendition) => rendition.segmentCount));
       let segmentIndex = start;
-      let first = true;
+      let firstAudioEnd = null;
       while (segmentIndex < longest) {
         if (seekTo !== null) {
+          refillingSeek = true;
           segmentIndex = await reopenAtSeek();
-          first = true;
           continue;
         }
         if (!(await readSegment(buffers, segmentIndex))) {
           if (seekTo !== null) continue;
           return;
         }
-        if (first) {
-          first = false;
-          await startMediaPlayback();
+        // A new seek can arrive while the final append awaits updateend.
+        if (seekTo !== null) continue;
+        refillingSeek = false;
+        if (autoplay && segmentIndex === 0) {
+          // AAC priming shortens the first fragment. Measure the second
+          // one so the padding error is not multiplied by the track length.
+          if (tracks()[0].kind === "audio") {
+            if (buffers[0].buffered?.length) firstAudioEnd = buffers[0].buffered.end(0);
+          } else {
+            setInitialTimeline(buffers[0], 0, 0);
+          }
+        } else if (segmentIndex === 1 && firstAudioEnd !== null) {
+          setInitialTimeline(buffers[0], 1, firstAudioEnd);
+          firstAudioEnd = null;
+        }
+        // Seeking the same media element preserves its own play/pause
+        // state. Only a fresh launch needs a playback request.
+        if (autoplay) {
+          autoplay = false;
+          void startMediaPlayback();
         }
         segmentIndex += 1;
       }
       if (mediaSource) mediaSource.endOfStream?.();
     } finally {
+      refillingSeek = false;
       reading = false;
     }
   }
@@ -1285,7 +1478,7 @@ export function createPlayerController({
   }
 
   /**
-   * v2: one SourceBuffer per rendition, fed in the order Runtime serves parts:
+   * One SourceBuffer per rendition, fed in the order Runtime serves parts:
    * every init, then segment i of each rendition in turn.
    */
   async function playRenditions(mimeTypes) {
@@ -1295,10 +1488,7 @@ export function createPlayerController({
     reading = true;
     renditionBuffers = buffers;
     try {
-      for (const sourceBuffer of buffers) {
-        await appendBytes(sourceBuffer, await readPart());
-      }
-      await readSegmentsFrom(buffers, 0);
+      if (await readSegment(buffers, null)) await readSegmentsFrom(buffers, 0, true);
     } finally {
       reading = false;
     }
@@ -1306,9 +1496,12 @@ export function createPlayerController({
 
   async function attemptPlayback() {
     if (disposed) return;
-    showOverlay("Loading media...");
+    if (resumeStage !== "rights_approval") {
+      showOverlay("Loading media...");
+    }
     try {
       session = parseViewerOpen(await postProvider("open_viewer", { mint_id: mintId }), mintId);
+      sessionUsed = false;
       // A page that went away while this open was in flight still opened a
       // session, so it is handed back rather than left to expire on its own.
       if (disposed) {
@@ -1319,11 +1512,9 @@ export function createPlayerController({
       cancelResume();
       resumeStage = "";
       attempts = 0;
-      const mimeTypes = session.renditions
-        ? session.renditions.map((rendition) =>
-            buildViewerMimeType(rendition.mimeType, rendition.codecs),
-          )
-        : [buildViewerMimeType(session.mimeType, session.codecs)];
+      rightsApprovalWakeQueued = false;
+      showOverlay("Loading media...");
+      const mimeTypes = tracks().map(({ mimeType, codecs }) => buildViewerMimeType(mimeType, codecs));
       if (!mimeTypes.every((mimeType) => mediaSourceSupported(mediaSourceClass, mimeType))) {
         await fail("This browser cannot play protected media.");
         return;
@@ -1337,24 +1528,7 @@ export function createPlayerController({
       const sourceOpen = createDeferred();
       mediaSource.addEventListener("sourceopen", () => sourceOpen.resolve(), { once: true });
       await sourceOpen.promise;
-      if (session.renditions) {
-        await playRenditions(mimeTypes);
-        return;
-      }
-      const sourceBuffer = mediaSource.addSourceBuffer(mimeTypes[0]);
-      await appendBytes(sourceBuffer, await readPart());
-      await appendBytes(sourceBuffer, await readPart(0));
-      await startMediaPlayback();
-      for (let segmentIndex = 1; segmentIndex < session.segmentCount; segmentIndex += 1) {
-        // J3-F7: the same pacing as v2, so a long item never overflows the
-        // SourceBuffer.
-        await waitForLookahead(sourceBuffer);
-        // A page that closed part way through stops reading rather than
-        // appending into a source nobody is watching.
-        if (disposed || closed || failed) return;
-        await appendBytes(sourceBuffer, await readPart(segmentIndex));
-      }
-      if (mediaSource) mediaSource.endOfStream?.();
+      await playRenditions(mimeTypes);
     } catch (error) {
       await endAttempt(error);
     }
@@ -1386,9 +1560,75 @@ export function createPlayerController({
    * place the timer, the MediaSource, the object URL and the session are
    * released together.
    */
+  function isTrustedHomeRuntimeMessage(event) {
+    const parentWindow = windowObject?.parent;
+    const topWindow = windowObject?.top;
+    const openerWindow = windowObject?.opener;
+    const hasHomeOrigin = Boolean(homeOrigin);
+    if (topWindow && event?.source === topWindow && hasHomeOrigin && event?.origin === homeOrigin) {
+      return true;
+    }
+    if (
+      parentWindow &&
+      parentWindow !== windowObject &&
+      event?.source === parentWindow &&
+      (event?.origin === "null" || (hasHomeOrigin && event?.origin === homeOrigin))
+    ) {
+      return true;
+    }
+    if (
+      openerWindow &&
+      event?.source === openerWindow &&
+      hasHomeOrigin &&
+      event?.origin === homeOrigin
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function onHomeRuntimeMessage(event) {
+    if (disposed || failed || !isTrustedHomeRuntimeMessage(event)) {
+      return;
+    }
+    const message = event.data;
+    if (
+      message?.type !== "elastos:runtime-events" ||
+      message?.schema !== "elastos.home.runtime-events/v1" ||
+      !Array.isArray(message.events)
+    ) {
+      return;
+    }
+    const relevant = message.events.some(
+      (entry) =>
+        entry?.kind === "wallet.approvals.changed" ||
+        entry?.kind === "wallet.requests.changed" ||
+        entry?.kind === "wallet.accounts.changed",
+    );
+    if (!relevant || resumeStage !== "rights_approval") {
+      return;
+    }
+    if (resumeTimer === null) {
+      rightsApprovalWakeQueued = true;
+      return;
+    }
+    cancelResume();
+    rightsApprovalWakeQueued = false;
+    if (reopenWake) {
+      wakeReopen();
+    } else {
+      void attemptPlayback();
+    }
+  }
+
   function dispose() {
     if (disposed) return;
     disposed = true;
+    windowObject.removeEventListener?.("message", onHomeRuntimeMessage);
+    if (titleHideTimer !== null) {
+      clearTimeoutImpl(titleHideTimer);
+      titleHideTimer = null;
+    }
     cancelResume();
     wakeReopen();
     releaseLookahead();
@@ -1396,9 +1636,57 @@ export function createPlayerController({
     void closeViewer({ keepalive: true, quiet: true });
   }
 
+  windowObject.addEventListener?.("message", onHomeRuntimeMessage);
+
+  async function replayFromStart() {
+    if (disposed || failed) return;
+    try {
+      if (closePromise) await closePromise;
+    } catch {}
+    if (disposed || failed) return;
+    const hasStartBuffer = renditionBuffers.length > 0
+      && renditionBuffers.every((buffer) => Boolean(bufferedRange(buffer, 0)));
+    if (hasStartBuffer) {
+      hideOverlay("Loading media...");
+      video.currentTime = 0;
+      await video.play?.().catch(() => {});
+      if (!disposed && !failed && !video.paused) hideOverlay(playbackStatus());
+      return;
+    }
+    closed = false;
+    closedAtEnd = false;
+    closePromise = null;
+    clearMedia();
+    await attemptPlayback();
+  }
+
   video.addEventListener("ended", () => {
-    void closeViewer({ quiet: true });
+    if (disposed || failed) return;
+    showPlayerTitle(false);
+    updatePlaybackStatus();
+    void closeViewer({ quiet: true, ended: true });
+    showOverlay("Playback ended", "info", {
+      label: "Replay",
+      run: () => {
+        void replayFromStart();
+      },
+    });
   });
+  video.addEventListener("playing", () => {
+    if (!overlay.hidden && overlayText.textContent === "Playback ended") {
+      clearRetry();
+      hideOverlay(playbackStatus());
+    }
+    showPlayerTitle(true);
+    updatePlaybackStatus();
+  });
+  video.addEventListener("pause", () => {
+    showPlayerTitle(false);
+    updatePlaybackStatus();
+  });
+  video.addEventListener("pointermove", () => showPlayerTitle(!video.paused));
+  video.addEventListener("focus", () => showPlayerTitle(!video.paused));
+  video.addEventListener("seeked", updatePlaybackStatus);
   video.addEventListener("timeupdate", releaseLookahead);
   video.addEventListener("seeking", onSeeking);
   video.addEventListener("error", () => {

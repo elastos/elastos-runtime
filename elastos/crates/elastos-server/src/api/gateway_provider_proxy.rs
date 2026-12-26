@@ -210,8 +210,14 @@ mod creator_publish_reconcile;
 mod custody_buy;
 #[path = "gateway_provider_proxy/custody_buy_reconcile.rs"]
 mod custody_buy_reconcile;
+#[path = "gateway_provider_proxy/granted_open.rs"]
+mod granted_open;
+#[path = "gateway_provider_proxy/library_preview_ticket.rs"]
+mod library_preview_ticket;
 #[path = "gateway_provider_proxy/library_transfer.rs"]
 mod library_transfer;
+#[path = "gateway_provider_proxy/purchase_display.rs"]
+mod purchase_display;
 
 pub(crate) use self::creator_publish::*;
 pub(crate) use self::creator_publish_reconcile::advance_aborted_escrow_for_resume;
@@ -220,7 +226,16 @@ pub(in crate::api::gateway) use self::custody_buy_reconcile::{
     confirm_recorded_purchase_stage, purchase_receipt_has_mined_status,
     retire_runtime_listing_attempt, runtime_listing_buy_reverted,
 };
+pub(crate) use self::granted_open::try_adopt_runtime_custody_granted_open;
+pub(in crate::api::gateway) use self::library_preview_ticket::admitted_library_preview_ticket;
 pub(super) use self::library_transfer::*;
+#[cfg(test)]
+use self::purchase_display::format_hex_token_amount;
+use self::purchase_display::purchase_approval_reason;
+pub(in crate::api::gateway) use self::purchase_display::{
+    build_purchase_stage_requests, resolve_purchase_pay_token_display,
+    validate_purchase_stage_requests,
+};
 
 // The creator-mint wire, defined once in the contracts crate and used by both
 // sides of it. These aliases keep the names this file already reads by.
@@ -470,7 +485,7 @@ pub(crate) mod test_seams {
         registry: &elastos_runtime::provider::ProviderRegistry,
         package: &crate::protected_content_runtime::RuntimePortableListingPackage,
     ) {
-        super::materialize_runtime_custody_artifacts(registry, package).await;
+        super::materialize_runtime_custody_artifacts(None, registry, package).await;
     }
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -577,8 +592,20 @@ pub(super) async fn write_runtime_custody_owned_capsule(
         }
     }
     // The asset's material belongs on the machine that owns it, whether this
-    // copy was minted here or bought from someone else.
-    materialize_runtime_custody_artifacts(registry, package).await;
+    // copy was minted here or bought from someone else. When a shared registry
+    // Arc is present on GatewayState, run full acquisition in the background so
+    // purchase confirmation and Library filing never block on downloading a large
+    // media package.
+    if let Some(bg_registry) = state.provider_registry.clone() {
+        let bg_package = package.clone();
+        let bg_data_dir = state.data_dir.clone();
+        tokio::spawn(async move {
+            materialize_runtime_custody_artifacts(Some(&bg_data_dir), &bg_registry, &bg_package)
+                .await;
+        });
+    } else {
+        materialize_runtime_custody_artifacts(Some(&state.data_dir), registry, package).await;
+    }
     let content_type =
         crate::protected_content_runtime::runtime_custody_capsule_content_type(&metadata);
     match crate::library::write_runtime_custody_capsule(
@@ -606,6 +633,7 @@ pub(super) async fn write_runtime_custody_owned_capsule(
 /// asset whose material could not be kept is still owned and still readable --
 /// just over the network until the next attempt.
 async fn materialize_runtime_custody_artifacts(
+    data_dir: Option<&std::path::Path>,
     registry: &ProviderRegistry,
     package: &crate::protected_content_runtime::RuntimePortableListingPackage,
 ) {
@@ -613,7 +641,13 @@ async fn materialize_runtime_custody_artifacts(
         if cid.trim().is_empty() {
             continue;
         }
-        if let Err(error) = crate::content::retain_local_via_provider(registry, cid).await {
+        let result = match data_dir {
+            Some(data_dir) => {
+                crate::content::retain_local_via_provider_in_data_dir(data_dir, registry, cid).await
+            }
+            None => crate::content::retain_local_via_provider(registry, cid).await,
+        };
+        if let Err(error) = result {
             tracing::debug!(
                 error = %error,
                 "runtime custody: owned material was not kept locally"
@@ -1686,5 +1720,140 @@ mod tests {
         assert_ne!(retry.effect_id, request.effect_id);
         // The Wallet is shown the asset, never the attempt's identity.
         assert!(retry.metadata.get("attempt_id").is_none());
+    }
+
+    #[test]
+    fn purchase_request_formats_distinct_allowance_and_buy_approval_reasons() {
+        assert_eq!(
+            format_hex_token_amount("0x249f0", 6).as_deref(),
+            Some("0.15")
+        );
+        assert_eq!(
+            format_hex_token_amount("0x38d7ea4c68000", 18).as_deref(),
+            Some("0.001")
+        );
+        assert_eq!(format_hex_token_amount("0x0", 6).as_deref(), Some("0"));
+        assert_eq!(format_hex_token_amount("0xf4240", 6).as_deref(), Some("1"));
+
+        let buyer_account = test_purchase_buyer_account();
+        let listing = test_purchase_listing_package();
+        let (item, mut offer) = crate::protected_content_market::market_terms_from_package(
+            &listing,
+            &listing.content_access_id,
+        );
+        offer.price = "0x249f0".to_string();
+        let binding = RuntimePurchaseBinding::Market {
+            asset_uri: "elastos://bafyfixturemetadata",
+            attempt_id: "0123456789abcdef0123456789abcdef",
+        };
+        let approval_step = ResolvedProtectedContentPurchaseStep {
+            stage: "approval".to_string(),
+            to: "0x0000000000000000000000000000000000000055".to_string(),
+            value: "0x0".to_string(),
+            data: "0x095ea7b3".to_string(),
+        };
+        let buy_step = test_purchase_buy_stage();
+        let usdc = ("USDC".to_string(), 6u8);
+        let eth = ("ETH".to_string(), 18u8);
+
+        let allowance_req = runtime_custody_purchase_transaction_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &approval_step,
+            Some(&usdc),
+        )
+        .unwrap();
+        let buy_req = runtime_custody_purchase_transaction_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_step,
+            Some(&usdc),
+        )
+        .unwrap();
+        assert_eq!(
+            allowance_req.approval_reason,
+            "Approve 0.15 USDC spending allowance (step 1 of 2) for protected content purchase"
+        );
+        assert_eq!(
+            buy_req.approval_reason,
+            "Buy protected content access for 0.15 USDC"
+        );
+        assert_ne!(allowance_req.request_sha256, buy_req.request_sha256);
+        assert_ne!(allowance_req.effect_id, buy_req.effect_id);
+
+        let allowance_record =
+            runtime_custody_purchase_stage_record("approval", &allowance_req).unwrap();
+        let buy_record = runtime_custody_purchase_stage_record("buy", &buy_req).unwrap();
+        assert!(validate_runtime_custody_purchase_stage_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &allowance_record,
+            "approval",
+            Some(&usdc),
+        )
+        .is_ok());
+        assert!(validate_runtime_custody_purchase_stage_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_record,
+            "buy",
+            Some(&usdc),
+        )
+        .is_ok());
+
+        // Pre-upgrade records that persisted the legacy shared reason still validate.
+        let legacy_buy_req = runtime_custody_purchase_transaction_request(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_step,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_buy_req.approval_reason,
+            "Buy protected content access"
+        );
+        let legacy_record = runtime_custody_purchase_stage_record("buy", &legacy_buy_req).unwrap();
+        assert!(validate_runtime_custody_purchase_stage_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &legacy_record,
+            "buy",
+            Some(&usdc),
+        )
+        .is_ok());
+
+        offer.price = "0x38d7ea4c68000".to_string();
+        let eth_buy_req = runtime_custody_purchase_transaction_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_step,
+            Some(&eth),
+        )
+        .unwrap();
+        assert_eq!(
+            eth_buy_req.approval_reason,
+            "Buy protected content access for 0.001 ETH"
+        );
     }
 }

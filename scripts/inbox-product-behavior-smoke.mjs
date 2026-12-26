@@ -415,7 +415,7 @@ async function runInboxHomeChromeSmoke() {
     const actions = new FakeElement("div");
     context.fillEntryActions(actions, entry);
     const end = actions.children.find(node => node.dataset.actionId === "model-egress-end:model-egress-fixture");
-    assert.equal(Boolean(end), status === "pending" || status === "approved");
+    assert.equal(Boolean(end), status === "approved");
     if (end) assert.equal(end.type, "button");
   }
   // Community presence: four answers, no Dismiss; the Runtime keeps the card
@@ -463,7 +463,9 @@ async function runInboxHomeChromeSmoke() {
           title: "View",
           items: [
             { label: "All", cmd: "filter-all" },
-            { label: "Needs Review", cmd: "filter-review" },
+            { label: "Pending", cmd: "filter-review" },
+            { label: "Permissions", cmd: "filter-permissions" },
+            { label: "History", cmd: "filter-history" },
           ],
         },
       ],
@@ -476,7 +478,7 @@ async function runInboxHomeChromeSmoke() {
       {
         message: {
           type: "inbox:pending-count",
-          count: 0,
+          count: 2,
         },
         origin: "*",
       },
@@ -497,8 +499,8 @@ async function runInboxHomeChromeSmoke() {
     });
   }
   await settle();
-  assert.equal(nodes.get("list-title").textContent, "Needs Review");
-  assert.equal(nodes.get("entry-rows").children.length, 1);
+  assert.equal(nodes.get("list-title").textContent, "Pending");
+  assert.equal(nodes.get("entry-rows").children.length, 2);
 
   for (const callback of windowListeners.get("message") || []) {
     callback({
@@ -574,7 +576,7 @@ async function runInboxHomeChromeSmoke() {
     });
   }
   await settle();
-  assert.equal(nodes.get("empty-title").textContent, "No requests need review");
+  assert.equal(nodes.get("empty-title").textContent, "No pending requests");
   context.fetch = originalFetch;
 
   const serviceActions = [];

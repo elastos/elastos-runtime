@@ -1,5 +1,62 @@
 use super::*;
 
+const BASE_USDC_TOKEN_ADDRESS: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api::gateway) struct WalletTokenBalanceRequest {
+    network: String,
+    address: String,
+    token_address: String,
+}
+
+pub(in crate::api::gateway) async fn wallet_app_token_balance(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<WalletTokenBalanceRequest>,
+) -> Response {
+    if let Err(err) =
+        require_home_launch_token_binding(&state.data_dir, &headers, &[WALLET_CAPSULE_ID])
+    {
+        return system_error_response(err);
+    }
+    if input.network.trim() != "base-mainnet"
+        || !input
+            .token_address
+            .trim()
+            .eq_ignore_ascii_case(BASE_USDC_TOKEN_ADDRESS)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Unsupported token balance request.".to_string(),
+        )
+            .into_response();
+    }
+    if let Err((status, message)) = validate_wallet_evm_address(input.address.trim(), "address") {
+        return (status, message).into_response();
+    }
+    match read_market_pay_token_balance(
+        &state,
+        "base-mainnet",
+        BASE_USDC_TOKEN_ADDRESS,
+        input.address.trim(),
+    )
+    .await
+    {
+        Ok(balance_hex) => Json(serde_json::json!({
+            "status": "ok",
+            "data": {
+                "network": "base-mainnet",
+                "token_address": BASE_USDC_TOKEN_ADDRESS,
+                "address": input.address.trim(),
+                "balance_hex": balance_hex,
+            }
+        }))
+        .into_response(),
+        Err((status, message)) => (status, message).into_response(),
+    }
+}
+
 pub(in crate::api::gateway) async fn wallet_app_managed_create(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -399,10 +456,20 @@ pub(in crate::api::gateway) async fn wallet_app_external_approval_complete(
     .await
     {
         Ok(mut summary) => {
-            summary.note = Some("Signed by Wallet.".to_string());
+            apply_default_wallet_completion_note(&mut summary);
             Json(summary).into_response()
         }
         Err(err) => system_error_response(err),
+    }
+}
+
+fn apply_default_wallet_completion_note(summary: &mut SystemWalletApprovalsSummary) {
+    let declined_or_dismissed = matches!(
+        summary.receipt_status.as_deref(),
+        Some("declined" | "sent_after_dismissal" | "dismissed")
+    );
+    if summary.note.is_none() && !declined_or_dismissed {
+        summary.note = Some("Signed by Wallet.".to_string());
     }
 }
 
@@ -462,5 +529,35 @@ mod wallet_app_removal_tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn wallet_completion_note_preserves_declined_and_dismissed_notes() {
+        for status in ["declined", "sent_after_dismissal", "dismissed"] {
+            let mut s = SystemWalletApprovalsSummary {
+                receipt_status: Some(status.to_string()),
+                note: None,
+                ..Default::default()
+            };
+            apply_default_wallet_completion_note(&mut s);
+            assert!(
+                s.note.is_none(),
+                "{status} must not be overwritten with Signed by Wallet"
+            );
+            let mut with_note = SystemWalletApprovalsSummary {
+                receipt_status: Some(status.to_string()),
+                note: Some("Original reason".to_string()),
+                ..Default::default()
+            };
+            apply_default_wallet_completion_note(&mut with_note);
+            assert_eq!(with_note.note.as_deref(), Some("Original reason"));
+        }
+        let mut completed = SystemWalletApprovalsSummary {
+            receipt_status: Some("completed".to_string()),
+            note: None,
+            ..Default::default()
+        };
+        apply_default_wallet_completion_note(&mut completed);
+        assert_eq!(completed.note.as_deref(), Some("Signed by Wallet."));
     }
 }

@@ -919,7 +919,7 @@ const BASE_MAINNET_RPC_URL: &str = "https://mainnet.base.org";
 const BASE_MAINNET_EVIDENCE_RPC_URLS: [&str; 4] = [
     "https://base-rpc.publicnode.com",
     "https://base-mainnet.public.blastapi.io",
-    "https://base.meowrpc.com",
+    "https://base-pokt.nodies.app",
     "https://base.drpc.org",
 ];
 const PROVEN_BASE_MINT_LEDGER: &str = "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41";
@@ -1081,7 +1081,7 @@ pub fn ensure_default_chain_provider_config(data_dir: &Path) -> anyhow::Result<b
 /// own and have not pinned one. The value is a generic `elastos-pool:`
 /// address; deployments may point it at any pool.
 pub(crate) const DEFAULT_CUSTODY_POOL_ADDRESS_ENV: &str = "ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS";
-pub(crate) const DEFAULT_WCI_RC2_POOL_ADDRESS: &str = "elastos-pool:ZWxhc3Rvcy5wcm90ZWN0ZWQtY29udGVudC5wb29sLWFkZHJlc3MvdjIAPazunw7Fp_auaKXR_eJRJcWp9p3fGFAu7lUjbDX9fnMAOGRpZDprZXk6ejZNa282ZXZUcVB4eVhvRHdKVXBxdFZwR3VCWXZLekRnZ1k3VDFzeEhYYVI3M3Z2";
+pub(crate) const DEFAULT_WCI_RC2_POOL_ADDRESS: &str = "elastos-pool:ZWxhc3Rvcy5wcm90ZWN0ZWQtY29udGVudC5wb29sLWFkZHJlc3MvdjIAqsleIOd2tSbfTX7Oqo9-q8RYHDPHj4MGRPyTbkezyvAAOGRpZDprZXk6ejZNa3FlcVBRenZSWUJzTlhCaHpwZHQyV1RSb3FCdjFLSDlOUkVYNnBDM0Q5OGg1";
 
 pub(crate) fn configured_or_default_custody_pool_address() -> Option<String> {
     configured_or_default_custody_pool_address_with_env(|key| std::env::var(key))
@@ -3212,13 +3212,15 @@ pub(crate) mod tests {
         );
         assert_eq!(mint["pay_tokens"][0]["symbol"], "USDC");
         assert_eq!(mint["pay_tokens"][0]["decimals"], 6);
-        assert_eq!(
-            network["protected_content_market"]["evidence_rpc_urls"]
-                .as_array()
-                .unwrap()
-                .len(),
-            BASE_MAINNET_EVIDENCE_RPC_URLS.len()
-        );
+        let evidence_urls: Vec<&str> = network["protected_content_market"]["evidence_rpc_urls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(evidence_urls.len(), BASE_MAINNET_EVIDENCE_RPC_URLS.len());
+        assert!(evidence_urls.contains(&"https://base-pokt.nodies.app"));
+        assert!(!evidence_urls.contains(&"https://base.meowrpc.com"));
 
         // The installed file is the operator's from now on.
         let path = data_dir.join("protected-content/chain-provider.json");
@@ -3233,6 +3235,7 @@ pub(crate) mod tests {
         let dir = safe_ancestor_tempdir();
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
+        std::fs::write(data_dir.join("config.toml"), "protected_content = false\n").unwrap();
 
         assert!(!ensure_default_chain_provider_config(&data_dir).unwrap());
         assert!(!data_dir.join("protected-content").exists());

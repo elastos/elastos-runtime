@@ -54,6 +54,7 @@ function requestMarketListingHarness(response) {
     "PENDING_FINALITY_CODE",
     `
     const homeToken = "fixture-home-token";
+    const newActionId = () => "fixture-action";
     const MARKET_UNREACHABLE_COPY = ${unreachable};
     ${functions}
     return { requestMarketListing };
@@ -121,6 +122,8 @@ test("Explore type filter applies to Your items while catalog access is pending"
     "renderExploreSections",
     "exploreSplitListings",
     "exploreLocalSectionMarkup",
+    "catalogShelf",
+    "catalogItemsUrl",
     "exploreSourceItems",
     "sortExploreListings",
     "groupExploreListings",
@@ -128,6 +131,10 @@ test("Explore type filter applies to Your items while catalog access is pending"
     "exploreGroupId",
     "shelfNotice",
     "filteredMediaListings",
+    "shelfCapacity",
+    "shelfCapacityKey",
+    "purchaseUnderWay",
+    "purchasesFirst",
   ];
   const functions = names.map((name) => {
     let start = source.indexOf(`function ${name}(`);
@@ -138,12 +145,15 @@ test("Explore type filter applies to Your items while catalog access is pending"
   }).join("\n");
   const page = new Function(`
     const uint256Decimal = () => "0";
+    const pendingMediaBuys = new Map();
     const EXPLORE_GROUPS = [
       { id: "videos", title: "Videos", shape: "wide", limit: 8, matches: (mime) => mime.startsWith("video/") },
       { id: "documents", title: "Documents", shape: "page", limit: 8, matches: (mime) => mime.startsWith("application/pdf") },
       { id: "images", title: "Images", shape: "wide", limit: 8, matches: (mime) => mime.startsWith("image/") },
     ];
     const EXPLORE_ROW_LIMIT = 8;
+    const SHELF_CARD_WIDTH = { wide: 300, page: 196 }, SHELF_GAP = 20;
+    let shelfFitDrawn = "";
     const els = { storeSections: { innerHTML: "" } };
     const state = {
       mediaTab: "explore",

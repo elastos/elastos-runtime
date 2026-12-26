@@ -141,11 +141,15 @@ pub(super) async fn creator_public_ipfs_read(
             (true, Some(MARKER_UNREADABLE.to_string()))
         }
     };
+    let gate_open = consent::public_metadata_offered(&state.data_dir);
+    if admin && gate_open {
+        let _ = consent::mark_offer_requested(&state.data_dir);
+    }
     // This read also refreshes the slot's last-known reading (A45-F3).
     let store = public_ipfs_store_view(state.provider_registry.as_ref()).await;
     Json(PublicIpfsView {
         admin,
-        gate_open: consent::public_metadata_offered(&state.data_dir),
+        gate_open,
         consent_enabled,
         withdrawing,
         stop_pending,
@@ -349,15 +353,16 @@ fn public_metadata_card_state(state: &GatewayState) -> PublicMetadataCardState {
     let enabled = record
         .as_ref()
         .is_some_and(ConsentRecord::is_current_enabled);
+    let should_offer = record.is_some() || consent::offer_requested(data_dir);
     let card = match (enabled, consent::public_metadata_not_offered(data_dir)) {
         (true, None) => PublicMetadataCard::Sharing,
         (true, Some(reason)) => PublicMetadataCard::Paused {
             reason: reason.to_string(),
         },
-        (false, None) => PublicMetadataCard::Offer {
+        (false, None) if should_offer => PublicMetadataCard::Offer {
             step_up_request: consent::enable_step_up_request(),
         },
-        (false, Some(_)) => PublicMetadataCard::Hidden,
+        (false, _) => PublicMetadataCard::Hidden,
     };
     with(card, since)
 }

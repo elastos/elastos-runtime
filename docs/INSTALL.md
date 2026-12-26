@@ -60,12 +60,15 @@ the bootstrap and connection contract.
 
 The installer detects the platform (Linux `x86_64`/`aarch64` or
 macOS Apple silicon), verifies the signed release, installs Runtime, and
-fetches the Home profile from the trusted publisher. It
-starts Home at `http://localhost:8090/home/` and opens your browser. Keep the
-terminal open while you use Home; Ctrl+C stops it. With no interactive terminal,
-setup completes and prints the full command for opening Home later. On a Linux
-computer with no desktop, such as a Jetson used over SSH, it prints the SSH
-tunnel command for opening Home from another computer.
+fetches the Home profile from the trusted publisher. It then starts Home at
+`http://localhost:8090/home/` in the background and opens your browser; Home
+keeps running after the terminal closes. See
+[Home in the background](#home-in-the-background). If the background service
+cannot start, the installer says why in one line and runs Home in the terminal
+as before. With no interactive terminal, setup completes and prints the full
+command for opening Home later. On a Linux computer with no desktop, such as a
+Jetson used over SSH, it prints the SSH tunnel command for opening Home from
+another computer.
 
 An app that shows Home in its own window can start Runtime with:
 
@@ -515,14 +518,49 @@ of that key exists.
 
 | What | macOS | Linux |
 | --- | --- | --- |
-| Runtime binary | `~/.local/bin/elastos` | `~/.local/bin/elastos` |
+| Runtime binary | `bin/elastos` in the data directory | same |
+| `elastos` command | `~/.local/bin/elastos`, a link to the Runtime binary | same |
+| Background service | `~/Library/LaunchAgents/org.elastos.home.plist` | `~/.config/systemd/user/elastos-home.service`, or under `$XDG_CONFIG_HOME` when set |
 | Data directory | `~/Library/Application Support/elastos` | `~/.local/share/elastos`, or `$XDG_DATA_HOME/elastos` when set |
 | Components | `bin/`, `capsules/`, `tools/`, `libexec/`, `scripts/`, `browser-vm/image-set/`, `components.json`, `model-catalog.json` and `update-controller/` in the data directory | same |
 | Trusted sources and verified release | `sources.json` and `installation/` in the data directory | same |
 
-`--install-dir` moves only the binary. Everything else in the data directory is
-yours: identity keys, wallets, recovery material and user files. ElastOS adds
-no login items, launch agents or desktop entries.
+`--install-dir` moves only the `elastos` command. An earlier installation that kept
+the Runtime binary directly at `~/.local/bin/elastos` moves into the data
+directory and leaves a link in its place. Everything else in the data directory
+is yours: identity keys, wallets, recovery material and user files. Apart from
+the background service, ElastOS adds no login items or desktop entries.
+
+## Home in the background
+
+The installer runs Home as a background service of your own account: a systemd
+user unit `elastos-home.service` on Linux and a LaunchAgent `org.elastos.home`
+on macOS. The service runs `<data directory>/bin/elastos home --browser`. Home
+keeps running after the terminal closes and starts again when you log in.
+Installing or running the service needs no administrator rights.
+
+| To | Run |
+| --- | --- |
+| Open Home in your browser | `elastos home --browser`; starts the service first if it is stopped |
+| Use Home in the terminal | `elastos home`; attaches to the running Home |
+| Stop Home | `elastos service stop`; Home starts again at your next login or with `elastos home --browser` |
+| See whether Home runs | `elastos service status` |
+| Read the service log | Linux: `journalctl --user -u elastos-home`; macOS: `logs/home-service.log` in the data directory |
+
+Home's own startup log is `update-controller/runtime.log` in the data directory.
+
+On Linux a user service stops when you log out unless your account lingers. The
+installer turns lingering on when the system allows it without an
+administrator, or asks once in an interactive terminal before falling back.
+Otherwise it prints the `sudo loginctl enable-linger` command, and Home runs
+while you are logged in. Uninstalling never turns lingering off. macOS loads the
+LaunchAgent only in a desktop login session and lists it under System Settings >
+General > Login Items & Extensions.
+
+`elastos update` and Undo stop the service, apply the change and start it again.
+An update you approve in System restarts Home inside the running service. While
+an interrupted install or update waits for recovery, the service stays stopped
+instead of restarting; running the installer or `elastos update` recovers it.
 
 The installer adds one line to your login profile so new terminals find
 `elastos`: `~/.zprofile` for zsh; for bash, the first of `~/.bash_profile`,
@@ -549,15 +587,17 @@ owns exact public-manifest parity evidence.
 curl -fsSL https://elastos.elacitylabs.com/install.sh | bash -s -- --uninstall
 ```
 
-The installer stops this installation's Runtime the same way an install does:
-it stops only processes whose ownership records and command match this
-installation, and removes nothing if another process holds them. It then
-removes the binary, the components (including the release scripts and the
-Browser image), the trusted sources, and the verified release, then prints the
-PATH line the installer added so you can delete it from your login profile. Your data
-directory stays, including Browser profiles, so installing again continues with
-the same identity. Pass the same `--install-dir` you installed with. An install
-or update that is running or was interrupted stops the removal; finish it first.
+The installer stops Home's background service, then stops this installation's
+Runtime the same way an install does: it stops only processes whose ownership
+records and command match this installation, and removes nothing if another
+process holds them. It then removes the background service, the `elastos`
+command, the Runtime binary, the components (including the release scripts and
+the Browser image), the trusted sources, and the verified release, then prints
+the PATH line the installer added so you can delete it from your login
+profile. Your data directory stays, including Browser profiles, so installing
+again continues with the same identity. Pass the same `--install-dir` you
+installed with. An install or update that is running or was interrupted stops
+the removal; finish it first.
 
 On Linux, the administrator helper owns Browser host access. If you enabled it,
 close Browser and remove that access before uninstalling:

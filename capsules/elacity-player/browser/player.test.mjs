@@ -15,6 +15,7 @@ import {
   OPEN_PROGRESS_SCHEMA,
   PRESENTATION_CONTROLS_ONLY,
   PRESENTATION_IMAGE_TRACK,
+  buildInboxOpenMessage,
   buildViewerMimeType,
   createPlayerController,
   EARLY_READ_RETRIES,
@@ -139,6 +140,7 @@ test("the typed open state is read from the answer, never from its sentence", ()
     resumable: true,
     awaitsPerson: true,
     connectorId: "metamask",
+    approvalRequestId: "approval-7",
     expiresAt: 1_000_290,
     readyAt: 0,
   });
@@ -166,9 +168,17 @@ test("the waiting sentence names where to go, and is this player's own wording",
   assert.doesNotMatch(waitingMessage(external), /Runtime|custody|release/i);
   const managed = readOpenProgress(progressPayload({ awaits_person: false, connector_id: null }));
   assert.doesNotMatch(waitingMessage(managed), /Approve/);
+  const managedAwaits = readOpenProgress(
+    progressPayload({ awaits_person: true, external_signer: false, connector_id: null }),
+  );
+  assert.equal(managedAwaits.awaitsPerson, true);
+  assert.equal(
+    waitingMessage(managedAwaits),
+    "Approve playing this in Inbox or Wallet. It plays on its own once you do.",
+  );
   const unknown = readOpenProgress(progressPayload({ connector_id: "wallet-connector-42" }));
   assert.doesNotMatch(waitingMessage(unknown), /wallet-connector-42/);
-  assert.match(waitingMessage(unknown), /wallet app/);
+  assert.match(waitingMessage(unknown), /Inbox or Wallet/);
 });
 
 // ---------------------------------------------------------------------------
@@ -292,6 +302,7 @@ function harness({
   );
   if (srcObject) withSrcObject(elements.get("player-video"), srcObject);
   const timers = [];
+  const timerDelays = [];
   const requests = [];
   const revoked = [];
   const created = [];
@@ -341,8 +352,9 @@ function harness({
       revokeObjectURL: (value) => revoked.push(value),
     },
     nowSeconds: () => clock,
-    setTimeoutImpl: (handler) => {
+    setTimeoutImpl: (handler, delay) => {
       timers.push(handler);
+      timerDelays.push(delay);
       return timers.length;
     },
     clearTimeoutImpl: () => {},
@@ -381,6 +393,7 @@ function harness({
       }
     },
     pendingTimers: () => timers.length,
+    timerDelays: () => [...timerDelays],
   };
 }
 
@@ -929,7 +942,7 @@ test("a v2 item needs both mime types supported, or the browser is said not to p
   assert.equal(world.requests.some((r) => r.url.endsWith("read_viewer")), false);
 });
 
-test("v2 reading waits while a rendition is buffered far ahead, and resumes on timeupdate", async () => {
+test("v2 reading waits while both renditions are buffered far ahead, and resumes on timeupdate", async () => {
   const world = harness({
     replies: [
       { payload: { status: "ok", data: openDataV2() } },
@@ -947,9 +960,12 @@ test("v2 reading waits while a rendition is buffered far ahead, and resumes on t
   const original = FakeMediaSource.prototype.addSourceBuffer;
   FakeMediaSource.prototype.addSourceBuffer = function (mime) {
     const buffer = original.call(this, mime);
-    if (mime.startsWith("video/")) {
-      buffer.buffered = { get length() { return buffer.appended.length > 1 ? 1 : 0; }, end: () => videoEnd };
-    }
+    buffer.buffered = {
+      get length() { return buffer.appended.length > 1 ? 1 : 0; },
+      // Even a small encoder delay on one track must keep the read bounded.
+      start: () => mime.startsWith("audio/") ? 0.012 : 0,
+      end: () => videoEnd,
+    };
     return buffer;
   };
   try {
@@ -1113,6 +1129,30 @@ test("a video-only v2 item plays through one buffer", async () => {
   assert.deepEqual(video.appended.map(text), ["vinit", "v0", "v1"]);
   assert.equal(world.sources()[0].ended, 1);
   assert.equal(world.controller.getState().failed, false);
+});
+
+test("an audio timeline accounts for priming only once", async () => {
+  const renditions = [{ ...AUDIO_V2, segment_count: 4 }];
+  const wait = Promise.withResolvers();
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions }) } },
+      { ...partReply("init"), wait: wait.promise },
+      partReply("a0"), partReply("a1"), partReply("a2"), partReply("a3"),
+    ],
+  });
+  const running = world.controller.startPlayback();
+  await turns();
+  const [source] = world.sources();
+  const [audio] = source.sourceBuffers;
+  source.duration = Infinity;
+  audio.buffered = {
+    get length() { return audio.appended.length > 1 ? 1 : 0; },
+    end: () => 2 * (audio.appended.length - 1) - 0.02,
+  };
+  wait.resolve();
+  await within(running);
+  assert.ok(Math.abs(source.duration - 7.98) < 0.001);
 });
 
 test("a buffer 20 s ahead is below the lookahead and is read without waiting", async () => {
@@ -1409,7 +1449,7 @@ test("rights_expiry_shows_the_approval_stage_not_retry", async () => {
   assert.equal(state.waiting, true);
   assert.equal(state.waitingStage, "rights_approval");
   assert.equal(world.overlayChildren().length, 0, "no Retry button");
-  assert.match(world.overlayText(), /Approve playing this in MetaMask/);
+  assert.match(world.overlayText(), /Your viewing session expired\. Approve continuing playback in MetaMask/);
   assert.doesNotMatch(world.overlayText(), /Delivery key/);
   assert.doesNotMatch(world.overlayText(), /unavailable/i);
 
@@ -1959,6 +1999,456 @@ test("a v2 seek into an evicted range reopens and reads from that segment on the
   assert.equal(world.sources().length, 1, "the same media source plays on");
 });
 
+async function evictedVideo(count = 4, close = {}) {
+  const open = (handle) => ({
+    payload: { status: "ok", data: openDataV2({
+      renditions: [{ ...VIDEO_V2, segment_count: count }],
+      viewer_session_handle: handle,
+    }) },
+  });
+  const replies = [
+    open(HANDLE), partReply("vinit"),
+    ...Array.from({ length: count }, (_, i) => partReply("v" + i)),
+    { payload: { status: "ok", data: {} }, ...close },
+    open(RENEWED),
+  ];
+  const world = harness({ replies });
+  const video = world.elements.get("player-video");
+  video.duration = count * 10;
+  video.paused = false;
+  await within(world.controller.startPlayback());
+  const [buffer] = world.sources()[0].sourceBuffers;
+  buffer.buffered = { length: 1, start: () => 30, end: () => video.duration };
+  function seek(time, indices) {
+    replies.push(...indices.map((i) => partReplyFor("v" + i, RENEWED)));
+    video.currentTime = time;
+    video.listeners.seeking[0]();
+  }
+  return { world, video, buffer, seek, replies, open };
+}
+
+test("a seek into an earlier buffered island refills the next gap", async () => {
+  const { world, video, buffer, seek } = await evictedVideo(8);
+  buffer.buffered = { length: 2, start: i => i ? 50 : 0, end: i => i ? 80 : 40 };
+  try {
+    seek(15, [3, 4, 5, 6, 7]);
+    await turns();
+    assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [3, 4, 5, 6, 7]);
+    assert.equal(video.currentTime, 15);
+    assert.equal(opensOf(world).length, 2);
+  } finally {
+    world.controller.dispose();
+  }
+});
+
+test("a drag while the new session waits for the playhead clears Loading", async () => {
+  const { world, buffer, seek } = await evictedVideo(8);
+  buffer.buffered = { length: 2, start: i => i ? 50 : 0, end: i => i ? 80 : 40 };
+  try {
+    seek(5, []);
+    await turns();
+    assert.equal(opensOf(world).length, 2);
+    assert.equal(readsOf(world).length, 9);
+    seek(35, [3, 4, 5, 6, 7]);
+    await turns();
+    assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [3, 4, 5, 6, 7]);
+    assert.equal(opensOf(world).length, 2);
+    assert.equal(world.elements.get("player-overlay").hidden, true);
+  } finally {
+    world.controller.dispose();
+  }
+});
+
+test("a second drag into a buffered range supersedes a pending seek", async () => {
+  const gate = Promise.withResolvers();
+  const { world, buffer, seek } = await evictedVideo(8, { wait: gate.promise });
+  buffer.buffered = { length: 2, start: i => i ? 70 : 0, end: i => i ? 80 : 20 };
+  try {
+    seek(55, []);
+    await turns();
+    seek(10, [1, 2, 3, 4, 5, 6, 7]);
+    gate.resolve();
+    await turns();
+    assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(opensOf(world).length, 2);
+  } finally {
+    gate.resolve();
+    world.controller.dispose();
+  }
+});
+
+test("a second drag during the first seek read still fills the gap after the retained range", async () => {
+  const gate = Promise.withResolvers();
+  const { world, video, buffer, seek, replies, open } = await evictedVideo(8);
+  const latest = "d".repeat(64);
+  // The first seek has reopened, but its first read has not yet made
+  // the gap visible. Only the first 20 seconds are buffered.
+  buffer.buffered = { length: 1, start: () => 0, end: () => 20 };
+  replies.push(
+    { ...partReplyFor("v6", RENEWED), wait: gate.promise },
+    { payload: { status: "ok", data: {} } },
+    open(latest),
+    ...Array.from({ length: 8 }, () => partReplyFor("fresh", latest)),
+  );
+  try {
+    seek(70, []);
+    await turns();
+    assert.deepEqual(readsOf(world).slice(9), [[6, RENEWED]]);
+    seek(10, []);
+    gate.resolve();
+    await turns();
+    const refilled = readsOf(world).filter(([, handle]) => handle === latest).map(([index]) => index);
+    assert.deepEqual(refilled.filter(i => i >= 2 && i < 6), [2, 3, 4, 5]);
+    assert.equal(video.currentTime, 10);
+    assert.equal(world.elements.get("player-overlay").hidden, true);
+  } finally {
+    gate.resolve();
+    world.controller.dispose();
+  }
+});
+
+test("a seek during the final append takes precedence over ending the stream", async () => {
+  const gate = Promise.withResolvers();
+  const renditions = [{ ...VIDEO_V2, segment_count: 4 }];
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions }) } },
+      partReply("vinit"), partReply("v0"), partReply("v1"), partReply("v2"),
+      { ...partReply("v3"), wait: gate.promise },
+      { payload: { status: "ok", data: {} } },
+      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
+      ...[0, 1, 2, 3].map(i => partReplyFor("v" + i, RENEWED)),
+    ],
+  });
+  const video = world.elements.get("player-video");
+  video.duration = 40;
+  video.currentTime = 25;
+  const playing = world.controller.startPlayback();
+  try {
+    await turns();
+    const [source] = world.sources();
+    const [buffer] = source.sourceBuffers;
+    buffer.buffered = { length: 1, start: () => 20, end: () => 30 };
+    // Hold the last updateend while the person seeks into evicted media.
+    const append = buffer.appendBuffer;
+    let finishAppend;
+    buffer.appendBuffer = bytes => {
+      buffer.appendBuffer = append;
+      finishAppend = () => append(bytes);
+    };
+    gate.resolve();
+    await turns();
+    video.currentTime = 5;
+    video.listeners.seeking[0]();
+    finishAppend();
+    await within(playing);
+    await turns();
+    assert.deepEqual(readsOf(world).slice(5), [0, 1, 2, 3].map(i => [i, RENEWED]));
+    assert.equal(source.ended, 1);
+    assert.equal(world.elements.get("player-overlay").hidden, true);
+  } finally {
+    gate.resolve();
+    world.controller.dispose();
+  }
+});
+
+test("long retained audio cannot block subsequent video segments after a seek", async () => {
+  const renditions = [VIDEO_V2, AUDIO_V2].map((r) => ({ ...r, segment_count: 10 }));
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions }) } },
+      ...Array.from({ length: 22 }, (_, i) => partReply(String(i))),
+      { payload: { status: "ok", data: {} } },
+      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
+      ...[1, 2, 3, 4, 5].flatMap(i => ["v", "a"].map(track => partReplyFor(track + i, RENEWED))),
+    ],
+  });
+  await within(world.controller.startPlayback());
+  const video = world.elements.get("player-video");
+  video.duration = 100;
+  const [picture, audio] = world.sources()[0].sourceBuffers;
+  picture.buffered = {
+    get length() { return picture.appended.length > 11 && picture.appended.length < 16 ? 2 : 1; },
+    start: i => i === 1 || picture.appended.length === 11 ? 60 : 10,
+    end: i => picture.buffered.length === 2 && i === 0 ? (picture.appended.length - 10) * 10 : 100,
+  };
+  audio.buffered = { length: 1, start: () => 0, end: () => 100 };
+  try {
+    video.currentTime = 25;
+    video.listeners.seeking[0]();
+    await turns();
+    assert.deepEqual(picture.appended.slice(11).map(text), ["v1", "v2", "v3", "v4", "v5"]);
+    assert.deepEqual(audio.appended.slice(11).map(text), ["a1", "a2", "a3", "a4", "a5"]);
+    assert.equal(world.controller.getState().retryOffered, false);
+  } finally {
+    world.controller.dispose();
+  }
+});
+
+test("legacy single-buffer playback resumes a paused seek on a fresh session", async () => {
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openData() } },
+      partReply("init"), partReply("first"), partReply("last"),
+      { payload: { status: "ok", data: {} } },
+      { payload: { status: "ok", data: openData({ viewer_session_handle: RENEWED }) } },
+      partReplyFor("first", RENEWED), partReplyFor("last", RENEWED),
+    ],
+  });
+  const video = world.elements.get("player-video");
+  video.duration = 20;
+  await within(world.controller.startPlayback());
+  video.paused = true;
+  const [buffer] = world.sources()[0].sourceBuffers;
+  buffer.buffered = { length: 1, start: () => 10, end: () => 20 };
+  video.currentTime = 5;
+  video.listeners.seeking[0]();
+  await turns();
+  assert.deepEqual(readsOf(world).slice(3), [[0, RENEWED], [1, RENEWED]]);
+  assert.equal(video.paused, true);
+  assert.equal(closesOf(world).length, 1);
+});
+
+test("a backward seek fills the gap before counting the buffered tail toward lookahead", async () => {
+  const { world, video, buffer, seek } = await evictedVideo(8);
+  // The new range joins the retained 30-80 s range after the second append.
+  buffer.buffered = {
+    get length() { return buffer.appended.length === 10 ? 2 : 1; },
+    start: (i) => buffer.appended.length === 9 || i === 1 ? 30 : 10,
+    end: (i) => buffer.appended.length === 10 && i === 0 ? 20 : video.duration,
+  };
+  try {
+    seek(25, [1, 2]);
+    await turns();
+    assert.deepEqual(readsOf(world).slice(9), [[1, RENEWED], [2, RENEWED]]);
+    assert.equal(world.controller.getState().retryOffered, false);
+  } finally {
+    world.controller.dispose();
+  }
+});
+
+test("a v2 seek feeds the target segment while play waits for its bytes", async () => {
+  const { world, video, seek } = await evictedVideo();
+  const gate = Promise.withResolvers();
+  video.play = () => gate.promise;
+  try {
+    seek(25, [1, 2, 3]);
+    await turns();
+    assert.deepEqual(readsOf(world).slice(5), [[1, RENEWED], [2, RENEWED], [3, RENEWED]]);
+  } finally {
+    gate.resolve();
+    world.controller.dispose();
+  }
+});
+
+test("a paused seek preserves pause and follows the next native play", async () => {
+  const { world, video, seek } = await evictedVideo();
+  video.paused = true;
+  video.play = async () => { video.paused = false; };
+  seek(25, [1, 2, 3]);
+  await turns();
+  assert.equal(video.paused, true);
+  assert.equal(world.elements.get("player-status").textContent, "Paused");
+  video.paused = false;
+  video.listeners.playing[0]();
+  assert.equal(world.elements.get("player-status").textContent, "Playing");
+});
+
+test("replay after eviction waits for the ended session to close and reopens once", async () => {
+  const gate = Promise.withResolvers();
+  const { world, video, seek } = await evictedVideo(4, { wait: gate.promise });
+  video.listeners.ended[0]();
+  const overlay = world.elements.get("player-overlay");
+  assert.equal(overlay.hidden, false);
+  const replayBtn = overlay.childNodes.find((n) => n.textContent === "Replay");
+  assert.ok(replayBtn, "visible Replay button must be shown on ended");
+  seek(0, [0, 1, 2, 3]);
+  await turns();
+  assert.equal(opensOf(world).length, 1);
+  assert.equal(closesOf(world).length, 1);
+  gate.resolve();
+  await turns();
+  assert.equal(opensOf(world).length, 2);
+  assert.deepEqual(readsOf(world).slice(5), [[0, RENEWED], [1, RENEWED], [2, RENEWED], [3, RENEWED]]);
+  video.listeners.ended[0]();
+  world.controller.dispose();
+  assert.deepEqual(closesOf(world).map((r) => r.body.viewer_session_handle), [HANDLE, RENEWED]);
+});
+
+test("clicking Replay after ended reopens when evicted and clears the overlay", async () => {
+  const gate = Promise.withResolvers();
+  const { world, video, replies } = await evictedVideo(4, { wait: gate.promise });
+  const openIndex = replies.findIndex((entry) => entry?.payload?.data?.viewer_session_handle === RENEWED);
+  if (openIndex >= 0) {
+    replies.splice(
+      openIndex + 1,
+      0,
+      partReplyFor("init", RENEWED),
+      ...[0, 1, 2, 3].map((i) => partReplyFor("v" + i, RENEWED)),
+    );
+  }
+  video.listeners.ended[0]();
+  const overlay = world.elements.get("player-overlay");
+  const replayBtn = overlay.childNodes.find((n) => n.textContent === "Replay");
+  assert.ok(replayBtn, "visible Replay button must be shown on ended");
+  assert.equal(overlay.hidden, false);
+  replayBtn.listeners.click[0]();
+  gate.resolve();
+  await turns(24);
+  assert.equal(opensOf(world).length, 2);
+  assert.equal(overlay.hidden, true);
+  world.controller.dispose();
+});
+
+test("clicking Replay after ended replays from buffer without reopening when start is buffered", async () => {
+  const { world, video, buffer } = await evictedVideo(4);
+  buffer.buffered = { length: 1, start: () => 0, end: () => 40 };
+  video.currentTime = 40;
+  video.paused = true;
+  video.play = async () => { video.paused = false; };
+  video.listeners.ended[0]();
+  const overlay = world.elements.get("player-overlay");
+  const replayBtn = overlay.childNodes.find((n) => n.textContent === "Replay");
+  assert.ok(replayBtn, "visible Replay button must be shown on ended");
+  replayBtn.listeners.click[0]();
+  await turns(12);
+  assert.equal(opensOf(world).length, 1);
+  assert.equal(video.currentTime, 0);
+  assert.equal(video.paused, false);
+  assert.equal(overlay.hidden, true);
+  world.controller.dispose();
+});
+
+test("closing the page while replay waits for the old session prevents a new open", async () => {
+  const gate = Promise.withResolvers();
+  const { world, video, seek } = await evictedVideo(4, { wait: gate.promise });
+  video.listeners.ended[0]();
+  seek(0, []);
+  world.controller.dispose();
+  gate.resolve();
+  await turns();
+  assert.equal(opensOf(world).length, 1);
+  assert.equal(closesOf(world).length, 1);
+});
+
+test("the first play promise can wait for later bytes without hiding their Retry", async () => {
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions: [VIDEO_V2] }) } },
+      partReply("vinit"), partReply("v0"), serverLost(),
+    ],
+  });
+  const gate = Promise.withResolvers();
+  world.elements.get("player-video").play = () => gate.promise;
+  const running = world.controller.startPlayback();
+  try {
+    await turns();
+    assert.equal(world.controller.getState().retryOffered, true);
+    gate.resolve();
+    await turns();
+    assert.equal(world.elements.get("player-overlay").hidden, false);
+  } finally {
+    gate.resolve();
+    world.controller.dispose();
+    await within(running);
+  }
+});
+
+test("renewal during audio initialization reads both fresh inits in order", async () => {
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2() } },
+      partReply("vinit"), renewalRequired(),
+      { payload: { status: "ok", data: openDataV2({ viewer_session_handle: RENEWED }) } },
+      ...["vinit", "ainit", "v0", "a0", "v1", "a1"].map((part) => partReplyFor(part, RENEWED)),
+    ],
+  });
+  await within(world.controller.startPlayback());
+  assert.deepEqual(readsOf(world).slice(2), [
+    ["init", RENEWED], ["init", RENEWED], [0, RENEWED], [0, RENEWED], [1, RENEWED], [1, RENEWED],
+  ]);
+  const [video, audio] = world.sources()[0].sourceBuffers;
+  assert.deepEqual(video.appended.map(text), ["vinit", "v0", "v1"]);
+  assert.deepEqual(audio.appended.map(text), ["ainit", "a0", "a1"]);
+});
+
+test("a second renewal on the same v2 segment stops for Retry", async () => {
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2() } },
+      partReply("vinit"), partReply("ainit"), partReply("v0"), renewalRequired(),
+      { payload: { status: "ok", data: openDataV2({ viewer_session_handle: RENEWED }) } },
+      partReplyFor("v0", RENEWED), renewalRequired(),
+      { payload: { status: "ok", data: {} } },
+    ],
+  });
+  await within(world.controller.startPlayback());
+  assert.equal(opensOf(world).length, 2);
+  assert.equal(world.controller.getState().retryOffered, true);
+  assert.deepEqual(closesOf(world).map((r) => r.body.viewer_session_handle), [RENEWED]);
+});
+
+test("a seek while renewal awaits approval uses the unopened range of the new session", async () => {
+  const renditions = [{ ...VIDEO_V2, segment_count: 4 }];
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions }) } },
+      partReply("vinit"), partReply("v0"), renewalRequired(),
+      { ok: false, payload: progressPayload() },
+      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
+      ...["v1", "v2", "v3"].map((part) => partReplyFor(part, RENEWED)),
+    ],
+  });
+  const video = world.elements.get("player-video");
+  video.duration = 40;
+  const playing = world.controller.startPlayback();
+  try {
+    await turns();
+    for (const time of [15, 25]) {
+      video.currentTime = time;
+      video.listeners.seeking[0]();
+    }
+    await turns();
+    assert.match(world.overlayText(), /MetaMask/);
+    assert.equal(opensOf(world).length, 2);
+    await world.tick();
+    await within(playing);
+    assert.equal(closesOf(world).length, 0);
+    assert.equal(opensOf(world).length, 3);
+    assert.deepEqual(readsOf(world).slice(3), [[1, RENEWED], [2, RENEWED], [3, RENEWED]]);
+  } finally {
+    world.controller.dispose();
+  }
+});
+
+test("a seek can refill evicted video while the audio track still holds the target", async () => {
+  const renditions = [VIDEO_V2, AUDIO_V2].map((r) => ({ ...r, segment_count: 8 }));
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions }) } },
+      ...Array.from({ length: 18 }, (_, i) => partReply(String(i))),
+      { payload: { status: "ok", data: {} } },
+      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
+      ...["v1", "a1", "v2", "a2"].map((part) => partReplyFor(part, RENEWED)),
+    ],
+  });
+  await within(world.controller.startPlayback());
+  const video = world.elements.get("player-video");
+  video.duration = 80;
+  const [picture, audio] = world.sources()[0].sourceBuffers;
+  picture.buffered = { length: 1, start: () => picture.appended.length < 11 ? 30 : 10, end: () => 80 };
+  audio.buffered = { length: 1, start: () => 0, end: () => 80 };
+  try {
+    video.currentTime = 25;
+    video.listeners.seeking[0]();
+    await turns();
+    assert.deepEqual(picture.appended.slice(9).map(text), ["v1", "v2"]);
+    assert.equal(world.controller.getState().retryOffered, false);
+  } finally {
+    world.controller.dispose();
+  }
+});
+
 test("a v2 seek interrupts a stalled read and starts the target on one new session", async () => {
   const world = harness({
     replies: [
@@ -2115,4 +2605,285 @@ test("a dropped read is re-asked on its own a few times within seconds, then sta
   await within(playing);
   assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0", "seg1", "seg2"]);
   assert.equal(world.controller.getState().failed, false);
+});
+
+test("approval-triggered runtime event wakes a pending rights_approval wait immediately and ignores untrusted origins", async () => {
+  const listeners = new Map();
+  const topWindow = { name: "top" };
+  const fakeWindow = {
+    top: topWindow,
+    addEventListener(type, handler) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(handler);
+    },
+    removeEventListener(type, handler) {
+      listeners.get(type)?.delete(handler);
+    },
+  };
+  const world = harness({
+    search: `?mint_id=${MINT}&home_origin=https://home.example`,
+    windowObject: fakeWindow,
+    replies: [
+      { ok: false, payload: progressPayload() },
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      partReply("init"),
+      partReply("seg0"),
+    ],
+  });
+
+  await world.controller.startPlayback();
+  assert.equal(opensOf(world).length, 1);
+  assert.equal(world.controller.getState().waiting, true);
+  assert.equal(world.controller.getState().waitingStage, "rights_approval");
+
+  const dispatchMessage = (event) => {
+    for (const handler of listeners.get("message") || []) {
+      handler(event);
+    }
+  };
+
+  // Untrusted origin and non-top source must both be ignored.
+  dispatchMessage({
+    source: topWindow,
+    origin: "https://evil.example",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 1 }],
+    },
+  });
+  dispatchMessage({
+    source: { name: "other-frame" },
+    origin: "https://home.example",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 1 }],
+    },
+  });
+  await turns(6);
+  assert.equal(opensOf(world).length, 1, "untrusted messages do not wake rights_approval");
+  assert.equal(world.controller.getState().waiting, true);
+
+  // Trusted approval event from top window immediately resumes open_viewer without waiting for the 2000ms timer.
+  dispatchMessage({
+    source: topWindow,
+    origin: "https://home.example",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 2 }],
+    },
+  });
+  await turns(16);
+  assert.equal(opensOf(world).length, 2);
+  assert.equal(world.controller.getState().waiting, false);
+  assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0"]);
+});
+
+test("approval wake accepts sandboxed parent frame null origin and queues if poll is in flight", async () => {
+  const listeners = new Map();
+  const parentWindow = { name: "home-gui" };
+  const fakeWindow = {
+    top: { name: "outer-top" },
+    parent: parentWindow,
+    addEventListener(type, handler) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(handler);
+    },
+    removeEventListener(type, handler) {
+      listeners.get(type)?.delete(handler);
+    },
+  };
+  let releaseSecondOpen;
+  const secondOpenWait = new Promise((resolve) => {
+    releaseSecondOpen = resolve;
+  });
+  const world = harness({
+    search: `?mint_id=${MINT}&home_origin=https://home.example`,
+    windowObject: fakeWindow,
+    replies: [
+      { ok: false, payload: progressPayload() },
+      { ok: false, wait: secondOpenWait, payload: progressPayload() },
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      partReply("init"),
+      partReply("seg0"),
+    ],
+  });
+
+  await world.controller.startPlayback();
+  assert.equal(opensOf(world).length, 1);
+  assert.equal(world.timerDelays().at(-1), 2000);
+
+  const dispatchMessage = (event) => {
+    for (const handler of listeners.get("message") || []) {
+      handler(event);
+    }
+  };
+
+  // Untrusted origin on parent must be ignored (only "null" sandbox or homeOrigin allowed).
+  dispatchMessage({
+    source: parentWindow,
+    origin: "https://evil.example",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 1 }],
+    },
+  });
+  await turns(4);
+  assert.equal(opensOf(world).length, 1);
+
+  // Trigger poll timer -> second open_viewer starts and is in flight (resumeTimer === null).
+  await world.tick();
+  assert.equal(opensOf(world).length, 2);
+
+  // Approval arrives from sandboxed Home GUI parent (origin: "null") while second open_viewer is in flight.
+  dispatchMessage({
+    source: parentWindow,
+    origin: "null",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 2 }],
+    },
+  });
+
+  // When the in-flight second open_viewer returns pending, Player schedules an immediate 0ms retry.
+  releaseSecondOpen();
+  await turns(8);
+  assert.equal(world.timerDelays().at(-1), 0);
+
+  await world.tick();
+  await turns(16);
+  assert.equal(opensOf(world).length, 3);
+  assert.equal(world.controller.getState().waiting, false);
+  assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0"]);
+});
+
+test("rights_approval retries keep waiting prompt steady without flickering to Loading media", async () => {
+  let releaseSecondOpen;
+  const secondOpenWait = new Promise((resolve) => {
+    releaseSecondOpen = resolve;
+  });
+  let releaseInitPart;
+  const initPartWait = new Promise((resolve) => {
+    releaseInitPart = resolve;
+  });
+  const pending = progressPayload();
+  const expectedPrompt = waitingMessage(readOpenProgress(pending), 1_000_000);
+  const world = harness({
+    replies: [
+      { ok: false, payload: pending },
+      { wait: secondOpenWait, payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      { wait: initPartWait, payload: partReply("init").payload },
+      partReply("seg0"),
+    ],
+  });
+
+  await world.controller.startPlayback();
+  assert.equal(world.overlayText(), expectedPrompt);
+  assert.equal(world.elements.get("player-status").textContent, expectedPrompt);
+
+  // While the rights_approval poll open_viewer is in flight, the status stays on the prompt.
+  await world.tick();
+  assert.equal(opensOf(world).length, 2);
+  assert.equal(world.overlayText(), expectedPrompt);
+  assert.equal(world.elements.get("player-status").textContent, expectedPrompt);
+
+  // Once open_viewer succeeds, the overlay transitions to Loading media until playback starts.
+  releaseSecondOpen();
+  await turns(8);
+  assert.equal(world.overlayText(), "Loading media...");
+  assert.equal(world.elements.get("player-status").textContent, "Loading media...");
+
+  releaseInitPart();
+  await turns(16);
+  assert.equal(world.controller.getState().waiting, false);
+  assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0"]);
+});
+
+test("wallet.requests.changed immediately wakes pending rights_approval wait", async () => {
+  const listeners = new Map();
+  const topWindow = { name: "home" };
+  const world = harness({
+    search: `?mint_id=${MINT}&home_origin=https://home.example`,
+    windowObject: {
+      top: topWindow,
+      parent: topWindow,
+      addEventListener(type, handler) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(handler);
+      },
+      removeEventListener(type, handler) {
+        listeners.get(type)?.delete(handler);
+      },
+    },
+    replies: [
+      { ok: false, payload: progressPayload() },
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      partReply("init"),
+      partReply("seg0"),
+    ],
+  });
+
+  await world.controller.startPlayback();
+  assert.equal(opensOf(world).length, 1);
+  assert.equal(world.controller.getState().waiting, true);
+
+  for (const handler of listeners.get("message") || []) {
+    handler({
+      source: topWindow,
+      origin: "https://home.example",
+      data: {
+        type: "elastos:runtime-events",
+        schema: "elastos.home.runtime-events/v1",
+        events: [{ kind: "wallet.requests.changed", scope: "wallet", at: 3 }],
+      },
+    });
+  }
+  await turns(16);
+  assert.equal(opensOf(world).length, 2);
+  assert.equal(world.controller.getState().waiting, false);
+  assert.deepEqual(world.sources()[0].buffers.map(text), ["init", "seg0"]);
+});
+
+test("readOpenProgress extracts approvalRequestId and builds request-specific Inbox target payload", () => {
+  const progress = readOpenProgress({
+    open_progress: {
+      schema: OPEN_PROGRESS_SCHEMA,
+      stage: "rights_approval",
+      resumable: true,
+      awaits_person: true,
+      connector_id: "",
+      approval_request_id: "req-play-42",
+      expires_at: 1_000_290,
+    },
+  });
+  assert.equal(progress.approvalRequestId, "req-play-42");
+  assert.deepEqual(
+    buildInboxOpenMessage({ homeToken: TOKEN, approvalRequestId: progress.approvalRequestId }),
+    {
+      type: "home:open-target",
+      target: "inbox",
+      query: { notification_id: "wallet-approval-request:req-play-42" },
+      homeToken: TOKEN,
+    },
+  );
+  const invalid = readOpenProgress({
+    open_progress: {
+      schema: OPEN_PROGRESS_SCHEMA,
+      stage: "rights_approval",
+      resumable: true,
+      awaits_person: true,
+      connector_id: "",
+      approval_request_id: "bad/id with spaces",
+      expires_at: 1_000_290,
+    },
+  });
+  assert.equal(invalid.approvalRequestId, "");
+  assert.deepEqual(
+    buildInboxOpenMessage({ homeToken: TOKEN, approvalRequestId: "bad/id" }),
+    { type: "home:open-target", target: "inbox", query: {}, homeToken: TOKEN },
+  );
 });

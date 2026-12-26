@@ -40,6 +40,10 @@ use elastos_protected_content_provider_contracts::PROTECTION;
 use elastos_runtime::provider::dispatch::DispatchFence;
 use tracing::Instrument;
 
+#[path = "gateway_marketplace_listing/folder.rs"]
+mod folder;
+use folder::{fetch_market_folder_file, MarketFolderFileError};
+
 pub(crate) const MARKET_LISTING_SCHEMA_V1: &str = "elastos.marketplace.listing/v1";
 const MARKET_CARD_ACCESS_SCHEMA_V1: &str = "elastos.marketplace.card-access/v1";
 
@@ -517,7 +521,8 @@ pub(crate) enum MarketItemCustody {
     /// A pool this Home can reach keeps them: its own (owner or holder), one
     /// it serves, or one it added in Custody. A copy can be built and played.
     Pool,
-    /// No pool this Home knows keeps them: Buy waits until the pool is added.
+    /// No pool this Home knows keeps them: the listing says `unresolved`, and
+    /// the Buy sheet warns that the item may not open here yet.
     Unresolved,
     /// The document names no ElastOS protection, or names one that cannot
     /// be adopted anyway: nothing here holds the keys, and nothing here was
@@ -568,6 +573,46 @@ pub(crate) fn verified_market_item_custody(
     )
 }
 
+/// Verifies the item's embedded signed pool mint share (when proven bound to
+/// this item) and reports its honest delivery mode without guessing.
+fn verified_market_item_delivery_mode(verified: &VerifiedMarketItem) -> Option<&'static str> {
+    use elastos_protected_content_contracts::{
+        ContentAccessIdV1, KeyEnvelopeIdentityV1, ProtectionExecutionPolicyV1,
+        SignedPoolMintShareAnyV1,
+    };
+
+    let (Some(kid), Some(metadata)) = (verified.item.kid.as_deref(), verified.metadata.as_ref())
+    else {
+        return None;
+    };
+    let Ok(Some(dataset)) = crate::protected_content_market::shared_read_dataset(metadata) else {
+        return None;
+    };
+    let encoded = dataset.pool_mint_share_b64.as_deref()?;
+    let max_bytes = crate::protected_content_runtime::MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize;
+    let key_envelope: KeyEnvelopeIdentityV1 =
+        crate::protected_content_runtime::decode_runtime_portable_contract(
+            &dataset.key_envelope_identity_base64,
+            max_bytes,
+        )
+        .ok()?;
+    let share: SignedPoolMintShareAnyV1 =
+        crate::protected_content_runtime::decode_runtime_portable_contract(encoded, max_bytes)
+            .ok()?;
+    let kid_bytes: [u8; 16] = kid
+        .strip_prefix("0x")
+        .and_then(|raw| hex::decode(raw).ok())
+        .and_then(|bytes| bytes.try_into().ok())?;
+    let content_access_id = ContentAccessIdV1::new(kid_bytes).ok()?;
+    share
+        .verify_for_item(&key_envelope, content_access_id)
+        .ok()?;
+    match share.execution_policy() {
+        ProtectionExecutionPolicyV1::LocalProviderV1 => Some("local_provider"),
+        ProtectionExecutionPolicyV1::PoolServedV2 => Some("pool_served"),
+    }
+}
+
 /// [`MarketItemCustody`] for the answer of the cached pool-route check.
 pub(crate) fn market_item_custody_from_route(route: anyhow::Result<bool>) -> MarketItemCustody {
     match route {
@@ -578,59 +623,6 @@ pub(crate) fn market_item_custody_from_route(route: anyhow::Result<bool>) -> Mar
             MarketItemCustody::Unknown
         }
     }
-}
-
-/// Where the keys of an item a buy names are held, read before anything is
-/// asked of the Wallet. The item is already verified from the chain alone
-/// (operative, and the folder its own `tokenURI` names); this reads only
-/// what that did not: the folder's document, and the chain's binding of the
-/// KID it names.
-pub(crate) async fn runtime_market_buy_item_custody(
-    state: &GatewayState,
-    item: &RuntimeMarketItem,
-    folder_cid: &str,
-) -> MarketItemCustody {
-    let metadata = match read_market_shared_metadata(state, folder_cid).await {
-        Ok(Ok(document)) => document,
-        // Unreadable now: nothing says this Home holds the keys.
-        Ok(Err(true)) | Err(MarketListingRefusal::NoHolder) => return MarketItemCustody::Unknown,
-        Ok(Err(false)) | Err(_) => return MarketItemCustody::NotHeldHere,
-    };
-    let MetadataKid::Named(kid) = classify_metadata_kid(&metadata) else {
-        return MarketItemCustody::NotHeldHere;
-    };
-    let proven = match market_kid_binds_to_item(state, item, &kid).await {
-        Ok(true) => Some(kid),
-        // Bound elsewhere, or not bound: adoption refuses such a document on
-        // its own; it says nothing about where this item's keys are.
-        Ok(false) | Err(MarketListingRefusal::Unbound) => return MarketItemCustody::NotHeldHere,
-        Err(refusal) => {
-            tracing::debug!(?refusal, "market buy: the kid binding could not be read");
-            return MarketItemCustody::Unknown;
-        }
-    };
-    if let Some(registry) = state.provider_registry.as_ref() {
-        let now = crate::auth::now_ts();
-        if crate::custody_pool_resolver::has_expired_known_pool(&state.data_dir, now) {
-            crate::custody_pool_resolver::renew_expired_known_pools(
-                &state.data_dir,
-                Arc::clone(registry),
-                now,
-            )
-            .await;
-        }
-    }
-    let mut verified_item = item.clone();
-    verified_item.kid = proven;
-    verified_market_item_custody(
-        state,
-        &VerifiedMarketItem {
-            item: verified_item,
-            folder_cid: folder_cid.to_string(),
-            metadata: Some(metadata),
-            kid_unreadable: false,
-        },
-    )
 }
 
 /// Where a start leads before any document is read: an item the chain has
@@ -865,6 +857,18 @@ pub(crate) async fn build_market_listing_object(
     log_market_listing_phase("custody_check", started);
     if let Some(route) = market_custody_route(&custody) {
         object["custody_route"] = serde_json::Value::String(route.to_string());
+    }
+    if let Some(delivery_mode) = verified_market_item_delivery_mode(&verified) {
+        object["delivery_mode"] = serde_json::Value::String(delivery_mode.to_string());
+    }
+    if object.get("offers").is_some() {
+        let playback_compatibility = verified
+            .metadata
+            .as_ref()
+            .map(classify_metadata_playback_compatibility)
+            .unwrap_or("unknown");
+        object["playback_compatibility"] =
+            serde_json::Value::String(playback_compatibility.to_string());
     }
     Ok(object)
 }
@@ -1237,8 +1241,44 @@ fn canonical_market_uint256(value: &str) -> Option<String> {
     })
 }
 
+pub(in crate::api::gateway) fn classify_metadata_playback_compatibility(
+    metadata: &serde_json::Value,
+) -> &'static str {
+    if !metadata.is_object() {
+        return "unknown";
+    }
+    let mut protection_types = Vec::new();
+    for entry in metadata
+        .pointer("/asset/protections")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for item in super::gateway_marketplace_directory::parse_protection_types(
+            entry.get("protectionType"),
+        ) {
+            if protection_types.len() < 8 {
+                protection_types.push(item);
+            }
+        }
+    }
+    for item in super::gateway_marketplace_directory::parse_protection_types(
+        metadata.pointer("/media/protectionType"),
+    ) {
+        if protection_types.len() < 8 {
+            protection_types.push(item);
+        }
+    }
+    if protection_types.is_empty() {
+        return "incompatible";
+    }
+    super::gateway_marketplace_directory::classify_playback_compatibility(&protection_types)
+}
+
 /// Advisory, from the shared document only (D8, R12).
-fn market_listing_readability(metadata: &serde_json::Value) -> &'static str {
+pub(in crate::api::gateway) fn market_listing_readability(
+    metadata: &serde_json::Value,
+) -> &'static str {
     if !metadata.is_object() {
         return "unverified";
     }
@@ -1338,7 +1378,7 @@ fn market_listing_cover_cid(value: Option<&serde_json::Value>) -> Option<String>
 /// `listing.json` is asked for only when the folder has no `metadata.json`
 /// (R30): a document that is slow, oversized or unreadable is `unavailable`,
 /// never a reason to read a second file.
-async fn fetch_market_shared_metadata(
+pub(in crate::api::gateway) async fn fetch_market_shared_metadata(
     state: &GatewayState,
     folder: &str,
 ) -> Result<serde_json::Value, MarketListingRefusal> {
@@ -1397,105 +1437,6 @@ async fn read_market_shared_metadata(
             Ok(Err(false))
         }
     }
-}
-
-/// Why a folder file was not read.
-#[derive(Debug)]
-enum MarketFolderFileError {
-    /// The content plane says the folder has no such file.
-    NotFound(String),
-    /// No Home this one can reach serves the folder: this Home lacks it, and
-    /// every holder Carrier knows refused it, or Carrier knows none.
-    NoHolder(String),
-    /// Anything else, which asking again may change: a timeout, a holder
-    /// that failed on the way, an oversized file, an unreachable plane.
-    Unreadable(String),
-}
-
-impl MarketFolderFileError {
-    /// The one reading of a content-plane failure. The planes state the
-    /// reason only in words: Carrier availability's code, which the content
-    /// plane names after a local miss, then the stub's and the content
-    /// plane's `not_found`, and IPFS's "no link named".
-    fn of(error: &anyhow::Error) -> Self {
-        let text = format!("{error:#}");
-        let availability_code = |code: &str| text.contains(&format!("({code})"));
-        if availability_code(crate::carrier::CARRIER_FETCH_IN_TRANSIT_CODE) {
-            return Self::Unreadable(text);
-        }
-        if availability_code(crate::carrier::CARRIER_FETCH_NO_HOLDER_CODE) {
-            return Self::NoHolder(text);
-        }
-        let lowercase = text.to_ascii_lowercase();
-        let not_found = |words: &str| {
-            ["not_found", "not found", "no link named"]
-                .iter()
-                .any(|marker| words.contains(marker))
-        };
-        // Holders that refused, or answered only that the folder lacks the
-        // file: their words follow the code.
-        let failed = format!("({})", crate::carrier::CARRIER_FETCH_FAILED_CODE);
-        if let Some(at) = lowercase.find(&failed) {
-            return if not_found(&lowercase[at..]) {
-                Self::NotFound(text)
-            } else {
-                Self::NoHolder(text)
-            };
-        }
-        if not_found(&lowercase) {
-            Self::NotFound(text)
-        } else {
-            Self::Unreadable(text)
-        }
-    }
-}
-
-async fn fetch_market_folder_file(
-    state: &GatewayState,
-    folder: &str,
-    path: &str,
-) -> Result<Vec<u8>, MarketFolderFileError> {
-    let registry = state.provider_registry.as_ref().ok_or_else(|| {
-        MarketFolderFileError::Unreadable("content provider unavailable".to_string())
-    })?;
-    let started = tokio::time::Instant::now();
-    let mut stage = crate::action_trace::Stage::new(path, "content");
-    // This Home's own store, then the holders Carrier knows now. A folder
-    // no known holder serves is answered as soon as each has refused, rather
-    // than after the wait for a holder to announce itself.
-    let read = tokio::time::timeout(
-        MARKET_LISTING_FETCH_TIMEOUT,
-        crate::content::fetch_bytes_from_known_holders_capped(
-            registry,
-            folder,
-            Some(path),
-            MARKET_LISTING_DOCUMENT_MAX_BYTES,
-        )
-        .instrument(stage.span()),
-    )
-    .await;
-    stage.finish(match &read {
-        Err(_) => "timeout",
-        Ok(Ok(bytes)) if bytes.len() > MARKET_LISTING_DOCUMENT_MAX_BYTES => "oversized",
-        Ok(Ok(_)) => "ok",
-        Ok(Err(error)) => match MarketFolderFileError::of(error) {
-            MarketFolderFileError::NotFound(_) => "not_found",
-            MarketFolderFileError::NoHolder(_) => "no_holder",
-            MarketFolderFileError::Unreadable(_) => "unreadable",
-        },
-    });
-    log_market_listing_phase(&format!("folder_read:{path}"), started);
-    let bytes = read
-        .map_err(|_| {
-            MarketFolderFileError::Unreadable("market listing folder read timed out".to_string())
-        })?
-        .map_err(|error| MarketFolderFileError::of(&error))?;
-    if bytes.len() > MARKET_LISTING_DOCUMENT_MAX_BYTES {
-        return Err(MarketFolderFileError::Unreadable(
-            "market listing document is too large".to_string(),
-        ));
-    }
-    Ok(bytes)
 }
 
 /// `resolve_protected_content_item` (R36): the item's operative and token URI
@@ -1664,7 +1605,7 @@ impl MarketChain<'_> {
             .to_owned();
         let started = tokio::time::Instant::now();
         let mut stage = crate::action_trace::Stage::new(&phase, "chain");
-        let answer = wallet_chain_provider_data(self.state, request)
+        let answer = market_chain_provider_data(self.state, request)
             .instrument(stage.span())
             .await;
         stage.result(&answer);

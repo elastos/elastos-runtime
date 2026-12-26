@@ -99,7 +99,7 @@ pub(super) async fn refresh_external_chain_observation(
     state: &GatewayState,
     effect: &mut super::store::RuntimeTransactionEffect,
 ) -> Result<(), (StatusCode, String)> {
-    if !effect.allows_external_fee_recovery() || effect.has_fee_replacement() {
+    if !effect.externally_completed() || effect.has_fee_replacement() {
         return Ok(());
     }
     let Some(stored) = effect.receipt.as_ref() else {
@@ -111,9 +111,10 @@ pub(super) async fn refresh_external_chain_observation(
     // A previous release could save just the receipt, or an incomplete transaction.
     // Repair Runtime evidence even when Wallet has already accepted its projection.
     let mut repaired = None;
-    if effect
-        .validate_external_transaction_intent(&stored["transaction"], hash)
-        .is_err()
+    if effect.allows_external_fee_recovery()
+        && effect
+            .validate_external_transaction_intent(&stored["transaction"], hash)
+            .is_err()
     {
         let pending = || {
             (
@@ -218,7 +219,7 @@ pub(super) async fn reconcile_transaction_effect(
         ));
     }
     let legacy_ack = store.effects[effect_index].legacy_protected_content_acknowledgement();
-    let keep_projection = store.effects[effect_index].receipt.is_some() && !legacy_ack;
+    let keep_projection = store.effects[effect_index].has_confirmed_chain_outcome() && !legacy_ack;
     let network = store.effects[effect_index].network.clone();
     let expected_hash = store.effects[effect_index]
         .required_wallet_hash()
@@ -233,6 +234,8 @@ pub(super) async fn reconcile_transaction_effect(
     let external_originating_address = store.effects[effect_index]
         .external_originating_address()
         .map(ToString::to_string);
+    let is_native_managed = store.effects[effect_index].source == NATIVE_TRANSACTION_SOURCE
+        && external_originating_address.is_none();
     let retry = store.effects[effect_index]
         .exact_protected_content_retry()
         .map_err(bad_gateway_error)?;
@@ -305,7 +308,15 @@ pub(super) async fn reconcile_transaction_effect(
                     {
                         continue;
                     }
-                    if *op == "transaction" && (retry.is_some() || legacy_ack) {
+                    if *op == "receipt"
+                        && is_native_managed
+                        && !managed_receipt_looks_mined(&result, &expected_hash)
+                    {
+                        seen_unmined = true;
+                        continue;
+                    }
+                    if *op == "transaction" && (retry.is_some() || legacy_ack || is_native_managed)
+                    {
                         seen_unmined = true;
                         continue;
                     }
@@ -405,6 +416,18 @@ pub(super) async fn reconcile_transaction_effect(
                 );
             }
         }
+    }
+
+    if is_native_managed
+        && retry.is_none()
+        && (seen_unmined || !allow_exact_resend || lookup_errors.is_empty())
+    {
+        let effect = &mut store.effects[effect_index];
+        effect.state = TransactionEffectState::BroadcastInFlight;
+        effect.completion_error = None;
+        effect.updated_at = now_ts();
+        save_transaction_effect_store(state, store)?;
+        return Ok(());
     }
 
     let message = if lookup_errors.is_empty() {

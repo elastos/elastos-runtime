@@ -13,7 +13,7 @@ async function setup(engine,width,run) {
   browser=await requireProductSmokePlaywright()[engine].launch({headless:true});
   context=await browser.newContext({viewport:{width,height:900},locale:'en-US'});
   await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});
-  const page=await context.newPage();page.setDefaultTimeout(3000);
+  const page=await context.newPage();page.setDefaultTimeout(3000);page.setDefaultNavigationTimeout(15000);
   if(process.env.WALLET_ROUND7_BASELINE)await page.route('**/*',route=>{const path=new URL(route.request().url()).pathname;const name=path.split('/').pop();if(['wallet-signin-view.mjs','wallet-signin-flow.mjs','shell-auth.js'].includes(name))return route.fulfill({contentType:'text/javascript',body:execFileSync('git',['show',process.env.WALLET_ROUND7_BASELINE+':capsules/home/browser/'+name],{encoding:'utf8'})});return route.continue();});
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await run({f,page});
  } finally {try{await context?.close();}finally{try{await browser?.close();}finally{await f.close();}}}

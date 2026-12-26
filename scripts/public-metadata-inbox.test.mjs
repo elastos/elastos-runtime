@@ -13,8 +13,8 @@ const root = new URL("../", import.meta.url);
 
 const ENABLE = "public-metadata-enable";
 const STOP = "public-metadata-stop";
-const WORDING = "Shares only each listing's title, description, cover, price, terms, and your wallet address on public IPFS. Encrypted files stay on your Home.\nPublished before mint approval; shows your Home's network address. Copies can't be recalled; stop anytime.";
-const REQUEST = {wording_version:2,wording_sha256:"a".repeat(64)};
+const WORDING = "Public IPFS shares the title, description, cover, optional preview clips, price, terms and your wallet address. Your Home keeps the encrypted files.\nSharing starts before mint approval and shows your Home's network address. You can stop sharing. Others can keep copies.";
+const REQUEST = {wording_version:3,wording_sha256:"a".repeat(64)};
 
 const hostScript = `window.messages=[];window.approvals=[];window.passkeyAllowed=true;
 addEventListener('message',e=>{

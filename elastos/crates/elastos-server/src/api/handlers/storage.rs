@@ -545,6 +545,7 @@ fn guess_content_type(path: &str) -> &'static str {
         "gif" => "image/gif",
         "svg" => "image/svg+xml",
         "pdf" => "application/pdf",
+        "epub" => "application/epub+zip",
         "xml" => "application/xml",
         "wasm" => "application/wasm",
         _ => "application/octet-stream",

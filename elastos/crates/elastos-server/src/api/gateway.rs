@@ -63,6 +63,8 @@ mod gateway_capsule_catalog;
 mod gateway_collaboration_presence;
 #[path = "gateway_creator_channels.rs"]
 mod gateway_creator_channels;
+#[path = "gateway_creator_drafts.rs"]
+mod gateway_creator_drafts;
 #[path = "gateway_creator_recovery.rs"]
 mod gateway_creator_recovery;
 #[path = "gateway_custody.rs"]
@@ -101,6 +103,8 @@ mod gateway_marketplace;
 mod gateway_marketplace_buy;
 #[path = "gateway_marketplace_buy_reconcile.rs"]
 mod gateway_marketplace_buy_reconcile;
+#[path = "gateway_marketplace_channels.rs"]
+mod gateway_marketplace_channels;
 #[path = "gateway_marketplace_directory.rs"]
 mod gateway_marketplace_directory;
 #[path = "gateway_marketplace_listing.rs"]
@@ -175,6 +179,7 @@ pub(crate) fn principal_root_protected_object_inventory(
     let mut inventory =
         gateway_assistant::principal_root_protected_object_inventory(localhost_root);
     inventory.extend(gateway_home_agent::principal_root_protected_object_inventory(localhost_root));
+    inventory.push(gateway_creator_drafts::protected_root(localhost_root));
     inventory
         .extend(gateway_home_system::principal_root_protected_object_inventory(localhost_root));
     inventory.extend(
@@ -237,6 +242,7 @@ pub(crate) use gateway_marketplace_buy::{
     runtime_custody_buy_offer_via_gateway, RuntimeMarketBuyRefusal,
 };
 use gateway_marketplace_buy_reconcile::*;
+use gateway_marketplace_channels::*;
 use gateway_marketplace_directory::*;
 use gateway_marketplace_listing::*;
 use gateway_origin::*;
@@ -257,7 +263,8 @@ pub(crate) use gateway_provider_proxy::{
     place_runtime_custody_listing_copies, resolve_runtime_custody_creator_publish_binding,
     runtime_custody_buy_via_gateway, runtime_custody_download_owned_copy_via_gateway,
     runtime_custody_publish_object_via_gateway, runtime_custody_publish_via_gateway,
-    ResolvedProtectedContentMintReceipt, ResolvedProtectedContentVerifiedListing,
+    try_adopt_runtime_custody_granted_open, ResolvedProtectedContentMintReceipt,
+    ResolvedProtectedContentVerifiedListing,
 };
 #[cfg(test)]
 pub(crate) use gateway_provider_proxy::{
@@ -334,14 +341,18 @@ fn capsule_visibility_policy(data_dir: &std::path::Path, name: &str) -> bool {
                 return true;
             }
         };
-    let operator_enabled = std::env::var("ELASTOS_CUSTODY_UI")
-        .ok()
-        .is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "enabled"
-            )
-        });
+    let config_enabled = crate::protected_content_runtime::read_home_config(data_dir)
+        .and_then(|config| config.get("custody_ui").and_then(toml::Value::as_bool))
+        .unwrap_or(false);
+    let operator_enabled = config_enabled
+        || std::env::var("ELASTOS_CUSTODY_UI")
+            .ok()
+            .is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "enabled"
+                )
+            });
     custody_capsule_visible(wci_operated, pool_installed, pool_served, operator_enabled)
 }
 
@@ -359,6 +370,9 @@ pub(super) use gateway_wallet_adapter::RuntimeWalletAdapter;
 /// reads ask the local store for at most this, below the transfer ceiling.
 const MAX_GATEWAY_FILE_SIZE: usize = 100 * 1024 * 1024;
 const _: () = assert!(MAX_GATEWAY_FILE_SIZE <= elastos_common::MAX_WHOLE_CONTENT_BYTES);
+/// Largest file accepted through Library/Creator chunked HTTP upload sessions (200 MiB).
+pub(in crate::api::gateway) const LIBRARY_CHUNKED_UPLOAD_MAX_BYTES: usize =
+    elastos_common::MAX_WHOLE_CONTENT_BYTES;
 const LIBRARY_UPLOAD_CHUNK_MAX_BYTES: usize = 768 * 1024;
 const BROWSER_FILE_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 const BROWSER_INPUT_BODY_MAX_BYTES: usize = (BROWSER_FILE_UPLOAD_BYTES.div_ceil(3) * 4) + 64 * 1024;
@@ -793,9 +807,10 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             });
     let public_viewer_backend: Arc<dyn gateway_public_web_viewer::PublicWebViewerBackend> =
         Arc::new(
-            gateway_public_web_viewer_backend::GatewayPublicWebViewerBackend::new(
-                state.data_dir.clone(),
-                state.provider_registry.clone(),
+            gateway_public_web_viewer_backend::GatewayPublicWebViewerBackend::for_gateway(
+                &state,
+                std::env::var("ELASTOS_RESOLVE_UNLISTED_ITEMS")
+                    .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "on")),
             ),
         );
     let public_viewer =
@@ -1005,6 +1020,10 @@ fn gateway_router_with_public_viewer(
             get(gateway_library_download),
         )
         .route(
+            "/api/provider/object/preview-stream",
+            post(gateway_library_preview_stream),
+        )
+        .route(
             "/api/provider/object/upload",
             put(gateway_library_upload).layer(DefaultBodyLimit::max(MAX_GATEWAY_FILE_SIZE)),
         )
@@ -1181,6 +1200,11 @@ fn gateway_router_with_public_viewer(
             post(gateway_walletconnect::admission),
         )
         .route("/api/creator/channels", get(creator_channels))
+        .route("/api/creator/channels/create", post(creator_channel_create))
+        .route(
+            "/api/protected-content/default-pool/status",
+            get(protected_content_default_pool_status),
+        )
         .route(
             "/api/protected-content/default-pool/connect",
             post(protected_content_default_pool_connect),
@@ -1222,10 +1246,7 @@ fn gateway_router_with_public_viewer(
             "/api/apps/wallet/wallet/managed-approvals/:request_id/approve",
             post(wallet_app_managed_approval_approve),
         )
-        .route(
-            "/api/apps/wallet/wallet/send",
-            post(wallet_app_send_transaction),
-        )
+        .merge(wallet_send_and_token_routes())
         .route(
             "/api/apps/browser/summary",
             get(gateway_browser::browser_app_summary),
@@ -1459,10 +1480,6 @@ fn gateway_router_with_public_viewer(
             "/api/apps/marketplace/pay-tokens",
             get(marketplace_pay_tokens),
         )
-        .route(
-            "/api/apps/marketplace/channel-access",
-            post(marketplace_channel_access),
-        )
         // Reachable only with a Services token, which Home stops issuing while
         // Services is hidden (0.8.0; see capsule_is_offered). The share and
         // request backend stays: Inbox approval, grant use and revocation run on
@@ -1585,6 +1602,12 @@ fn gateway_router_with_public_viewer(
             get(creator_public_ipfs_read),
         )
         .route("/api/apps/creator/recovery", get(creator_recovery_status))
+        .route(
+            "/api/apps/creator/drafts",
+            get(gateway_creator_drafts::get)
+                .put(gateway_creator_drafts::put)
+                .layer(DefaultBodyLimit::max(gateway_creator_drafts::MAX_REQUEST)),
+        )
         .route(
             "/api/apps/protected-content/fee-replacement",
             post(protected_content_fee_replacement),
@@ -2069,10 +2092,24 @@ mod buyer_gateway_policy_tests {
         assert!(custody_capsule_visible(false, false, false, true));
 
         let data_dir = tempfile::tempdir().unwrap();
+        assert!(crate::protected_content_runtime::protected_content_enabled(
+            data_dir.path()
+        ));
         assert!(!capsule_is_offered(data_dir.path(), "custody"));
         for capsule in ["creator", "elacity-player", "elacity-reader"] {
             assert!(capsule_is_offered(data_dir.path(), capsule));
         }
+
+        std::fs::write(data_dir.path().join("config.toml"), "custody_ui = true\n").unwrap();
+        assert!(capsule_is_offered(data_dir.path(), "custody"));
+        std::fs::write(data_dir.path().join("config.toml"), "custody_ui = false\n").unwrap();
+        assert!(!capsule_is_offered(data_dir.path(), "custody"));
+        std::fs::write(
+            data_dir.path().join("config.toml"),
+            "protected_content = false\n",
+        )
+        .unwrap();
+        assert!(!crate::protected_content_runtime::protected_content_enabled(data_dir.path()));
 
         let corrupt = tempfile::tempdir().unwrap();
         let protected = corrupt.path().join("protected-content");
@@ -2147,7 +2184,7 @@ mod public_web_viewer_gateway_tests {
 
     fn wallet_key(byte: u8) -> (SigningKey, String) {
         let key = SigningKey::from_bytes((&[byte; 32]).into()).unwrap();
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let wallet = format!(
             "0x{}",
             hex::encode(&Keccak256::digest(&point.as_bytes()[1..])[12..])
@@ -2157,7 +2194,7 @@ mod public_web_viewer_gateway_tests {
 
     fn sign(key: &SigningKey, message: &str) -> String {
         let hash = elastos_runtime::auth::ethereum_signed_message_hash(message.as_bytes());
-        let (signature, recovery_id) = key.sign_prehash_recoverable(&hash).unwrap();
+        let (signature, recovery_id) = key.sign_prehash_recoverable(&hash);
         let mut bytes = signature.to_bytes().to_vec();
         bytes.push(recovery_id.to_byte() + 27);
         format!("0x{}", hex::encode(bytes))

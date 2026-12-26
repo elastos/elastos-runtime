@@ -375,7 +375,8 @@ for example — downloads and opens it the same way. With no market purchase
 for the item, `download_owned_copy` with `{item}` re-derives the item from
 the chain and its asset folder with the listing object's binding check (all
 three legs must hold, and every identifier in the request must agree with
-them). It then reads the grant for the proven KID at the `finalized` block.
+them). It then reads the corroborated grant for the proven KID at the chain
+`Head` (`latest`, `requireCanonical: true`).
 A grant is adopted from the shared `metadata.json` into a listing and an
 owned copy whose acquisition is `granted`. Bought copies stay `bought` or
 `market`, and minted ones stay `minted`. The listing binds to one this Home
@@ -386,18 +387,16 @@ creating a sale offer or a share grant. A real listing
 replaces a granted one: a market purchase of the item by another person on
 the same Home, or the creator's imported package. The granted copy is bound
 to the item, its content and its KID, never to a listing's terms, so it
-keeps opening. The owned copy records the finalized grant instead of a
-transaction. Its open re-reads that grant at `finalized` before asking the
-Wallet, and custody reads it again before any release. Every download
-builds the copy on the grant at `finalized`. A grant only the head has
-refuses with `code` `access_confirming` ("Your access is still being
-confirmed on Base. Try again in a few minutes." in Marketplace). A chain
-that answers "no" at both refuses with `code` `no_access` ("This account
+keeps opening. The owned copy records the chain grant instead of a
+transaction. Its open re-reads that grant across independent sources before asking the
+Wallet, and custody verifies fresh rights evidence before any release. A chain
+that answers "no" refuses with `code` `no_access` ("This account
 has no access to this item."). A chain, folder or KID binding that cannot
 be read leaves the download unavailable and writes nothing.
 
 An item's keys are held by the custody pool that minted it. A Home can
-build, buy into or open a copy of an item when it can reach that pool: its
+build or open a copy of an item when it can reach that pool (buying does
+not depend on it): its
 own pool, a pool it serves, or a pool an admin added in Custody under "Pools
 this Home uses". Runtime first compares the node set the item's key envelope
 names with the nodes this Home's composition selects, and the envelope's
@@ -577,15 +576,16 @@ checks the chunk again before encrypting it for the selected upload session.
 The file adapter takes an already authorized descriptor and creates no
 plaintext copy on disk. The installed Library workflow still needs wiring.
 
-`buy_offer` checks whether this Home can resolve custody before any Wallet
-request, for a new attempt and for an earlier attempt whose first Wallet
-request was never raised. Its check fails closed. It is `custody_elsewhere` when no pool this
-Home knows keeps the item. It is `unavailable` (nothing paid; try again)
-when the document, the KID's binding or this Home's custody state cannot be
-read now. It passes for an item of a pool this Home can reach, or one whose
-document names no ElastOS protection this Home could adopt. An attempt whose
-Wallet request is already out is never refused: the person may already be
-paying.
+`buy_offer` goes to the Wallet whatever custody says, for a new attempt and
+for an earlier attempt whose first Wallet request was never raised: buying
+and opening are separate workflows, and the access token exists on chain
+whether or not this Home can open the item yet. It reads no document, KID
+binding or pool route before the Wallet request. The Buy sheet warns, without
+blocking, when the listing's `custody_route` is `unresolved`.
+The already-owned check still fails closed before any Wallet request.
+After payment completes, adoption runs automatic pool discovery through
+the canonical resolver (`discover_item_pool`) without charging again if
+discovery or open needs to be retried.
 
 A completed market purchase that cannot resolve custody reports that adoption
 is unresolved; it must not ask the person to pay again. `custody_route` is a
@@ -960,66 +960,82 @@ Import and pin must finish before mint approval; bounded background announcement
 must not hold that approval open. Ciphertext never enters this public store.
 See [Public Metadata Store](CONTENT_AVAILABILITY.md#public-metadata-store).
 
-### Key release waits for finality
+### Key release uses corroborated head evidence
 
-A custody node releases its share only on rights evidence read at the chain's
-`finalized` block. `latest` and `safe` are never accepted. The rule is part of
-the signed policy (`RightsObservationFinalityV1::Finalized`, see
-[the contract](PROTECTED_CONTENT_CONTRACTS_V1.md)), and the chain provider
-hard-codes it for every rights read that can lead to a release. There are two
-reasons:
+Custody nodes release their shares on rights evidence read at the corroborated
+chain `Head` (`block = "latest"`, `requireCanonical: true`) across at least
+two independent RPC sources pinned to the lowest common block hash (introduced in
+`PR #748`, replacing the earlier L1-finality wait):
 
-- A released key cannot be recalled. The evidence that justifies a release
-  must be state that can no longer be undone. On Base, `finalized` means the
-  Ethereum block that carries the L2 batch is finalized by Ethereum consensus.
-  `safe` means only that the batch is posted to Ethereum: an Ethereum reorg
-  before finality, combined with the sequencer posting different L2 history,
-  could still remove the mint or purchase that granted access.
-- The corroboration across RPC sources depends on it. Sources are pinned to
-  the lowest finalized block among them and must agree on its hash. That is
-  sound only because the finalized head never moves backwards. The `safe`
-  head can be reset after an Ethereum reorg.
+- **Positive-only short TTL cache (`2.1.0-rc.5`):** `capsules/chain-provider`
+  caches corroborated positive `HasAccess(true)` observations (`query_kind =
+  "corroborated_head_rights"`) for up to **15 seconds** (`RIGHTS_CACHE_TTL_SECS`)
+  to prevent redundant RPC volume while keeping ownership checks fresh across
+  active sessions. Negative (`HasAccess(false)`) and `Unbound` observations are
+  **never cached**.
+- **Anti-stale evidence bounds:** Cached evidence preserves its original
+  acquisition timestamp and remains bounded by `MAX_RIGHTS_EVIDENCE_LIFETIME_SECS`
+  (30 seconds) and `operation_expires_at`, plus `evm_status.rpc_telemetry`
+  counters for attempted, succeeded, failed, and cached RPC calls.
 
-This has a visible cost. Access is readable at the chain head in the block
-that grants it, and the upfront ownership check reads the head, so a new mint
-or purchase shows as owned within seconds. Custody cannot release until the
-`finalized` block reaches that block. On Base, that is Ethereum finality (two
-epochs, about 13–15 minutes) plus batch posting: roughly 15–20 minutes after
-the transaction confirms.
+### Execution policies: `LocalProviderV1` (2.1+) and `PoolServedV2` (legacy RC4)
 
-The open waits through that window instead of failing. For a copy confirmed
-less than an hour ago, before any Wallet request or custody call, it asks the
-chain provider the question custody will ask, at the `finalized` block. If
-access is not there yet but is at the head, the open answers the `finalizing`
-stage: resumable, nobody needs to act, with an estimated `ready_at`. The
-Reader and the Player keep asking every 15 seconds for up to 40 minutes and
-show the estimate. In every other case, including a chain read that fails,
-the open proceeds unchanged and custody gives its own answer. The wait never
-releases anything early; it only avoids a release attempt that would be
-refused.
+ElastOS separates content availability from key custody and enforces policy
+continuity per minted item via `ProtectionExecutionPolicyV1`:
 
-The market waits the same way. The listing read decides on the `finalized`
-block, so a new item is not for sale until that block reaches it. When the
-listing read finds no item, Runtime reads the chain head once, only to choose
-its answer. An item the head binds answers `pending_finality` with an
-estimated `ready_at`: the head block's time plus the current lag of the
-`finalized` block behind the head. Marketplace then shows the item's Buy and
-Open disabled with "Confirming on Base · ready in about N min". It reads the
-listing again at `ready_at` (or at the index's own estimate, when that is
-earlier), then every minute while the item is on screen and its tab is in
-sight, a bounded number of reads at a time, and enables the controls when the
-listing loads. An Explore card whose index
-date is less than 30 minutes old starts in that state, and Marketplace reads
-its listing when the card shows. The head read is never evidence: buy, open
-and release read the `finalized` block as before.
+1. **`LocalProviderV1` (localhost-first playback & independent content delivery):**
+   - **dKMS quorum handles authorization only:** Creator provisions a
+     `PoolMintShareStatementV3` handoff naming `LocalProviderV1`. During buyer
+     playback, Runtime signs a `RuntimeReleaseOperationAnyV1::V2Direct` request
+     for `open_local_pool_session`; custody pool nodes verify rights and release
+     X-Wing-sealed key shares without fetching, assembling, or streaming any
+     media bytes (**0 custody media bytes**).
+   - **Local retention & Content/Carrier segment cache:** Purchase triggers
+     verified background acquisition (`retain_local_via_provider_in`) from
+     `hold`-role pool holders (`PoolMemberRolesV1::hold`) into the Home's
+     private local IPFS store without public IPFS announcement. Playback fetches
+     only missing DASH ciphertext segments, verifies each against its CENC DASH
+     Merkle leaf hash (`segment_cache.rs`)—deleting and repairing corrupt
+     segments automatically—and stores them owner-only so warm replays transfer
+     **0 remote media bytes**.
+   - **Sandboxed local decrypt boundary (`protected-content-decrypt-provider`):**
+     The dedicated decrypt-provider process generates the ephemeral recipient
+     keypair, collects 2-of-3 dKMS share contributions, reconstructs the key, and
+     decrypts verified ciphertext locally inside a dump-hardened process
+     (`RLIMIT_CORE = 0` on Unix, `PR_SET_DUMPABLE = 0` on Linux). Custody keys
+     and content encryption keys never enter `elastos-server`, browser JS,
+     application capsules, or disk. Viewing sessions remain bounded and
+     renewable (`<= 30 minutes`).
+   - **Evolvable isolation tiers (`PlaybackIsolationTierV1`):** The provider
+     contract reserves `NativeSandboxed = 1`, `MicroVmIsolated = 2`, and
+     `HardwareAttested = 3` (tracked under `#467`/`#662`) so stronger hardware
+     or MicroVM isolation drops in without changing apps, content distribution,
+     or dKMS.
 
-A release attempted inside the window anyway, for example one resumed from an
-earlier Wallet approval, still fails closed: every custody node logs
-`rights observed block_tag=finalized … outcome=unbound` and rejects with
-`unknown_protected_content_object`.
+2. **Historical RC4 `PoolServedV2` & anti-downgrade preservation:**
+   - Existing RC4 items minted under `PoolServedV2` continue to open through
+     remote trusted-pool session delivery. `LocalProviderV1` cannot downgrade a
+     `PoolServedV2` mint or policy envelope; pool sealing, share acceptance, and
+     runtime open checks fail closed on policy downgrade attempts.
 
-The rule stays. Reading `safe` instead was considered and rejected: it would
-trade a guarantee that cannot be recalled for about 15 minutes of waiting.
+3. **Local software-decryption trust model & honest delta vs RC4:**
+   - `LocalProviderV1` enforces ESP capability scoping, Carrier identity and
+     authentication, 2-of-3 threshold dKMS authorization, fresh on-chain
+     ownership checks on each open and renewal, OS-confined key handling inside
+     `protected-content-decrypt-provider` (keeping keys out of application
+     capsules, browser JS, `elastos-server`, and disk), zero custody media
+     delivery, and bounded renewable viewing sessions.
+   - **Trust-model limitations on ordinary buyer devices:** Software-only local
+     decryption without hardware-backed attestation cannot prevent a modified
+     buyer client or a user with local control over their own machine from
+     retaining plaintext or extracting keys for content they obtained authorized
+     access to, nor guarantee post-resale revocation against a modified client
+     that already received keys.
+   - **Delta vs RC4 (`PoolServedV2`):** Under `PoolServedV2`, decrypted frames
+     are assembled on remote custody nodes, trading pool bandwidth and latency
+     so the buyer's OS does not hold reconstructed content keys. Stronger
+     host-adversarial guarantees on buyer devices require `PoolServedV2`,
+     `MicroVmIsolated`, or `HardwareAttested` (`#467`/`#662`).
 
 `CustodyEnvelopeV1` is private Runtime provisioning material. Runtime can
 carry the envelope but cannot open the node-sealed shares. Public metadata
@@ -1531,6 +1547,30 @@ pool policy.
 [#388](https://github.com/elastos/elastos-runtime/issues/388) owns the ordered
 installed proof and acceptance. The source interfaces described here do not
 replace that gate.
+
+## Coordinated custody rollout and session renewal
+
+- **Single canonical publication architecture:** New RC5 publications require
+  `LocalProviderV1` across the entire selected custody pool. Incompatible or
+  mixed pools fail closed before publishing with actionable update guidance;
+  Runtime never silently downgrades a new release to `PoolServedV2`.
+- **Existing RC4 entitlements and rollback:** Existing `PoolServedV2` records
+  remain read-only pending a separate pre-2.1-stable retirement decision. No
+  production custody node upgrades run without explicit operator approval and a
+  coordinated rollout window.
+- **Explicit playback approvals and renewal:** RC5 keeps explicit per-session
+  playback approvals (no blanket standing permissions). Viewing sessions are
+  bounded (`<= 30` minutes); mid-playback session renewal preserves playback
+  position and buffered content and explains the required approval in Inbox or
+  Wallet.
+- **Local-decryption trust boundary:** Local decryption protects access at key
+  release and enforces revocation on future opens and renewals, but without
+  hardware-backed attestation it cannot prevent a modified client from
+  retaining data it already decrypted.
+- **Deferred 2.2 scope:** Replacement pool member catch-up remains tracked in
+  `#647`, and desktop installer packaging (`#520`/`#521`) stays on its
+  parallel 2.2 track. The existing public web viewer (`base.ela.city`
+  wallet-only playback) remains supported.
 
 ## Provisional retirement (completed)
 

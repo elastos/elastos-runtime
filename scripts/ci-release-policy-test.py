@@ -735,8 +735,15 @@ def validate_dependency_audit(source):
     job_steps = steps("cargo-audit", workflow_jobs)
     install, = [step for step in job_steps if step.startswith("name: install checksummed cargo-audit\n")]
     audit, = [step for step in job_steps if step.startswith("name: audit every Cargo.lock\n")]
+    policy, = [step for step in job_steps if step.startswith("name: enforce audit exception pins and review deadlines\n")]
     if job_steps.index(install) >= job_steps.index(audit):
         raise AssertionError("cargo-audit is installed before the audit")
+    if job_steps.index(audit) >= job_steps.index(policy):
+        raise AssertionError("audit exception policy runs after the advisory database fetch")
+    if field(policy, "working-directory") != "elastos" or "../scripts/check-cargo-audit-policy.py" not in policy:
+        raise AssertionError("cargo-audit enforces version pins and review deadlines via check-cargo-audit-policy.py")
+    if '--db "$RUNNER_TEMP/advisory-db"' not in policy:
+        raise AssertionError("audit exception policy reuses the fresh advisory database")
     digest = '| sha256sum -c -'
     if not (f"{AUDIT_ARCHIVE_SHA256}  " in install and digest in install
             and install.index(digest) < install.index("tar -xzf") < install.index("GITHUB_PATH")):
@@ -1276,6 +1283,30 @@ class ReleasePolicyTests(unittest.TestCase):
                                                           '--reuse-support', str(release / 'inputs/N')])
                         self.assertFalse(target.exists() or target.is_symlink())
                         self.assertFalse(build_dir.exists() or build_dir.is_symlink())
+
+    def test_wsl_ubuntu_image_pin_and_macos_signing_workflow(self):
+        pin = json.loads((WORKFLOW.parents[2] / "scripts/wsl-ubuntu-image.json").read_text())
+        self.assertEqual(pin["schema"], "elastos.wsl-ubuntu-image/v1")
+        self.assertEqual(pin["runtime_platform"], "x86_64-linux")
+        self.assertEqual(pin["distribution"], "ubuntu-22.04-amd64")
+        self.assertTrue(pin["url"].startswith("https://"))
+        self.assertRegex(pin["sha256"], r"^[0-9a-f]{64}$")
+
+        source = (WORKFLOW.parent / "release-package.yml").read_text()
+        mac_steps = steps("mac", jobs(source))
+        configure, = [s for s in mac_steps if s.startswith("name: configure macOS Developer ID signing\n")]
+        build_idx = next(i for i, s in enumerate(mac_steps)
+                         if s.startswith("name: build N, then N+1 with N's support, each in fresh Cargo directories\n"))
+        parity_idx = next(i for i, s in enumerate(mac_steps)
+                          if s.startswith("name: check native versions, source and support parity\n"))
+        cleanup, = [s for s in mac_steps if s.startswith("name: remove temporary macOS signing keychain\n")]
+        self.assertLess(mac_steps.index(configure), build_idx)
+        self.assertGreater(mac_steps.index(cleanup), parity_idx)
+        self.assertEqual(field(cleanup, "if"), "always() && env.ELASTOS_MACOS_SIGN_KEYCHAIN != ''")
+        self.assertIn("APPLE_DEVELOPER_ID_P12_BASE64", configure)
+        self.assertIn("APPLE_DEVELOPER_ID_IDENTITY", configure)
+        self.assertIn("ELASTOS_MACOS_SIGN_REQUIRED=1", configure)
+        self.assertIn("/usr/bin/codesign --verify --strict --verbose=2", mac_steps[parity_idx])
 
     def test_release_policy_rejects_compiler_cache_profile_changes_and_target_reuse(self):
         source = (WORKFLOW.parent / "release-package.yml").read_text()
@@ -2002,7 +2033,8 @@ class ReleasePolicyTests(unittest.TestCase):
                 ("| sha256sum -c -", "| cat", "pinned digest"),
                 (' || failed=1', '', "every tracked Cargo.lock"),
                 ('exit "$failed"', 'exit 0', "result ignores Cargo.lock"),
-                ('audit --db "$db" --file', 'audit --db "$db" --no-fetch --file', "online yanked")):
+                ('audit --db "$db" --file', 'audit --db "$db" --no-fetch --file', "online yanked"),
+                ('python3 ../scripts/check-cargo-audit-policy.py --db "$RUNNER_TEMP/advisory-db"', 'true', "check-cargo-audit-policy.py")):
             with self.subTest(new=new):
                 self.assertIn(old, SOURCE)
                 with self.assertRaisesRegex(AssertionError, message):
@@ -3582,6 +3614,67 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 with mock.patch.dict(self.globals, {"select": selector}), \
                         self.assertRaisesRegex(RuntimeError, "exit is unavailable"):
                     self.journey["pidfd_exited"](45)
+
+    def test_confined_decrypt_provider_identity_requires_sandbox_and_runtime_parent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data = root / "data"
+            bin_dir = data / "bin"
+            bin_dir.mkdir(parents=True)
+            decrypt = bin_dir / "protected-content-decrypt-provider"
+            decrypt.write_bytes(b"fixture decrypt provider")
+            model_provider = bin_dir / "model-provider"
+            model_provider.write_bytes(b"fixture model provider")
+            expected = decrypt.resolve(strict=True)
+            expected_stat = expected.stat()
+            proc = root / "proc"
+
+            def write_proc(parent=100, uid=1001, no_new_privs="1", seccomp="2", argv0=str(expected)):
+                directory = self.proc_process(proc, pid=105, ticks=91, parent=parent, executable=None)
+                (directory / "status").write_text(
+                    f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+                    f"NoNewPrivs:\t{no_new_privs}\n"
+                    f"Seccomp:\t{seccomp}\n"
+                )
+                (directory / "cmdline").write_bytes((argv0 + "\0").encode())
+
+            with mock.patch.object(os, "getuid", return_value=1001):
+                write_proc()
+                identity = self.journey["confined_decrypt_provider_identity"](105, data, 100, proc)
+                self.assertEqual(identity["executable"], str(expected))
+                self.assertEqual(identity["device"], expected_stat.st_dev)
+                self.assertEqual(identity["inode"], expected_stat.st_ino)
+                self.assertEqual(identity["parent"], 100)
+                self.assertEqual(identity["start_ticks"], 91)
+
+                write_proc(parent=200)
+                secondary = self.journey["confined_decrypt_provider_identity"](105, data, {100, 200}, proc)
+                self.assertEqual(secondary["parent"], 200)
+                self.assertEqual(secondary["executable"], str(expected))
+                write_proc(parent=999)
+                self.assertIsNone(
+                    self.journey["confined_decrypt_provider_identity"](105, data, {100, 200}, proc)
+                )
+
+                for label, overrides in (
+                    ("no_new_privs_0", {"no_new_privs": "0"}),
+                    ("seccomp_0", {"seccomp": "0"}),
+                    ("wrong_parent", {"parent": 999}),
+                    ("wrong_uid", {"uid": 1002}),
+                    ("model_provider", {"argv0": str(model_provider.resolve(strict=True))}),
+                    ("shell", {"argv0": "/bin/sh"}),
+                ):
+                    with self.subTest(case=label):
+                        write_proc(**overrides)
+                        self.assertIsNone(
+                            self.journey["confined_decrypt_provider_identity"](105, data, 100, proc)
+                        )
+
+                decrypt.unlink()
+                write_proc()
+                self.assertIsNone(
+                    self.journey["confined_decrypt_provider_identity"](105, data, 100, proc)
+                )
 
     def test_finite_preflight_requires_global_v2_visibility_and_explicit_platform(self):
         for fault in (None, "platform", "hidden_root", "subtree_type", "root_max", "root_current", "v1",

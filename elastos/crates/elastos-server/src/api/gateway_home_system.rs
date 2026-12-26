@@ -7,6 +7,18 @@ use elastos_common::CapsuleRole;
 
 use super::*;
 
+#[path = "gateway_home_system/events_signal.rs"]
+mod events_signal;
+#[path = "gateway_home_system/service_history.rs"]
+mod service_history;
+
+pub(in crate::api::gateway) use self::events_signal::notify_home_events_changed;
+use self::events_signal::{next_home_events_stream_response, GLOBAL_HOME_EVENTS_SIGNAL};
+#[cfg(test)]
+use self::events_signal::{next_home_events_stream_response_with_signal, HomeEventsSignal};
+use self::service_history::home_services_request_notification_copy;
+pub(in crate::api::gateway) use self::service_history::resolved_home_service_access_history;
+
 const HOME_EVENTS_SCHEMA: &str = "elastos.home.events/v1";
 const HOME_EVENTS_DEFAULT_WAIT_MS: u64 = 25_000;
 const HOME_EVENTS_MAX_WAIT_MS: u64 = 30_000;
@@ -507,6 +519,7 @@ pub(super) async fn home_summary(
         if let Ok(routes) = owner_hosted_routes(&state.data_dir, context) {
             append_hosted_route_notifications(&mut notifications, &routes);
         }
+        finalize_inbox_notifications(&mut notifications);
     }
     let targets = home_targets_from_catalog(&capsule_catalog);
     let capsule_interfaces = capsule_interface_registry_summary_with_bindings_from_catalog(
@@ -5190,27 +5203,6 @@ fn home_services_merge_access_request(
     changed
 }
 
-/// Inbox copy per service kind: what the owner is asked for, and what an
-/// approval does.
-fn home_services_request_notification_copy(kind: &str, uri: &str) -> (&'static str, &'static str) {
-    if kind == crate::carrier::ENGINE_SERVICE_KIND && uri == crate::carrier::ENGINE_SERVICE_URI {
-        (
-            "Browser Engine",
-            "Approval allows the requested Browser Engine operations through your Runtime.",
-        )
-    } else if kind == super::MODEL_SERVICE_KIND && uri == super::MODEL_SERVICE_URI {
-        (
-            "AI model",
-            "Approval is for one named model offer through your Runtime. A generic request needs a new exact-offer request before approval.",
-        )
-    } else {
-        (
-            "Browser Exit Node",
-            "Approval records your intent; Browser access still requires an installed remote Exit grant.",
-        )
-    }
-}
-
 const PRIVATE_ENGINE_APPROVAL_COPY: &str =
     "Your Browser Engine is not shared, so this request cannot be approved.";
 const HOSTED_MODEL_APPROVAL_COPY: &str =
@@ -5316,6 +5308,7 @@ pub(super) fn append_home_service_access_notifications(
             created_at: request.created_at,
             passkey_approval: false,
             step_up_request: None,
+            ..Default::default()
         });
     }
     for request in grants {
@@ -5347,8 +5340,10 @@ pub(super) fn append_home_service_access_notifications(
             created_at: request.updated_at,
             passkey_approval: false,
             step_up_request: None,
+            ..Default::default()
         });
     }
+    finalize_inbox_notifications(notifications);
 }
 
 pub(super) fn approve_home_service_access_request(
@@ -5756,6 +5751,7 @@ pub(super) async fn home_events(
         .min(HOME_EVENTS_MAX_WAIT_MS);
     let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
     loop {
+        let seen_version = GLOBAL_HOME_EVENTS_SIGNAL.version();
         let snapshot = home_realtime_snapshot(&state, &context, &authority).await;
         let cursor = home_realtime_cursor(&snapshot);
         if previous_cursor.trim().is_empty() || cursor != previous_cursor {
@@ -5779,7 +5775,13 @@ pub(super) async fn home_events(
             })
             .into_response();
         }
-        tokio::time::sleep(Duration::from_millis(HOME_EVENTS_POLL_MS)).await;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        GLOBAL_HOME_EVENTS_SIGNAL
+            .wait_for_change_or_timeout(
+                seen_version,
+                remaining.min(Duration::from_millis(HOME_EVENTS_POLL_MS)),
+            )
+            .await;
     }
 }
 
@@ -5832,38 +5834,6 @@ pub(super) async fn home_events_stream(
         axum::http::HeaderValue::from_static("no"),
     );
     response
-}
-
-/// Waits one poll interval before every snapshot after the first, so a
-/// snapshot that changes on every call cannot turn the stream into a busy loop.
-async fn next_home_events_stream_response<F, Fut>(
-    cursor: &mut String,
-    mut take_snapshot: F,
-) -> HomeEventsResponse
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = HomeRealtimeSnapshot>,
-{
-    loop {
-        if !cursor.is_empty() {
-            tokio::time::sleep(Duration::from_millis(HOME_EVENTS_POLL_MS)).await;
-        }
-        let snapshot = take_snapshot().await;
-        let next = home_realtime_cursor(&snapshot);
-        if cursor.is_empty() {
-            *cursor = next;
-        } else if next != *cursor {
-            let events = home_realtime_events(cursor, &snapshot);
-            *cursor = next.clone();
-            return HomeEventsResponse {
-                schema: HOME_EVENTS_SCHEMA.to_string(),
-                cursor: next,
-                keepalive: false,
-                retry_after_ms: HOME_EVENTS_RETRY_MS,
-                events,
-            };
-        }
-    }
 }
 
 struct HomeEventsStreamState {
@@ -9438,10 +9408,13 @@ mod home_events_pacing_tests {
             };
             std::future::ready(snapshot_with_browser_session(browser_session(phase, 0)))
         };
+        let signal = HomeEventsSignal::new();
         let start = tokio::time::Instant::now();
         let mut cursor = String::new();
         for _ in 0..5 {
-            let response = next_home_events_stream_response(&mut cursor, take_snapshot).await;
+            let response =
+                next_home_events_stream_response_with_signal(&mut cursor, &signal, take_snapshot)
+                    .await;
             assert!(!response.events.is_empty());
             let elapsed_secs = u32::try_from(start.elapsed().as_secs()).unwrap();
             assert!(
@@ -9450,6 +9423,34 @@ mod home_events_pacing_tests {
                 snapshots.load(Ordering::SeqCst)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wallet_change_notification_wakes_stream_before_poll_interval() {
+        let signal = Arc::new(HomeEventsSignal::new());
+        let trigger = signal.clone();
+        let snapshots = AtomicU32::new(0);
+        let initial =
+            home_realtime_cursor(&snapshot_with_browser_session(browser_session("active", 0)));
+        let mut cursor = initial;
+        let start = std::time::Instant::now();
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            trigger.notify();
+        });
+        let response = next_home_events_stream_response_with_signal(&mut cursor, &signal, || {
+            let n = snapshots.fetch_add(1, Ordering::SeqCst);
+            let phase = if n == 0 { "closing" } else { "active" };
+            std::future::ready(snapshot_with_browser_session(browser_session(phase, 0)))
+        })
+        .await;
+        wake.await.unwrap();
+        assert!(!response.events.is_empty());
+        assert!(
+            start.elapsed() < Duration::from_millis(300),
+            "expected immediate wake, took {:?}",
+            start.elapsed()
+        );
     }
 }
 

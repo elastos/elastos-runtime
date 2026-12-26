@@ -1,6 +1,13 @@
 import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20260523a";
 
-export function createWalletActivity({ activityNode, textNode }) {
+export function isReconcilableNativeSend(request) {
+  if (readText(request?.capsule_id) !== "wallet") return false;
+  if (!readText(request?.client_intent_id)) return false;
+  const outcome = activityOutcome(request);
+  return outcome === "submitted" || outcome === "approved" || outcome === "unknown";
+}
+
+export function createWalletActivity({ activityNode, textNode, onReconcileSend = null }) {
   function renderActivity(requests) {
     activityNode.replaceChildren();
     if (requests.length === 0) {
@@ -18,6 +25,17 @@ export function createWalletActivity({ activityNode, textNode }) {
         textNode("small", activitySubtitle(request)),
       );
       row.append(body);
+      if (typeof onReconcileSend === "function" && isReconcilableNativeSend(request)) {
+        const checkButton = document.createElement("button");
+        checkButton.className = "wallet-button wallet-button-secondary";
+        checkButton.type = "button";
+        checkButton.textContent = "Check status";
+        checkButton.dataset.walletReconcileIntent = readText(request.client_intent_id);
+        checkButton.addEventListener("click", () => {
+          Promise.resolve(onReconcileSend(readText(request.client_intent_id), checkButton)).catch(() => {});
+        });
+        row.append(checkButton);
+      }
       activityNode.append(row);
     }
   }
@@ -41,8 +59,35 @@ function decisionWasDismissed(request) {
   return request.wallet_outcome !== "declined" && (Boolean(request.approved_at) || request.localDecisionKind === "dismissed");
 }
 
+export function activityOutcome(request) {
+  const explicit = readText(request.effect_outcome || request.outcome).toLowerCase();
+  if (explicit) {
+    return ["approved", "submitted", "confirmed", "reverted", "unknown"].includes(explicit)
+      ? explicit
+      : "unknown";
+  }
+  const receiptStatus = readText(
+    request.receipt?.receipt?.status ?? request.receipt?.status ?? request.receipt_status,
+  ).toLowerCase();
+  if (receiptStatus === "0x0" || receiptStatus === "reverted" || receiptStatus === "failed") {
+    return "reverted";
+  }
+  if (receiptStatus === "0x1" || receiptStatus === "confirmed") {
+    return "confirmed";
+  }
+  const status = readText(request.status);
+  if (request.transaction_hash && status === "completed") return "confirmed";
+  if (request.transaction_hash) return "submitted";
+  return "";
+}
+
 export function activityIcon(request) {
   const status = readText(request.status);
+  const outcome = activityOutcome(request);
+  if (outcome === "reverted") return "×";
+  if (outcome === "unknown") return "?";
+  if (outcome === "submitted" || outcome === "approved") return "…";
+  if (outcome === "confirmed") return "✓";
   if (request.transaction_hash || status === "completed") return "✓";
   if (status === "rejected" && decisionWasDismissed(request)) return "·";
   if (status === "rejected" || status === "expired") return "×";
@@ -52,11 +97,27 @@ export function activityIcon(request) {
 export function activityTitle(request) {
   const status = readText(request.status);
   const capsule = requestingAppName(request);
+  const outcome = activityOutcome(request);
   if (request.transaction_hash && status === "rejected" && decisionWasDismissed(request)) {
     return `${capsule} · Dismissed, but your wallet reported it as sent`;
   }
+  if (outcome === "reverted") {
+    return `${capsule} · Transaction reverted`;
+  }
+  if (outcome === "unknown") {
+    return `${capsule} · Outcome unknown — check network status`;
+  }
+  if (outcome === "submitted") {
+    return `${capsule} · Submitted — awaiting confirmation`;
+  }
+  if (outcome === "approved") {
+    return `${capsule} · Approved — awaiting broadcast`;
+  }
+  if (outcome === "confirmed" && request.transaction_hash) {
+    return `${capsule} · Confirmed transaction`;
+  }
   if (request.transaction_hash) {
-    return `${capsule} · Sent transaction`;
+    return `${capsule} · Submitted — awaiting confirmation`;
   }
   if (status === "completed") {
     return `${capsule} · Approved ${requestOutcomeName(request)}`;

@@ -2089,3 +2089,176 @@ async fn declined_staged_rollover_is_immediately_superseded_by_new_proposal() {
         superseded.descriptor_base64
     );
 }
+
+#[tokio::test]
+async fn holder_lookups_exclude_non_holding_members_and_preserve_release_continuity() {
+    use ed25519_dalek::Signer as _;
+    use elastos_protected_content_contracts::test_fixtures::{
+        node_public_key, pool_bundle, pool_did, runtime_issuer, signing_key, POOL_AUTHORITY_SEED,
+        POOL_NODE_SEEDS,
+    };
+    use elastos_protected_content_contracts::{
+        CanonicalContract as _, MintPolicyV1, PoolDescriptorStatementV3, PoolMemberRolesV1,
+        PoolMemberV2, PoolMemberV3, PoolTrustModeV1, ServePolicyV1,
+    };
+
+    let (_dir, data_dir) = new_owner_dir();
+    let now_ts = 2_000_000_000_u64;
+    let xwing = |seed: u8| {
+        use x_wing::kem::Decapsulator as _;
+        use x_wing::KeyExport as _;
+        x_wing::DecapsulationKey::from([seed; x_wing::DECAPSULATION_KEY_SIZE])
+            .encapsulation_key()
+            .to_bytes()
+            .into()
+    };
+    let bundle = pool_bundle(xwing, now_ts);
+    let holder_a = "did:key:z6MkPoolNode01".to_string();
+    let serve_only = "did:key:z6MkPoolNode02".to_string();
+    let holder_c = "did:key:z6MkPoolNode03".to_string();
+    let routes = [&holder_a, &serve_only, &holder_c];
+    let members = POOL_NODE_SEEDS
+        .iter()
+        .zip(routes)
+        .map(|(seed, did)| {
+            let member = PoolMemberV2::new(
+                node_public_key(*seed),
+                PoolMemberRolesV1 {
+                    hold: *did != serve_only,
+                    serve: true,
+                    seal: true,
+                },
+                PoolMemberRouteV2::new(did.as_str().to_string()).unwrap(),
+            )
+            .unwrap();
+            PoolMemberV3::new(member, Vec::new()).unwrap()
+        })
+        .collect();
+    let stmt = PoolDescriptorStatementV3::new(
+        pool_did(),
+        1,
+        vec![bundle.clone()],
+        members,
+        ServePolicyV1::DEFAULT,
+        MintPolicyV1::owner_default(runtime_issuer(POOL_AUTHORITY_SEED)),
+        now_ts - 5,
+        now_ts + 3600,
+        PoolTrustModeV1::WciOperated,
+    )
+    .unwrap();
+    let sig = signing_key(POOL_AUTHORITY_SEED)
+        .sign(&stmt.canonical_bytes().unwrap())
+        .to_bytes()
+        .to_vec();
+    let signed = SignedPoolDescriptorAnyV1::V3(SignedPoolDescriptorV3::new(stmt, sig).unwrap());
+    let pool_identity = bundle.signed_pool().pool_identity().unwrap();
+    let address = encode_pool_address(
+        &PoolAddressV2::new(
+            pool_did(),
+            PoolMemberRouteV2::new(holder_a.clone()).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let write = lock_custody_writes().await;
+    crate::custody_pool_resolver::keep_known_pool_for_test(
+        &write, &data_dir, &address, &signed, now_ts,
+    )
+    .unwrap();
+    drop(write);
+
+    // Non-holding member (`serve_only`) is excluded even while descriptor is active.
+    assert_eq!(
+        pool_copy_holders(&data_dir, pool_identity, now_ts),
+        vec![holder_a.clone(), holder_c.clone()]
+    );
+    assert_eq!(
+        pool_member_content_holder_peer_dids(&data_dir, now_ts),
+        vec![holder_a.clone(), holder_c.clone()]
+    );
+    assert_eq!(
+        crate::custody_pool_resolver::known_pool_member_peer_dids(&data_dir, now_ts),
+        vec![holder_a.clone(), holder_c.clone()]
+    );
+
+    // Past descriptor expiry (`now_ts + 7200 > valid_until`), release continuity
+    // still resolves holding members for existing encrypted content reads.
+    let expired_at = now_ts + 7200;
+    assert_eq!(
+        pool_copy_holders(&data_dir, pool_identity, expired_at),
+        vec![holder_a, holder_c]
+    );
+}
+
+async fn keep_known(dir: &Path, descriptor: &SignedPoolDescriptorV3, now: u64) {
+    crate::custody_pool_resolver::keep_known_pool_for_test(
+        &lock_custody_writes().await,
+        dir,
+        "test",
+        &any(descriptor),
+        now,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn describe_answers_for_a_known_pool() {
+    let owner = terminal_owner();
+    let now = now();
+    let first = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
+    let (_home, dir) = member_dir();
+    keep_known(&dir, &first, now).await;
+    assert_eq!(
+        describe(&dir, first.statement().pool(), now).unwrap(),
+        Some(any(&first))
+    );
+    assert!(describe(&dir, &another_pool(), now).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn describe_skips_an_expired_known_pool() {
+    let owner = terminal_owner();
+    let now = now();
+    let first = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
+    let (_home, dir) = member_dir();
+    keep_known(&dir, &first, now).await;
+    assert!(describe(
+        &dir,
+        first.statement().pool(),
+        first.statement().expires_at() + 1
+    )
+    .unwrap()
+    .is_none());
+}
+
+#[tokio::test]
+async fn describe_prefers_served_over_known() {
+    let owner = terminal_owner();
+    let now = now();
+    let first = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
+    let (_home, dir) = member_dir();
+    store_served(
+        &dir,
+        &served_facts(first.statement().epochs(), 1),
+        &any(&first),
+        now,
+    )
+    .unwrap();
+    let second = set_owner_policies(
+        &lock_custody_writes().await,
+        &owner.data_dir,
+        ServePolicyV1 {
+            max_servers_per_session: 3,
+            ..ServePolicyV1::DEFAULT
+        },
+        first.statement().mint_policy().clone(),
+        now + 1,
+    )
+    .unwrap();
+    keep_known(&dir, &second, now + 1).await;
+    assert_eq!(
+        describe(&dir, first.statement().pool(), now + 1).unwrap(),
+        Some(any(&first))
+    );
+}

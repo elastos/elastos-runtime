@@ -22,6 +22,11 @@ pub(crate) struct RuntimeCustodyListingTerms {
     pub(crate) tags: Vec<String>,
     #[serde(default)]
     pub(crate) thumbnail: Option<RuntimeCustodyListingThumbnail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preview_seconds: Option<u16>,
+    // Only Runtime can attach the prepared excerpt. It never comes from a client.
+    #[serde(skip)]
+    pub(crate) preview: Option<preview::Clip>,
     #[serde(default)]
     pub(crate) royalties: Vec<RuntimeCustodyListingRoyalty>,
     #[serde(default)]
@@ -35,6 +40,8 @@ pub(crate) struct RuntimeCustodyListingTerms {
     #[serde(default)]
     pub(crate) legal_attestation: Option<Value>,
 }
+
+pub(super) mod preview;
 
 mod base64_bytes {
     use super::*;
@@ -164,6 +171,13 @@ pub(crate) fn save(
         bytes.len() <= MAX_PENDING_TERMS_FILE_BYTES,
         "pending creator terms exceed bounded size"
     );
+    if context
+        .listing
+        .and_then(|listing| listing.preview_seconds)
+        .is_none()
+    {
+        let _ = fs::remove_file(path.with_extension("preview"));
+    }
     super::write_owner_only_bytes(&path, &bytes)
 }
 
@@ -198,6 +212,7 @@ pub(crate) fn clear(data_dir: &Path, principal_id: &str, object_uri: &str, sourc
     let Ok(path) = pending_terms_path(data_dir, principal_id, object_uri, source_storage) else {
         return;
     };
+    let _ = fs::remove_file(path.with_extension("preview"));
     let _ = fs::remove_file(path);
 }
 
@@ -279,6 +294,40 @@ mod tests {
         assert_eq!(
             loaded.listing.unwrap().thumbnail.unwrap().bytes.len(),
             2 * 1024 * 1024
+        );
+
+        let preview_path = pending_terms_path(
+            data_dir,
+            "principal:test",
+            "localhost://Users/p/Creator/clip.mp4",
+            "protected_principal_root",
+        )
+        .unwrap()
+        .with_extension("preview");
+        super::super::write_owner_only_bytes(&preview_path, b"\0\0\0\x18ftypisom").unwrap();
+        assert!(preview_path.exists());
+        let no_preview_listing = crate::library::RuntimeCustodyListingTerms {
+            title: "Preview turned off".to_string(),
+            preview_seconds: None,
+            ..Default::default()
+        };
+        save(
+            data_dir,
+            "principal:test",
+            "localhost://Users/p/Creator/clip.mp4",
+            "protected_principal_root",
+            &desired,
+            PendingCreatorTermsContext {
+                listing: Some(&no_preview_listing),
+                pool_did: Some("did:key:zPoolExample"),
+                creator_wallet_account_id: None,
+                creator_wallet_address: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !preview_path.exists(),
+            "saving pending terms without preview must remove stale .preview sidecar"
         );
     }
 }

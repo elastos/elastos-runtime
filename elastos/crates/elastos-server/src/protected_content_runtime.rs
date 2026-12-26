@@ -10,6 +10,7 @@
 mod creator_finality_watcher;
 mod creator_recovery_escrow;
 pub(crate) mod pending_terms;
+pub(crate) mod playback_telemetry;
 #[cfg(test)]
 mod pool_mint_tests;
 pub mod remote_dash_source;
@@ -69,17 +70,18 @@ use elastos_protected_content_contracts::{
     SignedTerminalReceiptV1, TerminalReceiptIssuerKey, TerminalReceiptStatementV1,
     ViewerPartIndexV1, WalletAddress, WalletSignedRightsRequestAnyV1, WalletSignedRightsRequestV1,
 };
+#[cfg(test)]
+use elastos_protected_content_provider_contracts::cenc_dash_merkle_audit_path;
 use elastos_protected_content_provider_contracts::{
-    build_cenc_dash_mpd_v2, cenc_dash_merkle_audit_path, cenc_dash_merkle_audit_paths,
-    cenc_dash_merkle_root, cenc_dash_segment_leaf_hash, pinned_declaration_v2,
-    CencDashIdentityBuilderV2, CencDashMediaIdentityV2, CencDashMpdRenditionV2,
-    CencDashMpdSegmentV2, CencDashRenditionDeclV2, CencDashRenditionKindV2,
-    CencFmp4MediaIdentityV1, CencLayoutProfile, CencMediaSuite, ChunkedPayloadObjectIdentityV1,
-    CustodyProtectionHeader, DecryptProviderRequestOpV1, DecryptProviderRequestV1,
-    DecryptProviderResponseV1, Fmp4SegmentTimelineV2, ProtectFailureReasonV2,
-    ProtectProviderRequestV1, ProtectProviderResponseStatusV1, ProtectProviderResponseV1,
-    ProtectionRepresentationV2, ProtectionSessionNodeV1, RightsProviderRequestV1,
-    RightsProviderResponseV1, ValidatedCencDashRenditionSessionV2,
+    build_cenc_dash_mpd_v2, cenc_dash_merkle_audit_paths, cenc_dash_merkle_root,
+    cenc_dash_segment_leaf_hash, pinned_declaration_v2, CencDashIdentityBuilderV2,
+    CencDashMediaIdentityV2, CencDashMpdRenditionV2, CencDashMpdSegmentV2, CencDashRenditionDeclV2,
+    CencDashRenditionKindV2, CencFmp4MediaIdentityV1, CencLayoutProfile, CencMediaSuite,
+    ChunkedPayloadObjectIdentityV1, CustodyProtectionHeader, DecryptProviderRequestOpV1,
+    DecryptProviderRequestV1, DecryptProviderResponseV1, Fmp4SegmentTimelineV2,
+    ProtectFailureReasonV2, ProtectProviderRequestV1, ProtectProviderResponseStatusV1,
+    ProtectProviderResponseV1, ProtectionRepresentationV2, ProtectionSessionNodeV1,
+    RightsProviderRequestV1, RightsProviderResponseV1, ValidatedCencDashRenditionSessionV2,
     ValidatedClearFmp4MediaSessionLayoutV1, ViewerMediaPartSelectorV1,
     ATTEST_REMOTE_SEAL_UPLOAD_OP, AUTHORIZE_REMOTE_SEAL_SHARE_OP,
     CUSTODY_PROVIDER_REQUEST_SCHEMA_V1, CUSTODY_PROVIDER_RESPONSE_SCHEMA_V1,
@@ -129,20 +131,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Digest as _;
 
-/// Protected content (Creator, Custody, Elacity Player, Elacity Reader, Protect
-/// and List, Marketplace Media) ships after 0.8.0 (#91). It stays off, and Home
-/// hides those surfaces and refuses protected publishing, unless the host sets
-/// `elastos config set protected_content true`.
+/// Protected content (Creator, Elacity Player, Elacity Reader, Protect and
+/// List, Marketplace Media) is enabled by default; set `elastos config set
+/// protected_content false` to turn it off. Public metadata sharing still
+/// requires owner passkey consent; Custody stays hidden until enabled or joined.
 pub fn protected_content_enabled(data_dir: &Path) -> bool {
     protected_content_enabled_in(read_home_config(data_dir).as_ref())
 }
 
-/// `protected_content` in a config snapshot; off when absent.
+/// `protected_content` in a config snapshot; on when absent.
 pub(crate) fn protected_content_enabled_in(config: Option<&toml::Table>) -> bool {
     config
         .and_then(|config| config.get("protected_content"))
         .and_then(toml::Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 pub(crate) const PROTECT_PROVIDER_ID: &str = "protect";
@@ -292,6 +294,8 @@ pub(crate) use self::listing::*;
 pub(crate) use self::viewer::*;
 pub use self::viewer_lifecycle::*;
 pub(crate) use custody::provision_handoff_share_child;
+#[cfg(test)]
+pub(crate) use custody::register_unconfined_mock_decrypt_provider_for_tests;
 
 const PROTECTED_CONTENT_ROOT: &str = "protected-content";
 const CUSTODY_COMPOSITION_CONFIG_FILE: &str = "protected-content/custody-composition.json";
@@ -837,7 +841,7 @@ pub(crate) fn load_runtime_custody_mint_pool(
     Ok(pool)
 }
 
-/// Writes the pool mint record once; a record already there is kept.
+pub(crate) use listing::{decode_runtime_portable_contract, MAX_RUNTIME_PORTABLE_LISTING_BYTES};
 fn record_runtime_pool_mint(
     data_dir: &Path,
     draft: &RuntimeMintDraft,
@@ -1669,66 +1673,9 @@ pub(crate) struct RuntimeCustodyLibraryPublishFacts {
     pub capsule_uri: Option<String>,
 }
 
-/// A pool node declined the mint's key share. Only a storage refusal carries
-/// the pool identity and a host action.
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeCustodyMintPoolNodeRefused {
-    code: &'static str,
-    pool_did: Option<String>,
-}
-
-impl RuntimeCustodyMintPoolNodeRefused {
-    pub(crate) fn as_json(&self) -> Value {
-        if self.code == "provisioning_refused" {
-            return json!({ "code": self.code });
-        }
-        json!({
-            "code": self.code,
-            "pool_did": self.pool_did,
-            "action": "host_storage",
-        })
-    }
-}
-
-impl std::fmt::Display for RuntimeCustodyMintPoolNodeRefused {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.code == "provisioning_refused" {
-            return formatter
-                .write_str("A hosting pool node declined the key share for this file.");
-        }
-        let why = if self.code == crate::host_trust::HOST_STORAGE_FULL {
-            "its host storage is full"
-        } else {
-            "its host has no storage maximum set"
-        };
-        write!(
-            formatter,
-            "Runtime custody mint failed: a node in this item's pool refused the key share because {why}"
-        )
-    }
-}
-
-impl std::error::Error for RuntimeCustodyMintPoolNodeRefused {}
-
-/// Project a known share refusal into the public mint error.
-pub(crate) fn runtime_custody_mint_failed(
-    diagnostics: &RuntimeCustodyCallDiagnostics,
-    pool_did: Option<String>,
-) -> anyhow::Error {
-    match diagnostics.mint_share_refusal() {
-        Some(code) => anyhow::Error::new(RuntimeCustodyMintPoolNodeRefused { code, pool_did }),
-        None => anyhow::anyhow!("Runtime custody mint failed"),
-    }
-}
-
-/// The pool a composition mints into, as Creator names it.
-fn runtime_custody_composition_pool_did(composition: &RuntimeCustodyComposition) -> Option<String> {
-    elastos_protected_content_contracts::PoolDidV1::from_issuer(
-        composition.expected_policy_authority,
-    )
-    .to_did_key()
-    .ok()
-}
+#[cfg(test)]
+pub(crate) use publish_engine::runtime_custody_mint_failed;
+pub(crate) use publish_engine::RuntimeCustodyMintPoolNodeRefused;
 
 async fn finish_runtime_custody_remote_mint<
     S: elastos_protected_content_runtime::RemoteSealPartSource,

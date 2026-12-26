@@ -3,7 +3,7 @@
 //! Typed chain access for Elastos and node-backed networks.
 //! Apps never receive raw RPC URLs or arbitrary JSON-RPC passthrough.
 
-use crate::backends::{RpcReadDeadline, EVM_RPC_BATCH_MAX};
+use crate::backends::RpcReadDeadline;
 use elastos_guest::prelude::*;
 use elastos_protected_content_contracts::{
     AuthenticatedRuntimeReleaseOperationAnyV1, CanonicalContract, ContentAccessIdV1, Digest32,
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 mod abi;
 mod backends;
+mod channel_create;
 mod config;
 mod lifecycle;
 mod protected_content_tx;
@@ -200,14 +201,6 @@ const PROTECTED_CONTENT_CREATOR_ROYALTY_UNITS: u32 = 950;
 fn protected_content_media_token_uri(base: &str) -> String {
     format!("{}/metadata.json", base.trim_end_matches('/'))
 }
-/// One page of the Shops surface. A request larger than this is a caller
-/// asking for something the surface does not show.
-const PROTECTED_CONTENT_CHANNEL_ACCESS_MAX: usize = 64;
-/// How many of a channel-access read's requests are in flight at once. Enough
-/// that a page of channels resolves while a person is still looking at it,
-/// bounded so that this Home is not the reason a public endpoint rate-limits
-/// it.
-const PROTECTED_CONTENT_CHANNEL_ACCESS_WORKERS: usize = 8;
 const PROTECTED_CONTENT_PURCHASE_ACCESS_MAX_FINALIZED_AGE_SECS: u64 = 30 * 60;
 const PROTECTED_CONTENT_PURCHASE_ACCESS_MAX_FUTURE_SKEW_SECS: u64 = 30;
 const PROTECTED_CONTENT_KEY_RELEASE_MAX_FINALIZED_AGE_SECS: u64 = 60 * 60;
@@ -260,26 +253,6 @@ struct RightsCache {
     entries: VecDeque<(RightsCacheKey, RightsCacheEntry)>,
 }
 
-#[derive(Default)]
-struct RpcOriginHealth {
-    cooldown_until: u64,
-}
-
-#[derive(Default)]
-struct RpcHealthState {
-    origins: HashMap<String, RpcOriginHealth>,
-    next_healthy_start: usize,
-}
-
-fn deterministic_rpc_retry_jitter(rpc_url: &str, retry: usize) -> Duration {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in rpc_url.bytes().chain((retry as u64).to_le_bytes()) {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    Duration::from_millis(hash % 101)
-}
-
 struct ChainProvider {
     networks: Vec<ChainNetwork>,
     protected_content_network_id: Option<String>,
@@ -298,8 +271,11 @@ struct ChainProvider {
     retry_jitter: fn(&str, usize) -> Duration,
     /// Per-origin cooldowns and the next healthy origin to ask first.
     rpc_health: Mutex<RpcHealthState>,
-    /// Positive, corroborated `Finalized` rights observations only (`Head` reads bypass the cache).
+    /// EVM RPC request and corroborated rights-cache counters.
+    rpc_telemetry: RpcTelemetry,
+    /// Positive, corroborated finalized/head rights observations (short TTL).
     rights_cache: Mutex<RightsCache>,
+    market_deadline: Option<RpcReadDeadline>,
     /// The bounds of a corroborated rights read. Fields, like the clock, so
     /// tests can shorten them.
     rights_read_budget: Duration,
@@ -338,7 +314,9 @@ impl ChainProvider {
             sleep: std::thread::sleep,
             retry_jitter: deterministic_rpc_retry_jitter,
             rpc_health: Mutex::new(RpcHealthState::default()),
+            rpc_telemetry: RpcTelemetry::default(),
             rights_cache: Mutex::new(RightsCache::default()),
+            market_deadline: None,
             rights_read_budget: RIGHTS_READ_BUDGET,
             rights_read_request_timeout: RIGHTS_READ_REQUEST_TIMEOUT,
             protected_content_max_finalized_block_age_secs:
@@ -408,6 +386,14 @@ impl ChainProvider {
                 cached_at: now,
             },
         ));
+    }
+
+    // Stdio serves one frame at a time. All scoped source threads join before return.
+    fn handle_frame(&mut self, request: Request, deadline: Option<RpcReadDeadline>) -> Response {
+        self.market_deadline = deadline;
+        let response = self.handle(request);
+        self.market_deadline = None;
+        response
     }
 
     fn handle(&mut self, req: Request) -> Response {
@@ -541,6 +527,14 @@ impl ChainProvider {
                 &token_uri,
                 op_type_code,
             ),
+            Request::ResolveProtectedContentChannelCreate { creator, name, uri } => {
+                self.resolve_protected_content_channel_create(&creator, &name, &uri)
+            }
+            Request::ResolveProtectedContentChannelCreateReceipt {
+                network,
+                hash,
+                creator,
+            } => self.resolve_protected_content_channel_create_receipt(&network, &hash, &creator),
             Request::ResolveProtectedContentVerifiedListing {
                 network,
                 seller,
@@ -576,11 +570,6 @@ impl ChainProvider {
             Request::ResolveProtectedContentPaymentProcessor { network, operative } => {
                 self.resolve_protected_content_payment_processor(&network, &operative)
             }
-            Request::ResolveProtectedContentChannelAccess {
-                network,
-                account,
-                channels,
-            } => self.resolve_protected_content_channel_access(&network, &account, &channels),
             Request::ResolveProtectedContentPurchase {
                 seller,
                 chain_namespace,
@@ -830,6 +819,7 @@ impl ChainProvider {
             "chain_id_hex": chain_id,
             "block_number_hex": block_number,
             "block_number": block_number.as_str().and_then(|value| parse_hex_u64(value).ok()),
+            "rpc_telemetry": self.rpc_telemetry.snapshot_json(),
         }))
     }
 
@@ -1348,6 +1338,10 @@ impl ChainProvider {
                 .verify(RuntimeIssuerPolicyV1::Declared, now)
                 .ok()
                 .map(AuthenticatedRuntimeReleaseOperationAnyV1::V2),
+            RuntimeReleaseOperationAnyV1::V2Direct(operation) => operation
+                .verify(RuntimeIssuerPolicyV1::Declared, now)
+                .ok()
+                .map(AuthenticatedRuntimeReleaseOperationAnyV1::V2),
         };
         let Some(authenticated) = authenticated else {
             return Response::error(
@@ -1360,10 +1354,9 @@ impl ChainProvider {
                 operation.statement().policy_body(),
                 operation.statement().evidence_request(),
             ),
-            AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => (
-                operation.statement().policy_body(),
-                operation.statement().evidence_request(),
-            ),
+            AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => {
+                (operation.policy_body(), operation.evidence_request())
+            }
         };
         let operation_expires_at = authenticated.expires_at();
         if let Err(err) = request.validate_against_policy(policy) {
@@ -1396,12 +1389,17 @@ impl ChainProvider {
                 }
             }
         };
+        let block = ProtectedContentRightsBlock::Head;
+        let query_kind = match block {
+            ProtectedContentRightsBlock::Finalized => "finalized_rights",
+            ProtectedContentRightsBlock::Head => "corroborated_head_rights",
+        };
         let cache_key = RightsCacheKey {
             network_id: network.id.clone(),
             chain_id: policy.chain_id(),
             contract: method.contract.clone(),
             data: data.clone(),
-            query_kind: "finalized_rights",
+            query_kind,
         };
         let call = ProtectedContentRightsCall {
             contract: &method.contract,
@@ -1410,23 +1408,32 @@ impl ChainProvider {
             // Evidence that authorizes releasing a content key: corroborated
             // `Head` (`"latest"`) pinned across >= 2 independent RPC sources
             // with `requireCanonical: true`.
-            block: ProtectedContentRightsBlock::Head,
+            block,
         };
-        let use_cache = matches!(call.block, ProtectedContentRightsBlock::Finalized);
+        // Always perform a fresh corroborated head read for key-release evidence:
+        // a cached observation carries an older `acquired_at` timestamp, which
+        // fails `evidence.window` on quick reopens and widens the revocation window.
+        let use_cache = false;
         let (observation, observation_acquired_at, cache_hit) = match use_cache
             .then(|| self.cached_rights_observation(&cache_key, now, operation_expires_at))
             .flatten()
         {
-            Some(entry) => (entry.observation, entry.cached_at, true),
-            None => match self.observe_protected_content_rights(
-                network,
-                &policy_source.evidence_rpc_urls,
-                policy.chain_id(),
-                call,
-            ) {
-                Ok(observation) => (observation, 0, false),
-                Err(response) => return response,
-            },
+            Some(entry) => {
+                self.rpc_telemetry.record_rights_cache_hit();
+                (entry.observation, entry.cached_at, true)
+            }
+            None => {
+                self.rpc_telemetry.record_rights_cache_miss();
+                match self.observe_protected_content_rights(
+                    network,
+                    &policy_source.evidence_rpc_urls,
+                    policy.chain_id(),
+                    call,
+                ) {
+                    Ok(observation) => (observation, 0, false),
+                    Err(response) => return response,
+                }
+            }
         };
         let checked_at = (self.now_unix_seconds)().max(now);
         if let Err(err) = validate_finalized_observation_freshness(
@@ -2029,175 +2036,6 @@ impl ChainProvider {
             "price": observation.listing.as_ref().map(|listing| &listing.price),
             "pay_token": observation.listing.as_ref().map(|listing| &listing.pay_token),
         }))
-    }
-
-    /// What this account already holds on each channel, so the Shops surface
-    /// knows which cards to offer a subscription for.
-    ///
-    /// Read at the head rather than at a finalized block: this decides what a
-    /// card OFFERS, and offering a subscription to someone who just bought one
-    /// is a worse answer than reading state a few blocks young. Nothing here
-    /// grants anything -- `subscribePlan` and every access check are decided by
-    /// the chain when they happen.
-    ///
-    /// A channel whose sources disagree or cannot be read is reported as
-    /// `unknown` rather than as `none`, and it is reported per channel: one
-    /// unreadable channel must not take the whole shelf down, and it must not
-    /// quietly read as "you have no access", which is the answer that would
-    /// put a Subscribe button in front of someone who already subscribed.
-    fn resolve_protected_content_channel_access(
-        &self,
-        network_id: &str,
-        account: &str,
-        channels: &[String],
-    ) -> Response {
-        let network = match self.evm_network(network_id) {
-            Ok(network) => network.clone(),
-            Err(response) => return response,
-        };
-        let market = match self.configured_protected_content_market_source(network_id) {
-            Ok(market) => market.clone(),
-            Err(response) => return response,
-        };
-        if let Err(err) = validate_evm_address(account) {
-            return Response::error("invalid_protected_content_channel_access_request", &err);
-        }
-        if channels.len() > PROTECTED_CONTENT_CHANNEL_ACCESS_MAX {
-            return Response::error(
-                "invalid_protected_content_channel_access_request",
-                "too many channels in one channel-access request",
-            );
-        }
-        let subscription_data = match encode_channel_has_active_subscription_call(account) {
-            Ok(data) => data,
-            Err(err) => {
-                return Response::error("invalid_protected_content_channel_access_request", &err)
-            }
-        };
-        let admin_data = match encode_channel_has_admin_role_call(account) {
-            Ok(data) => data,
-            Err(err) => {
-                return Response::error("invalid_protected_content_channel_access_request", &err)
-            }
-        };
-        // Every question for every channel, asked of each source in ONE batch.
-        // Two calls per channel sent singly is eighty-odd round trips for a
-        // directory of fourteen, which measured 46 seconds on an installed
-        // Home with every card showing "checking" throughout.
-        let addressable: Vec<String> = channels
-            .iter()
-            .filter(|channel| validate_evm_address(channel).is_ok())
-            .map(|channel| normalize_evm_address(channel))
-            .collect();
-        let mut calls = Vec::with_capacity(addressable.len() * 2);
-        for channel in &addressable {
-            calls.push((
-                "eth_call".to_string(),
-                json!([{ "to": channel, "data": subscription_data }, "latest"]),
-            ));
-            calls.push((
-                "eth_call".to_string(),
-                json!([{ "to": channel, "data": admin_data }, "latest"]),
-            ));
-        }
-        // One vector of answers per source, so each channel's two questions can
-        // be corroborated across sources exactly as a single read was.
-        let per_source = self.protected_content_channel_answers(&network, &market, &calls);
-        let mut entries = Vec::with_capacity(addressable.len());
-        for (index, channel) in addressable.iter().enumerate() {
-            let subscribed = corroborated_bool(&per_source, index * 2);
-            let administrator = corroborated_bool(&per_source, index * 2 + 1);
-            entries.push(json!({
-                "channel": channel,
-                "state": match (administrator, subscribed) {
-                    // An administrator is told so even when they also hold a
-                    // subscription: it is the more useful thing to know, and
-                    // neither offers them anything to buy.
-                    (Some(true), _) => "administrator",
-                    (_, Some(true)) => "subscribed",
-                    (Some(false), Some(false)) => "none",
-                    _ => "unknown",
-                },
-            }));
-        }
-        Response::ok(json!({
-            "schema": "elastos.chain.protected-content-channel-access/v1",
-            "network": network.id,
-            "account": normalize_evm_address(account),
-            "channels": entries,
-        }))
-    }
-
-    /// Every call, asked of every source, in chunks small enough to be
-    /// accepted and run at the same time rather than one after another.
-    ///
-    /// Chunking alone is not enough: forty calls become fourteen batches per
-    /// source and forty-two requests in all, which sequentially is still the
-    /// better part of a minute with every card showing "checking". They do not
-    /// depend on each other, so they are asked together.
-    fn protected_content_channel_answers(
-        &self,
-        network: &ChainNetwork,
-        market: &ProtectedContentMarketMethod,
-        calls: &[(String, Value)],
-    ) -> Vec<Vec<Option<bool>>> {
-        let chunks: Vec<&[(String, Value)]> = calls.chunks(EVM_RPC_BATCH_MAX).collect();
-        let sources = &market.evidence_rpc_urls;
-        // Every (source, chunk) pair, and where its answers belong.
-        let tasks: Vec<(usize, usize)> = (0..sources.len())
-            .flat_map(|source| (0..chunks.len()).map(move |chunk| (source, chunk)))
-            .collect();
-        let next = std::sync::Mutex::new(0usize);
-        let results: std::sync::Mutex<Vec<Vec<Option<bool>>>> =
-            std::sync::Mutex::new(vec![vec![None; calls.len()]; sources.len()]);
-        let workers = tasks.len().min(PROTECTED_CONTENT_CHANNEL_ACCESS_WORKERS);
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| loop {
-                    let task = {
-                        let mut guard = next.lock().unwrap_or_else(|err| err.into_inner());
-                        let index = *guard;
-                        if index >= tasks.len() {
-                            return;
-                        }
-                        *guard += 1;
-                        tasks[index]
-                    };
-                    let (source, chunk) = task;
-                    let mut source_network = network.clone();
-                    source_network.rpc_url = sources[source].to_string();
-                    let calls = chunks[chunk];
-                    let answers = match self.evm_rpc_batch(&source_network, calls) {
-                        Ok(answers) => answers,
-                        // A source that will not answer a batch at all is asked
-                        // singly rather than dropped: sources refusing batches
-                        // would otherwise leave every card permanently unknown.
-                        Err(_) => {
-                            self.protected_content_channel_calls_serially(&source_network, calls)
-                        }
-                    };
-                    let offset = chunk * EVM_RPC_BATCH_MAX;
-                    let mut guard = results.lock().unwrap_or_else(|err| err.into_inner());
-                    for (index, answer) in answers.into_iter().enumerate() {
-                        guard[source][offset + index] =
-                            answer.and_then(|value| decode_evm_bool(&value).ok());
-                    }
-                });
-            }
-        });
-        results.into_inner().unwrap_or_else(|err| err.into_inner())
-    }
-
-    /// The same calls, one request each, for a source that refused a batch.
-    fn protected_content_channel_calls_serially(
-        &self,
-        network: &ChainNetwork,
-        calls: &[(String, Value)],
-    ) -> Vec<Option<Value>> {
-        calls
-            .iter()
-            .map(|(method, params)| self.evm_rpc(network, method, params.clone()).ok())
-            .collect()
     }
 
     /// The payment processor an operative pays an ERC-20 sale through.
@@ -4988,30 +4826,9 @@ impl ChainProvider {
         // verified canonical by hash before re-evaluating the rights call so corroboration
         // never races across block heights. R32 reuses this same algorithm for
         // the item / kid-binding / item-offers reads.
-        let successful = match lowest_finalized_pin(&observed) {
-            None => observed
-                .iter()
-                .map(|(_, observation)| *observation)
-                .collect::<Vec<_>>(),
-            // Each source is re-observed on its own, so they are asked
-            // together; the results keep the observation order.
-            Some(pin) => std::thread::scope(|scope| {
-                let pinned = observed
-                    .iter()
-                    .map(|(rpc_url, _)| {
-                        scope.spawn(move || {
-                            self.observe_protected_content_rights_source_at(
-                                network, rpc_url, call, &pin, deadline,
-                            )
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                pinned
-                    .into_iter()
-                    .filter_map(|handle| handle.join().ok().flatten())
-                    .collect::<Vec<_>>()
-            }),
-        };
+        let successful = pin_to_lowest_finalized(&observed, |rpc_url, pin| {
+            self.observe_protected_content_rights_source_at(network, rpc_url, call, pin, deadline)
+        });
         if successful.len() < 2 {
             return Err(Response::error(
                 "insufficient_rights_observations",
@@ -5765,10 +5582,10 @@ where
 ///
 /// Shared by the rights read and by the item / kid-binding / item-offers
 /// reads so the algorithm exists exactly once.
-fn pin_to_lowest_finalized<T, F>(observed: &[(String, T)], mut refetch_at: F) -> Vec<T>
+fn pin_to_lowest_finalized<T, F>(observed: &[(String, T)], refetch_at: F) -> Vec<T>
 where
-    T: FinalizedObservation + Clone,
-    F: FnMut(&str, &T) -> Option<T>,
+    T: FinalizedObservation + Clone + Send + Sync,
+    F: Fn(&str, &T) -> Option<T> + Sync,
 {
     let Some(pin) = lowest_finalized_pin(observed) else {
         return observed
@@ -5776,19 +5593,22 @@ where
             .map(|(_, observation)| observation.clone())
             .collect();
     };
-    let mut pinned = Vec::with_capacity(observed.len());
-    for (rpc_url, _) in observed {
-        if let Some(repinned) = refetch_at(rpc_url, &pin) {
-            pinned.push(repinned);
-        }
-    }
-    pinned
+    // As for rights, join in source order and count only successful replies.
+    std::thread::scope(|scope| {
+        let pinned = observed
+            .iter()
+            .map(|(url, _)| scope.spawn(|| refetch_at(url, &pin)))
+            .collect::<Vec<_>>();
+        pinned
+            .into_iter()
+            .filter_map(|call| call.join().ok().flatten())
+            .collect()
+    })
 }
 
 /// The block [`pin_to_lowest_finalized`] re-observes every source at, or
 /// `None` when the observations stand as they are: fewer than two, or
-/// finalized heads that already agree. The rights read, which re-observes its
-/// sources together, decides with this same rule.
+/// finalized heads that already agree.
 fn lowest_finalized_pin<T>(observed: &[(String, T)]) -> Option<T>
 where
     T: FinalizedObservation + Clone,
@@ -5887,27 +5707,6 @@ fn evm_finalized_block(value: &Value) -> Result<ProtectedContentRightsObservatio
         finalized_block_timestamp,
         outcome: ProtectedContentRightsObservationKind::HasAccess(false),
     })
-}
-
-/// One question's answer across every source: `Some` only when at least two
-/// sources answered it and every source that answered agreed.
-///
-/// `None` rather than `false` when they did not. For an access check `false`
-/// is what draws a Subscribe button, so it must rest on an answer rather than
-/// on a silence or a disagreement.
-fn corroborated_bool(per_source: &[Vec<Option<bool>>], index: usize) -> Option<bool> {
-    let mut answers = per_source
-        .iter()
-        .filter_map(|source| source.get(index).copied().flatten());
-    let first = answers.next()?;
-    let mut count = 1;
-    for answer in answers {
-        if answer != first {
-            return None;
-        }
-        count += 1;
-    }
-    (count >= 2).then_some(first)
 }
 
 /// What a mint's revert says, read from its first four bytes only.
@@ -6148,7 +5947,7 @@ fn main() {
             continue;
         }
 
-        let request = match decode_request_frame(&line) {
+        let (request, deadline) = match decode_request_frame(&line) {
             Ok(request) => request,
             Err(response) => {
                 writeln!(stdout, "{}", serde_json::to_string(&response).unwrap()).unwrap();
@@ -6157,7 +5956,7 @@ fn main() {
             }
         };
         let is_shutdown = matches!(request, Request::Shutdown);
-        let response = provider.handle(request);
+        let response = provider.handle_frame(request, deadline);
         writeln!(stdout, "{}", serde_json::to_string(&response).unwrap()).unwrap();
         stdout.flush().unwrap();
         if is_shutdown {

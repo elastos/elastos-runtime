@@ -2114,9 +2114,10 @@ async fn runtime_custody_viewer_expiry_reconciles_exact_cleanup_before_read() {
     )
     .await
     .unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("Runtime custody viewer session is unavailable"));
+    assert!(
+        super::super::RuntimeCustodyPoolSessionRenewalRequired::is(&err),
+        "expired active local viewer session must request renewal after cleanup: {err:#}"
+    );
     assert_eq!(close_provider.requests().await.len(), 1);
     assert_exact_runtime_decrypt_invocation(
         &close_provider.requests().await[0],

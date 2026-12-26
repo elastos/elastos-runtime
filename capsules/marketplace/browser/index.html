@@ -9,8 +9,8 @@
   <link rel="stylesheet" href="./elastos-ui.css">
   <script type="module" src="./model-management.js?v=download-progress-20261112"></script>
   <script src="./elastos-drawer.js"></script>
-  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261203a">
-  <link rel="stylesheet" href="media-studio.css?v=marketplace-20261125a">
+  <link rel="stylesheet" href="media-studio.css?v=marketplace-20261223a">
+  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261223a">
 </head>
 <body>
   <!-- The design's own icon sprite, from `media-studio.html`, so the shelf
@@ -22,6 +22,8 @@
     <symbol id="i-media"    viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9.5 5 2.5-5 2.5z"/></symbol>
     <symbol id="i-box"      viewBox="0 0 24 24"><path d="M12 3 20 7.5v9L12 21 4 16.5v-9z"/><path d="M4 7.5 12 12l8-4.5M12 12v9"/></symbol>
     <symbol id="i-viewer"   viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></symbol>
+    <symbol id="i-image"    viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="m4 18 5.5-5 4 3.5 2.5-2 4 3.5"/></symbol>
+    <symbol id="i-music"    viewBox="0 0 24 24"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></symbol>
     <symbol id="i-file"     viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></symbol>
     <symbol id="i-server"   viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M8 7.5h.01M8 16.5h.01"/></symbol>
     <symbol id="i-grid"     viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></symbol>
@@ -54,11 +56,21 @@
           class="store-search-input"
           type="search"
           placeholder="Search"
+          aria-label="Search Marketplace"
           autocomplete="off"
         >
       </label>
 
       <nav class="store-nav" aria-label="Marketplace" data-el-drawer-close>
+        <button type="button" class="store-nav-item" data-destination="media" hidden>
+          <span class="store-nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="5" width="18" height="14" rx="2"></rect>
+              <path d="m10 9 5 3-5 3V9Z" fill="currentColor" stroke="none"></path>
+            </svg>
+          </span>
+          <span class="store-nav-label-text">Media</span>
+        </button>
         <button
           type="button"
           class="store-nav-item selected"
@@ -70,7 +82,7 @@
               <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
             </svg>
           </span>
-          <span class="store-nav-label-text">Discover</span>
+          <span class="store-nav-label-text">Home apps</span>
         </button>
         <button type="button" class="store-nav-item" data-destination="installed">
           <span class="store-nav-icon" aria-hidden="true">
@@ -83,15 +95,6 @@
           <span class="store-nav-label-text">Installed</span>
           <span id="installed-badge" class="store-nav-badge hidden">0</span>
         </button>
-        <button type="button" class="store-nav-item" data-destination="media" hidden>
-          <span class="store-nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="5" width="18" height="14" rx="2"></rect>
-              <path d="m10 9 5 3-5 3V9Z" fill="currentColor" stroke="none"></path>
-            </svg>
-          </span>
-          <span class="store-nav-label-text">Media</span>
-        </button>
         <p id="media-off-note" class="store-nav-policy-note" hidden>Media is hidden because protected content is turned off in Home configuration.</p>
       </nav>
 
@@ -102,7 +105,11 @@
     <main id="store-main" class="store-main" data-el-drawer-room="store-sidebar">
       <div class="store-main-head">
         <button type="button" class="el-drawer-toggle" data-el-drawer-toggle="store-sidebar" aria-label="Show sidebar"></button>
-        <h1 id="store-title" class="store-title">Discover</h1>
+        <h1 id="store-title" class="store-title">Home apps</h1>
+        <div id="store-mode-switch" class="store-mode-switch" role="group" aria-label="Marketplace view" hidden>
+          <button type="button" class="store-mode-pill" data-quick-destination="media" aria-pressed="false">Media</button>
+          <button type="button" class="store-mode-pill" data-quick-destination="discover" aria-pressed="false">Apps</button>
+        </div>
       </div>
       <!-- Media is three surfaces behind one title: the items this Home can
            open, the channels that publish them, and the ones it listed
@@ -110,10 +117,14 @@
            not hide the others. -->
       <div id="media-head" class="page-head media-head hidden">
         <nav id="media-tabs" class="segmented" role="tablist" aria-label="Media views">
-          <button role="tab" aria-selected="true" type="button" data-media-tab="explore">Explore</button>
-          <button role="tab" aria-selected="false" type="button" data-media-tab="shops">Shops</button>
+          <button role="tab" aria-selected="true" type="button" data-media-tab="explore">Feed</button>
+          <button role="tab" aria-selected="false" type="button" data-media-tab="shops">Channels</button>
           <button role="tab" aria-selected="false" type="button" data-media-tab="mine">My listings</button>
         </nav>
+        <button id="import-listing-toggle" class="btn btn-sm import-listing-toggle" type="button" aria-expanded="false" aria-controls="import-listing" title="Open listing link" aria-label="Open link">
+          <svg class="icon" style="width:15px;height:15px" aria-hidden="true"><use href="#i-link"/></svg>
+          <span>Link</span>
+        </button>
         <!-- Items listed on another Home reach this one by their link. The
              control lives in the page rather than in the rendered shelf so
              that a refresh finishing mid-typing cannot empty the field. -->
@@ -121,21 +132,21 @@
           <div class="add-field">
             <label class="add-input" for="import-listing-uri">
               <svg class="icon" style="width:16px;height:16px" aria-hidden="true"><use href="#i-link"/></svg>
-              <span class="sr-only">Open link</span>
+              <span class="sr-only">Listing link</span>
               <input
                 id="import-listing-uri"
                 type="text"
                 name="listing_uri"
                 inputmode="url"
-                placeholder="Paste an elastos:// or base.ela.city link"
+                placeholder="Paste a listing link"
                 spellcheck="false"
                 autocomplete="off"
                 aria-describedby="import-listing-hint"
               >
             </label>
-            <p id="import-listing-hint" class="add-hint">Open link to inspect or buy a listing from its share URL.</p>
+            <p id="import-listing-hint" class="add-hint sr-only">Paste an elastos:// link or a listing URL to see the item and available offers.</p>
           </div>
-          <button id="import-listing-submit" class="btn btn-primary btn-lg" type="submit">Open link</button>
+          <button id="import-listing-submit" class="btn btn-sm" type="submit">Open link</button>
         </form>
       </div>
       <div id="media-toolbar" class="toolbar hidden">
@@ -148,9 +159,9 @@
           <span class="sr-only">Sort</span>
           <select id="media-sort" class="select">
             <option value="newest">Newest first</option>
+            <option value="listed">Recently listed</option>
             <option value="price-asc">Price: low to high</option>
             <option value="price-desc">Price: high to low</option>
-            <option value="title">Title A–Z</option>
           </select>
         </label>
       </div>
@@ -163,6 +174,22 @@
   <div id="detail-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-label="App details">
     <article id="detail-content" class="app-detail-modal" tabindex="-1"></article>
   </div>
+  <dialog id="listing-preview" class="app-detail-modal" aria-labelledby="preview-heading" aria-describedby="preview-status">
+    <header class="modal-header">
+      <div class="modal-title-section">
+        <h2 class="modal-title" id="preview-heading">Preview</h2>
+        <div data-preview-title></div>
+      </div>
+      <button type="button" class="modal-close" data-action="close-preview" aria-label="Close preview">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 6 12 12 M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div class="modal-body">
+      <p id="preview-status" data-preview-status role="status"></p>
+      <div data-preview-frame></div>
+      <button class="modal-btn secondary" type="button" data-retry-preview hidden>Try again</button>
+    </div>
+  </dialog>
   <dialog id="fee-replacement-dialog" class="app-detail-modal" aria-labelledby="fee-replacement-title">
     <form novalidate>
       <div class="modal-body">
@@ -182,6 +209,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="marketplace.js?v=marketplace-20261206a"></script>
+  <script type="module" src="marketplace.js?v=marketplace-20261226a"></script>
 </body>
 </html>

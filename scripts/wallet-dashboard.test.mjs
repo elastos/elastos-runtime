@@ -29,7 +29,7 @@ async function setup(engine, width, {empty = false, preload = false, pricesReady
     browser = await requireProductSmokePlaywright()[engine].launch({headless:true, ...(engine === 'chromium' ? productSmokeLaunchOptions() : {})});
     context = await browser.newContext({viewport:{width, height:1000}, reducedMotion:'reduce'});
     await context.addInitScript(installSigninProviders, {evmAddress, bitcoinAddress, theme:'light'});
-    const page = await context.newPage(); page.setDefaultTimeout(5000);
+    const page = await context.newPage(); page.setDefaultTimeout(5000); page.setDefaultNavigationTimeout(15000);
     const errors = [], requests = []; page.on('pageerror', error => errors.push(error.message));
     page.on('request', request => requests.push(new URL(request.url())));
     if (pricesReady) await page.route('**/api/wallet/prices**', async route => {
@@ -92,6 +92,38 @@ for (const engine of ['chromium','webkit']) for (const width of [1440,390]) {
 }
 
 for (const engine of ['chromium','webkit']) {
+  test(`restored Wallet never shows partial USD total when only ELA is priced in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390);
+    try {
+      f.fixture.state.connected=[
+        {account_id:'home-address', address:homeAddress, chain_namespace:'eip155:20', proof_type:'managed_evm', label:'Home address'},
+      ];
+      f.fixture.state.methods=[];
+      f.fixture.state.balanceValues={[homeAddress]:{
+        'esc-mainnet':String(15n * 10n**17n),
+        'base-mainnet':String(9997858n * 10n**12n),
+      }};
+      await f.page.route('**/api/wallet/prices**', route=>route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:{'access-control-allow-origin':'*'},
+        body:JSON.stringify({prices:{ELA:{usd:2,change24h:1.5}},stale:false}),
+      }));
+      await f.show('wallet'); await f.refresh();
+      const total=f.wallet.locator('#wallet-total-balance');
+      await total.filter({hasText:'9.997858 ETH'}).waitFor();
+      await f.wallet.locator('#wallet-balance-state').filter({hasText:'1 asset without price; total may be incomplete.'}).waitFor();
+      const heroText=await total.textContent();
+      assert.equal(heroText,'1.5 ELA · 9.997858 ETH');
+      assert.doesNotMatch(heroText,/\$3/);
+      const cardBalance=await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-card-balance').textContent();
+      assert.equal(cardBalance,'1.5 ELA · 9.997858 ETH');
+      assert.doesNotMatch(cardBalance,/\$3/);
+      assert.equal(await f.wallet.locator('#wallet-balance-state').textContent(),'1 asset without price; total may be incomplete.');
+      assert.equal(await f.wallet.locator('#wallet-delta').evaluate(node=>node.hidden),true);
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
   test(`restored Wallet keeps ESC and Base balances separate in ${engine}`, windowTestOptions(engine,30000), async()=>{
     const f=await setup(engine,390);
     try {

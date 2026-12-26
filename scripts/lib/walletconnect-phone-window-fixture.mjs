@@ -26,7 +26,7 @@ export function observeWindowErrors(page,fixture) {
 export async function windowFixture({port = 0} = {}) {
  const state={windowLoads:0,permission:'granted',revision:0,keys:{},accounts:[],approvals:[],verified:0,completed:0,calls:[],fencedWrites:0,deleteFails:false,guest:false,expiredLaunch:false};
  const server=http.createServer(async(req,res)=>{
-  const path=new URL(req.url,'http://localhost').pathname;res.setHeader('access-control-allow-origin','*');res.setHeader('access-control-allow-headers','content-type,x-elastos-home-token,if-match');res.setHeader('access-control-allow-methods','GET,POST,DELETE,OPTIONS');if(req.method==='OPTIONS'){res.writeHead(204).end();return;}
+  const path=new URL(req.url,'http://localhost').pathname;res.setHeader('access-control-allow-origin','*');res.setHeader('access-control-allow-headers','content-type,x-elastos-home-token,if-match');res.setHeader('access-control-allow-methods','GET,POST,DELETE,OPTIONS');res.setHeader('access-control-max-age','600');res.setHeader('connection','close');if(req.method==='OPTIONS'){res.writeHead(204).end();return;}
   const json=(body,code=200)=>{res.writeHead(code,{'content-type':'application/json'}).end(JSON.stringify(body));};
   try{
    if(path==='/') {state.windowLoads++;res.setHeader('content-type','text/html');res.end(`<!doctype html><style>body{margin:0;padding-top:38px;box-sizing:border-box;height:100vh}iframe{border:0;width:100%;height:calc(100vh - 38px)}</style><iframe id="wallet" sandbox="allow-scripts allow-forms" src="/apps/wallet-walletconnect/?home_origin=http://127.0.0.1:${server.address().port}#home_token=fixture-wallet"></iframe><script>
@@ -68,6 +68,8 @@ export async function windowFixture({port = 0} = {}) {
   socket.on('message',raw=>{const reply=JSON.parse(String(raw));if(!reply.method)socket.pendingAcks.delete(reply.id);});
   socket.send=function(...args){if(socket.windowPeer&&!relayAvailable){socket.held.push(args);return;}const message=JSON.parse(String(args[0]));if(socket.windowPeer&&message.method==='irn_subscription')socket.pendingAcks.add(message.id);return send.apply(socket,args);};
  });await new Promise(r=>server.listen(port,'127.0.0.1',r));
+ server.keepAliveTimeout = 60_000;
+ server.headersTimeout = 65_000;
  return {state,methods,pendingDeliveryAcks(){return [...relay.clients].filter(socket=>socket.windowPeer).reduce((count,socket)=>count+socket.pendingAcks.size,0);},setRelayAvailable(value){relayAvailable=value;let dropped=0;for(const socket of relay.clients)if(socket.windowPeer){if(!value){dropped++;socket.terminate();}else for(const args of socket.held.splice(0))socket.send(...args);}return dropped;},setPermission(value){state.permission=value;state.keys={};state.revision++;},origin:`http://127.0.0.1:${server.address().port}`,async stop(){for(const socket of relay.clients)socket.terminate();await new Promise(r=>relay.close(r));server.closeAllConnections();await new Promise(r=>server.close(r));}};
 }
 

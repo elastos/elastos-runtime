@@ -79,11 +79,16 @@ const CONTENT_CID = /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 const ASSET_URI = /^elastos:\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 
 const TOP_KEYS = ["schema", "item", "asset", "offers", "access_state", "source"];
-const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder", "buyer_balances"];
+const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "delivery_mode", "playback_compatibility", "access_subject", "no_reachable_holder", "buyer_balances"];
 // Whether this Home can reach the pool that keeps the item's keys, stated
 // only when Runtime proved it: `pool` -- its own, one it serves or one added
 // in Custody; `unresolved` -- none it knows, so Buy, Open and Download wait.
 export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];
+// How the item's custody committee authorized playback, stated only when
+// verified from the item's signed pool mint share.
+export const MARKET_DELIVERY_MODES = ["local_provider", "pool_served"];
+// One canonical playback compatibility vocabulary shared with catalog and Runtime.
+export const MARKET_PLAYBACK_COMPATIBILITIES = ["elastos", "elastos_legacy", "incompatible_lit", "incompatible", "unknown"];
 // Runtime's opaque name for the account whose access the object reports:
 // never the account itself, only a tag that changes when the account does.
 const ACCESS_SUBJECT = /^[0-9a-f]{32}$/;
@@ -103,6 +108,7 @@ const BUY_OFFER_STAGES = [
   "chain_settlement",
   "access_evidence",
   "declined",
+  "expired",
 ];
 // The typed answers that carry `current`: an offer, or `null`.
 // `terms_changed`: the seller's fresh offer, `null` once it is gone.
@@ -114,13 +120,16 @@ const BUY_OFFER_BARE_CODES = [
   "own_offer",
   "already_owned",
   "asset_mismatch",
-  "custody_elsewhere",
+  // The item is not one this market can sell (no binding on its chain).
+  "unbound",
   "transaction_reverted",
   "allowance_reverted",
   "transaction_cannot_land",
   "insufficient_balance",
   "insufficient_allowance",
   "insufficient_gas",
+  "unsupported_protection",
+  "compatibility_unverified",
 ];
 // R48: a `buy_offer` refused because Runtime could not reach the market or
 // the chain. `provider_error_from` carries it under the generic
@@ -183,6 +192,12 @@ export function parseMarketListing(value) {
   if ("custody_route" in value && !MARKET_CUSTODY_ROUTES.includes(value.custody_route)) {
     return fail("invalid market listing custody route");
   }
+  if ("delivery_mode" in value && !MARKET_DELIVERY_MODES.includes(value.delivery_mode)) {
+    return fail("invalid market listing delivery mode");
+  }
+  if ("playback_compatibility" in value && !MARKET_PLAYBACK_COMPATIBILITIES.includes(value.playback_compatibility)) {
+    return fail("invalid market listing playback compatibility");
+  }
   if ("access_subject" in value
     && (typeof value.access_subject !== "string" || !ACCESS_SUBJECT.test(value.access_subject))) {
     return fail("invalid market listing access subject");
@@ -211,6 +226,12 @@ export function parseMarketListing(value) {
   }
   if (MARKET_CUSTODY_ROUTES.includes(value.custody_route)) {
     listing.custodyRoute = value.custody_route;
+  }
+  if (MARKET_DELIVERY_MODES.includes(value.delivery_mode)) {
+    listing.deliveryMode = value.delivery_mode;
+  }
+  if (MARKET_PLAYBACK_COMPATIBILITIES.includes(value.playback_compatibility)) {
+    listing.playbackCompatibility = value.playback_compatibility;
   }
   if (typeof value.access_subject === "string") {
     listing.accessSubject = value.access_subject;
@@ -248,12 +269,13 @@ function parseBuyerBalances(value) {
 /** A positive card answer carries no offer terms or purchase authority. */
 export function parseMarketCardAccess(value) {
   const error = keysError(value,
-    ["schema", "item", "asset", "access_state", "access_subject"], ["custody_route", "no_reachable_holder"]);
+    ["schema", "item", "asset", "access_state", "access_subject"], ["custody_route", "delivery_mode", "no_reachable_holder"]);
   if (error) return fail(error);
   if (value.schema !== MARKET_CARD_ACCESS_SCHEMA_V1
     || !["creator", "purchased"].includes(value.access_state)
     || typeof value.access_subject !== "string" || !ACCESS_SUBJECT.test(value.access_subject)
     || ("custody_route" in value && !MARKET_CUSTODY_ROUTES.includes(value.custody_route))
+    || ("delivery_mode" in value && !MARKET_DELIVERY_MODES.includes(value.delivery_mode))
     || ("no_reachable_holder" in value && value.no_reachable_holder !== true)) {
     return fail("invalid market card access");
   }
@@ -269,6 +291,12 @@ export function parseMarketCardAccess(value) {
     accessSubject: value.access_subject,
     custodyRoute: value.custody_route,
   };
+  if (MARKET_DELIVERY_MODES.includes(value.delivery_mode)) {
+    listing.deliveryMode = value.delivery_mode;
+  }
+  if (MARKET_PLAYBACK_COMPATIBILITIES.includes(value.playback_compatibility)) {
+    listing.playbackCompatibility = value.playback_compatibility;
+  }
   if (value.no_reachable_holder === true) {
     listing.noReachableHolder = true;
   }
@@ -280,7 +308,7 @@ export function parseMarketCardAccess(value) {
  * the failure `error.answer` `postObjectProvider` throws (see
  * `marketplace.js`'s `postObjectProvider` / `providerFailure`).
  *
- * @returns {{kind: "complete"|"wait"|"terms_changed"|"attempt_in_progress"|"own_offer"|"already_owned"|"asset_mismatch"|"custody_elsewhere"|"transaction_reverted"|"allowance_reverted"|"transaction_cannot_land"|"insufficient_balance"|"insufficient_allowance"|"insufficient_gas"|"wallet_default"|"unavailable"|"failed", ...}}
+ * @returns {{kind: "complete"|"wait"|"terms_changed"|"attempt_in_progress"|"own_offer"|"already_owned"|"asset_mismatch"|"transaction_reverted"|"allowance_reverted"|"transaction_cannot_land"|"insufficient_balance"|"insufficient_allowance"|"insufficient_gas"|"wallet_default"|"unavailable"|"failed", ...}}
  */
 export function parseBuyOfferAnswer(value) {
   const answer = value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -433,7 +461,7 @@ export const DOWNLOAD_NO_ACCESS_COPY = "This account has no access to this item.
 /** What a download says while the chain has not finalized the grant yet. */
 export const DOWNLOAD_CONFIRMING_COPY = "Your access is still being confirmed on Base. Try again in a few minutes.";
 /** What a finished download says. */
-export const DOWNLOAD_SAVED_COPY = "Saved to your Library";
+export const DOWNLOAD_SAVED_COPY = "Saved to this Home.";
 /** What a download says while it runs: the grant, the content and the copy take a while. */
 export const DOWNLOAD_PROGRESS_COPY = "Building your copy on this Home. This can take a few minutes.";
 
@@ -460,9 +488,42 @@ export const CUSTODY_UNRESOLVED_LABEL = "Pool not connected";
 /** What a completed purchase of such an item says. */
 export const CUSTODY_ELSEWHERE_PURCHASE_COPY =
   "Bought. This item's hosting pool is not connected to this Home yet. Connect the default hosting pool to open it.";
-/** What a buy refused before payment, for the same reason, says. */
+/** What a listing-package buy refused before payment, for the same reason, says. */
 export const CUSTODY_ELSEWHERE_REFUSAL_COPY =
   "Nothing was paid. This item's hosting pool is not connected to this Home yet. Connect the default hosting pool, then try again.";
+
+/** The Buy sheet's note when no pool this Home knows keeps the item. */
+export const BUY_OPEN_UNRESOLVED_WARNING = "This item's hosting pool is not connected to this Home yet.";
+/**
+ * The Buy sheet's note for a catalog-first offer sheet opened without a
+ * listing read: this Home has not checked hosting pool availability yet.
+ */
+export const BUY_OPEN_UNKNOWN_WARNING =
+  "This item's hosting pool availability has not been checked yet. ElastOS will check after purchase.";
+
+/**
+ * The Buy sheet's note for an item this person does not hold whose listing
+ * says `custody_route: "unresolved"` or whose catalog-first sheet carries
+ * `custodyRoute: "unknown"`, else "". It never blocks the Buy (D1) and reads
+ * nothing: it uses the listing the sheet shows.
+ */
+export function buyOpenWarning(listing) {
+  const held = listing.accessState === "purchased" || listing.accessState === "creator";
+  if (
+    held
+    || listing.asset?.readability === "foreign"
+    || isMarketplaceOfferBuyBlocked({ compatibility: listing.playbackCompatibility })
+  ) {
+    return "";
+  }
+  if (listing.custodyRoute === "unresolved") {
+    return BUY_OPEN_UNRESOLVED_WARNING;
+  }
+  if (listing.custodyRoute === "unknown") {
+    return BUY_OPEN_UNKNOWN_WARNING;
+  }
+  return "";
+}
 
 /**
  * What a completed `buy_offer` says, by how far adoption got: only an
@@ -500,10 +561,12 @@ export function noWalletAccountCopy(chainNamespace) {
 
 const BUY_OFFER_FAILURE_COPIES = {
   custody_elsewhere: CUSTODY_ELSEWHERE_REFUSAL_COPY,
-  transaction_reverted: "The purchase transaction failed on chain. Nothing was bought — choose Buy to try again.",
+  transaction_reverted: "The purchase transaction failed on chain (the last copy may have sold out). Nothing was bought, though the reverted transaction may have used a small network fee. Check availability before trying again.",
   allowance_reverted: "The token spending approval failed on chain. Choose Buy to try again.",
   transaction_cannot_land: "The earlier purchase transaction can no longer land because its wallet nonce was already used. Choose Buy to make a new request.",
   insufficient_gas: "Your wallet needs a little ETH for the network fee. Add a small amount, then press Buy again.",
+  unsupported_protection: "Nothing was paid. This item uses a protection format ElastOS cannot play or open yet.",
+  compatibility_unverified: "Nothing was paid. ElastOS could not verify this item's protection format yet. Try again later.",
 };
 
 /**
@@ -550,6 +613,8 @@ export function buyRefusalCopy(answer, symbol) {
  */
 export const NO_REACHABLE_HOLDER_COPY = "No encrypted copy is available from a reachable custody Home.";
 
+/** What a download says of an item that opens only where it was protected. */
+export const DOWNLOAD_FOREIGN_COPY = "This item opens on ela.city.";
 /** What every other download refusal says. */
 export const DOWNLOAD_UNAVAILABLE_COPY = "That copy could not be downloaded.";
 
@@ -570,6 +635,12 @@ export function downloadRefusalCopy(failure) {
   }
   if (code === "custody_elsewhere") {
     return CUSTODY_ELSEWHERE_COPY;
+  }
+  if (code === "no_holder") {
+    return NO_REACHABLE_HOLDER_COPY;
+  }
+  if (code === "foreign") {
+    return DOWNLOAD_FOREIGN_COPY;
   }
   return DOWNLOAD_UNAVAILABLE_COPY;
 }
@@ -788,6 +859,76 @@ function boundedDirectoryText(value, maxChars) {
 
 function failedAnswer() {
   return { kind: "failed", stage: "", awaitsPerson: false, connectorId: "" };
+}
+
+/**
+ * Advisory readability/compatibility line for the Marketplace offer sheet.
+ * `verified` and `unknown` (R46) with unknown/compatible protection stay silent.
+ */
+export function offerSheetReadabilityCopy(readability, compatibility = "unknown") {
+  if (compatibility === "incompatible_lit") {
+    return "Protected with Lit — not playable in ElastOS";
+  }
+  if (compatibility === "incompatible") {
+    return "Unsupported protection — not playable in ElastOS";
+  }
+  if (compatibility === "elastos_legacy") {
+    return "Older ElastOS format — not eligible for new purchases in ElastOS";
+  }
+  if (readability === "unverified") {
+    return "Not yet verified to open here";
+  }
+  if (readability === "foreign") {
+    return "Opens on ela.city";
+  }
+  return "";
+}
+
+/**
+ * Returns true when a fresh in-app purchase must be blocked because the
+ * item's protection format cannot play in ElastOS.
+ */
+export function isMarketplaceOfferBuyBlocked({ compatibility } = {}) {
+  return compatibility === "incompatible_lit"
+    || compatibility === "incompatible"
+    || compatibility === "elastos_legacy";
+}
+
+/**
+ * Honest delivery and license copy for the Marketplace offer sheet.
+ * Unknown, unverified, legacy, and incompatible items never promise
+ * authorized ElastOS playback.
+ */
+export function offerRightsSummary({ compatibility, readability, opType, deliveryMode } = {}) {
+  if (compatibility === "incompatible_lit") {
+    return "Protected with Lit — not playable in ElastOS. Purchase and open on ela.city.";
+  }
+  if (compatibility === "incompatible") {
+    return "Unsupported protection format — not playable in ElastOS.";
+  }
+  if (compatibility === "elastos_legacy") {
+    return "Older ElastOS protection format — not eligible for new purchases in ElastOS. Existing owners keep access.";
+  }
+  if (readability === "foreign") {
+    return "Opens on ela.city after purchase.";
+  }
+  if (readability === "unverified") {
+    return "Protection metadata could not be verified — ElastOS playback is not guaranteed.";
+  }
+  const licenseSuffix = opType === 2
+    ? " Includes on-chain resale rights (in-app relisting is not available in this app yet)."
+    : opType === 1
+    ? " Personal license (non-resellable)."
+    : " Any on-chain resale rights are preserved (in-app relisting is not available in this app yet).";
+  if (readability !== "verified") {
+    return `Playback compatibility could not be verified from metadata yet.${licenseSuffix}`;
+  }
+  const playbackDeliveryCopy = deliveryMode === "local_provider"
+    ? "Authorized local playback in ElastOS."
+    : deliveryMode === "pool_served"
+    ? "Authorized playback via hosting pool in ElastOS."
+    : "Authorized playback in ElastOS.";
+  return `${playbackDeliveryCopy}${licenseSuffix}`;
 }
 
 function fail(reason) {

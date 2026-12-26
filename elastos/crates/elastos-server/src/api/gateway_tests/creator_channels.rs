@@ -177,3 +177,41 @@ fn test_creator_channels_without_an_account_says_why_and_asks_no_approval() {
     assert_eq!(answer["payTokens"], json!([]));
     assert_eq!(answer["pools"], json!([]));
 }
+
+#[test]
+fn test_local_creator_channels_persist_filter_and_merge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let creator_a = "0x1111111111111111111111111111111111111111";
+    let creator_b = "0x2222222222222222222222222222222222222222";
+    let chan_1 = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let chan_2 = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    save_local_creator_channel(dir.path(), creator_a, chan_1, "Studio Alpha", 1_732_000_000)
+        .expect("save channel");
+    save_local_creator_channel(dir.path(), creator_b, chan_2, "Other Studio", 1_732_000_001)
+        .expect("save channel b");
+
+    let loaded_a = load_local_creator_channels(dir.path(), creator_a);
+    assert_eq!(loaded_a.len(), 1);
+    assert_eq!(loaded_a[0].address, chan_1);
+    assert_eq!(loaded_a[0].name, "Studio Alpha");
+
+    let dir_channels = vec![
+        CreatorChannelEntry {
+            address: chan_1.to_string(),
+            name: String::new(),
+            configured: true,
+        },
+        CreatorChannelEntry {
+            address: "0xcccccccccccccccccccccccccccccccccccccccc".to_string(),
+            name: "Public Flagship".to_string(),
+            configured: false,
+        },
+    ];
+    let merged = merge_creator_channels(dir_channels, loaded_a);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].address, chan_1);
+    assert_eq!(merged[0].name, "Studio Alpha");
+    assert!(merged[0].configured);
+    assert_eq!(merged[1].name, "Public Flagship");
+}

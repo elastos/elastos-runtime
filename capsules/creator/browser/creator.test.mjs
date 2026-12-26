@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { clipSeconds, clipWarning } from "./preview.js";
 
 import {
   buildPublishBody,
@@ -41,6 +42,10 @@ import {
   creatorRecoveryCoverageNotice,
   listingShareLink,
   protectSubmitDisabled,
+  computePayoutBreakdown,
+  resaleSplitCopy,
+  formatReceiptTerms,
+  formatReceiptProceeds,
   dismissRecoveryBundleNudge,
   publicIpfsPortNotice,
   resolveOfferedPayToken,
@@ -68,6 +73,75 @@ import {
   uploadPlan,
 } from "./creator.js";
 import * as creator from "./creator.js";
+import { kindFor as readerKindFor } from "../../elacity-reader/browser/render.js";
+
+test("formatReceiptProceeds renders authoritative free, USDC, ETH, and resumed payout receipts", () => {
+  const tokens = [
+    { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6 },
+    { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 },
+  ];
+  const seller = "0x1234567890abcdef1234567890abcdef1234abcd";
+
+  assert.equal(
+    formatReceiptProceeds(
+      { content_security: { terms: { copies: "0x0", price: "0x0", pay_token: tokens[1].address } } },
+      { copies: "5", price: "1", payToken: tokens[0].address },
+      tokens,
+      { isPaid: true, price: "1", symbol: "USDC" },
+    ),
+    "No payment (free release)",
+  );
+
+  const usdc = formatReceiptProceeds(
+    {
+      content_security: {
+        seller_address: seller,
+        terms: { copies: "0x3", price: "5000000", pay_token: tokens[0].address },
+      },
+    },
+    { copies: "99", price: "999", payToken: tokens[1].address },
+    tokens,
+    { isPaid: false, price: "999", symbol: "ETH" },
+  );
+  assert.equal(usdc, "0x1234…abcd · 4.75 USDC per copy (95% creator payout)");
+
+  const eth = formatReceiptProceeds(
+    {
+      content_security: {
+        seller_address: seller,
+        terms: { copies: "0x2", price: "1000000000000000000", pay_token: tokens[1].address },
+      },
+    },
+    null,
+    tokens,
+    { isPaid: true, price: "0.01", symbol: "USDC" },
+  );
+  assert.equal(eth, "0x1234…abcd · 0.95 ETH per copy (95% creator payout)");
+
+  const split = formatReceiptProceeds(
+    {
+      content_security: {
+        seller_address: seller,
+        terms: {
+          copies: "0x2",
+          price: "10000000",
+          pay_token: tokens[0].address,
+          royalties: [
+            { address: "0x1111111111111111111111111111111111111111", units: 600 },
+            { address: "0x2222222222222222222222222222222222222222", units: 350 },
+            { address: "0x3333333333333333333333333333333333333333", units: 50, protocol: true },
+          ],
+        },
+      },
+    },
+    null,
+    tokens,
+    { isPaid: true },
+  );
+  assert.match(split, /0x1111…1111: 6 USDC \(60%\)/);
+  assert.match(split, /0x2222…2222: 3\.5 USDC \(35%\)/);
+  assert.match(split, /Protocol: 0\.5 USDC \(5%\)/);
+});
 
 test("targetUriFor builds a Creator-folder object URI", () => {
   assert.equal(
@@ -331,7 +405,37 @@ test("resolveMime trusts the extension map for types browsers report unreliably"
 });
 
 test("resolveMime falls back to the browser-reported type for unmapped extensions", () => {
-  assert.equal(resolveMime({ name: "clip.mp4", type: "video/mp4" }), "video/mp4");
+  assert.equal(resolveMime({ name: "clip.unknown", type: "video/mp4" }), "video/mp4");
+});
+
+test("Library handoffs and picked files use the media type Runtime will protect", () => {
+  for (const [name, expected] of [["Clip.MP4", "video/mp4"], ["song.mp3", "audio/mpeg"], ["film.mkv", "video/x-matroska"]]) {
+    for (const type of ["", "application/octet-stream", "text/plain"]) {
+      const mime = resolveMime({ name, type });
+      assert.equal(mime, expected, name);
+      assert.equal(classifyProtection(mime), "media", name);
+    }
+  }
+  assert.equal(classifyProtection(resolveMime({ name: "cover.png", type: "video/mp4" })), "object");
+});
+
+test("Creator offers a viewer only for the protected files it can display", () => {
+  for (const invalid of [null, ["video/mp4"], "video/", "audio/unknown"]) {
+    assert.equal(creator.creatorViewerForMime(invalid), "");
+  }
+  assert.equal(creator.creatorViewerForMime("Text/Plain; charset=UTF-8"), "elacity-reader");
+  for (const extension of ["html", "tar", "zip", "tar.gz", "tgz"]) {
+    const name = `sample.${extension}`;
+    assert.equal(fileTypeRefusal(name), "");
+    assert.equal(creator.creatorViewerForMime(resolveMime({ name })), "", name);
+  }
+  for (const extension of RUNTIME_PROTECTABLE_EXTENSIONS) {
+    const mime = resolveMime({ name: `sample.${extension}` });
+    const expected = classifyProtection(mime) === "media"
+      ? "elacity-player"
+      : readerKindFor(mime) ? "elacity-reader" : "";
+    assert.equal(creator.creatorViewerForMime(mime), expected, extension);
+  }
 });
 
 test("resolveMime falls back to octet-stream when nothing else is known", () => {
@@ -341,7 +445,7 @@ test("resolveMime falls back to octet-stream when nothing else is known", () => 
 });
 
 const UNSUPPORTED_TYPE_COPY =
-  "This file type cannot be protected yet. Use an image (PNG, JPG, GIF), a PDF, or a video.";
+  "This file type cannot be protected yet. Use an image (PNG, JPG, GIF), a PDF or EPUB book, audio, or a video.";
 
 test("fileTypeRefusal refuses a .webp pick before anything is uploaded", () => {
   assert.equal(fileTypeRefusal("cover.webp"), UNSUPPORTED_TYPE_COPY);
@@ -351,6 +455,8 @@ test("fileTypeRefusal allows the types Runtime can protect", () => {
   assert.equal(fileTypeRefusal("photo.png"), "");
   assert.equal(fileTypeRefusal("clip.mp4"), "");
   assert.equal(fileTypeRefusal("paper.pdf"), "");
+  assert.equal(fileTypeRefusal("book.epub"), "");
+  assert.equal(creator.creatorViewerForMime("application/epub+zip"), "elacity-reader");
   assert.equal(fileTypeRefusal("song.mp3"), "");
 });
 
@@ -362,7 +468,8 @@ test("fileTypeRefusal reads the extension case-insensitively, as Runtime does", 
 
 test("fileTypeRefusal refuses a name Runtime cannot type", () => {
   assert.equal(fileTypeRefusal("mystery"), UNSUPPORTED_TYPE_COPY);
-  assert.equal(fileTypeRefusal("book.epub"), UNSUPPORTED_TYPE_COPY);
+  assert.equal(fileTypeRefusal("book.cbz"), UNSUPPORTED_TYPE_COPY);
+  assert.equal(fileTypeRefusal("model.glb"), UNSUPPORTED_TYPE_COPY);
   assert.equal(fileTypeRefusal("archive.gz"), UNSUPPORTED_TYPE_COPY);
   assert.equal(fileTypeRefusal(""), UNSUPPORTED_TYPE_COPY);
   assert.equal(fileTypeRefusal(undefined), UNSUPPORTED_TYPE_COPY);
@@ -386,9 +493,14 @@ test("RUNTIME_PROTECTABLE_EXTENSIONS matches Runtime's mime_for_name table", () 
   assert.ok(start >= 0 && end > start, "mime_for_name's match table is where this test expects it");
   const known = new Set();
   for (const line of source.slice(start, end).split("\n")) {
-    const arm = line.match(/^\s*("[^"]+"(?:\s*\|\s*"[^"]+")*)\s*=>/);
+    const arm = line.match(/^\s*("[^"]+"(?:\s*\|\s*"[^"]+")*)\s*=>\s*"([^"]+)"/);
     if (!arm) continue;
-    for (const [, extension] of arm[1].matchAll(/"([^"]+)"/g)) known.add(extension);
+    for (const [, extension] of arm[1].matchAll(/"([^"]+)"/g)) {
+      known.add(extension);
+      const mime = resolveMime({ name: `source.${extension}` });
+      assert.equal(classifyProtection(mime), classifyProtection(arm[2]), extension);
+      if (classifyProtection(arm[2]) === "media") assert.equal(mime, arm[2], extension);
+    }
   }
   assert.ok(known.has("png") && known.has("mp4"), "the table parsed");
   assert.deepEqual([...RUNTIME_PROTECTABLE_EXTENSIONS].sort(), [...known].sort());
@@ -705,6 +817,44 @@ test("buildPublishBody carries listing terms when given", () => {
   ]);
   assert.equal(body.protection.listing.title, "My asset");
   assert.equal(body.protection.listing.licensing.ai_training, true);
+});
+
+test("collectListing and buildPublishBody preserve the adult flag", async () => {
+  const vm = await import("node:vm");
+  const source = readFileSync(new URL("./creator.js", import.meta.url), "utf8");
+  const start = source.indexOf("  async function collectListing()");
+  assert(start >= 0, "collectListing must exist in creator.js");
+  const end = source.indexOf("\n  }", start);
+  const fnSource = source.slice(start, end + 4);
+  for (const adultChecked of [true, false]) {
+    const context = vm.createContext({
+      els: {
+        title: { value: "Film" },
+        desc: { value: "Desc" },
+        category: { value: "video" },
+        adultFlag: { checked: adultChecked },
+        aiLicensing: { checked: false },
+        legalAttest: { checked: true },
+      },
+      previewSelection: () => 0,
+      customThumbnail: null,
+      accessMethod: "buy_once",
+      isPaidMethod: () => true,
+      collectRoyaltyUnits: () => null,
+      resellerCutDeciPercent: () => 900,
+    });
+    vm.runInContext(fnSource, context);
+    const listing = await context.collectListing();
+    assert.equal(listing.adult, adultChecked);
+    const body = buildPublishBody({
+      uri: "localhost://root/Creator/clip.mp4",
+      ifRevision: 1,
+      copies: "0x1",
+      price: "0x1",
+      listing,
+    });
+    assert.equal(body.protection.listing.adult, adultChecked);
+  }
 });
 
 test("buildPublishBody omits the listing entirely when there is none", () => {
@@ -1606,6 +1756,38 @@ test("the stage list includes public_metadata between publish and assemble", () 
   assert.match(readCreatorSource(), /\["analyze", "transcode", "encrypt", "publish", "public_metadata", "assemble"\]/);
 });
 
+test("only media shows preparation when progress resets or completes", () => {
+  for (const state of ["", "done"]) {
+    for (const source of [undefined, { name: "cover.png" }, { name: "notes.pdf" }, { name: "unsupported.xyz", type: "video/mp4" }]) {
+      assert.equal(creator.progressStageClass("transcode", state, source), "hidden");
+      assert.equal(creator.progressStageClass("encrypt", state, source), state);
+    }
+    for (const source of [{ name: "clip.mp4" }, { name: "song.flac", type: "application/octet-stream" }]) {
+      assert.equal(creator.progressStageClass("transcode", state, source), state);
+    }
+  }
+});
+
+test("a public clip requires a separate opt-in from the listing cover", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /id="thumb-preview-img"/);
+  assert.match(html, /id="preview-panel" hidden/);
+  assert.match(html, /id="preview-enabled" type="checkbox"/);
+  assert.doesNotMatch(html, /id="preview-enabled"[^>]*checked/);
+  assert.match(html, /id="preview-duration" type="range" min="5" max="60" step="5"/);
+  assert.match(html, /Anyone can play and keep the opening clip/);
+});
+
+test("preview choices exclude a complete file and reject stale lengths", () => {
+  for (const n of [0, -5, 2, 7, 5.5, 65, NaN, "5s"]) assert.equal(clipSeconds(n), 0);
+  for (const n of [5, 15, 60]) assert.equal(clipSeconds(String(n)), n);
+  assert.equal(clipWarning(0, 2), "");
+  assert.equal(clipWarning(5, 5.1), "");
+  assert.equal(clipWarning(5, NaN), "");
+  assert.match(clipWarning(5, 5), /too short/);
+  assert.match(clipWarning(15, 8), /shorter/);
+});
+
 test("Creator reads its scoped Recovery Kit status without using the auth route", () => {
   const source = readFileSync(new URL("./creator.js", import.meta.url), "utf8");
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
@@ -1657,6 +1839,25 @@ test("libraryOpenQueryForObjectUri extracts folder and object URI for valid caps
   assert.equal(libraryOpenQueryForObjectUri("localhost://Documents"), null);
   assert.equal(libraryOpenQueryForObjectUri("localhost://Documents/"), null);
   assert.equal(libraryOpenQueryForObjectUri("https://example.com/file.ddrm"), null);
+});
+
+test("Creator opens the published protected item by mint ID, independent of the source filename", () => {
+  const mint_id = "cf".repeat(32);
+  const security = { status: "runtime_custody_available", mint_id, asset_mime: "video/mp4" };
+  const publish = (content_security, identity) => ({
+    content_security, object: { uri: "localhost://Videos/movie.ddrm", metadata: { protected_content: identity } },
+  });
+  for (const asset_mime of ["video/mp4", "audio/mp4", "application/pdf", "image/jpeg"]) {
+    const target = /^(video|audio)/.test(asset_mime) ? "elacity-player" : "elacity-reader";
+    assert.deepEqual(creator.publishedViewer(publish({ ...security, asset_mime }, { mint_id, asset_mime })),
+      { target, query: { mint_id } });
+  }
+  for (const result of [
+    null, publish({ ...security, mint_id: [mint_id] }), publish({ ...security, mint_id: "bad" }),
+    publish({ ...security, status: "pending" }), publish({ ...security, asset_mime: "" }),
+    publish({ ...security, asset_mime: "application/zip" }),
+    publish(security, { mint_id: "ff".repeat(32) }), publish(security, { mint_id, asset_mime: "application/pdf" }),
+  ]) assert.equal(creator.publishedViewer(result), null);
 });
 
 test("a successful listing offers a Marketplace handoff for its listing URI", () => {
@@ -2210,16 +2411,16 @@ test("awaitHomeOpenTargetAck waits for a Home open-target result", async () => {
   assert.equal(await waiting, true);
 });
 
-test("listingShareLink prefers a published listing_uri and falls back to mint id", () => {
+test("listingShareLink shares a published listing and never substitutes the mint ID", () => {
   assert.equal(
     listingShareLink(
-      { mint_id: "a".repeat(64) },
       { listing_uri: "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76" },
     ),
     "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76",
   );
-  assert.equal(listingShareLink({ mint_id: "a".repeat(64) }, null), `elastos://${"a".repeat(64)}`);
-  assert.equal(listingShareLink(null, null), "");
+  assert.equal(listingShareLink({ content_security: { mint_id: "a".repeat(64) } }), "");
+  assert.equal(listingShareLink({ listing_uri: "elastos://" + "a".repeat(64) }), "");
+  assert.equal(listingShareLink(null), "");
 });
 
 test("protectSubmitDisabled blocks duplicate submission while finality is pending", () => {
@@ -2491,4 +2692,264 @@ test("a settled mint with an expired delivery gives the operator its original op
   const failure = { handoffRecovery: operation };
   assert.match(creatorPublicErrorMessage("", failure), new RegExp("custody pool operator.*" + operation));
   assert.deepEqual(recoveryActionsFor(failure), []);
+});
+
+test("chooseDefaultPoolDid prefers multi-node pools over This Home's pool while preserving explicit choices", () => {
+  const own = { poolDid: "did:key:zOwn", label: "This Home's pool" };
+  const live = { poolDid: "did:key:zLive", label: "Pool 54BE 8ADF" };
+  const alt = { poolDid: "did:key:zAlt", label: "Pool ABCD 1234" };
+
+  assert.equal(creator.chooseDefaultPoolDid([own, live], "", ""), live.poolDid);
+  assert.equal(creator.chooseDefaultPoolDid([own, live, alt], "", alt.poolDid), alt.poolDid);
+  assert.equal(creator.chooseDefaultPoolDid([own, live, alt], own.poolDid, alt.poolDid), own.poolDid);
+  assert.equal(creator.chooseDefaultPoolDid([own, live], "did:key:zGone", ""), live.poolDid);
+  assert.equal(creator.chooseDefaultPoolDid([own], "", ""), own.poolDid);
+  assert.equal(creator.chooseDefaultPoolDid([], "", ""), "");
+});
+
+test("readStoredPoolDid and writeStoredPoolDid persist pool choices and tolerate storage errors", () => {
+  const store = new Map();
+  const mockStorage = {
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, val) => store.set(key, String(val)),
+  };
+  assert.equal(creator.readStoredPoolDid(mockStorage), "");
+  assert.equal(creator.writeStoredPoolDid("did:key:zLivePool", mockStorage), true);
+  assert.equal(store.get(creator.SELECTED_POOL_STORAGE_KEY), "did:key:zLivePool");
+  assert.equal(creator.readStoredPoolDid(mockStorage), "did:key:zLivePool");
+
+  const brokenStorage = {
+    getItem: () => { throw new Error("quota"); },
+    setItem: () => { throw new Error("quota"); },
+  };
+  assert.equal(creator.readStoredPoolDid(brokenStorage), "");
+  assert.equal(creator.writeStoredPoolDid("did:key:zLivePool", brokenStorage), false);
+});
+
+test("extractVideoPosterFile extracts a JPEG cover, revokes URLs, and handles errors safely", async () => {
+  const revoked = [];
+  const drawn = [];
+  const posterBlob = new Blob(["jpg"], { type: "image/jpeg" });
+  const fakeVideo = {
+    videoWidth: 1920,
+    videoHeight: 1080,
+    duration: 20,
+    removeAttribute(attr) { this.removed = attr; },
+    load() { this.loaded = true; },
+    set src(val) {
+      this._src = val;
+      queueMicrotask(() => {
+        this.onloadedmetadata?.();
+        this.onseeked?.();
+      });
+    },
+  };
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      drawImage: (...args) => drawn.push(args),
+    }),
+    toBlob: (cb) => cb(posterBlob),
+  };
+  const extracted = await creator.extractVideoPosterFile(
+    new Blob(["mp4"], { type: "video/mp4" }),
+    {
+      URL: {
+        createObjectURL: () => "blob:video-1",
+        revokeObjectURL: (u) => revoked.push(u),
+      },
+      document: {
+        createElement: (tag) => (tag === "video" ? fakeVideo : fakeCanvas),
+      },
+      File,
+    },
+  );
+  assert.equal(extracted?.name, "cover.jpg");
+  assert.equal(extracted?.type, "image/jpeg");
+  assert.equal(fakeCanvas.width, 1280);
+  assert.equal(fakeCanvas.height, 720);
+  assert.equal(drawn.length, 1);
+  assert.equal(fakeVideo.removed, "src");
+  assert.equal(fakeVideo.loaded, true);
+  assert.deepEqual(revoked, ["blob:video-1"]);
+
+  const revokedOnCreateErr = [];
+  const failedCreate = await creator.extractVideoPosterFile(
+    new Blob(["mp4"], { type: "video/mp4" }),
+    {
+      URL: {
+        createObjectURL: () => { throw new Error("oom"); },
+        revokeObjectURL: (u) => revokedOnCreateErr.push(u),
+      },
+      document: { createElement: () => fakeVideo },
+    },
+  );
+  assert.equal(failedCreate, null);
+  assert.deepEqual(revokedOnCreateErr, []);
+
+  const revokedOnErr = [];
+  const errVideo = {
+    removeAttribute() {},
+    load() {},
+    set src(_) { queueMicrotask(() => this.onerror?.()); },
+  };
+  const failedLoad = await creator.extractVideoPosterFile(
+    new Blob(["bad"], { type: "video/mp4" }),
+    {
+      URL: {
+        createObjectURL: () => "blob:video-err",
+        revokeObjectURL: (u) => revokedOnErr.push(u),
+      },
+      document: { createElement: () => errVideo },
+    },
+  );
+  assert.equal(failedLoad, null);
+  assert.deepEqual(revokedOnErr, ["blob:video-err"]);
+
+  assert.equal(
+    creator.shouldApplyAutoVideoThumbnail({ seq: 1, currentSeq: 2, hasCustomThumbnail: false, coverAutoGenerated: false }),
+    false,
+  );
+  assert.equal(
+    creator.shouldApplyAutoVideoThumbnail({ seq: 2, currentSeq: 2, hasCustomThumbnail: true, coverAutoGenerated: false }),
+    false,
+  );
+  assert.equal(
+    creator.shouldApplyAutoVideoThumbnail({ seq: 2, currentSeq: 2, hasCustomThumbnail: true, coverAutoGenerated: true }),
+    true,
+  );
+});
+
+test("shouldStartNewAttemptAfterEdit starts a fresh attempt when terms or preview are edited after a failure", () => {
+  assert.equal(creator.shouldStartNewAttemptAfterEdit({ hasSelectedFile: false, editedAfterFailure: false }), false);
+  assert.equal(creator.shouldStartNewAttemptAfterEdit({ hasSelectedFile: true, editedAfterFailure: false }), true);
+  assert.equal(creator.shouldStartNewAttemptAfterEdit({ hasSelectedFile: false, editedAfterFailure: true }), true);
+  assert.equal(creator.shouldStartNewAttemptAfterEdit(), false);
+
+  const source = readFileSync(new URL("./creator.js", import.meta.url), "utf8");
+  assert.match(source, /if \(!restoringPreview\) invalidateRetryAfterEdit\(\)/);
+  assert.match(source, /await drafts\.published\(targetUri, submittedDraft\)/);
+});
+
+test("computeNetCreatorAmount calculates 95% creator payout accurately across token decimals", () => {
+  const usdc = { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6 };
+  const eth = { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 };
+  assert.equal(creator.computeNetCreatorAmount("0.15", usdc), "0.1425 USDC");
+  assert.equal(creator.computeNetCreatorAmount("0.001", eth), "0.00095 ETH");
+  assert.equal(creator.computeNetCreatorAmount("1", eth), "0.95 ETH");
+  assert.equal(creator.computeNetCreatorAmount("", usdc), "");
+  assert.equal(creator.computeNetCreatorAmount("0", usdc), "");
+  assert.equal(creator.computeNetCreatorAmount("0.0000001", usdc), "");
+  assert.equal(creator.computeNetCreatorAmount("1", null), "");
+});
+
+test("protectSubmitDisabled refuses submission without rights attestation", () => {
+  assert.equal(protectSubmitDisabled({ sourceReady: true, legalAttested: false }), true);
+  assert.equal(protectSubmitDisabled({ sourceReady: true, legalAttested: true }), false);
+  const source = readFileSync(new URL("./creator.js", import.meta.url), "utf8");
+  assert.match(source, /legalAttested:\s*Boolean\(els\.legalAttest\?\.checked\)/);
+  assert.match(source, /if \(!els\.legalAttest\?\.checked\)/);
+  assert.doesNotMatch(source, /querySelector\("#creator-form"\)\.inert/);
+});
+
+test("resaleSplitCopy reflects verified on-chain reseller share and 95% cap", () => {
+  assert.equal(
+    resaleSplitCopy(900),
+    "Reseller keeps 90% · royalty holders share 10% on resales",
+  );
+  assert.equal(
+    resaleSplitCopy(950),
+    "Reseller keeps 95% · royalty holders share 5% on resales",
+  );
+  assert.equal(
+    resaleSplitCopy(951),
+    "Maximum reseller share is 95% (contract limit).",
+  );
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /for="reseller-cut">Reseller share \(%\)/);
+  assert.match(html, /id="reseller-cut"[^>]*max="95"/);
+  assert.doesNotMatch(html, /What you earn each time an owner resells/);
+});
+
+test("computePayoutBreakdown reports exact per-payee splits for multi-payee releases", () => {
+  const eth = { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 };
+  const split = computePayoutBreakdown("0.01", eth, [
+    { address: "0xab5028bdbb0826ad6f1885478e421db677b0001a", royalty: 60, protocol: false },
+    { address: "0x7ba979fa244b930c01bdc84de851e5bca64b9f81", royalty: 35, protocol: false },
+    { address: "Elacity", royalty: 5, protocol: true },
+  ]);
+  assert.equal(split.isMultiPayee, true);
+  assert.equal(split.netText, "0.0095 ETH creator pool");
+  assert.equal(
+    split.detailText,
+    "0xab50…001a: 0.006 ETH (60%) · 0x7ba9…9f81: 0.0035 ETH (35%) · Protocol: 0.0005 ETH (5%)",
+  );
+  assert.equal(split.summaryText, split.detailText);
+  const single = computePayoutBreakdown("0.01", eth, [
+    { address: "You", royalty: 95, protocol: false },
+    { address: "Elacity", royalty: 5, protocol: true },
+  ]);
+  assert.equal(single.isMultiPayee, false);
+  assert.equal(single.netText, "0.0095 ETH per copy");
+});
+
+test("formatReceiptTerms uses authoritative Runtime terms and never emits blank copies", () => {
+  const eth = { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 };
+  assert.equal(
+    formatReceiptTerms(
+      { terms: { access_method: "free", copies: "0x0", price: "0x0" } },
+      { resume: true },
+      [eth],
+      { isPaid: true, copies: "", price: "", symbol: "ETH" },
+    ),
+    "Free",
+  );
+  assert.equal(
+    formatReceiptTerms(
+      {},
+      { resume: true },
+      [eth],
+      { isPaid: true, copies: "", price: "", symbol: "ETH" },
+    ),
+    "Published",
+  );
+  assert.equal(
+    formatReceiptTerms(
+      { terms: { access_method: "buy_once", copies: "0x3", price: "1000000000000000", pay_token: eth.address } },
+      { resume: true },
+      [eth],
+      { isPaid: false, copies: "", price: "", symbol: "" },
+    ),
+    "3 copies at 0.001 ETH",
+  );
+  // Regression: client human-unit camelCase `terms` must never be interpreted as base units / tokens[0].
+  const usdc = { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6 };
+  assert.equal(
+    formatReceiptTerms(
+      {},
+      { copies: "3", price: "5", payToken: usdc.address },
+      [usdc, eth],
+      { isPaid: true, copies: "3", price: "5", symbol: "USDC" },
+    ),
+    "3 copies at 5 USDC",
+  );
+  assert.equal(
+    formatReceiptTerms(
+      {},
+      { copies: "1", price: "1", payToken: eth.address },
+      [usdc, eth],
+      { isPaid: true, copies: "1", price: "1", symbol: "ETH" },
+    ),
+    "1 copy at 1 ETH",
+  );
+  assert.equal(
+    formatReceiptTerms(
+      {},
+      { copies: "2", price: "0.15", payToken: usdc.address },
+      [usdc, eth],
+      { isPaid: true, copies: "2", price: "0.15", symbol: "USDC" },
+    ),
+    "2 copies at 0.15 USDC",
+  );
 });

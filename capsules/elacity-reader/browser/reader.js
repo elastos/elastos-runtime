@@ -202,11 +202,16 @@ export function readOpenProgress(payload) {
   const stage = String(value.stage || "");
   if (!stage) return null;
   const connectorId = typeof value.connector_id === "string" ? value.connector_id.trim() : "";
+  const approvalRequestId = typeof value.approval_request_id === "string"
+    && /^[a-zA-Z0-9._-]{1,128}$/.test(value.approval_request_id.trim())
+    ? value.approval_request_id.trim()
+    : "";
   return {
     stage,
     resumable: value.resumable === true && RESUME_POLICY.has(stage),
     awaitsPerson: value.awaits_person === true,
     connectorId,
+    approvalRequestId,
     expiresAt: Number.isInteger(value.expires_at) && value.expires_at > 0 ? value.expires_at : 0,
     readyAt: Number.isInteger(value.ready_at) && value.ready_at > 0 ? value.ready_at : 0,
   };
@@ -245,7 +250,7 @@ function approvalMessage(progress) {
   }
   return progress.connectorId
     ? `Approve opening this file in ${progress.connectorId}. It opens on its own once you do.`
-    : "Approve opening this file in your wallet. It opens on its own once you do.";
+    : "Approve opening this file in Inbox or Wallet. It opens on its own once you do.";
 }
 
 /**
@@ -284,6 +289,22 @@ export function readLaunchContext(locationLike) {
     mintId: readSearchParam(locationLike, "mint_id").trim(),
     homeToken: readHashParam(locationLike, "home_token").trim(),
   };
+}
+
+export function buildInboxOpenMessage({ homeToken, approvalRequestId = "" }) {
+  const cleanId = typeof approvalRequestId === "string" ? approvalRequestId.trim() : "";
+  const query = /^[a-zA-Z0-9._-]{1,128}$/.test(cleanId)
+    ? { notification_id: `wallet-approval-request:${cleanId}` }
+    : {};
+  return { type: "home:open-target", target: "inbox", query, homeToken };
+}
+
+function requestOpenInbox({ windowObject, locationObject, homeToken, approvalRequestId = "" }) {
+  const homeOrigin = readSearchParam(locationObject, "home_origin");
+  if (windowObject.top !== windowObject && homeToken && /^https?:\/\//.test(homeOrigin)
+    && homeOrigin === locationObject.origin) {
+    windowObject.top.postMessage(buildInboxOpenMessage({ homeToken, approvalRequestId }), homeOrigin);
+  }
 }
 
 function requestOpenLibrary({ windowObject, locationObject, homeToken }) {
@@ -545,11 +566,23 @@ export function createReaderController({
   const openLibraryButton = documentObject.getElementById("reader-open-library");
   const status = documentObject.getElementById("reader-status");
   const kindLabel = documentObject.getElementById("reader-kind");
+  const formatBadge = documentObject.getElementById("reader-format");
   const controls = documentObject.getElementById("reader-controls");
   const previousButton = documentObject.getElementById("reader-previous");
   const nextButton = documentObject.getElementById("reader-next");
   const position = documentObject.getElementById("reader-position");
+  const viewTools = documentObject.getElementById("reader-view-tools");
+  const zoomOutButton = documentObject.getElementById("reader-zoom-out");
+  const zoomInButton = documentObject.getElementById("reader-zoom-in");
+  const zoomValueLabel = documentObject.getElementById("reader-zoom-value");
+  const fullscreenButton = documentObject.getElementById("reader-fullscreen");
   const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
+  const rawTitle = (
+    readSearchParam(locationObject, "title") ||
+    readSearchParam(locationObject, "name") ||
+    ""
+  ).trim().slice(0, 120);
+  let activeZoom = 1;
   // Home renews this frame's launch authority before it expires; every
   // request reads the current token.
   let homeToken = launchHomeToken;
@@ -585,8 +618,50 @@ export function createReaderController({
     } catch {}
     view = null;
     pager = null;
+    activeZoom = 1;
     controls.hidden = true;
+    if (viewTools) viewTools.hidden = true;
+    if (formatBadge) formatBadge.hidden = true;
+    if (zoomValueLabel) zoomValueLabel.textContent = "100%";
   }
+
+  function formatLabelForContentType(contentType) {
+    const type = String(contentType || "").split(";")[0].trim().toLowerCase();
+    const map = {
+      "application/pdf": "PDF",
+      "text/csv": "CSV",
+      "application/json": "JSON",
+      "text/markdown": "MD",
+      "text/plain": "TXT",
+      "image/png": "PNG",
+      "image/jpeg": "JPEG",
+      "image/webp": "WEBP",
+      "image/gif": "GIF",
+      "image/bmp": "BMP",
+      "image/avif": "AVIF",
+      "application/epub+zip": "EPUB",
+      "application/vnd.comicbook+zip": "CBZ",
+      "application/x-cbz": "CBZ",
+    };
+    return map[type] || "";
+  }
+
+  function applyZoom(delta) {
+    if (!view || typeof view.setZoom !== "function") return;
+    activeZoom = view.setZoom(activeZoom + delta);
+    if (zoomValueLabel) zoomValueLabel.textContent = `${Math.round(activeZoom * 100)}%`;
+  }
+
+  zoomOutButton?.addEventListener("click", () => applyZoom(-0.25));
+  zoomInButton?.addEventListener("click", () => applyZoom(0.25));
+  fullscreenButton?.addEventListener("click", () => {
+    const target = documentObject.querySelector?.(".reader-shell") || stage;
+    if (documentObject.fullscreenElement) {
+      void documentObject.exitFullscreen?.().catch?.(() => {});
+    } else {
+      void target?.requestFullscreen?.().catch?.(() => {});
+    }
+  });
 
   /** Stops the waiting. Called wherever the reader stops caring about it. */
   function cancelResume() {
@@ -773,8 +848,19 @@ export function createReaderController({
     // Runtime says when the wallet request lapses. Stopping with it means the
     // reader stops asking at the moment there is nothing left to answer.
     if (progress.expiresAt && nowSeconds() >= progress.expiresAt) return false;
+    const approvalAction = progress.stage === "rights_approval" && progress.awaitsPerson && !progress.connectorId
+      ? {
+          label: "Open Inbox",
+          run: () => requestOpenInbox({
+            windowObject,
+            locationObject,
+            homeToken,
+            approvalRequestId: progress.approvalRequestId,
+          }),
+        }
+      : null;
     setStatus(waitingMessage(progress, nowSeconds()));
-    showEmpty(waitingMessage(progress, nowSeconds()));
+    showEmpty(waitingMessage(progress, nowSeconds()), approvalAction);
     cancelResume();
     resumeTimer = setTimeoutImpl(() => {
       resumeTimer = null;
@@ -883,7 +969,20 @@ export function createReaderController({
         const waiting = waitingMessage(progress, nowSeconds());
         setStatus(waiting);
         // Mid-read renewal: keep an active rendered document on the stage.
-        if (!view) showEmpty(waiting);
+        if (!view) {
+          const approvalAction = progress.stage === "rights_approval" && progress.awaitsPerson && !progress.connectorId
+            ? {
+                label: "Open Inbox",
+                run: () => requestOpenInbox({
+                  windowObject,
+                  locationObject,
+                  homeToken,
+                  approvalRequestId: progress.approvalRequestId,
+                }),
+              }
+            : null;
+          showEmpty(waiting, approvalAction);
+        }
         await waitBeforeReopen(policy.intervalMs);
       }
     }
@@ -1051,9 +1150,14 @@ export function createReaderController({
       attempts = 0;
       session = parseViewerOpenData(reply, mintId);
       const kind = kindFor(session.contentType);
-      kindLabel.textContent = describeKind(kind);
+      kindLabel.textContent = rawTitle || describeKind(kind);
       setStatus("Downloading your file...");
       showEmpty("Downloading your file...");
+      const badge = formatLabelForContentType(session.contentType);
+      if (formatBadge) {
+        formatBadge.textContent = badge;
+        formatBadge.hidden = !badge;
+      }
       const bytes = await assembleBytes(await readAllBlob());
       setStatus("Preparing the view...");
       view = await render(session.contentType)({
@@ -1063,6 +1167,12 @@ export function createReaderController({
         urlObject,
         setStatus: (message) => setStatus(message),
       });
+      if (viewTools) {
+        const canZoom = typeof view?.setZoom === "function";
+        viewTools.hidden = !canZoom;
+        activeZoom = 1;
+        if (zoomValueLabel) zoomValueLabel.textContent = "100%";
+      }
       if (view.pager) {
         pager = view.pager;
         index = 0;

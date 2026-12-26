@@ -16,7 +16,17 @@ use elastos_common::localhost::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod controller_receipt;
+mod fs_helpers;
 mod support;
+use controller_receipt::ControllerReceiptEntry;
+use fs_helpers::require_update_space;
+#[cfg(test)]
+pub(crate) use fs_helpers::TEXT_FILE_BUSY_SEEN;
+pub(crate) use fs_helpers::{
+    disk_space, disk_space_with_unit, require_controller_update_space, retry_text_file_busy,
+    retry_text_file_busy_async, volume_space,
+};
 pub(crate) use support::validate_support_path;
 
 const INSTALL_LOCK: &str = ".elastos.install.lock";
@@ -98,6 +108,26 @@ struct Journal {
     restart: Option<RestartRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     support: Vec<support::Entry>,
+}
+
+/// In-memory wrapper pairing the baseline RC4 `Journal` schema (`v1`–`v4`) with
+/// the optional `v5` controller-receipt migration payload.
+struct LoadedJournal {
+    core: Journal,
+    controller_receipt: Option<ControllerReceiptEntry>,
+}
+
+impl std::ops::Deref for LoadedJournal {
+    type Target = Journal;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl std::ops::DerefMut for LoadedJournal {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
 }
 
 /// A restart controller keeps this record and the verified rollback until Home is ready.
@@ -198,7 +228,7 @@ enum ReleaseLayout {
     Consumed,
 }
 
-fn journal_layout(journal: &Journal) -> anyhow::Result<ReleaseLayout> {
+fn journal_layout(journal: &LoadedJournal) -> anyhow::Result<ReleaseLayout> {
     match (journal.schema.as_str(), journal.restart.is_some()) {
         ("elastos.install-transaction/v1", false) | ("elastos.install-transaction/v2", true) => {
             Ok(ReleaseLayout::LegacyPublisher)
@@ -206,11 +236,16 @@ fn journal_layout(journal: &Journal) -> anyhow::Result<ReleaseLayout> {
         ("elastos.install-transaction/v3", false) | ("elastos.install-transaction/v4", true) => {
             Ok(ReleaseLayout::Consumed)
         }
+        (controller_receipt::CONTROLLER_RECEIPT_JOURNAL_SCHEMA, false)
+            if journal.controller_receipt.is_some() =>
+        {
+            Ok(ReleaseLayout::Consumed)
+        }
         _ => bail!("installation journal schema is incompatible with this writer"),
     }
 }
 
-fn read_journal_file(path: &Path) -> anyhow::Result<Option<Journal>> {
+fn read_journal_file(path: &Path) -> anyhow::Result<Option<LoadedJournal>> {
     let file = match open_read(path) {
         Ok(file) => file,
         Err(error)
@@ -231,7 +266,7 @@ fn read_journal_file(path: &Path) -> anyhow::Result<Option<Journal>> {
     if bytes.len() as u64 > MAX_JOURNAL {
         bail!("installation journal exceeds size limit");
     }
-    let journal: Journal = serde_json::from_slice(&bytes)?;
+    let journal = controller_receipt::parse_journal_bytes(&bytes)?;
     journal_layout(&journal)?;
     Ok(Some(journal))
 }
@@ -314,10 +349,15 @@ impl SupportActivation<'_> {
         let journal = transaction
             .read_journal()?
             .context("principal-root migration activation journal missing")?;
-        if journal.schema != "elastos.install-transaction/v3"
-            || journal.phase != Phase::Committing
+        if !matches!(
+            journal.schema.as_str(),
+            "elastos.install-transaction/v3"
+                | controller_receipt::CONTROLLER_RECEIPT_JOURNAL_SCHEMA
+        ) || journal.phase != Phase::Committing
             || journal.restart.is_some()
-            || sha256(&serde_json::to_vec(&journal)?) != self.journal_sha256
+            || sha256(&controller_receipt::serialize_journal_bytes(
+                &journal, false,
+            )?) != self.journal_sha256
         {
             bail!("principal-root migration requires its own pending CLI activation");
         }
@@ -595,6 +635,9 @@ impl InstallTransaction {
         self.validate_scratch(&journal)?;
         if journal.phase == Phase::Staging {
             support::require_original(self, &journal.support)?;
+            if let Some(rc) = &journal.controller_receipt {
+                controller_receipt::require_for_staging(self, rc)?;
+            }
             for entry in &journal.entries {
                 self.require_state(
                     entry.id,
@@ -607,6 +650,9 @@ impl InstallTransaction {
         if journal.phase == Phase::Committed && !rollback_committed {
             // Commit already verified the installed set. Cleanup owns only the
             // journal and scratch; later safe owner changes belong to the live set.
+            if journal.controller_receipt.is_some() {
+                controller_receipt::require_committed_readable(self)?;
+            }
             for entry in &journal.entries {
                 self.check_metadata_custody(entry.id)?;
                 if file_state(&self.destinations[&entry.id])?.is_none() {
@@ -618,6 +664,9 @@ impl InstallTransaction {
             }
         } else {
             // Validate the complete restore plan before changing a release file.
+            if let Some(rc) = &journal.controller_receipt {
+                controller_receipt::require_for_restore(self, rc)?;
+            }
             for entry in &journal.entries {
                 let current = file_state(&self.destinations[&entry.id])?;
                 if !state_matches(
@@ -656,6 +705,9 @@ impl InstallTransaction {
             }
             self.write_journal(&journal)?;
             support::restore(self, &journal.support)?;
+            if let Some(rc) = &journal.controller_receipt {
+                controller_receipt::restore(self, rc)?;
+            }
             for entry in &journal.entries {
                 let current = file_state(&self.destinations[&entry.id])?;
                 if state_matches(
@@ -733,6 +785,14 @@ impl InstallTransaction {
     }
 
     pub(crate) fn prepare(&self, files: &[(ReleaseFile, &[u8])]) -> anyhow::Result<()> {
+        self.prepare_with_controller_receipt(files, None)
+    }
+
+    pub(crate) fn prepare_with_controller_receipt(
+        &self,
+        files: &[(ReleaseFile, &[u8])],
+        controller_receipt: Option<&crate::update_controller::MigratedControllerReceipt>,
+    ) -> anyhow::Result<()> {
         if self.layout == ReleaseLayout::LegacyPublisher {
             bail!("Legacy recovery must finish before preparing a new installed release.");
         }
@@ -761,25 +821,35 @@ impl InstallTransaction {
                 staged_mode,
             });
         }
+        let receipt_entry =
+            controller_receipt::prepare_entry(self, controller_receipt, &mut allocations)?;
         self.check_disk(&allocations)?;
         for parent in self.parents() {
             self.check_parent(&parent, true)?;
         }
-        let mut journal = Journal {
-            schema: "elastos.install-transaction/v3".to_string(),
-            transaction_id: hex::encode(rand::random::<[u8; 16]>()),
-            data_dir: self.data_dir.clone(),
-            binary_basename: self
-                .binary
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string(),
-            phase: Phase::Staging,
-            entries,
-            restart: None,
-            support: Vec::new(),
+        let schema = if receipt_entry.is_some() {
+            controller_receipt::CONTROLLER_RECEIPT_JOURNAL_SCHEMA
+        } else {
+            "elastos.install-transaction/v3"
+        };
+        let mut journal = LoadedJournal {
+            core: Journal {
+                schema: schema.to_string(),
+                transaction_id: hex::encode(rand::random::<[u8; 16]>()),
+                data_dir: self.data_dir.clone(),
+                binary_basename: self
+                    .binary
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+                phase: Phase::Staging,
+                entries,
+                restart: None,
+                support: Vec::new(),
+            },
+            controller_receipt: receipt_entry,
         };
         self.write_journal(&journal)?;
         let result = (|| {
@@ -826,6 +896,11 @@ impl InstallTransaction {
                     entry.original_mode,
                 )?;
             }
+            controller_receipt::stage(
+                self,
+                controller_receipt,
+                journal.controller_receipt.as_ref(),
+            )?;
             journal.phase = Phase::Prepared;
             self.write_journal(&journal)
         })();
@@ -900,7 +975,11 @@ impl InstallTransaction {
         let mut journal = self
             .read_journal()?
             .context("prepared release journal missing")?;
-        if journal.phase != Phase::Prepared || journal.restart.is_some() {
+        if journal.phase != Phase::Prepared
+            || journal.restart.is_some()
+            || journal.schema != "elastos.install-transaction/v3"
+            || journal.controller_receipt.is_some()
+        {
             bail!("release is not prepared for a new restart");
         }
         if journal
@@ -933,7 +1012,19 @@ impl InstallTransaction {
     }
 
     pub(crate) fn restart_record_if_any(&self) -> anyhow::Result<Option<RestartRecord>> {
-        Ok(self.read_journal()?.and_then(|journal| journal.restart))
+        Ok(self
+            .read_journal()?
+            .and_then(|journal| journal.core.restart))
+    }
+
+    pub(crate) fn pre_activation_restart_request_id(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.read_journal()?.and_then(|journal| {
+            (journal.core.phase == Phase::Prepared)
+                .then_some(journal.core.restart)
+                .flatten()
+                .filter(|restart| restart.phase == RestartPhase::CandidatePending)
+                .map(|restart| restart.plan.request_id)
+        }))
     }
 
     /// Controller loss before restart planning can leave an unchanged CLI staging journal.
@@ -954,13 +1045,18 @@ impl InstallTransaction {
 
     pub(crate) fn claim_start(&self, previous: bool) -> anyhow::Result<RestartRecord> {
         let mut journal = self.read_journal()?.context("restart journal missing")?;
-        let restart = journal.restart.as_mut().context("restart record missing")?;
+        let core_phase = journal.core.phase;
+        let restart = journal
+            .core
+            .restart
+            .as_mut()
+            .context("restart record missing")?;
         let expected = if previous {
             RestartPhase::Restored
         } else {
             RestartPhase::CandidatePending
         };
-        if restart.phase != expected || (!previous && journal.phase != Phase::Committed) {
+        if restart.phase != expected || (!previous && core_phase != Phase::Committed) {
             bail!("restart start claim already consumed or release is not activated");
         }
         restart.phase = if previous {
@@ -1036,8 +1132,9 @@ impl InstallTransaction {
     /// The restored previous release stays installed; a new claim starts it again.
     pub(crate) fn retire_previous_start(&self) -> anyhow::Result<()> {
         let mut journal = self.read_journal()?.context("restart journal missing")?;
-        let restart = journal.restart.as_mut().context("restart record missing")?;
-        if journal.phase != Phase::Recovering
+        let core = &mut journal.core;
+        let restart = core.restart.as_mut().context("restart record missing")?;
+        if core.phase != Phase::Recovering
             || !matches!(
                 restart.phase,
                 RestartPhase::PreviousStartClaimed | RestartPhase::PreviousRunning
@@ -1045,14 +1142,14 @@ impl InstallTransaction {
         {
             bail!("only a failed start of the restored previous Home can be retried");
         }
-        for entry in &journal.entries {
+        for entry in &core.entries {
             self.require_state(
                 entry.id,
                 entry.original_sha256.as_deref(),
                 entry.original_mode,
             )?;
         }
-        support::require_installed(self, &journal.support, true)?;
+        support::require_installed(self, &core.support, true)?;
         restart.phase = RestartPhase::Restored;
         restart.generation.clear();
         restart.pid = None;
@@ -1125,7 +1222,9 @@ impl InstallTransaction {
         self.restore_on_error(result)?;
         Ok(SupportActivation {
             transaction: self,
-            journal_sha256: sha256(&serde_json::to_vec(&journal)?),
+            journal_sha256: sha256(&controller_receipt::serialize_journal_bytes(
+                &journal, false,
+            )?),
         })
     }
 
@@ -1167,6 +1266,9 @@ impl InstallTransaction {
                 require_hash(&self.scratch(entry.id, ROLLBACK), original)?;
             }
         }
+        if let Some(rc) = &journal.controller_receipt {
+            controller_receipt::require_for_commit(self, rc, journal.phase, original_suffix)?;
+        }
         support::require_original(self, &journal.support)?;
         let result = (|| {
             journal.phase = Phase::Committing;
@@ -1195,6 +1297,9 @@ impl InstallTransaction {
                 )?;
             }
             support::activate(self, &journal.support)?;
+            if let Some(rc) = &journal.controller_receipt {
+                controller_receipt::activate(self, rc)?;
+            }
             after_activation()?;
             journal.phase = Phase::Committed;
             self.write_journal(&journal)
@@ -1248,7 +1353,7 @@ impl InstallTransaction {
         Ok(())
     }
 
-    fn read_journal(&self) -> anyhow::Result<Option<Journal>> {
+    fn read_journal(&self) -> anyhow::Result<Option<LoadedJournal>> {
         let Some(journal) = read_journal_file(&self.journal_path())? else {
             return Ok(None);
         };
@@ -1268,6 +1373,7 @@ impl InstallTransaction {
         }
         support::validate_entries(self, &journal.support)?;
         validate_restart_record(&journal)?;
+        controller_receipt::validate_entry(&journal)?;
         for entry in &journal.entries {
             if !valid_hash(&entry.staged_sha256)
                 || entry
@@ -1294,13 +1400,13 @@ impl InstallTransaction {
         Ok(Some(journal))
     }
 
-    fn write_journal(&self, journal: &Journal) -> anyhow::Result<()> {
+    fn write_journal(&self, journal: &LoadedJournal) -> anyhow::Result<()> {
         let temporary = self.binary.parent().unwrap().join(JOURNAL_TMP);
         if let Ok(file) = open_read(&temporary) {
             check_file(&file, &temporary, true)?;
             fs::remove_file(&temporary)?;
         }
-        let bytes = serde_json::to_vec_pretty(journal)?;
+        let bytes = controller_receipt::serialize_journal_bytes(journal, true)?;
         if bytes.len() as u64 > MAX_JOURNAL {
             bail!("installation journal exceeds size limit");
         }
@@ -1330,7 +1436,7 @@ impl InstallTransaction {
         sync_directory(finalized.parent().unwrap())
     }
 
-    fn validate_scratch(&self, journal: &Journal) -> anyhow::Result<()> {
+    fn validate_scratch(&self, journal: &LoadedJournal) -> anyhow::Result<()> {
         support::validate_scratch(self, journal)?;
         for parent in self.parents() {
             self.check_parent(&parent, false)?;
@@ -1357,11 +1463,29 @@ impl InstallTransaction {
                         {
                             bail!("finalized installation scratch changed; retain journal for recovery");
                         }
+                    } else if journal.controller_receipt.as_ref().is_some_and(|_| {
+                        controller_receipt::scratch(self, directory) == item.path()
+                    }) {
+                        let rc = journal.controller_receipt.as_ref().unwrap();
+                        let (hash, mode) = if directory == STAGE {
+                            (&rc.staged_sha256, rc.staged_mode)
+                        } else {
+                            (&rc.original_sha256, rc.original_mode)
+                        };
+                        if !state_matches(
+                            &file_state(&item.path())?,
+                            Some(hash.as_str()),
+                            Some(mode),
+                        ) {
+                            bail!("finalized controller receipt scratch changed; retain journal for recovery");
+                        }
                     } else if journal.phase == Phase::Staging
-                        && journal
+                        && (journal
                             .entries
                             .iter()
                             .any(|entry| self.partial(entry.id, directory) == item.path())
+                            || journal.controller_receipt.is_some()
+                                && controller_receipt::partial(self, directory) == item.path())
                     {
                         let file = open_read(&item.path())?;
                         check_file(&file, &item.path(), false)?;
@@ -1374,7 +1498,7 @@ impl InstallTransaction {
         Ok(())
     }
 
-    fn cleanup(&self, journal: &Journal) -> anyhow::Result<()> {
+    fn cleanup(&self, journal: &LoadedJournal) -> anyhow::Result<()> {
         // Validate the whole scratch set before deleting even its first file.
         self.validate_scratch(journal)?;
         support::cleanup(self, journal)?;
@@ -1719,9 +1843,10 @@ pub(crate) fn authorize_host_start_with_generation(
     if journal.restart.is_none() {
         bail!("{}", pending_home_recovery_hint(&journal));
     }
-    let restart = journal
-        .restart
-        .context("Home restart recovery is pending. Run `elastos home --browser` to finish it.")?;
+    let restart =
+        journal.core.restart.as_ref().context(
+            "Home restart recovery is pending. Run `elastos home --browser` to finish it.",
+        )?;
     validate_restart_plan(&restart.plan)?;
     let generation = generation.unwrap_or_default();
     if generation.len() != 32
@@ -1787,7 +1912,10 @@ fn pending_home_recovery_hint(journal: &Journal) -> &'static str {
     }
 }
 
-fn read_host_start_journal(data_dir: &Path, binary: &Path) -> anyhow::Result<Option<Journal>> {
+fn read_host_start_journal(
+    data_dir: &Path,
+    binary: &Path,
+) -> anyhow::Result<Option<LoadedJournal>> {
     let installed = installed_binary(
         data_dir,
         crate::update_controller::installed_host_binary(data_dir)?,
@@ -1816,7 +1944,10 @@ fn read_host_start_journal(data_dir: &Path, binary: &Path) -> anyhow::Result<Opt
     Ok(None)
 }
 
-fn read_host_start_journal_at(data_dir: &Path, binary: &Path) -> anyhow::Result<Option<Journal>> {
+fn read_host_start_journal_at(
+    data_dir: &Path,
+    binary: &Path,
+) -> anyhow::Result<Option<LoadedJournal>> {
     let parent = binary.parent().context("host binary parent missing")?;
     let path = parent.join(JOURNAL);
     let Some(journal) = read_journal_file(&path)? else {
@@ -1839,6 +1970,7 @@ fn read_host_start_journal_at(data_dir: &Path, binary: &Path) -> anyhow::Result<
                 | "elastos.install-transaction/v2"
                 | "elastos.install-transaction/v3"
                 | "elastos.install-transaction/v4"
+                | controller_receipt::CONTROLLER_RECEIPT_JOURNAL_SCHEMA
         ),
         "Installation recovery format is unknown. Retain its files for operator repair."
     );
@@ -1848,110 +1980,6 @@ fn read_host_start_journal_at(data_dir: &Path, binary: &Path) -> anyhow::Result<
 fn sync_directory(path: &Path) -> anyhow::Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
-}
-
-pub(crate) fn disk_space(path: &Path) -> anyhow::Result<(u128, u128)> {
-    let (total, available, _) = disk_space_with_unit(path)?;
-    Ok((total, available))
-}
-
-/// Total bytes, available bytes and the allocation unit on this volume.
-pub(crate) fn disk_space_with_unit(path: &Path) -> anyhow::Result<(u128, u128, u128)> {
-    #[cfg(test)]
-    if let Some((total, available)) = tests::injected_disk_space(path) {
-        return Ok((total, available, 4096));
-    }
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let mut status = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(path.as_ptr(), status.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let status = unsafe { status.assume_init() };
-    let unit = u128::from(status.f_frsize);
-    anyhow::ensure!(unit > 0, "filesystem allocation unit is unavailable");
-    Ok((
-        u128::from(status.f_blocks) * unit,
-        u128::from(status.f_bavail) * unit,
-        unit,
-    ))
-}
-
-/// Update staging, support staging, the update controller and the installer's
-/// `install-release` writer all admit their bytes through this one check.
-fn require_update_space(total: u128, available: u128, needed: u128) -> anyhow::Result<()> {
-    // A volume that reports no size has nothing to admit.
-    let available = if total == 0 { 0 } else { available };
-    Ok(elastos_common::require_free_space(available, needed)?)
-}
-
-pub(crate) fn require_controller_update_space(path: &Path, needed: u64) -> anyhow::Result<()> {
-    let (total, available) = disk_space(path)?;
-    require_update_space(total, available, u128::from(needed))
-}
-
-/// Device and available bytes of the volume holding `path` or its nearest
-/// existing ancestor. A volume that reports no size has nothing available.
-pub(crate) fn volume_space(path: &Path) -> anyhow::Result<(u64, u128)> {
-    let mut volume = path;
-    while !volume.exists() {
-        volume = volume.parent().context("disk parent missing")?;
-    }
-    let (total, available) = disk_space(volume)?;
-    Ok((
-        fs::metadata(volume)?.dev(),
-        if total == 0 { 0 } else { available },
-    ))
-}
-
-/// Waits between attempts to start a binary that was just written. On Linux a
-/// concurrent fork can briefly inherit the closed writer descriptor, so exec
-/// reports ETXTBSY until that child execs. Only that error is retried (<2 s).
-const TEXT_FILE_BUSY_WAITS_MS: [u64; 9] = [20, 40, 80, 160, 200, 200, 200, 200, 200];
-
-fn text_file_busy(error: &std::io::Error) -> bool {
-    let busy = error.raw_os_error() == Some(libc::ETXTBSY);
-    #[cfg(test)]
-    if busy {
-        TEXT_FILE_BUSY_SEEN.with(|seen| seen.set(seen.get() + 1));
-    }
-    busy
-}
-
-#[cfg(test)]
-thread_local! {
-    /// ETXTBSY results observed on this thread, so tests prove the retry ran.
-    pub(crate) static TEXT_FILE_BUSY_SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// Blocking form for synchronous callers; see [`TEXT_FILE_BUSY_WAITS_MS`].
-pub(crate) fn retry_text_file_busy<T>(
-    mut attempt: impl FnMut() -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    for wait in TEXT_FILE_BUSY_WAITS_MS {
-        match attempt() {
-            Err(error) if text_file_busy(&error) => {
-                std::thread::sleep(std::time::Duration::from_millis(wait))
-            }
-            result => return result,
-        }
-    }
-    attempt()
-}
-
-/// Non-blocking form for async callers; see [`TEXT_FILE_BUSY_WAITS_MS`].
-pub(crate) async fn retry_text_file_busy_async<T>(
-    mut attempt: impl FnMut() -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    for wait in TEXT_FILE_BUSY_WAITS_MS {
-        match attempt() {
-            Err(error) if text_file_busy(&error) => {
-                tokio::time::sleep(std::time::Duration::from_millis(wait)).await
-            }
-            result => return result,
-        }
-    }
-    attempt()
 }
 
 #[cfg(test)]

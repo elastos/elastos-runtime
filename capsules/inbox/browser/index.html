@@ -629,6 +629,13 @@
       min-height: var(--el-touch-target);
       padding-inline: 14px;
     }
+    .entry-outcome {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
     #browser-internet-confirm, #walletconnect-internet-confirm, #public-metadata-confirm {border:1px solid var(--line);border-radius:16px;max-width:440px;padding:24px;color:var(--ink);background:var(--panel);}
     #browser-internet-confirm::backdrop, #walletconnect-internet-confirm::backdrop, #public-metadata-confirm::backdrop {background:rgba(0,0,0,.3);}
     #browser-internet-confirm .entry-actions, #walletconnect-internet-confirm .entry-actions, #public-metadata-confirm .entry-actions {justify-content:flex-end;}
@@ -653,7 +660,15 @@
         </button>
         <button class="summary-card" type="button" data-filter="review" aria-pressed="false">
           <strong id="review-count">0</strong>
-          <span>Needs Review</span>
+          <span>Pending</span>
+        </button>
+        <button class="summary-card" type="button" data-filter="permissions" aria-pressed="false">
+          <strong id="permissions-count">0</strong>
+          <span>Permissions</span>
+        </button>
+        <button class="summary-card" type="button" data-filter="history" aria-pressed="false">
+          <strong id="history-count">0</strong>
+          <span>History</span>
         </button>
       </div>
     </aside>
@@ -697,6 +712,6 @@
       <div class="entry-actions"><button class="entry-action" value="cancel">Cancel</button><button class="entry-action danger" value="stop">Stop sharing</button></div>
     </form>
   </dialog>
-  <script src="./inbox.js?v=inbox-20261114a"></script>
+  <script src="./inbox.js?v=inbox-20261222a"></script>
 </body>
 </html>

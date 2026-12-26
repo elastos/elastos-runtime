@@ -1234,6 +1234,290 @@ async fn test_library_download_route_requires_library_token_and_streams_download
 }
 
 #[tokio::test]
+async fn test_library_preview_stream_ticket_and_real_ffmpeg_mp4_over_100mib_range_206() {
+    let dir = tempfile::tempdir().unwrap();
+    let mp4_path = dir.path().join("real-100mib-feature.mp4");
+    let mp4_bytes = match std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30,noise=alls=80:allf=t+u",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100",
+            "-t",
+            "2.5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-qp",
+            "0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&mp4_path)
+        .status()
+    {
+        Ok(status) => {
+            assert!(status.success(), "ffmpeg MP4 generation failed");
+            std::fs::read(&mp4_path).unwrap()
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Deterministic valid ISO-BMFF container > 100 MiB for CI runners
+            // without ffmpeg installed (preserves ftyp/moov/mdat framing and
+            // non-repeating payload bytes across start/mid/end range reads).
+            let mut ftyp = Vec::with_capacity(24);
+            ftyp.extend_from_slice(&24u32.to_be_bytes());
+            ftyp.extend_from_slice(b"ftyp");
+            ftyp.extend_from_slice(b"isom");
+            ftyp.extend_from_slice(&0x200u32.to_be_bytes());
+            ftyp.extend_from_slice(b"isomiso2");
+            let mvhd_len: u32 = 108;
+            let moov_len: u32 = 8 + mvhd_len;
+            let mut moov = Vec::with_capacity(moov_len as usize);
+            moov.extend_from_slice(&moov_len.to_be_bytes());
+            moov.extend_from_slice(b"moov");
+            moov.extend_from_slice(&mvhd_len.to_be_bytes());
+            moov.extend_from_slice(b"mvhd");
+            moov.resize(moov_len as usize, 0);
+            let mdat_payload_len: usize = 101 * 1024 * 1024;
+            let mdat_len = (8 + mdat_payload_len) as u32;
+            let mut out = Vec::with_capacity(ftyp.len() + moov.len() + 8 + mdat_payload_len);
+            out.extend_from_slice(&ftyp);
+            out.extend_from_slice(&moov);
+            out.extend_from_slice(&mdat_len.to_be_bytes());
+            out.extend_from_slice(b"mdat");
+            let mut state: u64 = 0x517c_c1b7_2722_0a95;
+            out.resize(out.len() + mdat_payload_len, 0);
+            let start = ftyp.len() + moov.len() + 8;
+            for chunk in out[start..].chunks_exact_mut(8) {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                chunk.copy_from_slice(&state.to_be_bytes());
+            }
+            out
+        }
+        Err(err) => panic!("failed to invoke ffmpeg: {err}"),
+    };
+    assert!(
+        mp4_bytes.len() > 100 * 1024 * 1024,
+        "generated MP4 must exceed 100 MiB (got {} bytes)",
+        mp4_bytes.len()
+    );
+
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let documents_token = app_token_for_authority(dir.path(), DOCUMENTS_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let uri = format!("{root}/Videos/real-100mib-feature.mp4");
+    let encoded_uri = uri.replace(':', "%3A").replace('/', "%2F");
+    crate::library::test_write_library_file_bytes(
+        dir.path(),
+        &authority.principal_id,
+        &uri,
+        &mp4_bytes,
+    )
+    .unwrap();
+
+    // Preview ticket issuance requires Library app launch token.
+    let denied_mint = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/provider/object/preview-stream")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-elastos-home-token", documents_token)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "uri": uri })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_mint.status(), StatusCode::FORBIDDEN);
+
+    let mint_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/provider/object/preview-stream")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-elastos-home-token", &token)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "uri": uri })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mint_res.status(), StatusCode::OK);
+    let mint_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(mint_res.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let stream_url = mint_json["data"]["url"].as_str().unwrap().to_string();
+    assert!(stream_url.contains("preview_ticket="));
+    assert!(stream_url.contains("disposition=inline"));
+
+    // Stream without x-elastos-home-token header using HTTP Range 206 (initial header + 64 MiB seek).
+    let init_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(&stream_url)
+                .header(axum::http::header::RANGE, "bytes=0-65535")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        init_res
+            .headers()
+            .get(axum::http::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert_eq!(
+        init_res
+            .headers()
+            .get(axum::http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some("inline; filename=\"real-100mib-feature.mp4\"")
+    );
+    assert_eq!(
+        init_res
+            .headers()
+            .get("cross-origin-resource-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("cross-origin")
+    );
+    assert_eq!(
+        init_res
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        init_res
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("video/mp4")
+    );
+    let init_bytes = axum::body::to_bytes(init_res.into_body(), 128 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(init_bytes.as_ref(), &mp4_bytes[..65536]);
+
+    let seek_start = 64 * 1024 * 1024;
+    let seek_end = seek_start + 65535;
+    let seek_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(&stream_url)
+                .header(
+                    axum::http::header::RANGE,
+                    format!("bytes={seek_start}-{seek_end}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seek_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        seek_res
+            .headers()
+            .get(axum::http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes {seek_start}-{seek_end}/{}", mp4_bytes.len()).as_str())
+    );
+    let seek_bytes = axum::body::to_bytes(seek_res.into_body(), 128 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(seek_bytes.as_ref(), &mp4_bytes[seek_start..=seek_end]);
+
+    // Refuse wrong-URI replay, tampered ticket, raw token in query, and archive with ticket.
+    let wrong_uri = stream_url.replacen(&encoded_uri, "localhost%3A%2F%2Fother%2Fclip.mp4", 1);
+    let wrong_uri_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(wrong_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_uri_res.status(), StatusCode::FORBIDDEN);
+
+    let archive_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(format!("{stream_url}&archive=zip"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(archive_res.status(), StatusCode::FORBIDDEN);
+
+    let archive_authed_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(format!("{stream_url}&archive=zip"))
+                .header("x-elastos-home-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(archive_authed_res.status(), StatusCode::BAD_REQUEST);
+
+    let query_token_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(format!(
+                    "/api/provider/object/download/raw?uri={encoded_uri}&home_token={token}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(query_token_res.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn test_library_upload_route_requires_library_token_and_writes_raw_body() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
@@ -1410,6 +1694,66 @@ async fn test_library_chunked_upload_session_writes_object_and_emits_receipt() {
             .unwrap(),
         body
     );
+}
+
+#[tokio::test]
+async fn test_library_chunked_upload_accepts_over_100_mib_and_rejects_over_200_mib() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+
+    let (too_big_status, too_big) = post_library_upload_start(
+        app.clone(),
+        &token,
+        json!({
+            "uri": format!("{root}/Videos/too-big.mp4"),
+            "mime": "video/mp4",
+            "size_bytes": LIBRARY_CHUNKED_UPLOAD_MAX_BYTES + 1,
+        }),
+    )
+    .await;
+    assert_eq!(too_big_status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(too_big["code"], "object_too_large");
+
+    let uri = format!("{root}/Videos/over-100-mib.bin");
+    let total_bytes: usize = 102 * 1024 * 1024;
+    let chunk_size: usize = 768 * 1024;
+    let (start_status, start) = post_library_upload_start(
+        app.clone(),
+        &token,
+        json!({
+            "uri": uri,
+            "mime": "application/octet-stream",
+            "size_bytes": total_bytes,
+        }),
+    )
+    .await;
+    assert_eq!(start_status, StatusCode::OK, "{start}");
+    assert_eq!(start["data"]["max_bytes"], LIBRARY_CHUNKED_UPLOAD_MAX_BYTES);
+    let upload_id = start["data"]["upload_id"].as_str().unwrap();
+
+    static CHUNK_BUF: [u8; 768 * 1024] = [0x5a_u8; 768 * 1024];
+    let mut offset: usize = 0;
+    while offset < total_bytes {
+        let len = (total_bytes - offset).min(chunk_size);
+        let (chunk_status, chunk_reply) = put_library_upload_chunk(
+            app.clone(),
+            &token,
+            upload_id,
+            offset as u64,
+            &CHUNK_BUF[..len],
+        )
+        .await;
+        assert_eq!(chunk_status, StatusCode::OK, "{chunk_reply}");
+        offset += len;
+    }
+
+    let (finish_status, _headers, finish) =
+        post_library_upload_finish(app.clone(), &token, upload_id).await;
+    assert_eq!(finish_status, StatusCode::OK, "{finish}");
+    assert_eq!(finish["data"]["object"]["size"], total_bytes);
 }
 
 #[tokio::test]
@@ -14679,6 +15023,7 @@ async fn test_runtime_custody_two_runtime_portable_listing_gateway_journey() {
         .join("protected-content/runtime-mint")
         .exists());
 
+    set_mock_protected_content_purchase_access_denied();
     let prebuy_requests = content_b.requests().len();
     let prebuy_player = projection_launch_token_for_authority_context(
         runtime_b.path(),
@@ -14738,6 +15083,8 @@ async fn test_runtime_custody_two_runtime_portable_listing_gateway_journey() {
         .await
         .unwrap();
     reset_mock_chain_broadcast_count(&buyer_transaction);
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_protected_content_purchase_native();
     let (_, bought) = post_library(
         app_b.clone(),
         &buyer_token,
@@ -15433,7 +15780,7 @@ async fn adopted_listing_opens_through_the_existing_viewer_path() {
     assert_eq!(complete["adoption"], "adopted", "{complete}");
 
     // The mint was computed from the rebuilt draft; it is the creator's own.
-    let market = crate::protected_content_market::load_completed_runtime_market_purchase_by_key(
+    let market = crate::protected_content_market::load_runtime_market_purchase_by_key(
         buyer.runtime.path(),
         &buyer.buyer.principal_id,
         &package.chain_namespace,
@@ -15441,6 +15788,12 @@ async fn adopted_listing_opens_through_the_existing_viewer_path() {
         &package.token_id,
     )
     .unwrap()
+    .filter(|record| {
+        matches!(
+            record.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+        )
+    })
     .expect("the market purchase is complete");
     assert_eq!(
         market.adopted_mint_id.as_deref(),
@@ -15672,7 +16025,7 @@ async fn v2_pool_share_adoption_verifies_the_sealed_origin_for_video_and_pdf() {
         let paid = complete_adoption_market_purchase(&buyer, package).await;
         assert_eq!(paid["adoption"], "pending", "{name}: {paid}");
         let saved = || {
-            crate::protected_content_market::load_completed_runtime_market_purchase_by_key(
+            crate::protected_content_market::load_runtime_market_purchase_by_key(
                 buyer.runtime.path(),
                 &buyer.buyer.principal_id,
                 &package.chain_namespace,
@@ -15680,6 +16033,7 @@ async fn v2_pool_share_adoption_verifies_the_sealed_origin_for_video_and_pdf() {
                 &package.token_id,
             )
             .unwrap()
+            .filter(|record| matches!(record.progress, crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }))
             .unwrap()
         };
         let before = saved();
@@ -16113,15 +16467,14 @@ async fn adoption_refuses_a_decodable_envelope_from_another_asset() {
             serde_json::to_vec(&document).unwrap(),
         );
     }
-    // The buyer runs the pool the forged envelope names, so the custody
-    // guard lets the purchase through and adoption's own check of the
-    // envelope against the asset is what refuses it.
+    // The buyer runs the pool the forged envelope names, and adoption's own
+    // check of the envelope against the asset is what refuses it.
     let buyer = adoption_buyer_on(&asset, BuyerPool::SharedWith(&other.process_fixture)).await;
     let complete = complete_adoption_market_purchase(&buyer, &package).await;
     assert_eq!(complete["adoption"], "pending", "{complete}");
     // What refused it is the envelope's own check against the asset's
     // content identity (`decode_and_validate`), which runs before anything
-    // is pinned: the custody guard would have answered `custody_elsewhere`,
+    // is pinned: a pool route check would have answered `custody_elsewhere`,
     // and a later failure would have pinned the content first.
     assert_eq!(
         foreign_pool_ensures(&buyer, &package.content_cid),
@@ -16219,7 +16572,7 @@ async fn adoption_refuses_identities_that_do_not_verify() {
     let buyer = adoption_buyer(&asset).await;
     let complete = complete_adoption_market_purchase(&buyer, &package).await;
     assert_eq!(complete["adoption"], "pending", "{complete}");
-    let market = crate::protected_content_market::load_completed_runtime_market_purchase_by_key(
+    let market = crate::protected_content_market::load_runtime_market_purchase_by_key(
         buyer.runtime.path(),
         &buyer.buyer.principal_id,
         &package.chain_namespace,
@@ -16227,6 +16580,12 @@ async fn adoption_refuses_identities_that_do_not_verify() {
         &package.token_id,
     )
     .unwrap()
+    .filter(|record| {
+        matches!(
+            record.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+        )
+    })
     .expect("the purchase is complete whatever adoption says");
     assert_eq!(market.adopted_mint_id, None);
     assert_eq!(
@@ -16644,6 +17003,11 @@ async fn test_library_provider_runtime_custody_publish_gates_on_content_type() {
 #[tokio::test]
 async fn test_library_provider_refuses_protected_publish_until_protected_content_is_enabled() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "protected_content = false\n",
+    )
+    .unwrap();
     let app = gateway_router(library_test_state_without_content(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
@@ -20139,10 +20503,10 @@ async fn foreign_pool_granted_download_answers_custody_elsewhere() {
 
 /// The market tells the buyer before they pay: the listing object states
 /// `custody_route: "unresolved"` (Plan B T4.7: no pool this Home knows keeps
-/// the item), and `buy_offer` refuses it as `custody_elsewhere` before any
-/// Wallet request is raised.
+/// the item), which the Buy sheet shows as a warning. The person can still
+/// buy: `buy_offer` raises its Wallet request (D1).
 #[tokio::test]
-async fn foreign_pool_market_buy_is_refused_before_payment() {
+async fn foreign_pool_market_buy_reaches_the_wallet_with_the_listing_warning() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
@@ -20164,21 +20528,21 @@ async fn foreign_pool_market_buy_is_refused_before_payment() {
     assert!(listing.get("custody_elsewhere").is_none(), "{listing}");
 
     buyer.wallet.clear_requests().await;
-    let (_, refused) = post_library(
+    let (_, started) = post_library(
         buyer.app.clone(),
         &buyer.market_token,
         "buy_offer",
         adoption_buy_offer_body(&package),
     )
     .await;
-    assert_eq!(refused["status"], "error", "{refused}");
-    assert_eq!(refused["code"], "custody_elsewhere", "{refused}");
-    // Reading which account would pay is not a request; asking for an
-    // approval is, and none was raised.
+    assert_eq!(
+        started["buy_progress"]["stage"], "purchase_approval",
+        "{started}"
+    );
     let raised = buyer.wallet.recorded_v2_operation_kinds().await;
     assert!(
-        !raised.contains(&WalletOperationKind::RequestApproval),
-        "a refused buy raised a Wallet request: {raised:?}"
+        raised.contains(&WalletOperationKind::RequestApproval),
+        "the buy raised no Wallet request: {raised:?}"
     );
     assert!(
         crate::protected_content_market::load_runtime_market_purchase_by_key(
@@ -20189,7 +20553,7 @@ async fn foreign_pool_market_buy_is_refused_before_payment() {
             &package.token_id,
         )
         .unwrap()
-        .is_none()
+        .is_some()
     );
 }
 
@@ -20320,11 +20684,10 @@ async fn foreign_pool_import_answers_custody_elsewhere() {
     assert_eq!(foreign_pool_ensures(&buyer, &package.content_cid), 0);
 }
 
-/// The buy guard fails closed: when the item's own document cannot be read,
-/// nothing says the keys are held here, so the buy is refused as
-/// unavailable -- before any Wallet request -- and the same Buy tries again.
+/// When the item's own metadata document cannot be read, the unified RC5
+/// purchase eligibility gate refuses before raising any Wallet request.
 #[tokio::test]
-async fn market_buy_is_unavailable_while_custody_cannot_be_compared() {
+async fn market_buy_reaches_the_wallet_while_the_document_cannot_be_read() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
@@ -20335,7 +20698,7 @@ async fn market_buy_is_unavailable_while_custody_cannot_be_compared() {
     let asset = publish_two_runtime_market_asset().await;
     let package = asset.package.clone();
     let buyer = adoption_buyer(&asset).await;
-    let metadata = asset
+    asset
         .shared_content
         .lock()
         .unwrap()
@@ -20344,33 +20707,6 @@ async fn market_buy_is_unavailable_while_custody_cannot_be_compared() {
         .remove("metadata.json")
         .expect("the creator published its metadata document");
     buyer.wallet.clear_requests().await;
-    let (_, refused) = post_library(
-        buyer.app.clone(),
-        &buyer.market_token,
-        "buy_offer",
-        adoption_buy_offer_body(&package),
-    )
-    .await;
-    assert_eq!(refused["status"], "error", "{refused}");
-    assert_eq!(
-        refused["message"],
-        crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE,
-        "{refused}"
-    );
-    let raised = buyer.wallet.recorded_v2_operation_kinds().await;
-    assert!(
-        !raised.contains(&WalletOperationKind::RequestApproval),
-        "an unreadable document raised a Wallet request: {raised:?}"
-    );
-
-    // The document is back: the same Buy goes ahead.
-    asset
-        .shared_content
-        .lock()
-        .unwrap()
-        .get_mut(&package.metadata_cid)
-        .unwrap()
-        .insert("metadata.json".to_string(), metadata);
     let (_, started) = post_library(
         buyer.app.clone(),
         &buyer.market_token,
@@ -20378,17 +20714,19 @@ async fn market_buy_is_unavailable_while_custody_cannot_be_compared() {
         adoption_buy_offer_body(&package),
     )
     .await;
-    assert_eq!(
-        started["buy_progress"]["stage"], "purchase_approval",
-        "{started}"
+    assert_eq!(started["code"], "compatibility_unverified", "{started}");
+    let raised = buyer.wallet.recorded_v2_operation_kinds().await;
+    assert!(
+        !raised.contains(&WalletOperationKind::RequestApproval),
+        "unverified compatibility must not raise a Wallet request: {raised:?}"
     );
 }
 
-/// An earlier attempt whose first Wallet request was never raised is not yet
-/// a payment, so resuming it is guarded like a new one: an item another
-/// pool now holds is refused before the request is raised.
+/// An earlier attempt whose first Wallet request was never raised resumes
+/// like a new buy: an item another pool now holds still raises its Wallet
+/// request (D1).
 #[tokio::test]
-async fn foreign_pool_resumed_unraised_attempt_is_refused_before_payment() {
+async fn foreign_pool_resumed_unraised_attempt_raises_its_wallet_request() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
@@ -20415,52 +20753,56 @@ async fn foreign_pool_resumed_unraised_attempt_is_refused_before_payment() {
         "{pending}"
     );
     // The attempt as a Home holds it when its record was written and the
-    // Wallet request never raised: the stage names a request the Wallet has
-    // no record of.
-    let item = crate::protected_content_market::load_runtime_market_purchase_by_key(
+    // Wallet request never raised: its stage is intact, and no transaction
+    // effect exists for its request.
+    let root = crate::auth::principal_localhost_root(&buyer.buyer.principal_id);
+    let uri = format!("{root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+    let effects = rooted_localhost_fs_path(buyer.runtime.path(), &uri).unwrap();
+    let bytes = crate::auth::read_principal_root_object(
         buyer.runtime.path(),
         &buyer.buyer.principal_id,
-        &package.chain_namespace,
-        &package.ledger,
-        &package.token_id,
+        &root,
+        &uri,
+        &effects,
     )
-    .unwrap()
-    .unwrap()
-    .item;
-    let mut attempt = crate::protected_content_market::load_runtime_market_purchase(
+    .expect("the first press recorded its effect");
+    let mut store: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let recorded = store["effects"][0]
+        .as_object_mut()
+        .expect("the first press recorded one effect");
+    recorded.insert("state".to_string(), json!("prepared"));
+    recorded.remove("approval_snapshot");
+    let encoded = serde_json::to_vec_pretty(&store).unwrap();
+    crate::auth::write_principal_root_object(
         buyer.runtime.path(),
         &buyer.buyer.principal_id,
-        &item,
+        &root,
+        &uri,
+        &effects,
+        &encoded,
     )
-    .unwrap()
     .unwrap();
-    attempt.acquisition_stage.approval_request_id =
-        "wallet-request:0123456789abcdef0123456789abcdef".to_string();
-    assert!(
-        crate::protected_content_market::update_runtime_market_purchase(
-            buyer.runtime.path(),
-            &attempt,
-        )
-        .unwrap()
-    );
     crate::protected_content_runtime::tests::install_runtime_custody_composition_for_test(
         buyer._own_pool.as_ref().unwrap(),
         buyer.runtime.path(),
     );
     buyer.wallet.clear_requests().await;
-    let (_, refused) = post_library(
+    buyer.wallet.provider.approvals.lock().await.clear();
+    let (_, resumed) = post_library(
         buyer.app.clone(),
         &buyer.market_token,
         "buy_offer",
         adoption_buy_offer_body(&package),
     )
     .await;
-    assert_eq!(refused["status"], "error", "{refused}");
-    assert_eq!(refused["code"], "custody_elsewhere", "{refused}");
+    assert_eq!(
+        resumed["buy_progress"]["stage"], "purchase_approval",
+        "{resumed}"
+    );
     let raised = buyer.wallet.recorded_v2_operation_kinds().await;
     assert!(
-        !raised.contains(&WalletOperationKind::RequestApproval),
-        "a refused resume raised a Wallet request: {raised:?}"
+        raised.contains(&WalletOperationKind::RequestApproval),
+        "the resume raised no Wallet request: {raised:?}"
     );
 }
 

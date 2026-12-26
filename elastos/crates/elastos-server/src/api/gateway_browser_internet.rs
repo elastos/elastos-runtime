@@ -403,6 +403,7 @@ pub(super) fn notification(
                 }),
                 passkey_approval: false,
                 step_up_request: None,
+                ..Default::default()
             });
         }
         Consent::Granted { at, token_id, .. } => (
@@ -447,6 +448,7 @@ pub(super) fn notification(
         }),
         passkey_approval: false,
         step_up_request: None,
+        ..Default::default()
     })
 }
 

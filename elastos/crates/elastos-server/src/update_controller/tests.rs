@@ -1248,7 +1248,10 @@ fn home_browser_no_open_launch_plan_is_explicit_and_legacy_compatible() {
             PathBuf::from("/Home fixture"),
             no_open,
         );
-        assert!(launch.environment.is_empty());
+        assert_eq!(
+            launch.environment,
+            vec![(BASE64.encode(b"ELASTOS_SERVICE"), BASE64.encode(b"1"))]
+        );
         let bytes = serde_json::to_vec(&launch).unwrap();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         let mut expected = vec![BASE64.encode(b"home"), BASE64.encode(b"--browser")];
@@ -5010,6 +5013,9 @@ struct StagingRestartOwner {
 }
 
 impl crate::update::RestartOwner for StagingRestartOwner {
+    fn check_ready_to_stop(&self) -> Result<()> {
+        crate::update::RestartOwner::check_ready_to_stop(&self.controller)
+    }
     fn download_plan(&self, completed: u64, total: Option<u64>) -> Result<()> {
         crate::update::RestartOwner::download_plan(&self.controller, completed, total)
     }
@@ -7552,4 +7558,607 @@ async fn download_progress_startup_removes_only_stale_private_temp_files_under_l
         );
     }
     assert_eq!(fs::read(target).unwrap(), b"keep target");
+}
+
+#[tokio::test]
+async fn pre_stop_reconciliation_aborts_before_stopping_home_when_other_generation_is_live() {
+    let fixture = PrivateFixture::new();
+    let components = serde_json::to_vec(&json!({
+        "schema": "elastos.components/v1",
+        "profiles": {},
+        "capsules": {},
+        "external": {}
+    }))
+    .unwrap();
+    fixture.publish_installed_release_with_components(&components);
+    publish_retained_receipt(&fixture);
+    let binary = b"#!/bin/sh\nprintf 'elastos 0.7.1\\n'\n".as_slice();
+    let descriptor =
+        |bytes: &[u8]| json!({"cid": raw_cid(bytes), "sha256": digest(bytes), "size": bytes.len()});
+    let release = signed(
+        json!({
+            "schema": "elastos.release/v1",
+            "version": "0.7.1",
+            "channel": "stable",
+            "platforms": {
+                (crate::update::detect_release_platform()): {
+                    "binary": descriptor(binary),
+                    "components": descriptor(&components)
+                }
+            }
+        }),
+        "elastos.release.v1",
+    );
+    let head = signed(
+        json!({
+            "schema": "elastos.release.head/v1",
+            "version": "0.7.1",
+            "channel": "stable",
+            "latest_release_cid": raw_cid(&release),
+            "release_sha256": digest(&release)
+        }),
+        "elastos.release.head.v1",
+    );
+    let (_, mut request, _) = choice_fixture();
+    request.head_cid = raw_cid(&head);
+    request.release_cid = raw_cid(&release);
+
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", "exec sleep 60"]);
+    let child = child::OwnedChild::spawn(&mut command).unwrap();
+    let pid = child.pid();
+    let update_generation = "a".repeat(32);
+    write_private(
+        &fixture.data.join("gateway-runtime-coords.json"),
+        &crate::runtime_control::RuntimeCoords {
+            api_url: "http://127.0.0.1:1".into(),
+            attach_secret: "test".into(),
+            pid,
+            runtime_kind: crate::runtime_control::RUNTIME_KIND_GATEWAY.into(),
+            binary_sha256: String::new(),
+            policy_sha256: String::new(),
+            dependency_sha256: String::new(),
+            generation: update_generation.clone(),
+            home_url: String::new(),
+        },
+    )
+    .unwrap();
+    let current_owner = crate::runtime_control::gateway_children::Owner::read(&fixture.data)
+        .expect("gateway owner coords readable");
+    let (current_child, _helper_pid) = crate::runtime_control::gateway_children::test_child(
+        &current_owner,
+        &fixture.data.join("current-child-coords.json"),
+    )
+    .await;
+
+    // Seed one stale dead generation (should be cleaned up) and one live
+    // other-generation child (must block pre-stop check BEFORE stopping Home).
+    let gw_root = fixture.data.join("gateway-owned-runtimes");
+    let stale_dir = gw_root.join("stale-other-gen");
+    let other_live_dir = gw_root.join("live-other-gen");
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::create_dir_all(&other_live_dir).unwrap();
+    fs::set_permissions(&stale_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&other_live_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut dead_cmd = tokio::process::Command::new("/bin/sleep");
+    dead_cmd.arg("60");
+    let mut dead = child::OwnedChild::spawn(&mut dead_cmd).unwrap();
+    let dead_pid = dead.pid();
+    let dead_birth = process_start(dead_pid).unwrap();
+    dead.stop().await.unwrap();
+    let stale_record = stale_dir.join(format!("{dead_pid}.json"));
+    write_private(
+        &stale_record,
+        &json!({
+            "pid": dead_pid,
+            "process_start": dead_birth,
+            "coords_path": fixture.data.join("dead-child-coords.json"),
+        }),
+    )
+    .unwrap();
+
+    let mut other_cmd = tokio::process::Command::new("/bin/sleep");
+    other_cmd.arg("60");
+    let mut other_live = child::OwnedChild::spawn(&mut other_cmd).unwrap();
+    let other_pid = other_live.pid();
+    let other_birth = process_start(other_pid).unwrap();
+    let other_record = other_live_dir.join(format!("{other_pid}.json"));
+    write_private(
+        &other_record,
+        &json!({
+            "pid": other_pid,
+            "process_start": other_birth,
+            "coords_path": fixture.data.join("other-live-coords.json"),
+        }),
+    )
+    .unwrap();
+
+    let mut owner = StagingRestartOwner {
+        controller: Controller {
+            receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+            directory: fixture.directory.clone(),
+            child: Some(child),
+            request: Some(request.clone()),
+            previous_binary_sha256: digest(b"signed fixture Runtime"),
+            previous_version: "0.7.0".into(),
+            generation: update_generation,
+            host_ready: true,
+            carrier: None,
+            carrier_close: None,
+            download_meter: Default::default(),
+            test_readiness: None,
+        },
+        host: Some(
+            crate::host_lock::acquire_host_process_lock(&fixture.data, "home", "fixture").unwrap(),
+        ),
+        stops: 0,
+        starts: 0,
+        fail_candidate: false,
+        candidate_support: PathBuf::from("bin/fixture-provider"),
+    };
+    let items = std::collections::BTreeMap::from([
+        (request.head_cid.clone(), head),
+        (request.release_cid.clone(), release),
+        (raw_cid(binary), binary.to_vec()),
+        (raw_cid(&components), components),
+    ]);
+    let fetch: crate::update::FetchFn = Box::new(move |cid| {
+        let bytes = items.get(&cid).unwrap().clone();
+        Box::pin(async move { Ok(bytes) })
+    });
+
+    let err =
+        crate::update::run_restarting_update(&fixture.data, &fetch, request.head_cid, &mut owner)
+            .await
+            .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("still need reconciliation"),
+        "expected reconciliation refusal, got: {err:#}"
+    );
+    assert_eq!(
+        owner.stops, 0,
+        "Home must not be stopped before reconciliation"
+    );
+    assert_eq!(owner.starts, 0);
+    assert!(
+        !InstallTransaction::has_pending_recovery(&fixture.binary),
+        "pre-activation restart must be aborted cleanly"
+    );
+    assert!(
+        !stale_record.exists(),
+        "stale other-generation record should be retired"
+    );
+    assert!(
+        !stale_dir.exists(),
+        "stale empty generation dir should be removed"
+    );
+    assert!(
+        other_record.exists(),
+        "live other-generation record stays protected"
+    );
+
+    drop(current_child);
+    other_live.stop().await.unwrap();
+    owner.host.take();
+    if let Some(mut c) = owner.controller.child.take() {
+        c.stop().await.unwrap();
+    }
+}
+
+fn legacy_upgrade_fixture() -> (PrivateFixture, PathBuf, PathBuf, [PathBuf; 4]) {
+    let fixture = PrivateFixture::new();
+    let legacy = fixture.binary.clone();
+    publish_retained_receipt(&fixture);
+    let mut old_sources = source_config(&legacy);
+    old_sources.sources[0].installed_version = "0.7.0".into();
+    let old_bin_hash = digest(&fs::read(&legacy).unwrap());
+    let old_release = signed_release(&old_bin_hash);
+    let old_release_cid = raw_cid(&old_release);
+    let old_head = signed(
+        json!({
+            "schema": "elastos.release.head/v1", "version": "0.7.0", "channel": "stable",
+            "latest_release_cid": old_release_cid,
+            "release_sha256": digest(&old_release),
+        }),
+        "elastos.release.head.v1",
+    );
+    crate::sources::save_trusted_sources(&fixture.data, &old_sources).unwrap();
+    let head_path = elastos_common::localhost::installation_release_head_path(&fixture.data);
+    fs::create_dir_all(head_path.parent().unwrap()).unwrap();
+    fs::set_permissions(
+        head_path.parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::write(&head_path, &old_head).unwrap();
+    fs::set_permissions(&head_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let manifest_path =
+        elastos_common::localhost::installation_release_manifest_path(&fixture.data);
+    fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+    fs::set_permissions(
+        manifest_path.parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::write(&manifest_path, &old_release).unwrap();
+    fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let new_binary = fixture.data.join("bin/elastos");
+    fs::create_dir_all(new_binary.parent().unwrap()).unwrap();
+    let stage = fixture._root.path().join("candidate");
+    fs::create_dir_all(&stage).unwrap();
+    let cand_bin = stage.join("elastos");
+    let cand_bytes = b"upgraded runtime binary bytes";
+    fs::write(&cand_bin, cand_bytes).unwrap();
+    let cand_hash = digest(cand_bytes);
+    let mut payload = json!({
+        "schema": "elastos.release/v1", "version": "0.7.1", "channel": "stable", "platforms": {}
+    });
+    payload["platforms"][crate::update::detect_release_platform()] = json!({
+        "binary": {
+            "cid": raw_cid(cand_bytes),
+            "sha256": cand_hash,
+            "size": cand_bytes.len() as u64,
+        }
+    });
+    let cand_release = signed(payload, "elastos.release.v1");
+    let cand_release_cid = raw_cid(&cand_release);
+    let cand_head = signed(
+        json!({
+            "schema": "elastos.release.head/v1", "version": "0.7.1", "channel": "stable",
+            "latest_release_cid": cand_release_cid,
+            "release_sha256": digest(&cand_release),
+        }),
+        "elastos.release.head.v1",
+    );
+    let mut new_sources = source_config(&new_binary);
+    new_sources.sources[0].installed_version = "0.7.1".into();
+    let cand_sources = stage.join("sources.json");
+    fs::write(&cand_sources, serde_json::to_vec(&new_sources).unwrap()).unwrap();
+    let cand_head_path = stage.join("release-head.json");
+    fs::write(&cand_head_path, &cand_head).unwrap();
+    let cand_release_path = stage.join("release.json");
+    fs::write(&cand_release_path, &cand_release).unwrap();
+    (
+        fixture,
+        legacy,
+        new_binary,
+        [cand_bin, cand_sources, cand_head_path, cand_release_path],
+    )
+}
+
+#[test]
+fn installer_migrates_verified_legacy_controller_receipt_and_keeps_checks_strict() {
+    let (fixture, legacy, new_binary, cand) = legacy_upgrade_fixture();
+    let paths = cand.each_ref().map(PathBuf::as_path);
+    let original_receipt = fs::read(fixture.directory.join(RECEIPT)).unwrap();
+
+    // --check verifies the receipt without modifying it or installing yet.
+    crate::update::install_release_at(&fixture.data, &new_binary, Some(&legacy), paths, true)
+        .unwrap();
+    assert_eq!(
+        fs::read(fixture.directory.join(RECEIPT)).unwrap(),
+        original_receipt
+    );
+    assert!(!new_binary.exists());
+
+    // Real upgrade migrates receipt atomically to the new canonical binary.
+    crate::update::install_release_at(&fixture.data, &new_binary, Some(&legacy), paths, false)
+        .unwrap();
+    // Simulate install.sh replacing ~/.local/bin/elastos with a symlink to <data_dir>/bin/elastos.
+    fs::remove_file(&legacy).unwrap();
+    std::os::unix::fs::symlink(&new_binary, &legacy).unwrap();
+
+    let canonical_new = fs::canonicalize(&new_binary).unwrap();
+    assert_eq!(
+        installed_host_binary(&fixture.data).unwrap(),
+        Some(canonical_new.clone())
+    );
+    assert_eq!(
+        installed_writer_binary(&fixture.data).unwrap(),
+        Some(canonical_new.clone())
+    );
+    let migrated: Receipt = read_private_json(&fixture.directory.join(RECEIPT)).unwrap();
+    assert_eq!(migrated.binary, canonical_new);
+    assert_eq!(
+        PathBuf::from(&migrated.trusted_source.install_path),
+        canonical_new
+    );
+    validate_retained_receipt(&migrated).unwrap();
+}
+
+#[test]
+fn installer_refuses_tampered_or_foreign_legacy_controller_receipt() {
+    for mode in ["wrong_sha", "foreign_binary"] {
+        let (fixture, legacy, new_binary, cand) = legacy_upgrade_fixture();
+        let receipt_path = fixture.directory.join(RECEIPT);
+        let mut receipt: Receipt = read_private_json(&receipt_path).unwrap();
+        if mode == "wrong_sha" {
+            receipt.controller_sha256 = "0".repeat(64);
+        } else {
+            let other = fixture._root.path().join("other/elastos");
+            fs::create_dir_all(other.parent().unwrap()).unwrap();
+            fs::write(&other, b"other").unwrap();
+            receipt.binary = fs::canonicalize(&other).unwrap();
+            receipt.trusted_source.install_path = receipt.binary.to_string_lossy().into_owned();
+        }
+        write_private(&receipt_path, &receipt).unwrap();
+        let before_receipt = fs::read(&receipt_path).unwrap();
+        let before_sources = fs::read(fixture.data.join("sources.json")).unwrap();
+        let paths = cand.each_ref().map(PathBuf::as_path);
+        for check in [true, false] {
+            let err = crate::update::install_release_at(
+                &fixture.data,
+                &new_binary,
+                Some(&legacy),
+                paths,
+                check,
+            )
+            .unwrap_err();
+            assert!(!err.to_string().is_empty(), "{mode} check={check}");
+            assert_eq!(fs::read(&receipt_path).unwrap(), before_receipt, "{mode}");
+            assert_eq!(
+                fs::read(fixture.data.join("sources.json")).unwrap(),
+                before_sources,
+                "{mode}"
+            );
+            assert!(!new_binary.exists(), "{mode}");
+        }
+    }
+}
+
+#[test]
+fn interrupted_controller_receipt_migration_rolls_back_and_retries_cleanly() {
+    use crate::install_transaction::ReleaseFile;
+
+    let (fixture, legacy, new_binary, cand) = legacy_upgrade_fixture();
+    let receipt_path = fixture.directory.join(RECEIPT);
+    let original_receipt = fs::read(&receipt_path).unwrap();
+    let original_sources = fs::read(fixture.data.join("sources.json")).unwrap();
+    let migration = prepare_legacy_receipt_migration(&fixture.data, &legacy, &new_binary)
+        .unwrap()
+        .unwrap();
+    let tx = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    tx.prepare_with_controller_receipt(
+        &[
+            (ReleaseFile::RuntimeBinary, &fs::read(&cand[0]).unwrap()),
+            (ReleaseFile::Sources, &fs::read(&cand[1]).unwrap()),
+            (ReleaseFile::ReleaseHead, &fs::read(&cand[2]).unwrap()),
+            (ReleaseFile::ReleaseManifest, &fs::read(&cand[3]).unwrap()),
+        ],
+        Some(&migration),
+    )
+    .unwrap();
+    // Simulate a crash after staging receipt + release files before commit finishes.
+    drop(tx);
+    let recovered = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    recovered.recover().unwrap();
+    drop(recovered);
+    assert_eq!(fs::read(&receipt_path).unwrap(), original_receipt);
+    assert_eq!(
+        fs::read(fixture.data.join("sources.json")).unwrap(),
+        original_sources
+    );
+    assert!(!new_binary.exists());
+    assert!(!InstallTransaction::has_pending_recovery(&new_binary));
+
+    // Retrying install_release_at now completes cleanly.
+    let paths = cand.each_ref().map(PathBuf::as_path);
+    crate::update::install_release_at(&fixture.data, &new_binary, Some(&legacy), paths, false)
+        .unwrap();
+    assert_eq!(
+        installed_host_binary(&fixture.data).unwrap(),
+        Some(fs::canonicalize(&new_binary).unwrap())
+    );
+}
+
+#[test]
+fn controller_receipt_migration_rolls_back_byte_for_byte_after_commit_swap_failure() {
+    use crate::install_transaction::ReleaseFile;
+
+    let (fixture, legacy, new_binary, cand) = legacy_upgrade_fixture();
+    let receipt_path = fixture.directory.join(RECEIPT);
+    let original_receipt = fs::read(&receipt_path).unwrap();
+    let original_sources = fs::read(fixture.data.join("sources.json")).unwrap();
+    let migration = prepare_legacy_receipt_migration(&fixture.data, &legacy, &new_binary)
+        .unwrap()
+        .unwrap();
+    let tx = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    tx.prepare_with_controller_receipt(
+        &[
+            (ReleaseFile::RuntimeBinary, &fs::read(&cand[0]).unwrap()),
+            (ReleaseFile::Sources, &fs::read(&cand[1]).unwrap()),
+            (ReleaseFile::ReleaseHead, &fs::read(&cand[2]).unwrap()),
+            (ReleaseFile::ReleaseManifest, &fs::read(&cand[3]).unwrap()),
+        ],
+        Some(&migration),
+    )
+    .unwrap();
+    // Simulate a failure AFTER receipt.json was renamed into place during commit.
+    let err = tx
+        .commit_checked(|| {
+            assert_eq!(fs::read(&receipt_path).unwrap(), migration.migrated_bytes);
+            anyhow::bail!("simulated post-swap failure")
+        })
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("simulated post-swap failure"));
+    assert_eq!(fs::read(&receipt_path).unwrap(), original_receipt);
+    assert_eq!(
+        fs::read(fixture.data.join("sources.json")).unwrap(),
+        original_sources
+    );
+    assert!(!new_binary.exists());
+    assert!(!InstallTransaction::has_pending_recovery(&new_binary));
+}
+
+#[test]
+fn versioned_v5_journal_strict_validation_interruption_and_post_migration_undo() {
+    use crate::install_transaction::{
+        pending_restart_recovery, refuse_pending_home_start, ReleaseFile, RestartPlan,
+    };
+
+    let (fixture, legacy, new_binary, cand) = legacy_upgrade_fixture();
+    let receipt_path = fixture.directory.join(RECEIPT);
+    let original_receipt = fs::read(&receipt_path).unwrap();
+    let original_sources = fs::read(fixture.data.join("sources.json")).unwrap();
+    let journal_path = new_binary
+        .parent()
+        .unwrap()
+        .join(".elastos.update-journal.json");
+    let migration = prepare_legacy_receipt_migration(&fixture.data, &legacy, &new_binary)
+        .unwrap()
+        .unwrap();
+    let release_files = [
+        (ReleaseFile::RuntimeBinary, fs::read(&cand[0]).unwrap()),
+        (ReleaseFile::Sources, fs::read(&cand[1]).unwrap()),
+        (ReleaseFile::ReleaseHead, fs::read(&cand[2]).unwrap()),
+        (ReleaseFile::ReleaseManifest, fs::read(&cand[3]).unwrap()),
+    ];
+    let refs: Vec<(ReleaseFile, &[u8])> = release_files
+        .iter()
+        .map(|(id, bytes)| (*id, bytes.as_slice()))
+        .collect();
+
+    // 1. Interruption on v5 journal refuses Home startup and recovers byte-for-byte.
+    let tx = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    tx.prepare_with_controller_receipt(&refs, Some(&migration))
+        .unwrap();
+    let v5_bytes = fs::read(&journal_path).unwrap();
+    let v5_json: serde_json::Value = serde_json::from_slice(&v5_bytes).unwrap();
+    assert_eq!(v5_json["schema"], "elastos.install-transaction/v5");
+    assert!(v5_json["controller_receipt"].is_object());
+    assert!(!pending_restart_recovery(&fixture.data, &new_binary).unwrap());
+    assert!(refuse_pending_home_start(&fixture.data, &new_binary).is_err());
+
+    // Strict schema checks reject mismatched/unknown fields across v3 and v5.
+    let bad_variants = [
+        // v3 must reject controller_receipt
+        {
+            let mut v = v5_json.clone();
+            v["schema"] = serde_json::json!("elastos.install-transaction/v3");
+            v
+        },
+        // v5 must require controller_receipt
+        {
+            let mut v = v5_json.clone();
+            v.as_object_mut().unwrap().remove("controller_receipt");
+            v
+        },
+        // v5 must reject unknown top-level fields
+        {
+            let mut v = v5_json.clone();
+            v["unexpected_top"] = serde_json::json!(true);
+            v
+        },
+        // v5 must reject unknown fields inside controller_receipt
+        {
+            let mut v = v5_json.clone();
+            v["controller_receipt"]["unexpected_rc"] = serde_json::json!(1);
+            v
+        },
+        // v5 must reject restart state
+        {
+            let mut v = v5_json.clone();
+            v["restart"] = serde_json::json!({
+                "plan": {
+                    "request_id": "req-1",
+                    "controller_sha256": "0".repeat(64),
+                    "launch_plan_sha256": "0".repeat(64),
+                    "support_sha256": "0".repeat(64),
+                    "previous_version": "2.0.2",
+                    "candidate_version": "2.1.0",
+                    "previous_binary_sha256": "0".repeat(64)
+                },
+                "phase": "candidate_pending",
+                "generation": "",
+                "pid": null,
+                "process_start": null
+            });
+            v
+        },
+    ];
+    for bad in bad_variants {
+        let bad_bytes = serde_json::to_vec(&bad).unwrap();
+        fs::write(&journal_path, &bad_bytes).unwrap();
+        let err = refuse_pending_home_start(&fixture.data, &new_binary).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown")
+                || err.to_string().contains("controller_receipt")
+                || err.to_string().contains("restart")
+                || err.to_string().contains("incompatible"),
+            "unexpected strict validation error for {bad}: {err}"
+        );
+    }
+
+    // Restore original v5 journal bytes, recover cleanly, then commit the retry.
+    fs::write(&journal_path, &v5_bytes).unwrap();
+    tx.recover().unwrap();
+    drop(tx);
+    assert_eq!(fs::read(&receipt_path).unwrap(), original_receipt);
+    assert_eq!(
+        fs::read(fixture.data.join("sources.json")).unwrap(),
+        original_sources
+    );
+    assert!(!journal_path.exists());
+
+    let retry = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    retry
+        .prepare_with_controller_receipt(&refs, Some(&migration))
+        .unwrap();
+    retry.commit_checked(|| Ok(())).unwrap();
+    drop(retry);
+    assert!(!journal_path.exists());
+    assert_eq!(fs::read(&receipt_path).unwrap(), migration.migrated_bytes);
+
+    // 2. Post-migration self-update uses RC4-compatible v3 -> v4 journals with NO controller_receipt and supports Undo.
+    let components_path = fixture.data.join("components.json");
+    if !components_path.exists() {
+        fs::write(&components_path, br#"{"schema":"elastos.components/v1"}"#).unwrap();
+    }
+    let prev_binary_bytes = fs::read(&new_binary).unwrap();
+    let prev_sha = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&prev_binary_bytes))
+    };
+    let next_refs = [
+        (ReleaseFile::RuntimeBinary, prev_binary_bytes.as_slice()),
+        (
+            ReleaseFile::Components,
+            b"{\"schema\":\"elastos.components/v1\"}" as &[u8],
+        ),
+        (ReleaseFile::Sources, release_files[1].1.as_slice()),
+        (ReleaseFile::ReleaseHead, release_files[2].1.as_slice()),
+        (ReleaseFile::ReleaseManifest, release_files[3].1.as_slice()),
+    ];
+    let undo_tx = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    undo_tx.prepare(&next_refs).unwrap();
+    let v3_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    assert_eq!(v3_json["schema"], "elastos.install-transaction/v3");
+    assert!(v3_json.get("controller_receipt").is_none());
+
+    undo_tx
+        .prepare_restart(RestartPlan {
+            request_id: "1".repeat(32),
+            controller_sha256: "a".repeat(64),
+            launch_plan_sha256: "b".repeat(64),
+            support_sha256: "c".repeat(64),
+            support_paths: std::collections::BTreeSet::new(),
+            previous_version: "2.1.0-rc.4".to_string(),
+            candidate_version: "2.1.0-rc.5".to_string(),
+            previous_binary_sha256: prev_sha,
+        })
+        .unwrap();
+    let v4_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    assert_eq!(v4_json["schema"], "elastos.install-transaction/v4");
+    assert!(v4_json.get("controller_receipt").is_none());
+    assert!(pending_restart_recovery(&fixture.data, &new_binary).unwrap());
+
+    undo_tx.abort_pre_activation_restart().unwrap();
+    drop(undo_tx);
+    assert!(!journal_path.exists());
+    assert_eq!(fs::read(&new_binary).unwrap(), prev_binary_bytes);
+    assert_eq!(fs::read(&receipt_path).unwrap(), migration.migrated_bytes);
 }

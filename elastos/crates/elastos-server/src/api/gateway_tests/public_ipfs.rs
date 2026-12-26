@@ -857,9 +857,33 @@ async fn public_no_offer_after_stop_when_not_offered() {
 }
 
 #[tokio::test]
+async fn buyer_home_without_creator_open_has_no_public_metadata_inbox_card() {
+    let fixture = public_ipfs_fixture();
+    // Before Creator is ever opened, a buyer Home's Inbox stays free of Creator
+    // metadata-sharing prompts.
+    assert!(card(&fixture).await.is_none());
+
+    // Opening Creator as the Home admin requests the offer card in Inbox.
+    let (status, read) = public_ipfs_call(&fixture.app, &fixture.token, "GET", READ, None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["gate_open"], true);
+    let entry = card(&fixture)
+        .await
+        .expect("Creator open should surface offer");
+    assert_eq!(entry["kind"], "public_metadata_consent");
+    assert_eq!(entry["body"], CONSENT_WORDING);
+    assert_eq!(entry["read"], true);
+    assert_eq!(entry["passkey_approval"], true);
+    assert_eq!(entry["step_up_request"], enable_step_up_request());
+}
+
+#[tokio::test]
 async fn public_offer_after_stop_when_offered() {
     let fixture = public_ipfs_fixture();
-    // No record yet: the quiet standing offer.
+    // Opening Creator records that this Home uses Creator before the standing
+    // offer appears in Inbox.
+    let (status, _) = public_ipfs_call(&fixture.app, &fixture.token, "GET", READ, None).await;
+    assert_eq!(status, StatusCode::OK);
     let entry = card(&fixture).await.unwrap();
     assert_eq!(entry["kind"], "public_metadata_consent");
     assert_eq!(entry["body"], CONSENT_WORDING);

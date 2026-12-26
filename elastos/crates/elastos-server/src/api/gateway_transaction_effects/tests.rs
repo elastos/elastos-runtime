@@ -21,7 +21,7 @@ mod exact_signed_transaction_tests {
     }
 
     fn address_for_key(key: &SigningKey) -> String {
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let digest = Keccak256::digest(&point.as_bytes()[1..]);
         format!("0x{}", hex::encode(&digest[12..]))
     }
@@ -47,7 +47,7 @@ mod exact_signed_transaction_tests {
             rlp_encode_bytes(&[]),
         ]);
         let signing_hash = Keccak256::digest(signing_payload);
-        let (signature, recovery_id) = key.sign_prehash_recoverable(&signing_hash).unwrap();
+        let (signature, recovery_id) = key.sign_prehash_recoverable(&signing_hash);
         let signature = signature.to_bytes();
         let v = chain_id * 2 + 35 + u64::from(recovery_id.to_byte());
         let v_bytes = v.to_be_bytes();
@@ -635,6 +635,8 @@ mod approved_request_resume_tests {
                 "transaction_hash": self.expected_hash,
                 "receipt": {
                     "transactionHash": self.expected_hash,
+                    "blockNumber": "0x2a",
+                    "status": "0x1",
                 }
             }))
         }
@@ -755,7 +757,7 @@ mod approved_request_resume_tests {
     }
 
     fn address_for_key(key: &SigningKey) -> String {
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let digest = Keccak256::digest(&point.as_bytes()[1..]);
         format!("0x{}", hex::encode(&digest[12..]))
     }
@@ -781,7 +783,7 @@ mod approved_request_resume_tests {
             rlp_encode_bytes(&[]),
         ]);
         let signing_hash = Keccak256::digest(signing_payload);
-        let (signature, recovery_id) = key.sign_prehash_recoverable(&signing_hash).unwrap();
+        let (signature, recovery_id) = key.sign_prehash_recoverable(&signing_hash);
         let signature = signature.to_bytes();
         let v = chain_id * 2 + 35 + u64::from(recovery_id.to_byte());
         let v_bytes = v.to_be_bytes();
@@ -3173,5 +3175,546 @@ mod approved_request_resume_tests {
         });
         let effect: RuntimeTransactionEffect = serde_json::from_value(effect_val).unwrap();
         effect.validate("principal:test").unwrap();
+    }
+
+    #[tokio::test]
+    async fn nested_receipt_revert_and_indeterminate_outcome_map_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(dir.path(), None);
+        let principal_id = "principal:test";
+        let now = now_ts();
+        let from_addr = "0x1111111111111111111111111111111111111111";
+        let to_addr = "0x2222222222222222222222222222222222222222";
+        let base_effect = |effect_id: String,
+                           approval_id: &str,
+                           state_wire: &str,
+                           tx_hash: String,
+                           receipt: Value|
+         -> RuntimeTransactionEffect {
+            serde_json::from_value(json!({
+                "schema": TRANSACTION_EFFECT_SCHEMA,
+                "effect_id": effect_id,
+                "source": NATIVE_TRANSACTION_SOURCE,
+                "authority": {
+                    "principal_id": principal_id,
+                    "session_id": "session:s1",
+                    "grant_id": "grant:g1",
+                    "actor": WALLET_CAPSULE_ID,
+                    "launch_id": "launch:l1",
+                },
+                "request_sha256": "b".repeat(64),
+                "request_binding": {
+                    "method": "eth_sendTransaction",
+                    "metadata": {}
+                },
+                "approval_request_id": approval_id,
+                "wallet_request_sha256": format!("request:sha256:{}", "c".repeat(64)),
+                "approval_expires_at": now.saturating_add(600),
+                "approval_reason": "Wallet send",
+                "account_id": format!("wallet:eip155:8453:{from_addr}"),
+                "address": from_addr,
+                "chain_namespace": "eip155:8453",
+                "network": "base-mainnet",
+                "intent": { "to": to_addr, "value": "0x1", "data": "0x" },
+                "state": state_wire,
+                "wallet_binding": {
+                    "kind": "managed_signed",
+                    "signed_transaction_sha256": format!("sha256:{}", "f".repeat(64)),
+                },
+                "receipt": receipt,
+                "wallet_transaction_hash": tx_hash,
+                "requested_audit_completed": true,
+                "projection_completed": true,
+                "completion_audit_completed": true,
+                "created_at": now,
+                "updated_at": now,
+            }))
+            .unwrap()
+        };
+        let tx_reverted = format!("0x{}", "d1".repeat(32));
+        let tx_unknown = format!("0x{}", "d2".repeat(32));
+        let tx_confirmed = format!("0x{}", "d3".repeat(32));
+        let tx_submitted = format!("0x{}", "d4".repeat(32));
+        let reverted_effect = base_effect(
+            format!("transaction-effect:sha256:{}", "a".repeat(64)),
+            "req:reverted",
+            "complete",
+            tx_reverted.clone(),
+            json!({
+                "network": "base-mainnet",
+                "transaction_hash": tx_reverted,
+                "receipt": { "status": "0x0", "blockNumber": "0x10" }
+            }),
+        );
+        let unknown_effect = base_effect(
+            format!("transaction-effect:sha256:{}", "e".repeat(64)),
+            "req:unknown",
+            "indeterminate",
+            tx_unknown,
+            Value::Null,
+        );
+        let confirmed_effect = base_effect(
+            format!("transaction-effect:sha256:{}", "1".repeat(64)),
+            "req:confirmed",
+            "complete",
+            tx_confirmed.clone(),
+            json!({
+                "network": "base-mainnet",
+                "transaction_hash": tx_confirmed,
+                "receipt": { "status": "0x1", "blockNumber": "0x11" }
+            }),
+        );
+        let submitted_effect = base_effect(
+            format!("transaction-effect:sha256:{}", "2".repeat(64)),
+            "req:submitted",
+            "broadcast_in_flight",
+            tx_submitted,
+            Value::Null,
+        );
+        let store = RuntimeTransactionEffectStore {
+            schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
+            principal_id: principal_id.to_string(),
+            effects: vec![
+                reverted_effect,
+                unknown_effect,
+                confirmed_effect,
+                submitted_effect,
+            ],
+        };
+        save_transaction_effect_store(&state, &store).unwrap();
+        let outcomes = approval_effect_outcomes(&state, principal_id);
+        assert_eq!(
+            outcomes.get("req:reverted"),
+            Some(&("failed", "Transaction reverted"))
+        );
+        assert_eq!(
+            outcomes.get("req:unknown"),
+            Some(&("unknown", "Outcome unknown — check network status"))
+        );
+        let wallet_outcomes = approval_wallet_activity_outcomes(&state, principal_id);
+        assert_eq!(wallet_outcomes.get("req:reverted"), Some(&"reverted"));
+        assert_eq!(wallet_outcomes.get("req:unknown"), Some(&"unknown"));
+        assert_eq!(wallet_outcomes.get("req:confirmed"), Some(&"confirmed"));
+        assert_eq!(wallet_outcomes.get("req:submitted"), Some(&"submitted"));
+        assert_eq!(
+            wallet_activity_outcome_for_effect(TransactionEffectState::Signed, false, false),
+            Some("approved")
+        );
+    }
+
+    #[tokio::test]
+    async fn native_send_intent_effect_id_survives_restart_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(dir.path(), None);
+        let principal_id = "principal:send-restart";
+        let intent_id = "intent-abcdef1234567890";
+        let effect_id_a = native_send_intent_effect_id(principal_id, intent_id).unwrap();
+        let effect_id_b = native_send_intent_effect_id(principal_id, intent_id).unwrap();
+        let effect_id_other = native_send_intent_effect_id("principal:other", intent_id).unwrap();
+        assert_eq!(effect_id_a, effect_id_b);
+        assert_ne!(effect_id_a, effect_id_other);
+
+        let from_addr = "0x1111111111111111111111111111111111111111";
+        let to_addr = "0x2222222222222222222222222222222222222222";
+        let account_id = format!("wallet:eip155:8453:{from_addr}");
+        let tx_hash = format!("0x{}", "aa".repeat(32));
+        let now = now_ts();
+        let effect: RuntimeTransactionEffect = serde_json::from_value(json!({
+            "schema": TRANSACTION_EFFECT_SCHEMA,
+            "effect_id": effect_id_a,
+            "source": NATIVE_TRANSACTION_SOURCE,
+            "authority": {
+                "principal_id": principal_id,
+                "session_id": "session:old",
+                "grant_id": "grant:old",
+                "actor": WALLET_CAPSULE_ID,
+                "launch_id": "launch:old",
+            },
+            "request_sha256": "b".repeat(64),
+            "request_binding": {
+                "method": "eth_sendTransaction",
+                "metadata": {}
+            },
+            "approval_request_id": "req:send-1",
+            "wallet_request_sha256": format!("request:sha256:{}", "c".repeat(64)),
+            "approval_expires_at": now.saturating_add(600),
+            "approval_reason": "Wallet send",
+            "account_id": account_id,
+            "address": from_addr,
+            "chain_namespace": "eip155:8453",
+            "network": "base-mainnet",
+            "intent": { "to": to_addr, "value": "0xde0b6b3a7640000", "data": "0x" },
+            "state": "complete",
+            "wallet_binding": {
+                "kind": "managed_signed",
+                "signed_transaction_sha256": format!("sha256:{}", "f".repeat(64)),
+            },
+            "approval_snapshot": { "request_id": "req:send-1", "status": "completed" },
+            "wallet_transaction_hash": tx_hash,
+            "receipt": {
+                "network": "base-mainnet",
+                "transaction_hash": tx_hash,
+                "receipt": { "status": "0x1", "blockNumber": "0x42" }
+            },
+            "requested_audit_completed": true,
+            "projection_completed": true,
+            "completion_audit_completed": true,
+            "created_at": now,
+            "updated_at": now,
+        }))
+        .unwrap();
+        save_transaction_effect_store(
+            &state,
+            &RuntimeTransactionEffectStore {
+                schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
+                principal_id: principal_id.to_string(),
+                effects: vec![effect],
+            },
+        )
+        .unwrap();
+
+        let found = find_matching_native_send_intent(
+            &state,
+            principal_id,
+            &effect_id_a,
+            &account_id,
+            "eip155:8453",
+            "base-mainnet",
+            to_addr,
+            "0xde0b6b3a7640000",
+        )
+        .unwrap();
+        assert_eq!(found.as_deref(), Some(effect_id_a.as_str()));
+
+        let err_to = find_matching_native_send_intent(
+            &state,
+            principal_id,
+            &effect_id_a,
+            &account_id,
+            "eip155:8453",
+            "base-mainnet",
+            "0x3333333333333333333333333333333333333333",
+            "0xde0b6b3a7640000",
+        )
+        .unwrap_err();
+        assert_eq!(err_to.0, StatusCode::CONFLICT);
+        let err_val = find_matching_native_send_intent(
+            &state,
+            principal_id,
+            &effect_id_a,
+            &account_id,
+            "eip155:8453",
+            "base-mainnet",
+            to_addr,
+            "0x1",
+        )
+        .unwrap_err();
+        assert_eq!(err_val.0, StatusCode::CONFLICT);
+
+        let restarted_authority =
+            test_authority(principal_id, "session:new", WALLET_CAPSULE_ID, "launch:new");
+        let completion = complete_runtime_transaction_effect(
+            &state,
+            &restarted_authority,
+            RuntimeTransactionLookup::NativeSendIntentEffectId(&effect_id_a),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(completion.transaction_hash, tx_hash);
+        assert!(completion.already_confirmed);
+        assert_eq!(
+            super::super::gateway_wallet_send::wallet_send_outcome(&completion),
+            "confirmed"
+        );
+
+        let wrong_actor = test_authority(
+            principal_id,
+            "session:new",
+            CREATOR_CAPSULE_ID,
+            "launch:new",
+        );
+        let err_actor = complete_runtime_transaction_effect(
+            &state,
+            &wrong_actor,
+            RuntimeTransactionLookup::NativeSendIntentEffectId(&effect_id_a),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_actor.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn native_send_intent_canonicalizes_decimal_amounts_and_rejects_changes() {
+        use super::super::gateway_wallet_send::native_amount_to_hex_quantity;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(dir.path(), None);
+        let principal_id = "person:local:amount-canon";
+        let from_addr = "0x1111111111111111111111111111111111111111";
+        let account_id = format!("wallet:eip155:8453:{from_addr}");
+        let to = "0x2222222222222222222222222222222222222222";
+        let value_1 = native_amount_to_hex_quantity("1", 18).unwrap();
+        let value_1_0 = native_amount_to_hex_quantity("1.0", 18).unwrap();
+        let value_01_00 = native_amount_to_hex_quantity("01.00", 18).unwrap();
+        assert_eq!(value_1, value_1_0);
+        assert_eq!(value_1, value_01_00);
+        let value_diff = native_amount_to_hex_quantity("1.01", 18).unwrap();
+
+        let effect_id = native_send_intent_effect_id(principal_id, "intent-canon-123456").unwrap();
+        let now = now_ts();
+        let effect: RuntimeTransactionEffect = serde_json::from_value(json!({
+            "schema": TRANSACTION_EFFECT_SCHEMA,
+            "effect_id": effect_id,
+            "source": NATIVE_TRANSACTION_SOURCE,
+            "authority": {
+                "principal_id": principal_id,
+                "session_id": "session:canon",
+                "grant_id": "grant:canon",
+                "actor": WALLET_CAPSULE_ID,
+                "launch_id": "launch:canon",
+            },
+            "request_sha256": "b".repeat(64),
+            "request_binding": {
+                "method": "eth_sendTransaction",
+                "metadata": {}
+            },
+            "approval_request_id": "req:send-canon-1",
+            "wallet_request_sha256": format!("request:sha256:{}", "c".repeat(64)),
+            "approval_expires_at": now.saturating_add(600),
+            "approval_reason": "Wallet send",
+            "account_id": account_id,
+            "address": from_addr,
+            "chain_namespace": "eip155:8453",
+            "network": "base-mainnet",
+            "intent": { "to": to, "value": value_1, "data": "0x" },
+            "state": "approval_pending",
+            "approval_snapshot": { "request_id": "req:send-canon-1", "status": "pending" },
+            "requested_audit_completed": true,
+            "projection_completed": false,
+            "completion_audit_completed": false,
+            "created_at": now,
+            "updated_at": now,
+        }))
+        .unwrap();
+        save_transaction_effect_store(
+            &state,
+            &RuntimeTransactionEffectStore {
+                schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
+                principal_id: principal_id.to_string(),
+                effects: vec![effect],
+            },
+        )
+        .unwrap();
+
+        for equivalent in [&value_1, &value_1_0, &value_01_00] {
+            let retry = find_matching_native_send_intent(
+                &state,
+                principal_id,
+                &effect_id,
+                &account_id,
+                "eip155:8453",
+                "base-mainnet",
+                to,
+                equivalent,
+            )
+            .unwrap();
+            assert_eq!(retry.as_deref(), Some(effect_id.as_str()));
+        }
+
+        let mismatch = find_matching_native_send_intent(
+            &state,
+            principal_id,
+            &effect_id,
+            &account_id,
+            "eip155:8453",
+            "base-mainnet",
+            to,
+            &value_diff,
+        )
+        .unwrap_err();
+        assert_eq!(mismatch.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn external_connector_native_tx_absent_on_chain_becomes_indeterminate_without_rebroadcast(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let principal = "principal:test";
+        let authority =
+            test_authority(principal, "session:test", CREATOR_CAPSULE_ID, "launch:test");
+        let (_, mut effect, _, hash) = exact_resume_fixture(&authority);
+        effect.source = NATIVE_TRANSACTION_SOURCE.to_string();
+        effect.state = TransactionEffectState::BroadcastInFlight;
+        effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ExternalConnector {
+            connector_id: "wallet-walletconnect".to_string(),
+            originating_address: effect.address.clone(),
+        });
+        effect.wallet_transaction_hash = Some(hash.clone());
+        effect.requested_audit_completed = true;
+
+        let chain = Arc::new(MockReconcileChainProvider {
+            expected_hash: hash,
+            broadcast_results: Mutex::new(vec![]),
+            receipt_answer: Mutex::new(Value::Null),
+            tx_answer: Mutex::new(Value::Null),
+            nonce_spent: Mutex::new(false),
+            broadcast_calls: AtomicUsize::new(0),
+        });
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider("chain", chain.clone())
+            .await
+            .unwrap();
+        let state = test_gateway_state(root.path(), Some(registry));
+        let mut store = RuntimeTransactionEffectStore::empty(principal);
+        store.effects.push(effect);
+        save_transaction_effect_store(&state, &store).unwrap();
+
+        let err = reconcile_transaction_effect(&state, &mut store, 0, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE, "{err:?}");
+        assert!(
+            err.1.contains("never rebroadcasts connector transactions"),
+            "{}",
+            err.1
+        );
+        assert_eq!(
+            store.effects[0].state,
+            TransactionEffectState::Indeterminate
+        );
+        assert_eq!(chain.broadcast_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn external_walletconnect_unmined_tx_stays_pending_until_mined_receipt() {
+        for (mined_status, expected_wallet, expected_inbox_status, expected_inbox_outcome) in [
+            ("0x1", "confirmed", "completed", "Transaction confirmed"),
+            ("0x0", "reverted", "failed", "Transaction reverted"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let principal = "principal:test-wc";
+            let authority =
+                test_authority(principal, "session:wc", CREATOR_CAPSULE_ID, "launch:wc");
+
+            let (_request, mut effect, mut approval, hash) = exact_resume_fixture(&authority);
+            effect.request_binding["metadata"]["product_operation"] =
+                json!("protected_content_creator_mint");
+            effect.state = TransactionEffectState::ApprovalPending;
+            effect.requested_audit_completed = true;
+            approval["capsule_id"] = json!(CREATOR_CAPSULE_ID);
+            approval["proof_type"] = json!("walletconnect");
+            approval["connector_id"] = json!("wallet-walletconnect");
+            approval["approved_at"] = json!(effect.created_at);
+            approval["completed_at"] = json!(effect.created_at);
+            let signed_result = approval["signed_result"].as_object_mut().unwrap();
+            signed_result.remove("signed_transaction");
+            signed_result.insert(
+                "schema".to_string(),
+                json!("elastos.wallet.external-transaction-result/v1"),
+            );
+            signed_result.insert("connector_id".to_string(), json!("wallet-walletconnect"));
+
+            let tx_answer = json!({
+                "hash": hash,
+                "from": effect.address,
+                "to": effect.intent["to"],
+                "value": effect.intent["value"],
+                "input": effect.intent["data"],
+                "nonce": effect.intent["nonce"],
+                "type": "0x2",
+                "chainId": "0x2105",
+                "v": "0x1",
+            });
+            let chain = Arc::new(MockReconcileChainProvider {
+                expected_hash: hash.clone(),
+                broadcast_results: Mutex::new(vec![]),
+                receipt_answer: Mutex::new(Value::Null),
+                tx_answer: Mutex::new(tx_answer),
+                nonce_spent: Mutex::new(false),
+                broadcast_calls: AtomicUsize::new(0),
+            });
+            let wallet = Arc::new(MockApprovedWalletProvider::new(vec![approval]));
+            let registry = Arc::new(ProviderRegistry::new());
+            registry
+                .register_sub_provider("chain", chain.clone())
+                .await
+                .unwrap();
+            registry
+                .register_sub_provider("wallet", wallet.clone())
+                .await
+                .unwrap();
+            let state = test_gateway_state(root.path(), Some(registry));
+
+            let approval_request_id = effect.approval_request_id.clone();
+            let effect_id = effect.effect_id.clone();
+            let mut store = RuntimeTransactionEffectStore::empty(principal);
+            store.effects.push(effect);
+            save_transaction_effect_store(&state, &store).unwrap();
+
+            // 1. Visible on chain (mempool) with no mined receipt yet.
+            complete_runtime_transaction_effect(
+                &state,
+                &authority,
+                RuntimeTransactionLookup::EffectId(&effect_id),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                chain.broadcast_calls.load(Ordering::SeqCst),
+                0,
+                "{mined_status}: external connector tx must never rebroadcast"
+            );
+            assert_eq!(
+                approval_wallet_activity_outcomes(&state, principal)
+                    .get(&approval_request_id)
+                    .copied(),
+                Some("submitted"),
+                "{mined_status}"
+            );
+            assert_eq!(
+                approval_effect_outcomes(&state, principal)
+                    .get(&approval_request_id)
+                    .copied(),
+                Some(("approved", "Approved — awaiting network confirmation")),
+                "{mined_status}"
+            );
+
+            // 2. Chain mines receipt (success "0x1" or revert "0x0").
+            *chain.receipt_answer.lock().await = json!({
+                "transactionHash": hash,
+                "blockNumber": "0x21",
+                "status": mined_status,
+            });
+            complete_runtime_transaction_effect(
+                &state,
+                &authority,
+                RuntimeTransactionLookup::EffectId(&effect_id),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(chain.broadcast_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                approval_wallet_activity_outcomes(&state, principal)
+                    .get(&approval_request_id)
+                    .copied(),
+                Some(expected_wallet),
+                "{mined_status}"
+            );
+            assert_eq!(
+                approval_effect_outcomes(&state, principal)
+                    .get(&approval_request_id)
+                    .copied(),
+                Some((expected_inbox_status, expected_inbox_outcome)),
+                "{mined_status}"
+            );
+        }
     }
 }

@@ -35,9 +35,9 @@ export async function signinFixture({port = 0, walletPreload = false} = {}) {
   const state={theme:'light',connected:[{account_id:'payment:one',connector_id:'wallet-metamask',address:evmAddress,chain_namespace:'eip155:20',proof_type:'siwe'}],wcConnected:true,methods:['metamask','unisat','walletconnect'].map(connector=>sampleMethod(connector,true)),calls:[],ceremonies:new Map(),scenario:'normal',signed:false,passkeyCount:1,serial:0,role:'admin',stepUps:new Map()};
   let origin;
   const server=http.createServer(async(req,res)=>{
-    res.setHeader('access-control-allow-origin','*');res.setHeader('access-control-expose-headers','etag');res.setHeader('access-control-allow-headers','content-type,x-elastos-home-token,x-elastos-step-up-token,x-elastos-wallet-attempt,x-elastos-wallet-instance,if-match');res.setHeader('access-control-allow-methods','GET,POST,DELETE,OPTIONS');
+    res.setHeader('access-control-allow-origin','*');res.setHeader('access-control-expose-headers','etag');res.setHeader('access-control-allow-headers','content-type,x-elastos-home-token,x-elastos-step-up-token,x-elastos-wallet-attempt,x-elastos-wallet-instance,if-match');res.setHeader('access-control-allow-methods','GET,POST,DELETE,OPTIONS');res.setHeader('access-control-max-age','600');res.setHeader('connection','close');
     const wire=body=>JSON.stringify(body,(key,value)=>key==='connector'&&['metamask','unisat','walletconnect'].includes(value)?`wallet-${value}`:key==='wallet_signin_connectors'?value.map(v=>`wallet-${v}`):value);
-    let call;const json=(body,status=200)=>{if(call)call.status=status;res.writeHead(status,{'content-type':'application/json'}).end(wire(body));};
+    let call;const json=(body,status=200)=>{if(call)call.status=status;const payload=wire(body);res.writeHead(status,{'content-type':'application/json','content-length':Buffer.byteLength(payload)}).end(payload);};
     if(req.method==='OPTIONS'){res.writeHead(204).end();return;}
     const url=new URL(req.url,origin),path=url.pathname;
     try {
@@ -182,6 +182,7 @@ export async function signinFixture({port = 0, walletPreload = false} = {}) {
           state.revokedAccounts=[...(state.revokedAccounts||[]),...state.connected.filter(a=>ids.includes(a.account_id))];state.connected=state.connected.filter(a=>!ids.includes(a.account_id));return json({});
         }
         if(path==='/api/provider/chain/balance')return json({status:'ok',data:{balance_hex:'0x'+BigInt(state.balanceValues?.[body.address]?.[body.network] || 0).toString(16)}});
+        if(path==='/api/apps/wallet/wallet/token-balance')return json({status:'ok',data:{balance_hex:'0x0'}});
         if(path==='/api/wallet/prices')return json({prices:{},stale:false});
         if(path==='/api/apps/wallet/wallet/inventory') {
           if(state.inventoryFailed)return json({},503);
@@ -296,6 +297,8 @@ export async function disconnectWalletConnectEvm(){}
     }catch(error){res.writeHead(500).end('Fixture failed: '+error.code);}
   });
   await new Promise(resolve=>server.listen(port,'127.0.0.1',resolve));origin=`http://127.0.0.1:${server.address().port}`;
+  server.keepAliveTimeout = 60_000;
+  server.headersTimeout = 65_000;
   return {origin,state,async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};
 }
 

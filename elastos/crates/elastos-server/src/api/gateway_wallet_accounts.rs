@@ -221,12 +221,19 @@ pub(in crate::api::gateway) async fn runtime_wallet_data(
         .provider_registry
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("wallet provider unavailable"))?;
+    let effectful = matches!(
+        operation.class(),
+        elastos_wallet_contract::WalletOperationClass::Effectful
+    );
     match RuntimeWalletAdapter::new(registry, authority)
         .invoke(operation)
         .await?
         .result
     {
         elastos_wallet_contract::WalletResultV2::Ok { data } => {
+            if effectful {
+                super::gateway_home_system::notify_home_events_changed();
+            }
             if cleanup_removed_walletconnect_account(&state.data_dir, &data).is_err() {
                 tracing::warn!(
                     "WalletConnect session cleanup requires operator retry after account removal"

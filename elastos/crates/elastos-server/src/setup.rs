@@ -26,6 +26,7 @@ pub(crate) use browser_vm_image::verified_seed_identity as verified_browser_vm_s
 #[cfg(unix)]
 pub(crate) mod local_model_engine_receipt;
 mod progress;
+pub mod release_dir;
 
 const DEFAULT_SETUP_PROFILE: &str = "home";
 const CACHED_CID_FILE: &str = ".elastos-cid";
@@ -792,67 +793,29 @@ async fn admit_installed_setup_metadata(
     let cid = descriptor["cid"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("signed components CID is missing"))?;
-    println!("Connecting to the release source...");
-    // The live source names only its newest release; a signed CID names this one.
-    let client = crate::carrier::CarrierClient::connect_trusted_source(source, 15).await?;
-    let result = async {
-        let components = client.fetch_content_bounded(cid, size as usize).await?;
-        // The release verifies, binds these components, and each capsule record
-        // verifies and matches its row before setup writes.
-        let (manifest, admission) = crate::capsule_record::admit_release(
-            &admitted.release,
-            &source.publisher_dids,
-            &components,
-            crate::update::detect_release_platform(),
-        )?;
-        let catalog = if let Some(trust) = &manifest.model_catalog {
-            let bytes = client
-                .fetch_content_bounded(&trust.head_cid, MAX_MODEL_CATALOG_BYTES)
-                .await?;
-            verify_pinned_model_catalog(trust, &bytes)?;
-            Some(bytes)
-        } else {
-            None
-        };
-        // The pinned CID names exact bytes; the release name could serve
-        // newer ones, so setup fetches by CID as update does.
-        let network = crate::collaboration_release_network::fetch_release_network(
+    let (manifest, components, catalog, admission, network) =
+        release_dir::fetch_signed_setup_parts(
             data_dir,
-            manifest.collaboration_network.as_ref(),
-            |pin| {
-                let cid = pin.head_cid.clone();
-                let client = &client;
-                async move {
-                    client
-                        .fetch_content_bounded(
-                            &cid,
-                            crate::collaboration_startup::MAX_STARTUP_CONFIG_BYTES,
-                        )
-                        .await
-                }
-            },
+            source,
+            &admitted.release,
+            cid,
+            size as usize,
+            MAX_MODEL_CATALOG_BYTES,
         )
         .await?;
-        Ok::<_, anyhow::Error>((
-            manifest,
-            SignedSetupMetadata {
-                components,
-                catalog,
-                admission,
-                network,
-            },
-        ))
-    }
-    .await;
-    client.close().await;
-    let metadata = result?;
+    let metadata = SignedSetupMetadata {
+        components,
+        catalog,
+        admission,
+        network,
+    };
     // The same private pair and writer still own the destination after transport.
     let current = crate::installed_release::read_for_setup(data_dir, &binary, source, guard)?;
     anyhow::ensure!(
         current.head == admitted.head && current.release == admitted.release,
         "installed release inputs changed during setup"
     );
-    Ok(Some(metadata))
+    Ok(Some((manifest, metadata)))
 }
 
 #[cfg(test)]
@@ -4493,6 +4456,15 @@ pub(crate) async fn fetch_first_party_component_via_carrier(
 ) -> anyhow::Result<Vec<u8>> {
     let (name, info) = (row.name(), row.info());
     let release_path = required_release_path(name, info)?;
+    if let Some(dir) = release_dir::selected() {
+        let cid = info
+            .cid
+            .as_deref()
+            .with_context(|| format!("{name} has no CID to find in the release folder"))?;
+        let bytes = release_dir::read(dir, cid, elastos_common::MAX_WHOLE_CONTENT_BYTES)?;
+        verify_release_bytes(name, &bytes, info)?;
+        return Ok(bytes);
+    }
     let source = crate::sources::load_trusted_sources(data_dir)?
         .default_source()
         .cloned()
@@ -4634,10 +4606,14 @@ async fn download_component(
         .unwrap_or_else(|| format!("elastos://artifact/{}", release_path));
     if !progress::reporting() {
         println!("  Resolving {} from {}...", name, elastos_url);
-        println!(
-            "  Trying {} via trusted source over Carrier...",
-            elastos_url
-        );
+        if release_dir::selected().is_some() {
+            println!("  Reading {} from the release folder...", elastos_url);
+        } else {
+            println!(
+                "  Trying {} via trusted source over Carrier...",
+                elastos_url
+            );
+        }
     }
     install_first_party_component_via_carrier(data_dir, row, dest, carrier_context)
         .await

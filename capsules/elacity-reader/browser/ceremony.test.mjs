@@ -16,6 +16,7 @@ import {
   OPEN_PROGRESS_SCHEMA,
   POOL_READ_UNAVAILABLE,
   POOL_SESSION_RENEWAL_REQUIRED,
+  buildInboxOpenMessage,
   buyerFacingReaderMessage,
   createReaderController,
   readOpenProgress,
@@ -57,6 +58,7 @@ test("the typed open state is read from the answer, never from its sentence", ()
     resumable: true,
     awaitsPerson: true,
     connectorId: "metamask",
+    approvalRequestId: "approval-7",
     expiresAt: 1_000_290,
     readyAt: 0,
   });
@@ -98,9 +100,13 @@ test("the waiting sentence names where to go, and is this reader's own wording",
   assert.doesNotMatch(waitingMessage(external), /Runtime|custody|release/i);
 
   const noConnector = readOpenProgress(progressPayload({ connector_id: null }));
-  assert.match(waitingMessage(noConnector), /your wallet/);
+  assert.match(waitingMessage(noConnector), /Inbox or Wallet/);
+  assert.equal(
+    waitingMessage(noConnector),
+    "Approve opening this file in Inbox or Wallet. It opens on its own once you do.",
+  );
 
-  // A managed account is waiting too, and asks the person for nothing.
+  // Backward compatibility when an older server explicitly sends awaits_person: false.
   const managed = readOpenProgress(progressPayload({ awaits_person: false, connector_id: null }));
   assert.doesNotMatch(waitingMessage(managed), /Approve/);
 });
@@ -1279,4 +1285,18 @@ test("a pool refusal after the approval shows Try again and opens nothing on its
     2,
   );
   assert.equal(world.controller.getState().failed, false);
+});
+
+test("readOpenProgress extracts approvalRequestId and builds request-specific Inbox target payload", () => {
+  const progress = readOpenProgress(progressPayload({ connector_id: "", approval_request_id: "approval-read-9" }));
+  assert.equal(progress.approvalRequestId, "approval-read-9");
+  assert.deepEqual(
+    buildInboxOpenMessage({ homeToken: TOKEN, approvalRequestId: progress.approvalRequestId }),
+    {
+      type: "home:open-target",
+      target: "inbox",
+      query: { notification_id: "wallet-approval-request:approval-read-9" },
+      homeToken: TOKEN,
+    },
+  );
 });

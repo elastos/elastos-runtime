@@ -1,3 +1,74 @@
+const KNOWN_SEND_OUTCOMES = new Set(["confirmed", "reverted", "submitted", "approved", "unknown"]);
+
+export function resolveSendOutcome(payload, hash = "") {
+  const rawOutcome = String(payload?.send_outcome ?? "").trim().toLowerCase();
+  if (rawOutcome) {
+    return KNOWN_SEND_OUTCOMES.has(rawOutcome) ? rawOutcome : "unknown";
+  }
+  if (payload?.completion_status === "complete") return "confirmed";
+  if (payload?.completion_status === "pending" || hash) return "submitted";
+  return "unknown";
+}
+
+export function sendOutcomeStatus(outcome, hash, shortAddress) {
+  if (outcome === "reverted") {
+    return [hash ? `Transaction reverted: ${shortAddress(hash)}` : "Transaction reverted.", "error"];
+  }
+  if (outcome === "submitted") {
+    return [hash ? `Transaction submitted: ${shortAddress(hash)}` : "Transaction submitted — awaiting confirmation.", "muted"];
+  }
+  if (outcome === "approved") {
+    return ["Approved — awaiting broadcast.", "muted"];
+  }
+  if (outcome === "confirmed") {
+    return [hash ? `Transaction confirmed: ${shortAddress(hash)}` : "Transaction confirmed.", "success"];
+  }
+  return ["Transaction outcome unknown — check network status before retrying.", "muted"];
+}
+
+export function canonicalSendAmountWei(amount) {
+  const value = String(amount ?? "").trim();
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(value) || /^0*(?:\.0*)?$/.test(value)) {
+    return null;
+  }
+  const [whole = "", fraction = ""] = value.split(".");
+  if (fraction.length > 18) {
+    return null;
+  }
+  const significantWhole = whole.replace(/^0+/, "");
+  if (significantWhole.length > 21) {
+    return null;
+  }
+  const wei = BigInt(significantWhole || "0") * 10n ** 18n + BigInt(fraction.padEnd(18, "0"));
+  if (wei <= 0n || wei > (1n << 128n) - 1n) {
+    return null;
+  }
+  return wei.toString();
+}
+
+export function createSendIntentId() {
+  const raw = (
+    globalThis.crypto?.randomUUID?.()
+    || `send-${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`
+  )
+    .replace(/[^A-Za-z0-9_-]/g, "")
+    .slice(0, 64);
+  return raw.length >= 16 ? raw : `${raw}${"0".repeat(16 - raw.length)}`;
+}
+
+export function safeWebStorage(kind) {
+  try {
+    return globalThis.window?.[kind] || null;
+  } catch {
+    return null;
+  }
+}
+
+export function canonicalSendIntentKey(account, amount, to) {
+  const canonicalAmount = canonicalSendAmountWei(amount) ?? String(amount ?? "").trim();
+  return `elastos:wallet:send-intent:${account.account_id}:${account.chain_namespace}:${String(to || "").toLowerCase()}:${canonicalAmount}`;
+}
+
 export function createWalletSendFlow({
   METHOD_LABELS,
   accountDisplayBalance,
@@ -98,14 +169,15 @@ export function createWalletSendFlow({
   }
 
   function renderSendAssetStep(account) {
-    if (account.assets.length === 0) {
+    const sendableAssets = account.assets.filter((asset) => !asset.token_address);
+    if (sendableAssets.length === 0) {
       openFlowModal(
         "Send",
         account.name,
         [
           textNode(
             "p",
-            "This address is unfunded. Receive assets before sending.",
+            "This address is unfunded for native sends. Receive native assets before sending.",
             "wallet-flow-hint",
           ),
         ],
@@ -116,7 +188,7 @@ export function createWalletSendFlow({
     openFlowModal(
       "Send",
       "Choose an asset",
-      account.assets.map((asset) =>
+      sendableAssets.map((asset) =>
         flowRow(
           `${formatAmount(asset.amount)} ${asset.symbol}`,
           asset.network || account.name,
@@ -126,6 +198,8 @@ export function createWalletSendFlow({
     );
   }
 
+  const uncertainSends = new Map();
+
   function renderSendForm(account, asset) {
     const sendAccount = accountForAsset(account, asset);
     const form = document.createElement("form");
@@ -134,6 +208,7 @@ export function createWalletSendFlow({
       <label>Amount <input name="amount" inputmode="decimal" autocomplete="off" maxlength="64" placeholder="0.00"></label>
       <label>To address <input name="to" autocomplete="off" placeholder="${sendAccount.chain_namespace.startsWith("eip155:") ? "0x..." : "bc1q..."}"></label>
     `;
+    const next = modalButton("Review", () => form.requestSubmit());
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const data = new FormData(form);
@@ -157,8 +232,7 @@ export function createWalletSendFlow({
         showStatus("Amount is too large.", "error", { safe: true });
         return;
       }
-      const wei = BigInt(significantWhole || "0") * 10n ** 18n + BigInt(fraction.padEnd(18, "0"));
-      if (wei > (1n << 128n) - 1n) {
+      if (!canonicalSendAmountWei(amount)) {
         showStatus("Amount is too large.", "error", { safe: true });
         return;
       }
@@ -166,9 +240,8 @@ export function createWalletSendFlow({
         showStatus("Enter a valid amount and address.", "error");
         return;
       }
-      renderSendReview(sendAccount, asset, amount, to);
+      void renderSendReview(sendAccount, asset, amount, to, next);
     });
-    const next = modalButton("Review", () => form.requestSubmit());
     openFlowModal(
       "Send",
       `${account.name} · ${asset.symbol}`,
@@ -186,7 +259,97 @@ export function createWalletSendFlow({
     };
   }
 
-  function renderSendReview(account, asset, amount, to) {
+  function matchesSendTarget(request, account, targetWei, targetTo) {
+    if (readText(request?.capsule_id) !== "wallet") return false;
+    if (!readText(request?.client_intent_id)) return false;
+    const reqAccount = readText(request.account_id);
+    if (reqAccount && reqAccount !== account.account_id) return false;
+    const reqNamespace = readText(request.chain_namespace);
+    if (reqNamespace && reqNamespace !== account.chain_namespace) return false;
+    if (readText(request.send_to).toLowerCase() !== targetTo) return false;
+    const reqValue = readText(request.send_value_hex);
+    if (!reqValue) return false;
+    try {
+      return BigInt(reqValue).toString() === targetWei;
+    } catch {
+      return false;
+    }
+  }
+
+  function uncertainSendFor(account, amount, to) {
+    const targetWei = canonicalSendAmountWei(amount);
+    const targetTo = String(to || "").trim().toLowerCase();
+    if (!targetWei || !targetTo) {
+      return null;
+    }
+    for (const entry of uncertainSends.values()) {
+      if (matchesSendTarget(entry, account, targetWei, targetTo)) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  function matchingPendingSend(account, amount, to) {
+    const targetWei = canonicalSendAmountWei(amount);
+    const targetTo = String(to || "").trim().toLowerCase();
+    if (!targetWei || !targetTo) {
+      return null;
+    }
+    return getCurrentRequests().find((request) => {
+      if (!matchesSendTarget(request, account, targetWei, targetTo)) return false;
+      const outcome = readText(request.effect_outcome || request.outcome).toLowerCase();
+      return ["submitted", "approved", "unknown"].includes(outcome);
+    }) || uncertainSendFor(account, amount, to);
+  }
+
+  async function reconcileUncertainIntent(intentId) {
+    const original = uncertainSends.get(intentId) || null;
+    try {
+      const payload = await fetchJson("/api/apps/wallet/wallet/send/reconcile", {
+        method: "POST",
+        headers: shellHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ client_intent_id: intentId }),
+      });
+      uncertainSends.delete(intentId);
+      const hash = readText(payload.transaction_hash);
+      const outcome = resolveSendOutcome(payload, hash);
+      recordSendActivity(payload, payload.approval_request || original || {}, outcome, {
+        client_intent_id: outcome === "confirmed" || outcome === "reverted" ? "" : intentId,
+        send_to: original?.send_to,
+        send_value_hex: original?.send_value_hex,
+      });
+      return { reconciled: true, outcome, payload, hash };
+    } catch (error) {
+      if (error?.status === 404) {
+        uncertainSends.delete(intentId);
+        return { reconciled: false, notFound: true };
+      }
+      return { reconciled: false, error };
+    }
+  }
+
+  async function renderSendReview(account, asset, amount, to, reviewButton = null) {
+    let priorTerminal = null;
+    const uncertain = uncertainSendFor(account, amount, to);
+    if (uncertain) {
+      setBusy(reviewButton, true);
+      try {
+        const result = await reconcileUncertainIntent(uncertain.client_intent_id);
+        if (result.reconciled) {
+          await refreshWalletState().catch(() => {});
+          if (result.outcome === "confirmed" || result.outcome === "reverted") {
+            priorTerminal = result;
+            const [message, tone] = sendOutcomeStatus(result.outcome, result.hash, shortAddress);
+            showStatus(message, tone);
+          }
+        }
+      } finally {
+        setBusy(reviewButton, false);
+      }
+    }
+    let activeIntentId = createSendIntentId();
+    const pendingMatch = priorTerminal ? null : matchingPendingSend(account, amount, to);
     const rows = [
       flowStaticRow("From", account.name),
       flowStaticRow("To", shortAddress(to)),
@@ -194,18 +357,39 @@ export function createWalletSendFlow({
       flowStaticRow("Network", account.network),
       flowStaticRow("Signer", METHOD_LABELS[account.method] || "Unknown"),
     ];
+    const actions = [modalButton("Back", () => renderSendForm(account, asset), true)];
+    if (priorTerminal) {
+      const priorLabel = priorTerminal.hash
+        ? `An earlier identical send (${shortAddress(priorTerminal.hash)}) ${priorTerminal.outcome}.`
+        : `An earlier identical send ${priorTerminal.outcome}.`;
+      rows.push(flowStaticRow("Previous send", priorLabel));
+    } else if (pendingMatch) {
+      const pendingHash = readText(pendingMatch.transaction_hash);
+      const pendingNote = pendingHash
+        ? `An earlier identical send (${shortAddress(pendingHash)}) is still pending or uncertain.`
+        : "An earlier identical send is still pending or uncertain.";
+      rows.push(flowStaticRow("Pending send", pendingNote));
+      actions.push(
+        modalButton(
+          "Check earlier send status",
+          (button) => reconcileSendByIntentId(readText(pendingMatch.client_intent_id), button),
+          true,
+        ),
+      );
+    }
     const unavailableReason = sendUnavailableReason(account);
     if (unavailableReason) {
       rows.push(flowStaticRow("Status", unavailableReason));
     }
-    const sign = modalButton("Sign", (button) =>
-      sendTransactionFromReview(account, amount, to, button),
+    const requireExplicitRepeat = Boolean(priorTerminal || pendingMatch);
+    const sign = modalButton(requireExplicitRepeat ? "Send new payment" : "Sign", (button) =>
+      sendTransactionFromReview(account, amount, to, activeIntentId, button, () => {
+        activeIntentId = "";
+      }),
     );
     sign.disabled = Boolean(unavailableReason);
-    openFlowModal("Review send", "Confirm details", rows, [
-      modalButton("Back", () => renderSendForm(account, asset), true),
-      sign,
-    ]);
+    actions.push(sign);
+    openFlowModal("Review send", "Confirm details", rows, actions);
   }
 
   function sendUnavailableReason(account) {
@@ -253,17 +437,60 @@ export function createWalletSendFlow({
     return sendUnavailableReason(account) || "Ready to sign on this device.";
   }
 
-  async function sendTransactionFromReview(account, amount, to, button) {
+  async function sendTransactionFromReview(account, amount, to, clientIntentId, button, onTerminal) {
     setBusy(button, true);
-    showStatus("Confirm with your passkey to sign.", "muted");
+    const intentId = clientIntentId || createSendIntentId();
     try {
+      if (uncertainSends.has(intentId)) {
+        const check = await reconcileUncertainIntent(intentId);
+        if (check.reconciled) {
+          if (check.outcome === "confirmed" || check.outcome === "reverted") {
+            onTerminal?.();
+          }
+          closeModal();
+          const [message, tone] = sendOutcomeStatus(check.outcome, check.hash, shortAddress);
+          showStatus(message, tone);
+          notifyHomeSummaryChanged();
+          await refreshWalletState();
+          if (check.outcome !== "confirmed" && check.outcome !== "reverted") {
+            schedulePostSendBalanceRefresh();
+          }
+          return;
+        }
+        if (!check.notFound) {
+          showStatus(
+            check.error?.status
+              ? String(check.error.message || check.error)
+              : "Transaction outcome unknown — check network status before retrying.",
+            "error",
+          );
+          return;
+        }
+      }
+      showStatus("Confirm with your passkey to sign.", "muted");
       const intent = {
         account_id: account.account_id,
         chain_namespace: account.chain_namespace,
         to,
         amount,
+        client_intent_id: intentId,
       };
       const stepUpToken = await requestPasskeyStepUp("wallet.send", intent);
+      const wei = canonicalSendAmountWei(amount);
+      uncertainSends.set(intentId, {
+        request_id: `uncertain:${intentId}`,
+        capsule_id: "wallet",
+        intent: "transaction_intent",
+        status: "approved",
+        effect_outcome: "unknown",
+        account_id: account.account_id,
+        chain_namespace: account.chain_namespace,
+        address: account.address,
+        client_intent_id: intentId,
+        send_to: to,
+        send_value_hex: wei ? `0x${BigInt(wei).toString(16)}` : "",
+        created_at: Math.floor(Date.now() / 1000),
+      });
       const payload = await fetchJson("/api/apps/wallet/wallet/send", {
         method: "POST",
         headers: shellHeaders({ "content-type": "application/json" }),
@@ -272,40 +499,110 @@ export function createWalletSendFlow({
           step_up_token: stepUpToken,
         }),
       });
+      uncertainSends.delete(intentId);
       const hash = readText(payload.transaction_hash);
+      const outcome = resolveSendOutcome(payload, hash);
+      if (outcome === "confirmed" || outcome === "reverted") {
+        onTerminal?.();
+      }
       closeModal();
-      showStatus(
-        hash ? `Transaction sent: ${shortAddress(hash)}` : "Transaction sent.",
-        "success",
-      );
+      const [message, tone] = sendOutcomeStatus(outcome, hash, shortAddress);
+      showStatus(message, tone);
       notifyHomeSummaryChanged();
-      recordCompletedSendActivity(payload, account);
+      recordSendActivity(payload, account, outcome, {
+        client_intent_id: intentId,
+        send_to: to,
+        send_value_hex: wei ? `0x${BigInt(wei).toString(16)}` : "",
+      });
       await refreshWalletState();
       schedulePostSendBalanceRefresh();
     } catch (error) {
+      if (error?.status >= 400 && error.status < 500) {
+        uncertainSends.delete(intentId);
+        showStatus(String(error.message || error), "error");
+      } else if (uncertainSends.has(intentId)) {
+        showStatus(
+          error?.status
+            ? String(error.message || error)
+            : "Transaction outcome unknown — check network status before retrying.",
+          "error",
+        );
+        void refreshWalletState().catch(() => {});
+      } else {
+        showStatus(String(error.message || error), "error");
+      }
+    } finally {
+      setBusy(button, false);
+    }
+  }
+
+  async function reconcileSendByIntentId(clientIntentId, button) {
+    const intentId = readText(clientIntentId);
+    if (!intentId) {
+      return;
+    }
+    setBusy(button, true);
+    try {
+      const payload = await fetchJson("/api/apps/wallet/wallet/send/reconcile", {
+        method: "POST",
+        headers: shellHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ client_intent_id: intentId }),
+      });
+      uncertainSends.delete(intentId);
+      const hash = readText(payload.transaction_hash);
+      const outcome = resolveSendOutcome(payload, hash);
+      closeModal();
+      const [message, tone] = sendOutcomeStatus(outcome, hash, shortAddress);
+      showStatus(message, tone);
+      notifyHomeSummaryChanged();
+      recordSendActivity(payload, payload.approval_request || {}, outcome, {
+        client_intent_id: outcome === "confirmed" || outcome === "reverted" ? "" : intentId,
+      });
+      await refreshWalletState();
+      if (outcome !== "confirmed" && outcome !== "reverted") {
+        schedulePostSendBalanceRefresh();
+      }
+    } catch (error) {
+      if (error?.status === 404) {
+        uncertainSends.delete(intentId);
+        showStatus("No earlier payment was recorded. You can send again.", "muted");
+        await refreshWalletState().catch(() => {});
+        return;
+      }
       showStatus(String(error.message || error), "error");
     } finally {
       setBusy(button, false);
     }
   }
 
-  function recordCompletedSendActivity(payload, account) {
+  function recordSendActivity(payload, account, outcome, extra = {}) {
     const request = payload && payload.approval_request;
     if (!request || !request.request_id) {
       return;
     }
-    const completed = {
+    const status = outcome === "confirmed"
+      ? "completed"
+      : outcome === "reverted"
+      ? "failed"
+      : "approved";
+    const entry = {
       ...request,
-      status: "completed",
+      status,
+      effect_outcome: outcome,
       capsule_id: "wallet",
       address: request.address || account.address,
-      completed_at: Math.floor(Date.now() / 1000),
+      completed_at: outcome === "confirmed" || outcome === "reverted"
+        ? Math.floor(Date.now() / 1000)
+        : request.completed_at,
       transaction_hash: readText(payload.transaction_hash),
+      ...(extra.client_intent_id ? { client_intent_id: extra.client_intent_id } : {}),
+      ...(extra.send_to ? { send_to: extra.send_to } : {}),
+      ...(extra.send_value_hex ? { send_value_hex: extra.send_value_hex } : {}),
     };
     const currentRequests = getCurrentRequests();
     const nextRequests = [
-      completed,
-      ...currentRequests.filter((item) => item.request_id !== completed.request_id),
+      entry,
+      ...currentRequests.filter((item) => item.request_id !== entry.request_id),
     ];
     setCurrentRequests(nextRequests);
     renderActivity(nextRequests);
@@ -324,6 +621,7 @@ export function createWalletSendFlow({
   return {
     canSendFromAccount,
     openSendFlow,
+    reconcileSendByIntentId,
     sendUnavailableReason,
   };
 }

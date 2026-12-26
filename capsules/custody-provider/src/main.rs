@@ -404,7 +404,7 @@ impl CustodyProvider {
         let pool = PoolDidV1::from_issuer(issuer);
         let handoff = match base64::engine::general_purpose::STANDARD.decode(&mint_handoff) {
             Ok(bytes) => {
-                elastos_protected_content_contracts::SignedPoolMintHandoffV1::from_canonical_bytes(
+                elastos_protected_content_contracts::SignedPoolMintHandoffAnyV1::from_canonical_bytes(
                     &bytes,
                 )
                 .ok()
@@ -414,17 +414,14 @@ impl CustodyProvider {
         let Some(handoff) = handoff else {
             return provisioning_refused();
         };
-        let Some(statement) = handoff.verify_at(now).ok() else {
+        if handoff.verify_at(now).is_err() {
             return provisioning_refused();
-        };
-        let Ok(operation_hash) = statement
-            .original_provisioning()
-            .statement()
-            .canonical_hash()
+        }
+        let Ok(operation_hash) = handoff.original_provisioning().statement().canonical_hash()
         else {
             return provisioning_refused();
         };
-        let node = statement.record().selected_node_public_key();
+        let node = handoff.record().selected_node_public_key();
         let Some(root) = set.roots.get_mut(&node) else {
             return set.unconfigured_or_unknown(node);
         };
@@ -1104,6 +1101,11 @@ fn release_operation_ended(request: &Value, now: u64) -> bool {
             now >= statement.expires_at() || now >= statement.release_request().expires_at()
         }
         RuntimeReleaseOperationAnyV1::V2(operation) => {
+            let statement = operation.statement();
+            now >= statement.expires_at()
+                || now >= statement.rights_request().request().expires_at()
+        }
+        RuntimeReleaseOperationAnyV1::V2Direct(operation) => {
             let statement = operation.statement();
             now >= statement.expires_at()
                 || now >= statement.rights_request().request().expires_at()

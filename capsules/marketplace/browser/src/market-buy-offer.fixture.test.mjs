@@ -30,6 +30,8 @@ const EXPECTED_KINDS = {
   insufficient_balance: "insufficient_balance",
   insufficient_allowance: "insufficient_allowance",
   insufficient_gas: "insufficient_gas",
+  unsupported_protection: "unsupported_protection",
+  compatibility_unverified: "compatibility_unverified",
 };
 
 test("the producer wrote one answer of every kind, and nothing else", () => {

@@ -37,6 +37,7 @@ product_ui() {
   node scripts/check-system-esp-projections.mjs
   node scripts/run-node-tests.mjs capsules/system/browser/*.test.mjs
   node scripts/marketplace-product-behavior-smoke.mjs
+  node scripts/inbox-marketplace-property-tests.mjs
   bash scripts/browser-source-home-config-smoke.sh
   node scripts/check-chat-ui-artifacts.mjs check
   node scripts/home-shell-regression-smoke.mjs

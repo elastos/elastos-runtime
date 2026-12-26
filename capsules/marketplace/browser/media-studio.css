@@ -22,25 +22,26 @@
    Design tokens — Proposal A "Studio"
    ============================================================ */
 .media-studio {
-  --bg:            #0F1014;
-  --bg-sidebar:    #0A0B0E;
-  --surface:       #15161B;
-  --surface-2:     #1B1D23;
-  --surface-3:     #1E2027;
-  --field:         #16171C;
-  --border:        #22242B;
-  --border-strong: #2A2D36;
-  --text:          #F2F3F5;
-  --text-2:        #C9CBD2;
-  --muted:         #9A9DA8;
-  --faint:         #8A8E9A;
-  --accent:        #4A63F0;   /* fills (white text on top) */
-  --accent-hover:  #5B73F5;
-  --accent-text:   #9AABFF;   /* accent used as text on dark */
-  --accent-soft:   #1C1F2B;
-  --success:       #7FD6A8;
-  --danger:        #FFB4A8;
-  --overlay:       rgba(10, 11, 14, 0.75);
+  --bg:            #121212;
+  --bg-sidebar:    #0d0d0d;
+  --surface:       #1a1a1a;
+  --surface-2:     #1e1e1e;
+  --surface-3:     #242424;
+  --field:         #1e1e1e;
+  --border:        #2a2a2a;
+  --border-strong: #363636;
+  --text:          #f2f3f5;
+  --text-2:        #d1d5db;
+  --muted:         #9ca3af;
+  --faint:         #7c8290;
+  --accent:        #3b82f6;   /* fills (white text on top) */
+  --accent-hover:  #60a5fa;
+  --accent-text:   #93c5fd;   /* accent used as text on dark */
+  --accent-soft:   rgba(59, 130, 246, 0.16);
+  --price-color:   #34d399;
+  --success:       #34d399;
+  --danger:        #f87171;
+  --overlay:       rgba(10, 11, 14, 0.78);
 
   --radius-sm: 8px;
   --radius:    12px;
@@ -153,7 +154,7 @@
 .media-studio .actions { display: flex; gap: 8px; }
 /* Sections */
 .media-studio .section { display: flex; flex-direction: column; gap: 16px; }
-.media-studio .section:not(:first-child) { margin-top: 24; }
+.media-studio .section:not(:first-child) { margin-top: 40px; }
 .media-studio .section[hidden] { display: none; }
 .media-studio .section-head { display: flex; align-items: baseline; justify-content: space-between; }
 .media-studio .section-head h2 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
@@ -162,6 +163,12 @@
 .media-studio .grid { display: grid; gap: 20px; }
 .media-studio .grid.videos { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
 .media-studio .grid.docs { grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); }
+/* A shelf on the Explore landing: one row of fixed-size cards, as many as
+   the width holds (marketplace.js SHELF_CARD_WIDTH and SHELF_GAP). A card
+   never grows to fill the row, and shrinks only on a screen narrower than
+   one card. */
+.media-studio .grid.shelf.videos { grid-template-columns: repeat(auto-fill, min(300px, 100%)); }
+.media-studio .grid.shelf.docs { grid-template-columns: repeat(auto-fill, min(196px, 100%)); }
 /* ============================================================
    Card
    ============================================================ */
@@ -236,7 +243,7 @@
   margin-top: auto;
 }
 .media-studio .card.doc .card-foot { padding: 4px 8px 8px; border-top: 0; }
-.media-studio .price { font-family: var(--mono); font-size: 16px; font-weight: 600; white-space: nowrap; }
+.media-studio .price { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--price-color); white-space: nowrap; }
 .media-studio .price small { font-size: 12px; color: var(--muted); font-weight: 400; }
 .media-studio .card.doc .price { font-size: 14px; }
 .media-studio .card.doc .price small { font-size: 11px; }
@@ -255,6 +262,7 @@
 .media-studio .menu-list[hidden] { display: none; }
 .media-studio .menu-list button { width: 100%; display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border: 0; border-radius: 8px; background: none; color: var(--text-2); font-size: 13px; text-align: left; }
 .media-studio .menu-list button:hover { background: #262A33; color: #fff; }
+.media-studio .menu-list button[aria-disabled="true"], .media-studio .menu-list button:disabled { opacity: .5; cursor: default; background: none; color: var(--text-2); }
 /* Add tile */
 .media-studio .add-tile {
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;

@@ -79,6 +79,7 @@ import {
       providerApi: runtimeProviderApi,
       uploadObject,
       downloadObjectRaw,
+      createPreviewStreamUrl,
       openTarget,
       deliverToTarget,
       closeSelf,
@@ -125,7 +126,9 @@ import {
     let syncContentViewMode = () => {};
     let syncViewButtons = () => {};
     let previewObject = async () => {};
+    let navigatePreview = async () => false;
     let revokePreviewUrl = () => {};
+    let statusHideTimer = null;
     let startCreateObject = () => {};
     let startRename = () => {};
     let startLibraryEventStream = () => {};
@@ -246,14 +249,19 @@ import {
       roots: () => state.roots,
     });
     ({
+      navigatePreview,
       previewObject,
       revokePreviewUrl,
     } = createLibraryPreview({
+      createPreviewStreamUrl,
       dialog: elements.dialog,
+      downloadObject: (...args) => downloadObject(...args),
+      downloadObjectRaw,
       providerApi,
       setStatus,
       showProperties,
       state,
+      visibleObjects,
     }));
     ({
       renderContent,
@@ -391,10 +399,30 @@ import {
       return isAttachMode() || isArchivePickerMode();
     }
 
-    function setStatus(text) {
+    function setStatus(text, options = {}) {
       const message = publicLibraryText(text);
+      if (statusHideTimer) {
+        window.clearTimeout(statusHideTimer);
+        statusHideTimer = null;
+      }
+      if (!message) {
+        elements.statusText.textContent = "";
+        delete elements.statusText.dataset.tone;
+        elements.statusText.classList.add("hidden");
+        return;
+      }
+      const isError =
+        options?.tone === "error" ||
+        /\b(could not|failed|unavailable|too large|blocked|can't)\b/i.test(message);
       elements.statusText.textContent = message;
-      elements.statusText.classList.toggle("hidden", !message);
+      elements.statusText.dataset.tone = isError ? "error" : "info";
+      elements.statusText.classList.remove("hidden");
+      if (!options?.sticky && !isPickerActionMode()) {
+        statusHideTimer = window.setTimeout(() => {
+          statusHideTimer = null;
+          elements.statusText.classList.add("hidden");
+        }, isError ? 6500 : 3500);
+      }
     }
 
     function publicLibraryText(value) {
@@ -773,7 +801,8 @@ import {
       } else {
         state.loading = true;
         state.currentObject = null;
-        setStatus("Loading...");
+        renderContentLoadingSkeleton();
+        setStatus("");
       }
       try {
         const data = await providerApi("list", { uri });
@@ -849,15 +878,37 @@ import {
       return promise;
     }
 
+    function renderPlacesSkeleton() {
+      if (state.roots.length || elements.places.children.length) return;
+      elements.places.innerHTML = Array.from({ length: 5 }, (_, idx) => (
+        `<div class="skeleton-place" aria-hidden="true" style="--sk-w:${68 - (idx % 3) * 12}%"><span></span></div>`
+      )).join("");
+    }
+
+    function renderContentLoadingSkeleton() {
+      elements.content.dataset.view = state.view === "list" ? "list" : "grid";
+      elements.content.dataset.empty = "false";
+      if (state.view === "list") {
+        elements.content.innerHTML = Array.from({ length: 7 }, (_, idx) => (
+          `<div class="skeleton-row" aria-hidden="true"><span class="skeleton-icon"></span><span class="skeleton-line" style="width:${42 + ((idx * 17) % 36)}%"></span><span class="skeleton-meta"></span><span class="skeleton-meta"></span></div>`
+        )).join("");
+      } else {
+        elements.content.innerHTML = Array.from({ length: 8 }, () => (
+          `<div class="skeleton-tile" aria-hidden="true"><span class="skeleton-tile-icon"></span><span class="skeleton-tile-label"></span></div>`
+        )).join("");
+      }
+    }
+
     function scheduleRootPrefetch() {
       if (state.rootPrefetchStarted || !state.roots.length) return;
       state.rootPrefetchStarted = true;
-      window.setTimeout(() => {
-        const roots = state.roots
-          .filter((root) => root.uri !== state.currentUri)
-          .map((root) => prefetchFolder(root.uri));
-        Promise.all(roots).catch(() => null);
-      }, 50);
+      window.setTimeout(async () => {
+        for (const root of state.roots) {
+          if (root.uri === state.currentUri) continue;
+          if (state.loading) continue;
+          await prefetchFolder(root.uri);
+        }
+      }, 400);
     }
 
     function renderAll() {
@@ -1242,7 +1293,7 @@ import {
 
     function showError(error) {
       console.error(error);
-      setStatus(libraryErrorText(error) || (error && error.message ? error.message : "Library action failed."));
+      setStatus(libraryErrorText(error) || (error && error.message ? error.message : "Library action failed."), { tone: "error" });
     }
 
     function bindEvents() {
@@ -1296,6 +1347,7 @@ import {
         navigate,
         navigateBack,
         navigateForward,
+        navigatePreview,
         navigateUp,
         objectByUri,
         openObject,
@@ -1333,6 +1385,8 @@ import {
       syncModeChrome();
       bindEvents();
       announceHomeChrome();
+      renderPlacesSkeleton();
+      renderContentLoadingSkeleton();
       try {
         await loadRoots();
         installBrowserHistory();

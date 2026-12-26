@@ -295,6 +295,9 @@ if [[ "$PLATFORM" == *-linux ]]; then
 fi
 assert_runtime_binary_embeds_release_version "$RUNTIME" "$PLATFORM" "$VERSION"
 cp "$RUNTIME" "$STAGING/artifacts/elastos-$PLATFORM"
+if [[ "$PLATFORM" == *-darwin ]]; then
+    scripts/macos-codesign.sh "$STAGING/artifacts/elastos-$PLATFORM"
+fi
 if [[ -z "$REUSE_SUPPORT" ]]; then
 NATIVE_ASSETS=$(build_supported_direct_assets "$PLATFORM" "$SETUP_PLATFORM" "$BUILD_TARGET")
 APP_ASSETS=$(build_platform_independent_direct_assets "$PLATFORM")

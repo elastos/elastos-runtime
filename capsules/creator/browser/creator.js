@@ -1,3 +1,6 @@
+import { createClipControls } from "./preview.js";
+import { createDrafts, DraftSourceError, draftFileName, draftToken } from "./drafts.js";
+
 // Creator — uploads a file through the Library transport, protects it, and
 // lists copies at a price, in one flow.
 //
@@ -10,8 +13,8 @@
 //
 // This is a faithful structural port of the dkms Creator UI (title,
 // description, cover thumbnail, access-method grid, category, resale
-// royalty, royalty split, AI-licensing/adult/legal checkboxes, free-preview
-// settings, and the encode/publish tech-progress panel). dkms's separate
+// royalty, royalty split, AI-licensing/adult/legal checkboxes, and the
+// encode/publish tech-progress panel). dkms's separate
 // enable-trading step is deliberately NOT ported into the MINT flow: the
 // contract fulfils the mint without an ERC-1155 operator approval, so a mint
 // raises exactly one wallet effect and there is no second step to offer while
@@ -28,8 +31,7 @@
 // decimal scale the price was expressed in.
 //
 // The royalty split is sent only as the creator's own rows and only when they
-// name real addresses: see collectRoyaltyUnits. Free-preview is rendered
-// without being sent and keeps a hint saying so.
+// name real addresses: see collectRoyaltyUnits.
 //
 // The channel and the currency are both chosen, and both come from the host:
 // the channels this creator may publish into, and the tokens a sale may be
@@ -70,17 +72,66 @@ const MAX_UINT256 = (1n << 256n) - 1n;
 const POSITIVE_DECIMAL_INTEGER_RE = /^[0-9]+$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
-// Extension -> MIME for types browsers report unreliably (often "" or
-// octet-stream). Ported from dkms's EXT_MIME table.
-const EXT_MIME = {
-  epub: "application/epub+zip",
-  cbz: "application/vnd.comicbook+zip",
-  pdf: "application/pdf",
-  svg: "image/svg+xml",
+// Runtime selects the protection path by extension (library.rs: mime_for_name).
+// Library handoffs have no File.type, and a browser may supply a different one.
+// The tests compare these extensions and media types with Runtime's table.
+const PROTECTABLE_MIME = {
   md: "text/markdown",
-  markdown: "text/markdown",
   txt: "text/plain",
+  html: "text/html",
   json: "application/json",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  pdf: "application/pdf",
+  epub: "application/epub+zip",
+  tar: "application/x-tar",
+  zip: "application/zip",
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  "3gp": "video/3gpp",
+  "3g2": "video/3gpp",
+  mkv: "video/x-matroska",
+  mk3d: "video/x-matroska",
+  webm: "video/webm",
+  ogv: "video/ogg",
+  asf: "video/x-ms-asf",
+  avi: "video/x-msvideo",
+  flv: "video/x-flv",
+  f4v: "video/x-flv",
+  mpg: "video/mpeg",
+  mpeg: "video/mpeg",
+  vob: "video/mpeg",
+  ts: "video/mp2t",
+  m2t: "video/mp2t",
+  m2ts: "video/mp2t",
+  mts: "video/mp2t",
+  wmv: "video/x-ms-wmv",
+  mp3: "audio/mpeg",
+  mp2: "audio/mpeg",
+  m2a: "audio/mpeg",
+  mpa: "audio/mpeg",
+  m4a: "audio/mp4",
+  m4b: "audio/mp4",
+  aac: "audio/aac",
+  wav: "audio/wav",
+  flac: "audio/flac",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/opus",
+  mka: "audio/x-matroska",
+  wma: "audio/x-ms-wma",
+};
+export const RUNTIME_PROTECTABLE_EXTENSIONS = new Set(Object.keys(PROTECTABLE_MIME));
+
+// Display types for other files stay separate from what Runtime can protect.
+const EXT_MIME = {
+  ...PROTECTABLE_MIME,
+  cbz: "application/vnd.comicbook+zip",
+  svg: "image/svg+xml",
+  markdown: "text/markdown",
   glb: "model/gltf-binary",
   gltf: "model/gltf+json",
   stl: "model/stl",
@@ -88,23 +139,8 @@ const EXT_MIME = {
   ply: "model/mesh",
 };
 
-// The extensions Runtime can protect. Runtime types a file by its name alone
-// (`mime_for_name` in elastos/crates/elastos-server/src/library.rs) and refuses
-// to publish anything that table leaves as `application/octet-stream` (see
-// RUNTIME_CUSTODY_PUBLISH_UNSUPPORTED_TYPE_MESSAGE there). Library applies the
-// same one-value rule to an object's server-reported type; Creator has no
-// object yet when a file is picked, so it carries a copy of the table's keys.
-// creator.test.mjs reads the Rust table and fails if the two differ.
-export const RUNTIME_PROTECTABLE_EXTENSIONS = new Set([
-  "md", "txt", "html", "json", "png", "jpg", "jpeg", "gif", "pdf", "tar", "zip",
-  "mp4", "m4v", "mov", "3gp", "3g2", "mkv", "mk3d", "webm", "ogv", "asf", "avi",
-  "flv", "f4v", "mpg", "mpeg", "vob", "ts", "m2t", "m2ts", "mts", "wmv",
-  "mp3", "mp2", "m2a", "mpa", "m4a", "m4b", "aac", "wav", "flac", "ogg", "oga",
-  "opus", "mka", "wma",
-]);
-
 const UNSUPPORTED_TYPE_MESSAGE =
-  "This file type cannot be protected yet. Use an image (PNG, JPG, GIF), a PDF, or a video.";
+  "This file type cannot be protected yet. Use an image (PNG, JPG, GIF), a PDF or EPUB book, audio, or a video.";
 
 // The real default primary-sale split applied when an asset is listed: the
 // creator receives 950 of 1000 royalty units and the protocol owner 50. The
@@ -149,6 +185,123 @@ const MANUAL_CHANNEL_VALUE = "__manual__";
 
 export const RECOVERY_BUNDLE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-bundle-nudge.dismissed/v1";
 export const RECOVERY_COVERAGE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-coverage-nudge.dismissed/v1";
+export const SELECTED_POOL_STORAGE_KEY = "elastos.creator.selected-pool/v1";
+
+export function readStoredPoolDid(storage = safeLocalStorage()) {
+  if (!storage || typeof storage.getItem !== "function") return "";
+  try {
+    return storage.getItem(SELECTED_POOL_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function writeStoredPoolDid(poolDid, storage = safeLocalStorage()) {
+  if (!storage || typeof storage.setItem !== "function") return false;
+  try {
+    storage.setItem(SELECTED_POOL_STORAGE_KEY, poolDid || "");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Extract a JPEG poster image from a video File/Blob inside the browser.
+ * Best-effort: returns null on any error and always revokes temporary URLs.
+ */
+export async function extractVideoPosterFile(file, env = globalThis) {
+  const doc = env?.document;
+  const urlApi = env?.URL;
+  if (!file || !doc?.createElement || typeof urlApi?.createObjectURL !== "function") {
+    return null;
+  }
+  const setTimer = typeof env?.setTimeout === "function" ? env.setTimeout.bind(env) : setTimeout;
+  const clearTimer = typeof env?.clearTimeout === "function" ? env.clearTimeout.bind(env) : clearTimeout;
+  let videoUrl = "";
+  let video = null;
+  try {
+    videoUrl = urlApi.createObjectURL(file);
+    video = doc.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+    await new Promise((resolve, reject) => {
+      const timer = setTimer(() => reject(new Error("timeout")), 8000);
+      const fail = () => {
+        clearTimer(timer);
+        reject(new Error("video_error"));
+      };
+      video.onloadedmetadata = () => {
+        const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
+        const seekTo = Math.min(1.5, Math.max(0.1, duration * 0.15));
+        try {
+          video.currentTime = Math.min(seekTo, duration);
+        } catch {
+          clearTimer(timer);
+          resolve();
+        }
+      };
+      video.onseeked = () => {
+        clearTimer(timer);
+        resolve();
+      };
+      video.onerror = fail;
+      video.src = videoUrl;
+    });
+    const vw = video.videoWidth || 0;
+    const vh = video.videoHeight || 0;
+    if (!vw || !vh) return null;
+    const scale = Math.min(1, 1280 / vw);
+    const canvas = doc.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(vw * scale));
+    canvas.height = Math.max(1, Math.round(vh * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+    if (!blob) return null;
+    const FileCtor = env?.File || (typeof File === "function" ? File : null);
+    return FileCtor
+      ? new FileCtor([blob], "cover.jpg", { type: "image/jpeg" })
+      : Object.assign(blob, { name: "cover.jpg" });
+  } catch {
+    return null;
+  } finally {
+    if (video) {
+      try { video.removeAttribute?.("src"); } catch {}
+      try { video.load?.(); } catch {}
+    }
+    if (videoUrl) {
+      try { urlApi?.revokeObjectURL?.(videoUrl); } catch {}
+    }
+  }
+}
+
+export function shouldApplyAutoVideoThumbnail({ seq, currentSeq, hasCustomThumbnail, coverAutoGenerated }) {
+  return seq === currentSeq && (!hasCustomThumbnail || Boolean(coverAutoGenerated));
+}
+
+export function shouldStartNewAttemptAfterEdit({ hasSelectedFile = false, editedAfterFailure = false } = {}) {
+  return Boolean(hasSelectedFile || editedAfterFailure);
+}
+
+/**
+ * Choose which pool Creator selects by default: keep the creator's current
+ * choice if still offered, otherwise restore their last saved pool choice,
+ * otherwise prefer the first configured multi-node hosting pool over
+ * "This Home's pool".
+ */
+export function chooseDefaultPoolDid(pools, previousPoolDid = "", storedPoolDid = "") {
+  const list = Array.isArray(pools) ? pools : [];
+  if (!list.length) return "";
+  const retained = previousPoolDid && list.find((pool) => pool?.poolDid === previousPoolDid);
+  if (retained) return retained.poolDid;
+  const restored = storedPoolDid && list.find((pool) => pool?.poolDid === storedPoolDid);
+  if (restored) return restored.poolDid;
+  const external = list.find((pool) => pool?.label && pool.label !== "This Home's pool");
+  return (external || list[0]).poolDid || "";
+}
 
 export function creatorRecoveryCoverageNotice(coverage) {
   if (!coverage || typeof coverage !== "object") {
@@ -190,7 +343,7 @@ const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
 const LOCALHOST_LIBRARY_URI_PREFIX = "localhost://";
 const LOCALHOST_LIBRARY_URI_MAX_LEN = 512;
 const LOCALHOST_HANDOFF_CONTROL_CHARS = /[\x00-\x1F\x7F-\u009F]/;
-const LISTING_URI_RE = /^(?:elastos|ipfs):\/\//i;
+const LISTING_URI_RE = /^(?:elastos|ipfs):\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 
 /** Total Library handoff URI length including the `localhost://` prefix (max 512). */
 export function creatorHandoffUriWithinBounds(uri) {
@@ -370,16 +523,36 @@ export function targetUriFor(rootUri, fileName) {
   return `${root}/Creator/${name}`;
 }
 
-/**
- * "media" for video/audio (plays in Elacity Player once protected); "object"
- * for everything else (opens in Elacity Reader once protected).
- */
+/** Runtime protects video and audio as media and everything else as objects. */
 export function classifyProtection(mime) {
   const value = String(mime || "");
   if (value.startsWith("video/") || value.startsWith("audio/")) {
     return "media";
   }
   return "object";
+}
+
+const MEDIA_TYPES = new Set(Object.values(PROTECTABLE_MIME).filter((type) => classifyProtection(type) === "media"));
+// Reader supports a subset of the objects Runtime can protect. Keep this
+// list in sync with the Reader renderer through creator.test.mjs.
+const READER_TYPES = new Set([
+  "application/epub+zip", "application/json", "application/pdf", "image/gif",
+  "image/jpeg", "image/png", "text/markdown", "text/plain",
+]);
+
+export function creatorViewerForMime(mime) {
+  if (typeof mime !== "string") return "";
+  const type = mime.split(";")[0].trim().toLowerCase();
+  if (MEDIA_TYPES.has(type)) return "elacity-player";
+  return READER_TYPES.has(type) ? "elacity-reader" : "";
+}
+
+function viewerHint(mime) {
+  switch (creatorViewerForMime(mime)) {
+    case "elacity-player": return "plays in Elacity Player";
+    case "elacity-reader": return "opens in Elacity Reader";
+    default: return "Viewer unavailable for this format";
+  }
 }
 
 /** Read localStorage safely in sandboxed Home iframes where the getter throws SecurityError. */
@@ -546,17 +719,25 @@ export function awaitHomeOpenTargetAck({
   });
 }
 
-/** Shareable listing link once a mint is sealed (prefers published listing_uri). */
-export function listingShareLink(contentSecurity, published) {
-  const direct = String(published?.listing_uri || published?.published?.listing_uri || "").trim();
-  if (LISTING_URI_RE.test(direct)) {
-    return direct;
-  }
-  const mintId = String(contentSecurity?.mint_id || published?.content_security?.mint_id || "").trim().toLowerCase();
-  if (MINT_ID_HEX_RE.test(mintId)) {
-    return `elastos://${mintId}`;
-  }
-  return "";
+// Marketplace imports a listing by CID. A mint ID only identifies an item
+// on a Home that already knows the listing.
+export function listingShareLink(published) {
+  const uri = String(published?.listing_uri || published?.published?.listing_uri || "").trim();
+  return LISTING_URI_RE.test(uri) ? uri : "";
+}
+
+// Route on Runtime's settled asset, even when Library returns a .ddrm file.
+// Home launches the viewer, which asks Runtime for a fresh access decision.
+export function publishedViewer(published) {
+  const security = published?.content_security;
+  const identity = published?.object?.metadata?.protected_content;
+  const mintId = security?.mint_id;
+  if (security?.status !== "runtime_custody_available" ||
+      typeof mintId !== "string" || !MINT_ID_HEX_RE.test(mintId) ||
+      (identity && identity.mint_id !== mintId) ||
+      (identity?.asset_mime && identity.asset_mime !== security.asset_mime)) return null;
+  const target = creatorViewerForMime(security.asset_mime);
+  return target ? { target, query: { mint_id: mintId } } : null;
 }
 
 /** Submit control while finality is still pending (wallet or chain wait included). */
@@ -570,6 +751,7 @@ export function protectSubmitDisabled({
   royaltiesValid = true,
   poolReady = true,
   fileRefusal = false,
+  legalAttested = true,
 } = {}) {
   return Boolean(
     submitting ||
@@ -580,7 +762,8 @@ export function protectSubmitDisabled({
     !termsValid ||
     !resellerValid ||
     !royaltiesValid ||
-    !poolReady,
+    !poolReady ||
+    !legalAttested,
   );
 }
 
@@ -648,13 +831,13 @@ export function humanSize(bytes) {
  * Resolve the canonical MIME type for a chosen file. Trusts the extension
  * map for types browsers report unreliably (often "" or octet-stream);
  * otherwise falls back to the browser-reported type, then octet-stream.
- * Ported from dkms's resolveMime/EXT_MIME.
  */
 export function resolveMime(file) {
-  const name = String(file?.name || "");
+  const name = String(file?.name || "").toLowerCase();
+  if (name.endsWith(".tar.gz") || name.endsWith(".tgz")) return "application/gzip";
   const dot = name.lastIndexOf(".");
-  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
-  if (EXT_MIME[ext]) {
+  const ext = dot >= 0 ? name.slice(dot + 1) : "";
+  if (Object.hasOwn(EXT_MIME, ext)) {
     return EXT_MIME[ext];
   }
   return file?.type || "application/octet-stream";
@@ -788,6 +971,197 @@ export function scaleAmountToBaseUnits(amount, decimals, label = "This token") {
   return scaled;
 }
 
+export function computeNetCreatorAmount(priceText, token) {
+  if (!token || !Number.isInteger(token.decimals)) return "";
+  try {
+    const base = BigInt(scaleAmountToBaseUnits(priceText, token.decimals, token.symbol));
+    const net = (base * 95n) / 100n;
+    return `${formatBaseUnits(net.toString(), token.decimals)} ${token.symbol}`;
+  } catch {
+    return "";
+  }
+}
+
+export function resaleSplitCopy(resellerCutUnits) {
+  const units = Number.isFinite(resellerCutUnits) ? resellerCutUnits : 900;
+  if (units < 0 || units > 950) {
+    return "Maximum reseller share is 95% (contract limit).";
+  }
+  const resellerPct = Number((units / 10).toFixed(1));
+  const royaltyPct = Number(((1000 - units) / 10).toFixed(1));
+  return `Reseller keeps ${resellerPct}% · royalty holders share ${royaltyPct}% on resales`;
+}
+
+export function computePayoutBreakdown(priceText, token, rows) {
+  const empty = { netText: "Enter a price", detailText: "", summaryText: "Enter a price", perPayee: [], isMultiPayee: false };
+  if (!token || !Number.isInteger(token.decimals)) return empty;
+  let base;
+  try {
+    base = BigInt(scaleAmountToBaseUnits(priceText, token.decimals, token.symbol));
+  } catch {
+    return empty;
+  }
+  const list = Array.isArray(rows) ? rows : [];
+  const creatorRows = list.filter((row) => row && !row.protocol);
+  const perPayee = list
+    .filter((row) => row && row.royalty !== "" && Number.isFinite(Number(row.royalty)))
+    .map((row) => {
+      const pct = Number(row.royalty);
+      const units = BigInt(Math.round(pct * 10));
+      const amount = (base * units) / 1000n;
+      const rawAddr = String(row.address || "").trim();
+      const label = row.protocol
+        ? "Protocol"
+        : /^0x[0-9a-fA-F]{40}$/.test(rawAddr)
+        ? `${rawAddr.slice(0, 6)}…${rawAddr.slice(-4)}`
+        : rawAddr || "Payee";
+      return {
+        label,
+        pct,
+        units: Number(units),
+        protocol: Boolean(row.protocol),
+        amount: `${formatBaseUnits(amount.toString(), token.decimals)} ${token.symbol}`,
+      };
+    });
+  const isMultiPayee = creatorRows.length > 1;
+  const totalNet = `${formatBaseUnits(((base * 95n) / 100n).toString(), token.decimals)} ${token.symbol}`;
+  if (isMultiPayee && perPayee.length) {
+    const parts = perPayee.map((p) => `${p.label}: ${p.amount} (${p.pct}%)`).join(" · ");
+    return {
+      netText: `${totalNet} creator pool`,
+      detailText: parts,
+      summaryText: parts,
+      perPayee,
+      isMultiPayee: true,
+    };
+  }
+  return {
+    netText: `${totalNet} per copy`,
+    detailText: "95% creator payout · 5% protocol share on primary sales",
+    summaryText: `${totalNet} per copy`,
+    perPayee,
+    isMultiPayee: false,
+  };
+}
+
+export function formatReceiptTerms(published, terms, payTokens, fallback = {}) {
+  const recorded = published?.terms || published?.content_security?.terms || null;
+  const recordedText = formatRecordedTerms(recorded, payTokens);
+  if (recordedText) return recordedText;
+  if (terms && typeof terms === "object") {
+    const copiesRaw = String(terms.copies ?? "").trim();
+    if (copiesRaw === "0x0" || copiesRaw === "0" || terms.access_method === "free") {
+      return "Free";
+    }
+    // Client-side `terms` uses human units and camelCase `payToken`; never feed
+    // it into `formatRecordedTerms`, which expects base units and `pay_token`.
+    const tokens = Array.isArray(payTokens) ? payTokens : [];
+    const wanted = String(terms.payToken || "").trim().toLowerCase();
+    const matched = wanted
+      ? tokens.find((candidate) => String(candidate.address || "").toLowerCase() === wanted)
+      : null;
+    const price = String(terms.price ?? fallback.price ?? "").trim();
+    const symbol = String(matched?.symbol || fallback.symbol || "").trim();
+    if (copiesRaw && price && symbol) {
+      return `${copiesRaw} ${copiesRaw === "1" ? "copy" : "copies"} at ${price} ${symbol}`;
+    }
+  }
+  if (fallback.isPaid === false) return "Free";
+  const copies = String(fallback.copies || "").trim();
+  const price = String(fallback.price || "").trim();
+  const symbol = String(fallback.symbol || "").trim();
+  if (copies && price && symbol) {
+    return `${copies} ${copies === "1" ? "copy" : "copies"} · ${price} ${symbol}`;
+  }
+  if (published?.content_security?.copies === "0x0") return "Free";
+  return "Published";
+}
+
+function shortPayoutAddress(address) {
+  const text = String(address || "").trim();
+  return /^0x[0-9a-fA-F]{40}$/.test(text) ? `${text.slice(0, 6)}…${text.slice(-4)}` : text;
+}
+
+export function formatReceiptProceeds(published, terms, payTokens, fallback = {}) {
+  const recorded = published?.terms || published?.content_security?.terms || null;
+  const recordedCopiesRaw = String(recorded?.copies ?? "").trim();
+  const recordedFree = recorded?.access_method === "free"
+    || recordedCopiesRaw === "0x0"
+    || recordedCopiesRaw === "0"
+    || published?.content_security?.copies === "0x0";
+  const recordedHasPaidCopies = Boolean(recordedCopiesRaw && recordedCopiesRaw !== "0x0" && recordedCopiesRaw !== "0");
+  const clientCopiesRaw = String(terms?.copies ?? "").trim();
+  const clientFree = clientCopiesRaw === "0x0"
+    || clientCopiesRaw === "0"
+    || terms?.access_method === "free";
+  if (recordedFree || (!recordedHasPaidCopies && (clientFree || fallback.isPaid === false))) {
+    return "No payment (free release)";
+  }
+
+  const payoutAddress = String(
+    published?.content_security?.seller_address
+      || published?.content_security?.settled_seller_address
+      || published?.seller_address
+      || published?.creator_account
+      || published?.creator
+      || published?.payout_address
+      || "",
+  ).trim();
+  const tokens = Array.isArray(payTokens) ? payTokens : [];
+  let priceText = "";
+  let token = null;
+  if (recorded && recorded.price !== undefined && recorded.price !== null) {
+    const wanted = String(recorded.pay_token || "").trim().toLowerCase();
+    token = wanted
+      ? tokens.find((candidate) => String(candidate.address || "").toLowerCase() === wanted)
+      : tokens[0];
+    if (token && Number.isInteger(token.decimals)) {
+      priceText = formatBaseUnits(recorded.price, token.decimals);
+    }
+  } else if (terms && typeof terms === "object" && terms.price !== undefined && terms.price !== null) {
+    const wanted = String(terms.payToken || "").trim().toLowerCase();
+    token = wanted
+      ? tokens.find((candidate) => String(candidate.address || "").toLowerCase() === wanted)
+      : null;
+    priceText = String(terms.price).trim();
+  } else {
+    priceText = String(fallback.price || "").trim();
+    const wantedSymbol = String(fallback.symbol || "").trim();
+    token = wantedSymbol ? resolveOfferedPayToken(tokens, wantedSymbol) : null;
+  }
+
+  const rawRoyalties = recorded?.royalties || terms?.royalties || null;
+  const royaltyRows = Array.isArray(rawRoyalties) && rawRoyalties.length
+    ? rawRoyalties
+      .filter((entry) => entry && Number.isFinite(Number(entry.units)))
+      .map((entry) => ({
+        address: entry.address || "",
+        royalty: Number((Number(entry.units) / 10).toFixed(2)),
+        protocol: Boolean(entry.protocol),
+      }))
+    : null;
+  const splits = published?.content_security?.payout_splits
+    || published?.payout_splits
+    || terms?.payoutSplits
+    || royaltyRows
+    || null;
+  const breakdown = token && priceText ? computePayoutBreakdown(priceText, token, splits) : null;
+  const hasNet = Boolean(breakdown && breakdown.summaryText && breakdown.summaryText !== "Enter a price");
+  const addrLabel = payoutAddress ? shortPayoutAddress(payoutAddress) : "";
+  if (addrLabel && hasNet) {
+    return breakdown.isMultiPayee
+      ? `${addrLabel} · ${breakdown.summaryText}`
+      : `${addrLabel} · ${breakdown.summaryText} (95% creator payout)`;
+  }
+  if (addrLabel) return `${addrLabel} (view in Wallet)`;
+  if (hasNet) {
+    return breakdown.isMultiPayee
+      ? breakdown.summaryText
+      : `${breakdown.summaryText} (95% creator payout)`;
+  }
+  return "Your payout wallet (view in Wallet)";
+}
+
 export function resolveOfferedPayToken(payTokens, displayedSymbol) {
   const list = Array.isArray(payTokens) ? payTokens : [];
   const selected = String(displayedSymbol || "");
@@ -809,14 +1183,8 @@ export function displayedCurrencyMatchesTerms(payTokens, displayedSymbol, terms)
 }
 
 /**
- * Builds the exact request body `publishOnce` sends to
- * `/api/provider/object/publish`. This is the one place the publish payload
- * is assembled, kept deliberately narrow and pure so a test can assert its
- * key set never grows: today's server (`LibraryPublishProtectionRequest::
- * RuntimeCustody`) accepts only `copies` and `price`, and rejects unknown
- * fields outright — so if a future edit reads title/description/thumbnail/
- * category/reseller-cut/royalties/checkbox state into this object, publishing
- * breaks immediately and loudly instead of silently leaking form state.
+ * Keep the chain terms and optional listing separate in the request sent
+ * to /api/provider/object/publish. Runtime rejects unknown fields.
  */
 export function buildPublishBody({
   uri,
@@ -926,6 +1294,15 @@ export function stagesFromProgress(progress) {
     mapped.push({ name, state });
   }
   return mapped;
+}
+
+// Reset and journal updates both replace the row's CSS class. Keep the media
+// row hidden for other files throughout the operation.
+export function progressStageClass(name, state, source) {
+  if (name === "transcode" && (fileTypeRefusal(source?.name) || !MEDIA_TYPES.has(resolveMime(source)))) {
+    return "hidden";
+  }
+  return state || "";
 }
 
 /**
@@ -1943,6 +2320,37 @@ function bootCreatorApp() {
   const els = {
     lockedShell: document.querySelector("#locked-shell"),
     shell: document.querySelector("#creator-shell"),
+    walletContextPill: document.querySelector("#wallet-context-pill"),
+    currencyBalanceHint: document.querySelector("#currency-balance-hint"),
+    studioStepper: document.querySelector("#studio-stepper"),
+    btnToStep2: document.querySelector("#btn-to-step-2"),
+    btnBackTo1: document.querySelector("#btn-back-to-1"),
+    btnToStep3: document.querySelector("#btn-to-step-3"),
+    btnBackTo2: document.querySelector("#btn-back-to-2"),
+    reviewTerms: document.querySelector("#review-terms"),
+    proceedsPreview: document.querySelector("#proceeds-preview"),
+    proceedsNetText: document.querySelector("#proceeds-net-text"),
+    proceedsDetail: document.querySelector("#proceeds-detail"),
+    reviewTitle: document.querySelector("#review-title"),
+    reviewChannel: document.querySelector("#review-channel"),
+    reviewTermsValue: document.querySelector("#review-terms-value"),
+    reviewAccessValue: document.querySelector("#review-access-value"),
+    reviewProceedsValue: document.querySelector("#review-proceeds-value"),
+    reviewPreviewValue: document.querySelector("#review-preview-value"),
+    reviewPoolValue: document.querySelector("#review-pool-value"),
+    visChain: document.querySelector("#vis-chain"),
+    visExplore: document.querySelector("#vis-explore"),
+    receiptSummaryGrid: document.querySelector("#receipt-summary-grid"),
+    previewPanel: document.querySelector("#preview-panel"),
+    titleCharCount: document.querySelector("#title-char-count"),
+    descCharCount: document.querySelector("#desc-char-count"),
+    btnCreateChannel: document.querySelector("#btn-create-channel"),
+    channelCreateConfig: document.querySelector("#channel-create-config"),
+    btnCancelChannel: document.querySelector("#btn-cancel-channel"),
+    newChannelName: document.querySelector("#new-channel-name"),
+    newChannelUri: document.querySelector("#new-channel-uri"),
+    channelCreateStatus: document.querySelector("#channel-create-status"),
+    btnDeployChannel: document.querySelector("#btn-deploy-channel"),
 
     recoveryBundleNudge: document.querySelector("#recovery-bundle-nudge"),
     recoveryBundleNudgeHeading: document.querySelector("#recovery-bundle-nudge-heading"),
@@ -1955,6 +2363,9 @@ function bootCreatorApp() {
     dropTitle: document.querySelector("#drop-title"),
     dropMetaText: document.querySelector("#drop-meta-text"),
     dropBadge: document.querySelector("#drop-badge"),
+    fileActions: document.querySelector("#file-actions"),
+    fileReplaceButton: document.querySelector("#file-replace-button"),
+    fileRemoveButton: document.querySelector("#file-remove-button"),
     fileInput: document.querySelector("#file-input"),
 
     title: document.querySelector("#title"),
@@ -1988,6 +2399,7 @@ function bootCreatorApp() {
     channelApprove: document.querySelector("#channel-approve"),
     resellField: document.querySelector("#resell-field"),
     resellerCut: document.querySelector("#reseller-cut"),
+    resellerCutHint: document.querySelector("#reseller-cut-hint"),
 
     royaltyField: document.querySelector("#royalty-field"),
     royaltyRows: document.querySelector("#royalty-rows"),
@@ -1997,12 +2409,6 @@ function bootCreatorApp() {
     aiLicensing: document.querySelector("#ai-licensing"),
     adultFlag: document.querySelector("#adult-flag"),
     legalAttest: document.querySelector("#legal-attest"),
-
-    previewSettings: document.querySelector("#preview-settings"),
-    previewEnabled: document.querySelector("#preview-enabled"),
-    previewControls: document.querySelector("#preview-controls"),
-    previewDuration: document.querySelector("#preview-duration"),
-    previewDurationDisplay: document.querySelector("#preview-duration-display"),
 
     submitButton: document.querySelector("#submit-button"),
     progressSteps: document.querySelector("#progress-steps"),
@@ -2019,7 +2425,9 @@ function bootCreatorApp() {
     mintIdText: document.querySelector("#mint-id-text"),
     listingUriText: document.querySelector("#listing-uri-text"),
     copyListingLinkButton: document.querySelector("#copy-listing-link-button"),
+    openViewerButton: document.querySelector("#open-viewer-button"),
     openLibraryButton: document.querySelector("#open-library-button"),
+    openWalletButton: document.querySelector("#open-wallet-button"),
     openMarketplaceButton: document.querySelector("#open-marketplace-button"),
     resetButton: document.querySelector("#reset-button"),
 
@@ -2041,9 +2449,15 @@ function bootCreatorApp() {
   let offeredChannels = [];
   let offeredPayTokens = [];
   let offeredPools = [];
+  let walletNetwork = null;
+  let walletBalances = [];
+  let restoringDraftChannel = false;
+  let publicMetadataGateState = "checking";
   let poolsReady = false;
   let confirmedPoolMessage = "";
   let customThumbnail = null;
+  let coverAutoGenerated = false;
+  let autoCoverSeq = 0;
   // All three are connected. The method travels with the listing terms and
   // decides the channel's `opType`: free creates no operative at all, buy once
   // creates one, and buy and resell creates one that also carries a resale cut.
@@ -2055,12 +2469,12 @@ function bootCreatorApp() {
   let recoveryStatusRequest = 0;
   const firstMintRecoveryText = els.recoveryBundleNudgeText?.textContent || "";
   let creatorKitCoverage = null;
-  // Interval id while a publish is in flight, so the side-channel progress
-  // poll is stopped whether the publish succeeds, fails or throws.
-  let progressPoll = null;
   let listed = false;
+  let activeStep = "step-choose";
+  let channelCreating = false;
   let recoveryBundleNudgeDismissed = false;
   let lastListingShareLink = "";
+  let lastViewer = null;
   let homeChromeReady = false;
   let activeStageName = "";
   // The object this run is protecting, so a recovery action targets the same
@@ -2075,10 +2489,17 @@ function bootCreatorApp() {
   let resumeTarget = null;
   // Asks for the last run again ("Check again"), whichever kind it was.
   let retryLast = null;
+  let termsEditedAfterFailure = false;
+  let restoringPreview = false;
   let feeReplacement = null;
   // Settles once the host has said which tokens a price may be in, which is
   // what a recorded price is read back in.
   let channelsReady = Promise.resolve();
+  let drafts;
+  const clip = createClipControls(document, () => {
+    if (!restoringPreview) invalidateRetryAfterEdit();
+    refreshSubmitEnabled();
+  });
   // The public metadata consent gate; set by boot once there is a token.
   let publicIpfs = null;
 
@@ -2090,6 +2511,13 @@ function bootCreatorApp() {
       return;
     }
     els.shell.classList.remove("hidden");
+    drafts = createDrafts({
+      token: () => homeToken,
+      capture: captureDraft,
+      restore: restoreDraft,
+      refresh: refreshSubmitEnabled,
+      onSave: () => invalidateRetryAfterEdit(),
+    });
     bindEvents();
     syncMethodUI();
     seedDefaultRoyaltyRows();
@@ -2245,6 +2673,7 @@ function bootCreatorApp() {
 
   function handleCreatorShellNavigate(event) {
     if (event.origin !== "null" || event.source !== window.parent) return;
+    if (drafts.busy || finalityPending) return;
     const data = event.data;
     if (data?.type !== "elastos.creator.navigate/v1") return;
     const keys = data && typeof data === "object" ? Object.keys(data).sort() : [];
@@ -2308,6 +2737,7 @@ function bootCreatorApp() {
     libraryHandoffRevision = String(entry.revision || "").trim();
     prepareEnterTerms({ uri: entry.uri, name: entry.name, revision: entry.revision });
     libraryHandoffActive = true;
+    refreshSubmitEnabled();
     setStatus("Opened from Library. Enter listing terms, then choose Protect and list.");
   }
 
@@ -2338,10 +2768,12 @@ function bootCreatorApp() {
   // so a resumed mint is still followed while gated. With the gate off the
   // Creator is develop's: no metadata stage either.
   function showPublicIpfsGate(view) {
+    publicMetadataGateState = view.gate || "";
     const open = view.gate === "ready" || view.gate === "off";
     els.shell.classList.toggle("gated", !open);
     els.publicIpfsGate.classList.toggle("hidden", open);
-    els.publicMetadataStage?.classList.toggle("hidden", view.gate === "off");
+    els.publicMetadataStage.hidden = view.gate === "off";
+    updateStudioChrome();
     if (open) {
       if (view.gate === "ready" && view.detail && !els.statusText?.textContent?.trim()) {
         setStatus(view.detail, "ok");
@@ -2371,9 +2803,18 @@ function bootCreatorApp() {
   }
 
   // Consent and Stop live in Inbox: Home opens it for the Creator.
-  function openInboxFromHome() {
+  function openInboxFromHome(requestId = "") {
     if (!homeParentOrigin || window.top === window) return;
-    window.top.postMessage({ type: "home:open-target", target: "inbox", homeToken }, homeParentOrigin);
+    const cleanId = typeof requestId === "string" ? requestId.trim() : "";
+    const query = /^[a-zA-Z0-9._-]{1,128}$/.test(cleanId)
+      ? { notification_id: `wallet-approval-request:${cleanId}` }
+      : undefined;
+    window.top.postMessage({
+      type: "home:open-target",
+      target: "inbox",
+      ...(query ? { query } : {}),
+      homeToken,
+    }, homeParentOrigin);
   }
 
   function readText(value) {
@@ -2469,7 +2910,32 @@ function bootCreatorApp() {
 
   // Show which file a continued mint is about, in the same place a picked
   // file shows.
+
+  function invalidateRetryAfterEdit() {
+    if (submitting || finalityPending) return;
+    if (retryLast) {
+      retryLast = null;
+      termsEditedAfterFailure = true;
+      clearFailureDetails();
+      setStatus("");
+    }
+  }
+
+  function previewSelection() {
+    return clip.seconds();
+  }
+  function restorePreviewSelection(seconds, localFile = selectedFile) {
+    const source = selectedFile || resumeTarget;
+    restoringPreview = true;
+    try {
+      clip.restore(source && !fileTypeRefusal(source.name) ? resolveMime(source) : "", localFile, seconds);
+    } finally {
+      restoringPreview = false;
+    }
+  }
+
   function showResumeTarget(entry, meta) {
+    drafts.detach();
     if (feeReplacement?.uri !== entry.uri) showFeeReplacement();
     selectedFile = null;
     libraryHandoffActive = false;
@@ -2480,14 +2946,15 @@ function bootCreatorApp() {
     };
     lastTargetUri = entry.uri;
     listed = false;
+    retryLast = null;
+    termsEditedAfterFailure = false;
+    restorePreviewSelection(0);
     clearFailureDetails();
-    const kind = classifyProtection(resolveMime({ name: entry.name, type: "" }));
+    const mime = resolveMime(resumeTarget);
     els.dropTitle.textContent = entry.name;
-    els.dropMetaText.textContent = meta;
-    els.dropBadge.textContent = kind;
+    els.dropMetaText.textContent = `${meta} · ${viewerHint(mime)}`;
+    els.dropBadge.textContent = classifyProtection(mime);
     els.dropBadge.classList.remove("hidden");
-    const transcodeStage = els.progressSteps.querySelector('li[data-stage="transcode"]');
-    if (transcodeStage) transcodeStage.classList.toggle("hidden", kind !== "media");
     resetStages();
     els.successPanel.classList.add("hidden");
   }
@@ -2499,6 +2966,7 @@ function bootCreatorApp() {
     showResumeTarget(entry, "Already in your Library · resuming at its recorded terms");
     retryLast = () => resumeRecorded(entry);
     setStage("analyze", "done");
+    setActiveStep("step-publish");
     try {
       await publishWithProgress(entry.uri, { resume: true });
     } catch (error) {
@@ -2549,6 +3017,14 @@ function bootCreatorApp() {
       const file = els.fileInput.files?.[0];
       if (file) onFile(file);
     });
+    els.fileReplaceButton?.addEventListener("click", () => {
+      if (submitting || finalityPending || drafts.busy) return;
+      els.fileInput.click();
+    });
+    els.fileRemoveButton?.addEventListener("click", () => {
+      if (submitting || finalityPending || drafts.busy) return;
+      clearSelectedFile();
+    });
 
     els.thumbDrop.addEventListener("click", () => els.thumbInput.click());
     els.thumbDrop.addEventListener("keydown", (event) => {
@@ -2567,13 +3043,23 @@ function bootCreatorApp() {
       event.preventDefault();
       els.thumbDrop.classList.remove("over");
       const file = event.dataTransfer?.files?.[0];
-      if (file) setCustomThumbnail(file);
+      if (file) {
+        invalidateRetryAfterEdit();
+        setCustomThumbnail(file);
+      }
     });
-    els.thumbInput.addEventListener("change", () => setCustomThumbnail(els.thumbInput.files?.[0]));
-    els.thumbRemove.addEventListener("click", clearCustomThumbnail);
+    els.thumbInput.addEventListener("change", () => {
+      invalidateRetryAfterEdit();
+      setCustomThumbnail(els.thumbInput.files?.[0]);
+    });
+    els.thumbRemove.addEventListener("click", () => {
+      invalidateRetryAfterEdit();
+      clearCustomThumbnail();
+    });
 
     els.methodGrid.querySelectorAll(".method").forEach((card) => {
       const pick = () => {
+        invalidateRetryAfterEdit();
         accessMethod = card.dataset.method;
         syncMethodUI();
       };
@@ -2586,7 +3072,14 @@ function bootCreatorApp() {
       });
     });
 
-    els.royaltyAdd.addEventListener("click", () => addRoyaltyRow("", ""));
+    els.royaltyAdd.addEventListener("click", () => {
+      invalidateRetryAfterEdit();
+      addRoyaltyRow("", "");
+    });
+    els.royaltyRows?.addEventListener("input", invalidateRetryAfterEdit);
+    els.royaltyRows?.addEventListener("click", (event) => {
+      if (event.target?.closest?.(".ry-del")) invalidateRetryAfterEdit();
+    });
     els.poolConnectButton?.addEventListener("click", () => {
       void connectDefaultHostingPool();
     });
@@ -2594,27 +3087,82 @@ function bootCreatorApp() {
       void refreshConnectedPool();
     });
 
-    els.previewEnabled.addEventListener("change", () => {
-      els.previewControls.classList.toggle("hidden", !els.previewEnabled.checked);
+    els.title?.addEventListener("input", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.desc?.addEventListener("input", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.category?.addEventListener("change", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.adultFlag?.addEventListener("change", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.aiLicensing?.addEventListener("change", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.legalAttest?.addEventListener("change", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.studioStepper?.addEventListener("click", (event) => {
+      const btn = event.target?.closest?.("[data-step-target]");
+      if (!btn || btn.disabled) return;
+      const targetId = btn.dataset.stepTarget;
+      if (targetId === "step-done" && !listed) return;
+      if ((targetId === "step-describe" || targetId === "step-publish") && !selectedFile && !resumeTarget && !listed) {
+        requireSourceFile();
+        return;
+      }
+      setActiveStep(targetId);
     });
-    els.previewDuration.addEventListener("input", () => {
-      els.previewDurationDisplay.textContent = `${els.previewDuration.value}s`;
+    els.btnToStep2?.addEventListener("click", () => {
+      if (!selectedFile && !resumeTarget) {
+        requireSourceFile();
+        return;
+      }
+      setActiveStep("step-describe");
     });
-
-    els.copiesInput.addEventListener("input", refreshSubmitEnabled);
-    els.priceInput.addEventListener("input", refreshSubmitEnabled);
-    els.resellerCut.addEventListener("input", refreshSubmitEnabled);
+    els.btnBackTo1?.addEventListener("click", () => setActiveStep("step-choose"));
+    els.btnToStep3?.addEventListener("click", () => {
+      if (!selectedFile && !resumeTarget) {
+        requireSourceFile();
+        return;
+      }
+      setActiveStep("step-publish");
+    });
+    els.btnBackTo2?.addEventListener("click", () => setActiveStep("step-describe"));
+    els.btnCreateChannel?.addEventListener("click", () => {
+      if (!els.channelCreateConfig) return;
+      const hidden = els.channelCreateConfig.classList.toggle("hidden");
+      if (!hidden) {
+        setChannelCreateStatus("", "");
+        els.newChannelName?.focus();
+      }
+    });
+    els.btnCancelChannel?.addEventListener("click", () => {
+      if (channelCreating) return;
+      els.channelCreateConfig?.classList.add("hidden");
+      setChannelCreateStatus("", "");
+    });
+    els.btnDeployChannel?.addEventListener("click", () => {
+      void createInlineChannel();
+    });
+    document.querySelectorAll("[data-copies-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        invalidateRetryAfterEdit();
+        els.copiesInput.value = btn.dataset.copiesPreset || "";
+        refreshSubmitEnabled();
+      });
+    });
+    els.copiesInput.addEventListener("input", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.priceInput.addEventListener("input", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.resellerCut.addEventListener("input", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
     // A currency change alone can invalidate an already-typed amount (e.g.
     // more fractional digits than USDC's 6 decimals allow), so re-check.
-    els.currency.addEventListener("change", refreshSubmitEnabled);
+    els.currency.addEventListener("change", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
+    els.poolSelect.addEventListener("change", () => {
+      invalidateRetryAfterEdit();
+      writeStoredPoolDid(els.poolSelect.value || "");
+      refreshSubmitEnabled();
+    });
     els.channel.addEventListener("change", () => {
+      invalidateRetryAfterEdit();
       els.channelManual.classList.toggle(
         "hidden",
         els.channel.value !== MANUAL_CHANNEL_VALUE,
       );
       refreshSubmitEnabled();
     });
-    els.channelManualInput.addEventListener("input", refreshSubmitEnabled);
+    els.channelManualInput.addEventListener("input", () => { invalidateRetryAfterEdit(); refreshSubmitEnabled(); });
     els.channelApprove.addEventListener("click", () => {
       // Approving is the Inbox's job, not this page's: it is an operator
       // decision about letting this Home talk to an outside service, and it
@@ -2664,7 +3212,9 @@ function bootCreatorApp() {
     els.copyListingLinkButton?.addEventListener("click", () => {
       copyListingLink();
     });
+    els.openViewerButton.addEventListener("click", openViewer);
     els.openLibraryButton.addEventListener("click", openLibrary);
+    els.openWalletButton?.addEventListener("click", openWallet);
     els.openMarketplaceButton?.addEventListener("click", openMarketplace);
     els.resetButton.addEventListener("click", resetForAnotherFile);
   }
@@ -2694,11 +3244,50 @@ function bootCreatorApp() {
     setStatus("Select and copy the listing link from the success panel.", "err");
   }
 
+  const DEFAULT_DROP_META =
+    "Video, audio, images, PDFs & text open in Player/Reader; archives download for offline use · up to 200 MiB · click or drop";
+
+  function clearSelectedFile() {
+    selectedFile = null;
+    resumeTarget = null;
+    retryLast = null;
+    termsEditedAfterFailure = false;
+    libraryHandoffRevision = "";
+    libraryHandoffActive = false;
+    lastTargetUri = "";
+    lastPublishedObjectUri = "";
+    finalityPending = false;
+    listed = false;
+    els.fileInput.value = "";
+    els.dropTitle.textContent = "Choose a file";
+    els.dropMetaText.textContent = DEFAULT_DROP_META;
+    els.dropBadge.textContent = "";
+    els.dropBadge.classList.add("hidden");
+    els.drop.classList.remove("over");
+    restorePreviewSelection(0);
+    if (coverAutoGenerated) clearCustomThumbnail();
+    autoCoverSeq += 1;
+    clearFailureDetails();
+    resetStages();
+    setStatus("");
+    refreshSubmitEnabled();
+  }
+
+  function requireSourceFile() {
+    setActiveStep("step-choose");
+    setStatus("Choose a file before continuing.", "err");
+    els.drop?.focus();
+  }
+
   function onFile(file) {
     if (!file || submitting) return;
+    drafts.detach();
     showFeeReplacement();
     selectedFile = file;
     resumeTarget = null;
+    retryLast = null;
+    termsEditedAfterFailure = false;
+    restorePreviewSelection(0);
     libraryHandoffRevision = "";
     libraryHandoffActive = false;
     lastTargetUri = "";
@@ -2707,25 +3296,22 @@ function bootCreatorApp() {
     clearFailureDetails();
     listed = false;
     const mime = resolveMime(file);
-    const kind = classifyProtection(mime);
-    const opensIn = kind === "media" ? "plays in Elacity Player" : "opens in Elacity Reader";
-    els.dropTitle.textContent = file.name;
-    els.dropMetaText.textContent = `${humanSize(file.size)} · ${mime} · ${opensIn}`;
-    els.dropBadge.textContent = kind;
-    els.dropBadge.classList.remove("hidden");
-    const isMedia = kind === "media";
-    els.previewSettings.classList.toggle("hidden", !isMedia);
-    els.previewEnabled.checked = isMedia;
-    els.previewControls.classList.toggle("hidden", !isMedia);
-    // "Transcode & fragment" only applies to media; see the progress-stage
-    // mapping notes by setStage/resetStages for what this tracker can and
-    // cannot actually observe.
-    const transcodeStage = els.progressSteps.querySelector('li[data-stage="transcode"]');
-    if (transcodeStage) transcodeStage.classList.toggle("hidden", !isMedia);
-    resetStages();
     const refusal = fileTypeRefusal(file.name);
+    els.dropTitle.textContent = file.name;
+    els.dropMetaText.textContent = `${humanSize(file.size)} · ${mime}${refusal ? "" : " · " + viewerHint(mime)}`;
+    els.dropBadge.textContent = classifyProtection(mime);
+    els.dropBadge.classList.toggle("hidden", Boolean(refusal));
+    resetStages();
     setStatus(refusal, refusal ? "err" : "");
     els.successPanel.classList.add("hidden");
+    if (coverAutoGenerated) {
+      clearCustomThumbnail();
+    }
+    if (!refusal && mime.startsWith("video/") && (!customThumbnail || coverAutoGenerated)) {
+      void extractAutoVideoThumbnail(file);
+    } else {
+      autoCoverSeq += 1;
+    }
     refreshSubmitEnabled();
   }
 
@@ -2747,6 +3333,8 @@ function bootCreatorApp() {
       licensing: { ai_training: els.aiLicensing.checked },
       legal_attestation: { owns_distribution_rights: els.legalAttest.checked },
     };
+    const seconds = previewSelection();
+    if (seconds) listing.preview_seconds = seconds;
     if (customThumbnail) {
       listing.thumbnail = {
         mime: customThumbnail.type,
@@ -2803,21 +3391,170 @@ function bootCreatorApp() {
     return btoa(binary);
   }
 
-  // -- Cover thumbnail: local preview only (see #thumb-drop's hint) --------
+  async function verifyDraftSource(source) {
+    if (!creatorHandoffUriWithinBounds(source.uri) || fileTypeRefusal(source.name)) {
+      throw new Error("Open a supported file from your Library.");
+    }
+    let result;
+    try {
+      result = await providerApi("stat", { uri: source.uri });
+    } catch {
+      throw new DraftSourceError("Creator could not check the Library file. Try again or choose another file.");
+    }
+    if (!source.revision || result.object?.revision !== source.revision) {
+      throw new DraftSourceError("The draft file changed. Choose a new file before publishing.");
+    }
+  }
 
-  function setCustomThumbnail(file) {
-    if (!file || !file.type.startsWith("image/")) return;
+  // A partial form is useful even before a channel or price is valid. Only
+  // Protect and list collects and validates mint terms.
+  async function captureDraft(id) {
+    await channelsReady;
+    const preview_seconds = previewSelection();
+    if (clip.warning()) throw new Error(clip.warning());
+    if (customThumbnail && customThumbnail.size > 2 * 1024 * 1024) {
+      throw new Error("Choose a cover of 2 MB or less to save this draft.");
+    }
+    if (selectedFile) {
+      const file = selectedFile;
+      const { roots } = await providerApi("roots", {});
+      const home = roots.find((root) => root.id === "home");
+      if (!home) throw new Error("Could not find your Library folder.");
+      // The regular publish target may already contain an earlier file of
+      // this name. Each new draft gets its own Library object instead.
+      const uri = targetUriFor(home.uri, draftFileName(file.name, id));
+      const { object } = await uploadObject({ uri, file, mime: resolveMime(file) });
+      if (!object?.revision) throw new Error("Check the uploaded copy in Library before saving this draft.");
+      // Metadata may have arrived while the file was uploading.
+      const warning = clip.warning();
+      applyLibraryHandoff({ uri, name: file.name, revision: object.revision });
+      restorePreviewSelection(preview_seconds, file);
+      if (warning) throw new Error(warning);
+    }
+    if (!libraryHandoffActive || !resumeTarget) throw new Error("Choose a file to save a draft.");
+    await verifyDraftSource(resumeTarget);
+    if (clip.warning()) throw new Error(clip.warning());
+    return {
+      source: { uri: resumeTarget.uri, name: resumeTarget.name, revision: libraryHandoffRevision },
+      preview_seconds,
+      fields: {
+        title: els.title.value, description: els.desc.value, category: els.category.value,
+        access_method: accessMethod, copies: els.copiesInput.value, price: els.priceInput.value,
+        token: draftToken(selectedPayToken()), channel: els.channel.value,
+        manual: els.channel.value === MANUAL_CHANNEL_VALUE ? els.channelManualInput.value : "",
+        pool: selectedPoolDid(), reseller_cut: els.resellerCut.value,
+        adult: String(els.adultFlag.checked), ai_training: String(els.aiLicensing.checked),
+      },
+      royalties: collectRoyaltyRows().filter((row) => !row.protocol)
+        .map(({ address, royalty }) => ({ address, royalty })),
+      thumbnail: customThumbnail && { mime: customThumbnail.type, bytes_base64: await fileToBase64(customThumbnail) },
+    };
+  }
+
+  async function restoreDraft({ source, fields, royalties, thumbnail, preview_seconds }, { detailsOnly = false } = {}) {
+    if (!detailsOnly) await verifyDraftSource(source);
+    await channelsReady;
+    let unavailable = false;
+    restoringDraftChannel = true;
+    try {
+      await loadChannels();
+    } catch {
+      unavailable = true;
+      poolsReady = false;
+      offerChannelRecheck();
+    } finally {
+      restoringDraftChannel = false;
+    }
+    const cover = thumbnail && new File([Uint8Array.from(atob(thumbnail.bytes_base64), (ch) => ch.charCodeAt(0))],
+      "cover", { type: thumbnail.mime });
+    resetForAnotherFile();
+    if (!detailsOnly) applyLibraryHandoff(source);
+    els.title.value = fields.title;
+    els.desc.value = fields.description;
+    els.category.value = fields.category;
+    els.copiesInput.value = fields.copies;
+    els.priceInput.value = fields.price;
+    els.resellerCut.value = fields.reseller_cut;
+    els.adultFlag.checked = fields.adult === "true";
+    els.aiLicensing.checked = fields.ai_training === "true";
+    // Consent to distribute is a fresh decision at publish time.
+    els.legalAttest.checked = false;
+    els.royaltyRows.replaceChildren();
+    for (const { address, royalty } of royalties) addRoyaltyRow(address, royalty);
+    addRoyaltyRow("Elacity", DEFAULT_PROTOCOL_ROYALTY_PERCENT, true);
+    if (cover) setCustomThumbnail(cover);
+    els.channel.value = fields.channel;
+    els.channelManualInput.value = fields.manual;
+    els.channelManual.classList.toggle("hidden", els.channel.value !== MANUAL_CHANNEL_VALUE);
+    if (fields.token) {
+      els.currency.value = offeredPayTokens.find((token) => draftToken(token) === fields.token)?.symbol || "";
+    }
+    // Two tokens can share a symbol. Never bind a saved price to a different
+    // address or number of decimals when the select resolves that symbol.
+    const tokenChanged = fields.token && draftToken(selectedPayToken()) !== fields.token;
+    if (tokenChanged) els.currency.value = "";
+    if (fields.pool) els.poolSelect.value = fields.pool;
+    accessMethod = fields.access_method;
+    syncMethodUI();
+    setStatus("");
+    if (!detailsOnly) restorePreviewSelection(preview_seconds);
+    if (unavailable) return "Channel list unavailable. Choose Check again under Channel before publishing.";
+    if ((fields.channel && !els.channel.value) || (tokenChanged && isPaidMethod())
+        || (fields.pool && !selectedPoolDid())) {
+      return "Some saved options are unavailable. Check the channel, currency and hosting pool.";
+    }
+    return "";
+  }
+
+  // -- Cover thumbnail ------------------------------------------------------
+
+  function renderPreviewSummary() {
+    if (els.reviewPreviewValue) {
+      const secs = previewSelection();
+      els.reviewPreviewValue.textContent = secs ? `Public ${secs}s clip` : (customThumbnail ? "Cover image only" : "Off");
+    }
+  }
+
+  function setCustomThumbnail(file, { auto = false } = {}) {
+    if (!file || !file.type?.startsWith("image/")) return;
+    if (!auto) autoCoverSeq += 1;
+    clearCustomThumbnail();
     customThumbnail = file;
+    coverAutoGenerated = Boolean(auto);
     els.thumbPreviewImg.src = URL.createObjectURL(file);
     els.thumbPreviewWrap.classList.remove("hidden");
     els.thumbDrop.classList.add("hidden");
+    renderPreviewSummary();
   }
 
   function clearCustomThumbnail() {
+    autoCoverSeq += 1;
+    if (els.thumbPreviewImg.src) URL.revokeObjectURL(els.thumbPreviewImg.src);
+    els.thumbPreviewImg.removeAttribute("src");
     customThumbnail = null;
+    coverAutoGenerated = false;
     els.thumbInput.value = "";
     els.thumbPreviewWrap.classList.add("hidden");
     els.thumbDrop.classList.remove("hidden");
+    renderPreviewSummary();
+  }
+
+  // Best-effort poster extraction for videos when no manual cover is set.
+  async function extractAutoVideoThumbnail(file) {
+    const seq = ++autoCoverSeq;
+    const thumbFile = await extractVideoPosterFile(file, window);
+    if (
+      !thumbFile ||
+      !shouldApplyAutoVideoThumbnail({
+        seq,
+        currentSeq: autoCoverSeq,
+        hasCustomThumbnail: Boolean(customThumbnail),
+        coverAutoGenerated,
+      })
+    ) {
+      return;
+    }
+    setCustomThumbnail(thumbFile, { auto: true });
   }
 
   // -- Access method ---------------------------------------------------------
@@ -2827,6 +3564,10 @@ function bootCreatorApp() {
   }
 
   function syncMethodUI() {
+    if (!isPaidMethod() && !selectedPayToken() && offeredPayTokens.length) {
+      els.currency.value = offeredPayTokens[0].symbol;
+      els.priceInput.value = "";
+    }
     els.methodGrid.querySelectorAll(".method").forEach((card) => {
       const selected = card.dataset.method === accessMethod;
       card.classList.toggle("sel", selected);
@@ -2975,12 +3716,10 @@ function bootCreatorApp() {
 
   // -- Submission gate -------------------------------------------------------
 
-  // The resale royalty in deci-percent, the unit the operative factory decodes
-  // (90% is 900), so nothing converts between the number shown and the number
-  // encoded. An empty field means the default rather than nothing: a creator
-  // who cleared it has not thereby chosen to earn zero on every resale.
+  // The resale share in deci-percent, the unit the operative factory decodes
+  // (90% is 900). OperativeBuyableSellable caps MAX_RESELLER_CUT at 950 (95%).
   const RESELLER_CUT_DEFAULT = 900;
-  const RESELLER_CUT_MAX = 1000;
+  const RESELLER_CUT_MAX = 950;
 
   // Asks the host which channels this creator may publish into, and what a
   // sale may be priced in.
@@ -2997,8 +3736,11 @@ function bootCreatorApp() {
     if (!response.ok) throw new Error("Channel list unavailable.");
     const answer = await response.json();
     offeredChannels = Array.isArray(answer.channels) ? answer.channels : [];
+    walletNetwork = answer.network && typeof answer.network === "object" ? answer.network : null;
+    walletBalances = Array.isArray(answer.balances) ? answer.balances : [];
     const previousToken = selectedPayToken();
     offeredPayTokens = Array.isArray(answer.payTokens) ? answer.payTokens : [];
+    renderWalletContext();
     renderPayTokens(previousToken);
     renderPools(mintPoolChoices(answer.pools));
     if (typeof answer.reason === "string" && answer.reason) {
@@ -3064,9 +3806,12 @@ function bootCreatorApp() {
     manual.value = MANUAL_CHANNEL_VALUE;
     manual.textContent = "Type an address…";
     els.channel.append(manual);
-    // Keep a selection the creator already made across a refresh.
+    // Keep a selection the creator already made across a refresh, or pick the
+    // first owned channel automatically when creating a new release.
     if (chosen) {
       els.channel.value = chosen;
+    } else if (!restoringDraftChannel && offeredChannels.length > 0) {
+      els.channel.value = offeredChannels[0].address;
     }
     els.channelManual.classList.toggle(
       "hidden",
@@ -3101,7 +3846,8 @@ function bootCreatorApp() {
       option.textContent = token.symbol;
       els.currency.append(option);
     }
-    els.currency.value = (retainedToken || offeredPayTokens[0]).symbol;
+    els.currency.value = !previousToken && els.priceInput.value && isPaidMethod()
+      ? "" : (retainedToken || offeredPayTokens[0]).symbol;
     refreshSubmitEnabled();
   }
 
@@ -3122,8 +3868,8 @@ function bootCreatorApp() {
       els.poolSelect.append(option);
     }
     if (pools.length > 0) {
-      const retained = pools.find((pool) => pool.poolDid === previousPoolDid);
-      els.poolSelect.value = retained ? retained.poolDid : pools[0].poolDid;
+      const storedPoolDid = readStoredPoolDid();
+      els.poolSelect.value = chooseDefaultPoolDid(pools, previousPoolDid, storedPoolDid);
     }
     els.poolRow.classList.toggle("hidden", poolRowHidden(pools));
     if (pools.length && confirmedPoolMessage) {
@@ -3220,22 +3966,51 @@ function bootCreatorApp() {
 
   function refreshSubmitEnabled() {
     const source = selectedFile || resumeTarget;
+    const blocked = submitting || finalityPending;
+    drafts.update({
+      blocked,
+      ready: Boolean(source && (selectedFile || libraryHandoffActive) && !fileTypeRefusal(source.name)),
+      listed,
+    });
+    document.querySelector("#draft-note").hidden = !selectedFile || listed;
+    // Keep #recovery-actions, #fee-replacement, and #failure-details interactive
+    // while waiting on finality so creators can check status or replace a fee hash.
+    const lockInputs = drafts.busy || blocked;
+    const stepChoose = document.querySelector("#step-choose");
+    const stepDescribe = document.querySelector("#step-describe");
+    const stepPublishBack = document.querySelector("#btn-back-to-2")?.parentElement;
+    if (stepChoose) stepChoose.inert = lockInputs;
+    if (stepDescribe) stepDescribe.inert = lockInputs;
+    if (els.previewPanel) els.previewPanel.inert = lockInputs;
+    if (els.reviewTerms) els.reviewTerms.inert = lockInputs;
+    if (stepPublishBack) stepPublishBack.inert = lockInputs;
+    if (els.recoveryActions) els.recoveryActions.inert = drafts.busy || submitting;
+    const feeReplacementPanel = document.querySelector("#fee-replacement");
+    if (feeReplacementPanel) feeReplacementPanel.inert = drafts.busy || submitting;
+    els.drop.inert = drafts.busy;
+    if (els.fileActions) {
+      els.fileActions.classList.toggle("hidden", !source || listed);
+      if (els.fileReplaceButton) els.fileReplaceButton.disabled = lockInputs;
+      if (els.fileRemoveButton) els.fileRemoveButton.disabled = lockInputs;
+    }
+    updateStudioChrome();
     els.submitButton.disabled = protectSubmitDisabled({
-      submitting,
+      submitting: submitting || drafts.busy,
       finalityPending,
       listed,
       sourceReady: Boolean(source),
       fileRefusal: source ? Boolean(fileTypeRefusal(source.name)) : false,
-      termsValid: Boolean(validCopiesAndPrice()),
+      termsValid: !clip.warning() && Boolean(validCopiesAndPrice()),
       resellerValid: validResellerCut(),
       royaltiesValid: !isPaidMethod() || royaltySplitValidation(collectRoyaltyRows()).ok,
-      poolReady: poolsReady && offeredPools.length > 0,
+      poolReady: poolsReady && Boolean(selectedPoolDid()),
+      legalAttested: Boolean(els.legalAttest?.checked),
     });
   }
 
   // -- Progress tracker -------------------------------------------------------
   //
-  // One tracker, sequenced by content kind (see onFile's transcode toggle):
+  // One tracker, sequenced by content kind:
   //   media:     Analyze source -> Transcode & fragment -> Encrypt & escrow
   //              -> Store on your Home -> Assemble listing
   //   non-media: the same minus Transcode & fragment
@@ -3254,7 +4029,7 @@ function bootCreatorApp() {
   function setStage(name, state) {
     if (state === "active") activeStageName = name;
     const li = els.progressSteps.querySelector(`li[data-stage="${name}"]`);
-    if (li) li.className = state || "";
+    if (li) li.className = progressStageClass(name, state, selectedFile || resumeTarget);
   }
 
   // Paint what the server's journal says, rather than what this page guessed.
@@ -3301,6 +4076,8 @@ function bootCreatorApp() {
   async function protectAndList() {
     const source = selectedFile || resumeTarget;
     if (
+      drafts.busy ||
+      clip.warning() ||
       finalityPending ||
       submitting ||
       !source ||
@@ -3312,6 +4089,12 @@ function bootCreatorApp() {
       setStatus("Connect a hosting pool before uploading this file.", "err");
       return;
     }
+    if (!els.legalAttest?.checked) {
+      setActiveStep("step-publish");
+      setStatus("Confirm that you own or have the rights to distribute this content.", "err");
+      els.legalAttest?.focus();
+      return;
+    }
     const terms = validCopiesAndPrice();
     if (!terms) return;
     if (!displayedCurrencyMatchesTerms(offeredPayTokens, els.currency ? els.currency.value : "", terms)) {
@@ -3320,13 +4103,17 @@ function bootCreatorApp() {
     }
     finalityPending = true;
     submitting = true;
+    setActiveStep("step-publish");
     refreshSubmitEnabled();
     refreshRecoveryBundleNudge();
     setStatus("");
     clearFailureDetails();
 
     let targetUri = "";
+    let submittedDraft = null;
     try {
+      submittedDraft = drafts.snapshot();
+      await drafts.checkCurrent();
       terms.listing = await collectListing();
       // "Analyze source" covers everything up to and including the upload:
       // this client did inspect the file (resolveMime/classifyProtection)
@@ -3349,18 +4136,26 @@ function bootCreatorApp() {
             ? `Uploading ${selectedFile.name}...`
             : `Uploading ${selectedFile.name} in parts...`,
         );
-        await uploadObject({ uri: targetUri, file: selectedFile, mime });
+        const upload = await uploadObject({ uri: targetUri, file: selectedFile, mime });
+        if (terms.listing.preview_seconds) {
+          terms.sourceRevision = upload?.object?.revision;
+          if (!terms.sourceRevision) throw new Error("Check the uploaded file in Library before sharing a preview.");
+        }
       } else {
         // A continued mint: its file is already in the Library.
         targetUri = resumeTarget.uri;
         lastTargetUri = targetUri;
       }
-      // A freshly picked file is a new mint: the host sets any unfinished
-      // attempt at it aside first. Everything after this first request --
-      // polls, "Check again" -- continues the attempt it started.
-      terms.newAttempt = Boolean(selectedFile);
+      // A freshly picked file -- or a draft retry whose terms/preview changed
+      // after an earlier failed publish -- asks Runtime to set any un-sent
+      // earlier attempt aside so new terms take effect cleanly.
+      terms.newAttempt = shouldStartNewAttemptAfterEdit({
+        hasSelectedFile: Boolean(selectedFile),
+        editedAfterFailure: termsEditedAfterFailure,
+      });
+      termsEditedAfterFailure = false;
       const continued = { ...terms, newAttempt: false };
-      retryLast = () => publishWithProgress(targetUri, continued);
+      retryLast = () => publishWithProgress(targetUri, continued, submittedDraft);
       setStage("analyze", "done");
     } catch (error) {
       submitting = false;
@@ -3369,19 +4164,21 @@ function bootCreatorApp() {
       throw error;
     }
     submitting = false;
-    await publishWithProgress(targetUri, terms);
+    await publishWithProgress(targetUri, terms, submittedDraft);
   }
 
   // Everything after the file is in the Library: the publish itself, with the
   // server's own account of how far it has got painted while it runs. Shared by
   // a fresh protect and a resume, which differ only in what the request says
   // about terms.
-  async function publishWithProgress(targetUri, terms) {
+  async function publishWithProgress(targetUri, terms, submittedDraft = null) {
     if (submitting) return;
     submitting = true;
     refreshSubmitEnabled();
     setStatus("");
     clearFailureDetails();
+    let progressPoll = null;
+    let polling = false;
     try {
       // "Encrypt & escrow" starts active because at this instant it is: the
       // request has just been sent and escrow is the first thing the server
@@ -3397,15 +4194,23 @@ function bootCreatorApp() {
       // would, while the response is still outstanding.
       setStage("encrypt", "active");
       setStatus("Protecting and listing...");
-      progressPoll = window.setInterval(() => {
-        // Never allowed to disturb the publish: a failed poll means this tick
-        // says nothing, not that the publish is in trouble. The next tick, or
-        // the response itself, carries the truth.
-        providerApi("publish_progress", { uri: targetUri })
-          .then((data) => applyServerProgress(data?.progress))
-          .catch(() => {});
+      progressPoll = window.setInterval(async () => {
+        // A slow progress reply belongs to this attempt only. Keep it
+        // from repainting a finished listing or the next file.
+        if (polling || progressPoll === null) return;
+        polling = true;
+        try {
+          const data = await providerApi("publish_progress", { uri: targetUri });
+          if (progressPoll !== null) applyServerProgress(data?.progress);
+        } catch {
+          // The publish response still determines the outcome.
+        } finally {
+          polling = false;
+        }
       }, PENDING_POLL_INTERVAL_MS);
       const published = await publishUntilSettled(targetUri, terms);
+      // A fast publish may finish before the first progress poll.
+      setStage("transcode", "done");
       // A returned listing is the proof for all three server stages at once:
       // the escrow settled, the ciphertext is verifiably available, and the
       // listing projected. "publish" is no longer exempt from this.
@@ -3414,10 +4219,12 @@ function bootCreatorApp() {
       setStage("public_metadata", "done");
       setStage("assemble", "done");
 
-      const mintId = published?.content_security?.mint_id || "";
       lastPublishedObjectUri = String(published?.object?.uri || "").trim();
       resumeTarget = null;
-      showSuccess(mintId, settledFrom(published?.content_security), listingShareLink(published?.content_security, published), published?.content_security?.custody_redundancy);
+      termsEditedAfterFailure = false;
+      retryLast = null;
+      showSuccess(published, terms);
+      await drafts.published(targetUri, submittedDraft);
     } finally {
       if (progressPoll !== null) {
         window.clearInterval(progressPoll);
@@ -3502,14 +4309,14 @@ function bootCreatorApp() {
   async function publishWithRevisionRetry(targetUri, terms) {
     const stat = await providerApi("stat", { uri: targetUri });
     const boundRevision = revisionForPublish(
-      libraryHandoffActive,
-      libraryHandoffRevision,
+      Boolean(terms.sourceRevision) || libraryHandoffActive,
+      terms.sourceRevision || libraryHandoffRevision,
       stat.object?.revision,
     );
     try {
       return await publishOnce(targetUri, boundRevision, terms);
     } catch (error) {
-      if (libraryHandoffActive || !/revision/i.test(String(error?.message || ""))) {
+      if (terms.sourceRevision || libraryHandoffActive || !/revision/i.test(String(error?.message || ""))) {
         throw error;
       }
       const freshStat = await providerApi("stat", { uri: targetUri });
@@ -3611,12 +4418,20 @@ function bootCreatorApp() {
   // creator has to be able to tell the two apart, especially since a mint
   // keeps the account it started with and that account may no longer be the
   // one they would choose today.
-  function showSuccess(mintId, settled, shareLink = "", redundancy = null) {
+  function showSuccess(published, terms) {
+    const mintId = published?.content_security?.mint_id || "";
+    const settled = settledFrom(published?.content_security);
+    const redundancy = published?.content_security?.custody_redundancy;
     showFeeReplacement();
     listed = true;
+    clip.restore("", null, 0);
     finalityPending = false;
     refreshRecoveryBundleNudge();
-    lastListingShareLink = String(shareLink || listingShareLink({ mint_id: mintId }, null)).trim();
+    lastViewer = publishedViewer(published);
+    els.openViewerButton.classList.toggle("hidden", !lastViewer);
+    els.openViewerButton.disabled = !lastViewer;
+    els.openViewerButton.textContent = lastViewer?.target === "elacity-player" ? "Play" : "Open in Reader";
+    lastListingShareLink = listingShareLink(published);
     if (els.copyListingLinkButton) {
       els.copyListingLinkButton.classList.toggle("hidden", !lastListingShareLink);
       els.copyListingLinkButton.disabled = !lastListingShareLink;
@@ -3625,14 +4440,20 @@ function bootCreatorApp() {
       els.openMarketplaceButton.classList.toggle("hidden", !lastListingShareLink);
       els.openMarketplaceButton.disabled = !lastListingShareLink;
     }
+    setStatus("");
     if (settled && settled.before) {
-      setStatus("Already listed.", "ok");
       els.successTitle.textContent = "Already listed.";
       els.successDetail.textContent = settledDetail(settled);
       els.successDetail.hidden = false;
     } else {
-      setStatus("Listed for sale.", "ok");
-      els.successTitle.textContent = "Listed for sale.";
+      // Prefer Runtime's recorded terms when resuming; only describe a sale when
+      // authoritative terms (or submitted terms) offered copies.
+      const recordedTerms = published?.terms || published?.content_security?.terms || terms;
+      const isFree = recordedTerms?.access_method === "free"
+        || recordedTerms?.copies === "0x0"
+        || recordedTerms?.copies === "0";
+      const hasCopies = Boolean(recordedTerms?.copies && recordedTerms.copies !== "0x0" && recordedTerms.copies !== "0");
+      els.successTitle.textContent = !isFree && hasCopies ? "Listed for sale." : "Published.";
       els.successDetail.textContent = "";
       els.successDetail.hidden = true;
     }
@@ -3662,6 +4483,8 @@ function bootCreatorApp() {
       els.listingUriText.classList.toggle("hidden", !lastListingShareLink);
     }
     els.successPanel.classList.remove("hidden");
+    setActiveStep("step-done");
+    renderReceiptSummary(published, terms);
     refreshSubmitEnabled();
   }
 
@@ -3955,18 +4778,22 @@ function bootCreatorApp() {
 
   function resetForAnotherFile() {
     if (submitting || finalityPending) return;
+    drafts.detach();
     showFeeReplacement();
     selectedFile = null;
     resumeTarget = null;
+    restorePreviewSelection(0);
     retryLast = null;
+    termsEditedAfterFailure = false;
     libraryHandoffRevision = "";
     libraryHandoffActive = false;
     listed = false;
     lastListingShareLink = "";
+    lastViewer = null;
     finalityPending = false;
     els.fileInput.value = "";
     els.dropTitle.textContent = "Choose a file";
-    els.dropMetaText.textContent = "Supported file types · click or drop";
+    els.dropMetaText.textContent = DEFAULT_DROP_META;
     els.dropBadge.textContent = "";
     els.dropBadge.classList.add("hidden");
     els.drop.classList.remove("over");
@@ -3989,15 +4816,6 @@ function bootCreatorApp() {
     els.adultFlag.checked = false;
     els.legalAttest.checked = false;
 
-    els.previewSettings.classList.add("hidden");
-    els.previewControls.classList.add("hidden");
-    els.previewEnabled.checked = false;
-    els.previewDuration.value = "15";
-    els.previewDurationDisplay.textContent = "15s";
-
-    const transcodeStage = els.progressSteps.querySelector('li[data-stage="transcode"]');
-    if (transcodeStage) transcodeStage.classList.add("hidden");
-
     els.successPanel.classList.add("hidden");
     if (els.copyListingLinkButton) {
       els.copyListingLinkButton.classList.add("hidden");
@@ -4012,13 +4830,32 @@ function bootCreatorApp() {
       els.listingUriText.hidden = true;
       els.listingUriText.classList.add("hidden");
     }
+    if (els.receiptSummaryGrid) {
+      els.receiptSummaryGrid.replaceChildren();
+      els.receiptSummaryGrid.hidden = true;
+    }
     lastTargetUri = "";
     lastPublishedObjectUri = "";
     clearFailureDetails();
     resetStages();
+    setActiveStep("step-choose");
     setStatus("");
     refreshSubmitEnabled();
     refreshRecoveryBundleNudge();
+  }
+
+  async function openViewer() {
+    const viewer = lastViewer;
+    if (!listed || !viewer || els.openViewerButton.disabled) return;
+    els.openViewerButton.disabled = true;
+    setStatus("Opening your item...");
+    const accepted = await awaitHomeOpenTargetAck({
+      ...viewer, homeParentOrigin, homeToken, topWindow: window.top, selfWindow: window,
+    });
+    if (!listed || lastViewer !== viewer) return;
+    els.openViewerButton.disabled = false;
+    if (accepted) setStatus("");
+    else setStatus("Home could not open this item. Try again or open it from Library.", "err");
   }
 
   function openLibrary() {
@@ -4026,6 +4863,15 @@ function bootCreatorApp() {
       const query = libraryOpenQueryForObjectUri(lastPublishedObjectUri || lastTargetUri);
       window.top.postMessage(
         { type: "home:open-target", target: "library", ...(query ? { query } : {}), homeToken },
+        homeParentOrigin,
+      );
+    }
+  }
+
+  function openWallet() {
+    if (homeParentOrigin && window.top && window.top !== window) {
+      window.top.postMessage(
+        { type: "home:open-target", target: "wallet", homeToken },
         homeParentOrigin,
       );
     }
@@ -4180,10 +5026,353 @@ function bootCreatorApp() {
     return { status: response.status, responseText: text };
   }
 
+  function formatWalletUnitsDisplay(rawBalance, decimals) {
+    try {
+      const full = formatBaseUnits(rawBalance, decimals);
+      const [whole, frac = ""] = full.split(".");
+      if (!frac) return whole;
+      const trimmed = frac.slice(0, Math.min(decimals <= 6 ? 2 : 4, frac.length)).replace(/0+$/, "");
+      return trimmed ? `${whole}.${trimmed}` : whole;
+    } catch {
+      return "";
+    }
+  }
+
+  function balanceForToken(token) {
+    if (!token || !Array.isArray(walletBalances)) return "";
+    const wanted = String(token.address || "").toLowerCase();
+    const row = walletBalances.find((entry) => String(entry?.pay_token || "").toLowerCase() === wanted);
+    if (!row || row.balance == null) return "";
+    return formatWalletUnitsDisplay(row.balance, token.decimals);
+  }
+
+  function displayNetworkLabel() {
+    const label = typeof walletNetwork?.label === "string" ? walletNetwork.label.trim() : "";
+    return label || "Base";
+  }
+
+  function renderWalletContext() {
+    const networkName = displayNetworkLabel();
+    if (els.walletContextPill) {
+      const parts = offeredPayTokens
+        .map((token) => {
+          const formatted = balanceForToken(token);
+          return formatted ? `${formatted} ${token.symbol}` : "";
+        })
+        .filter(Boolean);
+      const balanceText = parts.length ? ` · ${parts.join(" · ")}` : "";
+      els.walletContextPill.replaceChildren();
+      const dot = document.createElement("span");
+      dot.className = "net-dot";
+      els.walletContextPill.append(dot, document.createTextNode(`${networkName}${balanceText}`));
+    }
+    if (els.visChain) {
+      els.visChain.textContent = `${networkName} mint`;
+      els.visChain.classList.toggle("ready", Boolean(offeredPayTokens.length));
+    }
+  }
+
+  function formatSelectedChannelLabel() {
+    const value = selectedChannel();
+    if (!value) return "Choose a channel";
+    const match = offeredChannels.find((ch) => String(ch.address || "").toLowerCase() === value.toLowerCase());
+    return match?.name ? `${match.name} (${shortAddress(value)})` : shortAddress(value);
+  }
+
+  function setActiveStep(stepId) {
+    const allowed = new Set(["step-choose", "step-describe", "step-publish", "step-done"]);
+    if (!allowed.has(stepId)) return;
+    if (stepId === "step-done" && !listed) return;
+    activeStep = stepId;
+    for (const id of allowed) {
+      const panel = document.getElementById(id);
+      if (panel) panel.classList.toggle("active", id === stepId);
+    }
+    if (els.studioStepper) {
+      els.studioStepper.querySelectorAll(".stepper-item").forEach((item) => {
+        const target = item.dataset.stepTarget;
+        const isCurrent = target === stepId;
+        item.classList.toggle("active", isCurrent);
+        if (target === "step-done") {
+          item.disabled = !listed;
+        }
+        if (isCurrent) item.setAttribute("aria-current", "step");
+        else item.removeAttribute("aria-current");
+      });
+    }
+  }
+
+  function setChannelCreateStatus(text, kind) {
+    if (!els.channelCreateStatus) return;
+    els.channelCreateStatus.textContent = text || "";
+    els.channelCreateStatus.className = `status${kind ? ` ${kind}` : ""}`;
+  }
+
+  const pendingChannelCreateIds = new Map();
+
+  function channelCreateIntentKey(name, uri) {
+    return `elastos:creator:channel-create:${name}\0${uri}`;
+  }
+
+  function getOrCreateChannelRequestId(name, uri) {
+    const key = channelCreateIntentKey(name, uri);
+    try {
+      const saved = window.sessionStorage?.getItem(key);
+      if (saved) return saved;
+    } catch {}
+    if (pendingChannelCreateIds.has(key)) return pendingChannelCreateIds.get(key);
+    const id = window.crypto?.randomUUID?.()
+      || `chan-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    pendingChannelCreateIds.set(key, id);
+    try {
+      window.sessionStorage?.setItem(key, id);
+    } catch {}
+    return id;
+  }
+
+  function clearChannelRequestId(name, uri) {
+    const key = channelCreateIntentKey(name, uri);
+    pendingChannelCreateIds.delete(key);
+    try {
+      window.sessionStorage?.removeItem(key);
+    } catch {}
+  }
+
+  async function createInlineChannel() {
+    if (channelCreating) return;
+    const name = (els.newChannelName?.value || "").trim();
+    const uri = (els.newChannelUri?.value || "").trim();
+    if (!name) {
+      setChannelCreateStatus("Enter a channel name.", "err");
+      els.newChannelName?.focus();
+      return;
+    }
+    const requestId = getOrCreateChannelRequestId(name, uri);
+    channelCreating = true;
+    if (els.btnDeployChannel) els.btnDeployChannel.disabled = true;
+    if (els.btnCancelChannel) els.btnCancelChannel.disabled = true;
+    setChannelCreateStatus("Preparing channel transaction...", "");
+    try {
+      const deadline = Date.now() + 120_000;
+      for (;;) {
+        const response = await fetch("/api/creator/channels/create", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+            "x-elastos-home-token": homeToken,
+          },
+          body: JSON.stringify({ name, uri, request_id: requestId }),
+        });
+        const answer = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(answer.error || answer.message || "Channel creation failed.");
+        }
+        if (answer.status === "confirmed" && answer.address) {
+          clearChannelRequestId(name, uri);
+          await loadChannels();
+          if (els.channel) {
+            els.channel.value = String(answer.address).toLowerCase();
+            els.channelManual?.classList.add("hidden");
+          }
+          if (els.newChannelName) els.newChannelName.value = "";
+          if (els.newChannelUri) els.newChannelUri.value = "";
+          els.channelCreateConfig?.classList.add("hidden");
+          setChannelCreateStatus("", "");
+          setStatus(`Created channel "${name}" and selected it.`, "ok");
+          refreshSubmitEnabled();
+          return;
+        }
+        if (answer.status === "declined") {
+          clearChannelRequestId(name, uri);
+          throw new Error("Channel creation was declined in your wallet.");
+        }
+        if (Date.now() >= deadline) {
+          throw new Error("Timed out waiting for channel creation. Check Wallet and try again.");
+        }
+        if (answer.status === "awaiting_approval") {
+          const where = answer.connector_id || "Wallet";
+          setChannelCreateStatus(`Approve channel creation in ${where}...`, "");
+        } else if (answer.status === "awaiting_chain_settlement" || answer.status === "awaiting_external_wallet_result") {
+          setChannelCreateStatus("Transaction signed. Waiting for network confirmation...", "");
+        }
+        await sleep(PENDING_POLL_INTERVAL_MS);
+      }
+    } catch (error) {
+      setChannelCreateStatus(String(error?.message || "Channel creation failed."), "err");
+    } finally {
+      channelCreating = false;
+      if (els.btnDeployChannel) els.btnDeployChannel.disabled = false;
+      if (els.btnCancelChannel) els.btnCancelChannel.disabled = false;
+    }
+  }
+
+  function updateStudioChrome() {
+    renderWalletContext();
+    if (els.titleCharCount && els.title) {
+      els.titleCharCount.textContent = `${els.title.value.length} / 120`;
+    }
+    if (els.descCharCount && els.desc) {
+      els.descCharCount.textContent = `${els.desc.value.length} / 2000`;
+    }
+    const token = selectedPayToken();
+    if (els.currencyBalanceHint) {
+      const available = token ? balanceForToken(token) : "";
+      els.currencyBalanceHint.textContent = available
+        ? `Available: ${available} ${token.symbol} (${displayNetworkLabel()}).`
+        : "Offered by this Home's configuration.";
+    }
+    const copiesText = (els.copiesInput?.value || "").trim();
+    document.querySelectorAll("[data-copies-preset]").forEach((btn) => {
+      btn.classList.toggle("active", copiesText === (btn.dataset.copiesPreset || ""));
+    });
+    const royaltyRows = collectRoyaltyRows();
+    const resellerUnits = resellerCutDeciPercent();
+    if (els.resellerCutHint) {
+      els.resellerCutHint.textContent = resaleSplitCopy(resellerUnits);
+    }
+    let proceedsDisplay = "Enter a price";
+    let reviewProceedsDisplay = "Enter a price";
+    if (els.proceedsPreview && els.proceedsNetText && els.proceedsDetail) {
+      if (!isPaidMethod()) {
+        els.proceedsPreview.hidden = true;
+        proceedsDisplay = "Free release";
+        reviewProceedsDisplay = "Free release";
+      } else {
+        els.proceedsPreview.hidden = false;
+        const breakdown = computePayoutBreakdown(els.priceInput?.value || "", token, royaltyRows);
+        let grossSuffix = "";
+        try {
+          const copiesRaw = (els.copiesInput?.value || "").trim();
+          if (token && /^\d+$/.test(copiesRaw)) {
+            const copiesCount = BigInt(copiesRaw);
+            const unitBase = BigInt(scaleAmountToBaseUnits(els.priceInput?.value || "", token.decimals, token.symbol));
+            if (copiesCount > 1n && unitBase > 0n) {
+              grossSuffix = ` · ${formatBaseUnits((unitBase * copiesCount).toString(), token.decimals)} ${token.symbol} gross total`;
+            }
+          }
+        } catch {}
+        proceedsDisplay = breakdown.netText;
+        reviewProceedsDisplay = breakdown.summaryText;
+        els.proceedsNetText.textContent = proceedsDisplay;
+        const primaryDetail = breakdown.detailText || "95% creator payout · 5% protocol share on primary sales";
+        els.proceedsDetail.textContent = accessMethod === "buy_and_resell"
+          ? `${primaryDetail} · ${resaleSplitCopy(resellerUnits)}${grossSuffix}`
+          : `${primaryDetail}${grossSuffix}.`;
+      }
+    }
+    const source = selectedFile || resumeTarget;
+    const mediaReady = Boolean(source) && !fileTypeRefusal(source.name);
+    const channelAddr = selectedChannel();
+    const chooseReady = mediaReady && Boolean(channelAddr)
+      && Boolean(validCopiesAndPrice()) && poolsReady && Boolean(selectedPoolDid());
+    const describeReady = Boolean(els.title?.value.trim())
+      && validResellerCut() && (!isPaidMethod() || royaltySplitValidation(royaltyRows).ok);
+    const poolLabel = !poolsReady
+      ? "Checking pools…"
+      : offeredPools.find((p) => p.poolDid === selectedPoolDid())?.label || (selectedPoolDid() ? "Default pool ready" : "Connect a hosting pool");
+    if (els.reviewTitle) els.reviewTitle.textContent = els.title?.value.trim() || "Protected content";
+    if (els.reviewChannel) els.reviewChannel.textContent = formatSelectedChannelLabel();
+    if (els.reviewTermsValue) {
+      if (!isPaidMethod()) {
+        els.reviewTermsValue.textContent = "Free access (no sale)";
+      } else {
+        const terms = validCopiesAndPrice();
+        els.reviewTermsValue.textContent = terms && token
+          ? `${els.copiesInput.value.trim()} ${els.copiesInput.value.trim() === "1" ? "copy" : "copies"} · ${terms.price} ${token.symbol}`
+          : "Enter price & copies";
+      }
+    }
+    if (els.reviewAccessValue) {
+      let accessSummary = !isPaidMethod()
+        ? "Free access (no resale)"
+        : accessMethod === "buy_and_resell"
+        ? `Buy & resell (${resaleSplitCopy(resellerUnits)})`
+        : "Buy once (no resale)";
+      if (isPaidMethod()) {
+        const rows = royaltyRows.filter((row) => row?.protocol !== true);
+        if (rows.length > 1) {
+          accessSummary += ` · ${rows.length} royalty recipients`;
+        }
+      }
+      els.reviewAccessValue.textContent = accessSummary;
+    }
+    if (els.reviewProceedsValue) {
+      els.reviewProceedsValue.textContent = reviewProceedsDisplay;
+    }
+    renderPreviewSummary();
+    if (els.reviewPoolValue) {
+      els.reviewPoolValue.textContent = poolLabel;
+    }
+    if (els.visExplore) {
+      const exploreOn = publicMetadataGateState === "ready";
+      els.visExplore.textContent = exploreOn ? "Public Explore + metadata" : "Link only — not listed in public Feed";
+      els.visExplore.classList.toggle("ready", exploreOn);
+    }
+    const stepStates = [
+      ["step-choose", chooseReady],
+      ["step-describe", describeReady],
+      ["step-publish", listed || (chooseReady && Boolean(els.legalAttest?.checked))],
+      ["step-done", listed],
+    ];
+    for (const [id, done] of stepStates) {
+      const card = document.getElementById(id);
+      if (card) card.classList.toggle("step-complete", done);
+      const pill = els.studioStepper?.querySelector(`[data-step-target="${id}"]`);
+      if (pill) pill.classList.toggle("done", done);
+    }
+    setActiveStep(activeStep);
+  }
+
+  function renderReceiptSummary(published, terms) {
+    if (!els.receiptSummaryGrid) return;
+    const token = selectedPayToken();
+    const recordedTitle = String(
+      published?.title || published?.metadata?.name || published?.listing?.title || "",
+    ).trim();
+    const recordedChannel = String(published?.channel || published?.terms?.channel || "").trim();
+    const channelMatch = recordedChannel
+      ? offeredChannels.find((ch) => String(ch.address || "").toLowerCase() === recordedChannel.toLowerCase())
+      : null;
+    const channelLabel = recordedChannel
+      ? (channelMatch?.name ? `${channelMatch.name} (${shortAddress(recordedChannel)})` : shortAddress(recordedChannel))
+      : formatSelectedChannelLabel();
+    const termsText = formatReceiptTerms(published, terms, offeredPayTokens, {
+      isPaid: isPaidMethod(),
+      copies: els.copiesInput?.value,
+      price: els.priceInput?.value,
+      symbol: token?.symbol,
+    });
+    const proceedsText = formatReceiptProceeds(published, terms, offeredPayTokens, {
+      isPaid: isPaidMethod(),
+      price: els.priceInput?.value,
+      symbol: token?.symbol,
+    });
+    const entries = [
+      ["Title", recordedTitle || els.title?.value.trim() || "Protected content"],
+      ["Channel", channelLabel],
+      ["Network", displayNetworkLabel()],
+      ["Terms", termsText],
+      ["Proceeds", proceedsText],
+      ["Listing link", lastListingShareLink ? "Ready to share" : "Saved in Library"],
+      ["Explore visibility", publicMetadataGateState === "ready" ? "Public metadata published" : "Direct link"],
+    ];
+    els.receiptSummaryGrid.replaceChildren(...entries.map(([label, value]) => {
+      const wrap = document.createElement("div");
+      const dt = document.createElement("dt");
+      dt.textContent = label;
+      const dd = document.createElement("dd");
+      dd.textContent = value;
+      wrap.append(dt, dd);
+      return wrap;
+    }));
+    els.receiptSummaryGrid.hidden = false;
+  }
+
   function uploadFailureMessage(xhr, envelope) {
     const body = String(envelope.message || envelope.error || xhr.responseText || "");
     if (xhr.status === 413 || /request entity too large|nginx/i.test(body)) {
-      return "This file is too large for the current upload service.";
+      return "This file exceeds the 200 MiB upload limit.";
     }
     return body || `Upload failed: ${xhr.status}`;
   }

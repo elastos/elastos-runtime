@@ -137,8 +137,11 @@ impl PoolSessionPolicyPort for ServerPoolPolicy {
     }
 
     /// Plan B T2.2: that pool's root key (T3.2's `own_node_key(pool)`).
+    /// Also checks this Home's own pool key + local included node when
+    /// `custody-served-pools.json` does not list the pool owner itself.
     fn own_node_key(&self, pool: &PoolDidV1) -> Option<NodePublicKey> {
-        crate::custody_consent::served_node_public_key(&self.data_dir, pool)
+        crate::custody_consent::pool_node_public_key(&self.data_dir, pool)
+            .or_else(|| crate::custody_pool_setup::own_pool_node_public_key(&self.data_dir, pool))
     }
 
     fn own_endpoint_did(&self) -> &str {
@@ -925,9 +928,10 @@ where
                     crate::custody_pool_descriptor::describe(&self.data_dir, &pool, now)
                         .map_err(|_| PoolSessionRefusal::NotReady.code())?
                         .ok_or(PoolSessionRefusal::NotEligible.code())?;
-                Ok(
-                    json!({ "descriptor_b64": b64(&descriptor.canonical_bytes().map_err(|_| INVALID_REQUEST)?) }),
-                )
+                Ok(json!({
+                    "descriptor_b64": b64(&descriptor.canonical_bytes().map_err(|_| INVALID_REQUEST)?),
+                    "supports_local_provider_v1": true,
+                }))
             }
             OP_CUSTODY_POOL_SESSION_PREPARE => {
                 let endpoint = if source.local {
@@ -988,6 +992,9 @@ where
                     .read(read_request(request)?, source, now)
                     .await
                     .map_err(refusal)?;
+                crate::protected_content_runtime::playback_telemetry::record_custody_media_part_served(
+                    sealed.len() as u64,
+                );
                 Ok(json!({ "sealed_b64": b64(&sealed) }))
             }
             OP_CUSTODY_POOL_SESSION_CLOSE => {

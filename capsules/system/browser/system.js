@@ -330,7 +330,7 @@ function configureHomeRecoverySave() {
           if (query.focus === "update" && query.settings === "about") focusUpdateCard();
           if (query.settings === "security") {
             (query.recovery === "import" ? recoveryImportInput
-              : (recoveryProfileRequired ? recoveryProfileName : recoveryDownloadButton))?.focus();
+              : (recoveryProfileRequired ? recoveryProfileName : recoveryPasswordInput || recoveryDownloadButton))?.focus();
           }
           ok = true;
         }
@@ -402,12 +402,13 @@ function focusRequestedSettingsAction() {
   }
   const action = readQueryParam("recovery") === "import"
     ? recoveryImportInput
-    : (recoveryProfileRequired ? recoveryProfileName : recoveryDownloadButton);
+    : (recoveryProfileRequired ? recoveryProfileName : recoveryPasswordInput || recoveryDownloadButton);
   if (
     requestedSettingsActionFocused
     || requestedSettingsTab !== "security"
     || !action
     || action.disabled
+    || (action === recoveryPasswordInput && recoveryDownloadButton?.disabled)
   ) {
     return;
   }
@@ -1457,7 +1458,7 @@ function configureAccountListPresses() {
   }, true);
   accountControls.addEventListener('keydown', event => {if (event.key === ' ' || event.key === 'Enter') keys.add(event.key);}, true);
   document.addEventListener('keyup', event => {if (keys.delete(event.key)) finishPress();}, true);
-  window.addEventListener('blur', () => {pointers.clear(); keys.clear(); finishPress();});
+  window.addEventListener('blur', () => {if (pointers.size) cancelClick = true; pointers.clear(); keys.clear(); finishPress();});
   accountControls.addEventListener('focusout', event => {
     if (keys.size && !accountControls.contains(event.relatedTarget)) {keys.clear(); finishPress();}
   });

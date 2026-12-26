@@ -4,7 +4,7 @@
 //! principals, proof bindings, session grants, capability scope, and audit.
 
 use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
-use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+use k256::ecdsa::{signature::hazmat::PrehashVerifier, RecoveryId, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as Sha2Digest;
 use sha3::Keccak256;
@@ -1100,11 +1100,18 @@ pub fn recover_evm_address(
     }
     let signature =
         Signature::try_from(&bytes[..64]).map_err(|err| format!("invalid EVM signature: {err}"))?;
+    if signature.normalize_s() != signature {
+        return Err("EVM signature must use canonical low-S form".to_string());
+    }
     let recovery_id = normalize_recovery_id(bytes[64])?;
     let message_hash = ethereum_signed_message_hash(message.as_bytes());
     let verifying_key = VerifyingKey::recover_from_prehash(&message_hash, &signature, recovery_id)
         .map_err(|err| format!("failed to recover EVM signer: {err}"))?;
-    let encoded = verifying_key.to_encoded_point(false);
+    // ecdsa 0.17 dropped internal verify_prehash from recover_from_prehash.
+    verifying_key
+        .verify_prehash(&message_hash, &signature)
+        .map_err(|err| format!("recovered EVM signature verification failed: {err}"))?;
+    let encoded = verifying_key.to_sec1_point(false);
     let public_key = encoded.as_bytes();
     if public_key.len() != 65 {
         return Err("unexpected recovered public key length".to_string());
@@ -1200,16 +1207,14 @@ mod tests {
 
     fn test_address(signing_key: &SigningKey) -> String {
         let verifying_key = signing_key.verifying_key();
-        let encoded = verifying_key.to_encoded_point(false);
+        let encoded = verifying_key.to_sec1_point(false);
         let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
         format!("0x{}", hex::encode(&digest[12..]))
     }
 
     fn sign_message(signing_key: &SigningKey, message: &str) -> String {
         let hash = ethereum_signed_message_hash(message.as_bytes());
-        let (signature, recovery_id) = signing_key
-            .sign_prehash_recoverable(&hash)
-            .expect("test signature should be recoverable");
+        let (signature, recovery_id) = signing_key.sign_prehash_recoverable(&hash);
         let mut bytes = signature.to_bytes().to_vec();
         bytes.push(recovery_id.to_byte());
         format!("0x{}", hex::encode(bytes))

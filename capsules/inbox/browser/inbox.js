@@ -9,6 +9,7 @@
     const state = {
       homeToken: new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "",
       entries: [],
+      historyEntries: [],
       refreshInFlight: null,
       filter: "all",
       requestedSelectionId: requestedNotificationId.trim(),
@@ -27,6 +28,8 @@
       statusText: document.getElementById("status-text"),
       pendingCount: document.getElementById("pending-count"),
       reviewCount: document.getElementById("review-count"),
+      permissionsCount: document.getElementById("permissions-count"),
+      historyCount: document.getElementById("history-count"),
       refresh: document.getElementById("refresh"),
       entryRows: document.getElementById("entry-rows"),
       entryDetail: document.getElementById("entry-detail"),
@@ -79,6 +82,7 @@
             const payload = await api("/api/apps/inbox/summary");
             if (current() && !elements.refresh.disabled) {
               state.entries = inboxEntries(payload);
+              state.historyEntries = approvalHistoryEntries(payload);
               state.walletSession = payload.wallet_session === true;
               state.requestedSelectionId = data.query.notification_id;
               state.selectedId = "";
@@ -164,10 +168,9 @@
       if (presentation !== "rail" || window.parent === window) {
         return;
       }
-      const unreadPending = state.entries.filter((entry) => entry && (!entry.read || entry.kind === "hosted_route_decision")).length;
       window.parent.postMessage({
         type: "inbox:pending-count",
-        count: unreadPending,
+        count: pendingRequestEntries().length,
       }, "*");
     }
 
@@ -213,7 +216,9 @@
             title: "View",
             items: [
               { label: "All", cmd: "filter-all" },
-              { label: "Needs Review", cmd: "filter-review" },
+              { label: "Pending", cmd: "filter-review" },
+              { label: "Permissions", cmd: "filter-permissions" },
+              { label: "History", cmd: "filter-history" },
             ],
           },
         ],
@@ -234,6 +239,12 @@
           return;
         case "filter-review":
           setFilter("review");
+          return;
+        case "filter-permissions":
+          setFilter("permissions");
+          return;
+        case "filter-history":
+          setFilter("history");
           return;
         default:
       }
@@ -549,6 +560,7 @@
       }
       if (generation !== state.readGeneration) return;
       state.entries = entries;
+      state.historyEntries = approvalHistoryEntries(payload);
       state.walletSession = payload.wallet_session === true;
       state.walletconnectInternet = permission;
       renderInbox();
@@ -568,6 +580,13 @@
           ? new Date(route.expires_at * 1000).toLocaleString() : "Unavailable";
         const actionId = route.status === "pending" ? `model-egress-approve:${route.id}`
           : route.status === "approved" ? `model-egress-end:${route.id}` : "";
+        const approvalSection = route.status === "pending" ? "pending"
+          : route.status === "approved" ? "permission" : "history";
+        const decisionStatus = route.status === "pending" ? "pending"
+          : route.status === "approved" ? "active"
+          : route.status === "denied" ? "declined"
+          : route.status === "ended" ? "revoked"
+          : route.status === "expired" ? "expired" : undefined;
         entries.push({
           id: `external-http-request:${route.id}`,
           kind: route.status === "pending" ? "hosted_route_decision" : "hosted_route_history",
@@ -580,6 +599,8 @@
           read: true,
           created_at: route.requested_at,
           action_ref: actionId ? { app: "inbox", action_id: actionId } : null,
+          approval_section: approvalSection,
+          decision_status: decisionStatus,
         });
       }
       return entries.filter(entry => !state.walletDecisions.has(entry.id))
@@ -601,9 +622,74 @@
       return state.refreshInFlight;
     }
 
+    function approvalHistoryEntries(payload) {
+      return (Array.isArray(payload?.approval_history) ? payload.approval_history : [])
+        .filter((entry) => entry && typeof entry.id === "string")
+        .sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+    }
+
+    function entrySection(entry) {
+      if (!entry) return "";
+      if (typeof entry.approval_section === "string" && entry.approval_section.length > 0) {
+        return entry.approval_section;
+      }
+      const actionId = String(entry?.action_ref?.action_id || "");
+      if (entry.kind === "home_update_available") return "";
+      if (["service_access_grant", "public_metadata_sharing", "public_metadata_paused",
+        "public_metadata_unreadable"].includes(entry.kind)) return "permission";
+      if (entry.kind === "browser_internet_decision") {
+        return actionId.startsWith("browser-internet-turn-off:") ? "permission" : "history";
+      }
+      if (entry.kind === "walletconnect_internet_decision") {
+        return actionId.startsWith("walletconnect-internet-turn-off:") ? "permission" : "history";
+      }
+      if (entry.kind === "hosted_route_history") {
+        return actionId.startsWith("model-egress-end:") ? "permission" : "history";
+      }
+      if (["wallet_approval_history", "service_access_history", "service_access_decision"].includes(entry.kind)) {
+        return "history";
+      }
+      return "pending";
+    }
+
+    function permissionEntries() {
+      return state.entries.filter((entry) => entrySection(entry) === "permission");
+    }
+
+    function mergedHistoryEntries() {
+      const seen = new Set();
+      const rows = [];
+      for (const entry of [...(state.historyEntries || []), ...state.entries.filter((item) => entrySection(item) === "history")]) {
+        const id = entryId(entry);
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        rows.push(entry);
+      }
+      return rows.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+    }
+
+    function decisionStatusLabel(entry) {
+      const status = String(entry?.decision_status || "").toLowerCase();
+      if (status === "active") return "Active";
+      if (status === "approved") return "Approved";
+      if (status === "completed") return "Completed";
+      if (status === "declined") return "Declined";
+      if (status === "revoked") return "Revoked";
+      if (status === "expired") return "Expired";
+      if (status === "failed") return "Failed";
+      if (status === "unknown") return "Unknown";
+      return entry?.severity === "attention" ? "Pending" : "";
+    }
+
     function filteredEntries() {
       if (state.filter === "review") {
-        return state.entries.filter((entry) => entry && entry.severity === "attention");
+        return pendingRequestEntries();
+      }
+      if (state.filter === "permissions") {
+        return permissionEntries();
+      }
+      if (state.filter === "history") {
+        return mergedHistoryEntries();
       }
       return state.entries;
     }
@@ -611,29 +697,86 @@
     function setFilter(filter) {
       state.walletAcknowledgement = null;
       state.focusWalletAcknowledgement = false;
-      state.filter = filter === "review" ? "review" : "all";
+      state.filter = filter === "review" || filter === "pending" ? "review"
+        : filter === "permissions" ? "permissions"
+        : filter === "history" ? "history"
+        : "all";
       for (const button of elements.filterButtons) {
         const active = button.dataset.filter === state.filter;
         button.classList.toggle("active", active);
         button.setAttribute("aria-pressed", active ? "true" : "false");
       }
-      elements.listTitle.textContent = state.filter === "review" ? "Needs Review" : "All";
+      elements.listTitle.textContent = state.filter === "review" ? "Pending"
+        : state.filter === "permissions" ? "Permissions"
+        : state.filter === "history" ? "History"
+        : "All";
       renderInbox();
     }
 
     function pendingRequestEntries() {
-      return state.entries.filter((entry) => entry && entry.kind !== "home_update_available" && entry.kind !== "walletconnect_internet_decision" && entry.kind !== "service_access_grant" && entry.kind !== "hosted_route_history" && entry.kind !== "browser_internet_decision");
+      const nonPendingKinds = new Set([
+        "home_update_available",
+        "service_access_grant",
+        "service_access_decision",
+        "service_access_history",
+        "wallet_approval_history",
+        "walletconnect_internet_decision",
+        "browser_internet_decision",
+        "hosted_route_history",
+        "public_metadata_sharing",
+        "public_metadata_paused",
+        "public_metadata_unreadable",
+      ]);
+      const knownPendingKinds = new Set([
+        "wallet_approval_request",
+        "service_access_request",
+        "capability_request",
+        "inspect_action_request",
+        "external_http_request",
+        "hosted_route_decision",
+        "contact_request",
+        "browser_internet_request",
+        "walletconnect_internet_request",
+        "community_presence_request",
+        "public_metadata_consent",
+        "public_metadata_stopping",
+        "custody_node_request",
+        "custody_node_approving",
+        "custody_node_resumable",
+        "custody_node_taken",
+        "custody_node_incomplete",
+      ]);
+      return state.entries.filter((entry) => {
+        if (!entry) return false;
+        if (typeof entry.approval_section === "string" && entry.approval_section.length > 0) {
+          return entry.approval_section === "pending";
+        }
+        if (nonPendingKinds.has(entry.kind)) return false;
+        const status = String(entry.status || "").toLowerCase();
+        if (status && status !== "pending" && status !== "open" && status !== "unread") {
+          return false;
+        }
+        const decisionStatus = String(entry.decision_status || "").toLowerCase();
+        if (decisionStatus && decisionStatus !== "pending") {
+          return false;
+        }
+        if (knownPendingKinds.has(entry.kind)) return true;
+        return entry.severity === "attention" && Boolean(entry?.action_ref?.action_id);
+      });
     }
 
     function renderInbox() {
       const entries = filteredEntries();
-      const attentionCount = state.entries.filter((entry) => entry && entry.severity === "attention").length;
       const pendingCount = pendingRequestEntries().length;
+      const permissionsCount = permissionEntries().length;
+      const historyCount = mergedHistoryEntries().length;
       elements.pendingCount.textContent = String(pendingCount);
       // The list shows grants and route history too; the count is only pending requests.
       elements.filterButtons.find((button) => button.dataset.filter === "all")
         ?.setAttribute("aria-label", `All, ${pendingCount} pending ${pendingCount === 1 ? "request" : "requests"}`);
-      elements.reviewCount.textContent = String(attentionCount);
+      elements.reviewCount.textContent = String(pendingCount);
+      if (elements.permissionsCount) elements.permissionsCount.textContent = String(permissionsCount);
+      if (elements.historyCount) elements.historyCount.textContent = String(historyCount);
       const requestedSelectionPresent = state.requestedSelectionId
         && entries.some((entry) => entryId(entry) === state.requestedSelectionId);
       const requestedSelectionMissing = state.requestedSelectionId
@@ -669,15 +812,50 @@
       elements.entrySplit.classList.toggle("hidden", empty);
       elements.emptyTitle.textContent =
         state.filter === "review" && state.entries.length !== 0
-          ? "No requests need review"
+          ? "No pending requests"
+          : state.filter === "permissions"
+          ? "No active permissions"
+          : state.filter === "history"
+          ? "No decision history yet"
           : "No requests";
-      setStatus(requestedSelectionMissing && state.requestedSelectionId.startsWith("wallet-approval-request:")
-        ? WALLET_REQUEST_UNAVAILABLE : pendingCount === 0 ? "" : `${pendingCount} pending.`);
+      setStatus(
+        requestedSelectionMissing && state.requestedSelectionId.startsWith("wallet-approval-request:")
+          ? WALLET_REQUEST_UNAVAILABLE
+          : state.filter === "permissions"
+          ? permissionsCount === 0
+            ? "No active permissions."
+            : `${permissionsCount} active ${permissionsCount === 1 ? "permission" : "permissions"}.`
+          : state.filter === "history"
+          ? historyCount === 0
+            ? "No decision history yet."
+            : `${historyCount} ${historyCount === 1 ? "decision" : "decisions"} in history.`
+          : pendingCount === 0
+          ? ""
+          : `${pendingCount} pending.`,
+      );
       notifyRailChrome();
     }
 
     function entryId(entry) {
       return entry && typeof entry.id === "string" ? entry.id : "";
+    }
+
+    function rowSummaryText(entry) {
+      const full = inboxEntryText(entry, "body", "This request needs your review.");
+      const lines = full
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (lines.length <= 1) {
+        return lines[0] || "This request needs your review.";
+      }
+      // Show a short summary in the list instead of repeating every fact shown in Detail.
+      const nonFact = lines.find((line) => !/^[A-Z][A-Za-z0-9 -]{0,32}: /.test(line));
+      if (nonFact) {
+        return nonFact;
+      }
+      const keyFacts = lines.filter((line) => /^(Recipient|Origin|Action|Provider|App|Amount|Asset): /.test(line));
+      return (keyFacts.length ? keyFacts.slice(0, 2) : lines.slice(0, 2)).join(" · ");
     }
 
     function createRow(entry) {
@@ -701,7 +879,7 @@
 
       const snippet = document.createElement("span");
       snippet.className = "entry-row-snippet";
-      snippet.textContent = inboxEntryText(entry, "body", "This request needs your review.");
+      snippet.textContent = rowSummaryText(entry);
 
       row.append(top, snippet);
       row.addEventListener("click", () => {
@@ -923,7 +1101,7 @@
       }
       // A request Inbox decides itself has no other app to open.
       if (entry.kind !== "browser_internet_request"
-        && !(entry.kind === "wallet_approval_request" && actionId?.startsWith("wallet-review-request:"))
+        && entry.kind !== "wallet_approval_request"
         && typeof entry.source_app === "string" && entry.source_app.trim() && entry.source_app.trim() !== "inbox") {
         // A direct-message notice opens its own conversation in Chat.
         const query = typeof actionId === "string" && actionId.startsWith("chat-open-direct:")
@@ -983,7 +1161,6 @@
       } else if (typeof actionId === "string" && actionId.startsWith("model-egress-approve:")) {
         actions.appendChild(createActionButton("Approve", actionId, "primary"));
         actions.appendChild(createActionButton("Deny", "model-egress-deny:" + actionId.slice("model-egress-approve:".length), "danger"));
-        actions.appendChild(createActionButton("End", "model-egress-end:" + actionId.slice("model-egress-approve:".length), "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("model-egress-end:")) {
         actions.appendChild(createActionButton("End", actionId, "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("hosted-http-approve:")) {
@@ -1006,7 +1183,7 @@
         actions.appendChild(createActionButton("Reject", denyId, "danger"));
       }
 
-      if (entry.kind !== "browser_internet_request" && entry.kind !== "wallet_approval_request" && entry.kind !== "capability_request" && entry.kind !== "inspect_action_request" && entry.kind !== "external_http_request" && entry.kind !== "hosted_route_decision" && entry.kind !== "hosted_route_history" && entry.kind !== "contact_request" && entry.kind !== "service_access_request" && entry.kind !== "service_access_grant" && entry.kind !== "community_presence_request" && !isCustodyRequest(entry)) {
+      if (entry.kind !== "browser_internet_request" && entry.kind !== "wallet_approval_request" && entry.kind !== "wallet_approval_history" && entry.kind !== "capability_request" && entry.kind !== "inspect_action_request" && entry.kind !== "external_http_request" && entry.kind !== "hosted_route_decision" && entry.kind !== "hosted_route_history" && entry.kind !== "contact_request" && entry.kind !== "service_access_request" && entry.kind !== "service_access_grant" && entry.kind !== "service_access_history" && entry.kind !== "community_presence_request" && !isCustodyRequest(entry)) {
         actions.appendChild(createActionButton("Dismiss", "notification-dismiss:" + entry.id));
       }
     }
@@ -1030,10 +1207,11 @@
       title.className = "entry-title";
       title.textContent = inboxEntryText(entry, "title", "Request");
       titleRow.appendChild(title);
-      if (entry.severity === "attention") {
+      const statusLabel = decisionStatusLabel(entry);
+      if (statusLabel) {
         const badge = document.createElement("span");
         badge.className = "entry-badge";
-        badge.textContent = "Review";
+        badge.textContent = statusLabel;
         titleRow.appendChild(badge);
       }
       if (!entry.read) {
@@ -1062,9 +1240,16 @@
       const actions = document.createElement("div");
       actions.className = "entry-actions";
       fillEntryActions(actions, entry);
-      elements.entryDetail.append(titleRow, time, body, actions);
+      elements.entryDetail.append(titleRow, time);
       const site = walletRequestSite(entry);
-      if (site) elements.entryDetail.insertBefore(site, actions);
+      if (site) elements.entryDetail.appendChild(site);
+      if (typeof entry.outcome === "string" && entry.outcome.trim()) {
+        const outcome = document.createElement("p");
+        outcome.className = "entry-outcome";
+        outcome.textContent = `Outcome: ${entry.outcome.trim()}`;
+        elements.entryDetail.appendChild(outcome);
+      }
+      elements.entryDetail.append(actions, body);
       if (entry.localAcknowledgement) {
         focusWalletAcknowledgement(actions);
       }

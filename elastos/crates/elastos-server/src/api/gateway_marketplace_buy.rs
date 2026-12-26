@@ -48,6 +48,10 @@ pub(crate) enum RuntimeMarketBuyRefusal {
     InsufficientAllowance,
     /// The buyer's wallet holds no native coin to pay network fees.
     InsufficientGas,
+    /// Fresh purchase blocked because metadata declares an unsupported protection format.
+    UnsupportedProtection,
+    /// Fresh purchase blocked because protection compatibility could not be verified.
+    CompatibilityUnverified,
 }
 
 impl RuntimeMarketBuyRefusal {
@@ -67,6 +71,8 @@ impl RuntimeMarketBuyRefusal {
             Self::InsufficientBalance => "insufficient_balance",
             Self::InsufficientAllowance => "insufficient_allowance",
             Self::InsufficientGas => "insufficient_gas",
+            Self::UnsupportedProtection => "unsupported_protection",
+            Self::CompatibilityUnverified => "compatibility_unverified",
         }
     }
 
@@ -200,7 +206,9 @@ async fn market_purchase_adoption_state(
     registry: &Arc<ProviderRegistry>,
     purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
 ) -> &'static str {
-    match adopt_runtime_market_purchase(state, registry, &purchase.principal_id, purchase).await {
+    match adopt_runtime_market_purchase(state, registry, &purchase.principal_id, purchase, true)
+        .await
+    {
         Ok(outcome) => {
             if let crate::protected_content_market::AdoptionOutcome::NotYet(reason) = &outcome {
                 tracing::debug!(%reason, "market purchase complete; adoption is not possible yet");
@@ -243,6 +251,7 @@ pub(crate) async fn adopt_runtime_market_purchase(
     registry: &Arc<ProviderRegistry>,
     principal_id: &str,
     record: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
+    discover: bool,
 ) -> anyhow::Result<crate::protected_content_market::AdoptionOutcome> {
     use crate::protected_content_market::AdoptionOutcome;
     if record.principal_id != principal_id {
@@ -352,11 +361,17 @@ pub(crate) async fn adopt_runtime_market_purchase(
         &profile_did,
         record,
         &dataset,
+        discover,
     )
     .await
     {
         Ok(listing) => listing,
-        Err(error) if crate::protected_content_runtime::RuntimeCustodyElsewhere::is(&error) => {
+        Err(error)
+            if crate::protected_content_runtime::RuntimeCustodyElsewhere::is(&error)
+                || error
+                    .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyUnresolved>()
+                    .is_some() =>
+        {
             return Ok(AdoptionOutcome::CustodyElsewhere)
         }
         Err(error) => return Ok(AdoptionOutcome::NotYet(format!("{error:#}"))),
@@ -1038,9 +1053,6 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     line!(),
                 ));
             }
-            // Before anything is asked of the Wallet: an item whose pool this
-            // Home cannot reach could not be opened here (Plan B T4.7).
-            runtime_market_buy_custody_guard(state, &item, &asset_uri).await?;
             let plan = read_runtime_custody_purchase_plan(state, &item, &agreed.seller).await?;
             if let Some(refusal) = runtime_market_terms_changed(&agreed, plan.as_ref()) {
                 return Err(runtime_market_buy_refused(refusal, line!()));
@@ -1056,6 +1068,46 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     line!(),
                 ));
             }
+            // Enforce one purchase eligibility rule for fresh purchases before
+            // raising any Wallet request. Existing and interrupted attempts
+            // resumed above are never blocked. Temporary hosting pool
+            // uncertainty stays non-blocking (warning only).
+            let folder_cid = asset_uri.strip_prefix("elastos://").unwrap_or(&asset_uri);
+            match super::gateway_marketplace_listing::fetch_market_shared_metadata(
+                state, folder_cid,
+            )
+            .await
+            {
+                Ok(metadata) => {
+                    let compatibility =
+                        super::gateway_marketplace_listing::classify_metadata_playback_compatibility(
+                            &metadata,
+                        );
+                    let readability =
+                        super::gateway_marketplace_listing::market_listing_readability(&metadata);
+                    match (compatibility, readability) {
+                        ("elastos", "verified") => {}
+                        ("elastos_legacy" | "incompatible_lit" | "incompatible", _) => {
+                            return Err(runtime_market_buy_refused(
+                                RuntimeMarketBuyRefusal::UnsupportedProtection,
+                                line!(),
+                            ));
+                        }
+                        _ => {
+                            return Err(runtime_market_buy_refused(
+                                RuntimeMarketBuyRefusal::CompatibilityUnverified,
+                                line!(),
+                            ));
+                        }
+                    }
+                }
+                Err(_) => {
+                    return Err(runtime_market_buy_refused(
+                        RuntimeMarketBuyRefusal::CompatibilityUnverified,
+                        line!(),
+                    ));
+                }
+            }
             // The agreed terms, as the chain spells them: equal to what the
             // buyer agreed to (checked just above), canonical, and carrying
             // the processor an ERC-20 offer pays through.
@@ -1070,32 +1122,16 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 asset_uri: &asset_uri,
                 attempt_id: &attempt_id,
             };
-            let approval_request = match plan.steps.as_slice() {
-                [approval, buy] if approval.stage == "approval" && buy.stage == "buy" => {
-                    Some(runtime_custody_purchase_transaction_request(
-                        &input.principal_id,
-                        &buyer_account,
-                        &item,
-                        &offer,
-                        &binding,
-                        approval,
-                    )?)
-                }
-                [buy] if buy.stage == "buy" => None,
-                _ => return Err(purchase_unavailable_missing!()()),
-            };
-            let buy_step = plan
-                .steps
-                .last()
-                .ok_or_else(purchase_unavailable_missing!())?;
-            let buy_request = runtime_custody_purchase_transaction_request(
+            let (approval_request, buy_request) = build_purchase_stage_requests(
+                state,
                 &input.principal_id,
                 &buyer_account,
                 &item,
                 &offer,
                 &binding,
-                buy_step,
-            )?;
+                &plan.steps,
+            )
+            .await?;
             let now = crate::auth::now_ts();
             let purchase = crate::protected_content_market::RuntimeMarketPurchaseRecord {
                 schema: crate::protected_content_market::RUNTIME_MARKET_PURCHASE_SCHEMA_V1
@@ -1172,43 +1208,6 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
         resuming,
     )
     .await
-}
-
-/// Refuse a buy, before any Wallet request, unless this Home can reach the
-/// pool that keeps the item's keys (Plan B T4.7: its own, one it serves or
-/// one it added) -- or the item is not one this Home would hold at all. It
-/// fails closed: a document, KID binding or custody state that cannot be
-/// read now is `unavailable`, and the same Buy tries again; a pool this Home
-/// cannot reach is `custody_elsewhere`.
-pub(super) async fn runtime_market_buy_custody_guard(
-    state: &GatewayState,
-    item: &crate::protected_content_market::RuntimeMarketItem,
-    asset_uri: &str,
-) -> anyhow::Result<()> {
-    let folder_cid = asset_uri
-        .strip_prefix("elastos://")
-        .ok_or_else(purchase_unavailable_missing!())?;
-    runtime_market_buy_custody_verdict(
-        runtime_market_buy_item_custody(state, item, folder_cid).await,
-    )
-}
-
-/// The guard's answer for one [`MarketItemCustody`]: only `Unresolved` is
-/// `custody_elsewhere`; `Unknown` is `unavailable` and the same Buy retries.
-pub(crate) fn runtime_market_buy_custody_verdict(custody: MarketItemCustody) -> anyhow::Result<()> {
-    match custody {
-        MarketItemCustody::Pool | MarketItemCustody::NotHeldHere => Ok(()),
-        MarketItemCustody::Unresolved => Err(runtime_market_buy_refused(
-            RuntimeMarketBuyRefusal::CustodyElsewhere,
-            line!(),
-        )),
-        MarketItemCustody::Unknown => {
-            tracing::debug!(
-                "market purchase: custody cannot be compared now; refused before payment"
-            );
-            Err(purchase_unavailable_missing!()())
-        }
-    }
 }
 
 /// Whether `attempt` has asked the Wallet for nothing yet: no stage
@@ -1303,30 +1302,17 @@ async fn drive_runtime_market_purchase(
         asset_uri: &asset_uri,
         attempt_id: &attempt_id,
     };
-    let approval_request = purchase
-        .approval_stage
-        .as_ref()
-        .map(|stage| {
-            validate_runtime_custody_purchase_stage_request(
-                &purchase.principal_id,
-                &buyer_account,
-                &purchase.item,
-                &purchase.offer,
-                &binding,
-                stage,
-                "approval",
-            )
-        })
-        .transpose()?;
-    let buy_request = validate_runtime_custody_purchase_stage_request(
+    let (approval_request, buy_request) = validate_purchase_stage_requests(
+        state,
         &purchase.principal_id,
         &buyer_account,
         &purchase.item,
         &purchase.offer,
         &binding,
+        purchase.approval_stage.as_ref(),
         &purchase.acquisition_stage,
-        "buy",
-    )?;
+    )
+    .await?;
 
     if let crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. } =
         purchase.progress
@@ -1367,6 +1353,7 @@ async fn drive_runtime_market_purchase(
                 if matches!(
                     outcome,
                     RuntimeCustodyPurchaseStageOutcome::Declined
+                        | RuntimeCustodyPurchaseStageOutcome::Expired
                         | RuntimeCustodyPurchaseStageOutcome::CannotLand
                 ) {
                     retire_runtime_market_attempt(state, &purchase)?;
@@ -1453,6 +1440,7 @@ async fn drive_runtime_market_purchase(
                 if matches!(
                     outcome,
                     RuntimeCustodyPurchaseStageOutcome::Declined
+                        | RuntimeCustodyPurchaseStageOutcome::Expired
                         | RuntimeCustodyPurchaseStageOutcome::CannotLand
                 ) {
                     retire_runtime_market_attempt(state, &purchase)?;

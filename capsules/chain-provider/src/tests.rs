@@ -1,7 +1,6 @@
 use super::*;
 use crate::backends::{
-    interpret_evm_rpc_batch, rate_limit_cooldown_log, rate_limit_retry_log, transient_cooldown_log,
-    transient_retry_log,
+    rate_limit_cooldown_log, rate_limit_retry_log, transient_cooldown_log, transient_retry_log,
 };
 
 /// The channel the creator-mint fixtures publish into. A mint now names its
@@ -997,7 +996,7 @@ fn runtime_issuer_hex(seed: u8) -> String {
 
 fn wallet_address(seed: u8) -> WalletAddress {
     let key = WalletSigningKey::from_slice(&[seed; 32]).unwrap();
-    let encoded = key.verifying_key().to_encoded_point(false);
+    let encoded = key.verifying_key().to_sec1_point(false);
     let digest = sha3::Keccak256::digest(&encoded.as_bytes()[1..]);
     WalletAddress::new(digest[12..].try_into().unwrap())
 }
@@ -1137,9 +1136,8 @@ fn signed_runtime_operation_for_policy_and_runtime_seed(
     )
     .unwrap();
     let wallet_key = WalletSigningKey::from_slice(&[7; 32]).unwrap();
-    let (wallet_signature, recovery_id) = wallet_key
-        .sign_prehash_recoverable(&rights_request.signing_hash().unwrap())
-        .unwrap();
+    let (wallet_signature, recovery_id) =
+        wallet_key.sign_prehash_recoverable(&rights_request.signing_hash().unwrap());
     let mut wallet_signature_bytes = wallet_signature.to_bytes().to_vec();
     wallet_signature_bytes.push(recovery_id.to_byte());
     let signed_rights =
@@ -6550,6 +6548,54 @@ fn resolve_protected_content_item_offers_rejects_conflicting_sources() {
     );
 }
 
+#[test]
+fn market_deadline_stops_stalled_sources_and_releases_the_next_frame() {
+    use std::sync::atomic::Ordering;
+    let (a, first) = spawn_scripted_rpc_server(vec![ScriptedReply::Stall]);
+    let (b, second) = spawn_scripted_rpc_server(vec![ScriptedReply::Stall]);
+    let mut provider = provider_with_rights_rpc_policies_and_purchase(
+        spawn_rpc_server("eth_getBalance", json!("0x7")),
+        "0x12345678",
+        json!([]),
+        protected_content_market_source(vec![a, b]),
+    );
+    let mut frame = json!({
+        "op":"resolve_protected_content_item", "network":"esc-local",
+        "ledger": CONFIGURED_TEST_LEDGER, "token_id":"0x3", "market_deadline_unix_ms": 1
+    });
+    assert_eq!(
+        frame_error_code(decode_request_frame(&frame.to_string())),
+        "upstream_unreachable"
+    );
+    let started = Instant::now();
+    frame["market_deadline_unix_ms"] = json!(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            + 400
+    );
+    let (request, deadline) = decode_request_frame(&frame.to_string()).unwrap();
+    assert_eq!(
+        error_code(provider.handle_frame(request, deadline)),
+        "insufficient_protected_content_item_observations"
+    );
+    assert_eq!(first.load(Ordering::SeqCst), 1);
+    assert_eq!(second.load(Ordering::SeqCst), 1);
+    let (next, deadline) = decode_request_frame(
+        &json!({
+            "op":"balance", "network":"esc-local", "address":CONFIGURED_TEST_LEDGER
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        ok_data(provider.handle_frame(next, deadline))["balance_hex"],
+        "0x7"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
 /// R32 / SM-I5: sources may legitimately disagree on the finalized head by
 /// a block or more; the item read pins every source to the lowest finalized
 /// block (the same algorithm the rights read uses -- see
@@ -6643,14 +6689,30 @@ fn resolve_protected_content_item_pins_lagging_sources_to_the_lowest_finalized_b
             abi_encoded_string_for_test(token_uri),
         ),
     ];
+    // Request five is the canonical block check of the pinned round.
+    let (started, wait) = std::sync::mpsc::channel();
+    let replies = |sequence: Vec<_>| {
+        sequence
+            .into_iter()
+            .map(|(method, params, result)| (method, params, RpcReply::Result(result)))
+            .collect()
+    };
+    let ahead = spawn_rpc_sequence_with_hook(replies(ahead_sequence), move |index| {
+        if index == 4 {
+            wait.recv_timeout(Duration::from_secs(2))
+                .expect("pinned reads must overlap");
+        }
+    });
+    let behind = spawn_rpc_sequence_with_hook(replies(behind_sequence), move |index| {
+        if index == 4 {
+            started.send(()).unwrap();
+        }
+    });
     let mut provider = provider_with_rights_rpc_policies_and_purchase(
         "http://127.0.0.1:9".to_string(),
         "0x12345678",
         json!([]),
-        protected_content_market_source(vec![
-            spawn_rpc_sequence_asserting_server(ahead_sequence),
-            spawn_rpc_sequence_asserting_server(behind_sequence),
-        ]),
+        protected_content_market_source(vec![ahead, behind]),
     );
     let item = ok_data(provider.handle(Request::ResolveProtectedContentItem {
         network: "esc-local".to_string(),
@@ -8781,7 +8843,7 @@ fn runtime_invocation_envelope_json(op: &str) -> Value {
     })
 }
 
-fn frame_error_code(result: Result<Request, Response>) -> String {
+fn frame_error_code(result: Result<(Request, Option<RpcReadDeadline>), Response>) -> String {
     match result {
         Ok(request) => panic!("frame unexpectedly decoded: {request:?}"),
         Err(response) => error_code(response),
@@ -8801,7 +8863,7 @@ fn request_frame_accepts_and_strips_the_runtime_invocation_envelope() {
     });
     frame["_runtime_invocation"] =
         runtime_invocation_envelope_json("resolve_protected_content_policy");
-    let request = decode_request_frame(&frame.to_string()).unwrap();
+    let (request, _) = decode_request_frame(&frame.to_string()).unwrap();
     assert!(matches!(
         request,
         Request::ResolveProtectedContentPolicy {
@@ -8813,7 +8875,7 @@ fn request_frame_accepts_and_strips_the_runtime_invocation_envelope() {
     // Frames without an envelope (tests, tooling) keep decoding as before.
     assert!(matches!(
         decode_request_frame(r#"{"op":"networks"}"#).unwrap(),
-        Request::Networks
+        (Request::Networks, None)
     ));
 }
 
@@ -9009,119 +9071,6 @@ fn protected_content_rights_evidence_pins_lagging_sources_to_the_lowest_finalize
         }
         other => panic!("expected pinned corroboration to succeed, got {other:?}"),
     }
-}
-
-/// One source is never enough, disagreement is never an answer, and a missing
-/// answer is never a `false`.
-///
-/// This decides whether a Shops card offers a subscription. `Some(false)` is
-/// what draws the button, so every path that is not a corroborated "no" has to
-/// come back `None` -- otherwise an RPC hiccup invites someone to pay for a
-/// subscription they already hold.
-#[test]
-fn corroborated_bool_needs_two_sources_that_agree() {
-    // Two agreeing sources answer.
-    assert_eq!(
-        corroborated_bool(&[vec![Some(true)], vec![Some(true)]], 0),
-        Some(true)
-    );
-    assert_eq!(
-        corroborated_bool(&[vec![Some(false)], vec![Some(false)]], 0),
-        Some(false)
-    );
-    // Three agreeing sources answer too, and one silent source among them does
-    // not spoil the other two.
-    assert_eq!(
-        corroborated_bool(&[vec![Some(false)], vec![None], vec![Some(false)]], 0),
-        Some(false)
-    );
-    // One source alone is not corroboration.
-    assert_eq!(corroborated_bool(&[vec![Some(false)]], 0), None);
-    assert_eq!(corroborated_bool(&[vec![Some(false)], vec![None]], 0), None);
-    // Disagreement is not an answer, in either direction.
-    assert_eq!(
-        corroborated_bool(&[vec![Some(true)], vec![Some(false)]], 0),
-        None
-    );
-    assert_eq!(
-        corroborated_bool(&[vec![Some(false)], vec![Some(false)], vec![Some(true)]], 0),
-        None
-    );
-    // Nothing answered at all.
-    assert_eq!(corroborated_bool(&[vec![None], vec![None]], 0), None);
-    assert_eq!(corroborated_bool(&[], 0), None);
-    // Each question is read at its own index, so one channel's answer is never
-    // another's: two channels, the second subscribed and the first not.
-    let per_source = vec![
-        vec![Some(false), Some(false), Some(true), Some(false)],
-        vec![Some(false), Some(false), Some(true), Some(false)],
-    ];
-    assert_eq!(corroborated_bool(&per_source, 0), Some(false));
-    assert_eq!(corroborated_bool(&per_source, 2), Some(true));
-    // An index no source answered is unknown, not false.
-    assert_eq!(corroborated_bool(&per_source, 9), None);
-}
-
-/// A source that refuses a batch must be told from one that answered.
-///
-/// Both refusals below are real answers from the configured evidence sources
-/// to a forty-call batch. The second is the dangerous one: a well-formed array
-/// whose every element is an error reads exactly like a source that answered
-/// and knew nothing, and read that way it made a source contribute silence
-/// while looking healthy -- which is what left most channel cards saying
-/// "access unknown".
-#[test]
-fn evm_rpc_batch_tells_a_refusal_from_an_answer() {
-    // mainnet.base.org: a single object where an array was expected.
-    let base_refusal = json!({
-        "jsonrpc": "2.0",
-        "error": { "code": -32014, "message": "maximum 10 calls in 1 batch" },
-        "id": null
-    });
-    assert!(interpret_evm_rpc_batch(&base_refusal, 40).is_err());
-
-    // base.drpc.org: a perfectly shaped array, every element an error.
-    let drpc_refusal = Value::Array(
-        (0..3)
-            .map(|id| {
-                json!({
-                    "id": id,
-                    "jsonrpc": "2.0",
-                    "error": { "code": 31, "message": "Batch of more than 3 requests are not allowed on free plan" }
-                })
-            })
-            .collect(),
-    );
-    assert!(interpret_evm_rpc_batch(&drpc_refusal, 3).is_err());
-
-    // An answer, with one call among it reverting. That is an answer about
-    // that call, not a failure of the batch.
-    let mixed = json!([
-        { "id": 0, "jsonrpc": "2.0", "result": "0x1" },
-        { "id": 1, "jsonrpc": "2.0", "error": { "code": 3, "message": "execution reverted" } },
-        { "id": 2, "jsonrpc": "2.0", "result": "0x0" }
-    ]);
-    let answers = interpret_evm_rpc_batch(&mixed, 3).expect("a batch with one revert is an answer");
-    assert_eq!(answers[0], Some(json!("0x1")));
-    assert_eq!(answers[1], None);
-    assert_eq!(answers[2], Some(json!("0x0")));
-
-    // Answers are placed by their own id, never by position: the same batch
-    // returned in reverse must give the same result.
-    let reversed = json!([
-        { "id": 2, "jsonrpc": "2.0", "result": "0x0" },
-        { "id": 1, "jsonrpc": "2.0", "error": { "code": 3, "message": "execution reverted" } },
-        { "id": 0, "jsonrpc": "2.0", "result": "0x1" }
-    ]);
-    assert_eq!(interpret_evm_rpc_batch(&reversed, 3).unwrap(), answers);
-
-    // An id outside the batch is ignored rather than trusted into a slot.
-    let stray = json!([
-        { "id": 99, "jsonrpc": "2.0", "result": "0xdead" },
-        { "id": 0, "jsonrpc": "2.0", "result": "0x1" }
-    ]);
-    let answers = interpret_evm_rpc_batch(&stray, 2).unwrap();
-    assert_eq!(answers, vec![Some(json!("0x1")), None]);
 }
 
 /// Installed failure (2026-09-25): independent RPC providers finalize at

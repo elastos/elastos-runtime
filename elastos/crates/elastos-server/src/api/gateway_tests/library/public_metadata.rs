@@ -260,6 +260,8 @@ async fn public_tail(seed: u8, name: &str, cover: bool) -> PublicTail {
                 mime: "image/png".into(),
                 bytes: b"public cover bytes".to_vec(),
             }),
+            preview_seconds: None,
+            preview: None,
             royalties: Vec::new(),
             access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce,
             reseller_cut: None,
@@ -842,6 +844,8 @@ async fn public_progress_reports_metadata_stage() {
 fn public_inbox_card_states_public_metadata() {
     let request = |reason: &str| SystemWalletApprovalSummary {
         wallet_outcome: None,
+        effect_outcome: None,
+        product_operation: None,
         requesting_app_name: None,
         requesting_origin: None,
         request_id: format!("wallet-request:{}", reason.len()),
@@ -861,6 +865,9 @@ fn public_inbox_card_states_public_metadata() {
         completed_at: None,
         approved_at: None,
         transaction_hash: None,
+        client_intent_id: None,
+        send_to: None,
+        send_value_hex: None,
     };
     let mut notifications = HomeNotificationsSummary::default();
     append_wallet_approval_notifications(
@@ -892,6 +899,8 @@ fn public_inbox_line_only_when_offered() {
         &mut notifications,
         vec![SystemWalletApprovalSummary {
             wallet_outcome: None,
+            effect_outcome: None,
+            product_operation: None,
             requesting_app_name: None,
             requesting_origin: None,
             request_id: "wallet-request:closed".to_string(),
@@ -911,6 +920,9 @@ fn public_inbox_line_only_when_offered() {
             completed_at: None,
             approved_at: None,
             transaction_hash: None,
+            client_intent_id: None,
+            send_to: None,
+            send_value_hex: None,
         }],
         false,
     );

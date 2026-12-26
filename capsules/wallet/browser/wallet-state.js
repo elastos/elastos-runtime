@@ -1,5 +1,6 @@
 import {
   BALANCE_NETWORKS,
+  ERC20_BALANCE_TOKENS,
   isEvmChainNamespace,
   parseBalanceValue,
   readText,
@@ -28,7 +29,48 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
     if (balanceTargets.length === 0) {
       return [];
     }
-    return Promise.all(balanceTargets.map(loadAccountBalance));
+    const tokenTargets = balanceTargets.flatMap((target) =>
+      ERC20_BALANCE_TOKENS
+        .filter((token) => token.chainNamespace === target.chain_namespace)
+        .map((token) => ({ account: target, token })),
+    );
+    const [nativeRows, tokenRows] = await Promise.all([
+      Promise.all(balanceTargets.map(loadAccountBalance)),
+      Promise.all(tokenTargets.map(({ account, token }) => loadTokenBalance(account, token))),
+    ]);
+    return [...nativeRows, ...tokenRows.filter(Boolean)];
+  }
+
+  async function loadTokenBalance(account, token) {
+    try {
+      const payload = await fetchJson("/api/apps/wallet/wallet/token-balance", {
+        method: "POST",
+        headers: shellHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          network: token.network,
+          address: account.address,
+          token_address: token.tokenAddress,
+        }),
+      });
+      if (payload.status !== "ok") {
+        return null;
+      }
+      const data = payload.data || {};
+      const rawValue = parseBalanceValue(data.balance_hex);
+      return {
+        account,
+        balance_key: `${balanceKey(account.chain_namespace, account.address)}:${token.tokenAddress.toLowerCase()}`,
+        token_address: token.tokenAddress,
+        symbol: token.symbol,
+        decimals: token.decimals,
+        amount: unitsToNumber(rawValue, token.decimals),
+        rawValue,
+        available: true,
+        note: "",
+      };
+    } catch (_) {
+      return null;
+    }
   }
 
   function balanceTargetsForAccounts(accounts) {

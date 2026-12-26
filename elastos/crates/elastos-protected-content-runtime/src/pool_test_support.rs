@@ -34,12 +34,7 @@ pub(crate) fn release_for(
         .operation
         .verify(RuntimeIssuerPolicyV1::Declared, fixture.now + 3)
         .unwrap();
-    let recipient = operation
-        .statement()
-        .rights_request()
-        .request()
-        .recipients()[0]
-        .clone();
+    let recipient = operation.rights_request().request().recipients()[0].clone();
     let now = fixture.now;
     let contributions = [1u8, 2]
         .into_iter()

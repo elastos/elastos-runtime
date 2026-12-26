@@ -7,6 +7,7 @@
 //! Providers are registered at startup and can be dynamically added/removed.
 
 pub mod bridge;
+mod decrypt_sandbox;
 pub mod dispatch;
 mod lifecycle;
 #[cfg(target_os = "linux")]

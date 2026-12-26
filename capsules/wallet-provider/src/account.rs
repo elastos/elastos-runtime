@@ -2,8 +2,7 @@ use super::*;
 use elastos_wallet_contract::is_eip155_namespace;
 
 const TRANSACTION_INTENT: &str = "transaction_intent";
-use k256::ecdsa::SigningKey;
-use rand::rngs::OsRng;
+use k256::{ecdsa::SigningKey, elliptic_curve::Generate};
 use serde_json::{json, Value};
 
 impl WalletProvider {
@@ -175,8 +174,7 @@ impl WalletProvider {
 
         let previous = self.store.clone();
         let now = now_ts();
-        let mut signing_key =
-            reusable_signing_key.unwrap_or_else(|| SigningKey::random(&mut OsRng));
+        let mut signing_key = reusable_signing_key.unwrap_or_else(SigningKey::generate);
         let (address, new_account_id) = loop {
             let address =
                 match managed_address_for_signing_key(&signing_key, &input.chain_namespace) {
@@ -193,7 +191,7 @@ impl WalletProvider {
             if !authority_exists {
                 break (address, new_account_id);
             }
-            signing_key = SigningKey::random(&mut OsRng);
+            signing_key = SigningKey::generate();
         };
         let private_key_bytes = signing_key.to_bytes();
         let secret = match self.encrypt_managed_key(

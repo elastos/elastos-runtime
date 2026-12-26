@@ -1478,9 +1478,8 @@ async fn release_content_key_from_remote_members(
         policy_body.chain_id(),
     )
     .unwrap();
-    let (sig, recovery_id) = wallet_sk
-        .sign_prehash_recoverable(&rights_req.signing_hash().unwrap())
-        .unwrap();
+    let (sig, recovery_id) =
+        wallet_sk.sign_prehash_recoverable(&rights_req.signing_hash().unwrap());
     let mut wallet_sig = sig.to_bytes().to_vec();
     wallet_sig.push(recovery_id.to_byte());
     let signed_rights = WalletSignedRightsRequestV2::new(rights_req.clone(), wallet_sig).unwrap();
@@ -1671,7 +1670,7 @@ async fn release_content_key_from_remote_members(
 }
 
 fn keccak_wallet_address(signing_key: &k256::ecdsa::SigningKey) -> [u8; 20] {
-    let encoded = signing_key.verifying_key().to_encoded_point(false);
+    let encoded = signing_key.verifying_key().to_sec1_point(false);
     let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
     let mut address = [0u8; 20];
     address.copy_from_slice(&digest[12..]);

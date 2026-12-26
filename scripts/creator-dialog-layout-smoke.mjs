@@ -23,12 +23,31 @@ const MIME = {
   ".svg": "image/svg+xml",
 };
 
+// Mono PCM silence, playable by the browser without external codecs.
+function wavFixture(seconds) {
+  const size = 8000 * seconds;
+  const buffer = Buffer.alloc(44 + size, 128);
+  buffer.write("RIFF", 0);
+  buffer.writeUInt32LE(size + 36, 4);
+  buffer.write("WAVEfmt ", 8);
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(1, 22);
+  buffer.writeUInt32LE(8000, 24);
+  buffer.writeUInt32LE(8000, 28);
+  buffer.writeUInt16LE(1, 32);
+  buffer.writeUInt16LE(8, 34);
+  buffer.write("data", 36);
+  buffer.writeUInt32LE(size, 40);
+  return buffer;
+}
+
 function json(res, body, status = 200) {
   const text = JSON.stringify(body);
   res.writeHead(status, {
     "access-control-allow-origin": "null",
     "access-control-allow-headers": "accept, content-type, x-elastos-home-token",
-    "access-control-allow-methods": "GET, POST, OPTIONS",
+    "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(text),
     "cache-control": "no-store",
@@ -45,12 +64,26 @@ async function readJsonBody(req) {
 
 async function run() {
   const token = "creator-dialog-layout-token";
+  const channel = "0x" + "1".repeat(40);
+  const mint_id = "b7".repeat(32);
+  const asset_mime = "video/mp4";
+  const listing_uri = "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76";
+  const publishes = [];
+  const drafts = new Map();
+  const uploads = [];
+  let revision = 0;
+  let fileRevision = "rev1";
+  const originalToken = { symbol: "ETH", decimals: 18, address: "0x" + "0".repeat(40) };
+  let payTokens = [originalToken];
+  const progressStarted = Promise.withResolvers();
+  const finishProgress = Promise.withResolvers();
+  let customPublishHandler = null;
   const server = createServer(async (req, res) => {
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
         "access-control-allow-origin": "null",
         "access-control-allow-headers": "accept, content-type, x-elastos-home-token",
-        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
         "content-length": 0,
       });
       res.end();
@@ -61,7 +94,7 @@ async function run() {
       const origin = `http://127.0.0.1:${server.address().port}`;
       const html = `<!doctype html><html><body>
         <iframe id="creator" sandbox="allow-scripts allow-forms allow-modals" style="width:100vw;height:100vh;border:0"
-          src="/apps/creator/?home_origin=${encodeURIComponent(origin)}#home_token=${encodeURIComponent(token)}"></iframe>
+          src="/apps/creator/?library_uri=localhost%3A%2F%2FUsers%2Ftest%2Fdemo.mp4&library_revision=rev1&home_origin=${encodeURIComponent(origin)}#home_token=${encodeURIComponent(token)}"></iframe>
       </body></html>`;
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(html);
@@ -97,6 +130,21 @@ async function run() {
       }
       return;
     }
+    if (url.pathname === "/api/apps/creator/drafts") {
+      if (req.headers["x-elastos-home-token"] !== token) return json(res, {}, 403);
+      if (req.method === "GET") return json(res, { schema: "elastos.creator.drafts/v1", drafts: [...drafts.values()] });
+      const { id, if_revision, draft } = await readJsonBody(req);
+      if ((drafts.get(id)?.revision ?? 0) !== if_revision) return json(res, {}, 409);
+      revision++;
+      if (draft) drafts.set(id, { id, revision, draft });
+      else drafts.delete(id);
+      return json(res, { revision });
+    }
+    if (url.pathname === "/api/provider/object/upload") {
+      uploads.push(url.searchParams.get("uri"));
+      req.resume();
+      return json(res, { status: "ok", data: { object: { revision: fileRevision } } });
+    }
     if (url.pathname === "/api/apps/creator/public-ipfs") {
       json(res, { gate_open: false });
       return;
@@ -109,11 +157,16 @@ async function run() {
       return;
     }
     if (url.pathname === "/api/creator/channels") {
-      json(res, { channels: [], payTokens: [], pools: [] });
+      if (!payTokens) return json(res, {}, 503);
+      json(res, {
+        channels: [{ name: "Studio", address: channel }],
+        payTokens,
+        pools: [{ pool_did: "did:key:fixture", label: "Test pool" }],
+      });
       return;
     }
     if (url.pathname === "/api/provider/object/roots") {
-      json(res, { status: "ok", data: { roots: ["localhost://Users/test"] } });
+      json(res, { status: "ok", data: { roots: [{ id: "home", uri: "localhost://Users/test" }] } });
       return;
     }
     if (url.pathname === "/api/provider/object/list") {
@@ -143,6 +196,31 @@ async function run() {
             : [],
         },
       });
+      return;
+    }
+    if (url.pathname === "/api/provider/object/stat") {
+      if (!fileRevision) return json(res, { status: "error", message: "Library object not found" }, 404);
+      json(res, { status: "ok", data: { object: { revision: fileRevision } } });
+      return;
+    }
+    if (url.pathname === "/api/provider/object/publish_progress") {
+      progressStarted.resolve();
+      await finishProgress.promise;
+      json(res, { status: "ok", data: { progress: { stages: [{ id: "listing", state: "active" }] } } });
+      return;
+    }
+    if (url.pathname === "/api/provider/object/publish") {
+      const body = await readJsonBody(req);
+      if (customPublishHandler) {
+        await customPublishHandler(body, req, res);
+        return;
+      }
+      publishes.push(body);
+      await progressStarted.promise;
+      json(res, { status: "ok", data: {
+        listing_uri, content_security: { mint_id, asset_mime, status: "runtime_custody_available" },
+        object: { uri: "localhost://Users/test/Videos/demo.ddrm", metadata: { protected_content: { mint_id, asset_mime } } },
+      } });
       return;
     }
     if (url.pathname.startsWith("/api/provider/object/")) {
@@ -179,6 +257,7 @@ async function run() {
     );
     await frame.locator("#unfinished-close").click();
 
+    await frame.locator('[data-step-target="step-publish"]').click();
     await frame.evaluate(() => {
       const fee = document.querySelector("#fee-replacement");
       if (fee) fee.hidden = false;
@@ -201,9 +280,426 @@ async function run() {
     assert.match(hintText || "", /Minting on Base is permanent/);
     const nudgeText = await frame.locator("#recovery-bundle-nudge-text").textContent();
     assert.match(nudgeText || "", /1 minted item/);
+    await frame.locator("#btn-back-to-2").click();
+    await frame.locator("#btn-back-to-1").click();
+    assert.equal(await frame.locator("#step-choose").isVisible(), true);
+    assert.equal(await frame.locator("#step-describe").isVisible(), false);
+    assert.equal(await frame.locator("#step-publish").isVisible(), false);
+    // Saving a partial form is separate from uploading or publishing.
+    const save = frame.locator("#save-draft-button");
+    const browse = frame.locator("#drafts-button");
+    const saved = frame.locator("#draft-status").filter({ hasText: /Draft saved/ });
+    const open = frame.locator('[data-action="open-draft"]');
+    const discard = frame.locator('[data-action="delete-draft"]');
+    const recover = frame.getByRole("button", { name: "Recover details" });
+    const handoff = (name) => frame.evaluate(({ homeToken, name }) => {
+      const query = { library_uri: `localhost://Users/test/${name}`, library_revision: "rev1" };
+      const data = { type: "elastos.creator.navigate/v1", homeToken, query };
+      window.dispatchEvent(new MessageEvent("message", { source: window.parent, origin: "null", data }));
+    }, { homeToken: token, name });
+    assert(await save.isEnabled(), "The initial Library selection enables Save draft immediately");
+    await frame.locator("#price-input").fill("0.");
+    await frame.locator("#btn-to-step-2").click();
+    assert.equal(await frame.locator("#step-describe").isVisible(), true);
+    assert.equal(await frame.locator("#step-choose").isVisible(), false);
+    await frame.locator("#title").fill("Partial film");
+    await save.click();
+    await saved.waitFor({ timeout: 5000 });
+    assert.equal(drafts.size, 1);
+    assert.equal(uploads.length, 0);
+    assert.equal(publishes.length, 0);
+    await frame.locator("#btn-back-to-1").click();
+    await frame.locator("#channel").selectOption(channel);
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#desc").fill("Updated once");
+    const poster = {
+      name: "poster.png", mimeType: "image/png",
+      buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64"),
+    };
+    const coverInput = frame.locator("#thumb-input");
+    const previewSummary = frame.locator("#review-preview-value");
+    await coverInput.setInputFiles(poster);
+    await frame.locator("#btn-to-step-3").click();
+    assert.equal(await previewSummary.innerText(), "Cover image only");
+    await frame.locator("#btn-back-to-2").click();
+    await frame.locator("#thumb-remove").click();
+    await frame.locator("#btn-to-step-3").click();
+    assert.equal(await previewSummary.innerText(), "Off");
+    await frame.locator("#btn-back-to-2").click();
+    await coverInput.setInputFiles(poster);
+    await frame.locator("#btn-to-step-3").click();
+    await frame.locator("#legal-attest").check();
+    await frame.locator("#btn-back-to-2").click();
+    await frame.locator("#btn-back-to-1").click();
+    await frame.locator("#preview-enabled").check();
+    await frame.locator("#preview-duration").press("Home");
+    await frame.locator("#preview-duration").press("ArrowRight");
+    await save.click();
+    await saved.waitFor({ timeout: 5000 });
+    assert.equal(drafts.size, 1);
+    const record = [...drafts.values()][0];
+    assert.equal(record.draft.fields.description, "Updated once");
+    assert.equal(record.draft.source.revision, "rev1");
+    assert.equal(record.draft.preview_seconds, 10);
+    record.revision = ++revision;
+    record.draft.fields.description = "Another window";
+    await save.click();
+    await frame.locator("#draft-status.err").filter({ hasText: /changed/ }).waitFor();
+    assert.equal(record.draft.fields.description, "Another window");
+    const reopened = new URL(frame.url());
+    reopened.searchParams.delete("library_uri");
+    reopened.searchParams.delete("library_revision");
+    await frame.goto(reopened.href);
+    await frame.locator("#unfinished-close").click();
+    await setPhoneFormFactor(frame, true);
+    assert(await save.isDisabled());
+    await handoff("another.mp4");
+    assert(await save.isEnabled(), "A warm Library selection enables Save draft before editing");
+    await frame.locator("#preview-enabled").check();
+    await frame.locator('[data-step-target="step-publish"]').click();
+    await frame.locator("#legal-attest").check();
+    await frame.locator('[data-step-target="step-choose"]').click();
+    await browse.click();
+    await open.waitFor();
+    assert(await recover.isHidden());
+    for (const control of [open, discard]) assert((await control.boundingBox()).height >= PHONE_TOUCH_TARGET_PX);
+    assert(await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    fileRevision = "changed";
+    await open.click();
+    await frame.locator("#draft-dialog-status.err").filter({ hasText: /file changed/ }).waitFor();
+    assert(await recover.isVisible());
+    assert.equal(await frame.locator("#drop-title").innerText(), "another.mp4");
+    fileRevision = "";
+    await open.click();
+    await frame.locator("#draft-dialog-status.err").filter({ hasText: /check the Library file/ }).waitFor({ timeout: 5000 });
+    await recover.click();
+    await frame.locator("#drafts-dialog").waitFor({ state: "hidden" });
+    assert.equal(await frame.locator("#drop-title").innerText(), "Choose a file");
+    // Missing-file guard: Continue without a file stays on Step 1 and focuses #drop.
+    await frame.locator("#btn-to-step-2").click();
+    assert.equal(await frame.locator("#step-choose").isVisible(), true);
+    assert.equal(await frame.locator("#status-text.err").innerText(), "Choose a file before continuing.");
+    assert.equal(await frame.evaluate(() => document.activeElement?.id), "drop");
+    // Details-only recovery kept title/desc/cover; verify after choosing a replacement file.
+    fileRevision = "rev1";
+    await handoff("details-check.mp4");
+    await frame.locator('[data-step-target="step-describe"]').click();
+    assert.equal(await frame.locator("#title").inputValue(), "Partial film");
+    assert.equal(await frame.locator("#desc").inputValue(), "Another window");
+    assert(await frame.locator("#thumb-preview-img").isVisible());
+    await frame.locator('[data-step-target="step-publish"]').click();
+    assert.equal(await frame.locator("#legal-attest").isChecked(), false);
+    assert(await frame.locator("#submit-button").isDisabled(), "Unchecked rights confirmation must disable submit");
+    await frame.locator('[data-step-target="step-choose"]').click();
+    assert.equal(await frame.locator("#price-input").inputValue(), "0.");
+    assert.equal(await frame.locator("#channel").inputValue(), channel);
+    assert.equal(await frame.locator("#preview-enabled").isChecked(), false);
+    await frame.locator("#file-remove-button").click();
+    assert(await frame.locator("#preview-panel").isHidden());
+    assert.equal(await frame.locator("#drop-title").innerText(), "Choose a file");
+    assert(await save.isDisabled() && await frame.locator("#submit-button").isDisabled());
+    assert.equal(drafts.size, 1);
+    fileRevision = "rev1";
+    await handoff("replacement.mp4");
+    await save.click();
+    await saved.waitFor({ timeout: 5000 });
+    assert.equal(drafts.size, 2);
+    assert.equal(drafts.get(record.id), record);
+    const replacement = [...drafts.values()].find(({ id }) => id !== record.id);
+    assert.equal(replacement.draft.source.name, "replacement.mp4");
+    assert.equal(replacement.draft.preview_seconds, 0);
+    assert.equal(replacement.draft.thumbnail.bytes_base64, record.draft.thumbnail.bytes_base64);
+    await browse.click();
+    const removeReplacement = frame.locator("#draft-list li").filter({ hasText: "replacement.mp4" })
+      .locator('[data-action="delete-draft"]');
+    await removeReplacement.click();
+    await removeReplacement.click();
+    await removeReplacement.waitFor({ state: "detached" });
+    assert.equal(drafts.size, 1);
+    payTokens = null;
+    await open.click();
+    await frame.locator("#draft-status.err").filter({ hasText: /Channel list unavailable/ }).waitFor();
+    assert(await frame.locator("#channel-approve").isVisible());
+    assert(await save.isEnabled());
+    await frame.locator('[data-step-target="step-describe"]').click();
+    assert.equal(await frame.locator("#title").inputValue(), "Partial film");
+    await frame.locator('[data-step-target="step-choose"]').click();
+    const replacementToken = { ...originalToken, address: "0x" + "2".repeat(40) };
+    payTokens = [replacementToken, originalToken];
+    await browse.click();
+    await open.click();
+    await frame.locator("#drafts-dialog").waitFor({ state: "hidden" });
+    assert.equal(await frame.locator("#currency").inputValue(), "", "A duplicate symbol cannot reprice the saved amount");
+    assert(await frame.locator("#submit-button").isDisabled());
+    await frame.locator('[data-method="free"]').click();
+    assert(await frame.locator("#submit-button").isDisabled(), "Free waits for rights confirmation");
+    await frame.locator('[data-step-target="step-publish"]').click();
+    await frame.locator("#legal-attest").check();
+    assert(await frame.locator("#submit-button").isEnabled(), "Free can use a current token");
+    await frame.locator('[data-step-target="step-choose"]').click();
+    assert.equal(await frame.locator("#price-input").inputValue(), "");
+    record.draft.fields.access_method = "free";
+    payTokens = [replacementToken];
+    await browse.click();
+    await open.click();
+    await frame.locator("#drafts-dialog").waitFor({ state: "hidden" });
+    await frame.locator('[data-step-target="step-publish"]').click();
+    assert.equal(await frame.locator("#legal-attest").isChecked(), false);
+    assert(await frame.locator("#submit-button").isDisabled(), "Free draft must wait for rights confirmation");
+    await frame.locator("#legal-attest").check();
+    assert(await frame.locator("#submit-button").isEnabled(), "A saved Free draft can continue when the token changed");
+    record.draft.fields.access_method = "buy_once";
+    payTokens = [originalToken];
+    await browse.click();
+    await open.click();
+    await frame.locator("#drafts-dialog").waitFor({ state: "hidden" });
+    assert.equal(await frame.locator("#price-input").inputValue(), "0.");
+    assert.equal(await frame.locator("#channel").inputValue(), channel);
+    assert.equal(await frame.locator("#preview-enabled").isChecked(), true);
+    assert.equal(await frame.locator("#preview-duration").inputValue(), "10");
+    await frame.locator('[data-step-target="step-describe"]').click();
+    assert.equal(await frame.locator("#title").inputValue(), "Partial film");
+    assert.equal(await frame.locator("#desc").inputValue(), "Another window");
+    await frame.locator('[data-step-target="step-publish"]').click();
+    assert.equal(await frame.locator("#legal-attest").isChecked(), false);
+    assert.equal(publishes.length, 0);
+    // Publish the file handed off by Library. Let an older progress reply
+    // arrive after success, then try a refused viewer launch and retry.
+    await page.evaluate(() => {
+      window.viewerRequests = [];
+      window.addEventListener("message", ({ source, data }) => {
+        if (data?.type !== "home:open-target") return;
+        window.viewerRequests.push(data);
+        source.postMessage({
+          type: "home:open-target-result", requestId: data.requestId,
+          target: data.target, ok: window.viewerRequests.length > 1,
+        }, "*");
+      });
+    });
+    await frame.locator('[data-step-target="step-choose"]').click();
+    await frame.locator("#channel").selectOption(channel);
+    await frame.locator('[data-method="free"]').click();
+    await frame.locator('[data-step-target="step-describe"]').click();
+    await frame.locator("#title").fill("Studio demo");
+    await frame.locator('[data-step-target="step-publish"]').click();
+    await frame.locator("#legal-attest").check();
+    // A second change after restore must fail before the first publish
+    // request. Retrying never adopts a different revision silently.
+    fileRevision = "changed-after-open";
+    await frame.locator("#submit-button").click();
+    await frame.locator("#status-text.err").filter({ hasText: /file changed/ }).waitFor({ timeout: 5000 });
+    assert.equal(publishes.length, 0);
+    assert.equal(drafts.size, 1);
+    fileRevision = "rev1";
+    await frame.locator("#submit-button").click();
+    const play = frame.getByRole("button", { name: "Play", exact: true });
+    await play.waitFor({ state: "visible", timeout: 12000 });
+    const progress = page.waitForResponse((res) =>
+      res.url().endsWith("/publish_progress") && res.request().method() === "POST");
+    finishProgress.resolve();
+    await (await progress).finished();
+    await play.click();
+    await frame.locator("#status-text.err").filter({ hasText: /Try again/ }).waitFor();
+    await play.click();
+    await frame.waitForFunction(() => !document.querySelector("#open-viewer-button").disabled);
+    assert.equal(publishes.length, 1);
+    assert.equal(drafts.size, 0, "Success clears the published draft");
+    assert.equal(publishes[0].protection.copies, "0x0");
+    assert.equal(publishes[0].protection.listing.preview_seconds, 10);
+    assert.equal(await frame.locator("#success-title").innerText(), "Published.");
+    assert.equal(publishes[0].uri, "localhost://Users/test/demo.mp4");
+    assert.equal(publishes[0].if_revision, "rev1");
+    const requests = await page.evaluate(() => window.viewerRequests);
+    assert.equal(requests.length, 2);
+    assert.notEqual(requests[0].requestId, requests[1].requestId);
+    for (const request of requests) {
+      assert.equal(request.target, "elacity-player");
+      assert.deepEqual(request.query, { mint_id });
+      assert.equal(request.homeToken, token);
+    }
+    assert.equal(await frame.locator("#step-done").isVisible(), true);
+    assert.equal(await frame.locator("#step-publish").isVisible(), false);
+    assert.equal(await frame.locator("#progress-steps li.done:not([hidden])").count(), 5);
+    assert.equal(await frame.locator('[data-stage="public_metadata"]').isVisible(), false);
+    assert.equal(await frame.locator("#listing-uri-text").innerText(), listing_uri);
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: PHONE_VIEWPORT.height });
+      assert(await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        `Creator overflow at ${width}px`);
+      assert((await play.boundingBox()).height >= PHONE_TOUCH_TARGET_PX);
+    }
+    await frame.locator("#reset-button").click();
+    assert.equal(await play.isVisible(), false);
+    assert.equal(await frame.locator("#step-choose").isVisible(), true);
+    // Test against a real local media element. Only an intentional choice
+    // can share the opening, and a new source always resets that choice.
+    await frame.locator("#file-input").setInputFiles({
+      name: "opening.wav", mimeType: "audio/wav", buffer: wavFixture(8),
+    });
+    const enableClip = frame.locator("#preview-enabled");
+    assert.equal(await enableClip.isChecked(), false);
+    await enableClip.check();
+    await frame.locator("#preview-note.err").filter({ hasText: /shorter/ }).waitFor({ timeout: 5000 });
+    await save.click();
+    await frame.locator("#draft-status.err").filter({ hasText: /shorter/ }).waitFor({ timeout: 5000 });
+    assert.equal(uploads.length, 0, "A known overlong preview must stop before upload");
+    assert.equal(drafts.size, 0);
+    await frame.locator("#preview-duration").press("Home");
+    assert.equal(await frame.locator("#preview-note.err").count(), 0);
+    const audio = frame.locator("#preview-player audio");
+    await audio.evaluate(async (player) => {
+      player.muted = true;
+      await player.play();
+      player.currentTime = 5.5;
+    });
+    await frame.waitForFunction(() => {
+      const player = document.querySelector("#preview-player audio");
+      return player.paused && player.currentTime === 0;
+    }, null, { timeout: 5000 });
+    await save.click();
+    await saved.waitFor({ timeout: 5000 });
+    await frame.locator("#preview-duration").press("End");
+    await frame.locator("#preview-note.err").filter({ hasText: /shorter/ }).waitFor({ timeout: 5000 });
+    await save.click();
+    await frame.locator("#draft-status.err").filter({ hasText: /shorter/ }).waitFor({ timeout: 5000 });
+    await browse.click();
+    await open.click();
+    await frame.locator("#drafts-dialog").waitFor({ state: "hidden" });
+    assert.equal(await frame.locator("#preview-duration").inputValue(), "5",
+      "Reopening keeps the last valid clip after an invalid update");
+    await browse.click();
+    await discard.click();
+    await discard.click();
+    await discard.waitFor({ state: "detached" });
+    await frame.locator("#drafts-close").click();
+    assert.equal(uploads.length, 1);
+    await frame.locator("#file-input").setInputFiles({
+      name: "paper.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-"),
+    });
+    assert.equal(await audio.count(), 0);
+    assert.equal(await enableClip.isChecked(), false);
+    assert.equal(await enableClip.isVisible(), false);
+    // A picked source gets its own Library copy. Updating and discarding
+    // the draft leave the uploaded object alone.
+    await frame.locator("#file-input").setInputFiles({
+      name: "demo.mp4", mimeType: "video/mp4", buffer: Buffer.from("fixture"),
+    });
+    await frame.locator("#preview-enabled").check();
+    await frame.locator("#preview-duration").press("Home");
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#title").fill("My picked file");
+    await save.click();
+    await saved.waitFor({ timeout: 5000 });
+    assert.equal(uploads.length, 2);
+    assert.equal([...drafts.values()][0].draft.fields.title, "My picked file");
+    assert.equal([...drafts.values()][0].draft.preview_seconds, 5);
+    await frame.locator("#btn-back-to-1").click();
+    assert.equal(await frame.locator("#preview-duration").inputValue(), "5");
+    assert.equal(await frame.locator("#preview-player video").count(), 1);
+    assert.match(uploads[1], /^localhost:\/\/Users\/test\/Creator\/demo \([a-f0-9]{32}\)\.mp4$/);
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#title").fill("My new copy");
+    await save.click();
+    await saved.waitFor({ timeout: 5000 });
+    assert.equal(uploads.length, 2);
+    assert.equal(drafts.size, 1);
+    await browse.click();
+    await discard.click();
+    assert.equal(drafts.size, 1);
+    await discard.click();
+    await frame.locator("#draft-dialog-status").filter({ hasText: /no saved drafts/ }).waitFor();
+    assert.equal(drafts.size, 0);
+    assert.equal(publishes.length, 1);
+    await frame.locator("#drafts-close").click();
+    await frame.locator("#file-input").setInputFiles({
+      name: "Archive.TAR.GZ", mimeType: "application/gzip", buffer: Buffer.from("fixture"),
+    });
+    await save.click();
+    await saved.waitFor({ timeout: 5000 });
+    assert.match(uploads.at(-1), /\/Archive \([a-f0-9]{32}\)\.TAR\.GZ$/);
+
+    // Verify Step 1 drop position on 390px phone with compact Recovery Kit nudge.
+    await frame.locator('[data-step-target="step-choose"]').click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const dropBox = await frame.locator("#drop").boundingBox();
+    assert(dropBox && dropBox.y < 430, `Expected Step 1 drop near top on 390px phone, got y=${dropBox?.y}`);
+    console.log(`creator step-1 dropBox.y at 390px = ${dropBox.y}`);
+
+    // Verify recovery controls stay clickable during finalityPending (not trapped in inert #creator-form).
+    const effectId = `transaction-effect:sha256:${"b".repeat(64)}`;
+    let pendingPublishCalls = 0;
+    customPublishHandler = async (_body, _req, res) => {
+      pendingPublishCalls += 1;
+      if (pendingPublishCalls <= 2) {
+        json(res, {
+          status: "error",
+          code: "library_error",
+          message: "Waiting for network confirmation",
+          effect_pending: {
+            schema: "elastos.protected-content.effect-pending/v1",
+            reason: "chain_settlement",
+            awaits_person: false,
+            wait: "finality",
+            fee_replacement: { effect_id: effectId },
+          },
+        });
+        return;
+      }
+      json(res, {
+        status: "ok",
+        data: {
+          listing_uri,
+          terms: { access_method: "free", copies: "0x0", price: "0x0" },
+          content_security: { mint_id, asset_mime, status: "runtime_custody_available" },
+          object: { uri: "localhost://Users/test/Videos/demo.ddrm", metadata: { protected_content: { mint_id, asset_mime } } },
+        },
+      });
+    };
+    await frame.locator("#reset-button").click().catch(() => {});
+    await frame.locator('[data-step-target="step-choose"]').click();
+    await frame.locator("#file-input").setInputFiles({
+      name: "timeout-free.mp4", mimeType: "video/mp4", buffer: Buffer.from("fixture"),
+    });
+    await frame.locator("#channel").selectOption(channel);
+    await frame.locator('[data-method="free"]').click();
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#title").fill("Timeout Free Resume");
+    await frame.locator("#btn-to-step-3").click();
+    await frame.locator("#legal-attest").check();
+    // Simulate clock jump past polling deadline using Date.now override inside frame.
+    await frame.evaluate(() => {
+      const origNow = Date.now.bind(Date);
+      let calls = 0;
+      Date.now = () => {
+        calls += 1;
+        return origNow() + (calls >= 2 ? 35 * 60 * 1000 : 0);
+      };
+    });
+    await frame.locator("#submit-button").click();
+    const checkAgainBtn = frame.locator("#recovery-actions").getByRole("button", { name: "Check again" });
+    await checkAgainBtn.waitFor({ state: "visible", timeout: 10000 });
+    const feeSummary = frame.locator("#fee-replacement summary");
+    await feeSummary.waitFor({ state: "visible", timeout: 5000 });
+    const inertCheck = await frame.evaluate(() => ({
+      recoveryInert: Boolean(document.querySelector("#recovery-actions")?.closest("[inert]")),
+      feeInert: Boolean(document.querySelector("#fee-replacement")?.closest("[inert]")),
+      formInert: Boolean(document.querySelector("#creator-form")?.inert),
+    }));
+    assert.deepEqual(inertCheck, { recoveryInert: false, feeInert: false, formInert: false });
+    await feeSummary.click();
+    assert(await frame.locator("#fee-replacement-hash").isVisible(), "Fee replacement input must open during finalityPending");
+    await checkAgainBtn.click();
+    await checkAgainBtn.click().catch(() => {});
+    await frame.locator("#step-done.active #success-title").waitFor({ state: "visible", timeout: 10000 });
+    assert.equal(await frame.locator("#success-title").innerText(), "Published.");
+    const receiptText = await frame.locator("#receipt-summary-grid").innerText();
+    assert(receiptText.includes("Free") && !receiptText.includes("copies ·"), `Expected Free receipt, got: ${receiptText}`);
+
     assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join("; ")}`);
     console.log("creator-dialog-layout-smoke: OK");
   } finally {
+    progressStarted.resolve();
+    finishProgress.resolve();
     await browser.close();
     server.closeAllConnections?.();
     await new Promise((r) => server.close(r));

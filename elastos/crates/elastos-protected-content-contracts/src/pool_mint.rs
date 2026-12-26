@@ -402,11 +402,194 @@ impl CanonicalBody for SignedPoolMintShareV2 {
     }
 }
 
-/// The persisted mint-share formats, decoded without normalizing V1 into V2.
+/// The mint share statement with the immutable origin and execution policy.
+/// V1 and V2 remain decodable byte-for-byte and default strictly to
+/// [`crate::ProtectionExecutionPolicyV1::PoolServedV2`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolMintShareStatementV3 {
+    inner: PoolMintShareStatementV2,
+    execution_policy: crate::ProtectionExecutionPolicyV1,
+}
+
+impl PoolMintShareStatementV3 {
+    pub fn new(
+        pool: PoolDidV1,
+        minter_runtime_issuer: RuntimeOperationIssuerKeyV1,
+        key_envelope: KeyEnvelopeIdentityV1,
+        content_access_id: ContentAccessIdV1,
+        origin_chain_id: u64,
+        rights_contract: [u8; 20],
+        execution_policy: crate::ProtectionExecutionPolicyV1,
+    ) -> Result<Self, ContractError> {
+        let inner = PoolMintShareStatementV2::new(
+            pool,
+            minter_runtime_issuer,
+            key_envelope,
+            content_access_id,
+            origin_chain_id,
+            rights_contract,
+        )?;
+        let value = Self {
+            inner,
+            execution_policy,
+        };
+        CanonicalBody::validate(&value)?;
+        Ok(value)
+    }
+
+    pub const fn pool(&self) -> &PoolDidV1 {
+        self.inner.pool()
+    }
+
+    pub const fn epoch(&self) -> CustodyEpochIdentityV1 {
+        self.inner.epoch()
+    }
+
+    pub const fn minter_runtime_issuer(&self) -> RuntimeOperationIssuerKeyV1 {
+        self.inner.minter_runtime_issuer()
+    }
+
+    pub fn key_envelope(&self) -> &KeyEnvelopeIdentityV1 {
+        self.inner.key_envelope()
+    }
+
+    pub const fn content_access_id(&self) -> ContentAccessIdV1 {
+        self.inner.content_access_id()
+    }
+
+    pub const fn origin_chain_id(&self) -> u64 {
+        self.inner.origin_chain_id()
+    }
+
+    pub const fn rights_contract(&self) -> &[u8; 20] {
+        self.inner.rights_contract()
+    }
+
+    pub const fn execution_policy(&self) -> crate::ProtectionExecutionPolicyV1 {
+        self.execution_policy
+    }
+}
+
+impl CanonicalBody for PoolMintShareStatementV3 {
+    const DOMAIN: &'static str = "elastos.protected-content.pool-mint-share-statement/v3";
+
+    fn validate(&self) -> Result<(), ContractError> {
+        self.inner.validate()
+    }
+
+    fn encode_fields(&self, encoder: &mut Encoder) -> Result<(), ContractError> {
+        self.inner.encode_fields(encoder)?;
+        encoder.u8(self.execution_policy.code());
+        Ok(())
+    }
+
+    fn decode_fields(decoder: &mut Decoder<'_>) -> Result<Self, ContractError> {
+        let inner = PoolMintShareStatementV2::decode_fields(decoder)?;
+        let execution_policy = crate::ProtectionExecutionPolicyV1::from_code(decoder.u8()?)?;
+        let value = Self {
+            inner,
+            execution_policy,
+        };
+        CanonicalBody::validate(&value)?;
+        Ok(value)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedPoolMintShareV3 {
+    statement: PoolMintShareStatementV3,
+    runtime_signature: Vec<u8>,
+}
+
+impl SignedPoolMintShareV3 {
+    pub fn new(
+        statement: PoolMintShareStatementV3,
+        runtime_signature: Vec<u8>,
+    ) -> Result<Self, ContractError> {
+        let value = Self {
+            statement,
+            runtime_signature,
+        };
+        CanonicalBody::validate(&value)?;
+        Ok(value)
+    }
+
+    pub const fn statement(&self) -> &PoolMintShareStatementV3 {
+        &self.statement
+    }
+
+    pub fn runtime_signature(&self) -> &[u8] {
+        &self.runtime_signature
+    }
+
+    pub fn verify_signature(&self) -> Result<&PoolMintShareStatementV3, PoolContractError> {
+        let statement_bytes = self.statement.canonical_bytes()?;
+        let key = validate_ed25519_public_key(
+            *self.statement.minter_runtime_issuer().as_bytes(),
+            "minter_runtime_issuer",
+        )
+        .map_err(|_| PoolContractError::Signature)?;
+        let signature = Signature::from_slice(&self.runtime_signature)
+            .map_err(|_| PoolContractError::Signature)?;
+        key.verify_strict(&statement_bytes, &signature)
+            .map_err(|_| PoolContractError::Signature)?;
+        Ok(&self.statement)
+    }
+
+    pub fn verify_for_item_on_origin(
+        &self,
+        key_envelope: &KeyEnvelopeIdentityV1,
+        content_access_id: ContentAccessIdV1,
+        origin_chain_id: u64,
+        rights_contract: [u8; 20],
+    ) -> Result<&PoolMintShareStatementV3, PoolContractError> {
+        let statement = self.verify_signature()?;
+        if statement.key_envelope() != key_envelope {
+            return Err(ContractError::InvalidField("pool_mint_share.key_envelope").into());
+        }
+        if statement.content_access_id() != content_access_id {
+            return Err(ContractError::InvalidField("pool_mint_share.content_access_id").into());
+        }
+        if statement.origin_chain_id() != origin_chain_id {
+            return Err(ContractError::InvalidField("pool_mint_share.origin_chain_id").into());
+        }
+        if *statement.rights_contract() != rights_contract {
+            return Err(ContractError::InvalidField("pool_mint_share.rights_contract").into());
+        }
+        Ok(statement)
+    }
+}
+
+impl CanonicalBody for SignedPoolMintShareV3 {
+    const DOMAIN: &'static str = "elastos.protected-content.pool-mint-share/v3";
+
+    fn validate(&self) -> Result<(), ContractError> {
+        self.statement.canonical_bytes()?;
+        if self.runtime_signature.len() != ED25519_SIGNATURE_BYTES {
+            return Err(ContractError::InvalidField("runtime_signature"));
+        }
+        Ok(())
+    }
+
+    fn encode_fields(&self, encoder: &mut Encoder) -> Result<(), ContractError> {
+        encoder.nested(&self.statement)?;
+        encoder.bytes(&self.runtime_signature)
+    }
+
+    fn decode_fields(decoder: &mut Decoder<'_>) -> Result<Self, ContractError> {
+        Self::new(
+            decoder.nested("pool_mint_share_statement")?,
+            decoder.bytes("runtime_signature", ED25519_SIGNATURE_BYTES)?,
+        )
+    }
+}
+
+/// The persisted mint-share formats, decoded without normalizing V1 into V2 or V3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignedPoolMintShareAnyV1 {
     V1(SignedPoolMintShareV1),
     V2(SignedPoolMintShareV2),
+    V3(SignedPoolMintShareV3),
 }
 
 impl SignedPoolMintShareAnyV1 {
@@ -414,6 +597,7 @@ impl SignedPoolMintShareAnyV1 {
         match self {
             Self::V1(share) => share.verify_signature().map(|_| ()),
             Self::V2(share) => share.verify_signature().map(|_| ()),
+            Self::V3(share) => share.verify_signature().map(|_| ()),
         }
     }
 
@@ -427,6 +611,18 @@ impl SignedPoolMintShareAnyV1 {
                 .verify_for_item(key_envelope, content_access_id)
                 .map(|_| ()),
             Self::V2(share) => {
+                let statement = share.verify_signature()?;
+                if statement.key_envelope() != key_envelope {
+                    return Err(ContractError::InvalidField("pool_mint_share.key_envelope").into());
+                }
+                if statement.content_access_id() != content_access_id {
+                    return Err(
+                        ContractError::InvalidField("pool_mint_share.content_access_id").into(),
+                    );
+                }
+                Ok(())
+            }
+            Self::V3(share) => {
                 let statement = share.verify_signature()?;
                 if statement.key_envelope() != key_envelope {
                     return Err(ContractError::InvalidField("pool_mint_share.key_envelope").into());
@@ -460,6 +656,14 @@ impl SignedPoolMintShareAnyV1 {
                     rights_contract,
                 )
                 .map(|_| ()),
+            Self::V3(share) => share
+                .verify_for_item_on_origin(
+                    key_envelope,
+                    content_access_id,
+                    origin_chain_id,
+                    rights_contract,
+                )
+                .map(|_| ()),
         }
     }
 
@@ -467,6 +671,7 @@ impl SignedPoolMintShareAnyV1 {
         match self {
             Self::V1(share) => share.statement().pool(),
             Self::V2(share) => share.statement().pool(),
+            Self::V3(share) => share.statement().pool(),
         }
     }
 
@@ -474,6 +679,7 @@ impl SignedPoolMintShareAnyV1 {
         match self {
             Self::V1(share) => share.statement().minter_runtime_issuer(),
             Self::V2(share) => share.statement().minter_runtime_issuer(),
+            Self::V3(share) => share.statement().minter_runtime_issuer(),
         }
     }
 
@@ -481,6 +687,7 @@ impl SignedPoolMintShareAnyV1 {
         match self {
             Self::V1(share) => share.statement().key_envelope(),
             Self::V2(share) => share.statement().key_envelope(),
+            Self::V3(share) => share.statement().key_envelope(),
         }
     }
 
@@ -488,6 +695,7 @@ impl SignedPoolMintShareAnyV1 {
         match self {
             Self::V1(share) => share.statement().content_access_id(),
             Self::V2(share) => share.statement().content_access_id(),
+            Self::V3(share) => share.statement().content_access_id(),
         }
     }
 
@@ -498,6 +706,17 @@ impl SignedPoolMintShareAnyV1 {
                 share.statement().origin_chain_id(),
                 *share.statement().rights_contract(),
             )),
+            Self::V3(share) => Some((
+                share.statement().origin_chain_id(),
+                *share.statement().rights_contract(),
+            )),
+        }
+    }
+
+    pub const fn execution_policy(&self) -> crate::ProtectionExecutionPolicyV1 {
+        match self {
+            Self::V1(_) | Self::V2(_) => crate::ProtectionExecutionPolicyV1::PoolServedV2,
+            Self::V3(share) => share.statement().execution_policy(),
         }
     }
 }
@@ -507,13 +726,19 @@ impl CanonicalContract for SignedPoolMintShareAnyV1 {
         match self {
             Self::V1(share) => share.canonical_bytes(),
             Self::V2(share) => share.canonical_bytes(),
+            Self::V3(share) => share.canonical_bytes(),
         }
     }
 
     fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ContractError> {
         match SignedPoolMintShareV1::from_canonical_bytes(bytes) {
             Err(ContractError::WrongDomain) => {
-                SignedPoolMintShareV2::from_canonical_bytes(bytes).map(Self::V2)
+                match SignedPoolMintShareV2::from_canonical_bytes(bytes) {
+                    Err(ContractError::WrongDomain) => {
+                        SignedPoolMintShareV3::from_canonical_bytes(bytes).map(Self::V3)
+                    }
+                    other => other.map(Self::V2),
+                }
             }
             other => other.map(Self::V1),
         }
@@ -529,5 +754,11 @@ impl From<SignedPoolMintShareV1> for SignedPoolMintShareAnyV1 {
 impl From<SignedPoolMintShareV2> for SignedPoolMintShareAnyV1 {
     fn from(share: SignedPoolMintShareV2) -> Self {
         Self::V2(share)
+    }
+}
+
+impl From<SignedPoolMintShareV3> for SignedPoolMintShareAnyV1 {
+    fn from(share: SignedPoolMintShareV3) -> Self {
+        Self::V3(share)
     }
 }

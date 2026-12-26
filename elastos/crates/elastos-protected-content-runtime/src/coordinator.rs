@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 
 use elastos_protected_content_contracts::{
@@ -10,7 +11,7 @@ use elastos_protected_content_contracts::{
     NodePublicKey, NodeSetV1, RightsDecisionV1, RightsRequestAnyV1, RightsRequestV2,
     RuntimeIssuerPolicyV1, RuntimeOperationIssuerKeyV1, RuntimeReleaseOperationAnyV1,
     SignedNodeContributionV1, SignedNodeRightsDecisionV1, SignedRuntimeReleaseOperationV1,
-    SignedRuntimeReleaseOperationV2, WalletAddress, WalletSignedRightsRequestAnyV1,
+    SignedRuntimeReleaseOperationV2Any, WalletAddress, WalletSignedRightsRequestAnyV1,
     WalletSignedRightsRequestV1, WalletSignedRightsRequestV2,
 };
 use elastos_protected_content_provider_contracts::{
@@ -241,11 +242,14 @@ impl From<ContractError> for RuntimeReleaseCoordinatorError {
     }
 }
 
+type HedgeTimer = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 pub struct RuntimeReleaseCoordinator<'a> {
     journal: RuntimeReleaseJournal,
     expected_runtime_issuer: RuntimeOperationIssuerKeyV1,
     selected_providers: Vec<RuntimeSelectedProvider<'a>>,
     response_clock: Option<fn() -> u64>,
+    failover_hedge: Option<HedgeTimer>,
 }
 
 impl<'a> RuntimeReleaseCoordinator<'a> {
@@ -265,7 +269,23 @@ impl<'a> RuntimeReleaseCoordinator<'a> {
             expected_runtime_issuer,
             selected_providers,
             response_clock: None,
+            failover_hedge: None,
         })
+    }
+
+    /// Launches one additional candidate node in node-set order if in-flight
+    /// rights calls have not reached quorum before `timer()` resolves.
+    ///
+    /// Uses a caller-supplied future factory so this crate keeps zero async
+    /// runtime dependencies.
+    #[must_use]
+    pub fn with_failover_hedge<F, Fut>(mut self, timer: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.failover_hedge = Some(Arc::new(move || Box::pin(timer())));
+        self
     }
 
     /// Validate provider responses against a live clock instead of the
@@ -595,7 +615,8 @@ impl<'a> RuntimeReleaseCoordinator<'a> {
                     RuntimeReleaseOperationAnyV1::V1(operation) => {
                         RightsProviderRequestV1::new_evaluate(provider.node_public_key, operation)
                     }
-                    RuntimeReleaseOperationAnyV1::V2(_) => {
+                    RuntimeReleaseOperationAnyV1::V2(_)
+                    | RuntimeReleaseOperationAnyV1::V2Direct(_) => {
                         RightsProviderRequestV1::new_evaluate_any(
                             provider.node_public_key,
                             context.signed_runtime_release_operation,
@@ -624,7 +645,10 @@ impl<'a> RuntimeReleaseCoordinator<'a> {
         };
         while persisted_by_node.len() < threshold {
             calls.launch_up_to(threshold - persisted_by_node.len());
-            let Some((index, answer)) = calls.next_answer().await else {
+            let Some((index, answer)) = calls
+                .next_answer_with_hedge(self.failover_hedge.as_deref())
+                .await
+            else {
                 break;
             };
             let provider = candidates[index];
@@ -725,7 +749,16 @@ impl<'a> RuntimeReleaseCoordinator<'a> {
                 RuntimeReleaseOperationAnyV1::V2(signed),
                 AuthenticatedRuntimeReleaseOperationAnyV1::V2(authenticated),
             ) => {
-                self.collect_pool_contributions(context, signed, authenticated)
+                let signed_any = SignedRuntimeReleaseOperationV2Any::Pool(signed.clone());
+                self.collect_pool_contributions(context, &signed_any, authenticated)
+                    .await
+            }
+            (
+                RuntimeReleaseOperationAnyV1::V2Direct(signed),
+                AuthenticatedRuntimeReleaseOperationAnyV1::V2(authenticated),
+            ) => {
+                let signed_any = SignedRuntimeReleaseOperationV2Any::Direct(signed.clone());
+                self.collect_pool_contributions(context, &signed_any, authenticated)
                     .await
             }
             _ => Err(RuntimeReleaseCoordinatorError::OperationAuthority),
@@ -832,7 +865,7 @@ impl<'a> RuntimeReleaseCoordinator<'a> {
     async fn collect_pool_contributions(
         &self,
         context: &StartedOperationContext<'_, '_>,
-        signed: &SignedRuntimeReleaseOperationV2,
+        signed: &SignedRuntimeReleaseOperationV2Any,
         authenticated: &AuthenticatedRuntimeReleaseOperationV2,
     ) -> Result<Option<RuntimeReleaseReconcileOffer>, RuntimeReleaseCoordinatorError> {
         let node_set = context
@@ -854,7 +887,7 @@ impl<'a> RuntimeReleaseCoordinator<'a> {
         let requests = candidates
             .iter()
             .map(|(_, decision)| {
-                PoolCustodyRequestV1::new_release_pool_contribution(signed, decision)
+                PoolCustodyRequestV1::new_release_pool_contribution_any(signed, decision)
                     .map_err(|_| RuntimeReleaseCoordinatorError::OperationAuthority)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -998,24 +1031,52 @@ impl<'f, T> ThresholdCalls<'f, T> {
     /// order. Calls still in flight when the caller stops are dropped
     /// unanswered, as the walk never asked those nodes at all.
     async fn next_answer(&mut self) -> Option<(usize, Result<T, RuntimeProviderCallError>)> {
+        self.next_answer_with_hedge(None).await
+    }
+
+    async fn next_answer_with_hedge(
+        &mut self,
+        hedge: Option<&(dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync)>,
+    ) -> Option<(usize, Result<T, RuntimeProviderCallError>)> {
         if self.in_flight.is_empty() {
             return None;
         }
-        let (slot, answer) = poll_fn(|cx| {
-            for (slot, index) in self.in_flight.iter().enumerate() {
-                let Some(call) = self.calls[*index].as_mut() else {
-                    continue;
-                };
-                if let Poll::Ready(answer) = call.as_mut().poll(cx) {
-                    return Poll::Ready((slot, answer));
+        let mut hedge_timer = hedge
+            .filter(|_| self.launched < self.calls.len())
+            .map(|make| make());
+        loop {
+            let (slot_or_hedge, maybe_answer) = poll_fn(|cx| {
+                for (slot, index) in self.in_flight.iter().enumerate() {
+                    let Some(call) = self.calls[*index].as_mut() else {
+                        continue;
+                    };
+                    if let Poll::Ready(answer) = call.as_mut().poll(cx) {
+                        return Poll::Ready((Some(slot), Some(answer)));
+                    }
                 }
+                if let Some(timer) = hedge_timer.as_mut() {
+                    if timer.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready((None, None));
+                    }
+                }
+                Poll::Pending
+            })
+            .await;
+            if let (Some(slot), Some(answer)) = (slot_or_hedge, maybe_answer) {
+                let index = self.in_flight.remove(slot);
+                self.calls[index] = None;
+                return Some((index, answer));
             }
-            Poll::Pending
-        })
-        .await;
-        let index = self.in_flight.remove(slot);
-        self.calls[index] = None;
-        Some((index, answer))
+            // Hedge fired before a candidate answered: launch the next node in
+            // node-set order so a dead primary node does not stall the quorum.
+            if self.launched < self.calls.len() {
+                self.in_flight.push(self.launched);
+                self.launched += 1;
+            }
+            hedge_timer = hedge
+                .filter(|_| self.launched < self.calls.len())
+                .map(|make| make());
+        }
     }
 }
 
@@ -1167,6 +1228,17 @@ fn validate_wallet_release_binding(
                 return Err(RuntimeReleaseCoordinatorError::WalletAuthority);
             }
         }
+        RuntimeReleaseOperationAnyV1::V2Direct(operation) => {
+            let signed_rights = operation.statement().rights_request();
+            let result_signed_rights = validate_wallet_rights_signature_v2(
+                wallet_request,
+                wallet_response,
+                signed_rights.request(),
+            )?;
+            if &result_signed_rights != signed_rights {
+                return Err(RuntimeReleaseCoordinatorError::WalletAuthority);
+            }
+        }
     }
     Ok(())
 }
@@ -1213,11 +1285,7 @@ fn exact_pool_contributions(
     now_unix_seconds: u64,
 ) -> Result<Vec<SignedNodeContributionV1>, RuntimeReleaseCoordinatorError> {
     let required = usize::from(node_set.threshold().required());
-    let recipients = authenticated
-        .statement()
-        .rights_request()
-        .request()
-        .recipients();
+    let recipients = authenticated.rights_request().request().recipients();
     if recipients.is_empty() || contributions.len() != required.saturating_mul(recipients.len()) {
         return Err(RuntimeReleaseCoordinatorError::ProviderResult);
     }
@@ -1257,11 +1325,7 @@ fn validate_pool_contribution_group(
     expected_node: Option<NodePublicKey>,
     now_unix_seconds: u64,
 ) -> Result<NodePublicKey, RuntimeReleaseCoordinatorError> {
-    let recipients = authenticated
-        .statement()
-        .rights_request()
-        .request()
-        .recipients();
+    let recipients = authenticated.rights_request().request().recipients();
     if recipients.is_empty() || contributions.len() != recipients.len() {
         return Err(RuntimeReleaseCoordinatorError::ProviderResult);
     }
@@ -1607,7 +1671,7 @@ mod tests {
 
     fn wallet(seed: u8) -> WalletAddress {
         let key = wallet_key(seed);
-        let encoded = key.verifying_key().to_encoded_point(false);
+        let encoded = key.verifying_key().to_sec1_point(false);
         let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
         WalletAddress::new(digest[12..].try_into().unwrap())
     }
@@ -1822,9 +1886,8 @@ mod tests {
                 ReplayNonce16::new([wallet_seed; 16]),
             )
             .unwrap();
-            let (signature, recovery_id) = wallet_key(wallet_seed)
-                .sign_prehash_recoverable(&request.signing_hash().unwrap())
-                .unwrap();
+            let (signature, recovery_id) =
+                wallet_key(wallet_seed).sign_prehash_recoverable(&request.signing_hash().unwrap());
             let mut signature_bytes = signature.to_bytes().to_vec();
             signature_bytes.push(recovery_id.to_byte());
             WalletSignedRightsRequestV1::new(request, signature_bytes).unwrap()
@@ -2095,9 +2158,8 @@ mod tests {
         };
         // The fixture binding names wallet 7.
         let signed_by = |wallet_seed: u8, request: &RightsRequestV2| {
-            let (signature, recovery_id) = wallet_key(wallet_seed)
-                .sign_prehash_recoverable(&request.signing_hash().unwrap())
-                .unwrap();
+            let (signature, recovery_id) =
+                wallet_key(wallet_seed).sign_prehash_recoverable(&request.signing_hash().unwrap());
             let mut signature_bytes = signature.to_bytes().to_vec();
             signature_bytes.push(recovery_id.to_byte());
             WalletSignedRightsRequestV2::new(request.clone(), signature_bytes).unwrap()
@@ -2964,6 +3026,97 @@ mod tests {
             c1.request_count() + c2.request_count() + c3.request_count(),
             2
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failover_hedge_launches_backup_when_primary_hangs_and_skips_it_when_healthy() {
+        let temp = tempdir().unwrap();
+        let operation = signed_runtime_release_operation_for_envelope(0x42, 0x12);
+        let (wallet_request, wallet_response) = wallet_request_response(&operation);
+        let (r1, r2, r3, c1, c2, c3) = provider_triplet(&operation);
+        let hang = std::time::Duration::from_secs(20);
+        let fast = std::time::Duration::from_millis(100);
+        let hedged_nodes = [
+            SlowProvider {
+                rights: &r1,
+                custody: &c1,
+                delay: hang,
+            },
+            SlowProvider {
+                rights: &r2,
+                custody: &c2,
+                delay: fast,
+            },
+            SlowProvider {
+                rights: &r3,
+                custody: &c3,
+                delay: fast,
+            },
+        ];
+        let runtime = coordinator(
+            &owner_only_root(&temp),
+            hedged_nodes
+                .iter()
+                .zip(1u8..)
+                .map(|(node, seed)| RuntimeSelectedProvider::new(node_public_key(seed), node, node))
+                .collect(),
+        )
+        .with_failover_hedge(|| tokio::time::sleep(std::time::Duration::from_millis(1_500)));
+
+        let started = tokio::time::Instant::now();
+        let outcome = runtime
+            .release(&wallet_request, &wallet_response, operation.into(), NOW + 6)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        match outcome {
+            RuntimeReleaseCoordinatorOutcome::Terminal(
+                RuntimeReleaseTerminalResult::ContributionsReady {
+                    signed_node_contributions,
+                },
+            ) => assert_eq!(signed_node_contributions.len(), 2),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "hedged release should not wait for hung node, took {elapsed:?}"
+        );
+        assert_eq!(r3.request_count(), 1);
+        assert_eq!(c2.request_count(), 1);
+        assert_eq!(c3.request_count(), 1);
+
+        // When the first two nodes answer before the hedge timer fires, node 3 is never called.
+        let temp_fast = tempdir().unwrap();
+        let op_fast = signed_runtime_release_operation_for_envelope(0x42, 0x13);
+        let (wr_fast, wresp_fast) = wallet_request_response(&op_fast);
+        let (fr1, fr2, fr3, fc1, fc2, fc3) = provider_triplet(&op_fast);
+        let fast_nodes =
+            [(&fr1, &fc1), (&fr2, &fc2), (&fr3, &fc3)].map(|(rights, custody)| SlowProvider {
+                rights,
+                custody,
+                delay: fast,
+            });
+        let fast_runtime = coordinator(
+            &owner_only_root(&temp_fast),
+            fast_nodes
+                .iter()
+                .zip(1u8..)
+                .map(|(node, seed)| RuntimeSelectedProvider::new(node_public_key(seed), node, node))
+                .collect(),
+        )
+        .with_failover_hedge(|| tokio::time::sleep(std::time::Duration::from_millis(1_500)));
+        let fast_outcome = fast_runtime
+            .release(&wr_fast, &wresp_fast, op_fast.into(), NOW + 6)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fast_outcome,
+            RuntimeReleaseCoordinatorOutcome::Terminal(
+                RuntimeReleaseTerminalResult::ContributionsReady { .. }
+            )
+        ));
+        assert_eq!(fr3.request_count(), 0);
+        assert_eq!(fc3.request_count(), 0);
     }
 
     #[tokio::test]
@@ -4246,7 +4399,9 @@ mod tests {
     // that allows two servers per session (rev 3 F5).
     // -----------------------------------------------------------------
 
-    use elastos_protected_content_contracts::test_fixtures as pool_fixtures;
+    use elastos_protected_content_contracts::{
+        test_fixtures as pool_fixtures, SignedRuntimeReleaseOperationV2,
+    };
     use elastos_protected_content_provider_contracts::ValidatedPoolCustodyRequestV1;
 
     const POOL_RUNTIME_SEED: u8 = 0x43;
@@ -4359,16 +4514,14 @@ mod tests {
     fn pool_recipients(
         operation: &AuthenticatedRuntimeReleaseOperationV2,
     ) -> Vec<RecipientKeyIdentityV1> {
-        operation
-            .statement()
-            .rights_request()
-            .request()
-            .recipients()
-            .to_vec()
+        operation.rights_request().request().recipients().to_vec()
     }
 
     fn pool_wallet_bytes(operation: &SignedRuntimeReleaseOperationV2) -> (Vec<u8>, Vec<u8>) {
-        let signed = operation.statement().rights_request();
+        pool_wallet_bytes_from_rights(operation.statement().rights_request())
+    }
+
+    fn pool_wallet_bytes_from_rights(signed: &WalletSignedRightsRequestV2) -> (Vec<u8>, Vec<u8>) {
         let (request, response) = wallet_request_response_v2(signed.request(), signed);
         (
             serde_json::to_vec(&request).unwrap(),
@@ -4532,19 +4685,14 @@ mod tests {
         pool_nodes_at(operation, mode, NOW)
     }
 
-    /// The three pool nodes with their clocks at `base` (decisions from
-    /// `base + 3`, custody at `base + 6`).
-    fn pool_nodes_at(
-        operation: &SignedRuntimeReleaseOperationV2,
+    fn pool_nodes_from_authenticated(
+        authenticated: &AuthenticatedRuntimeReleaseOperationV2,
         mode: PoolCustodyMode,
         base: u64,
     ) -> PoolNodes {
-        let authenticated = operation
-            .verify(RuntimeIssuerPolicyV1::Declared, base + 3)
-            .unwrap();
         let rights = |node: u8| {
             FakeRightsProvider::new(vec![Ok(RightsProviderResponseV1::new_decision(
-                &pool_decision_at(&authenticated, node, base),
+                &pool_decision_at(authenticated, node, base),
             )
             .unwrap())])
         };
@@ -4556,6 +4704,19 @@ mod tests {
                 FakePoolCustody::at(3, mode, base),
             ],
         }
+    }
+
+    /// The three pool nodes with their clocks at `base` (decisions from
+    /// `base + 3`, custody at `base + 6`).
+    fn pool_nodes_at(
+        operation: &SignedRuntimeReleaseOperationV2,
+        mode: PoolCustodyMode,
+        base: u64,
+    ) -> PoolNodes {
+        let authenticated = operation
+            .verify(RuntimeIssuerPolicyV1::Declared, base + 3)
+            .unwrap();
+        pool_nodes_from_authenticated(&authenticated, mode, base)
     }
 
     /// Nodes that must not be asked anything (a resume after restart).
@@ -5417,5 +5578,89 @@ mod tests {
                 .unwrap();
             assert_eq!(verified.node_public_key(), node_public_key(*node));
         }
+    }
+
+    #[tokio::test]
+    async fn v2_direct_release_yields_contributions_and_completes_local_pool() {
+        use elastos_protected_content_contracts::{
+            LocalPlaybackRecipientV1, PlaybackIsolationTierV1, RecipientPublicKeyBytesV1,
+            ReplayNonce16, RuntimeReleaseAuditIdV1, RuntimeReleaseOperationStatementV2Direct,
+            SignedRuntimeReleaseOperationV2Direct,
+        };
+
+        let temp = tempdir().unwrap();
+        let root = owner_only_root(&temp);
+        let spec =
+            pool_fixtures::PoolReleaseSpecV1::new(xwing_public_key_bytes, policy_body(), NOW);
+        let fixture = pool_fixtures::pool_release_fixture(&spec);
+        let pool_stmt = fixture.operation.statement();
+        let policy = pool_stmt.policy_body().clone();
+        let recipient_identity = recipient_identity(0x61);
+        let recipient_key = RecipientPublicKeyBytesV1::new(xwing_public_key_bytes(0x61)).unwrap();
+        let local_recipient = LocalPlaybackRecipientV1::new(
+            recipient_key,
+            recipient_identity.clone(),
+            PlaybackIsolationTierV1::NativeSandboxed,
+            Vec::new(),
+        )
+        .unwrap();
+        let rights_req = RightsRequestV2::new_direct(
+            pool_stmt.rights_request().request().binding().clone(),
+            pool_stmt.rights_request().request().action(),
+            recipient_identity.clone(),
+            NOW,
+            NOW + 600,
+            ReplayNonce16::new([0x33; 16]),
+            policy.chain_id(),
+        )
+        .unwrap();
+        let (sig, rec) = pool_fixtures::wallet_signing_key(spec.wallet_seed)
+            .sign_prehash_recoverable(&rights_req.signing_hash().unwrap());
+        let mut sig_bytes = sig.to_bytes().to_vec();
+        sig_bytes.push(rec.to_byte());
+        let signed_rights = WalletSignedRightsRequestV2::new(rights_req, sig_bytes).unwrap();
+        let direct_stmt = RuntimeReleaseOperationStatementV2Direct::new(
+            pool_stmt.runtime_operation_issuer(),
+            signed_rights.clone(),
+            local_recipient,
+            policy,
+            pool_stmt.evidence_request().clone(),
+            pool_stmt.pool_descriptor().clone(),
+            RuntimeReleaseAuditIdV1::new(digest(0x77)).unwrap(),
+            NOW,
+            NOW + 40,
+        )
+        .unwrap();
+        let direct_op = SignedRuntimeReleaseOperationV2Direct::new(
+            direct_stmt.clone(),
+            pool_fixtures::signing_key(spec.runtime_seed)
+                .sign(&direct_stmt.canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        let authenticated = direct_op
+            .verify(RuntimeIssuerPolicyV1::Declared, NOW + 3)
+            .unwrap();
+        let nodes = pool_nodes_from_authenticated(&authenticated, PoolCustodyMode::Honest, NOW);
+        let runtime = pool_coordinator(&root, &nodes);
+        let operation_any = RuntimeReleaseOperationAnyV1::V2Direct(direct_op);
+        let (wallet_request, wallet_response) = pool_wallet_bytes_from_rights(&signed_rights);
+
+        let contributions = contributions_of(
+            runtime
+                .release(&wallet_request, &wallet_response, operation_any, NOW + 6)
+                .await
+                .unwrap(),
+        );
+        let node_set = pool_node_set(&authenticated);
+        let (a, b) = pool_node_order(&authenticated);
+        assert_pool_pairs(
+            &authenticated,
+            &contributions,
+            &[(a, recipient_identity.clone()), (b, recipient_identity)],
+        );
+        assert_eq!(contributions.len(), 2);
+        assert_eq!(usize::from(node_set.threshold().required()), 2);
     }
 }

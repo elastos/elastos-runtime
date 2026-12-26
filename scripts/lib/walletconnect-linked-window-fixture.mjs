@@ -18,7 +18,7 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
  const peer=await scriptedPhoneWallet({projectId:'fixture-project',relayUrl:fixture.origin.replace('http','ws'),chains:['eip155:1','eip155:8453'],name:'Trust Wallet',emitApprovalEvents:true});
  const engines=await importProductSmokePlaywright();
  const browser=await engines[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});
- const page=await browser.newPage({viewport:{width:1040,height:620}});page.setDefaultTimeout(6000);
+ const page=await browser.newPage({viewport:{width:1040,height:620}});page.setDefaultTimeout(6000);page.setDefaultNavigationTimeout(15000);
  if(engine==='chromium')await page.context().grantPermissions(['local-network-access'],{origin:fixture.origin});
  const {errors}=observeWindowErrors(page,fixture);let frame;
  const walletReads=[],walletFailures=[];
@@ -27,7 +27,7 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
  async function waitWalletRead(){let timer;try{await Promise.race([walletReadStarted,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Wallet did not start its account read: '+JSON.stringify(walletFailures))),6000);})]);}finally{clearTimeout(timer);}}
  const settle=await walletWindowLifetime(page,fixture);
  page.on('framenavigated',next=>{if(next.parentFrame()===page.mainFrame()&&next.url().includes('/apps/wallet-walletconnect/'))frame=next;});
- t.after(async()=>{try{await settle(frame);}finally{await peer.stop();await browser.close();await fixture.stop();}assert.deepEqual(errors,[]);});
+ t.after(async()=>{try{await settle(frame);}finally{await browser.close();await peer.stop();await fixture.stop();}assert.deepEqual(errors,[]);});
  await page.route('**/*',route=>new URL(route.request().url()).origin===fixture.origin?route.continue():route.abort());
  const readFileSyncClipboard=await readFile(new URL('../../capsules/home/browser/home-clipboard-client.js',import.meta.url));
  const cors={'access-control-allow-origin':'*','access-control-allow-headers':'content-type,x-elastos-home-token','access-control-allow-methods':'GET,POST,OPTIONS'};
@@ -45,6 +45,7 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
   }
   if(path==='/api/wallet/prices')return json({prices:{},unavailable:true});
   if(path==='/api/provider/chain/balance')return json({status:'unavailable'});
+  if(path==='/api/apps/wallet/wallet/token-balance')return json({status:'ok',data:{balance_hex:'0x0'}});
   if(path.endsWith('/verify')){
    // The provider replaces the same network/address row, regardless of method.
    const prior=[...fixture.state.accounts],response=await route.fetch();

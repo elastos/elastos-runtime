@@ -4,14 +4,21 @@ import test from "node:test";
 import {
   BUY_OFFER_COMPLETE_SCHEMA_V1,
   BUY_OFFER_PROGRESS_SCHEMA_V1,
+  BUY_OPEN_UNKNOWN_WARNING,
+  BUY_OPEN_UNRESOLVED_WARNING,
   CUSTODY_ELSEWHERE_COPY,
   CUSTODY_ELSEWHERE_PURCHASE_COPY,
   CUSTODY_ELSEWHERE_REFUSAL_COPY,
   CUSTODY_UNRESOLVED_LABEL,
   MARKET_CUSTODY_ROUTES,
+  MARKET_DELIVERY_MODES,
+  buyOpenWarning,
   buyRefusalCopy,
   fundsRefusalCopy,
+  isMarketplaceOfferBuyBlocked,
   offerCompletionMessage,
+  offerRightsSummary,
+  offerSheetReadabilityCopy,
   DOWNLOAD_CONFIRMING_COPY,
   DOWNLOAD_PROGRESS_COPY,
   DOWNLOAD_SAVED_COPY,
@@ -718,6 +725,78 @@ test("listing_parser_accepts_custody_route", () => {
   assert.equal(parseMarketListing(listingFixture({ custody_elsewhere: true })).ok, false);
 });
 
+test("listing parser and rights summary report verified delivery mode honestly", () => {
+  assert.deepEqual(MARKET_DELIVERY_MODES, ["local_provider", "pool_served"]);
+  for (const mode of MARKET_DELIVERY_MODES) {
+    const parsed = parseMarketListing(listingFixture({ delivery_mode: mode }));
+    assert.equal(parsed.ok, true, parsed.reason);
+    assert.equal(parsed.listing.deliveryMode, mode);
+  }
+  assert.equal("deliveryMode" in parseMarketListing(listingFixture()).listing, false);
+  for (const bad of ["", "local", "pool", "PoolServedV2", true, null, 1]) {
+    assert.equal(parseMarketListing(listingFixture({ delivery_mode: bad })).ok, false, String(bad));
+  }
+  const { item, asset } = listingFixture();
+  const card = {
+    schema: MARKET_CARD_ACCESS_SCHEMA_V1,
+    item,
+    asset,
+    access_state: "purchased",
+    access_subject: "ab".repeat(16),
+    delivery_mode: "pool_served",
+  };
+  assert.equal(parseMarketCardAccess(card).listing.deliveryMode, "pool_served");
+  assert.equal(parseMarketCardAccess({ ...card, delivery_mode: "bogus" }).ok, false);
+
+  assert.equal(
+    offerRightsSummary({ compatibility: "elastos", readability: "verified", opType: 1, deliveryMode: "local_provider" }),
+    "Authorized local playback in ElastOS. Personal license (non-resellable).",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "elastos", readability: "verified", opType: 2, deliveryMode: "pool_served" }),
+    "Authorized playback via hosting pool in ElastOS. Includes on-chain resale rights (in-app relisting is not available in this app yet).",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "elastos", readability: "verified", opType: 0 }),
+    "Authorized playback in ElastOS. Any on-chain resale rights are preserved (in-app relisting is not available in this app yet).",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "incompatible_lit", readability: "foreign", opType: 2, deliveryMode: "local_provider" }),
+    "Protected with Lit — not playable in ElastOS. Purchase and open on ela.city.",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "incompatible", readability: "verified", opType: 2, deliveryMode: "local_provider" }),
+    "Unsupported protection format — not playable in ElastOS.",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "elastos_legacy", readability: "verified", opType: 1, deliveryMode: "local_provider" }),
+    "Older ElastOS protection format — not eligible for new purchases in ElastOS. Existing owners keep access.",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "unknown", readability: "unverified", opType: 2, deliveryMode: "local_provider" }),
+    "Protection metadata could not be verified — ElastOS playback is not guaranteed.",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "unknown", readability: "unknown", opType: 1, deliveryMode: "local_provider" }),
+    "Playback compatibility could not be verified from metadata yet. Personal license (non-resellable).",
+  );
+  assert.equal(
+    offerRightsSummary({ compatibility: "unknown", readability: "foreign", opType: 1, deliveryMode: "pool_served" }),
+    "Opens on ela.city after purchase.",
+  );
+  assert.equal(offerSheetReadabilityCopy("unknown"), "");
+  assert.equal(offerSheetReadabilityCopy("verified"), "");
+  assert.equal(offerSheetReadabilityCopy("unverified"), "Not yet verified to open here");
+  assert.equal(offerSheetReadabilityCopy("foreign"), "Opens on ela.city");
+  assert.equal(offerSheetReadabilityCopy("verified", "incompatible_lit"), "Protected with Lit — not playable in ElastOS");
+  assert.equal(offerSheetReadabilityCopy("verified", "elastos_legacy"), "Older ElastOS format — not eligible for new purchases in ElastOS");
+  assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "incompatible_lit" }), true);
+  assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "incompatible" }), true);
+  assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "elastos_legacy" }), true);
+  assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "elastos" }), false);
+  assert.equal(isMarketplaceOfferBuyBlocked({ compatibility: "unknown" }), false);
+});
+
 test("access_subject is an opaque 32-hex tag, never anything else", () => {
   const subject = "0123456789abcdef".repeat(2);
   const tagged = parseMarketListing(listingFixture({ access_subject: subject }));
@@ -728,8 +807,34 @@ test("access_subject is an opaque 32-hex tag, never anything else", () => {
   }
 });
 
-test("a buy refused because the item's pool cannot be reached is its own answer", () => {
-  assert.deepEqual(parseBuyOfferAnswer({ status: "error", code: "custody_elsewhere" }), { kind: "custody_elsewhere" });
+test("a buy is never refused because the item's pool cannot be reached", () => {
+  // D1: buy_offer has no such refusal; the code is not a buy outcome.
+  assert.notEqual(parseBuyOfferAnswer({ status: "error", code: "custody_elsewhere" }).kind, "custody_elsewhere");
+});
+
+test("the Buy sheet notes, without blocking, an item whose pool is not connected or not yet checked", () => {
+  const listing = (extra) => ({ accessState: "available", asset: { readability: "verified" }, ...extra });
+  assert.equal(buyOpenWarning(listing({ custodyRoute: "unresolved" })), BUY_OPEN_UNRESOLVED_WARNING);
+  assert.equal(BUY_OPEN_UNRESOLVED_WARNING, "This item's hosting pool is not connected to this Home yet.");
+  assert.equal(buyOpenWarning(listing({ custodyRoute: "unknown" })), BUY_OPEN_UNKNOWN_WARNING);
+  assert.equal(
+    BUY_OPEN_UNKNOWN_WARNING,
+    "This item's hosting pool availability has not been checked yet. ElastOS will check after purchase.",
+  );
+  // A route not stated, or a known pool, says nothing.
+  assert.equal(buyOpenWarning(listing({})), "");
+  assert.equal(buyOpenWarning(listing({ asset: { readability: "unknown" } })), "");
+  assert.equal(buyOpenWarning(listing({ custodyRoute: "pool" })), "");
+  // An item this person holds, a foreign item, or a blocked incompatible item says nothing.
+  for (const route of ["unresolved", "unknown"]) {
+    for (const accessState of ["purchased", "creator"]) {
+      assert.equal(buyOpenWarning(listing({ accessState, custodyRoute: route })), "", `${accessState}:${route}`);
+    }
+    assert.equal(buyOpenWarning(listing({ asset: { readability: "foreign" }, custodyRoute: route })), "", `foreign:${route}`);
+    for (const playbackCompatibility of ["incompatible_lit", "incompatible"]) {
+      assert.equal(buyOpenWarning(listing({ playbackCompatibility, custodyRoute: route })), "", `${playbackCompatibility}:${route}`);
+    }
+  }
 });
 
 test("a completed purchase of an item whose pool cannot be reached says so as its adoption", () => {
@@ -773,7 +878,7 @@ test("a download in flight is a disabled Downloading… control with a status li
 
 test("with no download in flight the control is Download copy and says nothing", () => {
   assert.deepEqual(downloadControl(false), { label: "Download copy", busy: false, status: "" });
-  assert.equal(DOWNLOAD_SAVED_COPY, "Saved to your Library");
+  assert.equal(DOWNLOAD_SAVED_COPY, "Saved to this Home.");
 });
 
 // --- an unreachable pool on both buy paths ---------------------------------
@@ -814,11 +919,19 @@ test("reverted and unlandable purchase transactions parse as typed refusals, nev
     ["transaction_reverted", /purchase transaction failed on chain/i],
     ["allowance_reverted", /spending approval failed on chain/i],
     ["transaction_cannot_land", /wallet nonce was already used/i],
+    ["unsupported_protection", /cannot play or open yet/i],
+    ["compatibility_unverified", /could not verify this item's protection format/i],
   ]) {
     const answer = { status: "error", code, message: "Runtime custody purchase was denied" };
     assert.equal(parseBuyOfferAnswer(answer).kind, code);
     assert.match(buyRefusalCopy(answer) || "", match);
   }
+  for (const compat of ["elastos", "elastos_legacy", "incompatible_lit", "incompatible", "unknown"]) {
+    const parsed = parseMarketListing(listingFixture({ playback_compatibility: compat }));
+    assert.equal(parsed.ok, true, compat);
+    assert.equal(parsed.listing.playbackCompatibility, compat);
+  }
+  assert.equal(parseMarketListing(listingFixture({ playback_compatibility: "bogus" })).ok, false);
 });
 
 test("buyer balances parse to a pay-token map, and only in their exact shape", () => {

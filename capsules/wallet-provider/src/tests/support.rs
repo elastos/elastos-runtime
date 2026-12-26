@@ -136,7 +136,7 @@ pub(super) fn init_provider(dir: &Path) -> WalletProvider {
 
 pub(super) fn test_address(signing_key: &SigningKey) -> String {
     let verifying_key = signing_key.verifying_key();
-    let encoded = verifying_key.to_encoded_point(false);
+    let encoded = verifying_key.to_sec1_point(false);
     let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
     format!("0x{}", hex::encode(&digest[12..]))
 }
@@ -147,9 +147,7 @@ pub(super) fn sign_message(signing_key: &SigningKey, message: &str) -> String {
 
 pub(super) fn sign_message_bytes(signing_key: &SigningKey, message: &[u8]) -> String {
     let hash = ethereum_signed_message_hash(message);
-    let (signature, recovery_id) = signing_key
-        .sign_prehash_recoverable(&hash)
-        .expect("test signature should be recoverable");
+    let (signature, recovery_id) = signing_key.sign_prehash_recoverable(&hash);
     let mut bytes = signature.to_bytes().to_vec();
     bytes.push(recovery_id.to_byte());
     format!("0x{}", hex::encode(bytes))
@@ -162,7 +160,7 @@ pub(super) fn bip322_test_signing_key() -> SigningKey {
 pub(super) fn bip322_test_address(signing_key: &SigningKey) -> String {
     let pubkey = signing_key
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
     let secp_pubkey =
@@ -177,7 +175,7 @@ pub(super) fn bip322_test_address(signing_key: &SigningKey) -> String {
 pub(super) fn bitcoin_p2pkh_test_address(signing_key: &SigningKey) -> String {
     let pubkey = signing_key
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
     let compressed =
@@ -188,7 +186,7 @@ pub(super) fn bitcoin_p2pkh_test_address(signing_key: &SigningKey) -> String {
 pub(super) fn bitcoin_p2shwpkh_test_address(signing_key: &SigningKey) -> String {
     let pubkey = signing_key
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
     let compressed =
@@ -197,19 +195,12 @@ pub(super) fn bitcoin_p2shwpkh_test_address(signing_key: &SigningKey) -> String 
 }
 
 pub(super) fn bitcoin_test_public_key(signing_key: &SigningKey) -> String {
-    hex::encode(
-        signing_key
-            .verifying_key()
-            .to_encoded_point(true)
-            .as_bytes(),
-    )
+    hex::encode(signing_key.verifying_key().to_sec1_point(true).as_bytes())
 }
 
 pub(super) fn sign_bitcoin_message(signing_key: &SigningKey, message: &str) -> String {
     let hash = bitcoin_signed_message_hash(message.as_bytes());
-    let (signature, recovery_id) = signing_key
-        .sign_prehash_recoverable(&hash)
-        .expect("test Bitcoin message signature");
+    let (signature, recovery_id) = signing_key.sign_prehash_recoverable(&hash);
     let mut bytes = vec![27 + recovery_id.to_byte()];
     bytes.extend_from_slice(signature.to_bytes().as_ref());
     BASE64_STANDARD.encode(bytes)
@@ -228,14 +219,12 @@ pub(super) fn sign_bip322_simple_p2wpkh(
     let sighash = SighashCache::new(&mut to_sign)
         .p2wpkh_signature_hash(0, &script_pubkey, Amount::ZERO, EcdsaSighashType::All)
         .expect("test BIP-322 sighash");
-    let (signature, _) = signing_key
-        .sign_prehash_recoverable(sighash.as_byte_array())
-        .expect("test BIP-322 signature");
+    let (signature, _) = signing_key.sign_prehash_recoverable(sighash.as_byte_array());
     let mut signature_bytes = signature.to_der().as_bytes().to_vec();
     signature_bytes.push(EcdsaSighashType::All as u8);
     let pubkey = signing_key
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
     let mut witness = Witness::new();

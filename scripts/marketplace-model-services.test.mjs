@@ -203,8 +203,10 @@ test("the catalog's protected-content policy decides whether Marketplace shows M
   const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
   for (const enabled of [false, true]) {
     const mediaNav = { hidden: false };
+    const modeSwitch = { hidden: false };
     const context = publisherFixture();
     context.state.destination = "media";
+    context.els = { storeModeSwitch: modeSwitch };
     context.document = { querySelectorAll: selector => selector === '[data-destination="media"]' ? [mediaNav] : [] };
     context.categories = [];
     context.selectDestination = id => { context.state.destination = context.normalizeDestination(id); };
@@ -214,6 +216,7 @@ test("the catalog's protected-content policy decides whether Marketplace shows M
     await context.loadCatalogData();
     context.syncProtectedContent();
     assert.equal(mediaNav.hidden, !enabled);
+    assert.equal(modeSwitch.hidden, !enabled);
     assert.equal(context.state.destination, enabled ? "media" : "discover");
   }
 });

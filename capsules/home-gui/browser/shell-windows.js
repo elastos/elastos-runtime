@@ -1396,6 +1396,46 @@ function requestDocumentsWindowClose(entry) {
   return promise;
 }
 
+function isMarketplaceListingQuery(query) {
+  return !!query && typeof query === "object" && !Array.isArray(query)
+    && typeof query.listing_uri === "string" && query.listing_uri.trim().length > 0;
+}
+
+function focusMarketplaceListingFrame(entry) {
+  if (!entry || entry.targetId !== "marketplace") {
+    return false;
+  }
+  if (
+    (shellState.activeWindowId !== entry.id && !entry.fullscreenStage)
+    || entry.node.classList.contains("hidden")
+    || entry.node.inert
+    || entry.node.getAttribute("aria-hidden") === "true"
+  ) {
+    return false;
+  }
+  const frame = entry.node.querySelector(".window-frame");
+  if (!frame || frame.hidden || frame.inert || typeof frame.focus !== "function") {
+    return false;
+  }
+  try {
+    frame.focus({ preventScroll: true });
+  } catch (_error) {
+    frame.focus();
+  }
+  return true;
+}
+
+function scheduleMarketplaceListingFrameFocus(entry) {
+  if (!entry || entry.targetId !== "marketplace") {
+    return;
+  }
+  const frame = entry.node.querySelector(".window-frame");
+  if (frame?.dataset.frameVisible !== "true") {
+    entry.pendingMarketplaceListingFocus = true;
+  }
+  focusMarketplaceListingFrame(entry);
+}
+
 function postMarketplaceNavigate(entry, query) {
   const frame = entry.node.querySelector(".window-frame");
   const homeToken = browserLaunchAuthority(frame?.dataset.route)?.homeToken;
@@ -1992,8 +2032,14 @@ async function launchBrowserTargetWindow(targetId, options = {}) {
     const ok = await requestSystemWindow(entry, "navigate", options.query);
     if (!ok) throw new Error("System could not open the requested settings");
   }
+  const foregroundMarketplaceListing = targetId === "marketplace"
+    && !options.restoredPlacement
+    && isMarketplaceListingQuery(options.query);
   if (targetId === "marketplace" && Object.keys(options.query || {}).length > 0) {
     postMarketplaceNavigate(entry, options.query);
+  }
+  if (foregroundMarketplaceListing) {
+    scheduleMarketplaceListingFrameFocus(entry);
   }
   if (targetId === "people" && Object.keys(options.query || {}).length > 0) {
     postPeopleNavigate(entry, options.query);
@@ -2096,6 +2142,9 @@ async function createBrowserTargetWindow(targetId, options = {}) {
     entry.node.setAttribute("aria-hidden", "true");
   } else {
     focusWindow(windowId);
+    if (!restoredPlacement && entry.targetId === "marketplace" && isMarketplaceListingQuery(launchQuery)) {
+      scheduleMarketplaceListingFrameFocus(entry);
+    }
   }
   renderWindowTaskbar();
   if (!shellState.restoringSession) {
@@ -2208,6 +2257,10 @@ function syncBrowserWindow(entry, launched) {
     }
     fitLaunchedWindow(entry);
     revealWindowFrame(frame, "load");
+    if (entry.pendingMarketplaceListingFocus) {
+      entry.pendingMarketplaceListingFocus = false;
+      focusMarketplaceListingFrame(entry);
+    }
   };
 
   frame.onload = syncLoadedFrame;

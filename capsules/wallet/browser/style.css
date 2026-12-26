@@ -445,10 +445,6 @@ html[data-wallet-presentation="rail"] .wallet-hero-face-back {
   flex: 1 1 auto;
 }
 
-.wallet-hero-face-back .wallet-qr-address {
-  display: none;
-}
-
 .wallet-receive-compact {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -682,6 +678,16 @@ html:not([data-wallet-presentation="rail"]) .wallet-hero-face-front {
   font-weight: 500;
   letter-spacing: 0;
   line-height: 1;
+}
+
+.wallet-total-value.is-multi-asset {
+  display: flex;
+  align-items: flex-end;
+  font-size: clamp(18px, 4.8vw, 32px);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .wallet-total-value.is-loading {
@@ -1304,13 +1310,34 @@ h3 {
   white-space: nowrap;
 }
 
+.wallet-card-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
 .wallet-card-address {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   color: var(--ink-mute);
   font-family: var(--mono);
   font-size: 10.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.wallet-card-network {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2, rgba(255, 255, 255, 0.08));
+  color: var(--ink-mute);
 }
 
 .wallet-more-button {
@@ -1967,6 +1994,8 @@ textarea {
 
   .wallet-action-row .wallet-button {
     flex: 1 1 auto;
+    min-height: 44px;
+    padding-block: 10px;
   }
 
   .wallet-segmented {
@@ -2083,6 +2112,8 @@ textarea {
 
   .wallet-action-row .wallet-button {
     flex: 1 1 auto;
+    min-height: 44px;
+    padding-block: 10px;
   }
 
   .wallet-segmented {

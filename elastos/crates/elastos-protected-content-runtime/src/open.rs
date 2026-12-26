@@ -1438,7 +1438,7 @@ mod tests {
     }
 
     fn wallet(seed: u8) -> WalletAddress {
-        let encoded = wallet_key(seed).verifying_key().to_encoded_point(false);
+        let encoded = wallet_key(seed).verifying_key().to_sec1_point(false);
         let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
         WalletAddress::new(digest[12..].try_into().unwrap())
     }

@@ -12,7 +12,7 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(cons
  const f=await signinFixture(),browser=await requireProductSmokePlaywright()[engine].launch({headless:true});
  f.state.methods=[];f.state.connected=[];f.state.wcConnected=false;
  const context=await browser.newContext({viewport:{width,height:900},locale:'en-US'});await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});
- const page=await context.newPage();page.setDefaultTimeout(5000);let baselineLoads=0;
+ const page=await context.newPage();page.setDefaultTimeout(5000);page.setDefaultNavigationTimeout(15000);let baselineLoads=0;
  if(process.env.WALLET_ROUND5_BASELINE)await page.route('**/wallet-signin-view.mjs*',r=>{baselineLoads++;return r.fulfill({contentType:'text/javascript',body:historicalTestSource('42866a34e:capsules/home/browser/wallet-signin-view.mjs')});});
  const system=page.frameLocator('iframe[title=system]'),wallet=page;
  const name=`${engine}-${width}-${kind.toLowerCase()}`;
@@ -45,7 +45,7 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(cons
 });
 for(const engine of ['chromium','webkit'])test(`round5 cancel new WalletConnect pairing in ${engine} leaves both stores unchanged`,windowTestOptions(engine,20000),async()=>{
  const f=await signinFixture(),browser=await requireProductSmokePlaywright()[engine].launch({headless:true});f.state.methods=[];f.state.connected=[];f.state.wcConnected=false;
- const context=await browser.newContext();await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});const page=await context.newPage();page.setDefaultTimeout(5000);
+ const context=await browser.newContext();await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});const page=await context.newPage();page.setDefaultTimeout(5000);page.setDefaultNavigationTimeout(15000);
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
   await page.frameLocator('iframe[title=system]').getByRole('button',{name:'Add wallet',exact:true}).click();

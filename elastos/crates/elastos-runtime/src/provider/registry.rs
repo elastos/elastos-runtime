@@ -29,6 +29,7 @@ fn private_storage_operation(op: &str) -> bool {
             | "runtime_public_import_car"
             | "runtime_public_pin"
             | "runtime_public_provide"
+            | "runtime_public_cat"
             | "runtime_public_peers"
     )
 }
@@ -48,9 +49,22 @@ pub enum PublicIpfsOp {
     Init(serde_json::Value),
     EnsureStarted,
     Status,
-    ImportCar { root: String, car_base64: String },
-    Pin { cid: String },
-    Provide { cid: String },
+    ImportCar {
+        root: String,
+        car_base64: String,
+    },
+    Pin {
+        cid: String,
+    },
+    Provide {
+        cid: String,
+    },
+    Cat {
+        cid: String,
+        path: String,
+        max_bytes: usize,
+        timeout_ms: u64,
+    },
     Peers,
 }
 
@@ -67,6 +81,15 @@ impl PublicIpfsOp {
             Self::Provide { cid } => serde_json::json!({
                 "op":"runtime_public_provide","cid":cid,
                 "timeout_secs":PUBLIC_IPFS_PROVIDE_TIMEOUT_SECS
+            }),
+            Self::Cat {
+                cid,
+                path,
+                max_bytes,
+                timeout_ms,
+            } => serde_json::json!({
+                "op":"runtime_public_cat","cid":cid,"path":path,
+                "max_bytes":max_bytes,"timeout_ms":timeout_ms
             }),
             Self::Peers => serde_json::json!({"op":"runtime_public_peers"}),
         }
@@ -793,6 +816,7 @@ use super::lifecycle::LocalModelSocketPool;
 
 /// Registry of providers
 pub struct ProviderRegistry {
+    chain_generation: std::sync::atomic::AtomicU64,
     /// Map of scheme -> provider
     providers: RwLock<HashMap<String, Arc<dyn Provider>>>,
     /// Sub-providers for elastos:// hierarchical dispatch (e.g., elastos://peer/...)
@@ -853,6 +877,7 @@ impl ProviderRegistry {
     /// Create a new empty registry
     pub fn new() -> Self {
         Self {
+            chain_generation: Default::default(),
             providers: RwLock::new(HashMap::new()),
             sub_providers: RwLock::new(HashMap::new()),
             carrier_invoker: RwLock::new(None),
@@ -879,6 +904,19 @@ impl ProviderRegistry {
         }
     }
 
+    /// In-flight configuration reads belong only to this registration and Init.
+    pub fn chain_generation(&self) -> u64 {
+        self.chain_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn advance_chain_generation(&self, scheme: &str) {
+        if scheme == "chain" {
+            self.chain_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// Register a provider for its schemes
     pub async fn register(&self, provider: Arc<dyn Provider>) {
         let mut providers = self.providers.write().await;
@@ -889,6 +927,7 @@ impl ProviderRegistry {
                 scheme
             );
             providers.insert(scheme.to_string(), provider.clone());
+            self.advance_chain_generation(scheme);
         }
     }
 
@@ -926,6 +965,7 @@ impl ProviderRegistry {
                 scheme
             );
             providers.insert(scheme.to_string(), provider.clone());
+            self.advance_chain_generation(scheme);
         }
         Ok(())
     }
@@ -934,6 +974,7 @@ impl ProviderRegistry {
     pub async fn unregister(&self, scheme: &str) {
         let mut providers = self.providers.write().await;
         if let Some(provider) = providers.remove(scheme) {
+            self.advance_chain_generation(scheme);
             tracing::info!(
                 "Unregistered provider '{}' for scheme '{}'",
                 provider.name(),
@@ -1023,6 +1064,7 @@ impl ProviderRegistry {
         if name == "model" {
             self.invalidate_local_model_refreshes();
         }
+        self.advance_chain_generation(&name);
         sub_providers.insert(
             name,
             SubProviderRegistration::Ready {
@@ -1081,6 +1123,7 @@ impl ProviderRegistry {
                 } => {
                     let provider = provider.clone();
                     let visibility = *visibility;
+                    self.advance_chain_generation(&key);
                     *entry = SubProviderRegistration::Settling {
                         provider: provider.clone(),
                         visibility,
@@ -1443,6 +1486,7 @@ impl ProviderRegistry {
                 response["code"].as_str().unwrap_or("unknown")
             )));
         }
+        self.advance_chain_generation("chain");
         Ok(())
     }
 
@@ -3437,7 +3481,9 @@ mod tests {
         assert!(provider.requests.lock().await.is_empty());
 
         *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{}}));
+        let generation = registry.chain_generation();
         registry.refresh_chain_configuration(&config).await.unwrap();
+        assert_ne!(registry.chain_generation(), generation);
         assert_eq!(provider.requests.lock().await.clone(), vec![request]);
         *provider.response.lock().await =
             Some(serde_json::json!({"status":"error", "code":"invalid_config"}));
@@ -5892,11 +5938,12 @@ mod tests {
 
     // ── Public IPFS store: trusted typed dispatch only ─────────────────
 
-    const PUBLIC_IPFS_OPS: [&str; 5] = [
+    const PUBLIC_IPFS_OPS: [&str; 6] = [
         "runtime_export_car",
         "runtime_public_import_car",
         "runtime_public_pin",
         "runtime_public_provide",
+        "runtime_public_cat",
         "runtime_public_peers",
     ];
 
@@ -5929,6 +5976,15 @@ mod tests {
                     cid: "bafkroot".into(),
                 },
                 serde_json::json!({"op":"runtime_public_provide","cid":"bafkroot","timeout_secs":120}),
+            ),
+            (
+                PublicIpfsOp::Cat {
+                    cid: "bafkroot".into(),
+                    path: "metadata.json".into(),
+                    max_bytes: 256,
+                    timeout_ms: 500,
+                },
+                serde_json::json!({"op":"runtime_public_cat","cid":"bafkroot","path":"metadata.json","max_bytes":256,"timeout_ms":500}),
             ),
             (
                 PublicIpfsOp::Peers,

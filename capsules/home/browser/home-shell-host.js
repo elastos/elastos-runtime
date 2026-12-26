@@ -113,9 +113,9 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
   "wallet-walletconnect": new Set(["inbox"]),
   "chat-room": new Set(["library", "people", "inbox"]),
   // META-PUBLIC A4: consent and Stop sharing live in Inbox.
-  creator: new Set(["library", "inbox", "marketplace", "system"]),
-  "elacity-player": new Set(["library"]),
-  "elacity-reader": new Set(["library"]),
+  creator: new Set(["library", "inbox", "marketplace", "system", "elacity-player", "elacity-reader"]),
+  "elacity-player": new Set(["library", "inbox"]),
+  "elacity-reader": new Set(["library", "inbox"]),
   "gba-emulator": new Set(["library"]),
   "home-cli": "visible-target",
   "home-gui": "visible-target",
@@ -2380,15 +2380,15 @@ window.addEventListener("message", (event) => {
     refuseOpenTarget("Open Library without a query.");
     return;
   }
-  const marketplaceViewer = context.kind === "app-frame" && context.targetId === "marketplace"
+  const listingViewer = context.kind === "app-frame" && ["marketplace", "creator"].includes(context.targetId)
     && (target === "elacity-player" || target === "elacity-reader");
-  if (marketplaceViewer && (
+  if (listingViewer && (
     !hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
     || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
     || !hasExactMessageKeys(data.query, ["mint_id"])
     || typeof data.query.mint_id !== "string" || !/^[0-9a-f]{64}$/.test(data.query.mint_id)
   )) {
-    refuseOpenTarget("Home refused this Marketplace viewer open.");
+    refuseOpenTarget("Home refused this viewer open.");
     return;
   }
   // Marketplace selects a connection window; Wallet remains its launch owner.
@@ -2442,6 +2442,31 @@ window.addEventListener("message", (event) => {
       || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
       || !hasExactMessageKeys(data.query, ["notification_id"])
       || data.query.notification_id !== "walletconnect-internet:permission") return;
+  }
+  if (["elacity-player", "elacity-reader"].includes(context.targetId) && target === "inbox") {
+    const plainOpen = hasExactMessageKeys(openValidateData, ["type", "target", "homeToken"]);
+    const notifOpen = hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
+      && data.query && typeof data.query === "object" && !Array.isArray(data.query)
+      && (Object.keys(data.query).length === 0
+        || (hasExactMessageKeys(data.query, ["notification_id"])
+          && typeof data.query.notification_id === "string"
+          && /^wallet-approval-request:[a-zA-Z0-9._-]{1,128}$/.test(data.query.notification_id)));
+    if (!plainOpen && !notifOpen) return;
+  }
+  if (["marketplace", "creator"].includes(context.targetId) && target === "inbox"
+    && data.query !== undefined) {
+    if (!data.query || typeof data.query !== "object" || Array.isArray(data.query)) return;
+    const keys = Object.keys(data.query);
+    const namesOneRequest = keys.length === 1 && keys[0] === "notification_id"
+      && typeof data.query.notification_id === "string";
+    const walletApproval = namesOneRequest
+      && /^wallet-approval-request:[a-zA-Z0-9._-]{1,128}$/.test(data.query.notification_id);
+    // Marketplace's catalog approval notice names its own request: the one
+    // fixed id Runtime files the market directory read under. No other app
+    // and no other id.
+    const marketCatalogApproval = namesOneRequest && context.targetId === "marketplace"
+      && data.query.notification_id === "external-http-request:marketplace-directory";
+    if (keys.length > 0 && !walletApproval && !marketCatalogApproval) return;
   }
   if (context.targetId === "chat-room" && ["people", "inbox"].includes(target)) {
     if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
@@ -2529,7 +2554,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (context.kind === "app-frame"
-    && (marketplaceViewer || SHELL_MESSAGE_OPEN_TARGET_SOURCES[context.targetId] instanceof Set)
+    && (listingViewer || SHELL_MESSAGE_OPEN_TARGET_SOURCES[context.targetId] instanceof Set)
     && !targetById(shellState.currentSummary, target)) {
     grantOwnerLaunch(target, query);
   }
@@ -2946,6 +2971,36 @@ function startShellTimers() {
       homeEventsReconnectAttempts = 0;
       requestShellSummaryRefresh({ reason: "visibilitychange", delay: 0 });
       ensureHomeEventChannel();
+    });
+  }
+  if (!shellState.pointerFallbackBound) {
+    shellState.pointerFallbackBound = true;
+    document.addEventListener("click", (event) => {
+      if (
+        !event.isTrusted ||
+        event.button !== 0 ||
+        event.target !== activeShellFrame ||
+        !activeShellFrame ||
+        activeShellFrame.closest("[hidden]")
+      ) {
+        return;
+      }
+      const rect = activeShellFrame.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      if (
+        rect.width <= 0 ||
+        rect.height <= 0 ||
+        !Number.isFinite(x) ||
+        !Number.isFinite(y) ||
+        x < 0 ||
+        y < 0 ||
+        x > rect.width ||
+        y > rect.height
+      ) {
+        return;
+      }
+      postToActiveShell({ type: "home:shell-pointer-fallback", x, y });
     });
   }
 }

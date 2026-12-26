@@ -1516,7 +1516,7 @@ pub(crate) mod tests {
         let data = tempfile::tempdir().unwrap();
         let actor = add_account(data.path(), "alice", "alice-key");
         let key = SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
-        let encoded = key.verifying_key().to_encoded_point(false);
+        let encoded = key.verifying_key().to_sec1_point(false);
         let address = format!(
             "0x{}",
             hex::encode(&sha3::Keccak256::digest(&encoded.as_bytes()[1..])[12..])
@@ -1568,7 +1568,7 @@ pub(crate) mod tests {
     }
     fn signed(key: &SigningKey, message: &str) -> String {
         let hash = elastos_runtime::auth::ethereum_signed_message_hash(message.as_bytes());
-        let (sig, id) = key.sign_prehash_recoverable(&hash).unwrap();
+        let (sig, id) = key.sign_prehash_recoverable(&hash);
         let mut bytes = sig.to_bytes().to_vec();
         bytes.push(id.to_byte() + 27);
         format!("0x{}", hex::encode(bytes))
@@ -1654,17 +1654,15 @@ pub(crate) mod tests {
                 let (signature, signature_type, public_key) = if message.is_empty() {
                     (String::new(), "", String::new())
                 } else if old == "unisat" {
-                    let (sig, recovery) = btc_key
-                        .sign_prehash_recoverable(&bitcoin::bitcoin_signed_message_hash(
-                            message.as_bytes(),
-                        ))
-                        .unwrap();
+                    let (sig, recovery) = btc_key.sign_prehash_recoverable(
+                        &bitcoin::bitcoin_signed_message_hash(message.as_bytes()),
+                    );
                     let mut raw = vec![31 + recovery.to_byte()];
                     raw.extend_from_slice(&sig.to_bytes());
                     (
                         base64::engine::general_purpose::STANDARD.encode(raw),
                         "bitcoin_signed_message",
-                        hex::encode(btc_key.verifying_key().to_encoded_point(true).as_bytes()),
+                        hex::encode(btc_key.verifying_key().to_sec1_point(true).as_bytes()),
                     )
                 } else {
                     (signed(&f.key, message), "personal_sign", String::new())
@@ -2535,7 +2533,7 @@ pub(crate) mod tests {
         actor: &AuthSessionGrantV1,
     ) -> AuthSessionGrantV1 {
         let key = SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let address = format!(
             "0x{}",
             hex::encode(&sha3::Keccak256::digest(&point.as_bytes()[1..])[12..])
@@ -3042,7 +3040,7 @@ pub(crate) mod tests {
             let mut store = read(f.data.path()).unwrap();
             store.methods[0].chain_id = chain;
             let address_for = |key: &SigningKey| {
-                let point = key.verifying_key().to_encoded_point(false);
+                let point = key.verifying_key().to_sec1_point(false);
                 format!(
                     "0x{}",
                     hex::encode(&sha3::Keccak256::digest(&point.as_bytes()[1..])[12..])
@@ -3679,9 +3677,9 @@ pub(crate) mod tests {
         );
         assert_ne!(b.approval.as_ref().unwrap()["notice"], RELAY_NOTICE);
         let sign = |message: &str| {
-            let (sig, id) = key
-                .sign_prehash_recoverable(&bitcoin::bitcoin_signed_message_hash(message.as_bytes()))
-                .unwrap();
+            let (sig, id) = key.sign_prehash_recoverable(&bitcoin::bitcoin_signed_message_hash(
+                message.as_bytes(),
+            ));
             let mut raw = vec![31 + id.to_byte()];
             raw.extend_from_slice(&sig.to_bytes());
             base64::engine::general_purpose::STANDARD.encode(raw)
@@ -3691,7 +3689,7 @@ pub(crate) mod tests {
             browser_secret: BROWSER.into(),
             signature: String::new(),
             signature_type: "bitcoin_signed_message".into(),
-            public_key: hex::encode(key.verifying_key().to_encoded_point(true).as_bytes()),
+            public_key: hex::encode(key.verifying_key().to_sec1_point(true).as_bytes()),
             step_up_token: String::new(),
         };
         for sentence in [
@@ -3746,11 +3744,9 @@ pub(crate) mod tests {
             .is_err());
         }
         let make = |b: &BeginResult| {
-            let (sig, id) = key
-                .sign_prehash_recoverable(&bitcoin::bitcoin_signed_message_hash(
-                    b.message.as_bytes(),
-                ))
-                .unwrap();
+            let (sig, id) = key.sign_prehash_recoverable(&bitcoin::bitcoin_signed_message_hash(
+                b.message.as_bytes(),
+            ));
             let mut raw = vec![31 + id.to_byte()];
             raw.extend_from_slice(&sig.to_bytes());
             Complete {
@@ -3758,7 +3754,7 @@ pub(crate) mod tests {
                 browser_secret: BROWSER.into(),
                 signature: base64::engine::general_purpose::STANDARD.encode(raw),
                 signature_type: "bitcoin_signed_message".into(),
-                public_key: hex::encode(key.verifying_key().to_encoded_point(true).as_bytes()),
+                public_key: hex::encode(key.verifying_key().to_sec1_point(true).as_bytes()),
                 step_up_token: String::new(),
             }
         };

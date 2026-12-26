@@ -903,7 +903,7 @@ assert(
       attention_count: 3,
       entries: [
         { kind: "wallet_approval_request", action_ref: { action_id: "wallet-approve-request:1" } },
-        { kind: "generic", action_ref: { action_id: "generic:1" } },
+        { kind: "generic", severity: "attention", action_ref: { action_id: "generic:1" } },
       ],
     },
     targets: [
@@ -941,7 +941,7 @@ assert(
     elementForSelector("#control-centre-whoami-detail").textContent === "Verified Profile Name" &&
       elementForSelector("#control-centre-inbox").hidden === false &&
       elementForSelector("#control-centre-inbox").disabled === false &&
-      elementForSelector("#control-centre-inbox-detail").textContent === "3 pending" &&
+      elementForSelector("#control-centre-inbox-detail").textContent === "2 pending" &&
       elementForSelector("#control-centre-quick-wallet").hidden === false &&
       elementForSelector("#control-centre-quick-wallet-detail").textContent === "1 pending",
     "Home Control Centre did not project the shared signed identity and bounded quick-open counts",
@@ -1120,7 +1120,8 @@ assert(
 assert(
   homeSetupSheetScript.includes('const PROFILE_READINESS_SCHEMA = "elastos.profile.readiness/v1";') &&
     homeSetupSheetScript.includes('const RECOVERY_READINESS_SCHEMA = "elastos.recovery.readiness/v1";') &&
-    homeSetupSheetScript.includes("saved = await openSystemRecoverySave();") &&
+    homeSetupSheetScript.includes('openTarget("system", { query: { settings: "security" } });') &&
+    !homeSetupSheetScript.includes("openSystemRecoverySave") &&
     !homeSetupSheetScript.includes('openTarget("people");') &&
     homeSetupSheetScript.includes('const SETUP_HOLD_TARGETS = new Set(["chat-room"]);') &&
     homeSetupSheetScript.includes('return status !== "signed_out" && !setupFinished(summary);') &&
@@ -1136,7 +1137,7 @@ assert(
 );
 assert(
   homeSetupSheetScript.includes(': profileReady ? "Save Recovery Kit" : "Finish setup";') &&
-    homeSetupSheetScript.includes('recoveryButton.disabled = recoveryActBusy || complete || !targetById(summary, "system");') &&
+    homeSetupSheetScript.includes('recoveryButton.disabled = complete || !targetById(summary, "system");') &&
     homeSetupSheetScript.includes('recoveryButton : closeButton)?.focus();'),
   "Setup must focus its one admitted System action",
 );
@@ -3229,4 +3230,69 @@ console.log("[home-shell-regression] PASS");
  shellCore.shellState.activeWindowId=null;
  assert(shellWindows.focusOpenBrowserWindow() === true, "Inbox could not focus live Browser");
  assert(shellCore.shellState.activeWindowId===existing.id && restoredBrowserLaunches.length===launches, "Inbox focus relaunched Browser");
+}
+
+{
+  shellCore.shellState.windows.clear();
+  shellCore.shellState.activeWindowId = null;
+  shellCore.shellState.currentSummary = {
+    ...summary,
+    targets: [
+      ...summary.targets,
+      { target: "marketplace", title: "Marketplace", route: "/apps/marketplace/", window_policy: "single" },
+      { target: "creator", title: "Creator", route: "/apps/creator/", window_policy: "single" },
+    ],
+  };
+  await openHybrid("marketplace", {});
+  const plainEntry = [...shellCore.shellState.windows.values()].find((entry) => entry.targetId === "marketplace");
+  assert(
+    document.activeElement === plainEntry.node.querySelector("[data-action='close']"),
+    "ordinary Marketplace open must keep window-control focus",
+    document.activeElement?.selector,
+  );
+  shellCore.shellState.windows.clear();
+  shellCore.shellState.activeWindowId = null;
+  await openHybrid("marketplace", { query: { listing_uri: "elastos://QmTestListing111" } });
+  const coldEntry = [...shellCore.shellState.windows.values()].find((entry) => entry.targetId === "marketplace");
+  const coldFrame = coldEntry.node.querySelector(".window-frame");
+  assert(
+    document.activeElement === coldFrame && coldEntry.pendingMarketplaceListingFocus === true,
+    "cold foreground Marketplace listing open must focus the Marketplace frame",
+    { active: document.activeElement?.selector, pending: coldEntry.pendingMarketplaceListingFocus },
+  );
+  coldFrame.contentWindow = { postMessage() {} };
+  coldFrame.sandbox = { contains: () => false };
+  coldFrame.onload?.();
+  assert(
+    document.activeElement === coldFrame && coldEntry.pendingMarketplaceListingFocus === false,
+    "Marketplace frame load completion must keep focus on the Marketplace frame",
+  );
+  const posted = [];
+  coldFrame.contentWindow = { postMessage(message) { posted.push(message); } };
+  await openHybrid("creator", {});
+  const creatorClose = [...shellCore.shellState.windows.values()]
+    .find((entry) => entry.targetId === "creator")
+    .node.querySelector("[data-action='close']");
+  assert(document.activeElement === creatorClose, "Creator window focuses its close control");
+  await openHybrid("marketplace", { query: { listing_uri: "elastos://QmTestListing222" } });
+  assert(
+    document.activeElement === coldFrame
+      && posted.at(-1)?.type === "elastos.marketplace.navigate/v1"
+      && posted.at(-1)?.query?.listing_uri === "elastos://QmTestListing222",
+    "warm foreground Marketplace listing navigation must focus the Marketplace frame",
+    { active: document.activeElement?.selector, posted },
+  );
+  shellCore.shellState.windows.clear();
+  shellCore.shellState.activeWindowId = null;
+  await openHybrid("marketplace", {
+    restoredPlacement: { x: 40, y: 60, width: 800, height: 600 },
+    query: { listing_uri: "elastos://QmTestListing333" },
+  });
+  const restored = [...shellCore.shellState.windows.values()].find((entry) => entry.targetId === "marketplace");
+  assert(
+    document.activeElement === restored.node.querySelector("[data-action='close']"),
+    "restored Marketplace placement must keep window-control focus",
+    document.activeElement?.selector,
+  );
+  console.log("[home-shell-regression] Marketplace foreground listing frame focus: PASS");
 }

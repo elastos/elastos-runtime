@@ -158,6 +158,10 @@ impl RightsProviderRequestV1 {
                 .verify(RuntimeIssuerPolicyV1::Declared, now_unix_seconds)
                 .map(AuthenticatedRuntimeReleaseOperationAnyV1::V2)
                 .map_err(|_| ContractError::InvalidField("signed_runtime_release_operation"))?,
+            RuntimeReleaseOperationAnyV1::V2Direct(operation) => operation
+                .verify(RuntimeIssuerPolicyV1::Declared, now_unix_seconds)
+                .map(AuthenticatedRuntimeReleaseOperationAnyV1::V2)
+                .map_err(|_| ContractError::InvalidField("signed_runtime_release_operation"))?,
         };
         let node_set = authenticated_runtime_release_operation
             .node_set()
@@ -233,6 +237,14 @@ fn unverified_node_set(
             operation.statement().custody_epoch().statement().node_set()
         }
         RuntimeReleaseOperationAnyV1::V2(operation) => operation
+            .unverified_epoch_bundle()
+            .ok_or(ContractError::InvalidField(
+                "signed_runtime_release_operation",
+            ))?
+            .signed_epoch()
+            .statement()
+            .node_set(),
+        RuntimeReleaseOperationAnyV1::V2Direct(operation) => operation
             .unverified_epoch_bundle()
             .ok_or(ContractError::InvalidField(
                 "signed_runtime_release_operation",

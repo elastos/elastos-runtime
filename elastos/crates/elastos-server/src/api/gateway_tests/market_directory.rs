@@ -89,14 +89,23 @@ async fn request_marketplace_catalog_payload(data_dir: &std::path::Path) -> Valu
 }
 
 const CONNECT: &str = "/api/protected-content/default-pool/connect";
+const STATUS: &str = "/api/protected-content/default-pool/status";
 
 #[tokio::test]
 async fn default_pool_connect_route_fails_closed_when_protected_content_is_off() {
     let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        data.path().join("config.toml"),
+        "protected_content = false\n",
+    )
+    .unwrap();
     let app = gateway_router(test_state(data.path()));
     let owner = passkey_authority_with_profile(data.path(), "Owner");
     for actor in [CREATOR_CAPSULE_ID, MARKETPLACE_CAPSULE_ID] {
         let token = projection_launch_token_for_authority_context(data.path(), actor, &owner);
+        let (status, answer) = commerce_request(&app, &token, STATUS, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{actor}: {answer}");
+        assert_eq!(answer["code"], "protected_content_off", "{actor}");
         let (status, answer) = commerce_request(
             &app,
             &token,
@@ -179,10 +188,30 @@ async fn default_pool_connect_accepts_one_admin_passkey_approval_per_commerce_la
         )
         .await;
         let approved = json!({ "schema": intent["schema"], "step_up_token": approval });
+        if count == 1 {
+            let (status, pool_status) = commerce_request(&app, &launch, STATUS, None).await;
+            assert_eq!(status, StatusCode::OK, "{pool_status}");
+            assert_eq!(
+                pool_status,
+                json!({ "configured": false, "state": "needs_connect", "can_connect_default": true })
+            );
+        }
         if count == 2 {
+            let (status, pool_status) = commerce_request(&app, &launch, STATUS, None).await;
+            assert_eq!(status, StatusCode::OK, "{pool_status}");
+            assert_eq!(
+                pool_status,
+                json!({ "configured": true, "state": "ready", "can_connect_default": false })
+            );
             let before = crate::custody_pool_resolver::known_pools(&data).unwrap();
             let _different_default = MarketplaceCatalogEnvRestore::set(
                 crate::protected_content_config::DEFAULT_WCI_RC2_POOL_ADDRESS,
+            );
+            let (status, pool_status) = commerce_request(&app, &launch, STATUS, None).await;
+            assert_eq!(status, StatusCode::OK, "{pool_status}");
+            assert_eq!(
+                pool_status,
+                json!({ "configured": true, "state": "custom_pool", "can_connect_default": false })
             );
             let (status, result) =
                 commerce_request(&app, &launch, CONNECT, Some(approved.clone())).await;
@@ -364,7 +393,7 @@ fn test_market_directory_errors_are_not_an_empty_market() {
         "errors": [{ "message": "Field \"itemsCount\" is not defined by type \"Channel\"." }],
         "data": { "result": null }
     });
-    let err = market_channels_from_directory_payload(&refused).unwrap_err();
+    let err = market_channels_from_directory_payload(&refused, None, &[], 0).unwrap_err();
     assert!(err.to_string().contains("not defined by type"), "{err}");
 
     let answered = json!({
@@ -379,7 +408,7 @@ fn test_market_directory_errors_are_not_an_empty_market() {
             { "address": "0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0", "name": "Non-Media Sandbox" }
         ] } }
     });
-    let channels = market_channels_from_directory_payload(&answered).unwrap();
+    let channels = market_channels_from_directory_payload(&answered, None, &[], 0).unwrap();
     assert_eq!(channels.len(), 2);
     // Addresses are stored lowercase, so a directory that spells one
     // differently still matches what this Home holds.
@@ -399,9 +428,11 @@ fn test_market_directory_errors_are_not_an_empty_market() {
             { "name": "No address at all" }
         ] } }
     });
-    assert!(market_channels_from_directory_payload(&malformed)
-        .unwrap()
-        .is_empty());
+    assert!(
+        market_channels_from_directory_payload(&malformed, None, &[], 0)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A directory is free to answer with a megabyte of prose. The half that
@@ -418,7 +449,7 @@ fn test_market_directory_bounds_what_the_index_says() {
             "categories": (0..40).map(|index| format!("c{index}")).collect::<Vec<_>>(),
         }] } }
     });
-    let channels = market_channels_from_directory_payload(&answered).unwrap();
+    let channels = market_channels_from_directory_payload(&answered, None, &[], 0).unwrap();
     assert_eq!(channels[0].name.chars().count(), 256);
     assert_eq!(channels[0].description.chars().count(), 256);
     assert_eq!(channels[0].categories.len(), 8);
@@ -569,7 +600,7 @@ fn test_market_directory_takes_only_a_cid_for_a_channel_picture() {
             { "address": "0x472244761299916b1a5271fbb070b49632ef078a", "name": "AFF", "image": "" }
         ] } }
     });
-    let channels = market_channels_from_directory_payload(&answered).unwrap();
+    let channels = market_channels_from_directory_payload(&answered, None, &[], 0).unwrap();
     assert_eq!(channels.len(), 3);
     assert_eq!(
         channels[0].image_cid,
@@ -598,7 +629,7 @@ fn test_market_directory_takes_only_a_cid_for_a_channel_picture() {
                 { "address": "0x472244761299916b1a5271fbb070b49632ef078a", "image": refused }
             ] } }
         });
-        let channels = market_channels_from_directory_payload(&payload).unwrap();
+        let channels = market_channels_from_directory_payload(&payload, None, &[], 0).unwrap();
         assert!(
             channels[0].image_cid.is_empty(),
             "a channel picture must not be fetched from {refused:?}"
@@ -615,7 +646,7 @@ fn test_market_directory_takes_only_a_cid_for_a_channel_picture() {
                 { "address": "0x472244761299916b1a5271fbb070b49632ef078a", "image": accepted }
             ] } }
         });
-        let channels = market_channels_from_directory_payload(&payload).unwrap();
+        let channels = market_channels_from_directory_payload(&payload, None, &[], 0).unwrap();
         assert_eq!(channels[0].image_cid, accepted);
     }
 }
@@ -643,7 +674,7 @@ fn test_market_directory_hands_the_page_a_cid_and_never_a_url() {
             "coverImageURL": "thumbnail:1789921246918.jpg"
         }] } }
     });
-    let channels = market_channels_from_directory_payload(&answered).unwrap();
+    let channels = market_channels_from_directory_payload(&answered, None, &[], 0).unwrap();
     let serialized = serde_json::to_string(&channels[0]).unwrap();
     assert!(
         serialized.contains("\"imageCid\":\"QmYtisnG1wCaUCAGp3hi2xKKeaTzMFhvxyFf1crWaTyoRH\""),
@@ -693,7 +724,9 @@ fn test_market_catalog_converts_the_index_dialect() {
         "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913".to_string(),
         6u8,
     )];
-    let items = market_catalog_from_payload(&payload, &usdc).unwrap();
+    let items = market_catalog_from_payload(&payload, &usdc_source(&usdc))
+        .unwrap()
+        .0;
     assert_eq!(items.len(), 1);
     let item = &items[0];
     // Addresses are lowercased, whatever case the index used.
@@ -740,18 +773,21 @@ fn test_market_catalog_refuses_a_price_it_cannot_scale() {
     // price is not converted into a number that would look authoritative.
     let unknown = market_catalog_from_payload(
         &row(json!(0.1), "0x1111111111111111111111111111111111111111"),
-        &usdc,
+        &usdc_source(&usdc),
     )
-    .unwrap();
+    .unwrap()
+    .0;
     assert_eq!(unknown[0].price, "");
-    assert_eq!(unknown[0].access_state, "price_unavailable");
 
     // More precision than the token has is refused rather than rounded:
     // rounding a price is changing it.
-    let too_precise =
-        market_catalog_from_payload(&row(json!(0.123_456_789), usdc_address), &usdc).unwrap();
+    let too_precise = market_catalog_from_payload(
+        &row(json!(0.123_456_789), usdc_address),
+        &usdc_source(&usdc),
+    )
+    .unwrap()
+    .0;
     assert_eq!(too_precise[0].price, "");
-    assert_eq!(too_precise[0].access_state, "price_unavailable");
 
     // Whole numbers, strings and zero all convert exactly.
     for (given, expected) in [
@@ -760,9 +796,11 @@ fn test_market_catalog_refuses_a_price_it_cannot_scale() {
         (json!(0.000001), "1"),
         (json!(0), "0"),
     ] {
-        let items = market_catalog_from_payload(&row(given.clone(), usdc_address), &usdc).unwrap();
+        let items =
+            market_catalog_from_payload(&row(given.clone(), usdc_address), &usdc_source(&usdc))
+                .unwrap()
+                .0;
         assert_eq!(items[0].price, expected, "price {given}");
-        assert_eq!(items[0].access_state, "available", "price {given}");
     }
 }
 
@@ -791,7 +829,9 @@ fn test_market_catalog_drops_what_it_cannot_use() {
         { "contractAddress": "0x1431cf1924654df027d9d7184a9e721b42a10ce4", "hexTokenID": "0x9",
           "metadata": { "kid": "27df70c564295e2fbc1967719ffdb12e" } }
     ] } } });
-    let items = market_catalog_from_payload(&payload, &usdc).unwrap();
+    let items = market_catalog_from_payload(&payload, &usdc_source(&usdc))
+        .unwrap()
+        .0;
     let kept: Vec<(&str, &str)> = items
         .iter()
         .map(|item| (item.token_id.as_str(), item.content_access_id.as_str()))
@@ -807,7 +847,7 @@ fn test_market_catalog_drops_what_it_cannot_use() {
 /// assets this Home can do anything with.
 #[test]
 fn test_market_catalog_query_satisfies_the_index_validator() {
-    let input = market_catalog_query_input();
+    let input = market_catalog_query_input(&[]);
     assert_eq!(input["type"], "single");
     assert_eq!(input["variant"], "drm");
     assert!(input["filterby"].is_array());
@@ -825,6 +865,10 @@ fn test_market_catalog_query_satisfies_the_index_validator() {
             "catalog needs {field}"
         );
     }
+    assert!(
+        !MARKET_CATALOG_QUERY.contains("totalSupply"),
+        "catalog query must omit unsupported totalSupply field"
+    );
 }
 
 /// Exponent notation is written out rather than multiplied, so no step of a
@@ -851,101 +895,16 @@ fn test_market_catalog_expands_exponent_prices() {
         ("2e1", "20000000"),
         ("1.5e3", "1500000000"),
     ] {
-        let items = market_catalog_from_payload(&row(given), &usdc).unwrap();
+        let items = market_catalog_from_payload(&row(given), &usdc_source(&usdc))
+            .unwrap()
+            .0;
         assert_eq!(items[0].price, expected, "price {given}");
     }
     // A ninth decimal place cannot be expressed in a six-decimal token.
-    let items = market_catalog_from_payload(&row("1e-9"), &usdc).unwrap();
+    let items = market_catalog_from_payload(&row("1e-9"), &usdc_source(&usdc))
+        .unwrap()
+        .0;
     assert_eq!(items[0].price, "");
-    assert_eq!(items[0].access_state, "price_unavailable");
-}
-
-/// An item is something to buy until this Home holds a listing for it, and
-/// the join that decides is made on the names the chain uses.
-#[test]
-fn test_market_catalog_item_is_buyable_until_this_home_holds_it() {
-    let usdc = vec![(
-        "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913".to_string(),
-        6u8,
-    )];
-    let payload = json!({ "data": { "result": { "data": [{
-        "contractAddress": "0x1431cf1924654df027d9d7184a9e721b42a10ce4",
-        "hexTokenID": "0x9",
-        "paymentToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
-        "price": "1.25",
-        "metadata": { "kid": "27df70c564295e2fbc1967719ffdb12e" }
-    }] } } });
-    let item = &market_catalog_from_payload(&payload, &usdc).unwrap()[0];
-    assert_eq!(item.access_state, "available");
-    // No listing of this Home's own, so nothing to open and nothing to name.
-    assert!(item.mint_id.is_empty());
-    // And the mint id stays out of the answer entirely rather than arriving
-    // as an empty string a surface would have to test for.
-    let serialized = serde_json::to_string(item).unwrap();
-    assert!(!serialized.contains("mintId"), "{serialized}");
-    assert!(
-        serialized.contains("\"accessState\":\"available\""),
-        "{serialized}"
-    );
-}
-
-/// STAB-04 (J2-F1). The shelf leaves Granted and Asset listings out, so for a
-/// channel-granted or bought copy the catalog row is the page's only record of
-/// it: the join names the held mint's kind, which decides its viewer, in the
-/// same two words the shelf row uses.
-#[test]
-fn stab_04_the_catalog_join_names_the_kind_of_a_held_mint() {
-    use crate::protected_content_config::tests::{owner_only_dir, safe_ancestor_tempdir};
-    let temp = safe_ancestor_tempdir();
-    let data_dir = temp.path().join("home");
-    owner_only_dir(&data_dir);
-    owner_only_dir(&data_dir.join("protected-content"));
-    let principal = "person:local:stab-04-viewer";
-    let record = crate::protected_content_runtime::tests::runtime_custody_listing_record_for_test(
-        elastos_protected_content_contracts::Digest32::new([0x04; 32]),
-        principal,
-        "Film",
-        1,
-    );
-    crate::protected_content_runtime::persist_runtime_custody_listing(&data_dir, &record).unwrap();
-    let held = |token_id: &str| MarketCatalogItem {
-        ledger: record.package.ledger.clone(),
-        token_id: token_id.to_string(),
-        operative: String::new(),
-        seller_address: String::new(),
-        content_access_id: "27df70c564295e2fbc1967719ffdb12e".to_string(),
-        content_cid: String::new(),
-        metadata_cid: String::new(),
-        display_name: "Film".to_string(),
-        content_category: "video".to_string(),
-        price: "0".to_string(),
-        pay_token: String::new(),
-        quantity: 1,
-        op_type: 1,
-        views: 0,
-        published_at: 1,
-        mint_id: String::new(),
-        content_kind: String::new(),
-        access_state: "available".to_string(),
-    };
-    let mut items = vec![held(&record.package.token_id), held("0x9")];
-    mark_held_market_catalog_items(
-        &data_dir,
-        principal,
-        Some(record.package.chain_namespace.as_str()),
-        &mut items,
-    );
-    assert_eq!(
-        items[0].mint_id, record.package.mint_id,
-        "precondition: held"
-    );
-    assert_eq!(items[0].content_kind, "media");
-    let serialized = serde_json::to_value(&items[0]).unwrap();
-    assert_eq!(serialized["contentKind"], "media", "{serialized}");
-    // An item this Home holds nothing for names no kind at all.
-    assert!(items[1].content_kind.is_empty());
-    let serialized = serde_json::to_string(&items[1]).unwrap();
-    assert!(!serialized.contains("contentKind"), "{serialized}");
 }
 
 /// Rows and errors arrive together, and the rows are still rows.
@@ -967,7 +926,7 @@ fn test_directory_keeps_rows_that_arrived_with_complaints() {
             { "address": "0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0", "name": "Complained about" }
         ] } }
     });
-    let channels = market_channels_from_directory_payload(&payload).unwrap();
+    let channels = market_channels_from_directory_payload(&payload, None, &[], 0).unwrap();
     assert_eq!(
         channels.len(),
         2,
@@ -979,12 +938,12 @@ fn test_directory_keeps_rows_that_arrived_with_complaints() {
         "errors": [{ "message": "Field \"access\" is not defined by type \"ChannelQueryInput\"." }],
         "data": { "result": null }
     });
-    let err = market_channels_from_directory_payload(&refused).unwrap_err();
+    let err = market_channels_from_directory_payload(&refused, None, &[], 0).unwrap_err();
     assert!(err.to_string().contains("not defined by type"), "{err}");
 
     // And an answer that is neither rows nor errors is neither.
     let empty = json!({ "data": { "result": null } });
-    assert!(market_channels_from_directory_payload(&empty).is_err());
+    assert!(market_channels_from_directory_payload(&empty, None, &[], 0).is_err());
 }
 
 /// How a GraphQL answer is read is decided in one place, for every surface
@@ -1061,26 +1020,34 @@ fn test_market_catalog_reads_each_price_in_its_own_scale() {
     // A listing's price is base units already: 0.2 USDC is 200000, and 200000
     // is what must come out -- not 200000000000.
     let listed = json!([{ "price": 200000, "quantity": 10, "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913" }]);
-    let items = market_catalog_from_payload(&row(listed, json!(0.2)), &usdc).unwrap();
+    let items = market_catalog_from_payload(&row(listed, json!(0.2)), &usdc_source(&usdc))
+        .unwrap()
+        .0;
     assert_eq!(items[0].price, "200000");
     assert_eq!(items[0].quantity, 10);
 
     // With no listing, the headline price is in token units and is scaled.
-    let items = market_catalog_from_payload(&row(json!([]), json!(0.2)), &usdc).unwrap();
+    let items = market_catalog_from_payload(&row(json!([]), json!(0.2)), &usdc_source(&usdc))
+        .unwrap()
+        .0;
     assert_eq!(items[0].price, "200000");
 
     // A listing price with a fraction is not base units, whatever it claims.
     // It is not read at the wrong scale; the item's headline price answers
     // instead, which is in a scale this Home does know how to read.
     let odd = json!([{ "price": 0.2, "quantity": 1, "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913" }]);
-    let items = market_catalog_from_payload(&row(odd, json!(0.2)), &usdc).unwrap();
+    let items = market_catalog_from_payload(&row(odd, json!(0.2)), &usdc_source(&usdc))
+        .unwrap()
+        .0;
     assert_eq!(items[0].price, "200000");
 
     // And when neither can be read, the card shows no price rather than a
     // number arrived at by guessing.
-    let items = market_catalog_from_payload(&row(json!([]), json!("not a price")), &usdc).unwrap();
+    let items =
+        market_catalog_from_payload(&row(json!([]), json!("not a price")), &usdc_source(&usdc))
+            .unwrap()
+            .0;
     assert_eq!(items[0].price, "");
-    assert_eq!(items[0].access_state, "price_unavailable");
 }
 
 /// What the directory test server does with one accepted connection.
@@ -1154,7 +1121,7 @@ fn short_directory_timeouts() -> OnchainDirectoryTimeouts {
 
 const DIRECTORY_CATALOG_ANSWER: &str = r#"{"data":{"result":{"total":0,"data":[]}}}"#;
 
-fn approved_market_directory() -> tempfile::TempDir {
+pub(super) fn approved_market_directory() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     MARKET_DIRECTORY
         .store_policy(dir.path(), "principal-directory-test", 1)
@@ -1173,10 +1140,17 @@ async fn test_directory_retries_once_after_a_transport_error() {
     ])
     .await;
     let dir = approved_market_directory();
-    let items = fetch_market_catalog_at(dir.path(), &[], &endpoint, short_directory_timeouts())
-        .await
-        .expect("the retry answers");
-    assert!(items.is_empty());
+    let items = fetch_market_catalog_at(
+        dir.path(),
+        &MarketCatalogSource::default(),
+        &endpoint,
+        short_directory_timeouts(),
+        None,
+        MarketCatalogPage::default(),
+    )
+    .await
+    .expect("the retry answers");
+    assert!(items.items.is_empty());
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
@@ -1188,15 +1162,23 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
     let (endpoint, accepted) =
         spawn_directory_server(vec![DirectoryReply::Stall, DirectoryReply::Stall]).await;
     let dir = approved_market_directory();
-    let error = fetch_market_catalog_at(dir.path(), &[], &endpoint, short_directory_timeouts())
-        .await
-        .expect_err("two transport errors");
+    let error = fetch_market_catalog_at(
+        dir.path(),
+        &MarketCatalogSource::default(),
+        &endpoint,
+        short_directory_timeouts(),
+        None,
+        MarketCatalogPage::default(),
+    )
+    .await
+    .expect_err("two transport errors");
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
     let note = error.to_string();
     let answer = market_catalog_unavailable_answer(
         7,
         MARKET_DIRECTORY.note_should_request_approval(&note),
         &note,
+        false,
     );
     assert_eq!(
         answer,
@@ -1204,7 +1186,11 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
             "asOf": 7,
             "unavailable": true,
             "needsApproval": false,
+            "hasWalletAccount": false,
             "items": [],
+            "total": null,
+            "nextOffset": null,
+            "truncated": false,
             "note": note,
             "finalityLagSecs": 0,
         })
@@ -1213,11 +1199,16 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let refused = format!("http://{}/graphql", closed.local_addr().unwrap());
     drop(closed);
-    assert!(
-        fetch_market_catalog_at(dir.path(), &[], &refused, short_directory_timeouts())
-            .await
-            .is_err()
-    );
+    assert!(fetch_market_catalog_at(
+        dir.path(),
+        &MarketCatalogSource::default(),
+        &refused,
+        short_directory_timeouts(),
+        None,
+        MarketCatalogPage::default(),
+    )
+    .await
+    .is_err());
 }
 
 /// R49: an HTTP answer is an answer. A 4xx or 5xx is reported as it came,
@@ -1231,9 +1222,16 @@ async fn test_directory_does_not_retry_an_http_error_status() {
         ])
         .await;
         let dir = approved_market_directory();
-        let error = fetch_market_catalog_at(dir.path(), &[], &endpoint, short_directory_timeouts())
-            .await
-            .expect_err("an error status is not retried into a success");
+        let error = fetch_market_catalog_at(
+            dir.path(),
+            &MarketCatalogSource::default(),
+            &endpoint,
+            short_directory_timeouts(),
+            None,
+            MarketCatalogPage::default(),
+        )
+        .await
+        .expect_err("an error status is not retried into a success");
         assert!(error.to_string().contains(&status.to_string()), "{error}");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1293,19 +1291,147 @@ fn a_balance_below_the_price_is_told_apart_from_one_that_covers_it() {
 /// The page keeps no finality lag of its own: it reads Runtime's from the
 /// catalog answer, whether the index answered or not.
 #[test]
+fn test_catalog_channel_names_enrichment() {
+    let payload = json!({
+        "data": {
+            "result": {
+                "total": 2,
+                "data": [
+                    { "address": "0xAbCdEf0123456789012345678901234567890123", "name": "Isolated Studio Channel" },
+                    { "address": "not-an-address", "name": "Ignored" },
+                    { "address": "0x1111111111111111111111111111111111111111", "name": "" }
+                ]
+            }
+        }
+    });
+    let names = channel_names_from_payload(&payload);
+    assert_eq!(names.len(), 1);
+    assert_eq!(
+        names
+            .get("0xabcdef0123456789012345678901234567890123")
+            .map(String::as_str),
+        Some("Isolated Studio Channel")
+    );
+    let mut items = vec![MarketCatalogItem {
+        ledger: "0xabcdef0123456789012345678901234567890123".to_string(),
+        channel_name: String::new(),
+        token_id: "0x1".to_string(),
+        operative: String::new(),
+        seller_address: String::new(),
+        content_access_id: String::new(),
+        content_cid: String::new(),
+        metadata_cid: String::new(),
+        display_name: "Demo".to_string(),
+        content_category: "video/mp4".to_string(),
+        protection_types: Vec::new(),
+        playback_compatibility: "unknown",
+        price: "1".to_string(),
+        pay_token: RUNTIME_CUSTODY_NATIVE_PAY_TOKEN.to_string(),
+        quantity: 1,
+        op_type: 1,
+        views: 0,
+        published_at: 1,
+        item: None,
+        asset_uri: String::new(),
+        offers: Vec::new(),
+        card_action: CardAction::Buy,
+    }];
+    apply_channel_names(&mut items, &names);
+    assert_eq!(items[0].channel_name, "Isolated Studio Channel");
+}
+
+#[test]
 fn test_catalog_answer_carries_runtime_finality_lag() {
     assert_eq!(
-        market_catalog_items_answer(9, &[]),
+        market_catalog_items_answer(
+            9,
+            &MarketCatalogPageAnswer {
+                items: Vec::new(),
+                total: Some(0),
+                next_offset: None,
+                truncated: false,
+            },
+            MarketCatalogPage::default(),
+            true,
+        ),
         json!({
             "asOf": 9,
             "unavailable": false,
             "needsApproval": false,
+            "hasWalletAccount": true,
             "items": [],
+            "total": 0,
+            "offset": 0,
+            "nextOffset": null,
+            "truncated": false,
             "finalityLagSecs": 0,
         })
     );
     assert_eq!(
-        market_catalog_unavailable_answer(9, true, "x")["finalityLagSecs"],
+        market_catalog_unavailable_answer(9, true, "x", false)["finalityLagSecs"],
         json!(0)
     );
+}
+
+/// Pay tokens alone, on no chain: these tests read prices, not claims.
+fn usdc_source(pay_tokens: &[(String, u8)]) -> MarketCatalogSource {
+    MarketCatalogSource {
+        pay_tokens: pay_tokens.to_vec(),
+        ..MarketCatalogSource::default()
+    }
+}
+
+#[test]
+fn test_catalog_query_and_filter_exclude_adult_and_inappropriate_items() {
+    assert!(MARKET_CATALOG_QUERY.contains("isAppropriate"));
+    assert!(MARKET_CATALOG_QUERY.contains("attributes { trait_type value }"));
+    assert!(!MARKET_CATALOG_QUERY.contains("totalSupply"));
+    let ledger = "0xabcdef0123456789012345678901234567890123";
+    let base_entry = |token_id: &str, name: &str| {
+        json!({
+            "contractAddress": ledger,
+            "hexTokenID": token_id,
+            "name": name,
+            "contentType": "video/mp4",
+            "price": "1",
+            "paymentToken": RUNTIME_CUSTODY_NATIVE_PAY_TOKEN,
+            "unpublished": false,
+            "isAppropriate": true,
+            "metadata": {
+                "kid": "",
+                "attributes": [{ "trait_type": "Content-Type", "value": "Video" }],
+            },
+            "operative": { "opType": 1, "access": { "listings": [] } },
+        })
+    };
+    let mut inappropriate = base_entry("0x2", "Flagged");
+    inappropriate["isAppropriate"] = json!(false);
+    let mut adult_attr = base_entry("0x3", "AdultAttr");
+    adult_attr["metadata"]["attributes"] =
+        json!([{ "trait_type": "Adult Content", "value": "18+" }]);
+    let mut adult_attr_yes = base_entry("0x4", "AdultAttrYes");
+    adult_attr_yes["metadata"]["attributes"] =
+        json!([{ "trait_type": " adult content ", "value": "Yes" }]);
+    let mut adult_attr_bool = base_entry("0x5", "AdultAttrBool");
+    adult_attr_bool["metadata"]["attributes"] =
+        json!([{ "trait_type": "Adult Content", "value": true }]);
+
+    let payload = json!({
+        "data": {
+            "result": {
+                "total": 5,
+                "data": [
+                    base_entry("0x1", "Appropriate"),
+                    inappropriate,
+                    adult_attr,
+                    adult_attr_yes,
+                    adult_attr_bool,
+                ]
+            }
+        }
+    });
+    let (items, rows) = market_catalog_from_payload(&payload, &usdc_source(&[])).unwrap();
+    assert_eq!(rows, 5);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].display_name, "Appropriate");
 }

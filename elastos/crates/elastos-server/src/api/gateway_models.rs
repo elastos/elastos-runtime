@@ -487,6 +487,8 @@ struct WalletSendTransactionRequest {
     to: String,
     amount: String,
     step_up_token: String,
+    #[serde(default)]
+    client_intent_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -597,6 +599,8 @@ struct InboxSummaryResponse {
     app: HomeCapsuleIdentity,
     wallet_session: bool,
     notifications: HomeNotificationsSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approval_history: Vec<HomeNotificationEntrySummary>,
     #[cfg(unix)]
     hosted_routes: Vec<super::model_provider_egress_decision::HostedRouteSummary>,
 }
@@ -675,6 +679,10 @@ struct SystemWalletApprovalSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     wallet_outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    effect_outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    product_operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     requesting_app_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requesting_origin: Option<String>,
@@ -700,6 +708,12 @@ struct SystemWalletApprovalSummary {
     approved_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transaction_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_intent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_value_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -893,6 +907,8 @@ struct HomeNotificationsSummary {
     unread_count: usize,
     attention_count: usize,
     #[serde(default)]
+    pending_count: usize,
+    #[serde(default)]
     entries: Vec<HomeNotificationEntrySummary>,
 }
 
@@ -918,6 +934,16 @@ struct HomeNotificationEntrySummary {
     /// hands to Home's prompt unchanged and sends back with the action.
     #[serde(skip_serializing_if = "Option::is_none")]
     step_up_request: Option<serde_json::Value>,
+    /// Canonical Runtime-assigned section: "pending", "permission", or "history".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval_section: Option<String>,
+    /// Decision lifecycle state ("pending", "active", "approved", "declined",
+    /// "revoked", "expired", "completed", "failed").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_status: Option<String>,
+    /// Distinct execution outcome summary (separate from the approval decision).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome: Option<String>,
 }
 
 #[derive(Default, Serialize)]

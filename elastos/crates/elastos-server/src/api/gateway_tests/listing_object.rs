@@ -140,6 +140,7 @@ pub(super) struct ListingChainFixture {
     /// The market source (`describe_protected_content_creator_mint_source`)
     /// cannot be read.
     pub(super) mint_source_unavailable: bool,
+    pub(super) slow_description: bool,
     /// The purchase-plan read yields for a while first, so two presses
     /// interleave between "no attempt recorded" and recording one.
     pub(super) slow_purchase_read: bool,
@@ -318,9 +319,13 @@ impl Provider for ListingChainStub {
     }
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-        let slow = request.get("op").and_then(Value::as_str)
-            == Some("resolve_protected_content_purchase")
-            && self.0.lock().unwrap().slow_purchase_read;
+        let slow = match request["op"].as_str() {
+            Some("resolve_protected_content_purchase") => self.0.lock().unwrap().slow_purchase_read,
+            Some("describe_protected_content_creator_mint_source") => {
+                self.0.lock().unwrap().slow_description
+            }
+            _ => false,
+        };
         if slow {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -880,6 +885,90 @@ pub(super) fn kid_start(kid: &str) -> Value {
 
 pub(super) fn token_uri_start(uri: &str) -> Value {
     json!({ "start": { "token_uri": uri } })
+}
+
+#[tokio::test(start_paused = true)]
+async fn listing_passes_only_the_remaining_budget_to_chain_reads() {
+    use elastos_runtime::provider::dispatch::DispatchFence;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(
+            LISTING_FOLDER,
+            "metadata.json",
+            &elastos_v1_metadata(LISTING_KID),
+        ),
+    )
+    .await;
+    let parent = DispatchFence::new(|| Ok(()))
+        .with_deadline(tokio::time::Instant::now() + Duration::from_secs(10));
+    tokio::time::advance(Duration::from_secs(8)).await;
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let (status, object) = parent.scope(env.post(item_start())).await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    let after = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let requests = &env.chain.lock().unwrap().requests;
+    for op in [
+        "resolve_protected_content_item",
+        "resolve_protected_content_kid_binding",
+        "resolve_protected_content_item_offers",
+    ] {
+        let request = requests.iter().find(|request| request["op"] == op).unwrap();
+        let end = u128::from(request["market_deadline_unix_ms"].as_u64().unwrap());
+        assert!((before + 2_000..=after + 2_000).contains(&end), "{request}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_mint_descriptions_share_only_the_in_flight_read() {
+    use std::time::Duration;
+    let mut chain = chain_with_item(LISTING_FOLDER, LISTING_KID);
+    chain.slow_description = true;
+    let env = ListingEnv::new(chain, ListingContentFixture::default()).await;
+    let describe = || resolve_runtime_custody_creator_mint_source(&env.state);
+    let (early, listing, catalog) = tokio::join!(
+        biased;
+        tokio::time::timeout(Duration::from_millis(10), describe()),
+        describe(), describe(),
+    );
+    assert!(early.is_err());
+    assert_eq!(listing.unwrap().network, "base-mainnet");
+    assert_eq!(catalog.unwrap().network, "base-mainnet");
+    assert_eq!(env.chain.lock().unwrap().requests.len(), 1);
+    env.chain.lock().unwrap().mint_source_unavailable = true;
+    assert!(describe().await.is_err());
+    assert_eq!(env.chain.lock().unwrap().requests.len(), 2);
+}
+
+#[tokio::test]
+async fn a_replaced_chain_does_not_join_the_previous_description() {
+    let mut chain = chain_with_item(LISTING_FOLDER, LISTING_KID);
+    chain.never_answers = Some("describe_protected_content_creator_mint_source");
+    let env = ListingEnv::new(chain, ListingContentFixture::default()).await;
+    let mut old = Box::pin(resolve_runtime_custody_creator_mint_source(&env.state));
+    assert!(futures_util::poll!(&mut old).is_pending());
+    assert_eq!(env.chain.lock().unwrap().requests.len(), 1);
+    let registry = env.state.provider_registry.as_ref().unwrap();
+    registry.unregister_sub_provider("chain").await.unwrap();
+    let new = Arc::new(std::sync::Mutex::new(ListingChainFixture::default()));
+    registry
+        .register_sub_provider("chain", Arc::new(ListingChainStub(new.clone())))
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        resolve_runtime_custody_creator_mint_source(&env.state),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(new.lock().unwrap().requests.len(), 1);
 }
 
 #[tokio::test]
@@ -3369,4 +3458,121 @@ async fn listing_balances_bound_stalled_reads_and_purchase_checks_again() {
     assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
     assert!(started.elapsed() >= Duration::from_secs(3));
     assert_eq!(env.chain.lock().unwrap().requests.len(), 5);
+}
+
+#[tokio::test]
+async fn listing_object_reports_verified_delivery_mode_from_signed_share() {
+    use ed25519_dalek::Signer as _;
+    use elastos_protected_content_contracts::test_fixtures::{pool_bundle, pool_descriptor};
+    use elastos_protected_content_contracts::{
+        CanonicalContract as _, ContentAccessIdV1, ProtectionExecutionPolicyV1,
+        RuntimeOperationIssuerKeyV1, SignedPoolDescriptorAnyV1, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+    };
+    use elastos_protected_content_runtime::sign_pool_mint_share_with_policy;
+    use x_wing::Decapsulator as _;
+    use x_wing::KeyExport as _;
+
+    let now = 2_000_000_000u64;
+    let xwing = |seed: u8| -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
+        x_wing::DecapsulationKey::from([seed; x_wing::DECAPSULATION_KEY_SIZE])
+            .encapsulation_key()
+            .to_bytes()
+            .into()
+    };
+    let draft = crate::protected_content_runtime::tests::mint_draft_for_composition_journal_test();
+    let bundle = pool_bundle(xwing, now);
+    let signer_key = ed25519_dalek::SigningKey::from_bytes(&[0x43; 32]);
+    let issuer = RuntimeOperationIssuerKeyV1::new(signer_key.verifying_key().to_bytes()).unwrap();
+    let desc: SignedPoolDescriptorAnyV1 = pool_descriptor(&bundle, 3, issuer, now).into();
+    let key_envelope = elastos_protected_content_contracts::test_fixtures::key_envelope_for(
+        &bundle,
+        draft.encrypted_content(),
+    );
+    let kid_bytes: [u8; 16] = hex::decode(LISTING_KID.strip_prefix("0x").unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let content_access_id = ContentAccessIdV1::new(kid_bytes).unwrap();
+    let sign = |bytes: &[u8]| signer_key.sign(bytes).to_bytes();
+
+    let key_env_b64 =
+        base64::engine::general_purpose::STANDARD.encode(key_envelope.canonical_bytes().unwrap());
+    let content_id_bytes = match draft.content_identity() {
+        elastos_protected_content_runtime::RuntimeContentIdentityV1::Media(media) => {
+            media.canonical_bytes().unwrap()
+        }
+        other => other.canonical_bytes().unwrap(),
+    };
+    let content_id_b64 = base64::engine::general_purpose::STANDARD.encode(content_id_bytes);
+    let make_meta = |share_b64: Option<String>| {
+        let mut meta = elastos_v1_metadata(LISTING_KID);
+        meta["properties"]["chainId"] = json!(8453);
+        meta["asset"]["protections"][0]["key_envelope_identity_base64"] = json!(key_env_b64);
+        meta["asset"]["protections"][0]["content_identity_base64"] = json!(content_id_b64);
+        if let Some(share) = share_b64 {
+            meta["asset"]["protections"][0]["pool_mint_share_base64"] = json!(share);
+        }
+        meta
+    };
+
+    for (policy, expected) in [
+        (
+            ProtectionExecutionPolicyV1::LocalProviderV1,
+            Some("local_provider"),
+        ),
+        (
+            ProtectionExecutionPolicyV1::PoolServedV2,
+            Some("pool_served"),
+        ),
+    ] {
+        let share = sign_pool_mint_share_with_policy(
+            &desc,
+            &key_envelope,
+            content_access_id,
+            8453,
+            [0x11; 20],
+            policy,
+            issuer,
+            &sign,
+        )
+        .unwrap();
+        let share_b64 =
+            base64::engine::general_purpose::STANDARD.encode(share.canonical_bytes().unwrap());
+        let env = ListingEnv::new(
+            chain_with_item(LISTING_FOLDER, LISTING_KID),
+            content_with(LISTING_FOLDER, "metadata.json", &make_meta(Some(share_b64))),
+        )
+        .await;
+        let (status, object) = env.post(item_start()).await;
+        assert_eq!(status, StatusCode::OK, "{object}");
+        assert_eq!(
+            object.get("delivery_mode").and_then(Value::as_str),
+            expected,
+            "{object}"
+        );
+    }
+
+    // Absent share -> omitted delivery_mode.
+    let env_absent = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(LISTING_FOLDER, "metadata.json", &make_meta(None)),
+    )
+    .await;
+    let (status, object) = env_absent.post(item_start()).await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert!(object.get("delivery_mode").is_none(), "{object}");
+
+    // Tampered/unparseable share -> omitted delivery_mode.
+    let env_bad = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(
+            LISTING_FOLDER,
+            "metadata.json",
+            &make_meta(Some("not-valid-base64!!!".to_string())),
+        ),
+    )
+    .await;
+    let (status, object) = env_bad.post(item_start()).await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert!(object.get("delivery_mode").is_none(), "{object}");
 }
