@@ -1,5 +1,5 @@
 import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
-import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261115a";
+import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261226a";
 import {
   createWalletApi,
   readHomeOrigin,
@@ -33,7 +33,7 @@ import {
 import { createWalletFlows } from "./wallet-flows.js?v=wallet-restore-2";
 import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20260711b";
 import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20260523a";
-import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261115b";
+import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261226a";
 import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20260711b";
 import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20260819f";
 import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-restore-2";

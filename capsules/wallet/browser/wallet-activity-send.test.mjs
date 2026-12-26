@@ -168,3 +168,34 @@ test("accountDisplayBalance never shows partial USD or mixes symbols across EVM 
   };
   assert.equal(accountDisplayBalance(allPriced, { ELA: { usd: 2 }, ETH: { usd: 3000 } }, "usd"), "$1,503");
 });
+
+test("requestTitle reuses Inbox operation labels for protected-content requests", async () => {
+  const { requestTitle } = await import("./wallet-format.js");
+  assert.equal(
+    requestTitle({ intent: "transaction_intent", product_operation: "protected_content_purchase_approval" }),
+    "Spending limit",
+  );
+  assert.equal(
+    requestTitle({ intent: "transaction_intent", product_operation: "protected_content_purchase_buy" }),
+    "Purchase payment",
+  );
+  assert.equal(
+    requestTitle({ intent: "transaction_intent", product_operation: "protected_content_creator_mint" }),
+    "Publish release",
+  );
+  assert.equal(
+    requestTitle({ intent: "transaction_intent", product_operation: "protected_content_channel_create" }),
+    "Create channel",
+  );
+  assert.equal(
+    requestTitle({ intent: "protected_content_rights_signature" }),
+    "Playback access",
+  );
+  assert.equal(
+    requestTitle({ intent: "other", resource: "elastos://protected-content/rights-signature" }),
+    "Playback access",
+  );
+  assert.equal(requestTitle({ intent: "transaction_intent" }), "Send transaction");
+  assert.equal(requestTitle({ intent: "transaction_intent", product_operation: "constructor" }), "Send transaction");
+  assert.equal(requestTitle({ intent: "constructor" }), "Review request");
+});

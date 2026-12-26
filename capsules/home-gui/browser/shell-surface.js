@@ -85,7 +85,7 @@ import {
   dismissWithMotion,
   prepareSurfaceOpen,
 } from "./shell-motion.js?v=home-20261101d";
-import { inboxRailAvailable, showInboxRail } from "./shell-inbox-rail.js?v=home-20261101d";
+import { inboxRailAvailable, showInboxRail } from "./shell-inbox-rail.js?v=home-20261226a";
 import { closeExpose, isExposeOpen } from "./shell-expose.js?v=home-20261101d";
 import { syncPhoneDock } from "./shell-phone-dock.js?v=home-20261101d";
 import { FORM_FACTOR_EVENT, isPhone } from "./shell-form-factor.js?v=home-20261101d";
@@ -2639,6 +2639,14 @@ function showHomeNotificationToast(entry) {
     lastHomeNotificationToastId = inboxRequestKey(entry);
     return;
   }
+  // Avoid popping an approval banner over an already-open Wallet or Inbox rail.
+  if (
+    entry?.kind === "wallet_approval_request"
+    && document.querySelector?.("#wallet-rail:not([hidden]), #inbox-rail:not([hidden])")
+  ) {
+    lastHomeNotificationToastId = inboxRequestKey(entry);
+    return;
+  }
   bindHomeNotificationToast();
   lastHomeNotificationToastId = inboxRequestKey(entry);
   homeNotificationTitle.textContent = INBOX_REQUEST_TOAST_TITLES.get(entry.kind);
@@ -2671,7 +2679,7 @@ function bindHomeNotificationToast() {
   homeNotificationDismiss.addEventListener("click", hideHomeNotificationToast);
 }
 
-function hideHomeNotificationToast() {
+export function hideHomeNotificationToast() {
   if (!homeNotificationToast) {
     return;
   }

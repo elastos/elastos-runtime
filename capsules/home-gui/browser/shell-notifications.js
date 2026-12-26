@@ -10,7 +10,7 @@
  */
 
 import { clockNode } from "./shell-core.js?v=home-20261101d";
-import { showInboxRail } from "./shell-inbox-rail.js?v=home-20261101d";
+import { showInboxRail } from "./shell-inbox-rail.js?v=home-20261226a";
 import {
   closeOtherShellPopovers,
   registerShellPopover,
@@ -21,7 +21,7 @@ import {
   dismissWithMotion,
   prepareSurfaceOpen,
 } from "./shell-motion.js?v=home-20261101d";
-import { showWalletRail } from "./shell-wallet-rail.js?v=home-20261101d";
+import { showWalletRail } from "./shell-wallet-rail.js?v=home-20261226a";
 import { bindSheetHandle, SHEET_DRAG_UP } from "./shell-sheet-handle.js?v=home-20261101d";
 
 const MAX_ENTRIES = 50;

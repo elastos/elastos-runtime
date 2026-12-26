@@ -1,4 +1,4 @@
-import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20260523a";
+import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20261226a";
 
 export function isReconcilableNativeSend(request) {
   if (readText(request?.capsule_id) !== "wallet") return false;

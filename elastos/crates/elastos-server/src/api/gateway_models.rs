@@ -682,6 +682,10 @@ struct SystemWalletApprovalSummary {
     effect_outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     product_operation: Option<String>,
+    /// Internal display-only title resolved from verified local listing records
+    /// for Inbox playback/opening history. Never serialized on the wire.
+    #[serde(skip)]
+    playback_item_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requesting_app_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

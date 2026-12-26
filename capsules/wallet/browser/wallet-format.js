@@ -297,19 +297,44 @@ export function requestTiming(request) {
   return parts.join(" · ");
 }
 
+const REQUEST_INTENT_TITLES = {
+  auth_challenge: "Review sign-in request",
+  capability_grant: "Review access request",
+  credential: "Sign a credential",
+  publish_envelope: "Review publishing request",
+  transaction_intent: "Send transaction",
+  browser_account_access: "Share your wallet address with this site",
+  browser_personal_sign: "Sign a message",
+  browser_typed_data_sign: "Sign typed data",
+  bitcoin_bip322_proof: "Confirm this Bitcoin account is yours",
+  revocation: "Review request",
+};
+
+const TRANSACTION_OPERATION_TITLES = {
+  protected_content_purchase_approval: "Spending limit",
+  protected_content_purchase_buy: "Purchase payment",
+  protected_content_creator_mint: "Publish release",
+  protected_content_channel_create: "Create channel",
+};
+
 export function requestTitle(request) {
-  return ({
-    auth_challenge: "Review sign-in request",
-    capability_grant: "Review access request",
-    credential: "Sign a credential",
-    publish_envelope: "Review publishing request",
-    transaction_intent: "Send transaction",
-    browser_account_access: "Share your wallet address with this site",
-    browser_personal_sign: "Sign a message",
-    browser_typed_data_sign: "Sign typed data",
-    bitcoin_bip322_proof: "Confirm this Bitcoin account is yours",
-    revocation: "Review request",
-  })[request.intent] || "Review request";
+  const intent = request?.intent;
+  if (
+    intent === "protected_content_rights_signature"
+    || request?.resource === "elastos://protected-content/rights-signature"
+  ) {
+    return "Playback access";
+  }
+  if (
+    intent === "transaction_intent"
+    && typeof request?.product_operation === "string"
+    && Object.hasOwn(TRANSACTION_OPERATION_TITLES, request.product_operation)
+  ) {
+    return TRANSACTION_OPERATION_TITLES[request.product_operation];
+  }
+  return typeof intent === "string" && Object.hasOwn(REQUEST_INTENT_TITLES, intent)
+    ? REQUEST_INTENT_TITLES[intent]
+    : "Review request";
 }
 
 export function requestingAppName(request) {

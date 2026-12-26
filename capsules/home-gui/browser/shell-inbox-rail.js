@@ -129,6 +129,10 @@ export function showInboxRail() {
   rail.inert = false;
   rail.setAttribute("aria-hidden", "false");
   barButton?.setAttribute("aria-expanded", "true");
+  // Dismiss any visible notification banner via its canonical handler so it never covers the rail header.
+  if (document.querySelector("#home-notification-toast:not([hidden])")) {
+    document.querySelector("#home-notification-dismiss")?.click();
+  }
   rail.classList.remove("wallet-rail-leaving");
   rail.style.animation = "none";
   void rail.offsetWidth;

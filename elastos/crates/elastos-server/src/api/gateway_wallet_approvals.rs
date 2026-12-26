@@ -486,6 +486,8 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
                         .map(|value| (*value).to_string());
                     summary.product_operation =
                         product_operations.get(&summary.request_id).cloned();
+                    summary.playback_item_title =
+                        resolve_verified_playback_item_title(&state.data_dir, record);
                     if let Some(meta) = native_send_intents.get(&summary.request_id) {
                         summary.client_intent_id = Some(meta.client_intent_id.clone());
                         summary.send_to = meta.to.clone();
@@ -632,6 +634,31 @@ pub(in crate::api::gateway) fn append_wallet_approval_audit(
     )
 }
 
+pub(in crate::api::gateway) fn resolve_verified_playback_item_title(
+    data_dir: &FsPath,
+    record: &serde_json::Value,
+) -> Option<String> {
+    let intent = record.get("intent").and_then(serde_json::Value::as_str);
+    let resource = record.get("resource").and_then(serde_json::Value::as_str);
+    if intent != Some(elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT)
+        && resource != Some(elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_RESOURCE)
+    {
+        return None;
+    }
+    let mint_hex = record
+        .get("launch_id")
+        .and_then(serde_json::Value::as_str)?
+        .strip_prefix("runtime-open-")?;
+    let bytes = hex::decode(mint_hex).ok()?;
+    let arr: [u8; 32] = bytes.try_into().ok()?;
+    let mint_id = elastos_protected_content_contracts::Digest32::new(arr);
+    let listing = crate::protected_content_runtime::load_runtime_custody_listing(data_dir, mint_id)
+        .ok()??;
+    super::gateway_provider_proxy::sanitize_purchase_display_title(Some(
+        listing.package.display_name.as_str(),
+    ))
+}
+
 pub(in crate::api::gateway) fn system_wallet_approval_summary(
     value: &serde_json::Value,
 ) -> Option<SystemWalletApprovalSummary> {
@@ -644,6 +671,7 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
             .then(|| "declined".to_string()),
         effect_outcome: None,
         product_operation: None,
+        playback_item_title: None,
         requesting_app_name: Some(gateway_home_runtime::app_shell_title(
             value
                 .get("requested_by_actor")
@@ -1051,6 +1079,41 @@ mod wallet_display_tests {
         assert!(
             wallet_request_display_origin(&record).is_none(),
             "page_url supplies no display fallback"
+        );
+    }
+
+    #[test]
+    fn resolve_verified_playback_item_title_ignores_invalid_or_missing_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_verified_playback_item_title(
+                dir.path(),
+                &json!({
+                    "intent": "transaction_intent",
+                    "launch_id": format!("runtime-open-{}", "11".repeat(32)),
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_verified_playback_item_title(
+                dir.path(),
+                &json!({
+                    "intent": elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT,
+                    "launch_id": "runtime-open-not-hex",
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_verified_playback_item_title(
+                dir.path(),
+                &json!({
+                    "intent": elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT,
+                    "launch_id": format!("runtime-open-{}", "22".repeat(32)),
+                })
+            ),
+            None
         );
     }
 }

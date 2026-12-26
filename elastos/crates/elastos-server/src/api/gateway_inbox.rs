@@ -235,6 +235,20 @@ pub(in crate::api::gateway) fn finalize_inbox_notifications(
     notifications.pending_count = pending_count;
 }
 
+fn wallet_approval_history_reason(request: &SystemWalletApprovalSummary) -> String {
+    match request.playback_item_title.as_deref() {
+        Some(title)
+            if request.intent
+                == elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT
+                || request.resource
+                    == elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_RESOURCE =>
+        {
+            format!("Open \"{title}\"")
+        }
+        _ => request.reason.clone(),
+    }
+}
+
 fn wallet_approval_history_entries(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
@@ -264,6 +278,7 @@ fn wallet_approval_history_entries(
                 .completed_at
                 .or(request.approved_at)
                 .unwrap_or(request.created_at);
+            let reason_text = wallet_approval_history_reason(&request);
             HomeNotificationEntrySummary {
                 requesting_origin: request.requesting_origin.clone(),
                 id: format!("wallet-approval-history:{}", request.request_id),
@@ -280,7 +295,7 @@ fn wallet_approval_history_entries(
                     &request.resource,
                     request.product_operation.as_deref(),
                 ),
-                body: format!("{capsule} · {}. {outcome}.", request.reason),
+                body: format!("{capsule} · {reason_text}. {outcome}."),
                 action_ref: None,
                 severity: "info".to_string(),
                 read: true,
@@ -1235,6 +1250,50 @@ mod wallet_approval_title_tests {
         assert_eq!(
             wallet_approval_title("transaction_intent"),
             "Send transaction"
+        );
+    }
+
+    #[test]
+    fn playback_history_uses_verified_item_title_when_available() {
+        let base = SystemWalletApprovalSummary {
+            wallet_outcome: None,
+            effect_outcome: None,
+            product_operation: None,
+            playback_item_title: Some("RC5 UX Audit Feature".to_string()),
+            requesting_app_name: Some("Runtime".to_string()),
+            requesting_origin: None,
+            request_id: "req-titled".to_string(),
+            status: "approved".to_string(),
+            intent: elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT.to_string(),
+            capsule_id: crate::protected_content_runtime::RUNTIME_PROVIDER_ID.to_string(),
+            resource: elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_RESOURCE
+                .to_string(),
+            reason: "Open protected content".to_string(),
+            account_id: "wallet:test".to_string(),
+            chain_namespace: "eip155:8453".to_string(),
+            address: "0xabc".to_string(),
+            proof_type: "managed_evm".to_string(),
+            connector_id: None,
+            review: None,
+            created_at: 1,
+            expires_at: 2,
+            completed_at: Some(3),
+            approved_at: Some(3),
+            transaction_hash: None,
+            client_intent_id: None,
+            send_to: None,
+            send_value_hex: None,
+        };
+        let mut fallback = base.clone();
+        fallback.request_id = "req-fallback".to_string();
+        fallback.playback_item_title = None;
+        assert_eq!(
+            wallet_approval_history_reason(&base),
+            "Open \"RC5 UX Audit Feature\""
+        );
+        assert_eq!(
+            wallet_approval_history_reason(&fallback),
+            "Open protected content"
         );
     }
 }

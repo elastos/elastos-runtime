@@ -19,9 +19,9 @@ import {
 import { uiSoundsEnabled, playUiSound } from "./shell-sounds.js?v=home-20261101d";
 import {
   dockAutoHideEnabled,
-} from "./shell-surface.js?v=home-20261101d";
-import { showWalletRail, walletRailAvailable } from "./shell-wallet-rail.js?v=home-20261101d";
-import { showInboxRail } from "./shell-inbox-rail.js?v=home-20261101d";
+} from "./shell-surface.js?v=home-20261226a";
+import { showWalletRail, walletRailAvailable } from "./shell-wallet-rail.js?v=home-20261226a";
+import { showInboxRail } from "./shell-inbox-rail.js?v=home-20261226a";
 import { showSpotlight } from "./shell-spotlight.js?v=home-20261101d";
 import { openTarget } from "./shell-windows.js?v=home-20261101d";
 import { openExpose } from "./shell-expose.js?v=home-20261101d";

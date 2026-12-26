@@ -60,7 +60,7 @@ import {
   toggleLauncher,
   updateDesktopMarquee,
   updateTaskbarState,
-} from "./shell-surface.js?v=home-20261101d";
+} from "./shell-surface.js?v=home-20261226a";
 import {
   assistantFaceActive,
   assistantSpaceActive,
@@ -137,7 +137,7 @@ import {
   walletRailFrame,
   walletRailOpen,
   walletRailSessionMounted,
-} from "./shell-wallet-rail.js?v=home-20261101d";
+} from "./shell-wallet-rail.js?v=home-20261226a";
 import {
   bindInboxRail,
   retireInboxRail,
@@ -147,7 +147,7 @@ import {
   inboxRailFrame,
   inboxRailOpen,
   inboxRailSessionMounted,
-} from "./shell-inbox-rail.js?v=home-20261101d";
+} from "./shell-inbox-rail.js?v=home-20261226a";
 import { bindFormFactor, FORM_FACTOR_EVENT, isPhone } from "./shell-form-factor.js?v=home-20261101d";
 import { bindPhoneDock } from "./shell-phone-dock.js?v=home-20261101d";
 import { bindPhoneStage, resetPhoneStage } from "./shell-phone-stage.js?v=home-20261101d";
