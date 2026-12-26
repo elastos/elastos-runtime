@@ -314,6 +314,15 @@ pub(in crate::api::gateway) async fn creator_channels(
                     "pools".to_string(),
                     serde_json::json!(creator_channels_pools(&state).await),
                 );
+                object.insert(
+                    "poolStartupState".to_string(),
+                    serde_json::json!(
+                        crate::custody_default_pool_startup::default_pool_startup_state(
+                            &state.data_dir
+                        )
+                        .as_str()
+                    ),
+                );
                 if let Some((network_id, label)) = network_label {
                     object.insert(
                         "network".to_string(),
@@ -710,7 +719,17 @@ async fn creator_channels_blocked(
     pay_tokens: Vec<serde_json::Value>,
 ) -> Response {
     let pools = creator_channels_pools(state).await;
-    Json(creator_channels_blocked_answer(reason, pay_tokens, pools)).into_response()
+    let mut answer = creator_channels_blocked_answer(reason, pay_tokens, pools);
+    if let Some(object) = answer.as_object_mut() {
+        object.insert(
+            "poolStartupState".to_string(),
+            serde_json::json!(
+                crate::custody_default_pool_startup::default_pool_startup_state(&state.data_dir)
+                    .as_str()
+            ),
+        );
+    }
+    Json(answer).into_response()
 }
 
 pub(in crate::api::gateway) fn creator_channels_blocked_answer(

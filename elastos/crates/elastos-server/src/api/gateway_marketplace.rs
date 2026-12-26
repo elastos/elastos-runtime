@@ -37,6 +37,7 @@ pub(super) async fn protected_content_default_pool_status(
             "configured": false,
             "state": "unavailable",
             "can_connect_default": false,
+            "startup_in_progress": false,
         }))
         .into_response();
     };
@@ -58,10 +59,14 @@ pub(super) async fn protected_content_default_pool_status(
         }
         DefaultConnectionState::OtherPool => (true, "custom_pool", false),
     };
+    let startup_in_progress =
+        crate::custody_default_pool_startup::default_pool_startup_state(&state.data_dir)
+            == crate::custody_default_pool_startup::DefaultPoolStartupState::Connecting;
     Json(serde_json::json!({
         "configured": configured,
         "state": state_label,
         "can_connect_default": can_connect_default,
+        "startup_in_progress": startup_in_progress,
     }))
     .into_response()
 }

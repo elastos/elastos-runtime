@@ -2290,7 +2290,7 @@ test("creator lists the used pools and sends pool_did", () => {
   assert.deepEqual(mintPoolChoices(undefined), []);
   assert.equal(poolRowHidden(undefined), true);
   assert.equal(poolRowHidden([]), true);
-  assert.equal(poolRowHidden([pools[0]]), false);
+  assert.equal(poolRowHidden([pools[0]]), true);
   assert.equal(poolRowHidden(pools), false);
   const chosen = buildPublishBody({
     uri: "localhost://root/Creator/clip.mp4",
@@ -2999,4 +2999,57 @@ test("Creator HTML restores clean PC2 header, hidden pool fallback, and collapse
   assert.doesNotMatch(html, /id="visibility-badges"/);
   assert.doesNotMatch(html, /Public metadata on IPFS/);
   assert.match(html, /id="drafts-dialog"[\s\S]*?id="draft-note"/);
+});
+
+test("poolReadinessUiState never hides recovery controls on empty pools or failed refreshes", () => {
+  assert.deepEqual(creator.poolReadinessUiState({ poolCount: 1, poolStartupState: "connected" }), {
+    showSelector: false,
+    showReadiness: false,
+    showRefresh: false,
+    connecting: false,
+  });
+  assert.deepEqual(creator.poolReadinessUiState({ poolCount: 2, poolStartupState: "connected" }), {
+    showSelector: true,
+    showReadiness: false,
+    showRefresh: false,
+    connecting: false,
+  });
+  assert.deepEqual(creator.poolReadinessUiState({ poolCount: 0, poolStartupState: "connecting" }), {
+    showSelector: false,
+    showReadiness: false,
+    showRefresh: true,
+    connecting: true,
+  });
+  assert.deepEqual(
+    creator.poolReadinessUiState({ poolCount: 0, poolStartupState: "connecting", refreshFailed: true }),
+    {
+      showSelector: false,
+      showReadiness: true,
+      showRefresh: true,
+      connecting: false,
+    },
+  );
+  assert.deepEqual(creator.poolReadinessUiState({ poolCount: 0, poolStartupState: "inactive" }), {
+    showSelector: false,
+    showReadiness: true,
+    showRefresh: true,
+    connecting: false,
+  });
+  assert.deepEqual(creator.poolReadinessUiState({ poolCount: 0, confirmedPoolPending: true }), {
+    showSelector: false,
+    showReadiness: false,
+    showRefresh: true,
+    connecting: false,
+  });
+});
+
+test("captureDraft awaits in-flight cover preparation before reading customThumbnail", () => {
+  const source = readCreatorSource();
+  const start = source.indexOf("  async function captureDraft(");
+  const end = source.indexOf("\n  async function restoreDraft(", start);
+  assert(start >= 0 && end > start, "captureDraft must exist");
+  const body = source.slice(start, end);
+  const awaitIdx = body.indexOf("await coverPreparePromise");
+  const thumbIdx = body.indexOf("thumbnail: customThumbnail");
+  assert(awaitIdx > 0 && awaitIdx < thumbIdx, "captureDraft must await coverPreparePromise before serializing thumbnail");
 });

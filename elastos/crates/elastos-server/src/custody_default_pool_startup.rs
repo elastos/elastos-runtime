@@ -1,13 +1,20 @@
 //! Background startup pinning for the deployment's default custody pool.
 //!
-//! Everyday Homes connect to the shipped default custody pool automatically at
-//! startup (matching Community Chat's runtime startup pattern), while yielding
-//! whenever protected content is off, a custom or known pool already exists,
-//! auto-connect is explicitly disabled, or an isolated Home has no explicit
-//! `ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS` override.
+//! Runtime owns automatic discovery, signed descriptor verification, and startup
+//! pinning of the shipped default custody pool whenever a Home has no custom,
+//! served, or known pool configured — yielding when protected content is off,
+//! auto-connect is disabled, or an isolated Home lacks an explicit
+//! `ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS` override. Automatic pinning never
+//! publishes content or enrolls the Home as a custody host; it tracks startup
+//! progress (`DefaultPoolStartupState`) so apps reflect Runtime's state directly
+//! instead of running independent retry loops.
+//!
+//! `POST /api/protected-content/default-pool/connect` remains the explicit
+//! admin passkey-gated path for manual reconnect or expired-pool renewal.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use elastos_runtime::provider::ProviderRegistry;
@@ -23,6 +30,44 @@ pub(crate) const DISABLE_DEFAULT_CUSTODY_POOL_AUTOCONNECT_ENV: &str =
     "ELASTOS_DISABLE_DEFAULT_CUSTODY_POOL_AUTOCONNECT";
 
 const STARTUP_RETRY_DELAYS_SECS: &[u64] = &[1, 2, 4, 8, 15, 30];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultPoolStartupState {
+    Inactive,
+    Connecting,
+    Connected,
+    Failed,
+}
+
+impl DefaultPoolStartupState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+fn startup_states() -> &'static Mutex<HashMap<PathBuf, DefaultPoolStartupState>> {
+    static STATES: OnceLock<Mutex<HashMap<PathBuf, DefaultPoolStartupState>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn set_startup_state(data_dir: &Path, state: DefaultPoolStartupState) {
+    if let Ok(mut guard) = startup_states().lock() {
+        guard.insert(data_dir.to_path_buf(), state);
+    }
+}
+
+pub fn default_pool_startup_state(data_dir: &Path) -> DefaultPoolStartupState {
+    startup_states()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(data_dir).copied())
+        .unwrap_or(DefaultPoolStartupState::Inactive)
+}
 
 fn is_truthy_env(value: &str) -> bool {
     matches!(
@@ -97,14 +142,17 @@ pub fn maybe_spawn_default_custody_pool_autoconnect(
     registry: Arc<ProviderRegistry>,
 ) {
     let Some(candidate) = default_custody_pool_autoconnect_candidate(&data_dir) else {
+        set_startup_state(&data_dir, DefaultPoolStartupState::Inactive);
         return;
     };
+    set_startup_state(&data_dir, DefaultPoolStartupState::Connecting);
     tokio::spawn(async move {
         let total_attempts = STARTUP_RETRY_DELAYS_SECS.len();
         for (idx, delay_secs) in STARTUP_RETRY_DELAYS_SECS.iter().enumerate() {
             tokio::time::sleep(Duration::from_secs(*delay_secs)).await;
             match custom_custody_pool_configured(&data_dir) {
                 Ok(true) => {
+                    set_startup_state(&data_dir, DefaultPoolStartupState::Connected);
                     tracing::debug!(
                         "Skipping default custody pool auto-connect: custody pool already configured"
                     );
@@ -112,6 +160,7 @@ pub fn maybe_spawn_default_custody_pool_autoconnect(
                 }
                 Ok(false) => {}
                 Err(error) => {
+                    set_startup_state(&data_dir, DefaultPoolStartupState::Failed);
                     tracing::warn!(
                         error = %format!("{error:#}"),
                         "Could not read custody pool state before auto-connect; aborting"
@@ -130,10 +179,17 @@ pub fn maybe_spawn_default_custody_pool_autoconnect(
             .await
             {
                 Ok(true) => {
+                    set_startup_state(&data_dir, DefaultPoolStartupState::Connected);
                     tracing::info!("Default custody pool connected at startup");
                     return;
                 }
                 Ok(false) => {
+                    let next = if custom_custody_pool_configured(&data_dir).unwrap_or(false) {
+                        DefaultPoolStartupState::Connected
+                    } else {
+                        DefaultPoolStartupState::Inactive
+                    };
+                    set_startup_state(&data_dir, next);
                     tracing::debug!(
                         "Default custody pool auto-connect yielded (disabled or already configured)"
                     );
@@ -142,6 +198,7 @@ pub fn maybe_spawn_default_custody_pool_autoconnect(
                 Err(error) => {
                     drop(write);
                     if idx + 1 == total_attempts {
+                        set_startup_state(&data_dir, DefaultPoolStartupState::Failed);
                         tracing::warn!(
                             attempts = total_attempts,
                             error = %format!("{error:#}"),
@@ -276,5 +333,23 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn startup_state_defaults_inactive_and_updates() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(
+            default_pool_startup_state(dir.path()),
+            DefaultPoolStartupState::Inactive
+        );
+        set_startup_state(dir.path(), DefaultPoolStartupState::Connecting);
+        assert_eq!(
+            default_pool_startup_state(dir.path()).as_str(),
+            "connecting"
+        );
+        set_startup_state(dir.path(), DefaultPoolStartupState::Connected);
+        assert_eq!(default_pool_startup_state(dir.path()).as_str(), "connected");
+        set_startup_state(dir.path(), DefaultPoolStartupState::Failed);
+        assert_eq!(default_pool_startup_state(dir.path()).as_str(), "failed");
     }
 }

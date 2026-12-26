@@ -78,6 +78,7 @@ async function run() {
   const progressStarted = Promise.withResolvers();
   const finishProgress = Promise.withResolvers();
   let customPublishHandler = null;
+  let customChannelsHandler = null;
   const server = createServer(async (req, res) => {
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
@@ -157,6 +158,10 @@ async function run() {
       return;
     }
     if (url.pathname === "/api/creator/channels") {
+      if (customChannelsHandler) {
+        await customChannelsHandler(req, res);
+        return;
+      }
       if (!payTokens) return json(res, {}, 503);
       json(res, {
         channels: [{ name: "Studio", address: channel }],
@@ -795,6 +800,123 @@ async function run() {
     );
     const decodedCoverBytes = Buffer.from(largeCoverPayload.bytes_base64, "base64").length;
     console.log(`large cover resize check: ${rawCoverBytes}B PNG -> ${decodedCoverBytes}B JPEG (${largeCoverPayload.bytes_base64.length} base64 chars, ${preparedMeta.width}x${preparedMeta.height})`);
+
+    // Clutter checks: single pool selector hidden, clean channel option (no hex), OBJECT badge hidden, draft footer hidden on Step 4.
+    const clutterCheck = await frame.evaluate(() => {
+      const chOpt = [...document.querySelectorAll("#channel option")].find((o) => o.value && o.value !== "__manual__");
+      return {
+        poolRowHidden: Boolean(document.querySelector("#pool-row")?.classList.contains("hidden")),
+        channelOptionText: chOpt?.textContent || "",
+        dropBadgeHidden: Boolean(document.querySelector("#drop-badge")?.classList.contains("hidden")),
+        draftFooterHiddenOnDone: Boolean(document.querySelector(".studio-draft-footer")?.classList.contains("hidden")),
+      };
+    });
+    assert.deepEqual(clutterCheck, {
+      poolRowHidden: true,
+      channelOptionText: "Studio",
+      dropBadgeHidden: true,
+      draftFooterHiddenOnDone: true,
+    });
+
+    // Regression #2: Saving a draft while cover preparation is still running must await prep & preserve artwork across reopen/resave.
+    drafts.clear();
+    await frame.locator("#reset-button").click();
+    await frame.evaluate(({ homeToken }) => {
+      const query = { library_uri: "localhost://Users/test/delayed-cover.pdf", library_revision: "rev1" };
+      window.dispatchEvent(new MessageEvent("message", {
+        source: window.parent,
+        origin: "null",
+        data: { type: "elastos.creator.navigate/v1", homeToken, query },
+      }));
+    }, { homeToken: token });
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#title").fill("Delayed Cover Draft");
+    await frame.evaluate(() => {
+      const origToBlob = HTMLCanvasElement.prototype.toBlob;
+      HTMLCanvasElement.prototype.toBlob = function (cb, type, quality) {
+        setTimeout(() => origToBlob.call(this, cb, type, quality), 350);
+      };
+    });
+    const draftSavedBanner = frame.locator("#draft-status").filter({ hasText: /Draft saved/ });
+    await frame.locator("#thumb-input").setInputFiles({
+      name: "delayed-cover.png",
+      mimeType: "image/png",
+      buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64"),
+    });
+    await frame.locator("#save-draft-button").click();
+    await draftSavedBanner.waitFor({ timeout: 5000 });
+    assert.equal(drafts.size, 1, "Expected 1 saved draft after delayed cover prep");
+    const firstSavedCover = [...drafts.values()][0]?.draft?.thumbnail?.bytes_base64 || "";
+    assert(firstSavedCover.length > 0, "First draft save lost artwork while cover preparation was running");
+    await frame.locator("#drafts-button").click();
+    await frame.locator('[data-action="open-draft"]').first().click();
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#thumb-preview-img").waitFor({ state: "visible", timeout: 5000 });
+    await frame.locator("#save-draft-button").click();
+    await draftSavedBanner.waitFor({ timeout: 5000 });
+    const resavedCover = [...drafts.values()][0]?.draft?.thumbnail?.bytes_base64 || "";
+    assert.equal(resavedCover, firstSavedCover, "Reopening and re-saving draft altered or dropped cover artwork");
+
+    // Regression #1: Empty pool list + failed background refresh must expose BOTH recovery controls and recover cleanly when Refresh succeeds.
+    let poolCalls = 0;
+    let servePoolNow = false;
+    customChannelsHandler = async (_req, res) => {
+      poolCalls += 1;
+      if (servePoolNow) {
+        json(res, {
+          channels: [{ name: "Studio", address: channel }],
+          payTokens,
+          pools: [{ pool_did: "did:key:fixture", label: "Test pool" }],
+          poolStartupState: "connected",
+        });
+        return;
+      }
+      if (poolCalls === 1) {
+        json(res, {
+          channels: [{ name: "Studio", address: channel }],
+          payTokens,
+          pools: [],
+          poolStartupState: "connecting",
+        });
+        return;
+      }
+      json(res, { error: "temporary failure" }, 503);
+    };
+    const reloadUrl = new URL(frame.url());
+    reloadUrl.searchParams.delete("library_uri");
+    reloadUrl.searchParams.delete("library_revision");
+    reloadUrl.searchParams.set("reload", "pool-recovery");
+    await frame.goto(reloadUrl.href);
+    const unfinishedShown = await frame.locator("#unfinished-dialog").waitFor({ state: "visible", timeout: 5000 }).then(() => true).catch(() => false);
+    if (unfinishedShown) {
+      await frame.locator("#unfinished-close").click();
+    } else if (pageErrors.length) {
+      throw new Error(`pageErrors on reload: ${pageErrors.join("; ")}`);
+    }
+    await frame.locator("#pool-readiness:not(.hidden)").waitFor({ state: "visible", timeout: 8000 });
+    await frame.locator("#pool-refresh:not(.hidden)").waitFor({ state: "visible", timeout: 5000 });
+    assert.equal(await frame.locator("#pool-connect-button").isVisible(), true, "Connect hosting pool must stay visible after failed refresh");
+    assert.equal(await frame.locator("#pool-refresh-button").isVisible(), true, "Refresh hosting pools must stay visible after failed refresh");
+    await frame.locator("#file-input").setInputFiles({
+      name: "pool-recovery.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n%%EOF\n"),
+    });
+    await frame.locator('[data-method="free"]').click();
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#title").fill("Pool Recovery Check");
+    await frame.locator("#btn-to-step-3").click();
+    await frame.locator("#legal-attest").check();
+    assert.equal(await frame.locator("#submit-button").isDisabled(), true, "Publish must stay disabled with no connected pool");
+    await frame.locator("#btn-back-to-2").click();
+    await frame.locator("#btn-back-to-1").click();
+    servePoolNow = true;
+    await frame.locator("#pool-refresh-button").click();
+    await frame.locator("#pool-readiness.hidden").waitFor({ state: "attached", timeout: 5000 });
+    await frame.locator("#pool-refresh.hidden").waitFor({ state: "attached", timeout: 5000 });
+    assert.equal(await frame.locator("#pool-row").evaluate((el) => el.classList.contains("hidden")), true, "Single default pool selector must stay hidden");
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#btn-to-step-3").click();
+    assert.equal(await frame.locator("#submit-button").isEnabled(), true, "Publish must unlock after pool refresh recovers");
+    customChannelsHandler = null;
 
     assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join("; ")}`);
     console.log("creator-dialog-layout-smoke: OK");

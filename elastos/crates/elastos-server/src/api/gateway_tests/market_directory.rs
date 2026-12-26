@@ -193,7 +193,7 @@ async fn default_pool_connect_accepts_one_admin_passkey_approval_per_commerce_la
             assert_eq!(status, StatusCode::OK, "{pool_status}");
             assert_eq!(
                 pool_status,
-                json!({ "configured": false, "state": "needs_connect", "can_connect_default": true })
+                json!({ "configured": false, "state": "needs_connect", "can_connect_default": true, "startup_in_progress": false })
             );
         }
         if count == 2 {
@@ -201,7 +201,7 @@ async fn default_pool_connect_accepts_one_admin_passkey_approval_per_commerce_la
             assert_eq!(status, StatusCode::OK, "{pool_status}");
             assert_eq!(
                 pool_status,
-                json!({ "configured": true, "state": "ready", "can_connect_default": false })
+                json!({ "configured": true, "state": "ready", "can_connect_default": false, "startup_in_progress": false })
             );
             let before = crate::custody_pool_resolver::known_pools(&data).unwrap();
             let _different_default = MarketplaceCatalogEnvRestore::set(
@@ -211,7 +211,7 @@ async fn default_pool_connect_accepts_one_admin_passkey_approval_per_commerce_la
             assert_eq!(status, StatusCode::OK, "{pool_status}");
             assert_eq!(
                 pool_status,
-                json!({ "configured": true, "state": "custom_pool", "can_connect_default": false })
+                json!({ "configured": true, "state": "custom_pool", "can_connect_default": false, "startup_in_progress": false })
             );
             let (status, result) =
                 commerce_request(&app, &launch, CONNECT, Some(approved.clone())).await;

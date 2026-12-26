@@ -1748,7 +1748,53 @@ export function mintPoolChoices(pools) {
 }
 
 export function poolRowHidden(pools) {
-  return !Array.isArray(pools) || pools.length === 0;
+  return !Array.isArray(pools) || pools.length <= 1;
+}
+
+export function poolReadinessUiState({
+  poolCount = 0,
+  poolStartupState = "inactive",
+  confirmedPoolPending = false,
+  refreshFailed = false,
+} = {}) {
+  if (poolCount > 0) {
+    return {
+      showSelector: poolCount > 1,
+      showReadiness: false,
+      showRefresh: false,
+      connecting: false,
+    };
+  }
+  if (confirmedPoolPending) {
+    return {
+      showSelector: false,
+      showReadiness: false,
+      showRefresh: true,
+      connecting: false,
+    };
+  }
+  if (refreshFailed) {
+    return {
+      showSelector: false,
+      showReadiness: true,
+      showRefresh: true,
+      connecting: false,
+    };
+  }
+  if (poolStartupState === "connecting") {
+    return {
+      showSelector: false,
+      showReadiness: false,
+      showRefresh: true,
+      connecting: true,
+    };
+  }
+  return {
+    showSelector: false,
+    showReadiness: true,
+    showRefresh: true,
+    connecting: false,
+  };
 }
 
 export function channelBlockerHint(reason) {
@@ -2558,7 +2604,9 @@ function bootCreatorApp() {
     poolReadiness: document.querySelector("#pool-readiness"),
     poolConnectButton: document.querySelector("#pool-connect-button"),
     poolRefresh: document.querySelector("#pool-refresh"),
+    poolRefreshHint: document.querySelector("#pool-refresh-hint"),
     poolRefreshButton: document.querySelector("#pool-refresh-button"),
+    draftFooter: document.querySelector(".studio-draft-footer"),
 
     copiesInput: document.querySelector("#copies-input"),
     category: document.querySelector("#category"),
@@ -2627,7 +2675,9 @@ function bootCreatorApp() {
   let restoringDraftChannel = false;
   let publicMetadataGateState = "checking";
   let poolsReady = false;
-  let poolStartupRetries = 0;
+  let poolStartupState = "inactive";
+  let poolRefreshFailed = false;
+  let poolConnectPolls = 0;
   let poolRetryTimer = null;
   let confirmedPoolMessage = "";
   let customThumbnail = null;
@@ -2832,19 +2882,30 @@ function bootCreatorApp() {
   }
 
   async function refreshConnectedPool() {
-    if (!confirmedPoolMessage || els.poolRefreshButton.disabled) return;
+    if (els.poolRefreshButton.disabled) return;
+    if (poolRetryTimer !== null) {
+      window.clearTimeout(poolRetryTimer);
+      poolRetryTimer = null;
+    }
     els.poolRefreshButton.disabled = true;
     setStatus("Refreshing hosting pools...");
     try {
       await loadChannels();
-      if (confirmedPoolMessage) {
-        setStatus("Hosting pool is still updating. Try refreshing in a moment.");
+      if (offeredPools.length > 0) {
+        setStatus("");
+      } else if (poolStartupState === "connecting") {
+        setStatus("Still connecting to the hosting network. Try refreshing again in a moment.");
+      } else {
+        setStatus("No hosting pool is connected yet. Try Refresh hosting pools or Connect hosting pool.");
       }
     } catch {
-      if (confirmedPoolMessage) {
-        renderChannels("Channel list unavailable. Type the address instead.", "Unavailable");
-        setStatus("Creator couldn't refresh the hosting pool list.", "err");
-      }
+      poolStartupState = "failed";
+      poolRefreshFailed = true;
+      poolsReady = true;
+      syncPoolRecoveryUi();
+      renderChannels("Channel list unavailable. Type the address instead.", "Unavailable");
+      setStatus("Could not refresh hosting pools. Try Refresh hosting pools or Connect hosting pool.", "err");
+      refreshSubmitEnabled();
     } finally {
       els.poolRefreshButton.disabled = false;
     }
@@ -3150,8 +3211,8 @@ function bootCreatorApp() {
     const mime = resolveMime(resumeTarget);
     els.dropTitle.textContent = entry.name;
     els.dropMetaText.textContent = `${meta} · ${viewerHint(mime)}`;
-    els.dropBadge.textContent = classifyProtection(mime);
-    els.dropBadge.classList.remove("hidden");
+    els.dropBadge.textContent = "";
+    els.dropBadge.classList.add("hidden");
     resetStages();
     els.successPanel.classList.add("hidden");
   }
@@ -3395,8 +3456,13 @@ function bootCreatorApp() {
     });
     channelsReady = loadChannels().catch(() => {
       // Never fatal: a directory that cannot be read costs the list, not the
-      // ability to publish.
+      // ability to publish, and pool recovery controls stay reachable.
+      poolStartupState = "failed";
+      poolRefreshFailed = true;
+      poolsReady = true;
+      syncPoolRecoveryUi();
       renderChannels("Channel list unavailable — type the address instead.");
+      refreshSubmitEnabled();
     });
     els.unfinishedClose?.addEventListener("click", closeUnfinished);
     els.submitButton.addEventListener("click", () => {
@@ -3510,8 +3576,8 @@ function bootCreatorApp() {
     const refusal = fileTypeRefusal(file.name);
     els.dropTitle.textContent = file.name;
     els.dropMetaText.textContent = `${humanSize(file.size)} · ${mime}${refusal ? "" : " · " + viewerHint(mime)}`;
-    els.dropBadge.textContent = classifyProtection(mime);
-    els.dropBadge.classList.toggle("hidden", Boolean(refusal));
+    els.dropBadge.textContent = "";
+    els.dropBadge.classList.add("hidden");
     resetStages();
     setStatus(refusal, refusal ? "err" : "");
     els.successPanel.classList.add("hidden");
@@ -3653,6 +3719,12 @@ function bootCreatorApp() {
     if (!libraryHandoffActive || !resumeTarget) throw new Error("Choose a file to save a draft.");
     await verifyDraftSource(resumeTarget);
     if (clip.warning()) throw new Error(clip.warning());
+    if (coverPreparePromise) {
+      await coverPreparePromise;
+    }
+    if (customThumbnail && customThumbnail.size > COVER_MAX_PREPARED_BYTES) {
+      customThumbnail = await prepareCoverImageFile(customThumbnail, { windowObject: window });
+    }
     return {
       source: { uri: resumeTarget.uri, name: resumeTarget.name, revision: libraryHandoffRevision },
       preview_seconds,
@@ -3701,7 +3773,11 @@ function bootCreatorApp() {
     els.royaltyRows.replaceChildren();
     for (const { address, royalty } of royalties) addRoyaltyRow(address, royalty);
     addRoyaltyRow("Elacity", DEFAULT_PROTOCOL_ROYALTY_PERCENT, true);
-    if (cover) await setCustomThumbnail(cover);
+    if (cover) {
+      await setCustomThumbnail(cover, {
+        prepared: cover.type === "image/jpeg" && cover.size <= COVER_MAX_PREPARED_BYTES,
+      });
+    }
     els.channel.value = fields.channel;
     els.channelManualInput.value = fields.manual;
     els.channelManual.classList.toggle("hidden", els.channel.value !== MANUAL_CHANNEL_VALUE);
@@ -3734,15 +3810,16 @@ function bootCreatorApp() {
     }
   }
 
-  async function setCustomThumbnail(file, { auto = false } = {}) {
+  async function setCustomThumbnail(file, { auto = false, prepared = false } = {}) {
     if (!file || !file.type?.startsWith("image/")) return;
     if (!auto) autoCoverSeq += 1;
     const seq = ++coverLoadSeq;
+    const skipResize = auto || (prepared && file.type === "image/jpeg" && file.size <= COVER_MAX_PREPARED_BYTES);
     const run = (async () => {
-      let prepared = file;
-      if (!auto) {
+      let nextCover = file;
+      if (!skipResize) {
         try {
-          prepared = await prepareCoverImageFile(file, { windowObject: window });
+          nextCover = await prepareCoverImageFile(file, { windowObject: window });
         } catch (error) {
           if (seq === coverLoadSeq) {
             els.thumbInput.value = "";
@@ -3753,9 +3830,9 @@ function bootCreatorApp() {
       }
       if (seq !== coverLoadSeq) return;
       if (els.thumbPreviewImg.src) URL.revokeObjectURL(els.thumbPreviewImg.src);
-      customThumbnail = prepared;
+      customThumbnail = nextCover;
       coverAutoGenerated = Boolean(auto);
-      els.thumbPreviewImg.src = URL.createObjectURL(prepared);
+      els.thumbPreviewImg.src = URL.createObjectURL(nextCover);
       els.thumbPreviewWrap.classList.remove("hidden");
       els.thumbDrop.classList.add("hidden");
       renderPreviewSummary();
@@ -4011,6 +4088,10 @@ function bootCreatorApp() {
     walletBalances = Array.isArray(answer.balances) ? answer.balances : [];
     const previousToken = selectedPayToken();
     offeredPayTokens = Array.isArray(answer.payTokens) ? answer.payTokens : [];
+    poolStartupState = typeof answer.poolStartupState === "string" && answer.poolStartupState
+      ? answer.poolStartupState
+      : "inactive";
+    poolRefreshFailed = false;
     renderWalletContext();
     renderPayTokens(previousToken);
     renderPools(mintPoolChoices(answer.pools));
@@ -4062,14 +4143,18 @@ function bootCreatorApp() {
       ? "Choose a channel…"
       : emptyLabel;
     els.channel.append(placeholder);
+    const nameCounts = new Map();
+    for (const channel of offeredChannels) {
+      const key = String(channel.name || "").trim().toLowerCase();
+      if (key) nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+    }
     for (const channel of offeredChannels) {
       const option = document.createElement("option");
       option.value = channel.address;
-      // The name is the directory's, the address is what is published into.
-      // Both are shown so a creator can tell two similarly named channels
-      // apart.
-      option.textContent = channel.name
-        ? `${channel.name} — ${shortAddress(channel.address)}`
+      const trimmedName = String(channel.name || "").trim();
+      const duplicate = trimmedName && (nameCounts.get(trimmedName.toLowerCase()) || 0) > 1;
+      option.textContent = trimmedName
+        ? (duplicate ? `${trimmedName} — ${shortAddress(channel.address)}` : trimmedName)
         : channel.address;
       els.channel.append(option);
     }
@@ -4122,8 +4207,25 @@ function bootCreatorApp() {
     refreshSubmitEnabled();
   }
 
-  // Plan B POOL-MINT: the pools this Home mints into. Shown whenever at least one
-  // connected hosting pool is available so creators can see and confirm it.
+  function syncPoolRecoveryUi() {
+    const ui = poolReadinessUiState({
+      poolCount: offeredPools.length,
+      poolStartupState,
+      confirmedPoolPending: Boolean(confirmedPoolMessage),
+      refreshFailed: poolRefreshFailed,
+    });
+    els.poolRow?.classList.toggle("hidden", !ui.showSelector);
+    els.poolReadiness?.classList.toggle("hidden", !ui.showReadiness);
+    els.poolRefresh?.classList.toggle("hidden", !ui.showRefresh);
+    if (els.poolRefreshHint) {
+      els.poolRefreshHint.textContent = ui.connecting
+        ? "Connecting to the hosting network…"
+        : "Refresh the pool list to continue.";
+    }
+  }
+
+  // Runtime owns default-pool startup discovery; Creator only reflects Runtime's
+  // reported startup state and polls briefly while Runtime reports "connecting".
   function renderPools(pools) {
     if (!els.poolSelect || !els.poolRow) {
       return;
@@ -4141,10 +4243,8 @@ function bootCreatorApp() {
     if (pools.length > 0) {
       const storedPoolDid = readStoredPoolDid();
       els.poolSelect.value = chooseDefaultPoolDid(pools, previousPoolDid, storedPoolDid);
-    }
-    els.poolRow.classList.toggle("hidden", poolRowHidden(pools));
-    if (pools.length > 0) {
-      poolStartupRetries = 0;
+      poolConnectPolls = 0;
+      poolRefreshFailed = false;
       if (poolRetryTimer !== null) {
         window.clearTimeout(poolRetryTimer);
         poolRetryTimer = null;
@@ -4153,29 +4253,40 @@ function bootCreatorApp() {
         confirmedPoolMessage = "";
         setStatus("");
       }
+    } else if (poolStartupState === "connecting" && !confirmedPoolMessage && poolConnectPolls < 5) {
+      if (poolRetryTimer === null) {
+        poolConnectPolls += 1;
+        poolRetryTimer = window.setTimeout(() => {
+          poolRetryTimer = null;
+          if (offeredPools.length === 0 && !submitting) {
+            void loadChannels().catch(() => {
+              poolStartupState = "failed";
+              poolRefreshFailed = true;
+              poolsReady = true;
+              syncPoolRecoveryUi();
+              setStatus("Could not refresh hosting pools. Try Refresh hosting pools or Connect hosting pool.", "err");
+              refreshSubmitEnabled();
+            });
+          }
+        }, 2000);
+      }
+    } else if (poolRetryTimer !== null) {
+      window.clearTimeout(poolRetryTimer);
+      poolRetryTimer = null;
     }
-    const retryDelays = [1500, 2500, 4000];
-    const waitingForAutoPin = pools.length === 0 && !confirmedPoolMessage && poolStartupRetries < retryDelays.length;
-    if (waitingForAutoPin && poolRetryTimer === null) {
-      const delayMs = retryDelays[poolStartupRetries];
-      poolStartupRetries += 1;
-      poolRetryTimer = window.setTimeout(() => {
-        poolRetryTimer = null;
-        if (offeredPools.length === 0 && !submitting) {
-          void loadChannels().catch(() => {});
-        }
-      }, delayMs);
-    }
-    els.poolReadiness?.classList.toggle("hidden", pools.length > 0 || Boolean(confirmedPoolMessage) || waitingForAutoPin);
-    els.poolRefresh.classList.toggle("hidden", !confirmedPoolMessage);
+    syncPoolRecoveryUi();
     refreshSubmitEnabled();
   }
 
   function selectedPoolDid() {
-    if (!els.poolSelect || els.poolRow?.classList.contains("hidden")) {
+    if (!offeredPools.length) {
       return "";
     }
-    return els.poolSelect.value || "";
+    const chosen = els.poolSelect?.value || "";
+    if (chosen && offeredPools.some((pool) => pool.poolDid === chosen)) {
+      return chosen;
+    }
+    return offeredPools[0].poolDid || "";
   }
 
   function shortAddress(address) {
@@ -4262,6 +4373,9 @@ function bootCreatorApp() {
       ready: Boolean(source && (selectedFile || libraryHandoffActive) && !fileTypeRefusal(source.name)),
       listed,
     });
+    if (els.draftFooter) {
+      els.draftFooter.classList.toggle("hidden", listed);
+    }
     // Keep #recovery-actions, #fee-replacement, and #failure-details interactive
     // while waiting on finality so creators can check status or replace a fee hash.
     const lockInputs = drafts.busy || blocked;
