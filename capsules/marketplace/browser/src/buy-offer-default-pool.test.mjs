@@ -4,8 +4,14 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  BUY_PROGRESS_SCHEMA_V1,
+  RUNTIME_CUSTODY_MINT_ID,
+  buyOutcomeFromAnswer,
+} from "./listing.js";
+import {
   BUY_OFFER_COMPLETE_SCHEMA_V1,
   BUY_OFFER_PROGRESS_SCHEMA_V1,
+  buyRefusalCopy,
   isMarketplaceOfferBuyBlocked,
   offerCompletionMessage,
   parseBuyOfferAnswer,
@@ -253,5 +259,157 @@ test("buyOffer clears pending state on explicit declined and expired refusals", 
     });
     await buyOfferFn(listing, offer);
     assert.equal(pendingOfferBuys.size, 0, `${stage} must clear pendingOfferBuys`);
+  }
+});
+
+function extractBuyMedia() {
+  const start = PAGE_JS.indexOf("async function buyMedia(");
+  assert.ok(start >= 0, "marketplace.js defines async function buyMedia");
+  let depth = 0;
+  for (let i = PAGE_JS.indexOf("{", start); i < PAGE_JS.length; i += 1) {
+    if (PAGE_JS[i] === "{") depth += 1;
+    if (PAGE_JS[i] === "}" && --depth === 0) return PAGE_JS.slice(start, i + 1);
+  }
+  throw new Error("unbalanced buyMedia");
+}
+
+function makeBuyMediaHarness(buyImpl) {
+  const calls = { buy: [], toasts: [], reloads: 0, renders: 0 };
+  const pendingMediaBuys = new Map();
+  const buyMediaFn = new Function(
+    "RUNTIME_CUSTODY_MINT_ID",
+    "pendingMediaBuys",
+    "setBuyState",
+    "postObjectProvider",
+    "buyOutcomeFromAnswer",
+    "buyRefusalCopy",
+    "parseBuyOfferAnswer",
+    "showToast",
+    "loadMediaData",
+    "publicError",
+    "render",
+    "window",
+    "BUY_POLL_BUDGET_MS",
+    "BUY_POLL_MS",
+    `${extractBuyMedia()}\nreturn buyMedia;`,
+  )(
+    RUNTIME_CUSTODY_MINT_ID,
+    pendingMediaBuys,
+    (mintId, outcome) => {
+      pendingMediaBuys.set(mintId, outcome);
+      calls.renders += 1;
+    },
+    async (op, body) => {
+      calls.buy.push({ op, body });
+      return buyImpl(calls.buy.length - 1, { op, body });
+    },
+    buyOutcomeFromAnswer,
+    buyRefusalCopy,
+    parseBuyOfferAnswer,
+    (msg) => calls.toasts.push(msg),
+    async () => { calls.reloads += 1; },
+    (msg, fallback) => msg || fallback,
+    () => { calls.renders += 1; },
+    { setTimeout: (fn) => setTimeout(fn, 0) },
+    60_000,
+    10,
+  );
+  return { buyMediaFn, calls, pendingMediaBuys };
+}
+
+test("buyMedia clears pending state on transaction_reverted after purchase_approval and retries cleanly", async () => {
+  const mintId = "a".repeat(64);
+  const { buyMediaFn, calls, pendingMediaBuys } = makeBuyMediaHarness(async (index) => {
+    if (index === 0) {
+      const err = new Error("pending");
+      err.answer = {
+        buy_progress: {
+          schema: BUY_PROGRESS_SCHEMA_V1,
+          stage: "purchase_approval",
+          resumable: true,
+          awaits_person: true,
+        },
+      };
+      throw err;
+    }
+    if (index === 1) {
+      const err = new Error("Runtime custody purchase denied");
+      err.answer = { code: "transaction_reverted", message: "Runtime custody purchase denied" };
+      throw err;
+    }
+    return { status: "ok" };
+  });
+
+  await buyMediaFn(mintId);
+  assert.equal(pendingMediaBuys.size, 0, "transaction_reverted must clear pendingMediaBuys");
+  assert.equal(calls.toasts.at(-1), buyRefusalCopy({ code: "transaction_reverted" }));
+  assert.ok(!calls.toasts.includes("Connection lost while checking this purchase. Check status before trying again."));
+
+  await buyMediaFn(mintId);
+  assert.equal(calls.buy.length, 3, "retry after restock must dispatch a fresh buy");
+  assert.equal(pendingMediaBuys.size, 0);
+  assert.equal(calls.toasts.at(-1), "Bought. The item is in your Library.");
+});
+
+test("buyMedia clears pending state on allowance_reverted and already_owned after purchase_approval", async () => {
+  const mintId = "b".repeat(64);
+  for (const code of ["allowance_reverted", "already_owned"]) {
+    const { buyMediaFn, calls, pendingMediaBuys } = makeBuyMediaHarness(async (index) => {
+      if (index === 0) {
+        const err = new Error("pending");
+        err.answer = {
+          buy_progress: {
+            schema: BUY_PROGRESS_SCHEMA_V1,
+            stage: "purchase_approval",
+            resumable: true,
+            awaits_person: true,
+          },
+        };
+        throw err;
+      }
+      const err = new Error("Runtime custody purchase denied");
+      err.answer = { code, message: "Runtime custody purchase denied" };
+      throw err;
+    });
+
+    await buyMediaFn(mintId);
+    assert.equal(pendingMediaBuys.size, 0, `${code} must clear pendingMediaBuys`);
+    assert.ok(!calls.toasts.includes("Connection lost while checking this purchase. Check status before trying again."));
+  }
+});
+
+test("buyMedia keeps pending state uncertain on real lost reply and unavailable after purchase_approval", async () => {
+  const mintId = "c".repeat(64);
+  for (const mode of ["lost_reply", "unavailable"]) {
+    const { buyMediaFn, calls, pendingMediaBuys } = makeBuyMediaHarness(async (index) => {
+      if (index === 0) {
+        const err = new Error("pending");
+        err.answer = {
+          buy_progress: {
+            schema: BUY_PROGRESS_SCHEMA_V1,
+            stage: "purchase_approval",
+            resumable: true,
+            awaits_person: true,
+          },
+        };
+        throw err;
+      }
+      if (mode === "lost_reply") {
+        throw new TypeError("Failed to fetch");
+      }
+      const err = new Error("Runtime custody purchase is unavailable");
+      err.answer = { code: "unavailable", message: "Runtime custody purchase is unavailable" };
+      throw err;
+    });
+
+    await buyMediaFn(mintId);
+    const held = pendingMediaBuys.get(mintId);
+    assert.ok(held, `${mode} must keep pendingMediaBuys`);
+    assert.equal(held.paused, true);
+    assert.equal(held.uncertain, true);
+    assert.equal(
+      calls.toasts.at(-1),
+      "Connection lost while checking this purchase. Check status before trying again.",
+    );
   }
 });

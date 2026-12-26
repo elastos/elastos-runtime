@@ -4923,7 +4923,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           const current = pendingMediaBuys.get(mintId) || { kind: "waiting", stage: "", awaitsPerson: false, connectorId: "" };
           const lostResponse = !error?.answer || typeof error.answer !== "object" || Object.keys(error.answer).length === 0;
           const outcome = buyOutcomeFromAnswer(error?.answer);
-          if (lostResponse || (Boolean(current.stage) && outcome.kind === "failed" && !outcome.stage)) {
+          const typedRefusal = !lostResponse && (
+            Boolean(buyRefusalCopy(error.answer))
+            || !["failed", "unavailable", "wait", "complete"].includes(parseBuyOfferAnswer(error.answer).kind)
+          );
+          if (lostResponse || (Boolean(current.stage) && outcome.kind === "failed" && !outcome.stage && !typedRefusal)) {
             setBuyState(mintId, { ...current, kind: "waiting", paused: true, uncertain: true });
             showToast("Connection lost while checking this purchase. Check status before trying again.", true);
             return;
