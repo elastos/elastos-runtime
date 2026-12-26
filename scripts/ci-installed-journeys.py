@@ -245,6 +245,49 @@ def linux_process_identity(pid, proc=Path("/proc"), retained=None):
     return identity
 
 
+def confined_decrypt_provider_identity(pid, data, runtime_pid, proc=Path("/proc")):
+    """Read identity only for a confined decrypt-provider child when /proc/exe is EACCES."""
+    try:
+        bin_dir = (Path(data) / "bin").resolve(strict=True)
+        expected = (Path(data) / "bin/protected-content-decrypt-provider").resolve(strict=True)
+    except OSError:
+        return None
+    if not expected.is_relative_to(bin_dir):
+        return None
+    directory = proc / str(pid)
+    try:
+        stat = bounded_text(directory / "stat", 4096)
+        status = bounded_text(directory / "status")
+        cmdline = bounded_text(directory / "cmdline", 8192)
+    except (OSError, RuntimeError):
+        return None
+    fields = stat[stat.rfind(")") + 2:].split()
+    uid = next((line.split()[1:] for line in status.splitlines() if line.startswith("Uid:")), [])
+    if len(fields) < 20 or len(uid) != 4 or len(set(uid)) != 1 or int(uid[0]) != os.getuid():
+        return None
+    if int(fields[1]) != runtime_pid:
+        return None
+    status_fields = {}
+    for line in status.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            status_fields[key.strip()] = value.strip()
+    if status_fields.get("NoNewPrivs") != "1" or status_fields.get("Seccomp") != "2":
+        return None
+    argv0 = cmdline.split("\0", 1)[0]
+    if not argv0:
+        return None
+    try:
+        if Path(argv0).resolve(strict=True) != expected:
+            return None
+        metadata = expected.stat()
+    except OSError:
+        return None
+    return {"pid": int(pid), "uid": int(uid[0]), "start_ticks": int(fields[19]),
+            "parent": int(fields[1]), "group": int(fields[2]), "state": fields[0],
+            "executable": str(expected), "device": metadata.st_dev, "inode": metadata.st_ino}
+
+
 def same_birth(left, right):
     return all(left.get(key) == right.get(key) for key in ("pid", "uid", "start_ticks"))
 
@@ -495,6 +538,32 @@ class FiniteRuntime:
     def poll(self):
         return 1 if self.error or self.pid in self.fds and pidfd_exited(self.fds[self.pid]) else None
 
+    def _read_process_identity(self, pid, retained=None):
+        try:
+            return linux_process_identity(pid, retained=retained)
+        except PermissionError:
+            if pid in (self.pid, int(self.binding["MainPID"])):
+                raise
+            confined = confined_decrypt_provider_identity(pid, self.data, self.pid)
+            if confined is not None:
+                return confined
+            try:
+                stat = bounded_text(Path("/proc") / str(pid) / "stat", 4096)
+                fields = stat[stat.rfind(")") + 2:].split()
+                is_runtime_child = len(fields) >= 20 and int(fields[1]) == self.pid
+            except (OSError, RuntimeError, ValueError, IndexError):
+                is_runtime_child = False
+            if is_runtime_child:
+                time.sleep(0.05)
+                try:
+                    return linux_process_identity(pid, retained=retained)
+                except PermissionError:
+                    confined = confined_decrypt_provider_identity(pid, self.data, self.pid)
+                    if confined is not None:
+                        return confined
+                    raise
+            raise
+
     def record_census_gap(self, pid, fd):
         """Capture the failed sample before cleanup, without changing its verdict."""
         if self.census_gap is not None:
@@ -605,7 +674,7 @@ class FiniteRuntime:
         for pid in pids:
             retained = self.known.get(pid)
             try:
-                identity = linux_process_identity(pid, retained=retained)
+                identity = self._read_process_identity(pid, retained=retained)
             except FileNotFoundError:
                 if pid in self.fds and pidfd_exited(self.fds[pid]):
                     continue
@@ -635,7 +704,7 @@ class FiniteRuntime:
                         os.close(fd)
                         continue
                     try:
-                        rebound = linux_process_identity(pid, retained=identity)
+                        rebound = self._read_process_identity(pid, retained=identity)
                     except FileNotFoundError:
                         if pidfd_exited(fd):
                             os.close(fd)

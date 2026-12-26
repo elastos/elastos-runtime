@@ -3615,6 +3615,58 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         self.assertRaisesRegex(RuntimeError, "exit is unavailable"):
                     self.journey["pidfd_exited"](45)
 
+    def test_confined_decrypt_provider_identity_requires_sandbox_and_runtime_parent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data = root / "data"
+            bin_dir = data / "bin"
+            bin_dir.mkdir(parents=True)
+            decrypt = bin_dir / "protected-content-decrypt-provider"
+            decrypt.write_bytes(b"fixture decrypt provider")
+            model_provider = bin_dir / "model-provider"
+            model_provider.write_bytes(b"fixture model provider")
+            expected = decrypt.resolve(strict=True)
+            expected_stat = expected.stat()
+            proc = root / "proc"
+
+            def write_proc(parent=100, uid=1001, no_new_privs="1", seccomp="2", argv0=str(expected)):
+                directory = self.proc_process(proc, pid=105, ticks=91, parent=parent, executable=None)
+                (directory / "status").write_text(
+                    f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+                    f"NoNewPrivs:\t{no_new_privs}\n"
+                    f"Seccomp:\t{seccomp}\n"
+                )
+                (directory / "cmdline").write_bytes((argv0 + "\0").encode())
+
+            with mock.patch.object(os, "getuid", return_value=1001):
+                write_proc()
+                identity = self.journey["confined_decrypt_provider_identity"](105, data, 100, proc)
+                self.assertEqual(identity["executable"], str(expected))
+                self.assertEqual(identity["device"], expected_stat.st_dev)
+                self.assertEqual(identity["inode"], expected_stat.st_ino)
+                self.assertEqual(identity["parent"], 100)
+                self.assertEqual(identity["start_ticks"], 91)
+
+                for label, overrides in (
+                    ("no_new_privs_0", {"no_new_privs": "0"}),
+                    ("seccomp_0", {"seccomp": "0"}),
+                    ("wrong_parent", {"parent": 999}),
+                    ("wrong_uid", {"uid": 1002}),
+                    ("model_provider", {"argv0": str(model_provider.resolve(strict=True))}),
+                    ("shell", {"argv0": "/bin/sh"}),
+                ):
+                    with self.subTest(case=label):
+                        write_proc(**overrides)
+                        self.assertIsNone(
+                            self.journey["confined_decrypt_provider_identity"](105, data, 100, proc)
+                        )
+
+                decrypt.unlink()
+                write_proc()
+                self.assertIsNone(
+                    self.journey["confined_decrypt_provider_identity"](105, data, 100, proc)
+                )
+
     def test_finite_preflight_requires_global_v2_visibility_and_explicit_platform(self):
         for fault in (None, "platform", "hidden_root", "subtree_type", "root_max", "root_current", "v1",
                       "controller", "overmount", "hidden_parent", "ancestor_overmount", "membership",
