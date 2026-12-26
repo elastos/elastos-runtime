@@ -4896,6 +4896,41 @@ async function run() {
       "phone Feed must collapse Open link behind a 44 px Link toggle and keep artwork high",
       { phoneLinkCollapsed, phoneLinkToggleRect, phoneCardTop },
     );
+    const phoneFilterLayout = await frame.evaluate(() => {
+      const chips = document.getElementById("media-chips");
+      const docs = chips?.querySelector('[data-action="explore-filter"][data-filter="documents"]');
+      const refresh = document.getElementById("media-refresh");
+      const sort = document.getElementById("media-sort");
+      if (!chips || !docs || !refresh || !sort) return null;
+      const c = chips.getBoundingClientRect();
+      const d = docs.getBoundingClientRect();
+      const r = refresh.getBoundingClientRect();
+      const s = sort.getBoundingClientRect();
+      const overlaps = (a, b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+      return {
+        chipsLeft: Math.round(c.left),
+        chipsRight: Math.round(c.right),
+        docLeft: Math.round(d.left),
+        docRight: Math.round(d.right),
+        docWidth: Math.round(d.width),
+        docScrollWidth: docs.scrollWidth,
+        docClientWidth: docs.clientWidth,
+        overlapsRefresh: overlaps(c, r),
+        overlapsSort: overlaps(c, s),
+      };
+    });
+    assert(
+      phoneFilterLayout
+        && phoneFilterLayout.docWidth > 0
+        && phoneFilterLayout.docLeft >= phoneFilterLayout.chipsLeft - 1
+        && phoneFilterLayout.docRight <= phoneFilterLayout.chipsRight + 1
+        && phoneFilterLayout.docRight <= PHONE_VIEWPORT.width
+        && phoneFilterLayout.docScrollWidth <= phoneFilterLayout.docClientWidth + 1
+        && !phoneFilterLayout.overlapsRefresh
+        && !phoneFilterLayout.overlapsSort,
+      "phone Feed Documents filter chip must remain fully visible and unclipped without overlapping toolbar controls",
+      phoneFilterLayout,
+    );
     await frame.locator("#import-listing-toggle").click();
     await frame.locator("#import-listing-uri").waitFor({ state: "visible" });
     await frame.locator("#import-listing-uri").fill(marketUnresolvedLink);

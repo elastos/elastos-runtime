@@ -1073,7 +1073,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
             // resumed above are never blocked. Temporary hosting pool
             // uncertainty stays non-blocking (warning only).
             let folder_cid = asset_uri.strip_prefix("elastos://").unwrap_or(&asset_uri);
-            match super::gateway_marketplace_listing::fetch_market_shared_metadata(
+            let item_title = match super::gateway_marketplace_listing::fetch_market_shared_metadata(
                 state, folder_cid,
             )
             .await
@@ -1086,7 +1086,9 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     let readability =
                         super::gateway_marketplace_listing::market_listing_readability(&metadata);
                     match (compatibility, readability) {
-                        ("elastos", "verified") => {}
+                        ("elastos", "verified") => sanitize_purchase_display_title(
+                            metadata.get("name").and_then(serde_json::Value::as_str),
+                        ),
                         ("elastos_legacy" | "incompatible_lit" | "incompatible", _) => {
                             return Err(runtime_market_buy_refused(
                                 RuntimeMarketBuyRefusal::UnsupportedProtection,
@@ -1107,7 +1109,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                         line!(),
                     ));
                 }
-            }
+            };
             // The agreed terms, as the chain spells them: equal to what the
             // buyer agreed to (checked just above), canonical, and carrying
             // the processor an ERC-20 offer pays through.
@@ -1130,6 +1132,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 &offer,
                 &binding,
                 &plan.steps,
+                item_title.as_deref(),
             )
             .await?;
             let now = crate::auth::now_ts();
@@ -1154,6 +1157,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                         confirmed_buy: None,
                     },
                 adopted_mint_id: None,
+                item_title,
                 created_at: now,
                 updated_at: now,
             };
@@ -1311,6 +1315,7 @@ async fn drive_runtime_market_purchase(
         &binding,
         purchase.approval_stage.as_ref(),
         &purchase.acquisition_stage,
+        purchase.item_title.as_deref(),
     )
     .await?;
 

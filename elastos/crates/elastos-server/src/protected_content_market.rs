@@ -300,6 +300,10 @@ pub(crate) struct RuntimeMarketPurchaseRecord {
     /// foreign asset, or while adoption has not yet succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) adopted_mint_id: Option<String>,
+    /// Sanitized title read from verified shared metadata when this attempt
+    /// was created. Optional so pre-existing records load and validate cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) item_title: Option<String>,
     pub(crate) created_at: u64,
     pub(crate) updated_at: u64,
 }
@@ -451,6 +455,9 @@ fn validate_runtime_market_purchase_for_write(
 ) -> anyhow::Result<()> {
     record.item.validate()?;
     record.offer.validate()?;
+    if let Some(title) = &record.item_title {
+        validate_runtime_market_text(title)?;
+    }
     // A market purchase is a purchase: a chain grant is never recorded as one.
     if !is_runtime_market_attempt_id(&record.attempt_id)
         || matches!(

@@ -111,6 +111,11 @@ body {
   display: none;
 }
 
+/* Avoid repeating the centered overlay message in the bottom status pill. */
+.player-overlay:not([hidden]) + .player-status {
+  display: none;
+}
+
 .player-overlay p {
   margin: 0;
   max-width: 36ch;

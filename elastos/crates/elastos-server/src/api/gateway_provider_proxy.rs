@@ -234,7 +234,7 @@ use self::purchase_display::format_hex_token_amount;
 use self::purchase_display::purchase_approval_reason;
 pub(in crate::api::gateway) use self::purchase_display::{
     build_purchase_stage_requests, resolve_purchase_pay_token_display,
-    validate_purchase_stage_requests,
+    sanitize_purchase_display_title, validate_purchase_stage_requests,
 };
 
 // The creator-mint wire, defined once in the contracts crate and used by both
@@ -1764,6 +1764,7 @@ mod tests {
             &binding,
             &approval_step,
             Some(&usdc),
+            None,
         )
         .unwrap();
         let buy_req = runtime_custody_purchase_transaction_request_with_token(
@@ -1774,6 +1775,7 @@ mod tests {
             &binding,
             &buy_step,
             Some(&usdc),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1799,6 +1801,7 @@ mod tests {
             &allowance_record,
             "approval",
             Some(&usdc),
+            None,
         )
         .is_ok());
         assert!(validate_runtime_custody_purchase_stage_request_with_token(
@@ -1810,6 +1813,7 @@ mod tests {
             &buy_record,
             "buy",
             Some(&usdc),
+            None,
         )
         .is_ok());
 
@@ -1837,6 +1841,66 @@ mod tests {
             &legacy_record,
             "buy",
             Some(&usdc),
+            Some("RC5 UX Audit Feature"),
+        )
+        .is_ok());
+
+        // Titled allowance and buy reasons include the sanitized verified title,
+        // and untitled in-flight records still validate when resumed with a title.
+        let titled_allowance_req = runtime_custody_purchase_transaction_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &approval_step,
+            Some(&usdc),
+            Some("RC5 UX Audit Feature"),
+        )
+        .unwrap();
+        let titled_buy_req = runtime_custody_purchase_transaction_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_step,
+            Some(&usdc),
+            Some("RC5 UX Audit Feature"),
+        )
+        .unwrap();
+        assert_eq!(
+            titled_allowance_req.approval_reason,
+            "Approve 0.15 USDC spending allowance (step 1 of 2) to buy \"RC5 UX Audit Feature\""
+        );
+        assert_eq!(
+            titled_buy_req.approval_reason,
+            "Buy \"RC5 UX Audit Feature\" for 0.15 USDC"
+        );
+        let titled_buy_record =
+            runtime_custody_purchase_stage_record("buy", &titled_buy_req).unwrap();
+        assert!(validate_runtime_custody_purchase_stage_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &titled_buy_record,
+            "buy",
+            Some(&usdc),
+            Some("RC5 UX Audit Feature"),
+        )
+        .is_ok());
+        assert!(validate_runtime_custody_purchase_stage_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_record,
+            "buy",
+            Some(&usdc),
+            Some("RC5 UX Audit Feature"),
         )
         .is_ok());
 
@@ -1849,11 +1913,45 @@ mod tests {
             &binding,
             &buy_step,
             Some(&eth),
+            None,
         )
         .unwrap();
         assert_eq!(
             eth_buy_req.approval_reason,
             "Buy protected content access for 0.001 ETH"
         );
+        let titled_eth_buy_req = runtime_custody_purchase_transaction_request_with_token(
+            "did:key:z6Mkbuyerprincipal11111111111111111111111111111111",
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_step,
+            Some(&eth),
+            Some("RC5 UX Audit Large Cover PDF"),
+        )
+        .unwrap();
+        assert_eq!(
+            titled_eth_buy_req.approval_reason,
+            "Buy \"RC5 UX Audit Large Cover PDF\" for 0.001 ETH"
+        );
+    }
+
+    #[test]
+    fn sanitize_purchase_display_title_strips_controls_bidi_quotes_and_truncates() {
+        assert_eq!(sanitize_purchase_display_title(None), None);
+        assert_eq!(sanitize_purchase_display_title(Some("   \n\t  ")), None);
+        assert_eq!(
+            sanitize_purchase_display_title(Some("  Film\r\n\u{202E}\"Cut\"\t  1  ")),
+            Some("Film'Cut' 1".to_string())
+        );
+        assert_eq!(
+            sanitize_purchase_display_title(Some("\u{200E}\u{2066}\u{FEFF}\x07")),
+            None
+        );
+        let long = "A".repeat(120);
+        let sanitized = sanitize_purchase_display_title(Some(&long)).unwrap();
+        assert_eq!(sanitized.chars().count(), 80);
+        assert!(sanitized.ends_with('…'));
     }
 }

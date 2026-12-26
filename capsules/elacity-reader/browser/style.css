@@ -270,6 +270,12 @@ body {
   color: #ffb0b7;
 }
 
+/* Avoid repeating centered empty/approval instructions in the bottom status bar. */
+.reader-stage:has(> .view-empty) + .reader-status,
+.reader-direct-launch:not([hidden]) ~ .reader-status {
+  display: none;
+}
+
 .view {
   width: 100%;
   height: 100%;

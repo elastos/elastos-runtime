@@ -96,10 +96,50 @@ pub(in crate::api::gateway) async fn resolve_purchase_pay_token_display(
     None
 }
 
+/// Sanitizes a Runtime-verified item title for Wallet and Inbox approval copy.
+pub(in crate::api::gateway) fn sanitize_purchase_display_title(
+    raw: Option<&str>,
+) -> Option<String> {
+    let raw = raw?;
+    let mut cleaned = String::with_capacity(raw.len().min(128));
+    let mut last_space = true;
+    for ch in raw.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            )
+        {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space {
+                cleaned.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        cleaned.push(if ch == '"' { '\'' } else { ch });
+        last_space = false;
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= 80 {
+        Some(trimmed.to_string())
+    } else {
+        let mut truncated: String = trimmed.chars().take(79).collect();
+        truncated.push('…');
+        Some(truncated)
+    }
+}
+
 pub(super) fn purchase_approval_reason(
     stage: &str,
     price_hex: &str,
     token_display: Option<(&str, u8)>,
+    item_title: Option<&str>,
     binding: &RuntimePurchaseBinding<'_>,
 ) -> String {
     if matches!(
@@ -119,18 +159,29 @@ pub(super) fn purchase_approval_reason(
         }
         format_hex_token_amount(price_hex, decimals).map(|amount| format!("{amount} {symbol}"))
     });
+    let title = sanitize_purchase_display_title(item_title);
     if stage == "approval" {
-        match amount_label {
-            Some(label) => {
+        match (amount_label, title) {
+            (Some(label), Some(title)) => {
+                format!("Approve {label} spending allowance (step 1 of 2) to buy \"{title}\"")
+            }
+            (None, Some(title)) => {
+                format!("Approve token spending allowance (step 1 of 2) to buy \"{title}\"")
+            }
+            (Some(label), None) => {
                 format!("Approve {label} spending allowance (step 1 of 2) for protected content purchase")
             }
-            None => "Approve token spending allowance (step 1 of 2) for protected content purchase"
-                .to_string(),
+            (None, None) => {
+                "Approve token spending allowance (step 1 of 2) for protected content purchase"
+                    .to_string()
+            }
         }
     } else {
-        match amount_label {
-            Some(label) => format!("Buy protected content access for {label}"),
-            None => "Buy protected content access".to_string(),
+        match (amount_label, title) {
+            (Some(label), Some(title)) => format!("Buy \"{title}\" for {label}"),
+            (None, Some(title)) => format!("Buy \"{title}\""),
+            (Some(label), None) => format!("Buy protected content access for {label}"),
+            (None, None) => "Buy protected content access".to_string(),
         }
     }
 }
@@ -144,6 +195,7 @@ pub(in crate::api::gateway) async fn build_purchase_stage_requests(
     offer: &crate::protected_content_market::RuntimeMarketOffer,
     binding: &RuntimePurchaseBinding<'_>,
     steps: &[ResolvedProtectedContentPurchaseStep],
+    item_title: Option<&str>,
 ) -> anyhow::Result<(Option<RuntimeTransactionRequest>, RuntimeTransactionRequest)> {
     let tok =
         resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token).await;
@@ -157,6 +209,7 @@ pub(in crate::api::gateway) async fn build_purchase_stage_requests(
                 binding,
                 approval,
                 tok.as_ref(),
+                item_title,
             )?)
         }
         [buy] if buy.stage == "buy" => None,
@@ -171,6 +224,7 @@ pub(in crate::api::gateway) async fn build_purchase_stage_requests(
         binding,
         buy_step,
         tok.as_ref(),
+        item_title,
     )?;
     Ok((approval, buy))
 }
@@ -185,6 +239,7 @@ pub(in crate::api::gateway) async fn validate_purchase_stage_requests(
     binding: &RuntimePurchaseBinding<'_>,
     approval_stage: Option<&crate::protected_content_runtime::RuntimeCustodyPurchaseStageRecord>,
     buy_stage: &crate::protected_content_runtime::RuntimeCustodyPurchaseStageRecord,
+    item_title: Option<&str>,
 ) -> anyhow::Result<(Option<RuntimeTransactionRequest>, RuntimeTransactionRequest)> {
     let tok =
         resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token).await;
@@ -199,6 +254,7 @@ pub(in crate::api::gateway) async fn validate_purchase_stage_requests(
                 stage,
                 "approval",
                 tok.as_ref(),
+                item_title,
             )
         })
         .transpose()?;
@@ -211,6 +267,7 @@ pub(in crate::api::gateway) async fn validate_purchase_stage_requests(
         buy_stage,
         "buy",
         tok.as_ref(),
+        item_title,
     )?;
     Ok((approval, buy))
 }

@@ -185,9 +185,11 @@ pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request(
         binding,
         stage,
         None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request_with_token(
     principal_id: &str,
     buyer_account: &RuntimeCustodyCreatorAccount,
@@ -196,9 +198,11 @@ pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request_with
     binding: &RuntimePurchaseBinding<'_>,
     stage: &ResolvedProtectedContentPurchaseStep,
     token_display: Option<&(String, u8)>,
+    item_title: Option<&str>,
 ) -> anyhow::Result<RuntimeTransactionRequest> {
     let token_ref = token_display.as_ref().map(|(s, d)| (s.as_str(), *d));
-    let approval_reason = purchase_approval_reason(&stage.stage, &offer.price, token_ref, binding);
+    let approval_reason =
+        purchase_approval_reason(&stage.stage, &offer.price, token_ref, item_title, binding);
     runtime_custody_purchase_transaction_request_with_reason(
         principal_id,
         buyer_account,
@@ -316,6 +320,7 @@ pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request_w
     stage: &crate::protected_content_runtime::RuntimeCustodyPurchaseStageRecord,
     expected_stage: &str,
     token_display: Option<&(String, u8)>,
+    item_title: Option<&str>,
 ) -> anyhow::Result<RuntimeTransactionRequest> {
     let step = ResolvedProtectedContentPurchaseStep {
         stage: stage.stage.clone(),
@@ -331,9 +336,19 @@ pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request_w
         binding,
         &step,
         token_display,
+        item_title,
     )?;
     if stage.effect_id != request.effect_id {
-        // Pre-upgrade in-flight purchases persisted the legacy shared reason.
+        let untitled = runtime_custody_purchase_transaction_request_with_token(
+            principal_id,
+            buyer_account,
+            item,
+            offer,
+            binding,
+            &step,
+            token_display,
+            None,
+        )?;
         let legacy = runtime_custody_purchase_transaction_request_with_reason(
             principal_id,
             buyer_account,
@@ -343,7 +358,9 @@ pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request_w
             &step,
             "Buy protected content access".to_string(),
         )?;
-        if stage.effect_id == legacy.effect_id {
+        if stage.effect_id == untitled.effect_id {
+            request = untitled;
+        } else if stage.effect_id == legacy.effect_id {
             request = legacy;
         }
     }
@@ -1369,6 +1386,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
                 resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token)
                     .await;
             let token_display_ref = token_display.as_ref();
+            let item_title = Some(listing.display_name.as_str());
             let approval_request = match purchase_plan.steps.as_slice() {
                 [approval, buy] if approval.stage == "approval" && buy.stage == "buy" => {
                     Some(runtime_custody_purchase_transaction_request_with_token(
@@ -1379,6 +1397,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
                         &binding,
                         approval,
                         token_display_ref,
+                        item_title,
                     )?)
                 }
                 [buy] if buy.stage == "buy" => None,
@@ -1395,6 +1414,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
                 &binding,
                 buy_step,
                 token_display_ref,
+                item_title,
             )?;
             let purchase = crate::protected_content_runtime::RuntimeCustodyPurchaseRecord {
                 attempt_id: attempt_id.clone(),
@@ -1456,6 +1476,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
     let token_display =
         resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token).await;
     let token_display_ref = token_display.as_ref();
+    let item_title = Some(listing.display_name.as_str());
     let approval_request = purchase
         .approval_stage
         .as_ref()
@@ -1469,6 +1490,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
                 stage,
                 "approval",
                 token_display_ref,
+                item_title,
             )
         })
         .transpose()?;
@@ -1481,6 +1503,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         &purchase.acquisition_stage,
         "buy",
         token_display_ref,
+        item_title,
     )?;
 
     let fresh_receipt_digest = runtime_custody_purchase_availability_digest(&fresh_availability);

@@ -2109,7 +2109,48 @@ button {
 .media-studio .toolbar {
   flex-wrap: nowrap;
   gap: 8px;
-  margin: 0 0 14px;
+  margin: 0 0 10px;
+}
+
+.media-studio .section {
+  gap: 10px;
+}
+
+.media-studio .section:not(:first-child) {
+  margin-top: 22px;
+}
+
+.media-studio .section-head h2 {
+  font-size: 16px;
+  line-height: 1.25;
+}
+
+.media-studio .card-body {
+  padding: 10px 12px 8px;
+  gap: 3px;
+}
+
+.media-studio .card-title {
+  font-size: 15px;
+}
+
+.media-studio .card-foot {
+  padding: 8px 0 2px;
+}
+
+.media-studio .card.doc .thumb {
+  height: 184px;
+  padding-top: 14px;
+}
+
+.media-studio .card.doc .thumb > img.page,
+.media-studio .card.doc .page-fallback {
+  width: 120px;
+  height: 158px;
+}
+
+.media-studio .card.doc .card-body {
+  padding: 10px 12px 6px;
 }
 
 .media-studio .chips {
@@ -2295,7 +2336,7 @@ button {
   align-items: center;
   gap: 4px;
   margin: 0 -12px 2px;
-  padding: 2px 12px 2px 4px;
+  padding: 0 12px 0 4px;
   background: var(--bg-page);
 }
 
@@ -2309,7 +2350,7 @@ button {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  margin: 0 0 6px;
+  margin: 0 0 4px;
   gap: 6px;
 }
 
@@ -2351,26 +2392,84 @@ button {
 }
 
 :root[data-el-form-factor="phone"] .media-studio .toolbar {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 6px;
+  column-gap: 6px;
   margin: 0 0 6px;
-  gap: 6px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .chips {
-  flex: 1 1 auto;
+  flex: 1 0 100%;
+  width: 100%;
   min-width: 0;
+  gap: 5px;
+  padding-bottom: 0;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .chip {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio #media-refresh {
+  width: 30px;
+  height: 30px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .select {
-  max-width: 150px;
-  padding: 0 30px 0 10px;
+  height: 30px;
+  max-width: 165px;
+  padding: 0 28px 0 10px;
+  font-size: 12.5px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .section {
-  gap: 8px;
+  gap: 6px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .section:not(:first-child) {
-  margin-top: 20px;
+  margin-top: 12px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .section-head h2 {
+  font-size: 15px;
+  line-height: 1.25;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .grid.docs,
+:root[data-el-form-factor="phone"] .media-studio .grid.shelf.docs {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .card-body {
+  padding: 10px 12px 8px;
+  gap: 2px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .card-foot {
+  padding: 8px 0 2px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .card.doc .thumb {
+  height: 156px;
+  padding-top: 12px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .card.doc .thumb > img.page,
+:root[data-el-form-factor="phone"] .media-studio .card.doc .page-fallback {
+  width: 106px;
+  height: 140px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .card.doc .card-body {
+  padding: 8px 10px 4px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .card.doc .card-foot {
+  padding: 4px 10px 8px;
 }
 
 @media (max-width: 900px) {
@@ -2487,11 +2586,21 @@ button {
     display: flex;
   }
 
+  .media-studio .toolbar {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 6px;
+    column-gap: 6px;
+  }
+
   .media-studio .chips {
+    flex: 1 0 100%;
+    width: 100%;
     flex-wrap: nowrap;
     overflow-x: auto;
     max-width: 100%;
-    padding-bottom: 2px;
+    padding-bottom: 0;
+    gap: 5px;
     scrollbar-width: none;
   }
 
@@ -2632,7 +2741,7 @@ button {
 
 .media-studio .toolbar {
   gap: 8px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .media-studio .section {
@@ -2640,11 +2749,11 @@ button {
 }
 
 .media-studio .section:not(:first-child) {
-  margin-top: 26px;
+  margin-top: 22px;
 }
 
 .media-studio .section-head h2 {
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 600;
 }
 
@@ -2781,6 +2890,7 @@ button {
 
 :root[data-el-form-factor="phone"] .store-mode-switch {
   display: inline-flex;
+  padding: 0;
 }
 
 :root[data-el-form-factor="phone"] .store-main.media-studio .store-main-head:has(#store-mode-switch:not([hidden])) .store-title {
@@ -2803,7 +2913,7 @@ button {
 }
 
 :root[data-el-form-factor="phone"] .store-main-head {
-  margin: 0 -12px 2px;
+  margin: 0 -12px 0;
   padding: 0 12px 0 4px;
 }
 
@@ -2826,7 +2936,11 @@ button {
 
 :root[data-el-form-factor="phone"] .media-studio .media-head {
   gap: 4px;
-  margin: 0 0 3px;
+  margin: 0 0 2px;
+}
+
+:root[data-el-form-factor="phone"] .media-studio .segmented {
+  padding: 0;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .segmented button {
@@ -2844,22 +2958,25 @@ button {
 }
 
 :root[data-el-form-factor="phone"] .media-studio .toolbar {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
-  margin: 0 0 6px;
-  gap: 4px;
+  justify-content: flex-end;
+  margin: 0 0 2px;
+  row-gap: 2px;
+  column-gap: 6px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .chips {
-  flex: 1 1 auto;
+  flex: 1 0 100%;
+  width: 100%;
   min-width: 0;
   flex-wrap: nowrap;
   overflow-x: auto;
   gap: 4px;
   padding-bottom: 0;
   scrollbar-width: none;
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
-  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
+  -webkit-mask-image: none;
+  mask-image: none;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .chips::-webkit-scrollbar {
@@ -2869,17 +2986,17 @@ button {
 :root[data-el-form-factor="phone"] .media-studio .chip {
   flex: 0 0 auto;
   white-space: nowrap;
-  min-height: 32px;
-  height: 32px;
-  padding: 0 8px;
+  min-height: 28px;
+  height: 28px;
+  padding: 0 9px;
   font-size: 12px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .btn-icon {
-  min-width: 32px;
-  width: 32px;
-  min-height: 32px;
-  height: 32px;
+  min-width: 26px;
+  width: 26px;
+  min-height: 26px;
+  height: 26px;
   flex: 0 0 auto;
 }
 
@@ -2888,15 +3005,15 @@ button {
 }
 
 :root[data-el-form-factor="phone"] .media-studio .select {
-  min-height: 32px;
-  height: 32px;
-  max-width: 96px;
-  padding: 0 20px 0 7px;
+  min-height: 26px;
+  height: 26px;
+  max-width: 165px;
+  padding: 0 24px 0 8px;
   font-size: 12px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .section {
-  gap: 4px;
+  gap: 2px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio .section-head h2 {
@@ -2925,31 +3042,35 @@ button {
   }
 
   .media-studio .toolbar {
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     align-items: center;
-    margin: 0 0 6px;
-    gap: 4px;
+    justify-content: flex-end;
+    margin: 0 0 4px;
+    row-gap: 4px;
+    column-gap: 6px;
   }
 
   .media-studio .chips {
+    flex: 1 0 100%;
+    width: 100%;
     gap: 4px;
     padding-bottom: 0;
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
-    mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
+    -webkit-mask-image: none;
+    mask-image: none;
   }
 
   .media-studio .chip {
-    min-height: 32px;
-    height: 32px;
-    padding: 0 8px;
+    min-height: 30px;
+    height: 30px;
+    padding: 0 9px;
     font-size: 12px;
   }
 
   .media-studio .btn-icon {
-    min-width: 32px;
-    width: 32px;
-    min-height: 32px;
-    height: 32px;
+    min-width: 28px;
+    width: 28px;
+    min-height: 28px;
+    height: 28px;
     flex: 0 0 auto;
   }
 
@@ -2958,10 +3079,10 @@ button {
   }
 
   .media-studio .select {
-    min-height: 32px;
-    height: 32px;
-    max-width: 96px;
-    padding: 0 20px 0 7px;
+    min-height: 28px;
+    height: 28px;
+    max-width: 165px;
+    padding: 0 24px 0 8px;
     font-size: 12px;
   }
 }
