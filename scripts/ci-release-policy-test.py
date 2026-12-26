@@ -3647,6 +3647,15 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 self.assertEqual(identity["parent"], 100)
                 self.assertEqual(identity["start_ticks"], 91)
 
+                write_proc(parent=200)
+                secondary = self.journey["confined_decrypt_provider_identity"](105, data, {100, 200}, proc)
+                self.assertEqual(secondary["parent"], 200)
+                self.assertEqual(secondary["executable"], str(expected))
+                write_proc(parent=999)
+                self.assertIsNone(
+                    self.journey["confined_decrypt_provider_identity"](105, data, {100, 200}, proc)
+                )
+
                 for label, overrides in (
                     ("no_new_privs_0", {"no_new_privs": "0"}),
                     ("seccomp_0", {"seccomp": "0"}),
