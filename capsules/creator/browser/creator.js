@@ -3521,7 +3521,7 @@ function bootCreatorApp() {
   }
 
   const DEFAULT_DROP_META =
-    "Video, audio, images, PDFs & books · up to 200 MiB · click or drop";
+    "Video, audio, images, PDFs and books up to 200 MiB";
 
   function clearSelectedFile() {
     selectedFile = null;
@@ -3535,7 +3535,7 @@ function bootCreatorApp() {
     finalityPending = false;
     listed = false;
     els.fileInput.value = "";
-    els.dropTitle.textContent = "Choose a file";
+    els.dropTitle.textContent = "Drop a file here or browse";
     els.dropMetaText.textContent = DEFAULT_DROP_META;
     els.dropBadge.textContent = "";
     els.dropBadge.classList.add("hidden");
@@ -4119,7 +4119,7 @@ function bootCreatorApp() {
     renderChannels(
       answer.stale
         ? "Showing the last channel list this Home saw."
-        : "Where this publishes.",
+        : "",
     );
   }
 
@@ -5202,7 +5202,7 @@ function bootCreatorApp() {
     lastViewer = null;
     finalityPending = false;
     els.fileInput.value = "";
-    els.dropTitle.textContent = "Choose a file";
+    els.dropTitle.textContent = "Drop a file here or browse";
     els.dropMetaText.textContent = DEFAULT_DROP_META;
     els.dropBadge.textContent = "";
     els.dropBadge.classList.add("hidden");

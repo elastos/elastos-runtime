@@ -7,7 +7,7 @@
   <title>Elacity Creator · ElastOS</title>
   <script src="./elastos-theme.js"></script>
   <link rel="stylesheet" href="./elastos-ui.css">
-  <link rel="stylesheet" href="style.css?v=creator-20261226b">
+  <link rel="stylesheet" href="style.css?v=creator-20261227a">
 </head>
 <body>
   <section id="locked-shell" class="locked-shell hidden">
@@ -86,40 +86,13 @@
           <h2 class="step-title">Choose file &amp; pricing</h2>
         </div>
 
-        <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose a file to protect and list">
-          <strong id="drop-title" class="drop-title">Choose a file</strong>
-          <p id="drop-meta" class="drop-meta">
-            <span id="drop-meta-text">Video, audio, images, PDFs &amp; books · up to 200 MiB · click or drop</span>
-            <span id="drop-badge" class="badge hidden"></span>
-          </p>
-          <input id="file-input" class="hidden" type="file" aria-label="Choose a file">
-        </div>
-        <div id="file-actions" class="file-actions hidden">
-          <button id="file-replace-button" class="btn btn-sm btn-secondary" type="button">Replace file</button>
-          <button id="file-remove-button" class="btn btn-sm btn-secondary" type="button">Remove</button>
-        </div>
-
-        <div id="preview-panel" hidden>
-          <label class="check">
-            <input id="preview-enabled" type="checkbox" aria-controls="preview-options" aria-describedby="preview-public">
-            Share a public preview clip
-          </label>
-          <p class="hint" id="preview-public">Anyone can play and keep the opening clip, even before you approve the mint.</p>
-          <div id="preview-options" hidden>
-            <label for="preview-duration">Clip length <output id="preview-length" for="preview-duration">15 seconds</output></label>
-            <input id="preview-duration" type="range" min="5" max="60" step="5" value="15" aria-describedby="preview-note">
-            <div id="preview-player"></div>
-            <p class="hint" id="preview-note" role="status"></p>
-          </div>
-        </div>
-
         <div class="field">
           <label for="channel">Channel <span class="required">*</span></label>
           <div class="channel-row">
             <select id="channel">
               <option value="">Choose a channel…</option>
             </select>
-            <button id="btn-create-channel" class="btn btn-accent" type="button">+ New Channel</button>
+            <button id="btn-create-channel" class="btn btn-accent" type="button" aria-label="Create a channel">+ New</button>
           </div>
           <div id="channel-manual" class="hidden">
             <input id="channel-manual-input" type="text" placeholder="0x… channel address" autocomplete="off" spellcheck="false" aria-label="Channel address">
@@ -147,6 +120,35 @@
             <button id="btn-deploy-channel" class="btn btn-primary" type="button">Create Channel</button>
           </div>
         </div>
+
+        <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose a file to protect and list">
+          <strong id="drop-title" class="drop-title">Drop a file here or browse</strong>
+          <p id="drop-meta" class="drop-meta">
+            <span id="drop-meta-text">Video, audio, images, PDFs and books up to 200 MiB</span>
+            <span id="drop-badge" class="badge hidden"></span>
+          </p>
+          <input id="file-input" class="hidden" type="file" aria-label="Choose a file">
+        </div>
+        <div id="file-actions" class="file-actions hidden">
+          <button id="file-replace-button" class="btn btn-sm btn-secondary" type="button">Replace file</button>
+          <button id="file-remove-button" class="btn btn-sm btn-secondary" type="button">Remove</button>
+        </div>
+
+        <div id="preview-panel" hidden>
+          <label class="check">
+            <input id="preview-enabled" type="checkbox" aria-controls="preview-options" aria-describedby="preview-public">
+            Share a public preview clip
+          </label>
+          <p class="hint" id="preview-public">Anyone can play and keep the opening clip, even before you approve the mint.</p>
+          <div id="preview-options" hidden>
+            <label for="preview-duration">Clip length <output id="preview-length" for="preview-duration">15 seconds</output></label>
+            <input id="preview-duration" type="range" min="5" max="60" step="5" value="15" aria-describedby="preview-note">
+            <div id="preview-player"></div>
+            <p class="hint" id="preview-note" role="status"></p>
+          </div>
+        </div>
+
+        <p id="choose-file-hint" class="choose-file-hint">Choose a file to set access, price and the number of copies. You can review everything before publishing.</p>
 
         <div class="field">
           <label>Access method</label>
@@ -476,6 +478,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="creator.js?v=creator-20261226b"></script>
+  <script type="module" src="creator.js?v=creator-20261227a"></script>
 </body>
 </html>

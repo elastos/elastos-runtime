@@ -1401,3 +1401,285 @@ textarea {
 }
 #preview-player [hidden] { display: none; }
 #preview-note.err { color: var(--danger); }
+
+/* ==========================================================================
+   PC2 Visual Baseline — Creator Studio
+   Clean-room MIT implementation keeping every Runtime guard and control.
+   ========================================================================== */
+#creator-shell {
+  max-width: 740px;
+  margin-inline: auto;
+  padding: 0 18px 30px;
+}
+
+#creator-shell .creator-header {
+  padding: 0 0 14px;
+  margin: 0;
+  border: 0;
+}
+
+#creator-shell .header-top {
+  min-height: 58px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+#creator-shell .header-top h1 {
+  font-size: 18px;
+  font-weight: 640;
+  letter-spacing: -0.02em;
+}
+
+#studio-stepper {
+  max-width: 610px;
+  margin: 16px auto 0;
+}
+
+#studio-stepper .stepper-num {
+  width: 27px;
+  height: 27px;
+  font-size: 13px;
+}
+
+#studio-stepper .stepper-label {
+  font-size: 12px;
+}
+
+#creator-form {
+  width: 100%;
+  max-width: 600px;
+  margin: 0 auto;
+}
+
+#step-choose {
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  padding: 0;
+  margin: 4px auto 0;
+}
+
+#step-choose.active {
+  gap: 16px;
+}
+
+#step-choose .step-head,
+#step-publish .step-head {
+  display: none;
+}
+
+#step-choose #channel-hint {
+  margin: 0;
+  font-size: 12px;
+}
+
+#step-choose #channel-hint:empty {
+  display: none;
+}
+
+#step-choose .channel-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+#step-choose #channel {
+  width: 100%;
+  min-width: 0;
+  height: 44px;
+  font-size: 14px;
+}
+
+#step-choose #btn-create-channel {
+  min-height: 44px;
+  padding: 0 12px;
+  font-size: 13px;
+  background: #244678;
+  border-color: rgba(147, 197, 253, 0.25);
+  color: #dfedff;
+}
+
+#step-choose #btn-create-channel:hover:not(:disabled) {
+  background: #2d5590;
+}
+
+#step-choose #drop {
+  min-height: 240px;
+  width: 100%;
+  border: 1px dashed #48484d;
+  border-radius: 15px;
+  background: #1c1c1e;
+  padding: 20px 12px;
+  gap: 7px;
+  justify-content: center;
+}
+
+#step-choose #drop-title {
+  font-size: 16px;
+  font-weight: 560;
+}
+
+#step-choose #drop-meta {
+  max-width: 360px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+#step-choose:has(#file-actions.hidden) #drop::before {
+  display: block;
+  content: "↑";
+  width: 42px;
+  margin: 0 auto 12px;
+  color: #adbad0;
+  font: 400 42px/38px system-ui, -apple-system, sans-serif;
+  border-bottom: 2px solid #adbad0;
+  border-radius: 2px;
+}
+
+/* Progressive disclosure: keep pricing/access/copies quiet until a file is chosen,
+   while pool readiness/recovery and the Continue guard remain accessible. */
+#step-choose:has(#file-actions.hidden) #preview-panel ~ .field:not(#pool-readiness):not(#pool-refresh),
+#step-choose:has(#file-actions.hidden) #preview-panel ~ #price-row,
+#step-choose:has(#file-actions.hidden) #preview-panel ~ #proceeds-preview {
+  display: none;
+}
+
+#step-choose .choose-file-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.52;
+}
+
+#step-choose:not(:has(#file-actions.hidden)) .choose-file-hint {
+  display: none;
+}
+
+#step-choose:not(:has(#file-actions.hidden)) #drop {
+  min-height: 74px;
+  padding: 14px 12px;
+  gap: 4px;
+  border: 1px solid #393939;
+}
+
+#step-choose #file-actions {
+  gap: 12px;
+  margin: -10px 0 -4px;
+  justify-content: flex-end;
+}
+
+#step-choose #preview-panel {
+  padding: 10px 14px;
+  line-height: 1.4;
+}
+
+#step-choose #preview-panel .check {
+  min-height: 32px;
+}
+
+#step-choose #method-grid .method {
+  min-height: 60px;
+  padding: 9px 4px;
+  display: grid;
+  place-content: center;
+  border-radius: 11px;
+}
+
+#step-choose #price-row:not(.hidden) {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+#step-choose :is(input[type="text"], select) {
+  min-height: 44px;
+}
+
+#review-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+#review-summary > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 14px;
+  padding: 10px 0;
+  text-align: right;
+  line-height: 1.35;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+#review-summary dt {
+  flex: none;
+  color: var(--muted);
+  font-size: 13px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+#review-summary dd {
+  margin: 0;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+#review-summary #review-proceeds-value {
+  color: #6edba1;
+}
+
+:root[data-el-theme="light"] #creator-shell .header-top {
+  border-bottom-color: rgba(15, 23, 42, 0.1);
+}
+
+:root[data-el-theme="light"] #step-choose #btn-create-channel {
+  background: #dbeafe;
+  border-color: rgba(37, 99, 235, 0.25);
+  color: #1d4ed8;
+}
+
+:root[data-el-theme="light"] #step-choose #drop {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.22);
+}
+
+:root[data-el-theme="light"] #step-choose:not(:has(#file-actions.hidden)) #drop {
+  border-color: rgba(15, 23, 42, 0.16);
+}
+
+:root[data-el-theme="light"] #step-choose:has(#file-actions.hidden) #drop::before {
+  color: #475569;
+  border-bottom-color: #475569;
+}
+
+:root[data-el-theme="light"] #review-summary > div {
+  border-bottom-color: rgba(15, 23, 42, 0.1);
+}
+
+:root[data-el-theme="light"] #review-summary #review-proceeds-value {
+  color: #047857;
+}
+
+@media (max-width: 500px) {
+  #creator-shell {
+    padding-inline: 14px;
+  }
+
+  #studio-stepper {
+    margin-top: 10px;
+  }
+
+  #step-choose .channel-row {
+    gap: 6px;
+  }
+
+  #step-choose #btn-create-channel {
+    padding: 0 10px;
+  }
+
+  #step-choose #channel {
+    font-size: 13px;
+  }
+}

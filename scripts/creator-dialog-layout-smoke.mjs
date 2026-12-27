@@ -379,7 +379,7 @@ async function run() {
     await frame.locator("#draft-dialog-status.err").filter({ hasText: /check the Library file/ }).waitFor({ timeout: 5000 });
     await recover.click();
     await frame.locator("#drafts-dialog").waitFor({ state: "hidden" });
-    assert.equal(await frame.locator("#drop-title").innerText(), "Choose a file");
+    assert.equal(await frame.locator("#drop-title").innerText(), "Drop a file here or browse");
     // Missing-file guard: Continue without a file stays on Step 1 and focuses #drop.
     await frame.locator("#btn-to-step-2").click();
     assert.equal(await frame.locator("#step-choose").isVisible(), true);
@@ -401,7 +401,7 @@ async function run() {
     assert.equal(await frame.locator("#preview-enabled").isChecked(), false);
     await frame.locator("#file-remove-button").click();
     assert(await frame.locator("#preview-panel").isHidden());
-    assert.equal(await frame.locator("#drop-title").innerText(), "Choose a file");
+    assert.equal(await frame.locator("#drop-title").innerText(), "Drop a file here or browse");
     assert(await save.isDisabled() && await frame.locator("#submit-button").isDisabled());
     assert.equal(drafts.size, 1);
     fileRevision = "rev1";
