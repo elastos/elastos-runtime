@@ -17,7 +17,53 @@
   --danger: var(--el-danger);
   --shadow-card: var(--el-shadow-1);
   --shadow-hover: var(--el-shadow-2);
+  --pc2-chip-active-bg: #3b82f6;
+  --pc2-chip-active-border: #3b82f6;
+  --pc2-chip-active-ink: #fff;
+  --pc2-thumb-bg: #070707;
+  --pc2-page-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  --pc2-fallback-ink: rgba(255, 255, 255, 0.52);
+  --pc2-pill-bg: rgba(0, 0, 0, 0.78);
+  --pc2-pill-strong-bg: rgba(0, 0, 0, 0.8);
+  --pc2-pill-ink: #fff;
+  --pc2-tag-mine-ink: #c7d7ff;
+  --pc2-tag-sold-ink: #fda4af;
+  --pc2-play-bg: rgba(255, 255, 255, 0.92);
+  --pc2-play-ink: #111;
+  --pc2-price-bg: rgba(0, 0, 0, 0.82);
+  --pc2-price-ink: #23e4c0;
+  --pc2-owned-ink: #34d399;
+  --pc2-sold-ink: #d1d5db;
+  --pc2-hover-ring: rgba(255, 255, 255, 0.28);
+  --pc2-busy-scrim: rgba(15, 23, 42, 0.36);
+  --pc2-warn-border: rgba(251, 191, 36, 0.28);
+  --pc2-warn-bg: rgba(251, 191, 36, 0.08);
+  --pc2-popover-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  --pc2-surface-bg: #f8fafc;
+  --pc2-surface-ink: #111827;
+  --pc2-light-divider: rgba(15, 23, 42, 0.1);
+  --pc2-light-control-bg: #fff;
+  --pc2-light-control-border: rgba(15, 23, 42, 0.16);
+  --pc2-light-control-ink: #334155;
+  --pc2-light-strong-ink: #0f172a;
+  --pc2-light-muted-ink: #475569;
+  --pc2-light-avatar-bg: #e2e8f0;
+  --pc2-light-avatar-ink: #1d4ed8;
+  --pc2-light-price-bg: rgba(15, 23, 42, 0.86);
+  --pc2-light-pill-bg: rgba(15, 23, 42, 0.84);
+  --pc2-light-hover-bg: rgba(15, 23, 42, 0.08);
+  --pc2-light-popover-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
   font-family: var(--el-font);
+}
+
+:root[data-el-theme="light"] {
+  --pc2-chip-active-bg: #2563eb;
+  --pc2-chip-active-border: #2563eb;
+  --pc2-chip-active-ink: #fff;
+  --pc2-thumb-bg: #0f172a;
+  --pc2-warn-border: rgba(180, 83, 9, 0.24);
+  --pc2-warn-bg: rgba(245, 158, 11, 0.1);
+  --pc2-warn-ink: #78350f;
 }
 
 * {
@@ -2438,12 +2484,6 @@ button {
   line-height: 1.25;
 }
 
-:root[data-el-form-factor="phone"] .media-studio .grid.docs,
-:root[data-el-form-factor="phone"] .media-studio .grid.shelf.docs {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
 :root[data-el-form-factor="phone"] .media-studio .card-body {
   padding: 10px 12px 8px;
   gap: 2px;
@@ -2762,10 +2802,6 @@ button {
   gap: 18px;
 }
 
-.media-studio .grid.shelf.videos {
-  gap: 20px;
-}
-
 .media-studio .card {
   border-radius: 12px;
   border-color: var(--border);
@@ -2857,16 +2893,9 @@ button {
 }
 
 @media (max-width: 680px) {
-  .media-studio .grid.videos,
-  .media-studio .grid.shelf.videos {
+  .media-studio .grid.videos {
     grid-template-columns: minmax(0, 1fr);
     gap: 16px;
-  }
-
-  .media-studio .grid.docs,
-  .media-studio .grid.shelf.docs {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
   }
 }
 
@@ -2917,16 +2946,9 @@ button {
   padding: 0 12px 0 4px;
 }
 
-:root[data-el-form-factor="phone"] .media-studio .grid.videos,
-:root[data-el-form-factor="phone"] .media-studio .grid.shelf.videos {
+:root[data-el-form-factor="phone"] .media-studio .grid.videos {
   grid-template-columns: minmax(0, 1fr);
   gap: 16px;
-}
-
-:root[data-el-form-factor="phone"] .media-studio .grid.docs,
-:root[data-el-form-factor="phone"] .media-studio .grid.shelf.docs {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio.store-main,
@@ -3384,9 +3406,9 @@ button {
 }
 
 .store-main.media-studio .toolbar .chips .chip[aria-pressed="true"] {
-  background: #3b82f6;
-  border-color: #3b82f6;
-  color: #fff;
+  background: var(--pc2-chip-active-bg);
+  border-color: var(--pc2-chip-active-border);
+  color: var(--pc2-chip-active-ink);
   font-weight: 600;
 }
 
@@ -3467,7 +3489,7 @@ button {
   padding: 0;
   border-radius: 12px;
   overflow: hidden;
-  background: #070707;
+  background: var(--pc2-thumb-bg);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3494,7 +3516,7 @@ button {
   padding: 10px 9px;
   margin: auto;
   border-radius: 4px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--pc2-page-shadow);
 }
 
 .media-studio .card.pc2-card .page-fallback b {
@@ -3516,7 +3538,7 @@ button {
 }
 
 .media-studio .card.pc2-card .video-fallback {
-  color: rgba(255, 255, 255, 0.52);
+  color: var(--pc2-fallback-ink);
 }
 
 /* Format pill: bottom-right */
@@ -3528,8 +3550,8 @@ button {
   right: 8px;
   padding: 2px 7px;
   border-radius: 4px;
-  background: rgba(0, 0, 0, 0.78);
-  color: #fff;
+  background: var(--pc2-pill-bg);
+  color: var(--pc2-pill-ink);
   font-size: 10px;
   font-weight: 700;
   line-height: 14px;
@@ -3546,8 +3568,8 @@ button {
   right: auto;
   padding: 3px 7px;
   border-radius: 4px;
-  background: rgba(0, 0, 0, 0.8);
-  color: #fff;
+  background: var(--pc2-pill-strong-bg);
+  color: var(--pc2-pill-ink);
   font-size: 10px;
   font-weight: 600;
   line-height: 14px;
@@ -3557,7 +3579,7 @@ button {
 }
 
 .media-studio .card.pc2-card .tag.right.mine {
-  color: #c7d7ff;
+  color: var(--pc2-tag-mine-ink);
 }
 
 .media-studio .card.pc2-card .tag.right.owned {
@@ -3565,7 +3587,7 @@ button {
 }
 
 .media-studio .card.pc2-card .tag.right.sold {
-  color: #fda4af;
+  color: var(--pc2-tag-sold-ink);
 }
 
 /* Preview button: bottom-left inside thumbnail */
@@ -3583,8 +3605,8 @@ button {
   pointer-events: none;
   width: 48px;
   height: 48px;
-  background: rgba(255, 255, 255, 0.92);
-  color: #111;
+  background: var(--pc2-play-bg);
+  color: var(--pc2-play-ink);
 }
 
 .media-studio .card.pc2-card .card-foot,
@@ -3606,8 +3628,8 @@ button {
   pointer-events: none;
   padding: 4px 8px;
   border-radius: 5px;
-  background: rgba(0, 0, 0, 0.82);
-  color: #23e4c0;
+  background: var(--pc2-price-bg);
+  color: var(--pc2-price-ink);
   font: 600 12px/16px var(--mono);
   white-space: nowrap;
 }
@@ -3618,13 +3640,13 @@ button {
 }
 
 .media-studio .card.pc2-card .card-foot .price.owned {
-  color: #34d399;
+  color: var(--pc2-owned-ink);
   font-family: var(--font);
   font-size: 11px;
 }
 
 .media-studio .card.pc2-card .card-foot .price.sold {
-  color: #d1d5db;
+  color: var(--pc2-sold-ink);
   font-family: var(--font);
   font-size: 11px;
 }
@@ -3661,7 +3683,7 @@ button {
 .media-studio .card.pc2-card .card-actions > button[data-action="open-catalog-item"]:not([disabled]):hover,
 .media-studio .card.pc2-card .card-actions > button[data-action="open-media"]:not([disabled]):hover,
 .media-studio .card.pc2-card .card-actions > button[data-action="view-offers"]:not([disabled]):hover {
-  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.28);
+  box-shadow: inset 0 0 0 1.5px var(--pc2-hover-ring);
 }
 
 .media-studio .card.pc2-card .card-actions > button[data-action="buy-listing"]:not([disabled]):focus-visible,
@@ -3674,7 +3696,7 @@ button {
 }
 
 .media-studio .card.pc2-card .card-actions > button[aria-busy="true"]:not([disabled]) {
-  background: rgba(15, 23, 42, 0.36);
+  background: var(--pc2-busy-scrim);
 }
 
 /* Exceptional blocking/recovery buttons remain visible below the byline */
@@ -3806,8 +3828,8 @@ button {
   margin: 0;
   padding: 9px 12px;
   border-radius: 10px;
-  border: 1px solid rgba(251, 191, 36, 0.28);
-  background: rgba(251, 191, 36, 0.08);
+  border: 1px solid var(--pc2-warn-border);
+  background: var(--pc2-warn-bg);
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 500;
@@ -3815,9 +3837,7 @@ button {
 }
 
 :root[data-el-theme="light"] #detail-modal .offer-sheet-status .offer-terms-note {
-  border-color: rgba(180, 83, 9, 0.24);
-  background: rgba(245, 158, 11, 0.1);
-  color: #78350f;
+  color: var(--pc2-warn-ink);
 }
 
 #detail-modal .app-detail-modal {
@@ -3848,77 +3868,73 @@ button {
 
 /* Light theme PC2 refinement */
 :root[data-el-theme="light"] .store-main.media-studio {
-  background: #f8fafc;
-  color: #111827;
+  background: var(--pc2-surface-bg);
+  color: var(--pc2-surface-ink);
 }
 
 :root[data-el-theme="light"] .media-sidebar-tabs {
-  border-bottom-color: rgba(15, 23, 42, 0.1);
+  border-bottom-color: var(--pc2-light-divider);
 }
 
 :root[data-el-theme="light"] .store-main.media-studio .toolbar .chips .chip {
-  background: #fff;
-  border-color: rgba(15, 23, 42, 0.16);
-  color: #334155;
+  background: var(--pc2-light-control-bg);
+  border-color: var(--pc2-light-control-border);
+  color: var(--pc2-light-control-ink);
 }
 
 :root[data-el-theme="light"] .store-main.media-studio .toolbar .chips .chip[aria-pressed="true"] {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #fff;
+  background: var(--pc2-chip-active-bg);
+  border-color: var(--pc2-chip-active-border);
+  color: var(--pc2-chip-active-ink);
 }
 
 :root[data-el-theme="light"] .store-main.media-studio #import-listing-submit {
-  background: #fff;
-  border-color: rgba(15, 23, 42, 0.16);
-  color: #0f172a;
+  background: var(--pc2-light-control-bg);
+  border-color: var(--pc2-light-control-border);
+  color: var(--pc2-light-strong-ink);
 }
 
 :root[data-el-theme="light"] .store-main.media-studio .toolbar .btn-icon,
 :root[data-el-theme="light"] .store-main.media-studio .toolbar .select {
-  background-color: #fff;
-  border-color: rgba(15, 23, 42, 0.16);
-  color: #334155;
-}
-
-:root[data-el-theme="light"] .media-studio .card.pc2-card .thumb {
-  background: #0f172a;
+  background-color: var(--pc2-light-control-bg);
+  border-color: var(--pc2-light-control-border);
+  color: var(--pc2-light-control-ink);
 }
 
 :root[data-el-theme="light"] .media-studio .card.pc2-card .card-avatar {
-  background: #e2e8f0;
-  color: #1d4ed8;
+  background: var(--pc2-light-avatar-bg);
+  color: var(--pc2-light-avatar-ink);
 }
 
 :root[data-el-theme="light"] .media-studio .card.pc2-card .card-title {
-  color: #0f172a;
+  color: var(--pc2-light-strong-ink);
 }
 
 :root[data-el-theme="light"] .media-studio .card.pc2-card .card-meta {
-  color: #475569;
+  color: var(--pc2-light-muted-ink);
 }
 
 :root[data-el-theme="light"] .media-studio .card.pc2-card .card-foot .price {
-  background: rgba(15, 23, 42, 0.86);
-  color: #34d399;
+  background: var(--pc2-light-price-bg);
+  color: var(--pc2-owned-ink);
 }
 
 :root[data-el-theme="light"] .media-studio .card.pc2-card .tag.left,
 :root[data-el-theme="light"] .media-studio .card.pc2-card .tag.right {
-  background: rgba(15, 23, 42, 0.84);
-  color: #fff;
+  background: var(--pc2-light-pill-bg);
+  color: var(--pc2-pill-ink);
 }
 
 :root[data-el-theme="light"] .media-studio .card.pc2-card .menu .btn.btn-icon:hover {
-  background: rgba(15, 23, 42, 0.08);
-  color: #0f172a;
+  background: var(--pc2-light-hover-bg);
+  color: var(--pc2-light-strong-ink);
 }
 
 :root[data-el-theme="light"] .media-view-menu,
 :root[data-el-theme="light"] .media-options-pane.is-open {
-  background: #fff;
-  border-color: rgba(15, 23, 42, 0.16);
-  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
+  background: var(--pc2-light-control-bg);
+  border-color: var(--pc2-light-control-border);
+  box-shadow: var(--pc2-light-popover-shadow);
 }
 
 /* Mobile PC2 header & filter row (first cover ~112 px) */
@@ -3989,7 +4005,7 @@ button {
   border-radius: 12px;
   background: var(--surface-2);
   border: 1px solid var(--border-strong);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--pc2-popover-shadow);
   display: grid;
   gap: 2px;
 }
@@ -4077,7 +4093,7 @@ button {
   border-radius: 12px;
   background: var(--surface-2);
   border: 1px solid var(--border-strong);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--pc2-popover-shadow);
 }
 
 :root[data-el-form-factor="phone"] .store-main.media-studio #import-listing.is-open {
@@ -4159,7 +4175,7 @@ button {
   border-radius: 12px;
   background: var(--surface-2);
   border: 1px solid var(--border-strong);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--pc2-popover-shadow);
 }
 
 :root[data-el-form-factor="phone"] .store-main.media-studio .media-options-pane.is-open .btn-icon {
@@ -4252,7 +4268,7 @@ button {
     border-radius: 12px;
     background: var(--surface-2);
     border: 1px solid var(--border-strong);
-    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+    box-shadow: var(--pc2-popover-shadow);
     display: grid;
     gap: 2px;
   }
@@ -4312,7 +4328,7 @@ button {
     border-radius: 12px;
     background: var(--surface-2);
     border: 1px solid var(--border-strong);
-    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+    box-shadow: var(--pc2-popover-shadow);
   }
 
   .store-main.media-studio #import-listing.is-open {
@@ -4394,7 +4410,7 @@ button {
     border-radius: 12px;
     background: var(--surface-2);
     border: 1px solid var(--border-strong);
-    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+    box-shadow: var(--pc2-popover-shadow);
   }
 
   .store-main.media-studio .media-options-pane.is-open .btn-icon {

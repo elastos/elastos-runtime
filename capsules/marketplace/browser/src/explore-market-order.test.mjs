@@ -151,8 +151,6 @@ test("the All landing reads one kind=all page at a time, preserving mixed-catego
   const page = explorePage(state);
   assert.equal(await page.readCatalogOnce(() => true), true);
   assert.deepEqual(asked, ["/api/apps/marketplace/items?sort=price-asc&kind=all&offset=0"]);
-  assert.equal(state.catalogShelves, null);
-  assert.deepEqual(state.catalogFailedShelves, []);
   assert.equal(state.catalogTotal, 8);
   assert.equal(state.catalogNextOffset, 2);
   assert.deepEqual(state.catalog.map((item) => item.tokenId), ["0x08", "0x03"]);
@@ -184,8 +182,6 @@ test("the All landing reads one kind=all page at a time, preserving mixed-catego
   assert.equal(await page.readCatalogOnce(() => true), false);
   assert.equal(state.catalogReady, false);
   assert.equal(state.catalog.length, 0);
-  assert.equal(state.catalogShelves, null);
-  assert.deepEqual(state.catalogFailedShelves, []);
   assert.equal(state.catalogNextOffset, null);
 });
 
@@ -204,4 +200,204 @@ test("Lit-protected catalog rows carry honest incompatibility metadata before pa
   });
   assert.equal(lit.playbackCompatibility, "incompatible_lit");
   assert.deepEqual(lit.protectionTypes, ["cenc:lit-aes-gcm-v3"]);
+});
+
+function searchScanHarness(state, fetchImpl) {
+  const names = [
+    "cancelCatalogSearchScan",
+    "scheduleCatalogSearchScan",
+    "loadMoreCatalog",
+    "readCatalogOnce",
+    "fetchCatalogPage",
+    "catalogCount",
+    "catalogItemsUrl",
+    "catalogShelf",
+  ];
+  let nextTimerId = 1;
+  const timers = new Map();
+  const windowStub = {
+    setTimeout: (fn) => {
+      const id = nextTimerId++;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
+  };
+  const api = new Function(
+    "state",
+    "window",
+    "document",
+    "els",
+    "render",
+    "renderSections",
+    "showToast",
+    "cardIdentityKey",
+    "catalogItemFromAnswer",
+    "fetchWithTimeout",
+    "homeToken",
+    "newActionId",
+    "EXPLORE_GROUPS",
+    `
+    const MAX_SEARCH_AUTO_PAGES = 16;
+    let catalogReadSeq = 0;
+    let searchScanSeq = 0;
+    let searchScanTimer = 0;
+    let searchScanPending = false;
+    ${names.map(pageFunction).join("\n")}
+    return {
+      ${names.join(", ")},
+      pendingCount: () => searchScanPending,
+    };
+    `,
+  );
+  const instance = api(
+    state,
+    windowStub,
+    { activeElement: null },
+    { storeSections: null },
+    () => {},
+    () => {},
+    () => {},
+    cardIdentityKey,
+    catalogItemFromAnswer,
+    fetchImpl,
+    "tok",
+    () => "action",
+    [{ id: "videos" }, { id: "musics" }, { id: "documents" }, { id: "images" }, { id: "other" }],
+  );
+  return {
+    ...instance,
+    timers,
+    hasTimer: () => timers.size > 0,
+    flushTimers: async () => {
+      while (timers.size > 0) {
+        const [id, fn] = timers.entries().next().value;
+        timers.delete(id);
+        await fn();
+      }
+    },
+  };
+}
+
+test("search scan preserves the latest query when typing during an in-flight page and respects cancellation", async () => {
+  const wire = (tokenId, category, name) => ({
+    ledger: LEDGER,
+    tokenId,
+    displayName: name,
+    contentCategory: category,
+    price: "1000000",
+    quantity: 1,
+    cardAction: "buy",
+    item: { chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: tokenId },
+  });
+  const all = [
+    wire("0x01", "video", "Alpine Route"),
+    wire("0x02", "video", "Forms in Motion"),
+    wire("0x03", "video", "Second Light"),
+    wire("0x04", "audio", "Blue Hour"),
+    wire("0x05", "audio", "Wavelength"),
+    wire("0x06", "document", "Between Peaks"),
+    wire("0x07", "document", "Valley Atlas"),
+    wire("0x08", "image", "Strata"),
+  ];
+  const makeState = () => ({
+    mediaTab: "explore",
+    catalogReady: true,
+    catalogNeedsApproval: false,
+    catalogLoading: false,
+    catalogLoadingMore: false,
+    exploreSort: "newest",
+    exploreGroup: "",
+    catalog: [],
+    catalogTotal: 8,
+    catalogNextOffset: null,
+    search: "",
+  });
+  const pagePayload = (offset) => {
+    const items = all.slice(offset, offset + 2);
+    return {
+      ok: true,
+      json: async () => ({
+        items,
+        total: all.length,
+        offset,
+        nextOffset: offset + items.length < all.length ? offset + items.length : null,
+      }),
+    };
+  };
+
+  // Test A: hold page 2 (offset=2), change "v" -> "valley" while in-flight,
+  // fire replacement debounce while catalogLoadingMore is true, then release.
+  let releasePage2;
+  const page2Gate = new Promise((resolve) => { releasePage2 = resolve; });
+  let page2Arrived;
+  const page2ArrivedPromise = new Promise((resolve) => { page2Arrived = resolve; });
+  const askedA = [];
+  const stateA = makeState();
+  const harnessA = searchScanHarness(stateA, async (url) => {
+    const offset = Number(new URL(url, "http://home").searchParams.get("offset") || "0");
+    askedA.push(offset);
+    if (offset === 2) {
+      page2Arrived();
+      await page2Gate;
+    }
+    return pagePayload(offset);
+  });
+  assert.equal(await harnessA.readCatalogOnce(() => true), true);
+  stateA.search = "v";
+  harnessA.scheduleCatalogSearchScan();
+  const scanV = harnessA.flushTimers();
+  await page2ArrivedPromise;
+  assert.equal(stateA.catalogLoadingMore, true, "page 2 must be in-flight");
+
+  stateA.search = "valley";
+  harnessA.scheduleCatalogSearchScan();
+  await harnessA.flushTimers();
+  assert.equal(harnessA.pendingCount(), true, "replacement scan preserves latest query while page 2 is in-flight");
+
+  releasePage2();
+  await scanV;
+  for (let i = 0; i < 6 && (harnessA.hasTimer() || stateA.catalogLoadingMore); i += 1) {
+    await harnessA.flushTimers();
+  }
+  assert.deepEqual(askedA, [0, 2, 4, 6], "search resumes after held page 2 and scans through page 4");
+  assert.equal(stateA.catalogNextOffset, null);
+  assert.equal(stateA.search, "valley");
+  assert.ok(stateA.catalog.some((item) => item.displayName === "Valley Atlas"));
+
+  // Test B: clearing the query while page 2 is held cancels the pending resume.
+  let releaseCancelPage2;
+  const cancelGate = new Promise((resolve) => { releaseCancelPage2 = resolve; });
+  let cancelArrived;
+  const cancelArrivedPromise = new Promise((resolve) => { cancelArrived = resolve; });
+  const askedB = [];
+  const stateB = makeState();
+  const harnessB = searchScanHarness(stateB, async (url) => {
+    const offset = Number(new URL(url, "http://home").searchParams.get("offset") || "0");
+    askedB.push(offset);
+    if (offset === 2) {
+      cancelArrived();
+      await cancelGate;
+    }
+    return pagePayload(offset);
+  });
+  assert.equal(await harnessB.readCatalogOnce(() => true), true);
+  stateB.search = "v";
+  harnessB.scheduleCatalogSearchScan();
+  const scanCancel = harnessB.flushTimers();
+  await cancelArrivedPromise;
+  stateB.search = "valley";
+  harnessB.scheduleCatalogSearchScan();
+  await harnessB.flushTimers();
+  assert.equal(harnessB.pendingCount(), true);
+  stateB.search = "";
+  harnessB.cancelCatalogSearchScan();
+  assert.equal(harnessB.pendingCount(), false);
+  releaseCancelPage2();
+  await scanCancel;
+  await harnessB.flushTimers();
+  assert.deepEqual(askedB, [0, 2], "clearing query cancels resume after held page 2 completes");
+  assert.equal(stateB.catalog.length, 4);
 });

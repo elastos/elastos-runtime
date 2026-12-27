@@ -1272,6 +1272,15 @@ function startServer() {
         }[url.searchParams.get("kind") || "all"];
         const sort = url.searchParams.get("sort") || "newest";
         const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset") || "0", 10) || 0);
+        if (scenario.holdOffsetOnce && offset === scenario.holdOffsetOnce.offset) {
+          const hold = scenario.holdOffsetOnce;
+          scenario.holdOffsetOnce = null;
+          hold.onArrived?.();
+          await hold.gate;
+        }
+        if (Number.isInteger(scenario.catalogPageDelayMs) && scenario.catalogPageDelayMs > 0 && offset > 0) {
+          await new Promise((resolveWait) => setTimeout(resolveWait, scenario.catalogPageDelayMs));
+        }
         const filteredMarketItems = (scenario.catalogItems || [])
           .filter((item) => !kindBuckets || kindBuckets.includes(String(item.contentCategory || "")));
         const sortedMarketItems = [...filteredMarketItems].sort((a, b) => {
@@ -3087,35 +3096,16 @@ async function run() {
       untitled,
     );
 
-    // Open Videos in full, so every state below is on screen: a shelf shows
-    // one row, and these assertions are about the cards rather than the shelf.
-    const videosMore = frame.locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]');
-    if (await videosMore.count()) {
-      await videosMore.click();
-    }
     await frame.locator(`.card[data-mint="${mediaAvailableMint}"]`).waitFor();
 
-    // From here the checks are about cards rather than about the shelf, so
-    // Videos is opened in full: a shelf shows one row of a kind on purpose.
     const openVideosInFull = async () => {
       await frame.locator('[data-media-tab="explore"]').click();
       await frame.locator(".card:not(.skeleton)").first().waitFor();
-      const more = frame.locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]');
-      if (await more.count()) {
-        await more.click();
-      }
       await frame.locator(`.card[data-mint="${mediaAvailableMint}"]`).waitFor();
     };
     await openVideosInFull();
 
-    // Each state names itself on the card, rather than leaving a person to
-    // work it out from what is missing.
-    // Pressing the tab a person is already on takes them back to the whole
-    // shelf, which is what the helper below relies on.
-    //
-    // A shelf shows one row of a kind and holds the rest behind See all, so a
-    // check about one card brings that card into view first. Which section it
-    // lives in is the shelf's business, not the test's.
+    // Ensure the requested card is present on Explore.
     const ensureCard = async (mint) => {
       const card = frame.locator(`.card[data-mint="${mint}"]`);
       if (await card.count()) {
@@ -3123,20 +3113,6 @@ async function run() {
       }
       await frame.locator('[data-media-tab="explore"]').click();
       await frame.locator(".card:not(.skeleton)").first().waitFor();
-      if (await card.count()) {
-        return;
-      }
-      const sections = await frame.locator('[data-action="explore-more"]').count();
-      for (let index = 0; index < sections; index += 1) {
-        await frame.locator('[data-media-tab="explore"]').click();
-        await frame.locator(".card:not(.skeleton)").first().waitFor();
-        await frame.locator('[data-action="explore-more"]').nth(index).click();
-        // A kind is read from the market: its cards replace the skeleton.
-        await frame.locator(".card:not(.skeleton)").first().waitFor();
-        if (await card.count()) {
-          return;
-        }
-      }
     };
     const cardState = async (mint) => {
       await ensureCard(mint);
@@ -3163,20 +3139,6 @@ async function run() {
       }
       await frame.locator('[data-media-tab="explore"]').click();
       await frame.locator(".card:not(.skeleton)").first().waitFor();
-      if (await card.count()) {
-        return;
-      }
-      const sections = await frame.locator('[data-action="explore-more"]').count();
-      for (let index = 0; index < sections; index += 1) {
-        await frame.locator('[data-media-tab="explore"]').click();
-        await frame.locator(".card:not(.skeleton)").first().waitFor();
-        await frame.locator('[data-action="explore-more"]').nth(index).click();
-        // A kind is read from the market: its cards replace the skeleton.
-        await frame.locator(".card:not(.skeleton)").first().waitFor();
-        if (await card.count()) {
-          return;
-        }
-      }
     };
     const catalogCardState = (locator) => locator.evaluate((node) => ({
       badge: node.querySelector(".tag.right")?.textContent?.trim() || "",
@@ -5038,12 +5000,6 @@ async function run() {
         "A purchase under way leads the unified Feed grid",
         { videosRow, mediaImportedMint },
       );
-      const pendingVideosMore = pendingBuyFrame
-        .locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]');
-      if (await pendingVideosMore.count()) {
-        await pendingVideosMore.click();
-        await pendingBuyFrame.locator(`.store-row-media[data-mint="${mediaImportedMint}"]`).waitFor();
-      }
       // A card is read for access only near the viewport, so the person
       // scrolls to it first, as they would to press it.
       // The shelf may repaint meanwhile, so the card is found afresh.
@@ -5420,6 +5376,59 @@ async function run() {
     await searchFrame.locator("#search-input").fill("");
     await searchFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
 
+    // Held-page-2 typing race: type "v", hold offset=2 while typing "alley"
+    // past the 50 ms debounce, release page 2, and confirm search resumes past
+    // 4 items to find "Valley Atlas" on page 4 without flashing "No results".
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketSortPaginationToken)}`);
+    const raceFrame = await waitForMarketplaceFrame(page);
+    await raceFrame.locator('[data-destination="media"]').click();
+    await raceFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(2)").waitFor();
+    let releaseRacePage2;
+    const racePage2Gate = new Promise((resolve) => { releaseRacePage2 = resolve; });
+    let racePage2Arrived;
+    const racePage2ArrivedPromise = new Promise((resolve) => { racePage2Arrived = resolve; });
+    state[marketSortPaginationToken].holdOffsetOnce = {
+      offset: 2,
+      onArrived: () => racePage2Arrived(),
+      gate: racePage2Gate,
+    };
+    state[marketSortPaginationToken].catalogPageDelayMs = 40;
+    try {
+      await raceFrame.evaluate(() => {
+        window.__sawNoResultsRace = false;
+        const root = document.getElementById("store-sections");
+        if (root) {
+          const observer = new MutationObserver(() => {
+            if (/\bNo results\b/.test(root.textContent || "")) {
+              window.__sawNoResultsRace = true;
+            }
+          });
+          observer.observe(root, { childList: true, subtree: true, characterData: true });
+          window.__noResultsRaceObserver = observer;
+        }
+      });
+      const raceInput = raceFrame.locator("#search-input");
+      await raceInput.click();
+      await raceInput.pressSequentially("v", { delay: 15 });
+      await racePage2ArrivedPromise;
+      await raceInput.pressSequentially("alley", { delay: 15 });
+      await page.waitForTimeout(140);
+      releaseRacePage2();
+      await raceFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Valley Atlas" }).waitFor();
+      eq(await raceInput.inputValue(), "valley", "search input preserves latest typed query");
+      const raceFalseNoResults = await raceFrame.evaluate(() => {
+        window.__noResultsRaceObserver?.disconnect();
+        return Boolean(window.__sawNoResultsRace);
+      });
+      eq(raceFalseNoResults, false, "held-page-2 typing race never flashes 'No results'");
+    } finally {
+      releaseRacePage2?.();
+      state[marketSortPaginationToken].holdOffsetOnce = null;
+      state[marketSortPaginationToken].catalogPageDelayMs = 0;
+    }
+    await raceFrame.locator("#search-input").fill("");
+    await raceFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+
     // Phone touch pagination inside the real opaque sandboxed iframe.
     const touchContext = await browser.newContext({ viewport: PHONE_VIEWPORT, hasTouch: true, isMobile: true });
     try {
@@ -5453,11 +5462,11 @@ async function run() {
     }
 
     await page.setViewportSize(PHONE_VIEWPORT);
-    await waitForFrameWidth(searchFrame, PHONE_VIEWPORT.width);
-    await setPhoneFormFactor(searchFrame, true);
-    await searchFrame.locator('.chip[data-filter="documents"]').click();
-    await searchFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Between Peaks" }).waitFor();
-    const docsPhone = await searchFrame.evaluate(() => {
+    await waitForFrameWidth(raceFrame, PHONE_VIEWPORT.width);
+    await setPhoneFormFactor(raceFrame, true);
+    await raceFrame.locator('.chip[data-filter="documents"]').click();
+    await raceFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Between Peaks" }).waitFor();
+    const docsPhone = await raceFrame.evaluate(() => {
       const grid = document.querySelector("#store-sections .pc2-feed-grid");
       const hasLegacyDocsGrid = Boolean(document.querySelector("#store-sections .grid.docs"));
       const cols = grid ? getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length : 0;
@@ -5481,9 +5490,9 @@ async function run() {
       assert(entry.scrollW <= entry.clientW + 1, `Documents phone label truncated: ${JSON.stringify(entry)}`);
     }
     for (const filter of ["videos", "musics", "images"]) {
-      await searchFrame.locator(`.chip[data-filter="${filter}"]`).click();
-      await searchFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
-      const check = await searchFrame.evaluate(() => {
+      await raceFrame.locator(`.chip[data-filter="${filter}"]`).click();
+      await raceFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+      const check = await raceFrame.evaluate(() => {
         const grid = document.querySelector("#store-sections .pc2-feed-grid");
         return {
           cols: grid ? getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length : 0,
@@ -5493,9 +5502,9 @@ async function run() {
       eq(check.cols, 1, `${filter} must render 1 column on phone`);
       eq(check.overflowX, false, `${filter} must not overflow horizontally on phone`);
     }
-    await searchFrame.locator('[data-action="explore-all"]').click();
-    await searchFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
-    await setPhoneFormFactor(searchFrame, false);
+    await raceFrame.locator('[data-action="explore-all"]').click();
+    await raceFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+    await setPhoneFormFactor(raceFrame, false);
 
     assert(notFoundPaths.length === 0, "Marketplace layout smoke hit unexpected fixture paths", notFoundPaths);
     // An item that published no metadata document answers 404, and the shelf

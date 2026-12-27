@@ -13,6 +13,15 @@
   --pos: oklch(0.74 0.13 150);
   --neg: oklch(0.7 0.16 28);
   --warn: oklch(0.78 0.13 78);
+  --wallet-warn-ink: #ffcf8b;
+  --wallet-warn-chip-ink: #ffcf8b;
+  --wallet-warn-border: rgba(251, 191, 36, 0.35);
+  --wallet-warn-bg: rgba(251, 191, 36, 0.1);
+  --wallet-asset-eth: #3d5fbf;
+  --wallet-asset-ela: #1d4ed8;
+  --wallet-asset-usdc: #2075b5;
+  --wallet-asset-btc: #cd6f1a;
+  --wallet-asset-ink: #fff;
   --accent: var(--el-accent);
   --accent-ink: var(--el-accent-ink, #ffffff);
   --btc: oklch(0.72 0.14 70);
@@ -40,6 +49,10 @@
   --pos: oklch(0.55 0.13 150);
   --neg: oklch(0.55 0.18 28);
   --warn: oklch(0.65 0.13 78);
+  --wallet-warn-ink: #b45309;
+  --wallet-warn-chip-ink: #92400e;
+  --wallet-warn-border: rgba(180, 83, 9, 0.25);
+  --wallet-warn-bg: rgba(245, 158, 11, 0.12);
 }
 
 * {
@@ -699,23 +712,13 @@ html:not([data-wallet-presentation="rail"]) .wallet-hero-face-front {
   align-items: center;
   font-size: clamp(18px, 4.8vw, 24px);
   line-height: 1.2;
-  color: #ffcf8b;
-}
-
-:root[data-el-theme="light"] .wallet-total-value.is-warning {
-  color: #b45309;
+  color: var(--wallet-warn-ink);
 }
 
 .wallet-chip.is-unavailable {
-  color: #ffcf8b;
-  border-color: rgba(251, 191, 36, 0.35);
-  background: rgba(251, 191, 36, 0.1);
-}
-
-:root[data-el-theme="light"] .wallet-chip.is-unavailable {
-  color: #92400e;
-  border-color: rgba(180, 83, 9, 0.25);
-  background: rgba(245, 158, 11, 0.12);
+  color: var(--wallet-warn-chip-ink);
+  border-color: var(--wallet-warn-border);
+  background: var(--wallet-warn-bg);
 }
 
 .wallet-delta {
@@ -2451,23 +2454,23 @@ textarea {
   width: 36px;
   height: 36px;
   border-radius: 50%;
-  background: #3d5fbf;
-  color: #fff;
+  background: var(--wallet-asset-eth);
+  color: var(--wallet-asset-ink);
   font-style: normal;
   font-size: 17px;
   font-weight: 650;
 }
 
 .wallet-asset-icon.is-ela {
-  background: #1d4ed8;
+  background: var(--wallet-asset-ela);
 }
 
 .wallet-asset-icon.is-usdc {
-  background: #2075b5;
+  background: var(--wallet-asset-usdc);
 }
 
 .wallet-asset-icon.is-btc {
-  background: #cd6f1a;
+  background: var(--wallet-asset-btc);
 }
 
 .wallet-asset-info,
@@ -2498,12 +2501,7 @@ textarea {
 
 .wallet-asset-row.is-unavailable .wallet-asset-values b,
 .wallet-asset-row.is-unavailable .wallet-asset-values small {
-  color: #ffcf8b;
-}
-
-:root[data-el-theme="light"] .wallet-asset-row.is-unavailable .wallet-asset-values b,
-:root[data-el-theme="light"] .wallet-asset-row.is-unavailable .wallet-asset-values small {
-  color: #b45309;
+  color: var(--wallet-warn-ink);
 }
 
 .wallet-page .wallet-section-heading h1 {

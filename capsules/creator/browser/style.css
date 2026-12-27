@@ -11,6 +11,17 @@
   --accent-soft: rgba(59, 130, 246, 0.14);
   --good: #22c55e;
   --danger: #ef4444;
+  --creator-divider: rgba(255, 255, 255, 0.1);
+  --creator-review-divider: rgba(255, 255, 255, 0.12);
+  --creator-channel-btn-bg: #244678;
+  --creator-channel-btn-hover: #2d5590;
+  --creator-channel-btn-border: rgba(147, 197, 253, 0.25);
+  --creator-channel-btn-ink: #dfedff;
+  --creator-drop-bg: #1c1c1e;
+  --creator-drop-border: #48484d;
+  --creator-drop-filled-border: #393939;
+  --creator-drop-glyph: #adbad0;
+  --creator-proceeds-ink: #6edba1;
   --radius: 12px;
   font-family: var(--el-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
 }
@@ -28,6 +39,17 @@
   --accent-soft: rgba(37, 99, 235, 0.1);
   --good: #15803d;
   --danger: #dc2626;
+  --creator-divider: rgba(15, 23, 42, 0.1);
+  --creator-review-divider: rgba(15, 23, 42, 0.1);
+  --creator-channel-btn-bg: #dbeafe;
+  --creator-channel-btn-hover: #bfdbfe;
+  --creator-channel-btn-border: rgba(37, 99, 235, 0.25);
+  --creator-channel-btn-ink: #1d4ed8;
+  --creator-drop-bg: #ffffff;
+  --creator-drop-border: rgba(15, 23, 42, 0.22);
+  --creator-drop-filled-border: rgba(15, 23, 42, 0.16);
+  --creator-drop-glyph: #475569;
+  --creator-proceeds-ink: #047857;
 }
 
 * {
@@ -1435,7 +1457,7 @@ textarea {
 
 #creator-shell .header-top {
   min-height: 58px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  border-bottom: 1px solid var(--creator-divider);
 }
 
 #creator-shell .header-top h1 {
@@ -1509,21 +1531,21 @@ textarea {
   min-height: 44px;
   padding: 0 12px;
   font-size: 13px;
-  background: #244678;
-  border-color: rgba(147, 197, 253, 0.25);
-  color: #dfedff;
+  background: var(--creator-channel-btn-bg);
+  border-color: var(--creator-channel-btn-border);
+  color: var(--creator-channel-btn-ink);
 }
 
 #step-choose #btn-create-channel:hover:not(:disabled) {
-  background: #2d5590;
+  background: var(--creator-channel-btn-hover);
 }
 
 #step-choose #drop {
   min-height: 240px;
   width: 100%;
-  border: 1px dashed #48484d;
+  border: 1px dashed var(--creator-drop-border);
   border-radius: 15px;
-  background: #1c1c1e;
+  background: var(--creator-drop-bg);
   padding: 20px 12px;
   gap: 7px;
   justify-content: center;
@@ -1545,9 +1567,9 @@ textarea {
   content: "↑";
   width: 42px;
   margin: 0 auto 12px;
-  color: #adbad0;
+  color: var(--creator-drop-glyph);
   font: 400 42px/38px system-ui, -apple-system, sans-serif;
-  border-bottom: 2px solid #adbad0;
+  border-bottom: 2px solid var(--creator-drop-glyph);
   border-radius: 2px;
 }
 
@@ -1574,7 +1596,7 @@ textarea {
   min-height: 74px;
   padding: 14px 12px;
   gap: 4px;
-  border: 1px solid #393939;
+  border: 1px solid var(--creator-drop-filled-border);
 }
 
 #step-choose #file-actions {
@@ -1624,7 +1646,7 @@ textarea {
   padding: 10px 0;
   text-align: right;
   line-height: 1.35;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  border-bottom: 1px solid var(--creator-review-divider);
 }
 
 #review-summary dt {
@@ -1642,43 +1664,7 @@ textarea {
 }
 
 #review-summary #review-proceeds-value {
-  color: #6edba1;
-}
-
-:root[data-el-theme="light"] #creator-shell .header-top {
-  border-bottom-color: rgba(15, 23, 42, 0.1);
-}
-
-:root[data-el-theme="light"] #step-choose #btn-create-channel {
-  background: #dbeafe;
-  border-color: rgba(37, 99, 235, 0.25);
-  color: #1d4ed8;
-}
-
-:root[data-el-theme="light"] #step-choose #btn-create-channel:hover:not(:disabled) {
-  background: #bfdbfe;
-}
-
-:root[data-el-theme="light"] #step-choose #drop {
-  background: #ffffff;
-  border-color: rgba(15, 23, 42, 0.22);
-}
-
-:root[data-el-theme="light"] #step-choose:not(:has(#file-actions.hidden)) #drop {
-  border-color: rgba(15, 23, 42, 0.16);
-}
-
-:root[data-el-theme="light"] #step-choose:has(#file-actions.hidden) #drop::before {
-  color: #475569;
-  border-bottom-color: #475569;
-}
-
-:root[data-el-theme="light"] #review-summary > div {
-  border-bottom-color: rgba(15, 23, 42, 0.1);
-}
-
-:root[data-el-theme="light"] #review-summary #review-proceeds-value {
-  color: #047857;
+  color: var(--creator-proceeds-ink);
 }
 
 @media (max-width: 500px) {

@@ -120,7 +120,7 @@ test("My listings always renders a unified grid with the Add tile", () => {
 
 test("the All landing renders one unified PC2 grid and asks covers for every card shown", () => {
   const names = ["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "catalogShelf",
-    "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings", "marketKindShelves",
+    "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings",
     "exploreGroupFor", "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey",
     "purchaseUnderWay", "purchasesFirst"];
   const page = new Function(`
@@ -141,7 +141,6 @@ test("the All landing renders one unified PC2 grid and asks covers for every car
     const state = {
       mediaTab: "explore", catalogNeedsApproval: false, catalogReady: true, catalogLoading: false,
       catalog: [...Array.from({ length: 12 }, (_, i) => row("videos", i)), ...Array.from({ length: 12 }, (_, i) => row("documents", i))],
-      catalogShelves: null,
       catalogTotal: 91, catalogNextOffset: 24, catalogQuery: "",
       mediaListings: [{ mintId: "own", ledger: "", mimeType: "application/pdf", displayName: "own pdf", accessState: "creator", metadataCid: "cid" }],
       search: "", exploreFilter: "all", exploreGroup: "", exploreSort: "newest", mediaTruncated: false, mediaRejected: 0,
@@ -171,7 +170,7 @@ test("the All landing renders one unified PC2 grid and asks covers for every car
 
 test("Documents category view reuses the unified responsive PC2 grid with Load more", () => {
   const names = ["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "catalogShelf",
-    "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings", "marketKindShelves",
+    "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings",
     "exploreGroupFor", "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey",
     "purchaseUnderWay", "purchasesFirst"];
   const html = new Function(`
@@ -191,7 +190,6 @@ test("Documents category view reuses the unified responsive PC2 grid with Load m
         { catalogOnly: true, catalogId: "doc1", mintId: "", ledger: "0x1", tokenId: "doc1", chainNamespace: "eip155:8453", shelfKind: "documents", mimeType: "application/pdf", displayName: "Between Peaks", metadataCid: "cid1" },
         { catalogOnly: true, catalogId: "doc2", mintId: "", ledger: "0x1", tokenId: "doc2", chainNamespace: "eip155:8453", shelfKind: "documents", mimeType: "application/pdf", displayName: "Valley Atlas", metadataCid: "cid2" },
       ],
-      catalogShelves: null, catalogFailedShelves: [],
       catalogTotal: 4, catalogNextOffset: 2, catalogQuery: "",
       mediaListings: [], search: "", exploreFilter: "documents", exploreGroup: "documents", exploreSort: "newest",
       mediaTruncated: false, mediaRejected: 0,
@@ -219,7 +217,7 @@ test("Documents category view reuses the unified responsive PC2 grid with Load m
 
 test("search with no matches in loaded items keeps Load more while more market pages remain", () => {
   const names = ["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "catalogShelf",
-    "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings", "marketKindShelves",
+    "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings",
     "exploreGroupFor", "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey",
     "purchaseUnderWay", "purchasesFirst"];
   const renderSearch = (nextOffset, loadingMore = false) => new Function(`
@@ -240,7 +238,6 @@ test("search with no matches in loaded items keeps Load more while more market p
         { catalogOnly: true, catalogId: "v1", mintId: "", ledger: "0x1", tokenId: "v1", chainNamespace: "eip155:8453", shelfKind: "videos", mimeType: "video/mp4", displayName: "Alpine Route", channelName: "Northlight", metadataCid: "cid1" },
         { catalogOnly: true, catalogId: "v2", mintId: "", ledger: "0x1", tokenId: "v2", chainNamespace: "eip155:8453", shelfKind: "videos", mimeType: "video/mp4", displayName: "Forms in Motion", channelName: "Studio Color", metadataCid: "cid2" },
       ],
-      catalogShelves: null, catalogFailedShelves: [],
       catalogTotal: 8, catalogNextOffset: ${JSON.stringify(nextOffset)}, catalogQuery: "",
       mediaListings: [], search: "valley atlas", exploreFilter: "all", exploreGroup: "", exploreSort: "newest",
       mediaTruncated: false, mediaRejected: 0,

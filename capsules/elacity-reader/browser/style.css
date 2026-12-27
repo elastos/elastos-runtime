@@ -7,6 +7,17 @@
   font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   background: #0b0e14;
   color: #f4f7fb;
+  --reader-shell-bg: #101216;
+  --reader-chrome-bg: #1b1c20;
+  --reader-chrome-mobile-bg: #202329;
+  --reader-chrome-border: rgba(255, 255, 255, 0.1);
+  --reader-chrome-divider: rgba(255, 255, 255, 0.14);
+  --reader-ink: #f0f4ff;
+  --reader-title-ink: #f7f7fa;
+  --reader-muted: #838894;
+  --reader-hover-bg: rgba(255, 255, 255, 0.13);
+  --reader-glyph-border: #6aabff;
+  --reader-glyph-ring: #243042;
 }
 
 body {
@@ -97,7 +108,7 @@ body {
 
 /* PC2 Visual Baseline — single compact desktop bar, compact 52+48px phone header */
 .reader-shell {
-  background: #101216;
+  background: var(--reader-shell-bg);
   grid-template-rows: auto minmax(0, 1fr) auto auto;
 }
 
@@ -130,8 +141,8 @@ body {
   gap: 6px;
   height: 56px;
   padding: 0 14px 0 6px;
-  background: #1b1c20;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--reader-chrome-bg);
+  border-bottom: 1px solid var(--reader-chrome-border);
 }
 
 .reader-actions[hidden] {
@@ -145,20 +156,20 @@ body {
   border: 0;
   border-radius: 10px;
   background: transparent;
-  color: #f0f4ff;
+  color: var(--reader-ink);
   font-size: 20px;
   line-height: 1;
   cursor: pointer;
 }
 
 .reader-actions button:disabled {
-  color: #838894;
+  color: var(--reader-muted);
   opacity: 0.45;
   cursor: default;
 }
 
 .reader-actions button:not(:disabled):hover {
-  background: rgba(255, 255, 255, 0.13);
+  background: var(--reader-hover-bg);
 }
 
 .reader-actions .reader-controls,
@@ -168,7 +179,7 @@ body {
 
 .reader-actions .reader-controls {
   padding-inline: 4px;
-  border-inline: 1px solid rgba(255, 255, 255, 0.14);
+  border-inline: 1px solid var(--reader-chrome-divider);
 }
 
 .reader-actions .reader-position,
@@ -187,8 +198,8 @@ body {
   min-height: 56px;
   padding: 7px 16px;
   flex-wrap: nowrap;
-  background: #1b1c20;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--reader-chrome-bg);
+  border-bottom: 1px solid var(--reader-chrome-border);
 }
 
 .reader-title-group {
@@ -201,13 +212,13 @@ body {
   flex: 0 0 16px;
   height: 20px;
   margin: 0 4px;
-  border: 2px solid #6aabff;
+  border: 2px solid var(--reader-glyph-border);
   border-radius: 3px 6px 3px 3px;
-  box-shadow: 0 0 0 5px #243042;
+  box-shadow: 0 0 0 5px var(--reader-glyph-ring);
 }
 
 .reader-kind {
-  color: #f7f7fa;
+  color: var(--reader-title-ink);
   font-size: 15px;
   font-weight: 620;
   line-height: 1.4;
@@ -279,7 +290,7 @@ body {
     grid-row: 2;
     height: 48px;
     padding: 0 4px;
-    background: #202329;
+    background: var(--reader-chrome-mobile-bg);
   }
 
   .reader-actions button {

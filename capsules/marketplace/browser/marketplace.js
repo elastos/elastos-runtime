@@ -141,11 +141,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // How many items the market holds for the order and kind shown, and where
     // its next page starts (null: none). The market counts; this page does not.
     catalogTotal: null,
-    // The All landing reads each kind on its own (catalogShelves: kind ->
-    // { total }), so each shelf is that kind's newest, not a slice of one
-    // mixed page. Null when the rows answer one kind or one mixed page.
-    catalogShelves: null,
-    catalogFailedShelves: [],
     catalogNextOffset: null,
     catalogLoadingMore: false,
     // The read the rows in `catalog` answer. Rows of another order or kind
@@ -196,6 +191,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   const MAX_SEARCH_AUTO_PAGES = 16;
   let searchScanSeq = 0;
   let searchScanTimer = 0;
+  let searchScanPending = false;
   let mediaReadSeq = 0;
   let myListingsRead = null;
   let shellVisible = true;
@@ -891,20 +887,34 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // asked for (refresh, Try again) is made once.
   function cancelCatalogSearchScan() {
     searchScanSeq += 1;
+    searchScanPending = false;
     if (searchScanTimer) {
       window.clearTimeout(searchScanTimer);
       searchScanTimer = 0;
     }
   }
 
-  function scheduleCatalogSearchScan() {
+  function scheduleCatalogSearchScan({ delayMs = 50 } = {}) {
     cancelCatalogSearchScan();
     if (!state.search || !catalogShelf() || state.catalogNextOffset === null) {
       return;
     }
     const scanId = searchScanSeq;
-    searchScanTimer = window.setTimeout(async () => {
+    const runScan = async () => {
       searchScanTimer = 0;
+      if (
+        scanId !== searchScanSeq
+        || !state.search
+        || !catalogShelf()
+        || state.catalogNextOffset === null
+        || state.catalogLoading
+      ) {
+        return;
+      }
+      if (state.catalogLoadingMore) {
+        searchScanPending = true;
+        return;
+      }
       let pages = 0;
       while (
         scanId === searchScanSeq
@@ -915,15 +925,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         && !state.catalogLoading
       ) {
         if (state.catalogLoadingMore) {
-          break;
+          searchScanPending = true;
+          return;
         }
         pages += 1;
         const ok = await loadMoreCatalog({ fromSearch: true });
         if (!ok) {
-          break;
+          return;
         }
       }
-    }, 50);
+    };
+    searchScanTimer = window.setTimeout(runScan, delayMs);
   }
 
   async function loadCatalogItems({ retryOnce = false } = {}) {
@@ -1033,6 +1045,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             }
           }
         }
+        if (searchScanPending) {
+          searchScanPending = false;
+          if (answered && state.search && catalogShelf() && state.catalogNextOffset !== null) {
+            scheduleCatalogSearchScan({ delayMs: 0 });
+          }
+        }
       }
     }
     return Boolean(answered);
@@ -1078,8 +1096,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // are not the market: Explore says the market could not be read.
       state.catalog = [];
       state.catalogTotal = null;
-      state.catalogShelves = null;
-      state.catalogFailedShelves = [];
       state.catalogNextOffset = null;
       state.catalogQuery = "";
       state.catalogReady = false;
@@ -1091,8 +1107,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const rowsOf = (page) => (Array.isArray(page.items) ? page.items : [])
       .map(catalogItemFromAnswer)
       .filter(Boolean);
-    state.catalogShelves = null;
-    state.catalogFailedShelves = [];
     // Rows of one kind's view are filed under that kind; rows on All keep the
     // category/MIME classification supplied by Runtime.
     const rows = rowsOf(answer).map((row) => (state.exploreGroup ? { ...row, shelfKind: state.exploreGroup } : row));
@@ -2283,10 +2297,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ...kind,
         listings: marketShelf.filter((listing) => !listing.ownShelf || exploreGroupId(listing) === kind.id),
       }].filter((group) => group.listings.length)
-      : market && state.catalogShelves
-        ? marketKindShelves(marketShelf)
-        : groupExploreListings(marketShelf)
-          .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
+      : groupExploreListings(marketShelf)
+        .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
     if (!groups.length && !filteredLocalShelf.length) {
       els.storeSections.innerHTML = notice + marketNotice() + emptyState(
         "Nothing of that kind",
@@ -2431,17 +2443,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         </section>
       `;
     }
-    if (Array.isArray(state.catalogFailedShelves) && state.catalogFailedShelves.length > 0) {
-      const names = state.catalogFailedShelves
-        .map((id) => EXPLORE_GROUPS.find((group) => group.id === id)?.title || id)
-        .join(", ");
-      return `
-        <div class="store-inline-note market-partial-warning" role="status">
-          Couldn’t load ${escapeHtml(names)}. Showing the shelves that answered.
-          <button type="button" class="store-pill" data-action="retry-market">Try again</button>
-        </div>
-      `;
-    }
     return "";
   }
 
@@ -2516,29 +2517,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (drawn && shelfFitDrawn !== shelfCapacityKey()) {
       renderSections();
     }
-  }
-
-  // The All landing on the market's shelf: one shelf per kind, from that
-  // kind's own read, titled with how many the market holds of it. This
-  // Home's own items the market did not send join their own kind.
-  function marketKindShelves(listings) {
-    return EXPLORE_GROUPS
-      .map((group) => {
-        const held = listings.filter((listing) =>
-          (listing.ownShelf ? exploreGroupId(listing) : listing.shelfKind) === group.id);
-        const total = state.catalogShelves.get(group.id)?.total ?? null;
-        const own = held.filter((listing) => listing.ownShelf).length;
-        return {
-          id: group.id,
-          title: group.title,
-          shape: group.shape,
-          limit: group.limit || EXPLORE_ROW_LIMIT,
-          listings: held,
-          // A search narrows what is shown, so it counts what it shows.
-          count: total !== null && !state.search ? total + own : held.length,
-        };
-      })
-      .filter((group) => group.listings.length > 0);
   }
 
   function groupExploreListings(listings) {
@@ -5511,14 +5489,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           // whole, with its next page a button away.
           state.exploreGroup = catalogShelf() && state.exploreFilter !== "all" ? state.exploreFilter : "";
           if (catalogShelf()) {
-            loadCatalogItems().then(render);
-          }
-          renderSections();
-        }
-        if (action === "explore-more") {
-          state.exploreGroup = String(target.dataset.group || "");
-          if (catalogShelf()) {
-            state.exploreFilter = state.exploreGroup || "all";
             loadCatalogItems().then(render);
           }
           renderSections();
