@@ -237,12 +237,22 @@ function hasExactKeys(value, keys, optionalKeys = []) {
   return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
 }
 
-/** Pacing hint a pool open adds: absent, or a whole number from 1 to 65535. */
-const OPTIONAL_OPEN_KEYS = ["read_ahead_segments"];
+/** Optional metadata Runtime may add to an authorized viewer open reply. */
+const OPTIONAL_OPEN_KEYS = ["read_ahead_segments", "display_title"];
+const MAX_DISPLAY_TITLE_CHARS = 120;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
 function hasValidReadAhead(data) {
   if (!Object.hasOwn(data, "read_ahead_segments")) return true;
   const value = data.read_ahead_segments;
   return Number.isInteger(value) && value >= 1 && value <= 65535;
+}
+function hasValidDisplayTitle(data) {
+  if (!Object.hasOwn(data, "display_title")) return true;
+  const value = data.display_title;
+  return typeof value === "string"
+    && value.trim().length > 0
+    && [...value].length <= MAX_DISPLAY_TITLE_CHARS
+    && !CONTROL_CHAR_RE.test(value);
 }
 
 function readSearchParam(locationLike, key) {
@@ -373,7 +383,7 @@ export function buildViewerMimeType(mimeType, codecs) {
 }
 
 export function parseViewerOpenData(data, expectedMintId) {
-  if (!hasExactKeys(data, OPEN_RESPONSE_KEYS, OPTIONAL_OPEN_KEYS) || !hasValidReadAhead(data)) {
+  if (!hasExactKeys(data, OPEN_RESPONSE_KEYS, OPTIONAL_OPEN_KEYS) || !hasValidReadAhead(data) || !hasValidDisplayTitle(data)) {
     throw new Error("Viewer response is unavailable.");
   }
   const mintId = String(data.mint_id || "");
@@ -410,6 +420,7 @@ export function parseViewerOpenData(data, expectedMintId) {
     codecs,
     segmentCount,
     expiresAt,
+    ...(typeof data.display_title === "string" ? { displayTitle: data.display_title.trim() } : {}),
   };
 }
 
@@ -424,7 +435,7 @@ function isPositiveInteger(value) {
  * then audio), whatever order the answer listed them in.
  */
 export function parseViewerOpenDataV2(data, expectedMintId) {
-  if (!hasExactKeys(data, OPEN_RESPONSE_KEYS_V2, OPTIONAL_OPEN_KEYS) || !hasValidReadAhead(data)) {
+  if (!hasExactKeys(data, OPEN_RESPONSE_KEYS_V2, OPTIONAL_OPEN_KEYS) || !hasValidReadAhead(data) || !hasValidDisplayTitle(data)) {
     throw new Error("Viewer response is unavailable.");
   }
   const mintId = String(data.mint_id || "");
@@ -476,6 +487,7 @@ export function parseViewerOpenDataV2(data, expectedMintId) {
     // The codecs of every rendition together, so the presentation rule reads a
     // v2 session the way it reads a v1 one.
     codecs: renditions.map((rendition) => rendition.codecs).join(","),
+    ...(typeof data.display_title === "string" ? { displayTitle: data.display_title.trim() } : {}),
   };
 }
 
@@ -667,7 +679,7 @@ export function createPlayerController({
   const openLibraryButton = documentObject.getElementById("player-open-library");
   const titleBar = documentObject.getElementById("player-title-bar");
   const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
-  const playerTitle = (
+  let playerTitle = (
     readSearchParam(locationObject, "title") ||
     readSearchParam(locationObject, "name") ||
     ""
@@ -1074,6 +1086,10 @@ export function createPlayerController({
         }
         // Kept first, so a refusal below still closes what this opened.
         session = next;
+        if (session.displayTitle) {
+          playerTitle = session.displayTitle;
+          showPlayerTitle(true);
+        }
         sessionUsed = false;
         closePromise = null;
         cancelResume();
@@ -1501,6 +1517,10 @@ export function createPlayerController({
     }
     try {
       session = parseViewerOpen(await postProvider("open_viewer", { mint_id: mintId }), mintId);
+      if (session.displayTitle) {
+        playerTitle = session.displayTitle;
+        showPlayerTitle(true);
+      }
       sessionUsed = false;
       // A page that went away while this open was in flight still opened a
       // session, so it is handed back rather than left to expire on its own.

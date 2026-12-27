@@ -1939,6 +1939,17 @@ test("every media reply of the Runtime viewer contract parses", () => {
   }
 });
 
+test("parseViewerOpen accepts valid display_title and rejects invalid values", () => {
+  const baseV1 = VIEWER_CONTRACT.open.find((e) => e.name === "media v1").reply;
+  const baseV2 = VIEWER_CONTRACT.open.find((e) => e.name === "dash v2").reply;
+  assert.equal(parseViewerOpen({ ...baseV1, display_title: "Harbor Session" }, baseV1.mint_id).displayTitle, "Harbor Session");
+  assert.equal(parseViewerOpen({ ...baseV2, display_title: "Sundown" }, baseV2.mint_id).displayTitle, "Sundown");
+  for (const bad of ["", "   ", 42, "Line1\nLine2", "x".repeat(121)]) {
+    assert.throws(() => parseViewerOpen({ ...baseV1, display_title: bad }, baseV1.mint_id));
+    assert.throws(() => parseViewerOpen({ ...baseV2, display_title: bad }, baseV2.mint_id));
+  }
+});
+
 // ---------------------------------------------------------------------------
 // D6: a seek back, and a dropped read, after the stabilisation decisions
 // ---------------------------------------------------------------------------

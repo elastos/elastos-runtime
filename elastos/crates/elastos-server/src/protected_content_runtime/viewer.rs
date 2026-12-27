@@ -1541,7 +1541,10 @@ pub(crate) async fn open_runtime_custody_viewer(
                     mint_id,
                     session.viewer_session_handle(),
                     session.expires_at(),
-                );
+                )
+                .map(|response| {
+                    with_viewer_display_title(response, &listing.package.display_name)
+                });
             }
             mode if mode.can_resume_pending_release()
                 && pending_wallet_request_live
@@ -1859,7 +1862,10 @@ pub(crate) async fn open_runtime_custody_viewer(
                             resumed: resumed_pending_release,
                         },
                     ))
-                    .await;
+                    .await
+                    .map(|response| {
+                        with_viewer_display_title(response, &listing.package.display_name)
+                    });
                 }
                 return Box::pin(open_runtime_custody_pool_viewer(
                     RuntimeCustodyPoolOpenInput {
@@ -1882,7 +1888,10 @@ pub(crate) async fn open_runtime_custody_viewer(
                         resumed: resumed_pending_release,
                     },
                 ))
-                .await;
+                .await
+                .map(|response| {
+                    with_viewer_display_title(response, &listing.package.display_name)
+                });
             }
             Err(error) if !local_holder => {
                 tracing::debug!(%error, "runtime custody open: the item's pool cannot be used");
@@ -2403,6 +2412,7 @@ pub(crate) async fn open_runtime_custody_viewer(
             expires_at,
         ),
     }
+    .map(|response| with_viewer_display_title(response, &listing.package.display_name))
 }
 
 /// Whether a pool record still has its delivery secret in this process; a
@@ -2453,6 +2463,38 @@ pub(super) fn runtime_custody_viewer_response_for(
             runtime_custody_viewer_media_dash_public_response(head, mint_id, handle, expires_at)
         }
     }
+}
+
+const MAX_VIEWER_DISPLAY_TITLE_CHARS: usize = 120;
+
+/// Sanitizes the verified listing display name for viewer session chrome.
+/// Drops C0/C1 control characters, trims surrounding whitespace, and bounds
+/// length to 120 Unicode scalar values.
+pub(super) fn sanitize_viewer_display_title(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(
+        trimmed
+            .chars()
+            .take(MAX_VIEWER_DISPLAY_TITLE_CHARS)
+            .collect(),
+    )
+}
+
+/// Attaches the verified `display_title` to an authorized viewer open reply
+/// when the listing provides a non-empty display name. Keeps the strict Home
+/// launch contract (`mint_id` only) unchanged.
+pub(super) fn with_viewer_display_title(mut response: Value, display_name: &str) -> Value {
+    if let (Some(map), Some(title)) = (
+        response.as_object_mut(),
+        sanitize_viewer_display_title(display_name),
+    ) {
+        map.insert("display_title".to_string(), Value::String(title));
+    }
+    response
 }
 
 /// The pool open's public answer: the viewer answer plus the verified

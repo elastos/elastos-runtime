@@ -333,3 +333,11 @@ test("parseCsvRows handles quoted commas, escaped quotes, CRLF, and trailing bla
     ["Plain", "Row", "ok"],
   ]);
 });
+
+test("parseViewerOpenData accepts valid display_title and rejects invalid values", () => {
+  const base = VIEWER_CONTRACT.open.find((e) => e.name === "object").reply;
+  assert.equal(parseViewerOpenData({ ...base, display_title: "Field Notes" }, base.mint_id).displayTitle, "Field Notes");
+  for (const bad of ["", "   ", 42, "Bad\u0007Title", "x".repeat(121)]) {
+    assert.throws(() => parseViewerOpenData({ ...base, display_title: bad }, base.mint_id));
+  }
+});

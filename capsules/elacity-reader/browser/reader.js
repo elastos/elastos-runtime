@@ -266,12 +266,22 @@ function hasExactKeys(value, keys, optionalKeys = []) {
   return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
 }
 
-/** Pacing hint a pool open adds: absent, or a whole number from 1 to 65535. */
-const OPTIONAL_OPEN_KEYS = ["read_ahead_segments"];
+/** Optional metadata Runtime may add to an authorized viewer open reply. */
+const OPTIONAL_OPEN_KEYS = ["read_ahead_segments", "display_title"];
+const MAX_DISPLAY_TITLE_CHARS = 120;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
 function hasValidReadAhead(data) {
   if (!Object.hasOwn(data, "read_ahead_segments")) return true;
   const value = data.read_ahead_segments;
   return Number.isInteger(value) && value >= 1 && value <= 65535;
+}
+function hasValidDisplayTitle(data) {
+  if (!Object.hasOwn(data, "display_title")) return true;
+  const value = data.display_title;
+  return typeof value === "string"
+    && value.trim().length > 0
+    && [...value].length <= MAX_DISPLAY_TITLE_CHARS
+    && !CONTROL_CHAR_RE.test(value);
 }
 
 function readSearchParam(locationLike, key) {
@@ -416,7 +426,7 @@ export function closableSession(data, expectedMintId) {
  * read around.
  */
 export function parseViewerOpenData(data, expectedMintId) {
-  if (!hasExactKeys(data, OPEN_RESPONSE_KEYS, OPTIONAL_OPEN_KEYS) || !hasValidReadAhead(data)) {
+  if (!hasExactKeys(data, OPEN_RESPONSE_KEYS, OPTIONAL_OPEN_KEYS) || !hasValidReadAhead(data) || !hasValidDisplayTitle(data)) {
     throw new Error(FILE_UNAVAILABLE);
   }
   const mintId = String(data.mint_id || "");
@@ -478,6 +488,7 @@ export function parseViewerOpenData(data, expectedMintId) {
     chunkCount,
     chunkBytes,
     expiresAt,
+    ...(typeof data.display_title === "string" ? { displayTitle: data.display_title.trim() } : {}),
   };
 }
 
@@ -568,6 +579,7 @@ export function createReaderController({
   const kindLabel = documentObject.getElementById("reader-kind");
   const formatBadge = documentObject.getElementById("reader-format");
   const controls = documentObject.getElementById("reader-controls");
+  const readerActions = documentObject.getElementById("reader-actions");
   const previousButton = documentObject.getElementById("reader-previous");
   const nextButton = documentObject.getElementById("reader-next");
   const position = documentObject.getElementById("reader-position");
@@ -621,6 +633,7 @@ export function createReaderController({
     activeZoom = 1;
     controls.hidden = true;
     if (viewTools) viewTools.hidden = true;
+    if (readerActions) readerActions.hidden = true;
     if (formatBadge) formatBadge.hidden = true;
     if (zoomValueLabel) zoomValueLabel.textContent = "100%";
   }
@@ -1150,7 +1163,9 @@ export function createReaderController({
       attempts = 0;
       session = parseViewerOpenData(reply, mintId);
       const kind = kindFor(session.contentType);
-      kindLabel.textContent = rawTitle || describeKind(kind);
+      const displayTitle = session.displayTitle || rawTitle || describeKind(kind);
+      kindLabel.textContent = displayTitle;
+      kindLabel.title = displayTitle;
       setStatus("Downloading your file...");
       showEmpty("Downloading your file...");
       const badge = formatLabelForContentType(session.contentType);
@@ -1182,6 +1197,9 @@ export function createReaderController({
         controls.dir = pager.rightToLeft ? "rtl" : "ltr";
         await pager.show(0);
         paintPosition();
+      }
+      if (readerActions) {
+        readerActions.hidden = (!viewTools || viewTools.hidden) && controls.hidden;
       }
       setStatus("");
     } catch (error) {

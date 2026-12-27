@@ -95,6 +95,212 @@ body {
   cursor: default;
 }
 
+/* PC2 Visual Baseline — single compact desktop bar, compact 52+48px phone header */
+.reader-shell {
+  background: #101216;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+}
+
+.reader-shell:has(.reader-actions:not([hidden])) {
+  grid-template-rows: 56px minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.reader-shell:has(.reader-actions:not([hidden])) > .reader-bar {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+}
+
+.reader-shell:has(.reader-actions:not([hidden])) > .reader-stage {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+.reader-shell:has(.reader-actions:not([hidden])) > .reader-status {
+  grid-column: 1 / -1;
+}
+
+.reader-actions {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 56px;
+  padding: 0 14px 0 6px;
+  background: #1b1c20;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.reader-actions[hidden] {
+  display: none;
+}
+
+.reader-actions button {
+  min-width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: #f0f4ff;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.reader-actions button:disabled {
+  color: #838894;
+  opacity: 0.45;
+  cursor: default;
+}
+
+.reader-actions button:not(:disabled):hover {
+  background: rgba(255, 255, 255, 0.13);
+}
+
+.reader-actions .reader-controls,
+.reader-actions .reader-view-tools {
+  gap: 0;
+}
+
+.reader-actions .reader-controls {
+  padding-inline: 4px;
+  border-inline: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.reader-actions .reader-position,
+.reader-actions .reader-zoom-value {
+  min-width: 0;
+  font-size: 13px;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.reader-actions .reader-position {
+  width: 78px;
+}
+
+.reader-bar {
+  min-height: 56px;
+  padding: 7px 16px;
+  flex-wrap: nowrap;
+  background: #1b1c20;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.reader-title-group {
+  width: 100%;
+  gap: 10px;
+}
+
+.reader-title-group::before {
+  content: "";
+  flex: 0 0 16px;
+  height: 20px;
+  margin: 0 4px;
+  border: 2px solid #6aabff;
+  border-radius: 3px 6px 3px 3px;
+  box-shadow: 0 0 0 5px #243042;
+}
+
+.reader-kind {
+  color: #f7f7fa;
+  font-size: 15px;
+  font-weight: 620;
+  line-height: 1.4;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.reader-format {
+  margin-left: auto;
+  flex: none;
+}
+
+.reader-shell .view-paged {
+  align-items: start;
+  justify-items: center;
+  padding: 0 0 4px;
+  overscroll-behavior: contain;
+}
+
+.reader-shell .view-paged:has(.page-sheet[style*="width:"]) {
+  justify-items: safe center;
+}
+
+.reader-shell .csv-table tr > * {
+  padding: 7px 9px;
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+.reader-shell .csv-table thead th {
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.reader-shell .csv-toolbar {
+  flex-wrap: nowrap;
+  gap: 9px;
+  padding: 6px 12px;
+}
+
+.reader-shell .csv-summary {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.reader-shell .csv-search {
+  flex: 1;
+  min-width: 96px;
+  min-height: 40px;
+}
+
+@media (max-width: 720px) {
+  .reader-shell:has(.reader-actions:not([hidden])) {
+    grid-template-rows: 52px 48px minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .reader-shell:has(.reader-actions:not([hidden])) > .reader-bar {
+    min-height: 52px;
+  }
+
+  .reader-shell:has(.reader-actions:not([hidden])) > .reader-stage {
+    grid-row: 3;
+  }
+
+  .reader-shell .reader-actions {
+    grid-column: 1;
+    grid-row: 2;
+    height: 48px;
+    padding: 0 4px;
+    background: #202329;
+  }
+
+  .reader-actions button {
+    min-width: 44px;
+    height: 44px;
+    font-size: 21px;
+  }
+}
+
+@media (max-width: 369px) {
+  .reader-actions {
+    gap: 0;
+    padding: 0;
+  }
+
+  .reader-actions .reader-position {
+    width: 66px;
+    font-size: 11px;
+  }
+}
+
 .reader-zoom-value {
   min-width: 4.5ch;
   text-align: center;

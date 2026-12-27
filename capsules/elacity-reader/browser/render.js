@@ -424,8 +424,12 @@ export async function renderPdf({ stage, bytes, setStatus = () => {}, loadLibrar
     );
     const viewport = page.getViewport({ scale: scale > 0 ? scale : 1 });
     if (zoom === 1 || !baseCssWidth) {
+      const parentStyle = canvas.parentElement ? getComputedStyle(canvas.parentElement) : null;
+      const horizontalPadding = parentStyle
+        ? (parseFloat(parentStyle.paddingLeft) || 0) + (parseFloat(parentStyle.paddingRight) || 0)
+        : 32;
       const fitWidth = canvas.parentElement?.clientWidth
-        ? Math.max(120, canvas.parentElement.clientWidth - 32)
+        ? Math.max(120, canvas.parentElement.clientWidth - horizontalPadding)
         : natural.width * baseScale;
       baseCssWidth = Math.min(natural.width * baseScale, fitWidth);
     }
