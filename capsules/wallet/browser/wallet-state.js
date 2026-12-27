@@ -38,7 +38,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
       Promise.all(balanceTargets.map(loadAccountBalance)),
       Promise.all(tokenTargets.map(({ account, token }) => loadTokenBalance(account, token))),
     ]);
-    return [...nativeRows, ...tokenRows.filter(Boolean)];
+    return [...nativeRows, ...tokenRows];
   }
 
   async function loadTokenBalance(account, token) {
@@ -53,7 +53,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
         }),
       });
       if (payload.status !== "ok") {
-        return null;
+        throw new Error(readText(payload.message) || "Balance unavailable");
       }
       const data = payload.data || {};
       const rawValue = parseBalanceValue(data.balance_hex);
@@ -68,8 +68,18 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
         available: true,
         note: "",
       };
-    } catch (_) {
-      return null;
+    } catch (error) {
+      return {
+        account,
+        balance_key: `${balanceKey(account.chain_namespace, account.address)}:${token.tokenAddress.toLowerCase()}`,
+        token_address: token.tokenAddress,
+        symbol: token.symbol,
+        decimals: token.decimals,
+        amount: 0,
+        rawValue: 0n,
+        available: false,
+        note: String(error?.message || "Balance unavailable"),
+      };
     }
   }
 

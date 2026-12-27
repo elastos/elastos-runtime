@@ -20,6 +20,7 @@ import {
   cardNetworkLabel,
   chainLabel,
   delta24h,
+  displayCurrencyQuoteFallback,
   formatAmount,
   formatMoney,
   isEvmChainNamespace,
@@ -726,6 +727,7 @@ function viewAccountForGroup(group) {
     ...tokenAssetsForGroup(group.records, namespaces),
   ];
   const fundedAssets = assets.filter((asset) => asset.available && asset.rawValue > 0n);
+  const unavailableAssets = assets.filter((asset) => asset.unavailable === true && asset.symbol);
   const unpricedFundedAssets = fundedAssets.filter((asset) => !asset.priceAvailable);
   const usd = assets.reduce((sum, asset) => sum + asset.usd, 0);
   const amount = fundedAssets.length === 1 ? fundedAssets[0].amount : 0;
@@ -751,10 +753,13 @@ function viewAccountForGroup(group) {
     priceAvailable,
     allFundedPriced: unpricedFundedAssets.length === 0,
     unpricedAssets: unpricedFundedAssets,
+    unavailableAssets,
+    hasUnavailableAssets: unavailableAssets.length > 0,
+    allAssets: assets,
     symbol,
     amount,
     usd,
-    assets: fundedAssets,
+    assets: [...fundedAssets, ...unavailableAssets],
   };
 }
 
@@ -785,7 +790,7 @@ function tokenAssetsForGroup(records, namespaces) {
   const seen = new Set();
   const out = [];
   for (const row of currentBalanceRows) {
-    if (!row?.token_address || !row.available) continue;
+    if (!row?.token_address) continue;
     const ns = readText(row.account?.chain_namespace);
     const addr = readText(row.account?.address).toLowerCase();
     if (!allowedNamespaces.has(ns) || !addresses.has(addr)) continue;
@@ -793,15 +798,18 @@ function tokenAssetsForGroup(records, namespaces) {
     if (seen.has(key)) continue;
     seen.add(key);
     const matching = records.find((item) => item.chain_namespace === ns) || records[0];
-    const amount = row.amount;
-    const usd = amount * (currentPrices[row.symbol]?.usd || 0);
+    const available = Boolean(row.available);
+    const amount = available ? row.amount : 0;
+    const usd = available ? amount * (currentPrices[row.symbol]?.usd || 0) : 0;
     out.push({
       symbol: row.symbol,
       token_address: row.token_address,
       amount,
       usd,
-      rawValue: row.rawValue || 0n,
-      available: true,
+      rawValue: available ? (row.rawValue || 0n) : 0n,
+      available,
+      unavailable: row.available === false,
+      note: readText(row.note),
       priceAvailable: Boolean(currentPrices[row.symbol]),
       chain_namespace: ns,
       account_id: matching.account_id,
@@ -834,6 +842,7 @@ function assetForNamespace(records, namespace) {
     usd,
     rawValue: row?.rawValue || 0n,
     available: Boolean(row?.available),
+    unavailable: Boolean(row && row.available === false),
     priceAvailable: Boolean(currentPrices[symbol]),
     chain_namespace: namespace,
     account_id: account.account_id,
@@ -881,12 +890,22 @@ function formatPerSymbolTotals(fundedAssets) {
 function renderHero(accounts) {
   const totalUsd = accounts.reduce((sum, account) => sum + account.usd, 0);
   const allFunded = fundedAssetsForTotal(accounts);
+  const unavailableSymbols = [...new Set(
+    accounts
+      .flatMap((account) => Array.isArray(account.unavailableAssets) ? account.unavailableAssets : [])
+      .map((asset) => readText(asset.symbol))
+      .filter(Boolean),
+  )];
   const unpricedAssets = allFunded.filter((asset) => !asset.priceAvailable && !currentPrices[asset.symbol]);
   const missingPrices = unpricedAssets.length;
   const pricedAssets = allFunded.filter((asset) => asset.priceAvailable || Boolean(currentPrices[asset.symbol]));
+  const displayCurrency = getDisplayCurrency();
+  const missingQuoteSymbol = totalUsd > 0 && missingPrices === 0 && unavailableSymbols.length === 0
+    ? displayCurrencyQuoteFallback(displayCurrency, currentPrices)
+    : "";
   if (accounts.length === 0) {
     totalBalanceNode.textContent = "—";
-    totalBalanceNode.classList.remove("is-loading");
+    totalBalanceNode.classList.remove("is-loading", "is-warning");
     balanceStateNode.textContent = "This Home account has no wallet yet.";
     balanceStateNode.hidden = false;
     deltaNode.hidden = true;
@@ -894,38 +913,48 @@ function renderHero(accounts) {
   }
   if (getPrivacyMode()) {
     totalBalanceNode.textContent = "••••••";
+    totalBalanceNode.classList.remove("is-loading", "is-multi-asset", "is-warning");
+  } else if (unavailableSymbols.length > 0 && currentBalanceRows.length > 0) {
+    totalBalanceNode.textContent = unavailableSymbols.length === 1
+      ? `${unavailableSymbols[0]} balance unavailable`
+      : "Some balances unavailable";
     totalBalanceNode.classList.remove("is-loading", "is-multi-asset");
+    totalBalanceNode.classList.add("is-warning");
   } else if (missingPrices > 0) {
     const nativeText = formatPerSymbolTotals(allFunded);
     totalBalanceNode.textContent = nativeText;
-    totalBalanceNode.classList.remove("is-loading");
+    totalBalanceNode.classList.remove("is-loading", "is-warning");
     totalBalanceNode.classList.toggle("is-multi-asset", nativeText.length > 10);
   } else if (pricedAssets.length === 0 && Object.keys(currentPrices).length === 0 && pricesUnavailable) {
     totalBalanceNode.textContent = "$—,———";
-    totalBalanceNode.classList.remove("is-loading", "is-multi-asset");
+    totalBalanceNode.classList.remove("is-loading", "is-multi-asset", "is-warning");
   } else if (pricedAssets.length === 0 && Object.keys(currentPrices).length === 0) {
     totalBalanceNode.textContent = "$—,———";
     totalBalanceNode.classList.add("is-loading");
-    totalBalanceNode.classList.remove("is-multi-asset");
+    totalBalanceNode.classList.remove("is-multi-asset", "is-warning");
   } else if (totalUsd === 0) {
     const nativeText = allFunded.length > 0
       ? formatPerSymbolTotals(allFunded)
-      : formatMoney(totalUsd, getDisplayCurrency(), currentPrices);
+      : formatMoney(totalUsd, displayCurrency, currentPrices);
     totalBalanceNode.textContent = nativeText;
-    totalBalanceNode.classList.remove("is-loading");
+    totalBalanceNode.classList.remove("is-loading", "is-warning");
     totalBalanceNode.classList.toggle("is-multi-asset", allFunded.length > 0 && nativeText.length > 10);
   } else {
-    totalBalanceNode.textContent = formatMoney(totalUsd, getDisplayCurrency(), currentPrices);
-    totalBalanceNode.classList.remove("is-loading", "is-multi-asset");
+    totalBalanceNode.textContent = formatMoney(totalUsd, displayCurrency, currentPrices);
+    totalBalanceNode.classList.remove("is-loading", "is-multi-asset", "is-warning");
   }
   const delta = delta24h(accounts, currentPrices);
-  deltaNode.hidden = pricedAssets.length === 0 || missingPrices > 0;
+  deltaNode.hidden = pricedAssets.length === 0 || missingPrices > 0 || unavailableSymbols.length > 0;
   deltaNode.classList.toggle("is-negative", delta < 0);
   if (deltaValueNode) {
     deltaValueNode.textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}% · 24h`;
   }
-  if (missingPrices > 0) {
+  if (unavailableSymbols.length > 0 && currentBalanceRows.length > 0) {
+    balanceStateNode.textContent = "Total unavailable until all balances load.";
+  } else if (missingPrices > 0) {
     balanceStateNode.textContent = `${missingPrices} asset${missingPrices === 1 ? "" : "s"} without price; total may be incomplete.`;
+  } else if (missingQuoteSymbol) {
+    balanceStateNode.textContent = `${missingQuoteSymbol} quote unavailable; showing USD.`;
   } else if (pricesUnavailable && Object.keys(currentPrices).length === 0) {
     balanceStateNode.textContent = "No approved price source configured.";
   } else if (pricesStale && Object.keys(currentPrices).length > 0) {

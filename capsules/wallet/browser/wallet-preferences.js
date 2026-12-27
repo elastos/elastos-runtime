@@ -45,7 +45,7 @@ export function createWalletPreferences({
 
   let methodsKey;
   let privacyMode = readStoredBoolean("wallet.privacy");
-  let displayCurrency = readStoredValue(DISPLAY_CURRENCY_STORAGE_KEY, "btc", ["btc", "usd", "ela"]);
+  let displayCurrency = readStoredValue(DISPLAY_CURRENCY_STORAGE_KEY, "usd", ["usd", "btc", "ela"]);
   let activeDrawer = "";
   let drawerCloseTimer = 0;
   const DRAWER_MS = 320;

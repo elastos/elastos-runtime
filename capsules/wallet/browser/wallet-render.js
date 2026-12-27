@@ -215,6 +215,11 @@ export function emptyHero() {
 export function assetChip(asset) {
   const chip = document.createElement("span");
   chip.className = "wallet-chip";
+  if (asset.available === false) {
+    chip.classList.add("is-unavailable");
+    chip.append(assetGlyph(asset.symbol), document.createTextNode(`${asset.symbol} unavailable`));
+    return chip;
+  }
   chip.append(assetGlyph(asset.symbol), document.createTextNode(`${formatAmount(asset.amount)} ${asset.symbol}`));
   return chip;
 }

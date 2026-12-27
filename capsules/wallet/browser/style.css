@@ -694,6 +694,30 @@ html:not([data-wallet-presentation="rail"]) .wallet-hero-face-front {
   color: var(--ink-mute);
 }
 
+.wallet-total-value.is-warning {
+  display: flex;
+  align-items: center;
+  font-size: clamp(18px, 4.8vw, 24px);
+  line-height: 1.2;
+  color: #ffcf8b;
+}
+
+:root[data-el-theme="light"] .wallet-total-value.is-warning {
+  color: #b45309;
+}
+
+.wallet-chip.is-unavailable {
+  color: #ffcf8b;
+  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.1);
+}
+
+:root[data-el-theme="light"] .wallet-chip.is-unavailable {
+  color: #92400e;
+  border-color: rgba(180, 83, 9, 0.25);
+  background: rgba(245, 158, 11, 0.12);
+}
+
 .wallet-delta {
   display: grid;
   gap: 0;
@@ -1352,7 +1376,11 @@ h3 {
 }
 
 .wallet-card-balance {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   margin: 0;
   font-size: 15px;
   font-variant-numeric: tabular-nums;

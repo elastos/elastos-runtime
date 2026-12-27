@@ -143,12 +143,20 @@ export function isEvmChainNamespace(namespace) {
 }
 
 export function accountDisplayBalance(account, prices, displayCurrency) {
-  if (!account.balanceAvailable) {
+  if (!account.balanceAvailable && !account.hasUnavailableAssets) {
     return "—";
   }
   const funded = Array.isArray(account.assets)
     ? account.assets.filter((asset) => asset && asset.available !== false && (asset.rawValue > 0n || asset.amount > 0))
     : [];
+  const unavailable = Array.isArray(account.unavailableAssets)
+    ? account.unavailableAssets.filter((asset) => asset && asset.symbol)
+    : [];
+  if (unavailable.length > 0) {
+    return unavailable.length === 1
+      ? `${unavailable[0].symbol} unavailable`
+      : "Unavailable";
+  }
   if (funded.length > 0) {
     const anyUnpriced = funded.some((asset) => !asset.priceAvailable && !prices?.[asset.symbol]);
     if (anyUnpriced) {
@@ -173,17 +181,30 @@ export function accountDisplayBalance(account, prices, displayCurrency) {
   return `${formatAmount(account.amount)} ${account.symbol}`;
 }
 
+export function displayCurrencyQuoteFallback(currency, prices) {
+  if (currency === "ela" && !prices?.ELA?.usd) {
+    return "ELA";
+  }
+  if (currency === "btc" && !prices?.BTC?.usd) {
+    return "BTC";
+  }
+  return "";
+}
+
 export function formatMoney(usd, currency, prices) {
   if (!Number.isFinite(usd)) {
     return "—";
   }
   if (currency === "ela") {
-    const price = prices.ELA?.usd;
-    return price ? `${formatAmount(usd / price, 4)} ELA` : "—";
-  }
-  if (currency === "btc") {
-    const price = prices.BTC?.usd;
-    return price ? `₿ ${formatAmount(usd / price, usd / price < 0.001 ? 6 : 4)}` : "—";
+    const price = prices?.ELA?.usd;
+    if (price) {
+      return `${formatAmount(usd / price, 4)} ELA`;
+    }
+  } else if (currency === "btc") {
+    const price = prices?.BTC?.usd;
+    if (price) {
+      return `₿ ${formatAmount(usd / price, usd / price < 0.001 ? 6 : 4)}`;
+    }
   }
   return new Intl.NumberFormat("en-US", {
     style: "currency",

@@ -124,6 +124,87 @@ for (const engine of ['chromium','webkit']) {
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });
+  test(`Wallet never drops failed USDC balance or shows partial USD total in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390);
+    try {
+      f.fixture.state.connected=[
+        {account_id:'home-address', address:homeAddress, chain_namespace:'eip155:20', proof_type:'managed_evm', label:'Home address'},
+      ];
+      f.fixture.state.methods=[];
+      f.fixture.state.balanceValues={[homeAddress]:{
+        'esc-mainnet':String(12n * 10n**18n),
+        'base-mainnet':String(15n * 10n**17n),
+      }};
+      let usdcAvailable=false;
+      await f.page.route('**/api/wallet/prices**', route=>route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:{'access-control-allow-origin':'*'},
+        body:JSON.stringify({prices:{ETH:{usd:3000,change24h:1},ELA:{usd:2,change24h:1},USDC:{usd:1,change24h:0}},stale:false}),
+      }));
+      await f.page.route('**/api/apps/wallet/wallet/token-balance**', route=>{
+        if(!usdcAvailable){
+          return route.fulfill({
+            status:503,
+            contentType:'application/json',
+            headers:{'access-control-allow-origin':'*'},
+            body:JSON.stringify({status:'error',message:'Balance unavailable'}),
+          });
+        }
+        return route.fulfill({
+          status:200,
+          contentType:'application/json',
+          headers:{'access-control-allow-origin':'*'},
+          body:JSON.stringify({status:'ok',data:{balance_hex:'0x1dcd6500'}}),
+        });
+      });
+      await f.show('wallet'); await f.refresh();
+      const total=f.wallet.locator('#wallet-total-balance');
+      await total.filter({hasText:'USDC balance unavailable'}).waitFor();
+      assert.doesNotMatch(await total.textContent(),/\$4,524/);
+      assert.equal(await f.wallet.locator('#wallet-balance-state').textContent(),'Total unavailable until all balances load.');
+      await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-chip').filter({hasText:'USDC unavailable'}).waitFor();
+      const cardBalance=await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-card-balance').textContent();
+      assert.match(cardBalance,/USDC unavailable/);
+      assert.doesNotMatch(cardBalance,/\$4,524/);
+      usdcAvailable=true;
+      await f.refresh();
+      await total.filter({hasText:'$5,024'}).waitFor();
+      assert.equal(await f.wallet.locator('#wallet-balance-state').evaluate(node=>node.hidden),true);
+      await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-chip').filter({hasText:'500 USDC'}).waitFor();
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
+  test(`Wallet falls back honestly to USD when BTC quote is missing in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390);
+    try {
+      f.fixture.state.connected=[
+        {account_id:'home-address', address:homeAddress, chain_namespace:'eip155:20', proof_type:'managed_evm', label:'Home address'},
+      ];
+      f.fixture.state.methods=[];
+      f.fixture.state.balanceValues={[homeAddress]:{
+        'esc-mainnet':String(12n * 10n**18n),
+        'base-mainnet':String(15n * 10n**17n),
+      }};
+      await f.page.route('**/api/wallet/prices**', route=>route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:{'access-control-allow-origin':'*'},
+        body:JSON.stringify({prices:{ETH:{usd:3000,change24h:0},ELA:{usd:2,change24h:0}},stale:false}),
+      }));
+      await f.show('wallet'); await f.refresh();
+      const total=f.wallet.locator('#wallet-total-balance');
+      await total.filter({hasText:'$4,524'}).waitFor();
+      assert.notEqual((await total.textContent()).trim(),'—');
+      await f.wallet.locator('#wallet-settings-open').click();
+      await f.wallet.locator('#wallet-currency-settings [data-wallet-currency="btc"]').click();
+      await f.wallet.getByRole('button',{name:'Close settings',exact:true}).click();
+      await total.filter({hasText:'$4,524'}).waitFor();
+      assert.notEqual((await total.textContent()).trim(),'—');
+      await f.wallet.locator('#wallet-balance-state').filter({hasText:'BTC quote unavailable; showing USD.'}).waitFor();
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
   test(`restored Wallet keeps ESC and Base balances separate in ${engine}`, windowTestOptions(engine,30000), async()=>{
     const f=await setup(engine,390);
     try {
