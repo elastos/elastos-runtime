@@ -1862,10 +1862,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                             resumed: resumed_pending_release,
                         },
                     ))
-                    .await
-                    .map(|response| {
-                        with_viewer_display_title(response, &listing.package.display_name)
-                    });
+                    .await;
                 }
                 return Box::pin(open_runtime_custody_pool_viewer(
                     RuntimeCustodyPoolOpenInput {

@@ -666,12 +666,24 @@ pub(super) async fn open_runtime_custody_local_pool_viewer(
         let _ = cleanup(open_pending).await;
         return Err(error);
     }
-    runtime_custody_viewer_response_for(
+    local_pool_viewer_response_for(
         input.draft.content_identity(),
         input.mint_id,
         &handle,
         session_expires_at,
+        &input.listing.package.display_name,
     )
+}
+
+fn local_pool_viewer_response_for(
+    identity: &RuntimeContentIdentityV1,
+    mint_id: Digest32,
+    handle: &[u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1],
+    expires_at: u64,
+    display_name: &str,
+) -> anyhow::Result<Value> {
+    runtime_custody_viewer_response_for(identity, mint_id, handle, expires_at)
+        .map(|response| super::with_viewer_display_title(response, display_name))
 }
 
 fn local_pool_release_unavailable_error(
@@ -741,5 +753,41 @@ mod tests {
         assert!(should_preserve_pending_for_retry(&record, 2_000_000_050));
         assert!(!should_preserve_pending_for_retry(&record, 2_000_000_100));
         assert!(!should_preserve_pending_for_retry(&record, 2_000_000_200));
+    }
+
+    #[test]
+    fn local_pool_viewer_response_attaches_sanitized_display_title() {
+        let content_id = RuntimeContentIdentityV1::Object(
+            elastos_protected_content_provider_contracts::ChunkedPayloadObjectIdentityV1::new(
+                elastos_protected_content_contracts::EncryptedContentIdentityV1::new(
+                    Digest32::new([0x51; 32]),
+                    4160,
+                )
+                .unwrap(),
+                "application/pdf",
+                4096,
+                64,
+            )
+            .unwrap(),
+        );
+        let with_title = local_pool_viewer_response_for(
+            &content_id,
+            Digest32::new([0x41; 32]),
+            &[0x33; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1],
+            2_000_000_600,
+            "  Field\n Notes  ",
+        )
+        .unwrap();
+        assert_eq!(with_title["display_title"], "Field Notes");
+
+        let blank_title = local_pool_viewer_response_for(
+            &content_id,
+            Digest32::new([0x41; 32]),
+            &[0x33; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1],
+            2_000_000_600,
+            "  \t\r\n  ",
+        )
+        .unwrap();
+        assert!(blank_title.get("display_title").is_none());
     }
 }
