@@ -217,6 +217,67 @@ test("Documents category view reuses the unified responsive PC2 grid with Load m
   assert.match(html, /data-action="explore-load-more"/);
 });
 
+test("search with no matches in loaded items keeps Load more while more market pages remain", () => {
+  const names = ["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "catalogShelf",
+    "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings", "marketKindShelves",
+    "exploreGroupFor", "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey",
+    "purchaseUnderWay", "purchasesFirst"];
+  const renderSearch = (nextOffset, loadingMore = false) => new Function(`
+    const uint256Decimal = () => "0";
+    const pendingMediaBuys = new Map();
+    const EXPLORE_GROUPS = [
+      { id: "videos", title: "Videos", shape: "wide", limit: 3, matches: (mime) => mime.startsWith("video/") },
+      { id: "documents", title: "Documents", shape: "page", limit: 5, matches: (mime) => mime === "application/pdf" },
+    ];
+    const EXPLORE_ROW_LIMIT = 3;
+    const SHELF_CARD_WIDTH = ${pageConstant("SHELF_CARD_WIDTH")}, SHELF_GAP = ${pageConstant("SHELF_GAP")};
+    let shelfFitDrawn = "";
+    const els = { storeSections: { innerHTML: "", clientWidth: 1040 } };
+    const state = {
+      mediaTab: "explore", catalogNeedsApproval: false, catalogReady: true, catalogLoading: false,
+      catalogLoadingMore: ${JSON.stringify(loadingMore)},
+      catalog: [
+        { catalogOnly: true, catalogId: "v1", mintId: "", ledger: "0x1", tokenId: "v1", chainNamespace: "eip155:8453", shelfKind: "videos", mimeType: "video/mp4", displayName: "Alpine Route", channelName: "Northlight", metadataCid: "cid1" },
+        { catalogOnly: true, catalogId: "v2", mintId: "", ledger: "0x1", tokenId: "v2", chainNamespace: "eip155:8453", shelfKind: "videos", mimeType: "video/mp4", displayName: "Forms in Motion", channelName: "Studio Color", metadataCid: "cid2" },
+      ],
+      catalogShelves: null, catalogFailedShelves: [],
+      catalogTotal: 8, catalogNextOffset: ${JSON.stringify(nextOffset)}, catalogQuery: "",
+      mediaListings: [], search: "valley atlas", exploreFilter: "all", exploreGroup: "", exploreSort: "newest",
+      mediaTruncated: false, mediaRejected: 0,
+    };
+    const listingMetadata = new Map(), itemKey = (listing) => listing.mintId || listing.catalogId;
+    const marketNotice = () => "", renderExploreChips = () => {}, bindAppActions = () => {}, requestListingMetadata = () => {};
+    const emptyState = (title, body) => "<h2>" + title + "</h2><p>" + body + "</p>", skeletonCards = () => "";
+    const catalogMoreMarkup = () => state.catalogNextOffset !== null ? '<button data-action="explore-load-more">Load more</button>' : "";
+    const escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
+    const icons = { media: "" }, spriteIcon = () => "", formatBadge = () => "";
+    const ownedLabel = () => "", sellerByline = () => "";
+    const cardIdentityKey = (item) => item.chainNamespace + item.ledger + item.tokenId;
+    const formatMoney = () => ({ value: "", title: "" });
+    const cardStateName = () => "available";
+    ${names.map(pageFunction).join("\n")}
+    function renderMediaCard(listing) { return "<article>" + listing.displayName + "</article>"; }
+    state.catalogQuery = catalogItemsUrl(0);
+    renderExploreSections();
+    return els.storeSections.innerHTML;
+  `)();
+
+  const partial = renderSearch(2, false);
+  assert.match(partial, /No matches in loaded items/);
+  assert.doesNotMatch(partial, /No results/);
+  assert.match(partial, /Checked 2 loaded items\. More are available on the market\./);
+  assert.match(partial, /data-action="explore-load-more"/);
+
+  const scanning = renderSearch(2, true);
+  assert.match(scanning, /Searching more items…/);
+  assert.doesNotMatch(scanning, /No results/);
+  assert.match(scanning, /data-action="explore-load-more"/);
+
+  const exhausted = renderSearch(null, false);
+  assert.match(exhausted, /No results/);
+  assert.doesNotMatch(exhausted, /data-action="explore-load-more"/);
+});
+
 test("sections keep a clear gap between a shelf and the next title", () => {
   assert.match(STUDIO_CSS, /\.media-studio \.section:not\(:first-child\) \{ margin-top: 40px; \}/);
 });

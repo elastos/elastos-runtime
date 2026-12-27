@@ -4182,6 +4182,10 @@ button {
   gap: 20px;
 }
 
+:root[data-el-form-factor="phone"] .media-studio .explore-more-foot {
+  padding: 20px 0 max(96px, calc(24px + env(safe-area-inset-bottom, 0px)));
+}
+
 @media (max-width: 600px) {
   .store-main.media-studio {
     padding: 4px 12px 20px;
@@ -4411,5 +4415,9 @@ button {
   .media-studio .pc2-feed-grid {
     grid-template-columns: minmax(0, 1fr);
     gap: 20px;
+  }
+
+  .media-studio .explore-more-foot {
+    padding: 20px 0 max(96px, calc(24px + env(safe-area-inset-bottom, 0px)));
   }
 }

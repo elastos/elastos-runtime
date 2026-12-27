@@ -688,6 +688,7 @@ function buildShellDocument(appSrc, { creatorLaunch = false } = {}) {
     : "";
   return `<!doctype html>
 <html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
 <body style="margin:0">
   <iframe id="app" title="Marketplace" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" ${creatorLaunch ? "" : `src="${appSrc}"`} style="display:block;border:0;width:100%;height:100vh;${creatorLaunch ? "display:none" : ""}"></iframe>
   ${creatorFrameHtml}
@@ -746,6 +747,7 @@ function buildShellDocument(appSrc, { creatorLaunch = false } = {}) {
 function buildFixtureHtml(shellSrc) {
   return `<!doctype html>
 <html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
 <body style="margin:0">
   <iframe id="shell" title="Home shell" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" src="${shellSrc}" style="display:block;border:0;width:100%;height:100vh"></iframe>
   <script>
@@ -980,15 +982,15 @@ function startServer() {
       catalogPageSize: 2,
       mediaListings: [],
       catalogItems: [
-        ["0x11", "video", "3000000", 1790000800, "The Alpine Route", "Northlight Films"],
-        ["0x12", "video", "1500000", 1790000700, "Forms in Motion", "Studio Color"],
-        ["0x13", "video", "1200000", 1790000600, "Second Light", "Mara Chen"],
-        ["0x14", "audio", "2000000", 1790000500, "Blue Hour", "Night Radio"],
-        ["0x15", "audio", "2250000", 1790000400, "Wavelength", "Night Radio"],
-        ["0x16", "document", "4000000", 1790000300, "Between Peaks", "Northlight Press"],
-        ["0x17", "document", "4500000", 1790000200, "Valley Atlas", "Northlight Press"],
-        ["0x18", "image", "1000000", 1790000100, "Strata", "Studio Color"],
-      ].map(([tokenId, contentCategory, price, publishedAt, displayName, channelName]) => ({
+        ["0x11", "video", "3000000", 1790000800, "The Alpine Route", "Northlight Films", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbalp"],
+        ["0x12", "video", "1500000", 1790000700, "Forms in Motion", "Studio Color", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbfrm"],
+        ["0x13", "video", "1200000", 1790000600, "Second Light", "Mara Chen", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbsec"],
+        ["0x14", "audio", "2000000", 1790000500, "Blue Hour", "Night Radio", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbblu"],
+        ["0x15", "audio", "2250000", 1790000400, "Wavelength", "Night Radio", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbwav"],
+        ["0x16", "document", "4000000", 1790000300, "Between Peaks", "Northlight Press", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbpek"],
+        ["0x17", "document", "4500000", 1790000200, "Valley Atlas", "Northlight Press", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbatl"],
+        ["0x18", "image", "1000000", 1790000100, "Strata", "Studio Color", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbstr"],
+      ].map(([tokenId, contentCategory, price, publishedAt, displayName, channelName, metadataCid]) => ({
         ledger: marketExploreLedger,
         tokenId,
         displayName,
@@ -1001,6 +1003,7 @@ function startServer() {
         quantity: 5,
         publishedAt,
         sellerAddress: "0x" + "1".repeat(40),
+        metadataCid,
         item: { chain_namespace: "eip155:8453", network: "base", ledger: marketExploreLedger, token_id: tokenId },
         offers: [{ seller: "0x" + "1".repeat(40), price: "0x" + BigInt(price).toString(16), payToken: mediaPayToken, quantity: "0x5" }],
         cardAction: "buy",
@@ -1641,6 +1644,16 @@ function startServer() {
           marketCreatorLink].some((link) => url.pathname === `/content/${link.slice("elastos://".length)}/metadata.json`)) {
           json(response, { media: {} });
           return;
+        }
+        if (token === marketSortPaginationToken) {
+          const item = (state[token]?.catalogItems || []).find((entry) =>
+            entry.metadataCid && url.pathname === `/content/${entry.metadataCid}/metadata.json`);
+          if (item) {
+            // Delay metadata so requestListingMetadata() redraws after Load more restores focus.
+            await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+            json(response, { name: item.displayName });
+            return;
+          }
         }
         if (!token || !url.pathname.startsWith(`/content/${mediaMetadataCid}/`)) {
           response.writeHead(404, {
@@ -5345,23 +5358,106 @@ async function run() {
     await sortFrame.locator("#media-sort").selectOption("price-desc");
     await sortFrame.locator('#store-sections .pc2-feed-grid .card-title').filter({ hasText: "Valley Atlas" }).waitFor();
     eq(await readFeedTitles(), sortExpectedDesc.slice(0, 2), "price-desc page 1 starts with most expensive Document");
+    // Focus Load more ONCE and press Enter across 4 pages without refocusing,
+    // waiting past async metadata redraws after each page.
+    await sortFrame.locator('[data-action="explore-load-more"]').focus();
     for (const expectedCount of [4, 6, 8]) {
-      const moreBtn = sortFrame.locator('[data-action="explore-load-more"]');
-      await moreBtn.focus();
-      await moreBtn.press("Enter");
+      const metaBefore = requestLog.filter((entry) =>
+        entry.token === marketSortPaginationToken && entry.path?.endsWith("/metadata.json")).length;
+      await page.keyboard.press("Enter");
       await sortFrame.locator(`#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(${expectedCount})`).waitFor();
+      const targetMeta = metaBefore + 2;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const metaNow = requestLog.filter((entry) =>
+          entry.token === marketSortPaginationToken && entry.path?.endsWith("/metadata.json")).length;
+        if (metaNow >= targetMeta) break;
+        await page.waitForTimeout(25);
+      }
+      await page.waitForTimeout(140);
       eq(await readFeedTitles(), sortExpectedDesc.slice(0, expectedCount), `keyboard Load more reaches ${expectedCount} items in global price-desc order`);
-      const focusInside = await sortFrame.evaluate(() => document.activeElement !== document.body && document.activeElement !== null);
-      eq(focusInside, true, `keyboard focus stays inside Marketplace after page ${expectedCount / 2}`);
+      if (expectedCount < 8) {
+        const activeAction = await sortFrame.evaluate(() => document.activeElement?.dataset?.action || "");
+        eq(activeAction, "explore-load-more", `Load more keeps keyboard focus after async metadata redraw on page ${expectedCount / 2}`);
+      } else {
+        const focusInside = await sortFrame.evaluate(() => document.activeElement !== document.body && document.activeElement !== null);
+        eq(focusInside, true, "keyboard focus stays inside Marketplace after final page");
+      }
     }
     eq(await sortFrame.locator('[data-action="explore-load-more"]').count(), 0, "Load more disappears after last keyboard page");
 
+    // Search across unloaded pages: starting on page 1 (2 loaded, 8 total),
+    // searching "Valley Atlas" (on page 4) finds it without falsely showing "No results".
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketSortPaginationToken)}`);
+    const searchFrame = await waitForMarketplaceFrame(page);
+    await searchFrame.locator('[data-destination="media"]').click();
+    await searchFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(2)").waitFor();
+    const sawFalseNoResults = await searchFrame.evaluate(() => {
+      window.__sawNoResults = false;
+      const root = document.getElementById("store-sections");
+      if (root) {
+        const observer = new MutationObserver(() => {
+          if (/\bNo results\b/.test(root.textContent || "")) {
+            window.__sawNoResults = true;
+          }
+        });
+        observer.observe(root, { childList: true, subtree: true, characterData: true });
+        window.__noResultsObserver = observer;
+      }
+      return false;
+    });
+    assert(!sawFalseNoResults, "observer setup");
+    await searchFrame.locator("#search-input").fill("Valley Atlas");
+    await searchFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Valley Atlas" }).waitFor();
+    const falseNoResults = await searchFrame.evaluate(() => {
+      window.__noResultsObserver?.disconnect();
+      return Boolean(window.__sawNoResults);
+    });
+    eq(falseNoResults, false, "searching an item on page 4 never flashes 'No results'");
+    await searchFrame.locator("#search-input").fill("NoSuchReleaseXYZ");
+    await searchFrame.locator("#store-sections").filter({ hasText: "No results" }).waitFor();
+    eq(await searchFrame.locator('[data-action="explore-load-more"]').count(), 0, "Load more absent after exhausting search");
+    await searchFrame.locator("#search-input").fill("");
+    await searchFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+
+    // Phone touch pagination inside the real opaque sandboxed iframe.
+    const touchContext = await browser.newContext({ viewport: PHONE_VIEWPORT, hasTouch: true, isMobile: true });
+    try {
+      const touchPage = await touchContext.newPage();
+      touchPage.setDefaultTimeout(10000);
+      await touchPage.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketSortPaginationToken)}`);
+      const touchFrame = await waitForMarketplaceFrame(touchPage);
+      if (await touchFrame.locator('[data-destination="media"]').isVisible()) {
+        await touchFrame.locator('[data-destination="media"]').click();
+      }
+      await touchFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(2)").waitFor();
+      await setPhoneFormFactor(touchFrame, true);
+      if (await touchFrame.locator("#media-options-toggle").isVisible()) {
+        await touchFrame.locator("#media-options-toggle").click();
+      }
+      await touchFrame.locator("#media-sort").selectOption("price-asc");
+      await touchFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Strata" }).waitFor();
+      await touchPage.waitForTimeout(160);
+      const readTouchTitles = () => touchFrame.locator("#store-sections .pc2-feed-grid .card-title").allTextContents()
+        .then((list) => list.map((s) => s.trim()));
+      for (const expectedCount of [4, 6, 8]) {
+        const tapBtn = touchFrame.locator('[data-action="explore-load-more"]');
+        await tapBtn.tap();
+        await touchFrame.locator(`#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(${expectedCount})`).waitFor();
+        await touchPage.waitForTimeout(160);
+        eq(await readTouchTitles(), sortExpectedAsc.slice(0, expectedCount), `phone touch Load more reaches ${expectedCount} items`);
+      }
+      eq(await touchFrame.locator('[data-action="explore-load-more"]').count(), 0, "Load more disappears after last phone tap");
+    } finally {
+      await touchContext.close();
+    }
+
     await page.setViewportSize(PHONE_VIEWPORT);
-    await waitForFrameWidth(sortFrame, PHONE_VIEWPORT.width);
-    await setPhoneFormFactor(sortFrame, true);
-    await sortFrame.locator('.chip[data-filter="documents"]').click();
-    await sortFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Between Peaks" }).waitFor();
-    const docsPhone = await sortFrame.evaluate(() => {
+    await waitForFrameWidth(searchFrame, PHONE_VIEWPORT.width);
+    await setPhoneFormFactor(searchFrame, true);
+    await searchFrame.locator('.chip[data-filter="documents"]').click();
+    await searchFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Between Peaks" }).waitFor();
+    const docsPhone = await searchFrame.evaluate(() => {
       const grid = document.querySelector("#store-sections .pc2-feed-grid");
       const hasLegacyDocsGrid = Boolean(document.querySelector("#store-sections .grid.docs"));
       const cols = grid ? getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length : 0;
@@ -5385,9 +5481,9 @@ async function run() {
       assert(entry.scrollW <= entry.clientW + 1, `Documents phone label truncated: ${JSON.stringify(entry)}`);
     }
     for (const filter of ["videos", "musics", "images"]) {
-      await sortFrame.locator(`.chip[data-filter="${filter}"]`).click();
-      await sortFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
-      const check = await sortFrame.evaluate(() => {
+      await searchFrame.locator(`.chip[data-filter="${filter}"]`).click();
+      await searchFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+      const check = await searchFrame.evaluate(() => {
         const grid = document.querySelector("#store-sections .pc2-feed-grid");
         return {
           cols: grid ? getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length : 0,
@@ -5397,9 +5493,9 @@ async function run() {
       eq(check.cols, 1, `${filter} must render 1 column on phone`);
       eq(check.overflowX, false, `${filter} must not overflow horizontally on phone`);
     }
-    await sortFrame.locator('[data-action="explore-all"]').click();
-    await sortFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
-    await setPhoneFormFactor(sortFrame, false);
+    await searchFrame.locator('[data-action="explore-all"]').click();
+    await searchFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+    await setPhoneFormFactor(searchFrame, false);
 
     assert(notFoundPaths.length === 0, "Marketplace layout smoke hit unexpected fixture paths", notFoundPaths);
     // An item that published no metadata document answers 404, and the shelf

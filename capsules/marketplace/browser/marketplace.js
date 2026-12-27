@@ -193,6 +193,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // Which market read is the latest. An older read that lands after a newer
   // one started (a refresh during the first load) changes nothing.
   let catalogReadSeq = 0;
+  const MAX_SEARCH_AUTO_PAGES = 16;
+  let searchScanSeq = 0;
+  let searchScanTimer = 0;
   let mediaReadSeq = 0;
   let myListingsRead = null;
   let shellVisible = true;
@@ -465,6 +468,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   els.searchInput.addEventListener("input", (event) => {
       state.search = event.target.value.trim().toLowerCase();
       renderSections();
+      if (state.search && catalogShelf() && state.catalogNextOffset !== null) {
+        scheduleCatalogSearchScan();
+      } else {
+        cancelCatalogSearchScan();
+      }
     });
     document.querySelectorAll("[data-destination]").forEach((node) => {
       if (node.closest("#category-list") || node.closest("#media-tabs")) {
@@ -881,7 +889,45 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // market that fails to answer is asked once more after CATALOG_RETRY_MS,
   // and Explore keeps its loading state through the wait. A read a person
   // asked for (refresh, Try again) is made once.
+  function cancelCatalogSearchScan() {
+    searchScanSeq += 1;
+    if (searchScanTimer) {
+      window.clearTimeout(searchScanTimer);
+      searchScanTimer = 0;
+    }
+  }
+
+  function scheduleCatalogSearchScan() {
+    cancelCatalogSearchScan();
+    if (!state.search || !catalogShelf() || state.catalogNextOffset === null) {
+      return;
+    }
+    const scanId = searchScanSeq;
+    searchScanTimer = window.setTimeout(async () => {
+      searchScanTimer = 0;
+      let pages = 0;
+      while (
+        scanId === searchScanSeq
+        && pages < MAX_SEARCH_AUTO_PAGES
+        && state.search
+        && catalogShelf()
+        && state.catalogNextOffset !== null
+        && !state.catalogLoading
+      ) {
+        if (state.catalogLoadingMore) {
+          break;
+        }
+        pages += 1;
+        const ok = await loadMoreCatalog({ fromSearch: true });
+        if (!ok) {
+          break;
+        }
+      }
+    }, 50);
+  }
+
   async function loadCatalogItems({ retryOnce = false } = {}) {
+    cancelCatalogSearchScan();
     const read = ++catalogReadSeq;
     const current = () => read === catalogReadSeq;
     state.catalogLoading = true;
@@ -909,6 +955,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         state.catalogLoaded = true;
         state.catalogLoading = false;
         state.catalogReadAt = Date.now();
+        if (state.search && catalogShelf() && state.catalogNextOffset !== null) {
+          scheduleCatalogSearchScan();
+        }
       }
     }
   }
@@ -944,19 +993,23 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   // The market's next page, added below the rows already shown. A fresh read
   // (another order or kind) started meanwhile wins, and this one is dropped.
-  async function loadMoreCatalog() {
-    if (state.catalogLoading || state.catalogLoadingMore || state.catalogNextOffset === null) {
-      return;
+  async function loadMoreCatalog({ fromSearch = false } = {}) {
+    if (!fromSearch) {
+      cancelCatalogSearchScan();
     }
-    const loadMoreFocused = document.activeElement?.dataset?.action === "explore-load-more";
+    if (state.catalogLoading || state.catalogLoadingMore || state.catalogNextOffset === null) {
+      return false;
+    }
+    const loadMoreFocused = !fromSearch && document.activeElement?.dataset?.action === "explore-load-more";
     const prevCount = state.catalog.length;
     const read = catalogReadSeq;
     const current = () => read === catalogReadSeq;
+    let answered = false;
     state.catalogLoadingMore = true;
     renderSections();
     try {
-      const answered = await readCatalogOnce(current, { append: true });
-      if (!answered && current()) {
+      answered = await readCatalogOnce(current, { append: true });
+      if (!answered && current() && !fromSearch) {
         showToast("Couldn’t load more items. Try again.", true);
       }
     } finally {
@@ -967,21 +1020,22 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (loadMoreFocused) {
           const nextMore = els.storeSections?.querySelector?.('[data-action="explore-load-more"]');
           if (nextMore && !nextMore.disabled) {
-            nextMore.focus();
+            nextMore.focus({ preventScroll: true });
           } else {
             const cards = els.storeSections?.querySelectorAll?.(".pc2-feed-grid > .card.pc2-card") || [];
             const targetCard = cards[prevCount] || cards[cards.length - 1];
             const focusable = targetCard?.querySelector?.("button:not([disabled]), a[href], [tabindex]");
             if (focusable) {
-              focusable.focus();
+              focusable.focus({ preventScroll: true });
             } else if (els.storeSections?.focus) {
               if (!els.storeSections.hasAttribute?.("tabindex")) els.storeSections.setAttribute?.("tabindex", "-1");
-              els.storeSections.focus();
+              els.storeSections.focus({ preventScroll: true });
             }
           }
         }
       }
     }
+    return Boolean(answered);
   }
 
   // One read of the market. True when the market answered -- with items, or
@@ -1712,16 +1766,27 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   function renderSections() {
     // Access and metadata can change while someone is using a card. Keep
     // their place, but take the available actions from the new card.
+    const activeEl = document.activeElement;
     const menu = els.storeSections.querySelector?.('[data-action="card-menu"][aria-expanded="true"]')
       || els.storeSections.querySelector?.('[data-action="card-menu"]:focus');
-    const focusedAction = menu?.parentElement.contains(document.activeElement)
-      ? document.activeElement.dataset.action : null;
-    const activeOpen = document.activeElement?.matches?.('.card-actions [data-action="open-media"]')
-      && els.storeSections.contains(document.activeElement)
-      ? document.activeElement
+    const focusedAction = menu?.parentElement.contains(activeEl)
+      ? activeEl.dataset.action : null;
+    const activeOpen = activeEl?.matches?.('.card-actions [data-action="open-media"]')
+      && els.storeSections.contains(activeEl)
+      ? activeEl
       : null;
     const open = state.mediaTab === "mine"
       && (activeOpen || els.storeSections.querySelector?.('.card-actions [data-action="open-media"]:focus'));
+    const focusedStoreAction = activeEl && els.storeSections.contains?.(activeEl)
+      && ["explore-load-more", "retry-market", "explore-all"].includes(activeEl.dataset?.action)
+      ? activeEl.dataset.action
+      : null;
+    const activeCard = !focusedStoreAction && activeEl && els.storeSections.contains?.(activeEl)
+      ? activeEl.closest?.(".pc2-card")
+      : null;
+    const focusedCardTarget = activeCard && activeCard.dataset?.id && activeEl.dataset?.action
+      ? { id: activeCard.dataset.id, action: activeEl.dataset.action }
+      : null;
     drawSections();
     if (open && !open.isConnected) focusListing(open.dataset.mint);
     if (menu && !menu.isConnected) {
@@ -1733,6 +1798,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             .find(button => button.dataset.action === focusedAction);
           (action || trigger).focus({ preventScroll: true });
         }
+      }
+    }
+    if (activeEl && !activeEl.isConnected && !open && !(menu && focusedAction)) {
+      if (focusedStoreAction) {
+        const target = els.storeSections.querySelector?.(`[data-action="${focusedStoreAction}"]:enabled`);
+        target?.focus?.({ preventScroll: true });
+      } else if (focusedCardTarget) {
+        const cards = Array.from(els.storeSections.querySelectorAll?.(".pc2-card") || []);
+        const card = cards.find((node) => node.dataset?.id === focusedCardTarget.id);
+        const btn = Array.from(card?.querySelectorAll?.("button:enabled, a[href]") || [])
+          .find((node) => node.dataset?.action === focusedCardTarget.action);
+        btn?.focus?.({ preventScroll: true });
       }
     }
   }
@@ -2153,6 +2230,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         bindAppActions(els.storeSections);
         return;
       }
+      if (state.search && market && state.catalogNextOffset !== null) {
+        const loadedCount = state.catalog.length;
+        const totalCount = state.catalogTotal !== null ? Math.max(state.catalogTotal, loadedCount) : loadedCount;
+        renderExploreChips(new Map(), totalCount);
+        els.storeSections.innerHTML = notice + marketNotice() + emptyState(
+          state.catalogLoadingMore ? "Searching more items…" : "No matches in loaded items",
+          `Checked ${loadedCount} loaded ${loadedCount === 1 ? "item" : "items"}. More are available on the market.`,
+          icons.media,
+        ) + catalogMoreMarkup();
+        bindAppActions(els.storeSections);
+        return;
+      }
       els.storeSections.innerHTML = notice + marketNotice() + emptyState(
         state.search
           ? "No results"
@@ -2203,7 +2292,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         "Nothing of that kind",
         "This shelf holds nothing in the kind you picked.",
         icons.media,
-      );
+      ) + (market && state.catalogNextOffset !== null ? catalogMoreMarkup() : "");
       bindAppActions(els.storeSections);
       return;
     }
@@ -3124,8 +3213,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // matched as it is shown as well as in full, so typing what is on the
       // card finds the card.
       const money = formatMoney(listing);
+      const metaTitle = (typeof listingMetadata !== "undefined" && typeof itemKey === "function"
+        ? listingMetadata.get(itemKey(listing))?.title
+        : "") || "";
       const haystack = [
         listing.displayName,
+        metaTitle,
+        listing.channelName || "",
         listing.mimeType,
         listing.codecs || "",
         `quantity ${uint256Decimal(listing.quantity)}`,
