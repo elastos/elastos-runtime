@@ -104,22 +104,21 @@ function myListingsPage(count, width) {
   `)();
 }
 
-test("My listings always leaves a way to add: the Add tile in the row, or See all", () => {
-  // 980 px holds three wide cards.
+test("My listings always renders a unified grid with the Add tile", () => {
   const roomy = myListingsPage(2, 980);
   assert.equal((roomy.match(/<article>/g) || []).length, 2);
+  assert.match(roomy, /class="grid videos pc2-feed-grid"/);
   assert.match(roomy, /class="add-tile"/);
   assert.doesNotMatch(roomy, /data-action="explore-more"/);
   const full = myListingsPage(3, 980);
-  assert.equal((full.match(/<article>/g) || []).length, 3, "a full row keeps its three cards");
-  assert.doesNotMatch(full, /class="add-tile"/);
-  assert.match(full, /data-action="explore-more"/, "a row the Add tile no longer fits offers See all, where it is");
+  assert.equal((full.match(/<article>/g) || []).length, 3);
+  assert.match(full, /class="add-tile"/);
   const more = myListingsPage(5, 980);
-  assert.equal((more.match(/<article>/g) || []).length, 3);
-  assert.match(more, /data-action="explore-more"/);
+  assert.equal((more.match(/<article>/g) || []).length, 5);
+  assert.match(more, /class="add-tile"/);
 });
 
-test("the All landing titles each kind with the market's count and asks covers for every card shown", () => {
+test("the All landing renders one unified PC2 grid and asks covers for every card shown", () => {
   const names = ["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "catalogShelf",
     "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings", "marketKindShelves",
     "exploreGroupFor", "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey",
@@ -150,7 +149,7 @@ test("the All landing titles each kind with the market's count and asks covers f
     const listingMetadata = new Map(), itemKey = (listing) => listing.mintId || listing.catalogId;
     const marketNotice = () => "", renderExploreChips = () => {}, bindAppActions = () => {};
     const requestListingMetadata = (listings) => asked.push(...listings.map(itemKey));
-    const emptyState = (title) => title, skeletonCards = () => "";
+    const emptyState = (title) => title, skeletonCards = () => "", catalogMoreMarkup = () => "";
     const escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
     const icons = { media: "" }, spriteIcon = () => "", formatBadge = () => "";
     const ownedLabel = () => "", sellerByline = () => "";
@@ -161,12 +160,11 @@ test("the All landing titles each kind with the market's count and asks covers f
     renderExploreSections();
     return { html: els.storeSections.innerHTML, asked };
   `)();
-  assert.match(page.html, /Videos <span class="n">71<\/span>/);
-  assert.match(page.html, /Documents <span class="n">21<\/span>/, "the market's 20 documents and this Home's own one");
-  // 2600 px holds 8 videos (300 px) and 12 documents (196 px).
-  assert.equal((page.html.match(/<article>videos /g) || []).length, 8);
-  assert.equal((page.html.match(/<article>(documents |own pdf)/g) || []).length, 12);
-  assert.equal(page.asked.length, 20, "every card shown has its cover asked for");
+  assert.match(page.html, /class="grid videos pc2-feed-grid"/);
+  assert.doesNotMatch(page.html, /data-action="explore-more"/);
+  assert.equal((page.html.match(/<article>videos /g) || []).length, 12);
+  assert.equal((page.html.match(/<article>(documents |own pdf)/g) || []).length, 13);
+  assert.equal(page.asked.length, 25, "every card shown has its cover asked for");
   assert.ok(page.asked.includes("documents10"), "a card past the first twenty still gets its cover");
 });
 
@@ -207,7 +205,7 @@ test("a scrollbar coming and going leaves the shelf's width alone", () => {
   assert.match(main, /scrollbar-gutter: stable;/);
 });
 
-test("a row leads with the purchases under way, so one never waits behind See all", () => {
+test("unified PC2 Feed leads with purchases under way", () => {
   const order = new Function("pendingMediaBuys", `
     ${["purchaseUnderWay", "purchasesFirst"].map(pageFunction).join("\n")}
     return (listings) => purchasesFirst(listings).map((listing) => listing.mintId);
@@ -220,5 +218,5 @@ test("a row leads with the purchases under way, so one never waits behind See al
     ["c", "d", "a", "b", "e", "f"],
     "under way first, in market order; a declined or finished purchase keeps its place",
   );
-  assert.match(pageFunction("renderExploreSections"), /const row = purchasesFirst\(group\.listings\)\.slice\(0, fits\);/);
+  assert.match(pageFunction("renderExploreSections"), /purchasesFirst\(/);
 });

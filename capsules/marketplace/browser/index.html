@@ -9,8 +9,8 @@
   <link rel="stylesheet" href="./elastos-ui.css">
   <script type="module" src="./model-management.js?v=download-progress-20261112"></script>
   <script src="./elastos-drawer.js"></script>
-  <link rel="stylesheet" href="media-studio.css?v=marketplace-20261226b">
-  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261226b">
+  <link rel="stylesheet" href="media-studio.css?v=marketplace-20261227a">
+  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261227a">
 </head>
 <body>
   <!-- The design's own icon sprite, from `media-studio.html`, so the shelf
@@ -62,15 +62,45 @@
       </label>
 
       <nav class="store-nav" aria-label="Marketplace" data-el-drawer-close>
-        <button type="button" class="store-nav-item" data-destination="media" hidden>
-          <span class="store-nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="5" width="18" height="14" rx="2"></rect>
-              <path d="m10 9 5 3-5 3V9Z" fill="currentColor" stroke="none"></path>
-            </svg>
-          </span>
-          <span class="store-nav-label-text">Media</span>
-        </button>
+        <div id="media-tabs" class="media-sidebar-tabs" role="tablist" aria-label="Media views" hidden>
+          <button
+            role="tab"
+            aria-selected="false"
+            type="button"
+            class="store-nav-item media-sidebar-tab"
+            data-destination="media"
+            data-media-tab="explore"
+          >
+            <span class="store-nav-icon" aria-hidden="true">
+              <svg class="icon" aria-hidden="true"><use href="#i-media"/></svg>
+            </span>
+            <span class="store-nav-label-text">Feed</span>
+          </button>
+          <button
+            role="tab"
+            aria-selected="false"
+            type="button"
+            class="store-nav-item media-sidebar-tab"
+            data-media-tab="shops"
+          >
+            <span class="store-nav-icon" aria-hidden="true">
+              <svg class="icon" aria-hidden="true"><use href="#i-shop"/></svg>
+            </span>
+            <span class="store-nav-label-text">Channels</span>
+          </button>
+          <button
+            role="tab"
+            aria-selected="false"
+            type="button"
+            class="store-nav-item media-sidebar-tab"
+            data-media-tab="mine"
+          >
+            <span class="store-nav-icon" aria-hidden="true">
+              <svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg>
+            </span>
+            <span class="store-nav-label-text">My listings</span>
+          </button>
+        </div>
         <button
           type="button"
           class="store-nav-item selected"
@@ -106,64 +136,69 @@
       <div class="store-main-head">
         <button type="button" class="el-drawer-toggle" data-el-drawer-toggle="store-sidebar" aria-label="Show sidebar"></button>
         <h1 id="store-title" class="store-title">Home apps</h1>
+        <div id="media-view-picker" class="media-view-picker hidden">
+          <button id="media-view-trigger" class="feed-select" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="media-view-menu">
+            <span id="media-view-label">Feed</span>
+          </button>
+          <div id="media-view-menu" class="media-view-menu" role="menu" hidden>
+            <button role="menuitemradio" aria-checked="true" type="button" data-media-view="explore">Feed</button>
+            <button role="menuitemradio" aria-checked="false" type="button" data-media-view="shops">Channels</button>
+            <button role="menuitemradio" aria-checked="false" type="button" data-media-view="mine">My listings</button>
+          </div>
+        </div>
+        <button id="import-listing-toggle" class="btn btn-sm import-listing-toggle hidden" type="button" aria-expanded="false" aria-controls="import-listing" title="Open listing link" aria-label="Open link">
+          <svg class="icon" style="width:15px;height:15px" aria-hidden="true"><use href="#i-link"/></svg>
+          <span>Link</span>
+        </button>
         <div id="store-mode-switch" class="store-mode-switch" role="group" aria-label="Marketplace view" hidden>
           <button type="button" class="store-mode-pill" data-quick-destination="media" aria-pressed="false">Media</button>
           <button type="button" class="store-mode-pill" data-quick-destination="discover" aria-pressed="false">Apps</button>
         </div>
-      </div>
-      <!-- Media is three surfaces behind one title: the items this Home can
-           open, the channels that publish them, and the ones it listed
-           itself. They load separately, because one being unreachable must
-           not hide the others. -->
-      <div id="media-head" class="page-head media-head hidden">
-        <nav id="media-tabs" class="segmented" role="tablist" aria-label="Media views">
-          <button role="tab" aria-selected="true" type="button" data-media-tab="explore">Feed</button>
-          <button role="tab" aria-selected="false" type="button" data-media-tab="shops">Channels</button>
-          <button role="tab" aria-selected="false" type="button" data-media-tab="mine">My listings</button>
-        </nav>
-        <button id="import-listing-toggle" class="btn btn-sm import-listing-toggle" type="button" aria-expanded="false" aria-controls="import-listing" title="Open listing link" aria-label="Open link">
-          <svg class="icon" style="width:15px;height:15px" aria-hidden="true"><use href="#i-link"/></svg>
-          <span>Link</span>
-        </button>
-        <!-- Items listed on another Home reach this one by their link. The
-             control lives in the page rather than in the rendered shelf so
-             that a refresh finishing mid-typing cannot empty the field. -->
-        <form id="import-listing" class="add-form hidden" autocomplete="off">
-          <div class="add-field">
-            <label class="add-input" for="import-listing-uri">
-              <svg class="icon" style="width:16px;height:16px" aria-hidden="true"><use href="#i-link"/></svg>
-              <span class="sr-only">Listing link</span>
-              <input
-                id="import-listing-uri"
-                type="text"
-                name="listing_uri"
-                inputmode="url"
-                placeholder="Paste a listing link"
-                spellcheck="false"
-                autocomplete="off"
-                aria-describedby="import-listing-hint"
-              >
-            </label>
-            <p id="import-listing-hint" class="add-hint sr-only">Paste an elastos:// link or a listing URL to see the item and available offers.</p>
-          </div>
-          <button id="import-listing-submit" class="btn btn-sm" type="submit">Open link</button>
-        </form>
+        <!-- Media link import sits inline with the title on desktop and
+             expands cleanly below the bar on mobile when toggled open. -->
+        <div id="media-head" class="page-head media-head hidden">
+          <form id="import-listing" class="add-form hidden" autocomplete="off">
+            <div class="add-field">
+              <label class="add-input" for="import-listing-uri">
+                <svg class="icon" style="width:16px;height:16px" aria-hidden="true"><use href="#i-link"/></svg>
+                <span class="sr-only">Listing link</span>
+                <input
+                  id="import-listing-uri"
+                  type="text"
+                  name="listing_uri"
+                  inputmode="url"
+                  placeholder="Paste a listing link"
+                  spellcheck="false"
+                  autocomplete="off"
+                  aria-describedby="import-listing-hint"
+                >
+              </label>
+              <p id="import-listing-hint" class="add-hint sr-only">Paste an elastos:// link or a listing URL to see the item and available offers.</p>
+            </div>
+            <button id="import-listing-submit" class="btn btn-sm" type="submit">Open link</button>
+          </form>
+        </div>
       </div>
       <div id="media-toolbar" class="toolbar hidden">
         <div id="media-chips" class="chips" role="group" aria-label="Filter by type"></div>
-        <button id="media-refresh" class="btn btn-icon" type="button" data-action="refresh-media"
-                title="Read the market again" aria-label="Refresh">
-          <svg class="icon" style="width:16px;height:16px" aria-hidden="true"><use href="#i-refresh"/></svg>
+        <button id="media-options-toggle" class="btn btn-icon media-options-toggle" type="button" aria-label="Sort and refresh" aria-haspopup="true" aria-expanded="false" aria-controls="media-options-pane">
+          <svg class="icon" style="width:18px;height:18px" aria-hidden="true"><path d="M3 6h8m4 0h6M3 17h3m4 0h11"/><circle cx="13" cy="6" r="2"/><circle cx="8" cy="17" r="2"/></svg>
         </button>
-        <label class="toolbar-sort">
-          <span class="sr-only">Sort</span>
-          <select id="media-sort" class="select">
-            <option value="newest">Newest first</option>
-            <option value="listed">Recently listed</option>
-            <option value="price-asc">Price: low to high</option>
-            <option value="price-desc">Price: high to low</option>
-          </select>
-        </label>
+        <div id="media-options-pane" class="media-options-pane">
+          <button id="media-refresh" class="btn btn-icon" type="button" data-action="refresh-media"
+                  title="Read the market again" aria-label="Refresh">
+            <svg class="icon" style="width:16px;height:16px" aria-hidden="true"><use href="#i-refresh"/></svg>
+          </button>
+          <label class="toolbar-sort">
+            <span class="sr-only">Sort</span>
+            <select id="media-sort" class="select">
+              <option value="newest">Newest first</option>
+              <option value="listed">Recently listed</option>
+              <option value="price-asc">Price: low to high</option>
+              <option value="price-desc">Price: high to low</option>
+            </select>
+          </label>
+        </div>
       </div>
       <section id="loading-state" class="store-loading" aria-label="Loading"></section>
       <section id="load-error" class="store-error hidden" aria-live="polite"></section>
@@ -209,6 +244,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="marketplace.js?v=marketplace-20261226b"></script>
+  <script type="module" src="marketplace.js?v=marketplace-20261227a"></script>
 </body>
 </html>

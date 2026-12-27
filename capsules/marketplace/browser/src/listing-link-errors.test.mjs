@@ -192,7 +192,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
     const catalogActionButton = () => "catalog-card", catalogCardMenu = () => "";
     const pendingMarketDownloads = new Set(), catalogListingLoading = new Set();
     const formatMoney = (item) => ({ value: item.price, title: "" });
-    const skeletonCards = () => "", addCardTile = () => "";
+    const skeletonCards = () => "", addCardTile = () => "", cardMenuMarkup = () => "", catalogMoreMarkup = () => "";
     const legacyListingUriFromLink = (value) => value;
     const publicError = (value) => value, escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
     const icons = { media: "" }, spriteIcon = () => "", formatBadge = () => "MP4";

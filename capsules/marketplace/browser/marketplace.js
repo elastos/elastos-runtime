@@ -267,8 +267,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     searchInput: document.querySelector("#search-input"),
     mediaHead: document.querySelector("#media-head"),
     mediaTabs: document.querySelector("#media-tabs"),
+    mediaViewPicker: document.querySelector("#media-view-picker"),
+    mediaViewTrigger: document.querySelector("#media-view-trigger"),
+    mediaViewLabel: document.querySelector("#media-view-label"),
+    mediaViewMenu: document.querySelector("#media-view-menu"),
     mediaToolbar: document.querySelector("#media-toolbar"),
     mediaChips: document.querySelector("#media-chips"),
+    mediaOptionsToggle: document.querySelector("#media-options-toggle"),
+    mediaOptionsPane: document.querySelector("#media-options-pane"),
     mediaSort: document.querySelector("#media-sort"),
     importForm: document.querySelector("#import-listing"),
     importToggle: document.querySelector("#import-listing-toggle"),
@@ -461,7 +467,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       renderSections();
     });
     document.querySelectorAll("[data-destination]").forEach((node) => {
-      if (node.closest("#category-list")) {
+      if (node.closest("#category-list") || node.closest("#media-tabs")) {
         return;
       }
       node.addEventListener("click", () => {
@@ -476,7 +482,41 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       });
     });
     els.mediaTabs.querySelectorAll("[data-media-tab]").forEach((node) => {
-      node.addEventListener("click", () => selectMediaTab(node.dataset.mediaTab));
+      node.addEventListener("click", () => {
+        userSelectedDestination = true;
+        const tab = node.dataset.mediaTab;
+        if (state.destination !== "media") {
+          selectDestination("media", { silent: true });
+          selectMediaTab(tab, { force: true });
+        } else {
+          selectMediaTab(tab);
+        }
+      });
+    });
+    els.mediaViewTrigger?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const opening = Boolean(els.mediaViewMenu?.hidden);
+      closeMediaPopovers();
+      if (opening && els.mediaViewMenu) {
+        els.mediaViewMenu.hidden = false;
+        els.mediaViewTrigger.setAttribute("aria-expanded", "true");
+      }
+    });
+    els.mediaViewMenu?.querySelectorAll("[data-media-view]").forEach((node) => {
+      node.addEventListener("click", (event) => {
+        event.stopPropagation();
+        closeMediaPopovers();
+        selectMediaTab(node.dataset.mediaView);
+      });
+    });
+    els.mediaOptionsToggle?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const opening = !els.mediaOptionsPane?.classList.contains("is-open");
+      closeMediaPopovers();
+      if (opening && els.mediaOptionsPane) {
+        els.mediaOptionsPane.classList.add("is-open");
+        els.mediaOptionsToggle.setAttribute("aria-expanded", "true");
+      }
     });
     // The toolbar is in the page rather than rendered, so its controls are
     // bound here. `bindAppActions` only reaches markup this app drew.
@@ -501,10 +541,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     });
     document.addEventListener("keydown", (event) => {
       if (els.feeReplacementDialog?.open || els.previewDialog.open) return;
-      if (event.key === "Escape" && document.querySelector(".menu-list:not([hidden])")) {
+      if (event.key === "Escape" && (document.querySelector(".menu-list:not([hidden])")
+        || (els.mediaViewMenu && !els.mediaViewMenu.hidden)
+        || els.mediaOptionsPane?.classList.contains("is-open"))) {
         event.preventDefault();
         const trigger = document.activeElement?.closest(".menu")?.querySelector('[aria-expanded="true"]');
         closeCardMenus();
+        closeMediaPopovers();
         trigger?.focus({ preventScroll: true });
         return;
       }
@@ -554,6 +597,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     document.addEventListener("click", (event) => {
       if (!event.target.closest(".menu")) {
         closeCardMenus();
+      }
+      if (!event.target.closest("#media-view-picker")
+          && !event.target.closest("#media-options-pane")
+          && !event.target.closest("#media-options-toggle")) {
+        closeMediaPopovers();
       }
     }, true);
     window.addEventListener("message", handleTrustedHomeMessage);
@@ -1301,6 +1349,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     document.querySelectorAll('[data-destination="media"]').forEach((node) => {
       node.hidden = !state.protectedContent;
     });
+    if (els.mediaTabs) {
+      els.mediaTabs.hidden = !state.protectedContent;
+    }
     if (els.storeModeSwitch) {
       els.storeModeSwitch.hidden = !state.protectedContent;
     }
@@ -1311,6 +1362,21 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (!state.protectedContent && state.destination === "media") selectDestination("discover", { silent: true });
   }
 
+  function mediaViewLabel(tab) {
+    if (tab === "shops") return "Channels";
+    if (tab === "mine") return "My listings";
+    return "Feed";
+  }
+
+  function closeMediaPopovers() {
+    if (els.mediaViewMenu) {
+      els.mediaViewMenu.hidden = true;
+    }
+    els.mediaViewTrigger?.setAttribute("aria-expanded", "false");
+    els.mediaOptionsPane?.classList.remove("is-open");
+    els.mediaOptionsToggle?.setAttribute("aria-expanded", "false");
+  }
+
   function normalizeDestination(id) {
     if (id === "media") return state.protectedContent ? "media" : "discover";
     if (id === "installed") return "installed";
@@ -1319,7 +1385,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function destinationTitle(id) {
-    if (id === "media") return "Media";
+    if (id === "media") return mediaViewLabel(state.mediaTab);
     if (id === "installed") return "Installed";
     const category = categories.find((entry) => entry.id === id);
     if (category) return category.label;
@@ -1352,6 +1418,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // page, because both surfaces render into the same sections element.
     els.storeMain.classList.toggle("media-studio", onMedia);
     els.mediaHead.classList.toggle("hidden", !onMedia);
+    els.mediaViewPicker?.classList.toggle("hidden", !onMedia);
+    if (!onMedia) {
+      closeMediaPopovers();
+    }
     syncMediaTabSelection();
     syncMediaChrome(onMedia);
     if (!options.silent) {
@@ -1422,9 +1492,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return button?.closest(".card");
   }
 
-  function selectMediaTab(id) {
+  function selectMediaTab(id, { force = false } = {}) {
     const next = normalizeMediaTab(id);
-    if (next === state.mediaTab && next !== "mine") {
+    if (!force && next === state.mediaTab && next !== "mine") {
       // The tab a person is already on still takes them back to the whole of
       // it. Pressing Explore while inside one of its sections is how anyone
       // would expect to leave that section.
@@ -1440,6 +1510,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     state.exploreGroup = "";
     state.exploreFilter = "all";
     state.selectedShop = "";
+    closeMediaPopovers();
+    if (els.storeTitle && state.destination === "media") {
+      els.storeTitle.textContent = mediaViewLabel(state.mediaTab);
+    }
     syncMediaTabSelection();
     syncMediaChrome(true);
     // The surface a person left must not still be in the page while the one
@@ -1555,10 +1629,21 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function syncMediaTabSelection() {
+    const onMedia = state.destination === "media";
     els.mediaTabs.querySelectorAll("[data-media-tab]").forEach((node) => {
-      const selected = node.dataset.mediaTab === state.mediaTab;
+      const selected = onMedia && node.dataset.mediaTab === state.mediaTab;
       node.classList.toggle("selected", selected);
       node.setAttribute("aria-selected", selected ? "true" : "false");
+      if (selected) node.setAttribute("aria-current", "page");
+      else node.removeAttribute("aria-current");
+    });
+    if (els.mediaViewLabel) {
+      els.mediaViewLabel.textContent = mediaViewLabel(state.mediaTab);
+    }
+    els.mediaViewMenu?.querySelectorAll("[data-media-view]").forEach((node) => {
+      const checked = node.dataset.mediaView === state.mediaTab;
+      node.setAttribute("aria-checked", checked ? "true" : "false");
+      node.classList.toggle("selected", checked);
     });
   }
 
@@ -1851,9 +1936,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     els.storeSections.innerHTML = `
       <section class="store-section">
-        <div class="store-section-head">
-          <h2 class="store-section-title">Channels</h2>
-        </div>
         <div class="store-row-grid">
           ${shops.map(renderShopRow).join("")}
         </div>
@@ -1877,11 +1959,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return sortExploreListings(out);
   }
 
+  function channelCategoryLabel(category) {
+    const key = String(category || "").trim().toLowerCase();
+    const known = { musics: "Audio", music: "Audio", audio: "Audio", audios: "Audio", videos: "Videos", video: "Video", documents: "Documents", document: "Document", images: "Images", image: "Image", other: "Other" };
+    return known[key] || titleCase(category);
+  }
+
   function renderChannelDetail(shop) {
     const itemLabel = shop.itemsCount === 1 ? "1 item" : `${shop.itemsCount} items`;
     const items = channelItemsFor(shop.address);
     const categories = shop.categories
-      .map((category) => `<span class="store-row-fact">${escapeHtml(titleCase(category))}</span>`)
+      .map((category) => `<span class="store-row-fact">${escapeHtml(channelCategoryLabel(category))}</span>`)
       .join("");
     els.storeSections.innerHTML = `
       <section class="store-section channel-detail">
@@ -1926,7 +2014,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   function renderShopRow(shop) {
     const itemLabel = shop.itemsCount === 1 ? "1 item" : `${shop.itemsCount} items`;
     const categories = shop.categories
-      .map((category) => `<span class="store-row-fact">${escapeHtml(titleCase(category))}</span>`)
+      .map((category) => `<span class="store-row-fact">${escapeHtml(channelCategoryLabel(category))}</span>`)
       .join("");
     return `
       <article class="store-row store-row-static store-row-shop" data-shop="${escapeAttr(shop.address)}">
@@ -2159,35 +2247,35 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     const localSection = exploreLocalSectionMarkup(filteredLocalShelf);
-    // One row per kind, filled with what this page holds of it -- never a
-    // placeholder -- and the rest behind See all. My listings keeps its Add
-    // tile in the row while the row has room for it, and See all -- whose
-    // full view always has it -- once it has not.
-    // Covers are asked for exactly the cards on screen, however many a row
-    // holds.
-    const shownCards = [...filteredLocalShelf];
-    els.storeSections.innerHTML = notice + marketNotice() + localSection + groups.map((group) => {
-      const fits = shelfCapacity(group.shape) || group.limit;
-      const addTile = state.mediaTab === "mine" && group.listings.length < fits;
-      const count = group.count ?? group.listings.length;
-      const row = purchasesFirst(group.listings).slice(0, fits);
-      shownCards.push(...row);
-      return `
-      <section class="section">
-        <div class="section-head">
-          <h2>${escapeHtml(group.title)} <span class="n">${count}</span></h2>
-          ${count > fits || (market && state.catalogNextOffset !== null)
-            || (state.mediaTab === "mine" && !addTile)
-            ? `<button type="button" class="store-see-all" data-action="explore-more" data-group="${escapeAttr(group.id)}">See all</button>`
-            : ""}
+    // Unified PC2 Feed grid: interleave media kinds cleanly in one responsive
+    // grid (3 columns at 1040 px desktop, 1 column on phone) with active
+    // purchases leading and full uncropped artwork.
+    const unifiedSource = state.exploreGroup
+      ? opened.listings
+      : state.exploreFilter === "all"
+      ? marketShelf
+      : groups.flatMap((group) => group.listings);
+    const ordered = state.mediaTab === "mine"
+      ? purchasesFirst(unifiedSource)
+      : purchasesFirst(market ? unifiedSource : sortExploreListings(unifiedSource));
+    const showAddTile = state.mediaTab === "mine";
+    const shownCards = [...filteredLocalShelf, ...ordered];
+    const headMarkup = opened
+      ? `<div class="section-head">
+          <h2>${escapeHtml(opened.title)} <span class="n">${market && state.catalogTotal !== null ? Math.max(state.catalogTotal, opened.listings.length) : opened.listings.length}</span></h2>
+          <button type="button" class="store-see-all" data-action="explore-all">&larr; All items</button>
+        </div>`
+      : "";
+    els.storeSections.innerHTML = `${notice}${marketNotice()}${localSection}
+      <section class="section pc2-feed-section">
+        ${headMarkup}
+        <div class="grid videos pc2-feed-grid">
+          ${ordered.map(renderMediaCard).join("")}
+          ${showAddTile ? addCardTile(state.exploreFilter === "all" ? "other" : state.exploreFilter) : ""}
         </div>
-        <div class="grid shelf ${escapeAttr(group.shape === "page" ? "docs" : "videos")}">
-          ${row.map(renderMediaCard).join("")}
-          ${addTile ? addCardTile(group.id) : ""}
-        </div>
+        ${market ? catalogMoreMarkup() : ""}
       </section>
     `;
-    }).join("");
     shelfFitDrawn = shelfCapacityKey();
     bindAppActions(els.storeSections);
     requestListingMetadata(shownCards);
@@ -2551,7 +2639,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // the values come from Runtime's listing, and every control carries the
   // `data-action` this app already answers.
   function renderMediaCard(listing) {
-    const kind = exploreGroupFor(listing).shape === "page" ? "doc" : "video";
+    const mediaKind = exploreGroupId(listing);
+    const isDoc = exploreGroupFor(listing).shape === "page";
     const mint = escapeAttr(listing.mintId);
     const state = cardStateName(listing);
     const meta = listingMetadata.get(itemKey(listing));
@@ -2588,43 +2677,24 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       && listing.price !== undefined && listing.price !== null && listing.price !== ""
       && uint256Decimal(listing.price) === "0";
     const stock = freeNoSale ? "Channel access" : `${escapeHtml(uint256Decimal(listing.quantity))} available`;
-    const seller = listing.accessState === "creator" ? " · by you" : "";
-    if (kind === "doc") {
-      const thumb = cover
-        ? `<img class="page app-icon-img" data-content-cid="${cover}" alt="" data-cover="pending">`
-        : "";
-      return `
-      <article class="card doc store-row-media" data-mint="${mint}" data-id="${escapeAttr(itemKey(listing))}" data-state="${escapeAttr(state)}">
-        <div class="thumb app-icon-raster${cover ? " thumb-pending" : ""}">
-          ${thumb}
-          <div class="page-fallback app-icon-glyph"${cover ? " hidden" : ""}><b>${escapeHtml(title)}</b><i></i><i></i><i></i><i></i></div>
-          <span class="tag left">${escapeHtml(badge)}</span>
-          ${statusTag(state, listing)}
-        </div>
-        <div class="card-body">
-          ${renderMediaCardByline(state === "owned" ? escapeHtml(sellerByline(listing) || ownedLabel(listing)) : `${stock}${seller}`)}
-        </div>
-        <div class="card-foot">
-          ${priceBlock(listing, state)}
-          <div class="card-actions">${cardActions(listing, state, "btn-sm", true)}</div>
-        </div>
-      </article>`;
-    }
     const thumb = cover
       ? `<img class="app-icon-img" data-content-cid="${cover}" alt="" data-cover="pending">`
       : "";
+    const fallback = isDoc
+      ? `<div class="page-fallback app-icon-glyph"${cover ? " hidden" : ""}><b>${escapeHtml(title)}</b><i></i><i></i><i></i><i></i></div>`
+      : `<div class="video-fallback app-icon-glyph"${cover ? " hidden" : ""}>${spriteIcon(KIND_PLACEHOLDER_ICON[mediaKind] || "i-box")}</div>`;
     // An image is looked at, not played, so the control over it says so.
-    const previewIcon = exploreGroupId(listing) === "images" ? "i-eye" : "i-play";
+    const previewIcon = mediaKind === "images" ? "i-eye" : "i-play";
     // Only a mint this Home holds opens here; a bought market item without
     // one has nothing for the play control to open.
     const play = (state === "owned" || state === "mine") && !listing.catalogOnly
       ? `<button class="play" type="button" data-action="open-media" data-mint="${mint}" aria-label="Open ${escapeAttr(title)}">${spriteIcon(previewIcon, "fill", "width:22px;height:22px")}</button>`
       : "";
     return `
-    <article class="card video store-row-media" data-mint="${mint}" data-id="${escapeAttr(itemKey(listing))}" data-state="${escapeAttr(state)}">
+    <article class="card ${isDoc ? "doc" : "video"} store-row-media pc2-card" data-mint="${mint}" data-id="${escapeAttr(itemKey(listing))}" data-state="${escapeAttr(state)}" data-media-kind="${escapeAttr(mediaKind)}">
       <div class="thumb app-icon-raster${cover ? " thumb-pending" : ""}">
         ${thumb}
-        <div class="video-fallback app-icon-glyph"${cover ? " hidden" : ""}>${spriteIcon(KIND_PLACEHOLDER_ICON[exploreGroupId(listing)] || "i-box")}</div>
+        ${fallback}
         <span class="tag left">${escapeHtml(badge)}</span>
         ${statusTag(state, listing)}
         ${play}
@@ -2635,7 +2705,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       </div>
       <div class="card-foot">
         <div>${priceBlock(listing, state)}${state === "owned" ? "" : `<div class="stock">${stock}</div>`}</div>
-        <div class="card-actions">${cardActions(listing, state)}</div>
+        <div class="card-actions">${cardActions(listing, state, "", true)}</div>
       </div>
     </article>`;
   }
@@ -5275,6 +5345,21 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function bindAppActions(root) {
     bindRasterIconFallbacks(root);
+    root.querySelectorAll(".pc2-card .card-body").forEach((body) => {
+      if (body.dataset.cardBodyBound === "true") {
+        return;
+      }
+      body.dataset.cardBodyBound = "true";
+      body.addEventListener("click", (event) => {
+        if (event.target.closest(".menu, button, a, input, select")) {
+          return;
+        }
+        const primary = body.closest(".pc2-card")?.querySelector(
+          '.card-actions > button[data-action]:not([disabled])',
+        );
+        primary?.click();
+      });
+    });
     root.querySelectorAll("[data-action]").forEach((node) => {
       if (node.dataset.bound === "true") {
         return;

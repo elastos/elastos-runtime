@@ -2719,8 +2719,8 @@ async function run() {
     await frame.locator(".store-row-skeleton").first().waitFor();
     const initialTitleWithProtectedContent = await frame.locator("#store-title").textContent();
     assert(
-      initialTitleWithProtectedContent?.trim() === "Media",
-      "Marketplace must land on Media when protected content is enabled",
+      initialTitleWithProtectedContent?.trim() === "Feed",
+      "Marketplace must land on Feed when protected content is enabled",
       { initialTitleWithProtectedContent },
     );
     await frame.locator('[data-destination="discover"]').click();
@@ -2806,7 +2806,7 @@ async function run() {
     await frame.locator('[data-destination="media"]').click();
     await frame.locator('.store-row-media').first().waitFor();
     const mediaTitle = await frame.locator("#store-title").textContent();
-    assert(mediaTitle?.trim() === "Media", "Marketplace must expose the Media destination", { mediaTitle });
+    assert(mediaTitle?.trim() === "Feed", "Marketplace must expose the Feed destination", { mediaTitle });
     await frame.locator(`.card[data-mint="${mediaCreatorMint}"]`).waitFor();
     const mediaRows = await frame.locator(".store-row-media").evaluateAll((nodes) =>
       nodes.map((node) => node.textContent?.trim() || ""),
@@ -2832,77 +2832,59 @@ async function run() {
     );
     await frame.locator("#search-input").fill("");
 
-    // The shelf is grouped by what each item IS, newest first, and a section
-    // exists only when it has something in it.
+    // Unified PC2 Feed shows all 8 items across Videos, Audio, and Documents
+    // without category-row shelf headings on All.
     const sectionTitles = await frame.locator("#store-sections .section-head h2").evaluateAll(
       (nodes) => nodes.map((node) => node.textContent?.trim() || ""),
     );
     assert(
-      // Each section says how many it holds, which is the design's own way of
-      // telling a shelf of three from a shelf of thirty.
-      // Five videos and two documents: this Home's own, plus the market's.
-      sectionTitles.join("|") === "Videos 5|Audio 1|Documents 2",
-      "Explore must group items by kind, in order, with counts and no empty section",
+      sectionTitles.length === 0,
+      "Explore All must render one unified PC2 Feed without category shelf headers",
       sectionTitles,
     );
-    // Each kind is ONE row of cards of one fixed size -- a frame landscape,
-    // a page portrait -- holding as many as the shelf's width fits, and the
-    // rest behind See all. The row follows the window when it is resized.
-    const shelfCard = { Videos: 300, Audio: 300, Documents: 196 };
-    const shelfHeld = { Videos: 5, Audio: 1, Documents: 2 };
-    const shelfRow = (title) => frame
-      .locator(`#store-sections .section:has(.section-head h2:has-text('${title}'))`)
-      .evaluate((section) => {
-        const cards = [...section.querySelectorAll(".grid.shelf > .card")];
+    // PC2 unified Feed grid: one responsive grid containing every media kind
+    // with 3 columns at 1040 px desktop, full uncropped artwork, and no
+    // category-row slicing.
+    const gridStats = (width) => frame
+      .locator("#store-sections .pc2-feed-grid")
+      .evaluate((grid) => {
+        const cards = [...grid.querySelectorAll(":scope > .card.pc2-card")];
+        const firstThumb = cards[0]?.querySelector(".thumb");
+        const firstImg = firstThumb?.querySelector("img");
+        const cols = getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).filter(Boolean).length;
         return {
-          shelfWidth: document.querySelector("#store-sections").clientWidth,
+          width: document.documentElement.clientWidth,
+          cols,
           count: cards.length,
-          skeletons: section.querySelectorAll(".skeleton").length,
-          rows: new Set(cards.map((card) => Math.round(card.getBoundingClientRect().top))).size,
-          widths: [...new Set(cards.map((card) => Math.round(card.getBoundingClientRect().width)))],
-          seeAll: section.querySelectorAll('[data-action="explore-more"]').length,
+          skeletons: grid.querySelectorAll(".skeleton").length,
+          firstThumbTop: firstThumb ? Math.round(firstThumb.getBoundingClientRect().top) : 9999,
+          objectFit: firstImg ? getComputedStyle(firstImg).objectFit : "contain",
         };
       });
-    const checkShelves = async (viewport) => {
-      const fits = {};
-      for (const title of Object.keys(shelfCard)) {
-        // A resize redraws on the next frame; give it a moment to land.
-        let row = await shelfRow(title);
-        let capacity = 0;
-        for (let tries = 0; tries < 50; tries += 1) {
-          capacity = Math.max(1, Math.floor((row.shelfWidth + 20) / (shelfCard[title] + 20)));
-          if (row.count === Math.min(shelfHeld[title], capacity)) break;
-          await new Promise((resolveDelay) => setTimeout(resolveDelay, 40));
-          row = await shelfRow(title);
-        }
-        fits[title] = capacity;
-        assert(
-          row.count === Math.min(shelfHeld[title], capacity)
-            && row.rows === 1
-            && row.skeletons === 0
-            && row.widths.length === 1 && row.widths[0] === shelfCard[title]
-            && row.seeAll === (shelfHeld[title] > capacity ? 1 : 0),
-          "A shelf is one row of fixed-size cards, as many as fit, with See all only for the rest",
-          { viewport, title, capacity, row },
-        );
-      }
-      return fits;
-    };
-    const fitsAt1280 = await checkShelves(1280);
-    // A wider window holds more of each kind in the same one row.
+    await page.setViewportSize({ width: 1040, height: 900 });
+    await waitForFrameWidth(frame, 1040);
+    const desktop1040 = await gridStats(1040);
+    assert(
+      desktop1040.cols === 3
+        && desktop1040.count === 8
+        && desktop1040.skeletons === 0
+        && desktop1040.firstThumbTop <= 145
+        && desktop1040.objectFit === "contain",
+      "Desktop 1040px Feed must show a 3-column unified PC2 grid with uncropped artwork and first cover <= 145px",
+      desktop1040,
+    );
     await page.setViewportSize({ width: 1920, height: 900 });
     await waitForFrameWidth(frame, 1920);
-    const fitsAt1920 = await checkShelves(1920);
+    const wide1920 = await gridStats(1920);
     assert(
-      fitsAt1920.Videos > fitsAt1280.Videos && fitsAt1920.Documents > fitsAt1280.Documents,
-      "A wider window fits more cards in a shelf's row",
-      { fitsAt1280, fitsAt1920 },
+      wide1920.cols > desktop1040.cols,
+      "A wider window fits more cards across the unified PC2 Feed grid",
+      { desktop1040, wide1920 },
     );
     await page.setViewportSize({ width: 1280, height: 900 });
     await waitForFrameWidth(frame, 1280);
-    await checkShelves(1280);
     const musicTitles = await frame
-      .locator("#store-sections .section:has(.section-head h2:has-text('Audio')) .card-title")
+      .locator('#store-sections .pc2-card[data-media-kind="musics"] .card-title')
       .evaluateAll((nodes) => nodes.map((node) => node.textContent?.trim() || ""));
     assert(
       musicTitles.length === 1 && musicTitles[0] === "A Song.mp3",
@@ -3167,7 +3149,7 @@ async function run() {
     const creatorState = await cardState(mediaCreatorMint);
     assert(
       creatorState.badge === "Listed by you"
-        && creatorState.actions.join("|") === "share-listing|download-copy|open-media",
+        && creatorState.actions.join("|") === "card-menu|share-listing|download-copy|open-media",
       "A listing this Home made says so, and offers its link, a rebuild and the item",
       creatorState,
     );
@@ -3181,7 +3163,7 @@ async function run() {
         && ownedState.stock === ""
         && !/available/.test(ownedState.text)
         && !/Purchased/.test(ownedState.text)
-        && ownedState.actions.join("|") === "download-copy|open-media",
+        && ownedState.actions.join("|") === "card-menu|download-copy|open-media",
       "A copy this Home holds says it is in the Library instead of naming a price or a stock again",
       ownedState,
     );
@@ -3208,7 +3190,10 @@ async function run() {
       (await cardState(mediaAvailableMint)).play === 0 && soldOutState.play === 0,
       "An item this Home cannot open offers no play control",
     );
-    await frame.locator('[data-action="explore-all"]').click();
+    const exploreAllBtn = frame.locator('[data-action="explore-all"]');
+    if (await exploreAllBtn.count()) {
+      await exploreAllBtn.click();
+    }
     await frame.locator(".card:not(.skeleton)").first().waitFor();
 
     // A document folds its two secondary actions behind one control, because
@@ -3275,12 +3260,12 @@ async function run() {
         && await paperCard.locator('[data-action="card-menu"]:focus').isVisible(),
       "One Escape closes Share and returns to the same document after a refresh",
     );
-    // A video shows them plainly, in the room it has.
+    // Every PC2 card folds Share and Download cleanly into its overflow menu.
     const videoCard = frame.locator(`.card[data-mint="${mediaCreatorMint}"]`);
     assert(
-      (await videoCard.locator('.card-actions > [data-action="download-copy"]').count()) === 1
-        && (await videoCard.locator('[data-action="card-menu"]').count()) === 0,
-      "A video card shows its secondary actions without folding them",
+      (await videoCard.locator('.menu [data-action="download-copy"]').count()) === 1
+        && (await videoCard.locator('[data-action="card-menu"]').count()) === 1,
+      "A video card folds its secondary actions into the overflow menu",
     );
 
     const paperState = await cardState(mediaPaperMint);
@@ -3405,15 +3390,16 @@ async function run() {
       "Open link must be offered on Feed",
     );
     const controlBounds = await frame.evaluate(() =>
-      ["#media-tabs", "#import-listing .add-input", "#import-listing-submit"].map((selector) => {
+      ["#store-title", "#import-listing .add-input", "#import-listing-submit"].map((selector) => {
         const { top, bottom } = document.querySelector(selector).getBoundingClientRect();
         return { top, bottom };
       }),
     );
     assert(
-      controlBounds.every(({ top, bottom }) =>
-        Math.abs(top - controlBounds[0].top) < 1 && Math.abs(bottom - controlBounds[0].bottom) < 1),
-      "Desktop Media tabs, listing field and Open link must align",
+      Math.abs(controlBounds[1].top - controlBounds[2].top) < 1
+        && Math.abs(controlBounds[1].bottom - controlBounds[2].bottom) < 1
+        && Math.abs(((controlBounds[0].top + controlBounds[0].bottom) / 2) - ((controlBounds[1].top + controlBounds[1].bottom) / 2)) < 4,
+      "Desktop Feed title, listing field and Open link must align on one row",
       { controlBounds },
     );
     await frame.locator('[data-media-tab="shops"]').click();
@@ -3456,7 +3442,7 @@ async function run() {
       shopRows.length === 3
         && /Test CH-3\.0-rc7/.test(shopRows[0])
         && /40 items/.test(shopRows[0])
-        && /Music/.test(shopRows[0]),
+        && /Audio/.test(shopRows[0]),
       "Shops must name each channel and how much is in it",
       shopRows,
     );
@@ -3593,12 +3579,14 @@ async function run() {
       await frame.locator("#import-listing").isVisible(),
       "Returning to Explore must restore the shelf and its Add-a-listing control",
     );
-    // A tab lives in Media. Leaving for Apps and coming back must not leave a
-    // tab strip stranded over a catalog that has no tabs.
+    // Sidebar media links stay in the sidebar with none selected on Home apps,
+    // while Media link import and filter toolbar stay hidden on Home apps.
     await frame.locator('[data-destination="discover"]').click();
     assert(
-      !(await frame.locator("#media-tabs").isVisible()),
-      "The Media tabs must not follow the person to the catalog",
+      !(await frame.locator("#media-head").isVisible())
+        && !(await frame.locator("#media-toolbar").isVisible())
+        && (await frame.locator('#media-tabs [aria-selected="true"]').count()) === 0,
+      "Leaving for Home apps must clear Media tab selection and hide Media controls",
     );
     await frame.locator('[data-destination="media"]').click();
     await frame.locator(".store-row-media").first().waitFor();
@@ -4759,6 +4747,8 @@ async function run() {
     await ensureCard(mediaPurchasedMint);
     // Focus the resized nested sandboxed iframe so Brave refreshes its OOPIF hit-test before scrolling.
     await frame.locator("#store-title").click();
+    const ownedMenuBtn = frame.locator(`.store-row-media[data-mint="${mediaPurchasedMint}"] [data-action="card-menu"]`);
+    await ownedMenuBtn.click();
     await frame.locator(`.store-row-media[data-mint="${mediaPurchasedMint}"] [data-action="download-copy"]`).click();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/download_owned_copy", downloadsBefore + 1);
     const downloadRequest = requestLog.filter(
@@ -4771,20 +4761,15 @@ async function run() {
       downloadRequest,
     );
 
-    // The person who listed an item has a link to pass on. It is the other
-    // half of Open link: without it, reaching an item on another Home
-    // meant already knowing its address.
-    // Share is an icon now, so the control is asserted rather than its label
-    // -- and the label it does carry is asserted too, because an icon with no
-    // accessible name is a control only some people have.
+    // The person who listed an item has a link to pass on, inside the card menu.
     const creatorCard = frame.locator(`.card[data-mint="${mediaCreatorMint}"]`);
     const creatorRowText = await creatorCard.textContent();
     const shareLabel = await creatorCard
-      .locator('[data-action="share-listing"]')
-      .getAttribute("aria-label");
+      .locator('.menu [data-action="share-listing"]')
+      .textContent();
     assert(
-      shareLabel === "Share listing" && /Listed by you/.test(creatorRowText || ""),
-      "A creator's own card must offer the link to their listing, and name the control",
+      shareLabel?.trim() === "Share" && /Listed by you/.test(creatorRowText || ""),
+      "A creator's own card must offer the link to their listing in its menu",
       { creatorRowText, shareLabel },
     );
     assert(
@@ -4792,6 +4777,7 @@ async function run() {
       "A bought copy is not a listing to share",
     );
     await ensureCard(mediaCreatorMint);
+    await creatorCard.locator('[data-action="card-menu"]').click();
     await frame.locator(`.store-row-media[data-mint="${mediaCreatorMint}"] [data-action="share-listing"]`).click();
     await frame.locator("#share-listing-uri").waitFor();
     const instructions = await frame.locator("#detail-content").innerText();
@@ -4892,20 +4878,18 @@ async function run() {
       return { visible: rect.width > 0 && rect.height > 0, height: Math.round(rect.height) };
     });
     assert(
-      phoneLinkCollapsed && phoneLinkToggleRect.visible && phoneLinkToggleRect.height >= PHONE_TOUCH_TARGET_PX && phoneCardTop <= 210,
-      "phone Feed must collapse Open link behind a 44 px Link toggle and keep artwork high",
+      phoneLinkCollapsed && phoneLinkToggleRect.visible && phoneLinkToggleRect.height >= PHONE_TOUCH_TARGET_PX && phoneCardTop <= 125,
+      "phone Feed must collapse Open link behind a 44 px Link toggle and keep artwork <= 125px",
       { phoneLinkCollapsed, phoneLinkToggleRect, phoneCardTop },
     );
     const phoneFilterLayout = await frame.evaluate(() => {
       const chips = document.getElementById("media-chips");
       const docs = chips?.querySelector('[data-action="explore-filter"][data-filter="documents"]');
-      const refresh = document.getElementById("media-refresh");
-      const sort = document.getElementById("media-sort");
-      if (!chips || !docs || !refresh || !sort) return null;
+      const optToggle = document.getElementById("media-options-toggle");
+      if (!chips || !docs || !optToggle) return null;
       const c = chips.getBoundingClientRect();
       const d = docs.getBoundingClientRect();
-      const r = refresh.getBoundingClientRect();
-      const s = sort.getBoundingClientRect();
+      const o = optToggle.getBoundingClientRect();
       const overlaps = (a, b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
       return {
         chipsLeft: Math.round(c.left),
@@ -4915,8 +4899,7 @@ async function run() {
         docWidth: Math.round(d.width),
         docScrollWidth: docs.scrollWidth,
         docClientWidth: docs.clientWidth,
-        overlapsRefresh: overlaps(c, r),
-        overlapsSort: overlaps(c, s),
+        overlapsOptions: overlaps(c, o),
       };
     });
     assert(
@@ -4926,9 +4909,8 @@ async function run() {
         && phoneFilterLayout.docRight <= phoneFilterLayout.chipsRight + 1
         && phoneFilterLayout.docRight <= PHONE_VIEWPORT.width
         && phoneFilterLayout.docScrollWidth <= phoneFilterLayout.docClientWidth + 1
-        && !phoneFilterLayout.overlapsRefresh
-        && !phoneFilterLayout.overlapsSort,
-      "phone Feed Documents filter chip must remain fully visible and unclipped without overlapping toolbar controls",
+        && !phoneFilterLayout.overlapsOptions,
+      "phone Feed Documents filter chip must remain fully visible and unclipped without overlapping options toggle",
       phoneFilterLayout,
     );
     await frame.locator("#import-listing-toggle").click();
@@ -4986,11 +4968,11 @@ async function run() {
       // opened in full.
       await pendingBuyFrame.locator(".card:not(.skeleton)").first().waitFor();
       const videosRow = await pendingBuyFrame
-        .locator('.section:has(.section-head h2:has-text("Videos")) .grid.shelf .store-row-media')
+        .locator("#store-sections .pc2-feed-grid > .store-row-media")
         .evaluateAll((cards) => cards.map((card) => card.dataset.mint));
       assert(
         videosRow[0] === mediaImportedMint,
-        "A purchase under way leads its shelf row, so it never waits behind See all",
+        "A purchase under way leads the unified Feed grid",
         { videosRow, mediaImportedMint },
       );
       const pendingVideosMore = pendingBuyFrame
@@ -5222,7 +5204,7 @@ async function run() {
       marketReads(marketRetryToken) === 2
         // The market's video leads the one-row shelf; this Home's own video
         // is joined to it, after it, whatever the width shows.
-        && ((await retryFrame.locator('.section-head h2:has-text("Videos")').textContent()) || "").replace(/\s+/g, " ").trim() === "Videos 2"
+        && (await retryFrame.locator('#store-sections .pc2-feed-grid > .card.pc2-card[data-media-kind="videos"]').count()) === 2
         && (await retryFrame.locator('[data-action="retry-market"]').count()) === 0
         && !/Couldn’t reach the market/.test(retryText || ""),
       "A first market read that fails must be retried once on its own, and the market shown with this Home's items joined to it",
