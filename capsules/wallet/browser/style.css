@@ -2255,6 +2255,7 @@ textarea {
   border: 0;
   background: transparent;
   box-shadow: none;
+  color: var(--ink);
 }
 
 .wallet-page .wallet-account-card-top,
@@ -2276,6 +2277,7 @@ textarea {
 
 .wallet-page #wallet-account-card-name {
   font-size: 16px;
+  color: var(--ink);
 }
 
 .wallet-page #wallet-account-card-network {
@@ -2284,6 +2286,7 @@ textarea {
   font-size: 12.5px;
   color: var(--ink-mute);
   text-align: left;
+  overflow: visible;
 }
 
 .wallet-page .wallet-account-card-number-row {
@@ -2297,6 +2300,16 @@ textarea {
 .wallet-page #wallet-account-card-address {
   font: 12px var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   letter-spacing: 0;
+  color: var(--ink);
+}
+
+.wallet-page #wallet-account-card .wallet-copy-icon {
+  background: transparent;
+  color: var(--ink);
+}
+
+.wallet-page #wallet-account-card .wallet-copy-icon:hover {
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
 }
 
 .wallet-page .wallet-hero-balance {
