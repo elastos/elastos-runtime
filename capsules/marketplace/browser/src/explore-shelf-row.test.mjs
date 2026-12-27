@@ -141,15 +141,15 @@ test("the All landing renders one unified PC2 grid and asks covers for every car
     const state = {
       mediaTab: "explore", catalogNeedsApproval: false, catalogReady: true, catalogLoading: false,
       catalog: [...Array.from({ length: 12 }, (_, i) => row("videos", i)), ...Array.from({ length: 12 }, (_, i) => row("documents", i))],
-      catalogShelves: new Map([["videos", { total: 71 }], ["documents", { total: 20 }]]),
-      catalogTotal: 91, catalogNextOffset: null, catalogQuery: "",
+      catalogShelves: null,
+      catalogTotal: 91, catalogNextOffset: 24, catalogQuery: "",
       mediaListings: [{ mintId: "own", ledger: "", mimeType: "application/pdf", displayName: "own pdf", accessState: "creator", metadataCid: "cid" }],
       search: "", exploreFilter: "all", exploreGroup: "", exploreSort: "newest", mediaTruncated: false, mediaRejected: 0,
     };
     const listingMetadata = new Map(), itemKey = (listing) => listing.mintId || listing.catalogId;
     const marketNotice = () => "", renderExploreChips = () => {}, bindAppActions = () => {};
     const requestListingMetadata = (listings) => asked.push(...listings.map(itemKey));
-    const emptyState = (title) => title, skeletonCards = () => "", catalogMoreMarkup = () => "";
+    const emptyState = (title) => title, skeletonCards = () => "", catalogMoreMarkup = () => '<button data-action="explore-load-more">Load more</button>';
     const escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
     const icons = { media: "" }, spriteIcon = () => "", formatBadge = () => "";
     const ownedLabel = () => "", sellerByline = () => "";
@@ -161,11 +161,60 @@ test("the All landing renders one unified PC2 grid and asks covers for every car
     return { html: els.storeSections.innerHTML, asked };
   `)();
   assert.match(page.html, /class="grid videos pc2-feed-grid"/);
+  assert.match(page.html, /data-action="explore-load-more"/);
   assert.doesNotMatch(page.html, /data-action="explore-more"/);
   assert.equal((page.html.match(/<article>videos /g) || []).length, 12);
   assert.equal((page.html.match(/<article>(documents |own pdf)/g) || []).length, 13);
   assert.equal(page.asked.length, 25, "every card shown has its cover asked for");
   assert.ok(page.asked.includes("documents10"), "a card past the first twenty still gets its cover");
+});
+
+test("Documents category view reuses the unified responsive PC2 grid with Load more", () => {
+  const names = ["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "catalogShelf",
+    "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings", "marketKindShelves",
+    "exploreGroupFor", "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey",
+    "purchaseUnderWay", "purchasesFirst"];
+  const html = new Function(`
+    const uint256Decimal = () => "0";
+    const pendingMediaBuys = new Map();
+    const EXPLORE_GROUPS = [
+      { id: "videos", title: "Videos", shape: "wide", limit: 3, matches: (mime) => mime.startsWith("video/") },
+      { id: "documents", title: "Documents", shape: "page", limit: 5, matches: (mime) => mime === "application/pdf" },
+    ];
+    const EXPLORE_ROW_LIMIT = 3;
+    const SHELF_CARD_WIDTH = ${pageConstant("SHELF_CARD_WIDTH")}, SHELF_GAP = ${pageConstant("SHELF_GAP")};
+    let shelfFitDrawn = "";
+    const els = { storeSections: { innerHTML: "", clientWidth: 390 } };
+    const state = {
+      mediaTab: "explore", catalogNeedsApproval: false, catalogReady: true, catalogLoading: false,
+      catalog: [
+        { catalogOnly: true, catalogId: "doc1", mintId: "", ledger: "0x1", tokenId: "doc1", chainNamespace: "eip155:8453", shelfKind: "documents", mimeType: "application/pdf", displayName: "Between Peaks", metadataCid: "cid1" },
+        { catalogOnly: true, catalogId: "doc2", mintId: "", ledger: "0x1", tokenId: "doc2", chainNamespace: "eip155:8453", shelfKind: "documents", mimeType: "application/pdf", displayName: "Valley Atlas", metadataCid: "cid2" },
+      ],
+      catalogShelves: null, catalogFailedShelves: [],
+      catalogTotal: 4, catalogNextOffset: 2, catalogQuery: "",
+      mediaListings: [], search: "", exploreFilter: "documents", exploreGroup: "documents", exploreSort: "newest",
+      mediaTruncated: false, mediaRejected: 0,
+    };
+    const listingMetadata = new Map(), itemKey = (listing) => listing.mintId || listing.catalogId;
+    const marketNotice = () => "", renderExploreChips = () => {}, bindAppActions = () => {}, requestListingMetadata = () => {};
+    const emptyState = (title) => title, skeletonCards = () => "";
+    const catalogMoreMarkup = () => state.catalogNextOffset !== null ? '<button data-action="explore-load-more">Load more</button>' : "";
+    const escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
+    const icons = { media: "" }, spriteIcon = () => "", formatBadge = () => "";
+    const ownedLabel = () => "", sellerByline = () => "";
+    const cardIdentityKey = (item) => item.chainNamespace + item.ledger + item.tokenId;
+    ${names.map(pageFunction).join("\n")}
+    function renderMediaCard(listing) { return "<article>" + listing.displayName + "</article>"; }
+    state.catalogQuery = catalogItemsUrl(0);
+    renderExploreSections();
+    return els.storeSections.innerHTML;
+  `)();
+  assert.match(html, /class="grid videos pc2-feed-grid"/);
+  assert.doesNotMatch(html, /class="grid docs"/);
+  assert.match(html, /Documents <span class="n">4<\/span>/);
+  assert.match(html, /data-action="explore-all"/);
+  assert.match(html, /data-action="explore-load-more"/);
 });
 
 test("sections keep a clear gap between a shelf and the next title", () => {

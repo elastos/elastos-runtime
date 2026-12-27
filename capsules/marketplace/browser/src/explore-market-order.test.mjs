@@ -110,56 +110,83 @@ test("a further page is added below, once per item, and a failed one leaves the 
   assert.equal(state.catalog.length, 3, "a page that could not be added leaves the pages shown");
 });
 
-test("the All landing reads each kind's own first page, and counts each kind the market holds", async () => {
+test("the All landing reads one kind=all page at a time, preserving mixed-category sort order and nextOffset pagination", async () => {
   const asked = [];
-  const wire = (tokenId) => ({ ledger: LEDGER, tokenId, displayName: tokenId, cardAction: "buy",
-    item: { chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: tokenId } });
-  const pages = {
-    videos: { items: [wire("0x1"), wire("0x2")], total: 71 },
-    musics: { items: [], total: 0 },
-    documents: { items: [wire("0x3"), wire("0x1")], total: 20 },
-    images: { items: [], total: 0 },
-    other: { items: [], total: 0 },
+  const wire = (tokenId, category, price, name) => ({
+    ledger: LEDGER,
+    tokenId,
+    displayName: name,
+    contentCategory: category,
+    price: String(price),
+    quantity: 1,
+    cardAction: "buy",
+    item: { chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: tokenId },
+  });
+  const allOrdered = [
+    wire("0x08", "image", 1_000_000, "Strata"),
+    wire("0x03", "video", 1_200_000, "Second Light"),
+    wire("0x02", "video", 1_500_000, "Forms in Motion"),
+    wire("0x04", "audio", 2_000_000, "Blue Hour"),
+    wire("0x05", "audio", 2_250_000, "Wavelength"),
+    wire("0x01", "video", 3_000_000, "The Alpine Route"),
+    wire("0x06", "document", 4_000_000, "Between Peaks"),
+    wire("0x07", "document", 4_500_000, "Valley Atlas"),
+  ];
+  const pageSize = 2;
+  let fetchImpl = async (url) => {
+    asked.push(url);
+    const parsed = new URL(url, "http://home");
+    const offset = Number(parsed.searchParams.get("offset") || "0");
+    const items = allOrdered.slice(offset, offset + pageSize);
+    const nextOffset = offset + items.length < allOrdered.length ? offset + items.length : null;
+    return { ok: true, json: async () => ({ items, total: allOrdered.length, nextOffset }) };
   };
   const state = {
-    exploreSort: "newest", exploreGroup: "", catalog: [], catalogNextOffset: 36,
-    fetch: async (url) => {
-      asked.push(url);
-      const kind = new URL(url, "http://home").searchParams.get("kind");
-      return { ok: true, json: async () => pages[kind] };
-    },
+    exploreSort: "price-asc",
+    exploreGroup: "",
+    catalog: [],
+    catalogNextOffset: null,
+    fetch: (url) => fetchImpl(url),
   };
   const page = explorePage(state);
   assert.equal(await page.readCatalogOnce(() => true), true);
-  assert.deepEqual(asked.map((url) => new URL(url, "http://home").searchParams.get("kind")),
-    ["videos", "musics", "documents", "images", "other"]);
-  assert.deepEqual(state.catalog.map((row) => `${row.shelfKind}:${row.tokenId}`),
-    ["videos:0x1", "videos:0x2", "documents:0x3"], "an item filed under two kinds is shown once");
-  assert.equal(state.catalogShelves.get("videos").total, 71);
-  assert.equal(state.catalogShelves.get("documents").total, 20);
-  assert.equal(state.catalogTotal, 91);
-  assert.equal(state.catalogNextOffset, null, "each kind pages in its own view");
-  assert.equal(state.catalogQuery, "/api/apps/marketplace/items?sort=newest&kind=all&offset=0");
-
-  pages.images = null;
-  state.fetch = async (url) => {
-    const kind = new URL(url, "http://home").searchParams.get("kind");
-    return pages[kind] ? { ok: true, json: async () => pages[kind] } : { ok: false, json: async () => ({}) };
-  };
-  const partial = explorePage(state);
-  assert.equal(await partial.readCatalogOnce(() => true), true, "one failed shelf must not clear the shelves that answered");
-  assert.equal(state.catalogReady, true);
-  assert.deepEqual(state.catalogFailedShelves, ["images"]);
-  assert.equal(state.catalogShelves.get("videos").total, 71);
-  assert.equal(state.catalogShelves.get("documents").total, 20);
-  assert.equal(state.catalog.length, 3);
-
-  state.fetch = async () => ({ ok: false, json: async () => ({}) });
-  const allDown = explorePage(state);
-  assert.equal(await allDown.readCatalogOnce(() => true), false, "only total catalog failure clears shelves");
-  assert.equal(state.catalogReady, false);
+  assert.deepEqual(asked, ["/api/apps/marketplace/items?sort=price-asc&kind=all&offset=0"]);
   assert.equal(state.catalogShelves, null);
   assert.deepEqual(state.catalogFailedShelves, []);
+  assert.equal(state.catalogTotal, 8);
+  assert.equal(state.catalogNextOffset, 2);
+  assert.deepEqual(state.catalog.map((item) => item.tokenId), ["0x08", "0x03"]);
+
+  for (const expectedOffset of [2, 4, 6]) {
+    assert.equal(await page.readCatalogOnce(() => true, { append: true }), true);
+    assert.equal(asked.at(-1), `/api/apps/marketplace/items?sort=price-asc&kind=all&offset=${expectedOffset}`);
+  }
+  assert.equal(asked.length, 4);
+  assert.equal(state.catalogNextOffset, null);
+  assert.deepEqual(
+    state.catalog.map((item) => item.tokenId),
+    ["0x08", "0x03", "0x02", "0x04", "0x05", "0x01", "0x06", "0x07"],
+    "all 8 mixed-category items stay in global price-asc order across 4 pages",
+  );
+
+  // Duplicate row across page boundary is shown once where it first appeared.
+  state.catalogNextOffset = 6;
+  fetchImpl = async () => ({ ok: true, json: async () => ({ items: [allOrdered[6], allOrdered[7]], total: 8, nextOffset: null }) });
+  assert.equal(await page.readCatalogOnce(() => true, { append: true }), true);
+  assert.equal(state.catalog.length, 8);
+
+  // Append failure preserves loaded rows; initial failure clears catalog.
+  state.catalogNextOffset = 8;
+  fetchImpl = async () => ({ ok: false, json: async () => ({}) });
+  assert.equal(await page.readCatalogOnce(() => true, { append: true }), false);
+  assert.equal(state.catalog.length, 8);
+
+  assert.equal(await page.readCatalogOnce(() => true), false);
+  assert.equal(state.catalogReady, false);
+  assert.equal(state.catalog.length, 0);
+  assert.equal(state.catalogShelves, null);
+  assert.deepEqual(state.catalogFailedShelves, []);
+  assert.equal(state.catalogNextOffset, null);
 });
 
 test("Lit-protected catalog rows carry honest incompatibility metadata before payment", () => {

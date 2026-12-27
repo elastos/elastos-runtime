@@ -948,6 +948,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (state.catalogLoading || state.catalogLoadingMore || state.catalogNextOffset === null) {
       return;
     }
+    const loadMoreFocused = document.activeElement?.dataset?.action === "explore-load-more";
+    const prevCount = state.catalog.length;
     const read = catalogReadSeq;
     const current = () => read === catalogReadSeq;
     state.catalogLoadingMore = true;
@@ -962,6 +964,22 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (current()) {
         state.catalogLoadingMore = false;
         render();
+        if (loadMoreFocused) {
+          const nextMore = els.storeSections?.querySelector?.('[data-action="explore-load-more"]');
+          if (nextMore && !nextMore.disabled) {
+            nextMore.focus();
+          } else {
+            const cards = els.storeSections?.querySelectorAll?.(".pc2-feed-grid > .card.pc2-card") || [];
+            const targetCard = cards[prevCount] || cards[cards.length - 1];
+            const focusable = targetCard?.querySelector?.("button:not([disabled]), a[href], [tabindex]");
+            if (focusable) {
+              focusable.focus();
+            } else if (els.storeSections?.focus) {
+              if (!els.storeSections.hasAttribute?.("tabindex")) els.storeSections.setAttribute?.("tabindex", "-1");
+              els.storeSections.focus();
+            }
+          }
+        }
       }
     }
   }
@@ -991,13 +1009,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   async function readCatalogOnce(current, { append = false } = {}) {
     const asked = catalogItemsUrl(0);
-    // The All landing asks for every kind's first page at once; a kind, or a
-    // next page, is one read.
-    const kinds = !append && !state.exploreGroup ? EXPLORE_GROUPS.map((group) => group.id) : null;
-    const answers = kinds
-      ? await Promise.all(kinds.map((kind) => fetchCatalogPage(catalogItemsUrl(0, kind))))
-      : [await fetchCatalogPage(catalogItemsUrl(append ? state.catalogNextOffset : 0))];
-    const answer = answers.some(Boolean) ? (answers.find(Boolean) || null) : null;
+    // All and every category chip read one page from the market so global sort
+    // order and nextOffset pagination work identically across mixed categories.
+    const answer = await fetchCatalogPage(catalogItemsUrl(append ? state.catalogNextOffset : 0));
     if (!current()) {
       return answer !== null;
     }
@@ -1023,42 +1037,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const rowsOf = (page) => (Array.isArray(page.items) ? page.items : [])
       .map(catalogItemFromAnswer)
       .filter(Boolean);
-    if (kinds) {
-      // Each row keeps the kind the market filed it under; an item filed
-      // under two is shown once, under the first. A single failed shelf is
-      // reported alone without clearing the shelves that answered.
-      const seen = new Set();
-      state.catalog = [];
-      state.catalogShelves = new Map();
-      state.catalogFailedShelves = [];
-      kinds.forEach((kind, index) => {
-        const page = answers[index];
-        if (!page) {
-          state.catalogFailedShelves.push(kind);
-          return;
-        }
-        for (const row of rowsOf(page)) {
-          const key = cardIdentityKey(row);
-          if (!seen.has(key)) {
-            seen.add(key);
-            state.catalog.push({ ...row, shelfKind: kind });
-          }
-        }
-        state.catalogShelves.set(kind, { total: catalogCount(page.total) });
-      });
-      const totals = [...state.catalogShelves.values()].map((shelf) => shelf.total);
-      state.catalogTotal = totals.length > 0 && totals.every((total) => total !== null)
-        ? totals.reduce((sum, total) => sum + total, 0)
-        : null;
-      state.catalogNextOffset = null;
-      state.catalogQuery = asked;
-      state.catalogNeedsApproval = answers.some((page) => page?.needsApproval === true);
-      state.catalogReady = true;
-      return true;
-    }
     state.catalogShelves = null;
     state.catalogFailedShelves = [];
-    // Rows of one kind's view are filed under that kind, as on the landing.
+    // Rows of one kind's view are filed under that kind; rows on All keep the
+    // category/MIME classification supplied by Runtime.
     const rows = rowsOf(answer).map((row) => (state.exploreGroup ? { ...row, shelfKind: state.exploreGroup } : row));
     // A later page may repeat a row the market moved while a person read the
     // first: it is shown once, where it first appeared.
@@ -2225,32 +2207,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       bindAppActions(els.storeSections);
       return;
     }
-    // A group opened from its own "More" link shows everything it has.
+    // Every Explore view (All and filtered categories, including Documents)
+    // uses the same responsive PC2 Feed grid: 3 columns on desktop, 1 column
+    // on phones so titles and publisher names stay readable.
     const opened = groups.find((group) => group.id === state.exploreGroup);
-    if (opened) {
-      els.storeSections.innerHTML = `
-        ${notice}
-        <section class="section">
-          <div class="section-head">
-            <h2>${escapeHtml(opened.title)} <span class="n">${market && state.catalogTotal !== null ? Math.max(state.catalogTotal, opened.listings.length) : opened.listings.length}</span></h2>
-            <button type="button" class="store-see-all" data-action="explore-all">&larr; All items</button>
-          </div>
-          <div class="grid ${escapeAttr(opened.shape === "page" ? "docs" : "videos")}">
-            ${opened.listings.map(renderMediaCard).join("")}
-            ${state.mediaTab === "mine" ? addCardTile(opened.id) : ""}
-          </div>
-          ${market ? catalogMoreMarkup() : ""}
-        </section>
-      `;
-      bindAppActions(els.storeSections);
-      requestListingMetadata(opened.listings);
-      return;
-    }
     const localSection = exploreLocalSectionMarkup(filteredLocalShelf);
-    // Unified PC2 Feed grid: interleave media kinds cleanly in one responsive
-    // grid (3 columns at 1040 px desktop, 1 column on phone) with active
-    // purchases leading and full uncropped artwork.
-    const unifiedSource = state.exploreGroup
+    const unifiedSource = opened
       ? opened.listings
       : state.exploreFilter === "all"
       ? marketShelf
@@ -2271,7 +2233,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ${headMarkup}
         <div class="grid videos pc2-feed-grid">
           ${ordered.map(renderMediaCard).join("")}
-          ${showAddTile ? addCardTile(state.exploreFilter === "all" ? "other" : state.exploreFilter) : ""}
+          ${showAddTile ? addCardTile(opened ? opened.id : state.exploreFilter === "all" ? "other" : state.exploreFilter) : ""}
         </div>
         ${market ? catalogMoreMarkup() : ""}
       </section>

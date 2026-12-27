@@ -313,7 +313,7 @@ async function testMarketplaceShelfProperty() {
     let response;
     const state = {
       exploreSort: "newest",
-      exploreGroup: "videos",
+      exploreGroup: seed % 2 === 0 ? "" : "videos",
       mediaTab: "explore",
       mediaListings: [],
       catalog: [],
