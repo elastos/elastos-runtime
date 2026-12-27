@@ -681,6 +681,14 @@
       return entry?.severity === "attention" ? "Pending" : "";
     }
 
+    function decisionOutcomeTone(entry) {
+      const status = String(entry?.decision_status || "").toLowerCase();
+      if (status === "failed") return "failed";
+      if (status === "approved" || status === "completed" || status === "active") return "approved";
+      if (status === "declined" || status === "revoked" || status === "expired") return "declined";
+      return "";
+    }
+
     function filteredEntries() {
       if (state.filter === "review") {
         return pendingRequestEntries();
@@ -810,10 +818,6 @@
       const empty = entries.length === 0 && !state.walletAcknowledgement;
       elements.emptyState.classList.toggle("hidden", !empty);
       elements.entrySplit.classList.toggle("hidden", empty);
-      elements.entrySplit?.classList?.toggle?.(
-        "single",
-        presentation !== "rail" && entries.length === 1 && !state.walletAcknowledgement,
-      );
       elements.emptyTitle.textContent =
         state.filter === "review" && state.entries.length !== 0
           ? "No pending requests"
@@ -870,7 +874,10 @@
       row.setAttribute("aria-selected", entryId(entry) === state.selectedId ? "true" : "false");
       row.classList.toggle("active", entryId(entry) === state.selectedId);
       row.classList.toggle("entry-row-unread", !entry.read);
-      row.classList.toggle("is-failed", String(entry?.decision_status || "").toLowerCase() === "failed");
+      const tone = decisionOutcomeTone(entry);
+      row.classList.toggle("is-failed", tone === "failed");
+      row.classList.toggle("is-approved", tone === "approved");
+      row.classList.toggle("is-declined", tone === "declined");
 
       const top = document.createElement("div");
       top.className = "entry-row-top";
@@ -1255,10 +1262,10 @@
           body.textContent = body.textContent.slice(0, -suffixPlain.length);
         }
       }
-      elements.entryDetail.classList?.toggle?.(
-        "is-failed",
-        String(entry?.decision_status || "").toLowerCase() === "failed",
-      );
+      const tone = decisionOutcomeTone(entry);
+      elements.entryDetail.classList?.toggle?.("is-failed", tone === "failed");
+      elements.entryDetail.classList?.toggle?.("is-approved", tone === "approved");
+      elements.entryDetail.classList?.toggle?.("is-declined", tone === "declined");
       elements.entryDetail.append(titleRow, time);
       const site = walletRequestSite(entry);
       if (site) elements.entryDetail.appendChild(site);

@@ -36,6 +36,44 @@ const hostedRouteActions = [];
 function inboxSummary() {
   const now = Math.floor(Date.now() / 1000);
   return {
+    approval_history: [
+      {
+        id: "history-approved",
+        kind: "wallet_approval_history",
+        title: "Purchase payment · Sample Film",
+        body: "Paid 0.15 USDC on Base for Sample Film. Confirmed on Base.",
+        outcome: "Confirmed on Base",
+        decision_status: "approved",
+        severity: "info",
+        read: true,
+        created_at: now - 300,
+        source_app: "marketplace",
+      },
+      {
+        id: "history-declined",
+        kind: "wallet_approval_history",
+        title: "Spending limit · Sample Book",
+        body: "Request to approve 8.00 USDC spending limit on Base. Declined by user.",
+        outcome: "Declined by user",
+        decision_status: "declined",
+        severity: "info",
+        read: true,
+        created_at: now - 600,
+        source_app: "marketplace",
+      },
+      {
+        id: "history-failed",
+        kind: "wallet_approval_history",
+        title: "Purchase payment · Field Notes",
+        body: "Attempted to pay 0.15 USDC on Base for Field Notes. Transaction reverted on Base.",
+        outcome: "Transaction reverted on Base",
+        decision_status: "failed",
+        severity: "attention",
+        read: true,
+        created_at: now - 900,
+        source_app: "marketplace",
+      },
+    ],
     hosted_routes: hostedRouteStatus ? [{
       id: "model-egress-fixture", provider: "Venice", offer_id: "validation:venice",
       method: "GET", origin: "https://api.venice.ai", path: "/api/v1/models",
@@ -311,6 +349,50 @@ async function run() {
     assert(await routeDetail.getByRole("button", { name: "End", exact: true }).count() === 0,
       "ended route must have no End action");
     await noHorizontalOverflow(page, "hosted route history");
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.locator('[data-filter="history"]').click();
+    const readOutcome = async (optionName) => {
+      await page.getByRole("option", { name: optionName }).click();
+      return page.evaluate(() => {
+        const detail = document.getElementById("entry-detail");
+        const outcome = detail?.querySelector(".entry-outcome");
+        const probe = document.createElement("span");
+        probe.style.color = "var(--outcome-approved)";
+        const dangerProbe = document.createElement("span");
+        dangerProbe.style.color = "var(--danger)";
+        const mutedProbe = document.createElement("span");
+        mutedProbe.style.color = "var(--muted)";
+        document.body.append(probe, dangerProbe, mutedProbe);
+        const approvedColor = getComputedStyle(probe).color;
+        const dangerColor = getComputedStyle(dangerProbe).color;
+        const mutedColor = getComputedStyle(mutedProbe).color;
+        probe.remove();
+        dangerProbe.remove();
+        mutedProbe.remove();
+        return {
+          classes: [...(detail?.classList || [])],
+          outcomeColor: outcome ? getComputedStyle(outcome).color : "",
+          approvedColor,
+          dangerColor,
+          mutedColor,
+        };
+      });
+    };
+    const approvedOutcome = await readOutcome(/Purchase payment · Sample Film/);
+    assert(approvedOutcome.classes.includes("is-approved") && approvedOutcome.outcomeColor === approvedOutcome.approvedColor,
+      "approved history outcome must use approved green color", approvedOutcome);
+    const declinedOutcome = await readOutcome(/Spending limit · Sample Book/);
+    assert(declinedOutcome.classes.includes("is-declined")
+      && !declinedOutcome.classes.includes("is-approved")
+      && !declinedOutcome.classes.includes("is-failed")
+      && declinedOutcome.outcomeColor === declinedOutcome.mutedColor
+      && declinedOutcome.outcomeColor !== declinedOutcome.approvedColor
+      && declinedOutcome.outcomeColor !== declinedOutcome.dangerColor,
+      "declined history outcome must use muted color, not approved green or failed red", declinedOutcome);
+    const failedOutcome = await readOutcome(/Purchase payment · Field Notes/);
+    assert(failedOutcome.classes.includes("is-failed") && failedOutcome.outcomeColor === failedOutcome.dangerColor,
+      "failed history outcome must use danger color", failedOutcome);
   } finally {
     server.close();
     await browser.close();

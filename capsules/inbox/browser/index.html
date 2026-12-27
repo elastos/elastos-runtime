@@ -25,6 +25,7 @@
       --accent: var(--el-accent);
       --accent-soft: var(--el-accent-soft);
       --danger: var(--el-danger);
+      --outcome-approved: #86efac;
       --shadow: var(--el-shadow-1);
       --border: var(--line);
       --border-strong: var(--line-strong);
@@ -32,6 +33,10 @@
       --radius-lg: var(--el-radius-lg);
       --radius-md: var(--el-radius-md);
       font-family: var(--el-font);
+    }
+
+    :root[data-el-theme="light"] {
+      --outcome-approved: #16a34a;
     }
 
     * {
@@ -718,12 +723,18 @@
     #inbox-shell #entry-detail .entry-outcome {
       font-size: 14.5px;
       font-weight: 600;
-      color: #16a34a;
+      color: var(--muted);
     }
-    :root:not([data-el-theme="light"]) #inbox-shell #entry-detail .entry-outcome {
-      color: #86efac;
+    #inbox-shell #entry-detail.is-approved .entry-outcome {
+      color: var(--outcome-approved);
     }
-    :root:not([data-el-theme="light"]) #inbox-shell #entry-detail.is-failed .entry-outcome,
+    #inbox-shell #entry-detail.is-declined .entry-outcome {
+      color: var(--muted);
+    }
+    #inbox-shell #entry-detail.is-declined .entry-badge {
+      color: var(--muted);
+      background: color-mix(in srgb, var(--ink) 8%, transparent);
+    }
     #inbox-shell #entry-detail.is-failed .entry-outcome,
     #inbox-shell .entry-row.is-failed .entry-row-title {
       color: var(--danger);
@@ -732,33 +743,12 @@
       color: var(--danger);
       background: color-mix(in srgb, var(--danger) 16%, transparent);
     }
-    #inbox-shell #entry-split.single { display: block; }
-    #inbox-shell #entry-split.single #entry-rows { display: none; }
-    #inbox-shell #entry-split.single #entry-detail {
-      max-width: 490px;
-      margin: 20px auto;
-      border: 1px solid var(--line-strong);
-      border-radius: 16px;
-      background: var(--panel);
-      height: auto;
-      max-height: calc(100% - 24px);
-      overflow-y: auto;
-    }
     :root[data-el-form-factor="phone"] #inbox-shell #refresh {
       min-height: 44px;
     }
     @media (max-width: 600px) {
       #inbox-shell #refresh { min-height: 44px; }
-      #inbox-shell #entry-split.single { padding: 0 12px; overflow: auto; }
-      #inbox-shell #entry-split.single #entry-detail { margin-top: 12px; }
       #inbox-shell .entry-row { padding: 10px 12px; }
-      #inbox-shell .entry-row .entry-row-snippet {
-        max-height: 40px;
-        overflow: hidden;
-        display: -webkit-box;
-        -webkit-line-clamp: 2;
-        -webkit-box-orient: vertical;
-      }
       #inbox-shell .summary-stack { gap: 4px; }
     }
   </style>
@@ -834,6 +824,6 @@
       <div class="entry-actions"><button class="entry-action" value="cancel">Cancel</button><button class="entry-action danger" value="stop">Stop sharing</button></div>
     </form>
   </dialog>
-  <script src="./inbox.js?v=inbox-20261227a"></script>
+  <script src="./inbox.js?v=inbox-20261227b"></script>
 </body>
 </html>
