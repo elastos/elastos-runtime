@@ -158,6 +158,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   const previewMetadata = new Map();
   const pendingMetadataReads = new Map();
   const listingMetadataAsked = new Set();
+  let metadataRenderScheduled = false;
   // What identifies one item on this shelf.
   //
   // A listing this Home holds answers to its mint. An item known only to the
@@ -2208,14 +2209,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function renderExploreSections() {
     const marketPending = state.mediaTab === "explore" && !state.catalogReady;
-    const listings = marketPending
-      ? filteredMediaListings(state.mediaListings.filter((listing) => listing.accessState !== "creator"))
-      : filteredMediaListings();
+    const rawSource = marketPending
+      ? state.mediaListings.filter((listing) => listing.accessState !== "creator")
+      : exploreSourceItems();
+    const listings = filteredMediaListings(rawSource);
     const notice = shelfNotice() + (marketPending ? marketPendingMarkup(listings.length > 0) : "");
     if (marketPending && !listings.length) {
       renderExploreChips(new Map(), 0);
       els.storeSections.innerHTML = notice;
       bindAppActions(els.storeSections);
+      if (state.search && rawSource.length) {
+        requestListingMetadata(rawSource);
+      }
       return;
     }
     const market = catalogShelf();
@@ -2243,6 +2248,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ) + `<div class="store-empty-actions"><button type="button" class="store-pill" data-action="retry-market">Try again</button></div>`;
         bindAppActions(els.storeSections);
         return;
+      }
+      if (state.search && rawSource.length) {
+        requestListingMetadata(rawSource);
       }
       if (state.search && market && state.catalogNextOffset !== null) {
         const loadedCount = state.catalog.length;
@@ -2306,6 +2314,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         icons.media,
       ) + (market && state.catalogNextOffset !== null ? catalogMoreMarkup() : "");
       bindAppActions(els.storeSections);
+      if (state.search && rawSource.length) {
+        requestListingMetadata(rawSource);
+      }
       return;
     }
     // Every Explore view (All and filtered categories, including Documents)
@@ -2341,7 +2352,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     `;
     shelfFitDrawn = shelfCapacityKey();
     bindAppActions(els.storeSections);
-    requestListingMetadata(shownCards);
+    requestListingMetadata(state.search ? rawSource : shownCards);
   }
 
   // The foot of a kind the market holds more of: one button for its next
@@ -3056,6 +3067,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // see their items immediately with the file names Runtime already sent, and
   // gain the titles and covers a moment later. A document that never arrives
   // costs a cover, never a row.
+  function scheduleMetadataRender() {
+    if (metadataRenderScheduled) {
+      return;
+    }
+    metadataRenderScheduled = true;
+    queueMicrotask(() => {
+      metadataRenderScheduled = false;
+      render();
+    });
+  }
+
   async function requestListingMetadata(listings) {
     const pending = listings.filter((listing) =>
       listing.metadataCid && itemKey(listing) && !listingMetadataAsked.has(itemKey(listing)));
@@ -3065,21 +3087,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     for (const listing of pending) {
       listingMetadataAsked.add(itemKey(listing));
     }
-    const found = await Promise.all(pending.map(async (listing) => {
+    await Promise.all(pending.map(async (listing) => {
       // A document this Home cannot read is a cover it does not show.
+      const key = itemKey(listing);
       const meta = await readListingMetadata(listing.metadataCid);
-      return meta ? { key: itemKey(listing), ...meta } : null;
-    }));
-    let learned = false;
-    for (const entry of found) {
-      if (entry && entry.key && (entry.title || entry.coverCid || entry.fileName || entry.mimeType || entry.preview)) {
-        listingMetadata.set(entry.key, entry);
-        learned = true;
+      if (meta && key && (meta.title || meta.coverCid || meta.fileName || meta.mimeType || meta.preview)) {
+        listingMetadata.set(key, { key, ...meta });
+        scheduleMetadataRender();
       }
-    }
-    if (learned) {
-      render();
-    }
+    }));
   }
 
   // The facts this shelf takes from a published metadata document, each
@@ -3191,12 +3207,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // matched as it is shown as well as in full, so typing what is on the
       // card finds the card.
       const money = formatMoney(listing);
-      const metaTitle = (typeof listingMetadata !== "undefined" && typeof itemKey === "function"
-        ? listingMetadata.get(itemKey(listing))?.title
-        : "") || "";
+      const meta = typeof listingMetadata !== "undefined" && typeof itemKey === "function"
+        ? listingMetadata.get(itemKey(listing))
+        : null;
+      const metaTitle = meta?.title || "";
+      const metaFileName = meta?.fileName || "";
       const haystack = [
         listing.displayName,
         metaTitle,
+        metaFileName,
         listing.channelName || "",
         listing.mimeType,
         listing.codecs || "",

@@ -638,6 +638,24 @@ pub(crate) fn update_runtime_market_purchase(
     })
 }
 
+/// Decode a persisted `RuntimeMarketPurchaseRecord`, stripping the legacy
+/// display-only `item_title` written by intermediate RC5 development builds
+/// while keeping `#[serde(deny_unknown_fields)]` strict for every other field.
+fn deserialize_runtime_market_purchase_bytes(
+    bytes: &[u8],
+) -> anyhow::Result<RuntimeMarketPurchaseRecord> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+    if let Some(object) = value.as_object_mut() {
+        if let Some(legacy_title) = object.get("item_title") {
+            if !legacy_title.is_string() && !legacy_title.is_null() {
+                anyhow::bail!("Runtime market purchase is invalid");
+            }
+            object.remove("item_title");
+        }
+    }
+    Ok(serde_json::from_value(value)?)
+}
+
 pub(crate) fn load_runtime_market_purchase(
     data_dir: &Path,
     principal_id: &str,
@@ -652,7 +670,7 @@ pub(crate) fn load_runtime_market_purchase(
     let mut file = open_owner_only_runtime_record_file(&path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let record: RuntimeMarketPurchaseRecord = serde_json::from_slice(&bytes)?;
+    let record = deserialize_runtime_market_purchase_bytes(&bytes)?;
     if record.schema != RUNTIME_MARKET_PURCHASE_SCHEMA_V1
         || record.principal_id != principal_id
         || matches!(
@@ -688,7 +706,7 @@ pub(crate) fn load_runtime_market_purchase_by_key(
     let mut file = open_owner_only_runtime_record_file(&path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let record: RuntimeMarketPurchaseRecord = serde_json::from_slice(&bytes)?;
+    let record = deserialize_runtime_market_purchase_bytes(&bytes)?;
     if record.schema != RUNTIME_MARKET_PURCHASE_SCHEMA_V1
         || record.principal_id != principal_id
         || record.item.chain_namespace != chain_namespace

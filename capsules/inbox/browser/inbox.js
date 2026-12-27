@@ -684,7 +684,16 @@
     function decisionOutcomeTone(entry) {
       const status = String(entry?.decision_status || "").toLowerCase();
       if (status === "failed") return "failed";
-      if (status === "approved" || status === "completed" || status === "active") return "approved";
+      if (status === "approved" || status === "completed" || status === "active") {
+        if (
+          status === "approved"
+          && entry?.kind === "wallet_approval_history"
+          && /awaiting|completing|tracked in wallet|pending/i.test(String(entry?.outcome || ""))
+        ) {
+          return "";
+        }
+        return "approved";
+      }
       if (status === "declined" || status === "revoked" || status === "expired") return "declined";
       return "";
     }

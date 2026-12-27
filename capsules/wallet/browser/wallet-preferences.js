@@ -12,13 +12,13 @@ import {
   chainLabel,
   methodForAccount,
   readText,
-} from "./wallet-format.js?v=wallet-20260720k";
+} from "./wallet-format.js?v=wallet-20261227b";
 import {
   actionButton,
   methodMark,
   walletDisplayMark,
   textNode,
-} from "./wallet-render.js?v=wallet-20260720k";
+} from "./wallet-render.js?v=wallet-20261227b";
 import { inventoryEntryUses } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
 import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-2";
 

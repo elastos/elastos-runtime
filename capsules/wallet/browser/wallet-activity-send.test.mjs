@@ -199,3 +199,42 @@ test("requestTitle reuses Inbox operation labels for protected-content requests"
   assert.equal(requestTitle({ intent: "transaction_intent", product_operation: "constructor" }), "Send transaction");
   assert.equal(requestTitle({ intent: "constructor" }), "Review request");
 });
+
+test("approved transaction_intent without effect_outcome stays neutral awaiting broadcast", () => {
+  const req = {
+    request_id: "req-approved-tx",
+    capsule_id: "marketplace",
+    intent: "transaction_intent",
+    status: "approved",
+  };
+  assert.equal(activityOutcome(req), "approved");
+  assert.equal(activityIcon(req), "…");
+  assert.match(activityTitle(req), /Approved — awaiting broadcast/);
+});
+
+test("wallet browser index and modules share one unified cache tag", async () => {
+  const { readdirSync, readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const dir = fileURLToPath(new URL(".", import.meta.url));
+  const indexHtml = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const styleMatch = indexHtml.match(/href="\.\/style\.css\?v=([^"]+)"/);
+  const scriptMatch = indexHtml.match(/src="\.\/wallet\.js\?v=([^"]+)"/);
+  assert.ok(styleMatch?.[1], "index.html must version ./style.css");
+  assert.ok(scriptMatch?.[1], "index.html must version ./wallet.js");
+  assert.equal(styleMatch[1], scriptMatch[1], "style.css and wallet.js must share one cache tag");
+  const expectedTag = scriptMatch[1];
+
+  const prodJs = readdirSync(dir).filter((name) => name.endsWith(".js"));
+  assert.ok(prodJs.length > 0);
+  const specRe = /from\s+["'](\.\/wallet-[^"']+)["']/g;
+  for (const file of prodJs) {
+    const content = readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
+    for (const match of content.matchAll(specRe)) {
+      assert.match(
+        match[1],
+        new RegExp(`^\\./wallet-[a-z0-9-]+\\.js\\?v=${expectedTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+        `${file} imports ${match[1]} instead of unified ?v=${expectedTag}`,
+      );
+    }
+  }
+});

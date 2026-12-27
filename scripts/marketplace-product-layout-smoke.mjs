@@ -1658,9 +1658,15 @@ function startServer() {
           const item = (state[token]?.catalogItems || []).find((entry) =>
             entry.metadataCid && url.pathname === `/content/${entry.metadataCid}/metadata.json`);
           if (item) {
+            if (state[token].holdMetaTokenOnce && state[token].holdMetaTokenOnce.tokenId === item.tokenId) {
+              const hold = state[token].holdMetaTokenOnce;
+              state[token].holdMetaTokenOnce = null;
+              await hold.gate;
+            }
             // Delay metadata so requestListingMetadata() redraws after Load more restores focus.
             await new Promise((resolveWait) => setTimeout(resolveWait, 50));
-            json(response, { name: item.displayName });
+            const overrideName = state[token].metaNameOverride?.[item.tokenId];
+            json(response, { name: overrideName || item.displayName });
             return;
           }
         }
@@ -5428,6 +5434,37 @@ async function run() {
     }
     await raceFrame.locator("#search-input").fill("");
     await raceFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+
+    // Delayed metadata search: "Valley Atlas" is absent from catalog displayName
+    // and arrives only via metadata while a peer metadata read is held open.
+    const atlasCatalogItem = state[marketSortPaginationToken].catalogItems.find((entry) => entry.tokenId === "0x17");
+    const origAtlasDisplayName = atlasCatalogItem.displayName;
+    let releaseSlowMeta;
+    const slowMetaGate = new Promise((resolve) => { releaseSlowMeta = resolve; });
+    atlasCatalogItem.displayName = "Protected item";
+    state[marketSortPaginationToken].metaNameOverride = { "0x17": "Valley Atlas" };
+    state[marketSortPaginationToken].holdMetaTokenOnce = { tokenId: "0x11", gate: slowMetaGate };
+    const metaPage = await browser.newPage({ viewport: { width: 1040, height: 900 } });
+    metaPage.on("pageerror", (error) => pageErrors.push(String(error)));
+    metaPage.on("console", (message) => { if (message.type() === "error") consoleErrors.push(message.text()); });
+    metaPage.on("response", (response) => { if (response.status() >= 400) nonOkResponses.push({ url: response.url(), status: response.status(), method: response.request().method(), token: response.request().headers()["x-elastos-home-token"] || "" }); });
+    metaPage.on("requestfailed", (request) => requestFailures.push({ url: request.url(), error: request.failure()?.errorText || "failed" }));
+    try {
+      await metaPage.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketSortPaginationToken)}`);
+      const metaFrame = await waitForMarketplaceFrame(metaPage);
+      await metaFrame.locator('[data-destination="media"]').click();
+      await metaFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(2)").waitFor();
+      await metaFrame.locator("#search-input").fill("Valley Atlas");
+      await metaFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Valley Atlas" }).waitFor();
+      releaseSlowMeta();
+      await metaPage.waitForTimeout(100);
+    } finally {
+      releaseSlowMeta?.();
+      atlasCatalogItem.displayName = origAtlasDisplayName;
+      state[marketSortPaginationToken].metaNameOverride = null;
+      state[marketSortPaginationToken].holdMetaTokenOnce = null;
+      await metaPage.close();
+    }
 
     // Phone touch pagination inside the real opaque sandboxed iframe.
     const touchContext = await browser.newContext({ viewport: PHONE_VIEWPORT, hasTouch: true, isMobile: true });

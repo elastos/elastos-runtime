@@ -337,22 +337,43 @@ for (const engine of ['chromium', 'webkit']) {
       await wallet.locator('.wallet-flow-form input[name="amount"]').waitFor();
       await wallet.getByRole('button', { name: 'Cancel', exact: true }).click();
 
-      // All 5 send outcomes render their exact messages inside #wallet-status.
+      // All 5 send outcomes render their exact messages and tone inside #wallet-status.
       const cases = [
-        ['confirmed', '0.01', `Transaction confirmed: ${SHORT_HASH}`],
-        ['reverted', '0.02', `Transaction reverted: ${SHORT_HASH}`],
-        ['submitted', '0.03', `Transaction submitted: ${SHORT_HASH}`],
-        ['approved', '0.04', 'Approved — awaiting broadcast.'],
-        ['unknown', '0.05', 'Transaction outcome unknown — check network status before retrying.'],
+        ['confirmed', '0.01', `Transaction confirmed: ${SHORT_HASH}`, 'success'],
+        ['reverted', '0.02', `Transaction reverted: ${SHORT_HASH}`, 'error'],
+        ['submitted', '0.03', `Transaction submitted: ${SHORT_HASH}`, 'muted'],
+        ['approved', '0.04', 'Approved — awaiting broadcast.', 'muted'],
+        ['unknown', '0.05', 'Transaction outcome unknown — check network status before retrying.', 'muted'],
       ];
-      for (const [outcome, amount, expectedText] of cases) {
+      for (const [outcome, amount, expectedText, expectedTone] of cases) {
         fixture.state.requests = [];
         fixture.state.nextOutcome = outcome;
         await openSendAndSubmit(wallet, amount);
         await wallet.locator('#wallet-status').filter({ hasNotText: 'Confirm with your passkey to sign.' }).filter({ hasText: /./ }).waitFor();
-        const statusText = (await wallet.locator('#wallet-status').textContent()).trim();
-        assert.equal(statusText, expectedText, `${engine}: outcome ${outcome}`);
-        assert.notEqual(statusText, 'Wallet action could not be completed.');
+        const statusInfo = await wallet.locator('#wallet-status').evaluate((el) => {
+          const probe = (expr) => {
+            const span = document.createElement('span');
+            span.style.color = expr;
+            document.body.append(span);
+            const color = getComputedStyle(span).color;
+            span.remove();
+            return color;
+          };
+          return {
+            text: (el.textContent || '').trim(),
+            tone: el.dataset.tone || '',
+            color: getComputedStyle(el).color,
+            posColor: probe('var(--pos)'),
+            negColor: probe('var(--neg)'),
+          };
+        });
+        assert.equal(statusInfo.text, expectedText, `${engine}: outcome ${outcome}`);
+        assert.equal(statusInfo.tone, expectedTone, `${engine}: tone for outcome ${outcome}`);
+        if (expectedTone === 'muted') {
+          assert.notEqual(statusInfo.color, statusInfo.posColor, `${engine}: pending ${outcome} must not render green`);
+          assert.notEqual(statusInfo.color, statusInfo.negColor, `${engine}: pending ${outcome} must not render red`);
+        }
+        assert.notEqual(statusInfo.text, 'Wallet action could not be completed.');
         await wallet.locator('#wallet-hero-back').waitFor({ state: 'hidden' });
       }
 
@@ -431,6 +452,11 @@ for (const engine of ['chromium', 'webkit']) {
       await wallet.locator('#wallet-status').filter({
         hasText: 'Transaction outcome unknown — check network status before retrying.',
       }).waitFor();
+      assert.equal(
+        await wallet.locator('#wallet-status').getAttribute('data-tone'),
+        'muted',
+        `${engine}: dropped response unknown status must render muted`,
+      );
       assert.equal(fixture.state.sendCalls.length, sendCallsBeforeDrop + 1);
       const droppedIntentId = fixture.state.sendCalls[sendCallsBeforeDrop].client_intent_id;
 

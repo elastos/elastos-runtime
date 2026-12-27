@@ -235,6 +235,7 @@ test("renderExploreSections distinguishes approval-required, unreachable, and tr
     const api = new Function(
       "state",
       "els",
+      "exploreSourceItems",
       "filteredMediaListings",
       "shelfNotice",
       "marketPendingMarkup",
@@ -249,6 +250,7 @@ test("renderExploreSections distinguishes approval-required, unreachable, and tr
     )(
       state,
       els,
+      () => [],
       () => [],
       () => "",
       () => state.catalogFailed

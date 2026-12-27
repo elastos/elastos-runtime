@@ -1,4 +1,4 @@
-import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20261226a";
+import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20261227b";
 
 export function isReconcilableNativeSend(request) {
   if (readText(request?.capsule_id) !== "wallet") return false;
@@ -18,6 +18,7 @@ export function createWalletActivity({ activityNode, textNode, onReconcileSend =
     for (const request of recent) {
       const row = document.createElement("article");
       row.className = "wallet-activity-row";
+      row.dataset.outcome = activityOutcome(request) || readText(request.status) || "pending";
       row.innerHTML = `<span class="wallet-activity-icon">${activityIcon(request)}</span>`;
       const body = document.createElement("div");
       body.append(
@@ -78,6 +79,7 @@ export function activityOutcome(request) {
   const status = readText(request.status);
   if (request.transaction_hash && status === "completed") return "confirmed";
   if (request.transaction_hash) return "submitted";
+  if (status === "approved" && readText(request.intent) === "transaction_intent") return "approved";
   return "";
 }
 

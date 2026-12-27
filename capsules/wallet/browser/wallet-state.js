@@ -5,7 +5,7 @@ import {
   parseBalanceValue,
   readText,
   unitsToNumber,
-} from "./wallet-format.js?v=wallet-20260819f";
+} from "./wallet-format.js?v=wallet-20261227b";
 
 export function createWalletStateLoader({ fetchJson, shellHeaders }) {
   // requestAccess asks Runtime to raise the market-price approval in Inbox

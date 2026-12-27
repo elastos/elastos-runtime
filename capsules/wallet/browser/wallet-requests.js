@@ -1,4 +1,4 @@
-import { pendingRequests } from "./wallet-activity.js?v=wallet-20261226a";
+import { pendingRequests } from "./wallet-activity.js?v=wallet-20261227b";
 import {
   isBitcoinProofRequest,
   isManagedRequest,
@@ -8,8 +8,8 @@ import {
   shortAddress,
   chainLabel,
   requestingAppName,
-} from "./wallet-format.js?v=wallet-20261226a";
-import { actionButton, setBusy, textNode } from "./wallet-render.js?v=wallet-20260523a";
+} from "./wallet-format.js?v=wallet-20261227b";
+import { actionButton, setBusy, textNode } from "./wallet-render.js?v=wallet-20261227b";
 
 export function createWalletRequests({
   fetchJson,
@@ -239,7 +239,11 @@ export function createWalletRequests({
         headers: shellHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ reason: intent.reason, step_up_token: stepUpToken }),
       });
-      showStatus(accountAccess ? "Account access allowed." : "Request signed.", "success");
+      const transactionIntent = readText(button.dataset.walletRequestIntent) === "transaction_intent";
+      showStatus(
+        accountAccess ? "Account access allowed." : "Request signed.",
+        transactionIntent ? "muted" : "success",
+      );
       notifyHomeSummaryChanged();
       await refreshWalletState();
     } catch (error) {

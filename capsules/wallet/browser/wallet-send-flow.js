@@ -462,7 +462,7 @@ export function createWalletSendFlow({
             check.error?.status
               ? String(check.error.message || check.error)
               : "Transaction outcome unknown — check network status before retrying.",
-            "error",
+            check.error?.status ? "error" : "muted",
           );
           return;
         }
@@ -525,7 +525,7 @@ export function createWalletSendFlow({
           error?.status
             ? String(error.message || error)
             : "Transaction outcome unknown — check network status before retrying.",
-          "error",
+          error?.status ? "error" : "muted",
         );
         void refreshWalletState().catch(() => {});
       } else {

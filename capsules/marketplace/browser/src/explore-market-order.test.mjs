@@ -401,3 +401,135 @@ test("search scan preserves the latest query when typing during an in-flight pag
   assert.deepEqual(askedB, [0, 2], "clearing query cancels resume after held page 2 completes");
   assert.equal(stateB.catalog.length, 4);
 });
+
+test("search requests metadata for filtered-out rows and surfaces delayed titles without waiting on slow peers", async () => {
+  const names = [
+    "renderExploreSections",
+    "exploreSplitListings",
+    "exploreLocalSectionMarkup",
+    "catalogShelf",
+    "catalogItemsUrl",
+    "exploreSourceItems",
+    "sortExploreListings",
+    "groupExploreListings",
+    "exploreGroupFor",
+    "exploreGroupId",
+    "shelfNotice",
+    "filteredMediaListings",
+    "shelfCapacity",
+    "shelfCapacityKey",
+    "purchaseUnderWay",
+    "purchasesFirst",
+    "scheduleMetadataRender",
+    "requestListingMetadata",
+  ];
+  const EXPLORE_GROUPS = [
+    { id: "videos", title: "Videos", shape: "wide", limit: 3, matches: (mime) => mime.startsWith("video/") },
+    { id: "documents", title: "Documents", shape: "page", limit: 5, matches: (mime) => mime === "application/pdf" },
+  ];
+  let resolveSlow;
+  let resolveAtlas;
+  const slowPromise = new Promise((resolve) => { resolveSlow = resolve; });
+  const atlasPromise = new Promise((resolve) => { resolveAtlas = resolve; });
+  const askedCids = [];
+  const listingMetadata = new Map();
+  const listingMetadataAsked = new Set();
+  const els = { storeSections: { innerHTML: "", clientWidth: 1040 } };
+  const genericRow = (tokenId, cid, kind = "documents") => ({
+    catalogOnly: true,
+    catalogId: tokenId,
+    mintId: "",
+    ledger: LEDGER,
+    tokenId,
+    chainNamespace: CHAIN,
+    shelfKind: kind,
+    mimeType: kind === "videos" ? "video/mp4" : "application/pdf",
+    displayName: "Protected item",
+    channelName: "Northlight Press",
+    metadataCid: cid,
+  });
+  const state = {
+    mediaTab: "explore",
+    catalogNeedsApproval: false,
+    catalogReady: true,
+    catalogLoading: false,
+    catalogLoadingMore: false,
+    catalog: [genericRow("0x01", "cid-slow", "videos"), genericRow("0x07", "cid-atlas", "documents")],
+    catalogTotal: 2,
+    catalogNextOffset: null,
+    catalogQuery: "",
+    mediaListings: [],
+    search: "valley atlas",
+    exploreFilter: "all",
+    exploreGroup: "",
+    exploreSort: "newest",
+    mediaTruncated: false,
+    mediaRejected: 0,
+  };
+  let renderCount = 0;
+  const api = new Function(
+    "state",
+    "els",
+    "EXPLORE_GROUPS",
+    "listingMetadata",
+    "listingMetadataAsked",
+    "readListingMetadata",
+    "cardIdentityKey",
+    "render",
+    `
+    const uint256Decimal = () => "0";
+    const pendingMediaBuys = new Map();
+    const EXPLORE_ROW_LIMIT = 3;
+    const SHELF_CARD_WIDTH = { wide: 300, page: 196 };
+    const SHELF_GAP = 20;
+    let shelfFitDrawn = "";
+    let metadataRenderScheduled = false;
+    const itemKey = (item) => item.mintId || item.catalogId || "";
+    const marketNotice = () => "", renderExploreChips = () => {}, bindAppActions = () => {};
+    const emptyState = (title, body) => "<h2>" + title + "</h2><p>" + body + "</p>", skeletonCards = () => "";
+    const catalogMoreMarkup = () => "";
+    const escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
+    const icons = { media: "" }, spriteIcon = () => "", formatBadge = () => "";
+    const ownedLabel = () => "", sellerByline = () => "";
+    const formatMoney = () => ({ value: "", title: "" });
+    const cardStateName = () => "available";
+    function renderMediaCard(listing) {
+      const meta = listingMetadata.get(itemKey(listing));
+      return "<article>" + (meta?.title || listing.displayName) + "</article>";
+    }
+    ${names.map(pageFunction).join("\n")}
+    return { renderExploreSections, filteredMediaListings };
+    `,
+  )(
+    state,
+    els,
+    EXPLORE_GROUPS,
+    listingMetadata,
+    listingMetadataAsked,
+    (cid) => {
+      askedCids.push(cid);
+      return cid === "cid-slow" ? slowPromise : atlasPromise;
+    },
+    cardIdentityKey,
+    () => {
+      renderCount += 1;
+      api.renderExploreSections();
+    },
+  );
+  state.catalogQuery = "/api/apps/marketplace/items?sort=newest&kind=all&offset=0";
+  api.renderExploreSections();
+  assert.deepEqual(askedCids.sort(), ["cid-atlas", "cid-slow"], "filtered-out rows still trigger metadata reads during search");
+  assert.match(els.storeSections.innerHTML, /No results/);
+
+  // Resolve Valley Atlas while the peer metadata read stays stalled.
+  resolveAtlas({ title: "Valley Atlas", fileName: "valley-atlas.pdf", coverCid: "", mimeType: "application/pdf", preview: null });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(renderCount >= 1, "metadata arrival triggers render without waiting on slow peer");
+  assert.match(els.storeSections.innerHTML, /<article>Valley Atlas<\/article>/);
+
+  // Also verify metadata fileName matches search.
+  state.search = "valley-atlas.pdf";
+  assert.equal(api.filteredMediaListings().length, 1);
+
+  resolveSlow(null);
+});
