@@ -613,7 +613,7 @@ try {
     assert.equal(calls.filter(c => c.method === "content.status").length, statusCount, "hidden surface stops polling");
     if (app === "marketplace") {
       await frame.getByText("People", { exact: true }).first().waitFor();
-      await frame.getByRole("button", { name: "Media", exact: true }).click();
+      await frame.getByRole("tab", { name: "Feed", exact: true }).click();
       // Media loads the market first, so wait for its settled text.
       await frame.locator("#store-sections").filter({ hasText: /No|media/i }).waitFor();
     }
