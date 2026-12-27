@@ -810,6 +810,10 @@
       const empty = entries.length === 0 && !state.walletAcknowledgement;
       elements.emptyState.classList.toggle("hidden", !empty);
       elements.entrySplit.classList.toggle("hidden", empty);
+      elements.entrySplit?.classList?.toggle?.(
+        "single",
+        presentation !== "rail" && entries.length === 1 && !state.walletAcknowledgement,
+      );
       elements.emptyTitle.textContent =
         state.filter === "review" && state.entries.length !== 0
           ? "No pending requests"
@@ -866,6 +870,7 @@
       row.setAttribute("aria-selected", entryId(entry) === state.selectedId ? "true" : "false");
       row.classList.toggle("active", entryId(entry) === state.selectedId);
       row.classList.toggle("entry-row-unread", !entry.read);
+      row.classList.toggle("is-failed", String(entry?.decision_status || "").toLowerCase() === "failed");
 
       const top = document.createElement("div");
       top.className = "entry-row-top";
@@ -1240,16 +1245,30 @@
       const actions = document.createElement("div");
       actions.className = "entry-actions";
       fillEntryActions(actions, entry);
+      const outcomeText = typeof entry.outcome === "string" ? entry.outcome.trim() : "";
+      if (outcomeText && body.tagName === "P") {
+        const suffixDot = `. ${outcomeText}.`;
+        const suffixPlain = `. ${outcomeText}`;
+        if (body.textContent.endsWith(suffixDot)) {
+          body.textContent = body.textContent.slice(0, -suffixDot.length);
+        } else if (body.textContent.endsWith(suffixPlain)) {
+          body.textContent = body.textContent.slice(0, -suffixPlain.length);
+        }
+      }
+      elements.entryDetail.classList?.toggle?.(
+        "is-failed",
+        String(entry?.decision_status || "").toLowerCase() === "failed",
+      );
       elements.entryDetail.append(titleRow, time);
       const site = walletRequestSite(entry);
       if (site) elements.entryDetail.appendChild(site);
-      if (typeof entry.outcome === "string" && entry.outcome.trim()) {
+      if (outcomeText) {
         const outcome = document.createElement("p");
         outcome.className = "entry-outcome";
-        outcome.textContent = `Outcome: ${entry.outcome.trim()}`;
+        outcome.textContent = `Outcome: ${outcomeText}`;
         elements.entryDetail.appendChild(outcome);
       }
-      elements.entryDetail.append(actions, body);
+      elements.entryDetail.append(body, actions);
       if (entry.localAcknowledgement) {
         focusWalletAcknowledgement(actions);
       }

@@ -40,13 +40,14 @@ import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20260819f";
 import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-restore-2";
 import {
   accountCard,
+  assetRow,
   copyButton,
   copyIconButton,
   createWalletRender,
   emptyHero,
   setBusy,
   textNode,
-} from "./wallet-render.js?v=wallet-20260819f";
+} from "./wallet-render.js?v=wallet-20261227a";
 import {
   createHomeClipboardClient,
 } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
@@ -54,6 +55,8 @@ import {
 const statusNode = document.querySelector("#wallet-status");
 const homeParentOrigin = readHomeOrigin();
 const accountsNode = document.querySelector("#wallet-accounts");
+const assetsSectionNode = document.querySelector("#wallet-assets-section");
+const assetsNode = document.querySelector("#wallet-assets");
 const requestsNode = document.querySelector("#wallet-hero-pending");
 const stateNode = document.querySelector("#wallet-account-state");
 const accountActionsNode = document.querySelector(".wallet-section-actions");
@@ -668,6 +671,7 @@ function renderAll() {
   const pending = pendingWalletRequests(currentRequests);
   renderHero(allAccounts);
   renderHeroAccount(allAccounts);
+  renderAssets(allAccounts);
   renderAccounts(allAccounts);
   renderSettingsWallets(allAccounts);
   renderWalletReviewRequests();
@@ -1045,6 +1049,62 @@ function accountMatchesDefault(account, defaultAccount) {
     return true;
   }
   return Array.isArray(account.account_ids) && account.account_ids.includes(defaultAccount.account_id);
+}
+
+function aggregatedAssetRows(accounts) {
+  const byKey = new Map();
+  for (const account of accounts) {
+    const list = Array.isArray(account.allAssets) ? account.allAssets : [];
+    for (const asset of list) {
+      if (!asset?.symbol) continue;
+      const isToken = Boolean(asset.token_address);
+      if (isToken && !asset.unavailable && !(asset.available && (asset.rawValue > 0n || asset.amount > 0))) {
+        continue;
+      }
+      const key = `${asset.chain_namespace || ""}:${asset.symbol}:${String(asset.token_address || "").toLowerCase()}`;
+      const loaded = Boolean(asset.available || asset.unavailable);
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          symbol: asset.symbol,
+          network: asset.network || chainLabel(asset.chain_namespace),
+          chain_namespace: asset.chain_namespace,
+          token_address: asset.token_address || "",
+          amount: asset.available ? Number(asset.amount || 0) : 0,
+          loaded,
+          unavailable: Boolean(asset.unavailable),
+        });
+      } else {
+        const entry = byKey.get(key);
+        if (asset.available) {
+          entry.amount += Number(asset.amount || 0);
+          entry.loaded = true;
+        }
+        if (asset.unavailable) {
+          entry.unavailable = true;
+          entry.loaded = true;
+        }
+      }
+    }
+  }
+  const order = { ETH: 0, ELA: 1, USDC: 2, BTC: 3 };
+  return [...byKey.values()].sort((a, b) => (order[a.symbol] ?? 9) - (order[b.symbol] ?? 9));
+}
+
+function renderAssets(accounts) {
+  if (!assetsSectionNode || !assetsNode) return;
+  const rows = aggregatedAssetRows(accounts);
+  if (accounts.length === 0 || rows.length === 0) {
+    assetsSectionNode.hidden = true;
+    assetsNode.replaceChildren();
+    return;
+  }
+  const opts = {
+    privacyMode: getPrivacyMode(),
+    prices: currentPrices,
+    displayCurrency: getDisplayCurrency(),
+  };
+  assetsNode.replaceChildren(...rows.map((asset) => assetRow(asset, opts)));
+  assetsSectionNode.hidden = false;
 }
 
 function renderAccounts(accounts) {

@@ -2,6 +2,7 @@ import {
   accountDisplayBalance,
   assetColor,
   formatAmount,
+  formatMoney,
   shortAddress,
   walletDisplay,
   accountDisplayName,
@@ -222,6 +223,56 @@ export function assetChip(asset) {
   }
   chip.append(assetGlyph(asset.symbol), document.createTextNode(`${formatAmount(asset.amount)} ${asset.symbol}`));
   return chip;
+}
+
+export function assetRow(asset, { privacyMode, prices, displayCurrency }) {
+  const row = document.createElement("article");
+  row.className = "wallet-asset-row";
+  if (asset.unavailable) {
+    row.classList.add("is-unavailable");
+  }
+  const icon = document.createElement("i");
+  icon.setAttribute("aria-hidden", "true");
+  icon.className = `wallet-asset-icon is-${String(asset.symbol || "asset").toLowerCase()}`;
+  icon.textContent = asset.symbol === "ETH"
+    ? "♦"
+    : asset.symbol === "BTC"
+      ? "₿"
+      : asset.symbol === "USDC"
+        ? "$"
+        : String(asset.symbol || "?").slice(0, 1);
+
+  const left = document.createElement("div");
+  left.className = "wallet-asset-info";
+  const sym = document.createElement("b");
+  sym.textContent = asset.symbol || "Asset";
+  const net = document.createElement("small");
+  net.textContent = asset.network || "\u00a0";
+  left.append(sym, net);
+
+  const right = document.createElement("div");
+  right.className = "wallet-asset-values";
+  const amountEl = document.createElement("b");
+  const fiatEl = document.createElement("small");
+  if (privacyMode) {
+    amountEl.textContent = "••••••";
+    fiatEl.textContent = "\u00a0";
+  } else if (asset.unavailable) {
+    amountEl.textContent = "Unavailable";
+    fiatEl.textContent = "Check again later";
+  } else if (!asset.loaded) {
+    amountEl.textContent = "—";
+    fiatEl.textContent = "\u00a0";
+  } else {
+    amountEl.textContent = `${formatAmount(asset.amount)} ${asset.symbol}`;
+    const price = prices?.[asset.symbol]?.usd;
+    fiatEl.textContent = price
+      ? formatMoney(asset.amount * price, displayCurrency, prices)
+      : "\u00a0";
+  }
+  right.append(amountEl, fiatEl);
+  row.append(icon, left, right);
+  return row;
 }
 
 export function assetGlyph(symbol) {
