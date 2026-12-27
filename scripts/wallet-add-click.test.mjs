@@ -310,7 +310,13 @@ for (const engine of ['chromium', 'webkit']) {
             await page.keyboard.up(key);
           }
           else if (ending === 'outside') {await page.mouse.move(2,2);await page.mouse.up();}
-          else if (ending === 'blur') {await frame.locator('body').evaluate(()=>window.dispatchEvent(new Event('blur')));await page.mouse.up();}
+          else if (ending === 'blur') {
+            await frame.locator('body').evaluate(()=>window.dispatchEvent(new Event('blur')));
+            // Prove blur drains the wait and still cancels the delayed pointerup click.
+            await frame.getByText(label,{exact:true}).waitFor();
+            console.log(`ISOLATED_RELEASE ${engine} ${ending} PASS before pointerup`);
+            await page.mouse.up();
+          }
           else if (ending === 'pointercancel' || ending === 'lostpointercapture') {
             await control.evaluate((node,type)=>node.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerId:Number(node.dataset.fixturePointerId)})),ending);
             // Prove this handler drains the wait before any real release.
