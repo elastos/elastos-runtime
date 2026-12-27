@@ -234,7 +234,8 @@ use self::purchase_display::format_hex_token_amount;
 use self::purchase_display::purchase_approval_reason;
 pub(in crate::api::gateway) use self::purchase_display::{
     build_purchase_stage_requests, resolve_purchase_pay_token_display,
-    sanitize_purchase_display_title, validate_purchase_stage_requests,
+    resolve_recorded_market_purchase_title, sanitize_purchase_display_title,
+    validate_purchase_stage_requests,
 };
 
 // The creator-mint wire, defined once in the contracts crate and used by both

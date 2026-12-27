@@ -11697,7 +11697,6 @@ async fn test_runtime_custody_buy_refuses_an_item_a_market_purchase_holds() {
             confirmed_buy: None,
         },
         adopted_mint_id: None,
-        item_title: None,
         created_at: 1,
         updated_at: 1,
     };

@@ -271,3 +271,235 @@ pub(in crate::api::gateway) async fn validate_purchase_stage_requests(
     )?;
     Ok((approval, buy))
 }
+
+/// Extracts the sanitized item title from a titled approval reason produced by
+/// `purchase_approval_reason`. Safe because `sanitize_purchase_display_title`
+/// replaces `"` with `'` and callers verify `stage.effect_id == request.effect_id`.
+pub(in crate::api::gateway) fn extract_purchase_approval_reason_title(
+    reason: &str,
+) -> Option<String> {
+    if reason.starts_with("Approve ") {
+        if let Some((_, rest)) = reason.split_once(" to buy \"") {
+            if let Some(raw) = rest.strip_suffix('"') {
+                return sanitize_purchase_display_title(Some(raw));
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = reason.strip_prefix("Buy \"") {
+        if let Some((raw, _)) = rest.split_once("\" for ") {
+            return sanitize_purchase_display_title(Some(raw));
+        }
+        if let Some(raw) = rest.strip_suffix('"') {
+            return sanitize_purchase_display_title(Some(raw));
+        }
+    }
+    None
+}
+
+/// Recovers the verified item title for a resumed market purchase without
+/// persisting `item_title` on the Undo-strict `RuntimeMarketPurchaseRecord`.
+pub(in crate::api::gateway) async fn resolve_recorded_market_purchase_title(
+    state: &GatewayState,
+    purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
+) -> Option<String> {
+    let stage_ids = [
+        Some(purchase.acquisition_stage.effect_id.as_str()),
+        purchase
+            .approval_stage
+            .as_ref()
+            .map(|stage| stage.effect_id.as_str()),
+    ];
+    for effect_id in stage_ids.into_iter().flatten() {
+        if let Some(reason) =
+            runtime_transaction_approval_reason(state, &purchase.principal_id, effect_id)
+        {
+            if let Some(title) = extract_purchase_approval_reason_title(&reason) {
+                return Some(title);
+            }
+        }
+    }
+    let folder_cid = purchase
+        .asset_uri
+        .strip_prefix("elastos://")
+        .unwrap_or(&purchase.asset_uri);
+    let metadata =
+        super::super::gateway_marketplace_listing::fetch_market_shared_metadata(state, folder_cid)
+            .await
+            .ok()?;
+    sanitize_purchase_display_title(metadata.get("name").and_then(serde_json::Value::as_str))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::gateway::gateway_tests::cs_child_saves::{ParentPerson, PERSON};
+
+    #[test]
+    fn extract_purchase_approval_reason_title_round_trips_titled_reasons() {
+        let binding = RuntimePurchaseBinding::Market {
+            asset_uri: "elastos://bafyfixturemetadata",
+            attempt_id: "0123456789abcdef0123456789abcdef",
+        };
+        let raw_title = "Concert \"Live\" for Fans";
+        let expected = "Concert 'Live' for Fans";
+        let cases = [
+            ("approval", Some(("USDC", 6u8)), "0x249f0"),
+            ("approval", None, "0x249f0"),
+            ("buy", Some(("USDC", 6u8)), "0x249f0"),
+            ("buy", None, "0x249f0"),
+        ];
+        for (stage, tok, price) in cases {
+            let reason = purchase_approval_reason(stage, price, tok, Some(raw_title), &binding);
+            assert_eq!(
+                extract_purchase_approval_reason_title(&reason).as_deref(),
+                Some(expected),
+                "stage={stage} tok={tok:?} reason={reason}"
+            );
+        }
+        assert_eq!(
+            extract_purchase_approval_reason_title("Buy protected content access"),
+            None
+        );
+        assert_eq!(
+            extract_purchase_approval_reason_title("Buy protected content access for 0.15 USDC"),
+            None
+        );
+        assert_eq!(
+            extract_purchase_approval_reason_title(
+                "Approve 0.15 USDC spending allowance (step 1 of 2) for protected content purchase"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_purchase_approval_reason_title(
+                "Approve token spending allowance (step 1 of 2) for protected content purchase"
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_recovers_title_from_approval_effect_without_persisting_item_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ParentPerson::state_on(dir.path());
+        let buyer_account = RuntimeCustodyCreatorAccount {
+            account_id: "acct-buyer".to_string(),
+            address: "0x00000000000000000000000000000000000000b1".to_string(),
+            external_signer: false,
+            connector_id: None,
+        };
+        let item = crate::protected_content_market::RuntimeMarketItem {
+            chain_namespace: "eip155:8453".to_string(),
+            network: "base-mainnet".to_string(),
+            ledger: "0x0000000000000000000000000000000000000011".to_string(),
+            token_id: "1".to_string(),
+            operative: "0x0000000000000000000000000000000000000022".to_string(),
+            kid: None,
+        };
+        let offer = crate::protected_content_market::RuntimeMarketOffer {
+            seller: "0x0000000000000000000000000000000000000033".to_string(),
+            quantity: "0x1".to_string(),
+            price: "0x249f0".to_string(),
+            pay_token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913".to_string(),
+            payment_processor: Some("0x0000000000000000000000000000000000000044".to_string()),
+        };
+        let asset_uri = "elastos://bafyofflinemissingmeta".to_string();
+        let attempt_id = "0123456789abcdef0123456789abcdef".to_string();
+        let binding = RuntimePurchaseBinding::Market {
+            asset_uri: &asset_uri,
+            attempt_id: &attempt_id,
+        };
+        let approval_step = ResolvedProtectedContentPurchaseStep {
+            stage: "approval".to_string(),
+            to: offer.pay_token.clone(),
+            value: "0x0".to_string(),
+            data: "0x095ea7b3".to_string(),
+        };
+        let buy_step = ResolvedProtectedContentPurchaseStep {
+            stage: "buy".to_string(),
+            to: "0x0000000000000000000000000000000000000066".to_string(),
+            value: "0x0".to_string(),
+            data: "0x12345678".to_string(),
+        };
+        let usdc = ("USDC".to_string(), 6u8);
+        let raw_title = "Concert \"Live\" for Fans";
+        let approval_req = runtime_custody_purchase_transaction_request_with_token(
+            PERSON,
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &approval_step,
+            Some(&usdc),
+            Some(raw_title),
+        )
+        .unwrap();
+        let buy_req = runtime_custody_purchase_transaction_request_with_token(
+            PERSON,
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_step,
+            Some(&usdc),
+            Some(raw_title),
+        )
+        .unwrap();
+        let purchase = crate::protected_content_market::RuntimeMarketPurchaseRecord {
+            schema: crate::protected_content_market::RUNTIME_MARKET_PURCHASE_SCHEMA_V1.to_string(),
+            principal_id: PERSON.to_string(),
+            account_id: buyer_account.account_id.clone(),
+            address: buyer_account.address.clone(),
+            item: item.clone(),
+            asset_uri: asset_uri.clone(),
+            offer: offer.clone(),
+            attempt_id: attempt_id.clone(),
+            approval_stage: Some(
+                runtime_custody_purchase_stage_record("approval", &approval_req).unwrap(),
+            ),
+            acquisition_stage: runtime_custody_purchase_stage_record("buy", &buy_req).unwrap(),
+            progress: crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
+                confirmed_approval: None,
+                confirmed_buy: None,
+            },
+            adopted_mint_id: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let serialized = serde_json::to_value(&purchase).unwrap();
+        assert!(
+            serialized.get("item_title").is_none(),
+            "unexpected item_title: {serialized}"
+        );
+
+        save_test_transaction_effect_approval(
+            &state,
+            PERSON,
+            &approval_req,
+            &wallet_request_id(&approval_req.effect_id, "approval"),
+        );
+
+        let recovered = resolve_recorded_market_purchase_title(&state, &purchase).await;
+        assert_eq!(recovered.as_deref(), Some("Concert 'Live' for Fans"));
+
+        let (validated_approval, validated_buy) = validate_purchase_stage_requests(
+            &state,
+            PERSON,
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            purchase.approval_stage.as_ref(),
+            &purchase.acquisition_stage,
+            recovered.as_deref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            validated_approval.unwrap().effect_id,
+            approval_req.effect_id
+        );
+        assert_eq!(validated_buy.effect_id, buy_req.effect_id);
+    }
+}

@@ -663,7 +663,7 @@ async function checkMarketplaceOpen(page, homeGui, pageErrors) {
       // Desktop also proves Open works with Home's hidden Wallet rail mounted.
       // Coarse pointers use a full Wallet window instead of this rail.
       await homeGui.evaluate(async () => {
-        const {preloadWalletRail} = await import("./shell-wallet-rail.js?v=home-20261101d");
+        const {preloadWalletRail} = await import("./shell-wallet-rail.js?v=home-20261226a");
         preloadWalletRail();
       });
       await waitFor(() => frameFor(page, "wallet"), 5000, "Home preloads Wallet rail");
@@ -1041,7 +1041,7 @@ try {
     return;
   }
   if (process.env.WALLET_SIGNIN_ENTRY === "1") {
-    await homeGui.evaluate(async()=>{const rail=await import('./shell-wallet-rail.js?v=home-20261101d');rail.preloadWalletRail();});
+    await homeGui.evaluate(async()=>{const rail=await import('./shell-wallet-rail.js?v=home-20261226a');rail.preloadWalletRail();});
     await waitFor(()=>frameFor(page,'wallet'),15000,'preloaded hidden Wallet rail');
     const railRoute=await homeGui.locator('#wallet-rail-frame').getAttribute('data-route');
     const railToken=new URLSearchParams(new URL(railRoute,origin).hash.slice(1)).get('home_token');

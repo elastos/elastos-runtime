@@ -2257,6 +2257,74 @@ pub(in crate::api::gateway) fn runtime_transaction_approval_raised(
     }
 }
 
+pub(in crate::api::gateway) fn runtime_transaction_approval_reason(
+    state: &GatewayState,
+    principal_id: &str,
+    effect_id: &str,
+) -> Option<String> {
+    let store = load_transaction_effect_store(state, principal_id).ok()?;
+    let index = find_effect_index(&store, &RuntimeTransactionLookup::EffectId(effect_id))?;
+    store
+        .effects
+        .get(index)
+        .map(|effect| effect.approval_reason.clone())
+}
+
+#[cfg(test)]
+pub(in crate::api::gateway) fn save_test_transaction_effect_approval(
+    state: &GatewayState,
+    principal_id: &str,
+    request: &RuntimeTransactionRequest,
+    approval_request_id: &str,
+) {
+    let effect = RuntimeTransactionEffect {
+        schema: TRANSACTION_EFFECT_SCHEMA.to_string(),
+        effect_id: request.effect_id.clone(),
+        source: request.source.to_string(),
+        authority: TransactionAuthorityBinding {
+            principal_id: principal_id.to_string(),
+            session_id: "sess-1".to_string(),
+            proof_binding_id: Some("proof-1".to_string()),
+            grant_id: "grant-1".to_string(),
+            actor: "wallet".to_string(),
+            launch_id: "launch-1".to_string(),
+        },
+        request_sha256: request.request_sha256.clone(),
+        request_binding: json!({"stage": "approval"}),
+        approval_request_id: approval_request_id.to_string(),
+        wallet_request_sha256: format!("request:sha256:{}", "22".repeat(32)),
+        approval_expires_at: 4_102_444_800,
+        approval_reason: request.approval_reason.clone(),
+        account_id: request.account_id.clone(),
+        address: request.address.clone(),
+        chain_namespace: request.chain_namespace.clone(),
+        network: request.network.clone(),
+        intent: json!({"to": request.to, "value": request.value, "data": request.data}),
+        state: TransactionEffectState::ApprovalPending,
+        approval_snapshot: None,
+        signed_transaction: None,
+        wallet_binding: None,
+        wallet_transaction_hash: None,
+        signed_result: None,
+        receipt: None,
+        external_fee_recovery: None,
+        requested_audit_completed: false,
+        projection_completed: false,
+        completion_audit_completed: false,
+        completion_error: None,
+        finalized_creator_revert: false,
+        stale_nonce_retired: false,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+    };
+    let store = RuntimeTransactionEffectStore {
+        schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
+        principal_id: principal_id.to_string(),
+        effects: vec![effect],
+    };
+    save_transaction_effect_store(state, &store).unwrap();
+}
+
 fn approved_request_effect_index(
     store: &RuntimeTransactionEffectStore,
     approval_request_id: &str,

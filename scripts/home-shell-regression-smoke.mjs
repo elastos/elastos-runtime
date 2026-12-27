@@ -294,7 +294,19 @@ globalThis.document = {
       listeners.filter((candidate) => candidate !== listener),
     );
   },
-  querySelector: elementForSelector,
+  querySelector(selector) {
+    if (selector.includes(":not([hidden])")) {
+      for (const part of selector.split(",").map((entry) => entry.trim())) {
+        const base = part.replace(/:not\(\[hidden\]\)$/, "");
+        const el = elementCache.get(base);
+        if (el && el.hidden === false) {
+          return el;
+        }
+      }
+      return null;
+    }
+    return elementForSelector(selector);
+  },
   createElement: (tag) => new FakeElement(tag),
   getElementById(id) {
     const stack = [...elementCache.values()];
@@ -994,6 +1006,8 @@ assert(
   const toast = elementForSelector("#home-notification-toast");
   const title = elementForSelector("#home-notification-title");
   const body = elementForSelector("#home-notification-body");
+  elementForSelector("#wallet-rail").hidden = true;
+  elementForSelector("#inbox-rail").hidden = true;
   const targets = [{ target: "inbox", title: "Inbox", route: "/apps/inbox/" }];
   const request = (kind, id, action, extra = {}) => ({
     id, kind, title: "Approve wallet payment", body: `Morgan asks you to approve a ${kind} payment now.`,
@@ -1037,6 +1051,16 @@ assert(
     shellSurface.maybeShowInboxRequestToast(previous, next);
     assert(toast.hidden === true, "Home raised its notification for an entry that needs no answer",
       { entries: next.notifications.entries });
+  }
+  for (const openRail of ["#wallet-rail", "#inbox-rail"]) {
+    toast.hidden = true;
+    elementForSelector(openRail).hidden = false;
+    const suppressed = withEntries([
+      request("wallet_approval_request", `wallet-approval-suppressed:${openRail}`, "wallet-approve-request:suppressed"),
+    ]);
+    shellSurface.maybeShowInboxRequestToast(before, suppressed);
+    assert(toast.hidden === true, `Home raised a wallet approval toast while ${openRail} was open`, { openRail });
+    elementForSelector(openRail).hidden = true;
   }
 }
 

@@ -1011,7 +1011,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
         }
     }
     let mut resuming = existing.is_some();
-    let (purchase, buyer_account) = match existing {
+    let (purchase, buyer_account, item_title) = match existing {
         Some(existing) => match resume_runtime_market_attempt(
             state,
             &registry,
@@ -1024,7 +1024,9 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
         .await?
         {
             std::ops::ControlFlow::Break(answer) => return Ok(answer),
-            std::ops::ControlFlow::Continue(resumed) => resumed,
+            std::ops::ControlFlow::Continue((purchase, buyer_account)) => {
+                (purchase, buyer_account, None)
+            }
         },
         None => {
             let buyer_account = resolved_buyer.clone();
@@ -1157,7 +1159,6 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                         confirmed_buy: None,
                     },
                 adopted_mint_id: None,
-                item_title,
                 created_at: now,
                 updated_at: now,
             };
@@ -1172,7 +1173,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
             .map_err(purchase_unavailable!())?
             {
                 crate::protected_content_market::RuntimeMarketCreateOutcome::Created => {
-                    (purchase, buyer_account)
+                    (purchase, buyer_account, item_title)
                 }
                 crate::protected_content_market::RuntimeMarketCreateOutcome::Existing(winner) => {
                     resuming = true;
@@ -1189,7 +1190,9 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     .await?
                     {
                         std::ops::ControlFlow::Break(answer) => return Ok(answer),
-                        std::ops::ControlFlow::Continue(resumed) => resumed,
+                        std::ops::ControlFlow::Continue((purchase, buyer_account)) => {
+                            (purchase, buyer_account, None)
+                        }
                     }
                 }
                 crate::protected_content_market::RuntimeMarketCreateOutcome::ListingPurchase(
@@ -1210,6 +1213,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
         purchase,
         buyer_account,
         resuming,
+        item_title,
     )
     .await
 }
@@ -1292,6 +1296,7 @@ async fn drive_runtime_market_purchase(
     mut purchase: crate::protected_content_market::RuntimeMarketPurchaseRecord,
     buyer_account: RuntimeCustodyCreatorAccount,
     resuming: bool,
+    item_title: Option<String>,
 ) -> anyhow::Result<serde_json::Value> {
     // Every write is conditional on this attempt still being the recorded
     // one (R26): `Ok(false)` means it was retired or superseded, and the
@@ -1306,6 +1311,11 @@ async fn drive_runtime_market_purchase(
         asset_uri: &asset_uri,
         attempt_id: &attempt_id,
     };
+    let resolved_item_title = if resuming {
+        resolve_recorded_market_purchase_title(state, &purchase).await
+    } else {
+        item_title
+    };
     let (approval_request, buy_request) = validate_purchase_stage_requests(
         state,
         &purchase.principal_id,
@@ -1315,7 +1325,7 @@ async fn drive_runtime_market_purchase(
         &binding,
         purchase.approval_stage.as_ref(),
         &purchase.acquisition_stage,
-        purchase.item_title.as_deref(),
+        resolved_item_title.as_deref(),
     )
     .await?;
 

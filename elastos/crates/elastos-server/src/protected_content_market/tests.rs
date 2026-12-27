@@ -187,7 +187,6 @@ fn sample_market_purchase_record() -> (String, RuntimeMarketItem, RuntimeMarketP
             confirmed_buy: None,
         },
         adopted_mint_id: None,
-        item_title: None,
         created_at: 1,
         updated_at: 1,
     };
