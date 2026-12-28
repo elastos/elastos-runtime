@@ -826,6 +826,15 @@ export function creatorSystemSecurityOpenPayload(homeToken, requestId) {
   };
 }
 
+export function creatorWalletOpenPayload(homeToken, requestId) {
+  return {
+    type: "home:open-target",
+    target: "wallet",
+    homeToken,
+    ...(typeof requestId === "string" && requestId ? { requestId } : {}),
+  };
+}
+
 const HOME_OPEN_TARGET_RESULT_TYPE = "home:open-target-result";
 const HOME_OPEN_TARGET_ACK_MS = 35_000;
 
@@ -865,12 +874,17 @@ export function awaitHomeOpenTargetAck({
     const timer = selfWindow?.setTimeout?.(cancel, timeoutMs);
     selfWindow?.addEventListener?.("message", receive);
     selfWindow?.addEventListener?.("pagehide", cancel);
-    const payloadQuery = query && typeof query === "object" && !Array.isArray(query) ? query : {};
+    const message = {
+      type: "home:open-target",
+      target,
+      homeToken,
+      requestId,
+    };
+    if (query !== null) {
+      message.query = query && typeof query === "object" && !Array.isArray(query) ? query : {};
+    }
     try {
-      hostWindow.postMessage(
-        { type: "home:open-target", target, query: payloadQuery, homeToken, requestId },
-        homeParentOrigin,
-      );
+      hostWindow.postMessage(message, homeParentOrigin);
     } catch {
       cancel();
     }
@@ -5320,12 +5334,21 @@ function bootCreatorApp() {
     }
   }
 
-  function openWallet() {
-    if (homeParentOrigin && window.top && window.top !== window) {
-      window.top.postMessage(
-        { type: "home:open-target", target: "wallet", homeToken },
-        homeParentOrigin,
-      );
+  async function openWallet() {
+    if (!homeToken || !homeParentOrigin || !window.top || window.top === window) {
+      setStatus("Open Wallet from Home to review your accounts.", "err");
+      return;
+    }
+    const ok = await awaitHomeOpenTargetAck({
+      homeParentOrigin,
+      homeToken,
+      target: "wallet",
+      query: null,
+      topWindow: window.top,
+      selfWindow: window,
+    });
+    if (!ok) {
+      setStatus("Open Wallet from Home to review your accounts.", "err");
     }
   }
 

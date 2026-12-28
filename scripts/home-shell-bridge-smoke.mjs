@@ -1709,6 +1709,7 @@ for (const actor of ["assistant", "home-agent"]) {
 }
 
 // Open a published listing or return to Library through the actual shell listener.
+let creatorAuthorizedSource = null;
 for (const app of ["creator", "elacity-player", "elacity-reader"]) {
   if (app === "creator") {
     sendChildMessage("null", shellFrameWindow, {
@@ -1717,6 +1718,7 @@ for (const app of ["creator", "elacity-player", "elacity-reader"]) {
     await waitForShellResponse(shellMessages, "launch-creator");
   }
   const source = { parent: shellFrameWindow, postMessage() {} };
+  if (app === "creator") creatorAuthorizedSource = source;
   const homeToken = `${app}-token`;
   sendChildMessage("null", source, { type: "home:app-ready", homeToken });
   const target = app === "creator" ? "marketplace" : "library";
@@ -1738,6 +1740,24 @@ for (const app of ["creator", "elacity-player", "elacity-reader"]) {
   const opened = opens();
   assert(opened.length === prior + 1 && JSON.stringify(opened.at(-1).query) === JSON.stringify(query),
     `${app} opens ${target} with the intended selection`, opened);
+}
+
+{
+  const walletOpens = () => shellMessages.map(({ payload }) => payload)
+    .filter((payload) => payload?.command === "open-target" && payload.target === "wallet");
+  const prior = walletOpens().length;
+  for (const invalidQuery of [{}, { settings: "account" }]) {
+    sendChildMessage("null", creatorAuthorizedSource, {
+      type: "home:open-target", target: "wallet", homeToken: "creator-token", query: invalidQuery,
+    });
+  }
+  await settleLinks();
+  assert(walletOpens().length === prior, "Creator Wallet open must reject any query payload");
+  sendChildMessage("null", creatorAuthorizedSource, {
+    type: "home:open-target", target: "wallet", homeToken: "creator-token",
+  });
+  await settleLinks();
+  assert(walletOpens().length === prior + 1, "Creator opens Wallet through authorized Home routing");
 }
 
 const connectorLaunchesBeforeDeniedRequests = requests.filter(

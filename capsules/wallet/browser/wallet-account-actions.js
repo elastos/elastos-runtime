@@ -6,8 +6,8 @@ import {
   isPasskeyManagedAccount,
   readText,
   shortAddress,
-} from "./wallet-format.js?v=wallet-20261228c";
-import { pulseCopied, setBusy, textNode } from "./wallet-render.js?v=wallet-20261228c";
+} from "./wallet-format.js?v=wallet-20261228d";
+import { pulseCopied, setBusy, textNode } from "./wallet-render.js?v=wallet-20261228d";
 
 export function createWalletAccountActions({
   buildViewAccounts,

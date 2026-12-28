@@ -39,6 +39,7 @@ import {
   awaitHomeOpenTargetAck,
   creatorSystemSecurityOpenMessage,
   creatorSystemSecurityOpenPayload,
+  creatorWalletOpenPayload,
   creatorRecoveryCoverageNotice,
   listingShareLink,
   protectSubmitDisabled,
@@ -1934,12 +1935,80 @@ test("the Home shell lets Creator open Inbox, Marketplace and System security", 
   assert.ok(creatorTargets, "the Creator's open targets are declared");
   assert.match(creatorTargets, /"inbox"/);
   assert.match(creatorTargets, /"system"/);
+  assert.match(creatorTargets, /"wallet"/);
   assert.match(
     host,
     /context\.targetId === "creator" && target === "system"[\s\S]*data\.query\.settings !== "security"/,
     "Creator may open System security settings with a tight query",
   );
+  assert.match(
+    host,
+    /context\.targetId === "creator" && target === "wallet"[\s\S]*hasExactMessageKeys\(openValidateData, \["type", "target", "homeToken"\]\)/,
+    "Creator may open Wallet only without a query",
+  );
   assert.match(creatorTargets, /"marketplace"/);
+});
+
+test("creatorWalletOpenPayload omits query and awaits Home acknowledgement", async () => {
+  assert.deepEqual(creatorWalletOpenPayload("frame-token"), {
+    type: "home:open-target",
+    target: "wallet",
+    homeToken: "frame-token",
+  });
+  assert.equal("query" in creatorWalletOpenPayload("frame-token"), false);
+  const posts = [];
+  const listeners = [];
+  const topWindow = {
+    postMessage(payload, origin) {
+      posts.push({ payload, origin });
+    },
+  };
+  const selfWindow = {
+    addEventListener(type, fn) {
+      listeners.push({ type, fn });
+    },
+    removeEventListener(type, fn) {
+      const idx = listeners.findIndex((entry) => entry.type === type && entry.fn === fn);
+      if (idx >= 0) listeners.splice(idx, 1);
+    },
+    dispatchEvent(event) {
+      for (const entry of [...listeners]) {
+        if (entry.type === event.type) entry.fn(event);
+      }
+    },
+    setTimeout: () => 1,
+    clearTimeout() {},
+  };
+  const waiting = awaitHomeOpenTargetAck({
+    homeParentOrigin: "https://home.test",
+    homeToken: "creator-token",
+    target: "wallet",
+    query: null,
+    topWindow,
+    selfWindow,
+    randomUUID: () => "open-wallet-ack-test",
+  });
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].payload, {
+    type: "home:open-target",
+    target: "wallet",
+    homeToken: "creator-token",
+    requestId: "open-wallet-ack-test",
+  });
+  assert.equal("query" in posts[0].payload, false);
+  selfWindow.dispatchEvent({
+    type: "message",
+    source: topWindow,
+    origin: "https://home.test",
+    data: {
+      type: "home:open-target-result",
+      requestId: "open-wallet-ack-test",
+      target: "wallet",
+      ok: false,
+      reason: "Home denied this open target.",
+    },
+  });
+  assert.equal(await waiting, false);
 });
 
 test("creatorSystemSecurityOpenPayload targets System security settings", () => {

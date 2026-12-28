@@ -113,7 +113,7 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
   "wallet-walletconnect": new Set(["inbox"]),
   "chat-room": new Set(["library", "people", "inbox"]),
   // META-PUBLIC A4: consent and Stop sharing live in Inbox.
-  creator: new Set(["library", "inbox", "marketplace", "system", "elacity-player", "elacity-reader"]),
+  creator: new Set(["library", "inbox", "marketplace", "system", "wallet", "elacity-player", "elacity-reader"]),
   "elacity-player": new Set(["library", "inbox"]),
   "elacity-reader": new Set(["library", "inbox"]),
   "gba-emulator": new Set(["library"]),
@@ -2362,6 +2362,12 @@ window.addEventListener("message", (event) => {
     if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || !hasExactMessageKeys(data.query, ["settings"]) || data.query.settings !== "security") {
       refuseOpenTarget("Home refused this System settings open.");
+      return;
+    }
+  }
+  if (context.kind === "app-frame" && context.targetId === "creator" && target === "wallet") {
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "homeToken"])) {
+      refuseOpenTarget("Open Wallet without a query.");
       return;
     }
   }

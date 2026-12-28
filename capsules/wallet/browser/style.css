@@ -147,7 +147,7 @@ button {
   align-items: center;
   gap: 8px;
   margin: 0;
-  min-height: 32px;
+  min-height: var(--el-touch-target, 44px);
 }
 
 .wallet-hero-nav {
@@ -178,8 +178,11 @@ button {
 .wallet-nav-button {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
-  padding: 6px 12px;
+  min-width: var(--el-touch-target, 44px);
+  min-height: var(--el-touch-target, 44px);
+  padding: 0 12px;
   border-radius: 999px;
 }
 
@@ -514,8 +517,10 @@ html[data-wallet-presentation="rail"] .wallet-hero-face-back {
   place-items: center;
   flex: 0 0 auto;
   margin-top: 0;
-  width: 28px;
-  height: 28px;
+  width: var(--el-touch-target, 44px);
+  height: var(--el-touch-target, 44px);
+  min-width: var(--el-touch-target, 44px);
+  min-height: var(--el-touch-target, 44px);
   padding: 0;
   border: 1px solid var(--line);
   border-radius: 7px;
@@ -869,8 +874,6 @@ html:not([data-wallet-presentation="rail"]) .wallet-hero-face-front {
 }
 
 .wallet-account-card-copy .wallet-copy-icon {
-  width: 28px;
-  height: 28px;
   border: 0;
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.06);
@@ -1759,6 +1762,11 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
 }
 
 .wallet-copy-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--el-touch-target, 44px);
+  min-height: var(--el-touch-target, 44px);
   border: 1px solid var(--line);
   border-radius: 6px;
   background: transparent;
@@ -1766,7 +1774,7 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
   font-family: var(--mono);
   font-size: 11.5px;
   overflow: hidden;
-  padding: 3px 8px;
+  padding: 6px 10px;
   text-align: center;
   text-overflow: ellipsis;
   width: 100%;
@@ -1983,7 +1991,7 @@ textarea {
   }
 
   .wallet-nav-button {
-    padding: 6px 8px;
+    padding: 0 8px;
   }
 
   .wallet-nav-button.wallet-nav-button-text > span:not(.wallet-nav-badge) {
@@ -2002,7 +2010,7 @@ textarea {
   }
 
   .wallet-hero-actions {
-    min-height: 28px;
+    min-height: var(--el-touch-target, 44px);
     gap: 6px;
   }
 
@@ -2252,8 +2260,8 @@ textarea {
   gap: 8px;
   width: 100%;
   min-width: 0;
-  min-height: 0;
-  height: 48px;
+  min-height: 48px;
+  height: auto;
   padding: 0;
   border: 0;
   background: transparent;
@@ -2294,8 +2302,8 @@ textarea {
 
 .wallet-page .wallet-account-card-number-row {
   margin: 0;
-  gap: 6px;
-  padding: 4px 7px 4px 12px;
+  gap: 4px;
+  padding: 2px 2px 2px 12px;
   border-radius: 20px;
   background: color-mix(in srgb, var(--ink) 7%, transparent);
 }
@@ -2510,4 +2518,15 @@ textarea {
 
 .wallet-page .wallet-accounts-section {
   margin-top: 0;
+}
+
+@media (max-width: 420px) {
+  .wallet-hero-nav {
+    gap: 2px;
+  }
+
+  .wallet-nav-button {
+    padding: 0 9px;
+    gap: 4px;
+  }
 }

@@ -618,14 +618,25 @@ async function run(engine) {
         const dialog=document.querySelector('[role="dialog"][aria-label="Receive"]')||document.querySelector('.wallet-hero-face-back')||document.body;
         const addr=[...dialog.querySelectorAll('.wallet-qr-address')].find((el)=>el.textContent.replace(/\s+/g,'').toLowerCase().includes(full.toLowerCase()));
         const copy=dialog.querySelector('[data-wallet-copy-address]');
-        return {addrVisible:shown(addr),copyLabel:copy?.getAttribute('aria-label')||'',copyTitle:copy?.getAttribute('title')||''};
+        const copyBox=copy?.getBoundingClientRect();
+        return {addrVisible:shown(addr),copyLabel:copy?.getAttribute('aria-label')||'',copyTitle:copy?.getAttribute('title')||'',copyW:copyBox?.width||0,copyH:copyBox?.height||0};
       },groupAddress);
       assert(receiveCheck.addrVisible,`Receive must display the full address at ${receiveWidth}px`,receiveCheck);
       assert(receiveCheck.copyLabel.startsWith('Copy address ')&&receiveCheck.copyTitle==='Copy address',`Receive copy button must expose descriptive aria-label and title at ${receiveWidth}px`,receiveCheck);
+      assert(receiveCheck.copyW>=44&&receiveCheck.copyH>=44,`Receive Copy touch target must be >=44px at ${receiveWidth}px`,receiveCheck);
+    }
+    for(const targetVp of [{width:1280,height:900},{width:390,height:844},{width:360,height:780}]){
+      await page.setViewportSize(targetVp);
+      await frame.getByRole('button',{name:'Done',exact:true}).click().catch(()=>{});
+      const sizes=await frame.evaluate(()=>['#wallet-activity-open','#wallet-settings-open','#wallet-privacy','#wallet-account-card-copy .wallet-copy-icon'].map((sel)=>{const el=document.querySelector(sel);const r=el?.getBoundingClientRect();return {sel,w:r?.width||0,h:r?.height||0};}));
+      for(const item of sizes){assert(item.w>=44&&item.h>=44,`${item.sel} touch target must be >=44px at ${targetVp.width}x${targetVp.height}`,item);}
+      await assertNoHorizontalOverflow(frame,`wallet touch targets ${targetVp.width}x${targetVp.height}`);
     }
     await page.setViewportSize({width:1280,height:900});
+    await frame.locator('#wallet-receive').click();
     assert((await frame.locator('.wallet-flow-hint').last().innerText()).includes('Always choose the correct chain'),'Receive retains its network warning');await frame.getByRole('button',{name:'Done',exact:true}).click();
     await frame.locator('.wallet-account').first().click();await frame.getByRole('button',{name:'Open settings',exact:true}).click();await frame.locator('#wallet-settings-drawer').waitFor();
+    assert(await frame.locator('[data-wallet-method-id="passkey"] .wallet-method-chip').textContent()==='Connected','Built-in addresses shows Connected when at least one passkey address exists');
     await frame.locator('#wallet-currency-settings [data-wallet-currency="usd"]').click();assert(await frame.evaluate(()=>localStorage.getItem('wallet.displayCurrency'))==='usd','currency remains a display preference');await frame.getByRole('button',{name:'Close settings',exact:true}).click();
     await frame.getByRole('button',{name:'Hide balances',exact:true}).click();await waitForCondition(async()=>((await fixtureState(page)).privacyMessages.at(-1)?.privacyMode===true),5000,'privacy chrome state');assert((await fixtureState(page)).privacyMessages.at(-1).privacyMode===true,'privacy remains a chrome fact');
     const copied=await observeCopiedFeedback(frame,'#wallet-account-card-copy .wallet-copy-icon');try{await frame.locator('#wallet-account-card-copy .wallet-copy-icon').click();await copied.wait();}finally{await copied.close();}
@@ -685,6 +696,10 @@ async function run(engine) {
       await railFrame.locator('.wallet-account .wallet-card-name').filter({hasText:name.length>40?'Your wallet':name}).waitFor();assert(await railFrame.locator('img[onerror]').count()===0,'wallet names render as text');await assertNoHorizontalOverflow(railFrame,'phone name');
       await railFrame.getByRole('button',{name:'Open settings',exact:true}).click();await railFrame.locator('#wallet-settings-drawer').waitFor();await assertNoHorizontalOverflow(railFrame,'phone settings');
     }
+    server.state.accounts=[];server.state.approvals=[];await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.reload({waitUntil:'networkidle'});railFrame=await walletFrame(rail);
+    await railFrame.getByRole('button',{name:'Open settings',exact:true}).click();await railFrame.locator('#wallet-settings-drawer').waitFor();
+    assert(await railFrame.locator('[data-wallet-method-id="passkey"] .wallet-method-chip').count()===0,'Built-in addresses must not show Connected when there are zero addresses');
+    await railFrame.getByRole('button',{name:'Close settings',exact:true}).click();
     await assertNoErrors(rail,server,'rail');await rail.close();console.log(`wallet-product-layout-smoke: PASS ${engine} (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)`);
   } finally {await browser.close().catch(()=>{});await server.close().catch(()=>{});if(process.env.KEEP_WALLET_UIUX_SMOKE_TMP!=='1')await rm(tempDir,{recursive:true,force:true});}
 }
