@@ -261,7 +261,7 @@ assert(
   // owned item offers Open, Download and List (List disabled until listing
   // from a card exists); an item they do not own offers Buy only.
   js.includes("function ownedLabel(listing) {\n    if (listing.catalogOnly && !localCopyFor(listing)) {\n      return \"You have access\";\n    }\n    return \"In your library\";")
-    && cardJs.includes('{ action: "list-catalog-item", label: "List", icon: "i-plus", disabled: true, title: "In-app relisting arrives in the next release" },')
+    && cardJs.includes('{ action: "list-catalog-item", label: "List", icon: "i-plus", busy: buying },')
     && cardJs.includes('return [{ action: "buy-listing", label: "Buy", icon: "i-shop", busy: buying }];')
     && catalogFirstTests.includes("an owned item's menu offers Open, Download and List, in that order")
     && catalogFirstTests.includes("an item this person does not own offers Buy only, and never Details")
@@ -359,7 +359,7 @@ assert(
     // #781: a card's state comes from the index; an item this person can
     // open with no copy here says so, offers Open, and its menu downloads.
     && layoutSmoke.includes("An item the index lets this person open, with no copy here, says You have access and offers Open -- never Buy, Purchased or Details")
-    && layoutSmoke.includes("An owned card's menu offers Open, Download and a disabled List"),
+    && layoutSmoke.includes("An owned card's menu offers Open, Download and List"),
   "Marketplace must keep a recorded purchase resumable, give a pending adoption a Download copy that never pays, word a refused download by its code, and its browser smoke must drive all three.",
 );
 assert(

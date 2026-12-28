@@ -917,10 +917,10 @@ export function offerRightsSummary({ compatibility, readability, opType, deliver
     return "Protection metadata could not be verified — ElastOS playback is not guaranteed.";
   }
   const licenseSuffix = opType === 2
-    ? " Includes on-chain resale rights (in-app relisting is not available in this app yet)."
+    ? " Includes on-chain resale rights."
     : opType === 1
     ? " Personal license (non-resellable)."
-    : " Any on-chain resale rights are preserved (in-app relisting is not available in this app yet).";
+    : " Any on-chain resale rights are preserved.";
   if (readability !== "verified") {
     return `Playback compatibility could not be verified from metadata yet.${licenseSuffix}`;
   }

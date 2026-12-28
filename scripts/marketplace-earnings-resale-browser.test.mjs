@@ -1,0 +1,443 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { extname, join, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { windowTestOptions } from "./lib/walletconnect-window-resources.mjs";
+
+const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
+const browserRoot = join(repoRoot, "capsules/marketplace/browser");
+const homeNavPath = join(repoRoot, "capsules/home/browser/home-navigation-client.js");
+
+const MIME = {
+  ".css": "text/css; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+};
+
+const LEDGER = `0x${"aa".repeat(20)}`;
+const OP_A = `0x${"cc".repeat(20)}`;
+const OP_B = `0x${"dd".repeat(20)}`;
+const ACCOUNT = `0x${"11".repeat(20)}`;
+const USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+const ETH = "0x0000000000000000000000000000000000000000";
+const ASSET_CID = "bafybeigvnnulsmbnexrvyspkzpem6qjcgsbu4zjkefisghju6vuo7c7rs4";
+const SUBJECT = "11".repeat(16);
+
+async function readBodyJson(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+}
+
+function makeCatalogItems() {
+  return [
+    {
+      chainNamespace: "eip155:8453",
+      network: "base-mainnet",
+      ledger: LEDGER,
+      tokenId: "0x1",
+      operative: OP_A,
+      displayName: "Resellable Feature",
+      channelName: "Studio Channel",
+      contentCategory: "video",
+      price: "2000000",
+      payToken: USDC,
+      quantity: 1,
+      assetUri: `elastos://${ASSET_CID}`,
+      playbackCompatibility: "elastos",
+      opType: 2,
+      item: { chain_namespace: "eip155:8453", network: "base-mainnet", ledger: LEDGER, token_id: "0x1" },
+      offers: [],
+      cardAction: "open",
+    },
+    {
+      chainNamespace: "eip155:8453",
+      network: "base-mainnet",
+      ledger: LEDGER,
+      tokenId: "0x2",
+      operative: OP_B,
+      displayName: "Personal Doc",
+      channelName: "Studio Channel",
+      contentCategory: "video",
+      price: "1000000",
+      payToken: USDC,
+      quantity: 1,
+      assetUri: `elastos://${ASSET_CID}`,
+      playbackCompatibility: "elastos",
+      opType: 1,
+      item: { chain_namespace: "eip155:8453", network: "base-mainnet", ledger: LEDGER, token_id: "0x2" },
+      offers: [],
+      cardAction: "open",
+    },
+  ];
+}
+
+async function startFixtureServer() {
+  const calls = { earningsGet: 0, withdrawPost: 0, termsPost: 0, listPost: 0, cancelPost: 0, lastListBody: null };
+  let withdrawState = "ready"; // ready | pending | done
+  let approvedForAll = false;
+  let activeListing = null;
+  let resalePending = null;
+
+  const listingPayload = (tokenId, title) => ({
+    schema: "elastos.marketplace.listing/v1",
+    source: { start: "item", read_at_block: "0x2a" },
+    item: {
+      chain_namespace: "eip155:8453",
+      network: "base-mainnet",
+      ledger: LEDGER,
+      token_id: tokenId,
+      operative: tokenId === "0x1" ? OP_A : OP_B,
+      kid: `0x${tokenId === "0x1" ? "11".repeat(16) : "22".repeat(16)}`,
+    },
+    asset: {
+      uri: `elastos://${ASSET_CID}`,
+      title,
+      description: "Test description",
+      cover_cid: null,
+      category: "video",
+      mime_type: "video/mp4",
+      readability: "verified",
+    },
+    access_state: "purchased",
+    access_subject: SUBJECT,
+    custody_route: "pool",
+    playback_compatibility: "elastos",
+    delivery_mode: "local_provider",
+    offers: activeListing && tokenId === "0x1"
+      ? [{ seller: ACCOUNT, quantity: activeListing.quantity, price: activeListing.price, pay_token: activeListing.pay_token, payment_processor: null }]
+      : [],
+  });
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    const json = (status, body) => {
+      res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(body));
+    };
+    if (url.pathname === "/api/capsules/catalog") {
+      return json(200, { schema: "elastos.capsules.catalog/v1", policy: { protected_content: true }, model_catalog_state: "unconfigured", capsules: [] });
+    }
+    if (url.pathname === "/api/capsules/interfaces") {
+      return json(200, { interfaces: [] });
+    }
+    if (url.pathname === "/api/apps/marketplace/items") {
+      return json(200, {
+        asOf: Math.floor(Date.now() / 1000),
+        unavailable: false,
+        needsApproval: false,
+        hasWalletAccount: true,
+        chainNamespace: "eip155:8453",
+        accessSubject: SUBJECT,
+        items: makeCatalogItems(),
+        offset: 0,
+        nextOffset: null,
+        total: 2,
+        payTokens: [
+          { address: ETH, symbol: "ETH", decimals: 18 },
+          { address: USDC, symbol: "USDC", decimals: 6 },
+        ],
+        finalityLagSecs: 0,
+      });
+    }
+    if (url.pathname === "/api/apps/marketplace/pay-tokens") {
+      return json(200, {
+        payTokens: [
+          { address: ETH, symbol: "ETH", decimals: 18 },
+          { address: USDC, symbol: "USDC", decimals: 6 },
+        ],
+      });
+    }
+    if (url.pathname === "/api/apps/marketplace/channels") {
+      return json(200, { asOf: 1, stale: false, unavailable: false, needsApproval: false, channels: [] });
+    }
+    if (url.pathname === "/favicon.ico") {
+      res.writeHead(204);
+      return res.end();
+    }
+    if (url.pathname === "/api/apps/marketplace/earnings" && req.method === "GET") {
+      calls.earningsGet += 1;
+      const usdcAmt = withdrawState === "done" ? "0x0" : "0x1cfde0";
+      const pending = withdrawState === "pending"
+        ? { attempt_id: "att-1", effect_id: "eff-1", approval_request_id: "req-1", operative: OP_A, pay_token: USDC, symbol: "USDC", amount: "0x1cfde0", amount_display: "1.9 USDC", progress: "awaiting_approval" }
+        : null;
+      return json(200, {
+        schema: "elastos.marketplace.earnings/v1",
+        status: "ready",
+        network: "base-mainnet",
+        chain_namespace: "eip155:8453",
+        account: ACCOUNT,
+        pay_tokens: [
+          { address: ETH, symbol: "ETH", decimals: 18 },
+          { address: USDC, symbol: "USDC", decimals: 6 },
+        ],
+        totals: [
+          { pay_token: ETH, symbol: "ETH", decimals: 18, amount: "0x21c0331d5dc000", amount_display: "0.0095 ETH" },
+          ...(withdrawState === "done" ? [] : [{ pay_token: USDC, symbol: "USDC", decimals: 6, amount: "0x1cfde0", amount_display: "1.9 USDC" }]),
+        ],
+        positions: [
+          {
+            operative: OP_A,
+            ledger: LEDGER,
+            token_id: "0x1",
+            title: "Resellable Feature",
+            role: "Creator",
+            royalty_units: 950,
+            royalty_percent_display: "95%",
+            has_claimable: true,
+            rewards: [
+              { pay_token: ETH, symbol: "ETH", decimals: 18, amount: "0x21c0331d5dc000", amount_display: "0.0095 ETH", claimable: true, pending_attempt: null },
+              { pay_token: USDC, symbol: "USDC", decimals: 6, amount: usdcAmt, amount_display: withdrawState === "done" ? "0 USDC" : "1.9 USDC", claimable: withdrawState !== "done", pending_attempt: pending },
+            ],
+          },
+        ],
+        pending_attempts: pending ? [pending] : [],
+      });
+    }
+    if (url.pathname === "/api/apps/marketplace/earnings/withdraw" && req.method === "POST") {
+      calls.withdrawPost += 1;
+      if (withdrawState === "ready") {
+        withdrawState = "pending";
+        return json(200, { status: "awaiting_approval", amount_display: "1.9 USDC", symbol: "USDC", effect_id: "eff-1" });
+      }
+      withdrawState = "done";
+      return json(200, { status: "confirmed", withdrawn_display: "1.9 USDC", symbol: "USDC", remaining_amount: "0x0", effect_id: "eff-1" });
+    }
+    if (url.pathname === "/api/apps/marketplace/listing" && req.method === "POST") {
+      const body = await readBodyJson(req);
+      const tokenId = body.start?.item?.token_id || "0x1";
+      return json(200, listingPayload(tokenId, tokenId === "0x1" ? "Resellable Feature" : "Personal Doc", tokenId === "0x1" ? 2 : 1));
+    }
+    if (url.pathname === "/api/apps/marketplace/resale/terms" && req.method === "POST") {
+      calls.termsPost += 1;
+      const body = await readBodyJson(req);
+      if (body.token_id === "0x2") {
+        return json(200, {
+          schema: "elastos.marketplace.resale-terms/v1",
+          status: "ready",
+          op_type: 1,
+          resellable: false,
+          access_balance: "0x1",
+          pay_tokens: [{ address: USDC, symbol: "USDC", decimals: 6 }],
+          pending_attempt: null,
+        });
+      }
+      return json(200, {
+        schema: "elastos.marketplace.resale-terms/v1",
+        status: "ready",
+        account: ACCOUNT,
+        ledger: LEDGER,
+        token_id: "0x1",
+        operative: OP_A,
+        op_type: 2,
+        resellable: true,
+        reseller_cut: 900,
+        royalty_cut: 100,
+        reseller_percent_display: "90%",
+        royalty_percent_display: "10%",
+        settlement_mode: "earnings_claim",
+        access_balance: "0x1",
+        approved_for_all: approvedForAll,
+        active_listing: activeListing,
+        pay_tokens: [
+          { address: USDC, symbol: "USDC", decimals: 6 },
+          { address: ETH, symbol: "ETH", decimals: 18 },
+        ],
+        pending_attempt: resalePending,
+      });
+    }
+    if (url.pathname === "/api/apps/marketplace/resale/list" && req.method === "POST") {
+      calls.listPost += 1;
+      const body = await readBodyJson(req);
+      calls.lastListBody = body;
+      if (!approvedForAll && !resalePending) {
+        resalePending = {
+          attempt_id: "ra-1",
+          kind: "list",
+          stage: "operator_approval",
+          step: 1,
+          total_steps: 2,
+          effect_id: "re-1",
+          progress: "awaiting_approval",
+          quantity: body.quantity,
+          price: body.price,
+          pay_token: body.pay_token,
+          symbol: "USDC",
+        };
+        return json(200, { status: "awaiting_approval", stage: "operator_approval", step: 1, total_steps: 2 });
+      }
+      approvedForAll = true;
+      resalePending = null;
+      activeListing = { quantity: body.quantity, price: body.price, pay_token: body.pay_token, symbol: "USDC", decimals: 6, price_display: "6 USDC" };
+      return json(200, { status: "confirmed", updating_existing: false, active_listing: activeListing });
+    }
+    if (url.pathname === "/api/apps/marketplace/resale/cancel" && req.method === "POST") {
+      calls.cancelPost += 1;
+      activeListing = null;
+      resalePending = null;
+      return json(200, { status: "confirmed", active_listing: null });
+    }
+    if (url.pathname === "/api/provider/object/list_runtime_custody") {
+      return json(200, { status: "ok", data: { schema: "elastos.library.runtime-custody-listings/v1", truncated: false, listings: [] } });
+    }
+    if (url.pathname === "/api/protected-content/default-pool/status") {
+      return json(200, { configured: true, state: "ready", can_connect_default: false, startup_in_progress: false });
+    }
+    if (url.pathname === "/apps/home/home-navigation-client.js") {
+      const content = await readFile(homeNavPath);
+      res.writeHead(200, { "content-type": MIME[".js"] });
+      return res.end(content);
+    }
+    if (url.pathname.startsWith("/apps/marketplace/")) {
+      const rel = url.pathname.slice("/apps/marketplace/".length) || "index.html";
+      const filePath = join(browserRoot, rel);
+      try {
+        const content = await readFile(filePath);
+        res.writeHead(200, { "content-type": MIME[extname(filePath)] || "application/octet-stream" });
+        return res.end(content);
+      } catch {
+        res.writeHead(404);
+        return res.end("not found");
+      }
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const address = server.address();
+  return { server, baseUrl: `http://127.0.0.1:${address.port}`, calls };
+}
+
+const playwright = await importProductSmokePlaywright();
+
+for (const engineName of ["chromium", "webkit"]) {
+  test(`Marketplace Earnings tab and Resale sheet pass desktop, portrait, and landscape in ${engineName}`, windowTestOptions(engineName, 60_000), async (t) => {
+    const fixture = await startFixtureServer();
+    t.after(() => new Promise((r) => { fixture.server.closeAllConnections?.(); fixture.server.close(r); }));
+    const browser = await playwright[engineName].launch({
+      headless: true,
+      ...(engineName === "chromium" ? { channel: "chromium", ...productSmokeLaunchOptions() } : {}),
+    });
+    try {
+      const viewports = [
+        { name: "desktop", width: 1280, height: 800, formFactor: "desktop" },
+        { name: "phone", width: 390, height: 844, formFactor: "phone" },
+        { name: "landscape", width: 844, height: 390, formFactor: "phone" },
+      ];
+      for (const vp of viewports) {
+        const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+        const page = await context.newPage();
+        page.setDefaultTimeout(12_000);
+        await page.goto(`${fixture.baseUrl}/apps/marketplace/index.html?home_origin=${encodeURIComponent(fixture.baseUrl)}#home_token=test-token`, { waitUntil: "networkidle" });
+        await page.locator(".pc2-card").first().waitFor();
+        await page.evaluate((ff) => {
+          if (ff === "phone") document.documentElement.setAttribute("data-el-form-factor", "phone");
+          else document.documentElement.removeAttribute("data-el-form-factor");
+        }, vp.formFactor);
+        await page.waitForTimeout(80);
+        const mediaTab = page.locator('[data-media-tab="earnings"]');
+        if (vp.formFactor !== "phone") {
+          await mediaTab.click();
+        } else {
+          await page.click("#media-view-trigger");
+          await page.click('#media-view-menu [data-media-view="earnings"]');
+        }
+        await page.waitForSelector(".earnings-dashboard-cards");
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+        assert.equal(overflow, false, `${engineName} ${vp.name} Earnings horizontal overflow`);
+        const earningsText = await page.textContent(".earnings-view");
+        assert.match(earningsText, /0\.0095 ETH/);
+        assert.match(earningsText, /1\.9 USDC/);
+        assert.match(earningsText, /Creator/);
+        await context.close();
+      }
+
+      // Mutating withdrawal + observational Check status flow on desktop
+      {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        const page = await context.newPage();
+        page.setDefaultTimeout(12_000);
+        await page.goto(`${fixture.baseUrl}/apps/marketplace/index.html?home_origin=${encodeURIComponent(fixture.baseUrl)}#home_token=test-token`, { waitUntil: "networkidle" });
+        await page.locator(".pc2-card").first().waitFor();
+        await page.locator('[data-media-tab="earnings"]').click();
+        await page.waitForSelector(".earnings-dashboard-cards");
+        const withdrawCallsBefore = fixture.calls.withdrawPost;
+        await page.click('[data-action="withdraw-earnings"][data-pay-token="' + USDC + '"]');
+        await page.waitForSelector('[data-action="check-earnings-status"]');
+        assert.equal(fixture.calls.withdrawPost, withdrawCallsBefore + 1);
+        const postsBeforeCheck = fixture.calls.withdrawPost;
+        await page.click('[data-action="check-earnings-status"]');
+        await page.waitForTimeout(150);
+        assert.equal(fixture.calls.withdrawPost, postsBeforeCheck, "Check status must stay observational");
+        await page.click('[data-action="withdraw-earnings"][data-pay-token="' + USDC + '"]');
+        await page.waitForSelector('button[disabled]:has-text("Nothing to withdraw")');
+        assert.equal(fixture.calls.withdrawPost, postsBeforeCheck + 1);
+        await context.close();
+      }
+
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(12_000);
+      await page.goto(`${fixture.baseUrl}/apps/marketplace/index.html?home_origin=${encodeURIComponent(fixture.baseUrl)}#home_token=test-token`, { waitUntil: "networkidle" });
+      await page.locator(".pc2-card").first().waitFor();
+
+      // Item 2 (opType=1): Personal license, zero Sell controls
+      await page.locator('.pc2-card:has-text("Personal Doc") [data-action="card-menu"]').click();
+      await page.locator('.pc2-card:has-text("Personal Doc") [role="menuitem"][data-action="list-catalog-item"]').click();
+      await page.waitForSelector("#detail-modal.active .resale-panel");
+      const op1Text = await page.textContent("#detail-modal .resale-panel");
+      assert.match(op1Text, /Personal license — this item cannot be resold/);
+      assert.equal(await page.locator("#resale-price-input").count(), 0);
+      await page.click('#detail-modal [data-action="close-detail"]');
+      await page.waitForSelector("#detail-modal:not(.active)");
+
+      // Item 1 (opType=2): Sell copy -> live BigInt split -> 2-step approval -> observational Check status -> Resume -> Update -> Cancel
+      await page.locator('.pc2-card:has-text("Resellable Feature") [data-action="card-menu"]').click();
+      await page.locator('.pc2-card:has-text("Resellable Feature") [role="menuitem"][data-action="list-catalog-item"]').click();
+      await page.waitForSelector("#detail-modal.active #resale-price-input");
+      assert.match(await page.textContent("#detail-modal .resale-panel"), /Requires 2 separate Wallet approvals/);
+      await page.fill("#resale-price-input", "6");
+      assert.match(await page.textContent("[data-resale-split]"), /5\.4 USDC to your Earnings \(90%\) · 0\.6 USDC royalties \(10%\)/);
+      await page.click('#detail-modal button[type="submit"]');
+      await page.waitForSelector('[data-action="check-resale-status"]');
+      assert.equal(fixture.calls.listPost, 1);
+      assert.equal(fixture.calls.lastListBody.price, "0x5b8d80");
+      assert.equal(fixture.calls.lastListBody.quantity, "0x1");
+
+      // Observational Check status calls /resale/terms only (0 extra /resale/list calls)
+      const termsBefore = fixture.calls.termsPost;
+      await page.click('[data-action="check-resale-status"]');
+      await page.waitForTimeout(150);
+      assert.ok(fixture.calls.termsPost > termsBefore);
+      assert.equal(fixture.calls.listPost, 1, "Check status must stay observational");
+
+      // Resume confirms active listing
+      await page.click('[data-action="resume-resale-list"]');
+      await page.waitForSelector(".resale-active-summary");
+      assert.equal(fixture.calls.listPost, 2);
+      assert.match(await page.textContent(".resale-active-summary"), /6 USDC/);
+
+      // Edit opens Update form; cancel edit restores active summary
+      await page.click('[data-action="edit-resale-listing"]');
+      await page.waitForSelector('#detail-modal button[type="submit"]:has-text("Update listing")');
+      await page.click('[data-action="cancel-resale-edit"]');
+      await page.waitForSelector(".resale-active-summary");
+
+      // Cancel listing clears active listing and restores Sell copy form
+      await page.click('[data-action="cancel-resale-listing"]');
+      await page.waitForSelector("#detail-modal #resale-price-input");
+      assert.equal(fixture.calls.cancelPost, 1);
+      await context.close();
+    } finally {
+      await browser.close();
+    }
+  });
+}

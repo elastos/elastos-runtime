@@ -4530,3 +4530,303 @@ button {
     width: 100%;
   }
 }
+
+/* PC2-aligned Earnings view (#787) and Resale sheet controls (#788) */
+.earnings-view {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 960px;
+  padding-bottom: 48px;
+}
+
+.earnings-dashboard-cards {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.8fr) repeat(2, minmax(140px, 1fr));
+  gap: 12px;
+}
+
+.earnings-dash-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.earnings-dash-card.earnings-dash-primary {
+  background: var(--surface-3, var(--surface-2));
+  border-color: var(--border-strong, var(--border));
+}
+
+.earnings-dash-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0;
+}
+
+.earnings-total-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: baseline;
+}
+
+.earnings-total-amount {
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.earnings-dash-value {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.earnings-header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.earnings-header-actions .earnings-subtitle {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.earnings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.earnings-item {
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.earnings-item-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.earnings-item-title-wrap {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.earnings-item-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.earnings-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.earnings-role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--surface-3, transparent);
+  color: var(--text);
+}
+
+.earnings-reward-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.earnings-reward-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-1, transparent);
+}
+
+.earnings-reward-amount {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.earnings-reward-zero {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.earnings-reward-actions,
+.resale-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.earnings-pending-note,
+.resale-pending-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--pc2-warn-border);
+  background: var(--pc2-warn-bg);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+:root[data-el-theme="light"] .earnings-pending-note,
+:root[data-el-theme="light"] .resale-pending-note {
+  color: var(--pc2-warn-ink);
+}
+
+/* Resale panel inside Marketplace detail/offer sheet */
+.resale-panel {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.resale-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.resale-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(100px, 0.8fr);
+  gap: 10px;
+}
+
+.resale-form-grid.has-qty {
+  grid-template-columns: minmax(0, 1.3fr) minmax(96px, 0.8fr) minmax(72px, 0.6fr);
+}
+
+.resale-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.resale-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.resale-field input,
+.resale-field select {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--surface-1, var(--surface-2));
+  color: var(--text);
+  font-size: 14px;
+}
+
+.resale-split-preview,
+.resale-terms-hint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.resale-active-summary {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.resale-error-note {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--danger, #c62828);
+}
+
+@media (max-width: 720px) {
+  .earnings-dashboard-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .earnings-reward-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .earnings-reward-actions,
+  .resale-actions {
+    width: 100%;
+  }
+
+  .earnings-reward-actions .btn,
+  .resale-actions .btn {
+    min-height: 40px;
+  }
+
+  .resale-form-grid,
+  .resale-form-grid.has-qty {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-height: 460px) and (orientation: landscape) {
+  .earnings-dashboard-cards {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .earnings-total-amount {
+    font-size: 18px;
+  }
+}

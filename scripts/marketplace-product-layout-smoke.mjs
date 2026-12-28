@@ -1668,6 +1668,42 @@ function startServer() {
         });
         return;
       }
+      if (url.pathname === "/api/apps/marketplace/resale/terms") {
+        const token = String(request.headers["x-elastos-home-token"] || "");
+        requestLog.push({ path: url.pathname, token, method: request.method });
+        json(response, {
+          schema: "elastos.marketplace.resale-terms/v1",
+          status: "ready",
+          op_type: 1,
+          resellable: false,
+          access_balance: "0x1",
+          pay_tokens: [
+            { address: mediaPayToken, symbol: "USDC", decimals: 6 },
+            { address: "0x0000000000000000000000000000000000000000", symbol: "ETH", decimals: 18 },
+          ],
+          pending_attempt: null,
+        });
+        return;
+      }
+      if (url.pathname === "/api/apps/marketplace/earnings") {
+        const token = String(request.headers["x-elastos-home-token"] || "");
+        requestLog.push({ path: url.pathname, token, method: request.method });
+        json(response, {
+          schema: "elastos.marketplace.earnings/v1",
+          status: "ready",
+          network: "base-mainnet",
+          chain_namespace: "eip155:8453",
+          account: "0x1111111111111111111111111111111111111111",
+          pay_tokens: [
+            { address: mediaPayToken, symbol: "USDC", decimals: 6 },
+            { address: "0x0000000000000000000000000000000000000000", symbol: "ETH", decimals: 18 },
+          ],
+          totals: [],
+          positions: [],
+          pending_attempts: [],
+        });
+        return;
+      }
       if (url.pathname === "/api/apps/marketplace/channels") {
         const token = String(request.headers["x-elastos-home-token"] || "");
         requestLog.push({ path: url.pathname, token });
@@ -2515,9 +2551,9 @@ async function runCatalogCardScenario(browser, port, state, requestLog) {
       "An item this person can open says they have access", owned);
     assert(
       JSON.stringify(owned.menu.map((item) => item.text)) === JSON.stringify(["Open", "Download", "List"])
-        && owned.menu[2].disabled && owned.menu[2].title === "In-app relisting arrives in the next release"
+        && owned.menu[2].action === "list-catalog-item" && !owned.menu[2].disabled
         && owned.menu[1].action === "download-catalog-copy" && !owned.menu[1].disabled,
-      "An owned card's menu offers Open, Download and a disabled List",
+      "An owned card's menu offers Open, Download and List",
       owned,
     );
     assert(
@@ -3497,8 +3533,8 @@ async function run() {
       nodes.map((node) => node.textContent?.trim() || ""),
     );
     assert(
-      tabsVisible && tabLabels.join("|") === "Feed|Channels|My listings",
-      "Media must offer Feed, Channels and My listings",
+      tabsVisible && tabLabels.join("|") === "Feed|Channels|My listings|Earnings",
+      "Media must offer Feed, Channels, My listings and Earnings",
       { tabsVisible, tabLabels },
     );
     assert(
@@ -4687,8 +4723,8 @@ async function run() {
     assert(
       JSON.stringify(preparingMenu.map((item) => item.text)) === JSON.stringify(["Open", "Download", "List"])
         && preparingMenu[1].action === "download-catalog-copy" && !preparingMenu[1].disabled
-        && preparingMenu[2].disabled && preparingMenu[2].title === "In-app relisting arrives in the next release",
-      "An owned card's menu offers Open, Download and a disabled List",
+        && preparingMenu[2].action === "list-catalog-item" && !preparingMenu[2].disabled,
+      "An owned card's menu offers Open, Download and List",
       preparingMenu,
     );
     const rowDownloadsBefore = marketDownloads().length;
@@ -5744,9 +5780,9 @@ async function run() {
           })),
         );
         assert(
-          menuButtons.map((b) => b.text).join("|") === "Feed|Channels|Subscriptions|My listings|My Library"
+          menuButtons.map((b) => b.text).join("|") === "Feed|Channels|Subscriptions|My listings|Earnings|My Library"
             && menuButtons.every((b) => b.height >= 44),
-          `Phone media view menu at ${vp.width}px must expose Subscriptions and My Library as >= 44px targets`,
+          `Phone media view menu at ${vp.width}px must expose Subscriptions, Earnings and My Library as >= 44px targets`,
           menuButtons,
         );
         const beforeMenuLib = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target").length;

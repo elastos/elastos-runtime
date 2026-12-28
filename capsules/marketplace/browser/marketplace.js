@@ -56,7 +56,19 @@ import {
 // The controls each Explore card offers, from what the page knows.
 import { cardMenuMarkup, catalogCardControl, catalogSecondaryActions, formatBadge } from "./src/market-card.js";
 // Shops cards from the channel list alone.
-import { elaCityChannelUrl, isSubscribedShop, shopActionMarkup, shopFromAnswer } from "./src/shop-card.js?v=marketplace-20261228b";
+import { elaCityChannelUrl, isSubscribedShop, shopActionMarkup, shopFromAnswer } from "./src/shop-card.js?v=marketplace-20261228c";
+import {
+  computeResaleSplitPreview,
+  earningsTotalBadges,
+  formatDeciPercent,
+  formatTokenDecimal,
+  parseDecimalToHex,
+  parseHexBigInt,
+  resaleAttemptStatusCopy,
+  shortContractAddress,
+  validateResaleForm,
+  withdrawAttemptStatusCopy,
+} from "./src/earnings-resale.js?v=marketplace-20261228c";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js?v=marketplace-20261218c";
 import { createInlineOfferPreview, createPreviewDialog, publicPreview } from "./src/listing-preview.js";
@@ -148,7 +160,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // The read the rows in `catalog` answer. Rows of another order or kind
     // are never shown under this one's title.
     catalogQuery: "",
+    // Earnings (#787): strictly read from Runtime (`rewardsOf` + observational
+    // pending withdrawal status). Never persisted in browser storage.
+    earningsData: null,
+    earningsLoading: false,
+    earningsLoaded: false,
+    earningsError: null,
+    earningsBusyKey: "",
+    earningsStatusNote: "",
+    earningsStatusError: false,
   };
+  const resaleTermsByKey = new Map();
+  const resaleLoadingKeys = new Set();
+  const resaleUiByKey = new Map();
 
   // The title, cover and public preview belong to the immutable metadata
   // folder. An item that changes folders gets a new read, and a shelf and
@@ -320,7 +344,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   };
 
   const CAPSULE_ICON_ROUTE = /^\/apps\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+\.png$/;
-  const MEDIA_TABS = ["explore", "shops", "mine"];
+  const MEDIA_TABS = ["explore", "shops", "mine", "earnings"];
   // The shelf's sections, in the order a person sees them, each matched by the
   // MIME Runtime published. The kind comes from Runtime rather than from the
   // creator's chosen category: a category is a label on a document this app
@@ -448,6 +472,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function bindEvents() {
     document.addEventListener("visibilitychange", onVisibilityChange);
+    document.addEventListener("visibilitychange", () => {
+      if (
+        shellVisible
+        && !document.hidden
+        && currentOfferListing
+        && (currentOfferListing.accessState === "purchased" || currentOfferListing.accessState === "creator")
+      ) {
+        void loadResaleTerms(currentOfferListing.item.ledger, currentOfferListing.item.tokenId, currentOfferListing.asset?.title || "", { force: true });
+      }
+    });
     window.addEventListener("pagehide", previewDialog.close);
     els.importToggle?.addEventListener("click", () => {
       state.importLinkOpen = !state.importLinkOpen;
@@ -1511,6 +1545,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   function mediaViewLabel(tab) {
     if (tab === "shops") return state.shopsFilter === "subscribed" ? "Subscriptions" : "Channels";
     if (tab === "mine") return "My listings";
+    if (tab === "earnings") return "Earnings";
     return "Feed";
   }
 
@@ -1791,6 +1826,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (state.mediaTab === "explore" && catalogStale && !state.catalogLoading) {
       loadCatalogItems({ retryOnce: true }).then(render);
     }
+    if (state.mediaTab === "earnings" && !state.earningsLoaded && !state.earningsLoading) {
+      loadEarningsData().then(render);
+    }
   }
 
   function syncMediaTabSelection() {
@@ -1883,6 +1921,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           error: state.shopsLoadError,
           retryAction: "retry-shops",
           title: "Couldn’t load channels",
+        };
+      }
+      if (state.mediaTab === "earnings") {
+        return {
+          destination: "earnings",
+          loading: state.earningsLoading && !state.earningsLoaded,
+          error: state.earningsError,
+          retryAction: "refresh-earnings",
+          title: "Couldn’t load earnings",
         };
       }
       return {
@@ -2076,9 +2123,527 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       renderShopsSections();
       return;
     }
+    if (state.mediaTab === "earnings") {
+      renderEarningsSections();
+      return;
+    }
     // "My listings" is the same shelf asked a narrower question, so it is the
     // same rendering rather than a second one that could disagree with it.
     renderExploreSections();
+  }
+
+  async function loadEarningsData() {
+    if (state.earningsLoading) return;
+    state.earningsLoading = true;
+    state.earningsError = null;
+    try {
+      const response = await fetchWithTimeout("/api/apps/marketplace/earnings", {
+        method: "GET",
+        headers: { "x-elastos-home-token": homeToken },
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        state.earningsError = payload.message || "Earnings could not be loaded right now.";
+        return;
+      }
+      state.earningsData = payload;
+      state.earningsLoaded = true;
+    } catch {
+      state.earningsError = "Earnings could not be reached. Try again.";
+    } finally {
+      state.earningsLoading = false;
+    }
+  }
+
+  async function submitEarningsWithdraw(operative, payToken, title) {
+    const busyKey = `${String(operative || "").toLowerCase()}|${String(payToken || "").toLowerCase()}`;
+    if (state.earningsBusyKey) return;
+    state.earningsBusyKey = busyKey;
+    state.earningsStatusNote = "";
+    state.earningsStatusError = false;
+    renderEarningsSections();
+    try {
+      const response = await fetchWithTimeout("/api/apps/marketplace/earnings/withdraw", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-elastos-home-token": homeToken,
+        },
+        body: JSON.stringify({ operative, pay_token: payToken, title }),
+      }, 30_000);
+      const payload = await response.json().catch(() => ({}));
+      if (payload.status === "confirmed") {
+        state.earningsStatusNote = `Withdrew ${payload.withdrawn_display || payload.symbol || "earnings"}.`;
+        state.earningsStatusError = false;
+        showToast(state.earningsStatusNote);
+      } else if (payload.status === "awaiting_approval") {
+        state.earningsStatusNote = `Approve withdrawal of ${payload.amount_display || payload.symbol || "earnings"} in Wallet or Inbox.`;
+        state.earningsStatusError = false;
+      } else if (payload.status === "awaiting_chain_settlement") {
+        state.earningsStatusNote = "Withdrawal submitted — waiting for network confirmation.";
+        state.earningsStatusError = false;
+      } else if (payload.status === "awaiting_external_wallet_result") {
+        state.earningsStatusNote = "Waiting for your connected wallet to confirm this withdrawal.";
+        state.earningsStatusError = false;
+      } else if (payload.status === "declined") {
+        state.earningsStatusNote = "Withdrawal declined. No funds were moved.";
+        state.earningsStatusError = false;
+      } else if (payload.status === "expired") {
+        state.earningsStatusNote = "Withdrawal approval expired before signing.";
+        state.earningsStatusError = false;
+      } else {
+        state.earningsStatusNote = payload.message || "Could not start withdrawal right now.";
+        state.earningsStatusError = true;
+      }
+      await loadEarningsData();
+    } catch {
+      state.earningsStatusNote = "Withdrawal response was interrupted. Check status before trying again.";
+      state.earningsStatusError = true;
+    } finally {
+      state.earningsBusyKey = "";
+      renderEarningsSections();
+    }
+  }
+
+  function renderEarningsSections() {
+    const data = state.earningsData;
+    if (!data) {
+      els.storeSections.innerHTML = `<div class="earnings-view">${skeletonRows(3)}</div>`;
+      return;
+    }
+    if (data.status === "wallet_missing") {
+      els.storeSections.innerHTML = `
+        <section class="earnings-view">
+          ${emptyState("Set up a wallet to view earnings", "Choose a default wallet account to check claimable creator, royalty, and resale proceeds.", icons.media)}
+          <div class="store-empty-actions">
+            <button type="button" class="btn btn-primary" data-action="open-wallet">Open Wallet</button>
+            <button type="button" class="btn" data-action="refresh-earnings">Refresh</button>
+          </div>
+        </section>
+      `;
+      bindAppActions(els.storeSections);
+      return;
+    }
+    const totals = earningsTotalBadges(data.totals);
+    const positions = Array.isArray(data.positions) ? data.positions : [];
+    const royaltyPositions = positions.filter((pos) => Number(pos.royalty_units || 0) > 0).length;
+    const withRewards = positions.filter((pos) => Boolean(pos.has_claimable)).length;
+    const accountLabel = data.account ? shortContractAddress(data.account) : "—";
+    const statusMarkup = state.earningsStatusNote
+      ? `<p class="${state.earningsStatusError ? "resale-error-note" : "earnings-pending-note"}" role="status">${escapeHtml(state.earningsStatusNote)}</p>`
+      : "";
+    const totalsMarkup = totals.length
+      ? totals.map((entry) => `<span class="earnings-total-amount">${escapeHtml(entry.display)}</span>`).join("")
+      : `<span class="earnings-total-amount earnings-reward-zero">0</span>`;
+    const listMarkup = positions.length
+      ? `<div class="earnings-list">${positions.map((pos) => {
+          const op = String(pos.operative || "");
+          const title = String(pos.title || `Asset ${shortContractAddress(op)}`);
+          const role = String(pos.role || "Holder");
+          const royaltyUnits = Number(pos.royalty_units || 0);
+          const rewards = Array.isArray(pos.rewards) ? pos.rewards : [];
+          const rowsMarkup = rewards.map((reward) => {
+            const payToken = String(reward.pay_token || "");
+            const amountDisplay = String(reward.amount_display || `0 ${reward.symbol || ""}`).trim();
+            const claimable = Boolean(reward.claimable);
+            const pending = reward.pending_attempt || null;
+            const busyKey = `${op.toLowerCase()}|${payToken.toLowerCase()}`;
+            const busy = state.earningsBusyKey === busyKey;
+            const pendingNote = pending
+              ? `<p class="earnings-pending-note" role="status">${escapeHtml(withdrawAttemptStatusCopy(pending))}</p>`
+              : "";
+            const actionsMarkup = pending
+              ? `<div class="earnings-reward-actions">
+                  <button type="button" class="btn btn-sm" data-action="check-earnings-status">Check status</button>
+                  <button type="button" class="btn btn-sm" data-action="open-wallet">Open Wallet</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-action="withdraw-earnings" data-operative="${escapeAttr(op)}" data-pay-token="${escapeAttr(payToken)}" data-title="${escapeAttr(title)}"${busy ? ' disabled aria-busy="true"' : ""}>${busy ? "Working…" : "Resume withdrawal"}</button>
+                </div>`
+              : claimable
+              ? `<div class="earnings-reward-actions">
+                  <button type="button" class="btn btn-primary btn-sm" data-action="withdraw-earnings" data-operative="${escapeAttr(op)}" data-pay-token="${escapeAttr(payToken)}" data-title="${escapeAttr(title)}"${busy ? ' disabled aria-busy="true"' : ""}>${busy ? "Working…" : `Withdraw ${escapeHtml(amountDisplay)}`}</button>
+                </div>`
+              : `<div class="earnings-reward-actions">
+                  <button type="button" class="btn btn-sm" disabled>Nothing to withdraw</button>
+                </div>`;
+            return `
+              <div class="earnings-reward-row">
+                <span class="earnings-reward-amount${claimable ? "" : " earnings-reward-zero"}">${escapeHtml(amountDisplay)}</span>
+                ${actionsMarkup}
+              </div>
+              ${pendingNote}
+            `;
+          }).join("");
+          return `
+            <article class="earnings-item" data-operative="${escapeAttr(op)}">
+              <div class="earnings-item-head">
+                <div class="earnings-item-title-wrap">
+                  <div class="earnings-item-title">${escapeHtml(title)}</div>
+                  <div class="earnings-item-meta">
+                    <span class="earnings-role-badge">${escapeHtml(role)}</span>
+                    ${royaltyUnits > 0 ? `<span>${escapeHtml(pos.royalty_percent_display || formatDeciPercent(royaltyUnits))} royalty</span>` : ""}
+                    <span title="${escapeAttr(op)}">${escapeHtml(shortContractAddress(op))}</span>
+                  </div>
+                </div>
+              </div>
+              <div class="earnings-reward-rows">${rowsMarkup}</div>
+            </article>
+          `;
+        }).join("")}</div>`
+      : emptyState(
+          "No earnings positions yet",
+          "Creator sales, royalties, and secondary resale proceeds appear here once settled on chain.",
+          `<svg class="icon" style="width:40px;height:40px" aria-hidden="true"><use href="#i-earnings"/></svg>`,
+        );
+    els.storeSections.innerHTML = `
+      <section class="earnings-view">
+        <div class="earnings-header-actions">
+          <p class="earnings-subtitle">Balances settle on chain to your Earnings and withdraw to <span title="${escapeAttr(data.account || "")}">${escapeHtml(accountLabel)}</span> (plus network gas).</p>
+          <button type="button" class="btn btn-sm" data-action="refresh-earnings"${state.earningsLoading ? ' disabled aria-busy="true"' : ""}>${state.earningsLoading ? "Refreshing…" : "Refresh"}</button>
+        </div>
+        ${statusMarkup}
+        <div class="earnings-dashboard-cards">
+          <div class="earnings-dash-card earnings-dash-primary">
+            <span class="earnings-dash-label">Claimable totals</span>
+            <div class="earnings-total-list">${totalsMarkup}</div>
+          </div>
+          <div class="earnings-dash-card">
+            <span class="earnings-dash-label">Royalty positions</span>
+            <span class="earnings-dash-value">${royaltyPositions}</span>
+          </div>
+          <div class="earnings-dash-card">
+            <span class="earnings-dash-label">With rewards</span>
+            <span class="earnings-dash-value">${withRewards}</span>
+          </div>
+        </div>
+        ${listMarkup}
+      </section>
+    `;
+    bindAppActions(els.storeSections);
+  }
+
+  function resaleKey(ledger, tokenId) {
+    return `${String(ledger || "").toLowerCase()}|${String(tokenId || "").toLowerCase()}`;
+  }
+
+  function resaleUiState(key) {
+    let ui = resaleUiByKey.get(key);
+    if (!ui) {
+      ui = { editing: false, busy: false, error: "", note: "", priceText: "", payToken: "", quantityText: "1" };
+      resaleUiByKey.set(key, ui);
+    }
+    return ui;
+  }
+
+  async function loadResaleTerms(ledger, tokenId, title, { force = false } = {}) {
+    const key = resaleKey(ledger, tokenId);
+    if (!ledger || !tokenId || resaleLoadingKeys.has(key)) return;
+    if (!force && resaleTermsByKey.has(key)) return;
+    resaleLoadingKeys.add(key);
+    try {
+      const response = await fetchWithTimeout("/api/apps/marketplace/resale/terms", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-elastos-home-token": homeToken,
+        },
+        body: JSON.stringify({ ledger, token_id: tokenId, title: title || "" }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (response.ok) {
+        resaleTermsByKey.set(key, payload);
+        const ui = resaleUiState(key);
+        const payTokens = Array.isArray(payload.pay_tokens) ? payload.pay_tokens : [];
+        if (!ui.payToken && payTokens.length) {
+          const activeTok = payload.active_listing?.pay_token;
+          ui.payToken = activeTok || payTokens.find((t) => t.symbol === "USDC")?.address || payTokens[0].address;
+        }
+        if (!ui.priceText && payload.active_listing) {
+          ui.priceText = formatTokenDecimal(payload.active_listing.price, payload.active_listing.decimals);
+          ui.quantityText = formatTokenDecimal(payload.active_listing.quantity, 0) || "1";
+        }
+      } else {
+        resaleTermsByKey.set(key, { status: "error", message: payload.message || "Resale options could not be loaded." });
+      }
+    } catch {
+      resaleTermsByKey.set(key, { status: "error", message: "Resale options could not be reached." });
+    } finally {
+      resaleLoadingKeys.delete(key);
+      if (currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
+        renderOfferSheetContent(currentOfferListing);
+      }
+    }
+  }
+
+  function renderResalePanelMarkup(listing) {
+    const key = resaleKey(listing.item.ledger, listing.item.tokenId);
+    const terms = resaleTermsByKey.get(key);
+    const ui = resaleUiState(key);
+    if (!terms) {
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">Checking resale options…</p></section>`;
+    }
+    if (terms.status === "error") {
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-error-note">${escapeHtml(terms.message || "Resale options unavailable.")}</p><div class="resale-actions"><button type="button" class="btn btn-sm" data-action="check-resale-status">Try again</button></div></section>`;
+    }
+    if (terms.status === "wallet_missing") {
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">Set up a default wallet to manage resale for this copy.</p><div class="resale-actions"><button type="button" class="btn btn-sm btn-primary" data-action="open-wallet">Open Wallet</button></div></section>`;
+    }
+    if (!terms.resellable) {
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">Personal license — this item cannot be resold.</p></section>`;
+    }
+    const balance = parseHexBigInt(terms.access_balance || "0x0") || 0n;
+    const activeListing = terms.active_listing || null;
+    const pending = terms.pending_attempt || null;
+    const payTokens = Array.isArray(terms.pay_tokens) ? terms.pay_tokens : [];
+    const selectedToken = payTokens.find((t) => String(t.address).toLowerCase() === String(ui.payToken).toLowerCase()) || payTokens[0] || null;
+    const selectedDecimals = selectedToken ? Number(selectedToken.decimals || 0) : 6;
+    const selectedSymbol = selectedToken ? String(selectedToken.symbol || "") : "";
+    const parsedPreviewPrice = parseDecimalToHex(ui.priceText, selectedDecimals);
+    const splitPreview = parsedPreviewPrice.ok
+      ? computeResaleSplitPreview(parsedPreviewPrice.hex, selectedDecimals, selectedSymbol, terms.reseller_cut)
+      : "";
+    const pendingMarkup = pending
+      ? `<p class="resale-pending-note" role="status">${escapeHtml(resaleAttemptStatusCopy(pending))}</p>
+         <div class="resale-actions">
+           <button type="button" class="btn btn-sm" data-action="check-resale-status">Check status</button>
+           <button type="button" class="btn btn-sm" data-action="open-wallet">Open Wallet</button>
+           <button type="button" class="btn btn-sm btn-primary" data-action="${pending.kind === "cancel" ? "resume-resale-cancel" : "resume-resale-list"}"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Resume"}</button>
+         </div>`
+      : "";
+    const noteMarkup = ui.note
+      ? `<p class="resale-pending-note" role="status">${escapeHtml(ui.note)}</p>`
+      : "";
+    const errorMarkup = ui.error
+      ? `<p class="resale-error-note" role="alert">${escapeHtml(ui.error)}</p>`
+      : "";
+
+    if (pending) {
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div>${pendingMarkup}${noteMarkup}${errorMarkup}</section>`;
+    }
+    if (balance <= 0n && !activeListing) {
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">You do not currently hold a transferable copy to list for resale.</p></section>`;
+    }
+    if (activeListing && !ui.editing) {
+      const qtyText = formatTokenDecimal(activeListing.quantity, 0) || "1";
+      return `
+        <section class="resale-panel">
+          <div class="modal-section-title">Resale listing</div>
+          <p class="resale-active-summary">Listed for resale: ${escapeHtml(qtyText)} ${qtyText === "1" ? "copy" : "copies"} at ${escapeHtml(activeListing.price_display || "")}</p>
+          <p class="resale-terms-hint">When sold, ${escapeHtml(terms.reseller_percent_display || "90%")} goes to your Earnings to withdraw and ${escapeHtml(terms.royalty_percent_display || "10%")} goes to royalties. You keep access until someone buys it.</p>
+          ${noteMarkup}${errorMarkup}
+          <div class="resale-actions">
+            <button type="button" class="btn btn-sm" data-action="edit-resale-listing"${ui.busy ? " disabled" : ""}>Update price</button>
+            <button type="button" class="btn btn-sm" data-action="cancel-resale-listing"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Cancel listing"}</button>
+          </div>
+        </section>
+      `;
+    }
+    const approvalNotice = terms.approved_for_all
+      ? "Requires 1 Wallet approval (plus network gas)."
+      : "Requires 2 separate Wallet approvals: 1) Resale approval, 2) List for resale (plus network gas).";
+    const showQty = balance > 1n;
+    const tokenOptions = payTokens.map((t) => {
+      const addr = String(t.address || "");
+      const sel = selectedToken && String(selectedToken.address).toLowerCase() === addr.toLowerCase() ? " selected" : "";
+      return `<option value="${escapeAttr(addr)}"${sel}>${escapeHtml(t.symbol || addr)}</option>`;
+    }).join("");
+    return `
+      <section class="resale-panel">
+        <div class="modal-section-title">${activeListing ? "Update resale listing" : "Sell copy"}</div>
+        <form class="resale-form" data-resale-form novalidate>
+          <div class="resale-form-grid${showQty ? " has-qty" : ""}">
+            <div class="resale-field">
+              <label for="resale-price-input">Price</label>
+              <input id="resale-price-input" name="resale_price" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${escapeAttr(ui.priceText)}">
+            </div>
+            <div class="resale-field">
+              <label for="resale-token-select">Currency</label>
+              <select id="resale-token-select" name="resale_token">${tokenOptions}</select>
+            </div>
+            ${showQty ? `<div class="resale-field"><label for="resale-qty-input">Copies</label><input id="resale-qty-input" name="resale_qty" type="text" inputmode="numeric" value="${escapeAttr(ui.quantityText)}"></div>` : ""}
+          </div>
+          <p class="resale-split-preview" data-resale-split>${escapeHtml(splitPreview || `Proceeds split: ${terms.reseller_percent_display || "90%"} to your Earnings (withdraw anytime) · ${terms.royalty_percent_display || "10%"} royalties.`)}</p>
+          <p class="resale-terms-hint">${escapeHtml(approvalNotice)}</p>
+          ${noteMarkup}${errorMarkup}
+          <div class="resale-actions">
+            <button type="submit" class="btn btn-sm btn-primary"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : activeListing ? "Update listing" : "List for resale"}</button>
+            ${activeListing ? `<button type="button" class="btn btn-sm" data-action="cancel-resale-edit"${ui.busy ? " disabled" : ""}>Cancel</button>` : ""}
+          </div>
+        </form>
+      </section>
+    `;
+  }
+
+  async function submitResaleList(listing, { resumePending = false } = {}) {
+    const key = resaleKey(listing.item.ledger, listing.item.tokenId);
+    const terms = resaleTermsByKey.get(key);
+    const ui = resaleUiState(key);
+    if (!terms || ui.busy) return;
+    let body;
+    if (resumePending && terms.pending_attempt) {
+      const p = terms.pending_attempt;
+      body = {
+        ledger: listing.item.ledger,
+        token_id: listing.item.tokenId,
+        quantity: p.quantity,
+        price: p.price,
+        pay_token: p.pay_token,
+        title: listing.asset?.title || "",
+      };
+    } else {
+      const payTokens = Array.isArray(terms.pay_tokens) ? terms.pay_tokens : [];
+      const tok = payTokens.find((t) => String(t.address).toLowerCase() === String(ui.payToken).toLowerCase()) || payTokens[0];
+      const check = validateResaleForm({
+        priceText: ui.priceText,
+        payToken: tok?.address || ui.payToken,
+        quantityText: ui.quantityText || "1",
+        accessBalanceHex: terms.access_balance || "0x0",
+        decimals: Number(tok?.decimals || 0),
+        payTokens,
+      });
+      if (!check.ok) {
+        ui.error = check.error;
+        renderOfferSheetContent(listing);
+        return;
+      }
+      body = {
+        ledger: listing.item.ledger,
+        token_id: listing.item.tokenId,
+        quantity: check.quantityHex,
+        price: check.priceHex,
+        pay_token: check.payToken,
+        title: listing.asset?.title || "",
+      };
+    }
+    ui.busy = true;
+    ui.error = "";
+    ui.note = "";
+    renderOfferSheetContent(listing);
+    try {
+      const response = await fetchWithTimeout("/api/apps/marketplace/resale/list", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-elastos-home-token": homeToken,
+        },
+        body: JSON.stringify(body),
+      }, 30_000);
+      const payload = await response.json().catch(() => ({}));
+      if (payload.status === "confirmed") {
+        ui.editing = false;
+        ui.note = payload.updating_existing ? "Resale listing updated." : "Listed for resale.";
+        showToast(ui.note);
+        await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
+        await refreshOfferSheetItem(listing.item.ledger, listing.item.tokenId);
+      } else if (payload.status === "awaiting_approval") {
+        ui.note = payload.stage === "operator_approval"
+          ? "Step 1 of 2: Approve \"Resale approval\" in Wallet or Inbox."
+          : `Approve "List for resale" in Wallet or Inbox.`;
+      } else if (payload.status === "awaiting_chain_settlement") {
+        ui.note = "Submitted — waiting for network confirmation.";
+      } else if (payload.status === "declined") {
+        ui.note = "Resale request declined.";
+      } else if (payload.status === "expired") {
+        ui.note = "Resale approval expired before signing.";
+      } else {
+        ui.error = payload.message || "Could not submit resale listing.";
+      }
+      await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
+    } catch {
+      ui.error = "Response was interrupted. Check status before trying again.";
+    } finally {
+      ui.busy = false;
+      if (currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
+        renderOfferSheetContent(currentOfferListing);
+      }
+    }
+  }
+
+  async function submitResaleCancel(listing) {
+    const key = resaleKey(listing.item.ledger, listing.item.tokenId);
+    const ui = resaleUiState(key);
+    if (ui.busy) return;
+    ui.busy = true;
+    ui.error = "";
+    ui.note = "";
+    renderOfferSheetContent(listing);
+    try {
+      const response = await fetchWithTimeout("/api/apps/marketplace/resale/cancel", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-elastos-home-token": homeToken,
+        },
+        body: JSON.stringify({
+          ledger: listing.item.ledger,
+          token_id: listing.item.tokenId,
+          title: listing.asset?.title || "",
+        }),
+      }, 30_000);
+      const payload = await response.json().catch(() => ({}));
+      if (payload.status === "confirmed") {
+        ui.editing = false;
+        ui.note = "Resale listing cancelled.";
+        showToast(ui.note);
+        await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
+        await refreshOfferSheetItem(listing.item.ledger, listing.item.tokenId);
+      } else if (payload.status === "awaiting_approval") {
+        ui.note = "Approve \"Cancel resale listing\" in Wallet or Inbox.";
+      } else if (payload.status === "awaiting_chain_settlement") {
+        ui.note = "Cancellation submitted — waiting for network confirmation.";
+      } else if (payload.status === "declined") {
+        ui.note = "Cancellation declined.";
+      } else if (payload.status === "expired") {
+        ui.note = "Cancellation approval expired before signing.";
+      } else {
+        ui.error = payload.message || "Could not cancel listing.";
+      }
+      await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
+    } catch {
+      ui.error = "Response was interrupted. Check status before trying again.";
+    } finally {
+      ui.busy = false;
+      if (currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
+        renderOfferSheetContent(currentOfferListing);
+      }
+    }
+  }
+
+  function bindResaleForm(root, listing) {
+    const form = root.querySelector("[data-resale-form]");
+    if (!form || !listing) return;
+    const key = resaleKey(listing.item.ledger, listing.item.tokenId);
+    const ui = resaleUiState(key);
+    const updatePreview = () => {
+      const terms = resaleTermsByKey.get(key);
+      const previewEl = form.querySelector("[data-resale-split]");
+      if (!terms || !previewEl) return;
+      const payTokens = Array.isArray(terms.pay_tokens) ? terms.pay_tokens : [];
+      const tok = payTokens.find((t) => String(t.address).toLowerCase() === String(ui.payToken).toLowerCase()) || payTokens[0];
+      const dec = Number(tok?.decimals || 0);
+      const sym = String(tok?.symbol || "");
+      const parsed = parseDecimalToHex(ui.priceText, dec);
+      previewEl.textContent = parsed.ok
+        ? computeResaleSplitPreview(parsed.hex, dec, sym, terms.reseller_cut)
+        : `Proceeds split: ${terms.reseller_percent_display || "90%"} to your Earnings (withdraw anytime) · ${terms.royalty_percent_display || "10%"} royalties.`;
+    };
+    form.querySelector("#resale-price-input")?.addEventListener("input", (event) => {
+      ui.priceText = event.target.value;
+      ui.error = "";
+      updatePreview();
+    });
+    form.querySelector("#resale-token-select")?.addEventListener("change", (event) => {
+      ui.payToken = event.target.value;
+      ui.error = "";
+      updatePreview();
+    });
+    form.querySelector("#resale-qty-input")?.addEventListener("input", (event) => {
+      ui.quantityText = event.target.value;
+      ui.error = "";
+    });
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void submitResaleList(listing);
+    });
   }
 
   function applyShopsFilter(nextFilter, { clearSearch = false } = {}) {
@@ -4306,6 +4871,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             ? `<p class="store-inline-note offer-truncated-note">Showing the first ${MAX_MARKET_OFFERS} sellers.</p>`
             : ""}
         </section>`}
+        ${ownership ? renderResalePanelMarkup(listing) : ""}
       </div>
       <footer class="modal-footer">
         <div class="modal-footer-price"></div>
@@ -4330,6 +4896,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       </footer>
     `;
     bindAppActions(els.detailContent);
+    if (ownership) {
+      bindResaleForm(els.detailContent, listing);
+      void loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "");
+    }
     void showOfferPreview(listing);
     restoreOfferSheetFocus(focusMark);
   }
@@ -6012,6 +6582,35 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "open-wallet") {
           openWalletForApproval();
         }
+        if (action === "refresh-earnings" || action === "check-earnings-status") {
+          void loadEarningsData().then(render);
+        }
+        if (action === "withdraw-earnings") {
+          void submitEarningsWithdraw(target.dataset.operative, target.dataset.payToken, target.dataset.title);
+        }
+        if (action === "check-resale-status" && currentOfferListing) {
+          void loadResaleTerms(currentOfferListing.item.ledger, currentOfferListing.item.tokenId, currentOfferListing.asset?.title || "", { force: true });
+        }
+        if (action === "edit-resale-listing" && currentOfferListing) {
+          const ui = resaleUiState(resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId));
+          ui.editing = true;
+          ui.error = "";
+          renderOfferSheetContent(currentOfferListing);
+        }
+        if (action === "cancel-resale-edit" && currentOfferListing) {
+          const ui = resaleUiState(resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId));
+          ui.editing = false;
+          ui.error = "";
+          renderOfferSheetContent(currentOfferListing);
+        }
+        if (action === "resume-resale-list" && currentOfferListing) {
+          void submitResaleList(currentOfferListing, { resumePending: true });
+        }
+        if (action === "cancel-resale-listing" || action === "resume-resale-cancel") {
+          if (currentOfferListing) {
+            void submitResaleCancel(currentOfferListing);
+          }
+        }
         if (action === "connect-default-pool") {
           void connectDefaultHostingPool(target.dataset.ledger, target.dataset.token, {
             retryImport: target.dataset.retryImport === "true",
@@ -6042,10 +6641,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "open-media") {
           openMedia(target.dataset.mint);
         }
-        if (action === "buy-listing" || action === "view-offers") {
+        if (action === "buy-listing" || action === "view-offers" || action === "list-catalog-item") {
           leaveCardMenu(target);
           if (els.detailContent.contains(target)) closeDetail();
-          buyCatalogItem(target.dataset.ledger, target.dataset.token);
+          buyCatalogItem(target.dataset.ledger, target.dataset.token, action === "list-catalog-item" ? { forceLive: true } : undefined);
         }
         if (action === "check-access" || action === "refresh-availability") {
           leaveCardMenu(target);

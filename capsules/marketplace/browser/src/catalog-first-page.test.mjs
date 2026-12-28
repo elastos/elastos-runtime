@@ -758,12 +758,11 @@ test("a catalog card's menu reads what this person holds and what this card is d
   assert.deepEqual(actions(catalogCardMenu(item, "")), ["buy-listing"]);
 
   overrides.set(item, "already_owned");
-  assert.deepEqual(actions(catalogCardMenu(item, "")), ["open-catalog-item", "download-catalog-copy", "-"]);
+  assert.deepEqual(actions(catalogCardMenu(item, "")), ["open-catalog-item", "download-catalog-copy", "list-catalog-item"]);
   copies.set(key, { mintId: MINT });
   const held = catalogCardMenu(item, "");
-  assert.deepEqual(actions(held), ["open-catalog-item", "-", "-"]);
+  assert.deepEqual(actions(held), ["open-catalog-item", "-", "list-catalog-item"]);
   assert.match(held, /aria-disabled="true" title="Already in this Home">/);
-  assert.match(held, /aria-disabled="true" title="In-app relisting arrives in the next release">/);
 
   overrides.set(item, "unavailable");
   assert.equal(catalogCardMenu(item, ""), "", "an unavailable card has no More actions button");

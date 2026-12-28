@@ -287,10 +287,7 @@ test("an owned item's menu offers Open, Download and List, in that order", () =>
     ["open-catalog-item", "download-catalog-copy", "list-catalog-item"]);
   const [open, download, list] = catalogSecondaryActions({ action: "open", hasLocalCopy: false });
   assert.deepEqual([open.label, download.label, list.label], ["Open", "Download", "List"]);
-  assert.equal(Boolean(open.disabled || download.disabled), false);
-  // Listing from a card is not built yet: List shows, and does nothing.
-  assert.equal(list.disabled, true);
-  assert.equal(list.title, "In-app relisting arrives in the next release");
+  assert.equal(Boolean(open.disabled || download.disabled || list.disabled), false);
 });
 
 test("Download is busy while it runs, and disabled once this Home holds a copy", () => {
@@ -321,10 +318,10 @@ test("a card a click found out of reach has no menu", () => {
 
 test("a disabled menu entry says why and carries no action", () => {
   const markup = cardMenuMarkup([
-    { action: "list-catalog-item", label: "List", icon: "i-plus", attrs: KEY, disabled: true, title: "In-app relisting arrives in the next release" },
+    { action: "download-catalog-copy", label: "Download", icon: "i-download", attrs: KEY, disabled: true, title: "Already in this Home" },
   ], { trigger: `data-catalog-key="${LEDGER}|0x2a"` });
-  assert.match(markup, /role="menuitem" type="button" aria-disabled="true" title="In-app relisting arrives in the next release">/);
-  assert.doesNotMatch(markup, /data-action="list-catalog-item"/);
+  assert.match(markup, /role="menuitem" type="button" aria-disabled="true" title="Already in this Home">/);
+  assert.doesNotMatch(markup, /data-action="download-catalog-copy"/);
   assert.doesNotMatch(markup, new RegExp(`menuitem[^>]*${KEY}`));
 });
 
@@ -344,7 +341,7 @@ test("a catalog row preserves numeric opType on the row and its offer sheet list
   assert.match(mjs, /Math\.max\(state\.catalogTotal,\s*sorted\.length\)/);
   assert.match(mjs, /offerRightsSummary\(/);
   const mljs = readFileSync(new URL("./market-listing.js", import.meta.url), "utf8");
-  assert.match(mljs, /Includes on-chain resale rights \(in-app relisting is not available in this app yet\)\./);
+  assert.match(mljs, /Includes on-chain resale rights\./);
   assert.match(mljs, /Personal license \(non-resellable\)\./);
 });
 

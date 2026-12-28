@@ -10,7 +10,7 @@
   <script type="module" src="./model-management.js?v=download-progress-20261112"></script>
   <script src="./elastos-drawer.js"></script>
   <link rel="stylesheet" href="media-studio.css?v=marketplace-20261227a">
-  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261228b">
+  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261228c">
 </head>
 <body>
   <!-- The design's own icon sprite, from `media-studio.html`, so the shelf
@@ -27,6 +27,7 @@
     <symbol id="i-file"     viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></symbol>
     <symbol id="i-server"   viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M8 7.5h.01M8 16.5h.01"/></symbol>
     <symbol id="i-grid"     viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></symbol>
+    <symbol id="i-earnings" viewBox="0 0 24 24"><path d="M12 2v20"/><path d="M17 6.5c0-1.93-2.24-3.5-5-3.5S7 4.57 7 6.5 9.24 10 12 10s5 1.57 5 3.5S14.76 17 12 17s-5-1.57-5-3.5"/></symbol>
     <symbol id="i-shop"     viewBox="0 0 24 24"><path d="M4 9h16l-1.5-5h-13z"/><path d="M5 9v11h14V9"/><path d="M10 20v-5h4v5"/></symbol>
     <symbol id="i-subscriptions" viewBox="0 0 24 24"><path d="M5 7h14"/><path d="M7 4h10"/><rect x="3" y="10" width="18" height="10" rx="2"/><path d="m10 13 4 2-4 2z"/></symbol>
     <symbol id="i-library"  viewBox="0 0 24 24"><path d="M4 19V5a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></symbol>
@@ -103,6 +104,18 @@
               </span>
               <span class="store-nav-label-text">My listings</span>
             </button>
+            <button
+              role="tab"
+              aria-selected="false"
+              type="button"
+              class="store-nav-item media-sidebar-tab"
+              data-media-tab="earnings"
+            >
+              <span class="store-nav-icon" aria-hidden="true">
+                <svg class="icon" aria-hidden="true"><use href="#i-earnings"/></svg>
+              </span>
+              <span class="store-nav-label-text">Earnings</span>
+            </button>
           </div>
           <button
             id="media-subscriptions-shortcut"
@@ -171,6 +184,7 @@
             <button role="menuitemradio" aria-checked="false" type="button" data-media-view="shops">Channels</button>
             <button id="media-view-subscriptions" role="menuitemradio" aria-checked="false" type="button" data-media-view="subscriptions">Subscriptions</button>
             <button role="menuitemradio" aria-checked="false" type="button" data-media-view="mine">My listings</button>
+            <button role="menuitemradio" aria-checked="false" type="button" data-media-view="earnings">Earnings</button>
             <button id="media-view-library" role="menuitem" type="button" class="media-view-action" hidden>My Library</button>
           </div>
         </div>
@@ -272,6 +286,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="marketplace.js?v=marketplace-20261228b"></script>
+  <script type="module" src="marketplace.js?v=marketplace-20261228c"></script>
 </body>
 </html>

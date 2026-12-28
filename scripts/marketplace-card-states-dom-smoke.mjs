@@ -274,8 +274,8 @@ async function run() {
         `${entry.name}: the menu offers ${entry.menu.join(", ") || "nothing"}`, seen);
       if (entry.menu.includes("List")) {
         const list = seen.menuItems.find((menuItem) => menuItem.text === "List");
-        assert(list.disabled && list.action === null && list.title === "In-app relisting arrives in the next release",
-          `${entry.name}: List is shown but disabled until listing exists`, seen);
+        assert(list.action === "list-catalog-item" && list.disabled === Boolean(entry.ctx.buying),
+          `${entry.name}: List opens resale management unless busy`, seen);
         const download = seen.menuItems.find((menuItem) => menuItem.text === "Download");
         if (entry.ctx.hasLocalCopy) {
           assert(download.disabled && download.action === null && download.title === "Already in this Home",

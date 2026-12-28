@@ -754,11 +754,11 @@ test("listing parser and rights summary report verified delivery mode honestly",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "elastos", readability: "verified", opType: 2, deliveryMode: "pool_served" }),
-    "Authorized playback via hosting pool in ElastOS. Includes on-chain resale rights (in-app relisting is not available in this app yet).",
+    "Authorized playback via hosting pool in ElastOS. Includes on-chain resale rights.",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "elastos", readability: "verified", opType: 0 }),
-    "Authorized playback in ElastOS. Any on-chain resale rights are preserved (in-app relisting is not available in this app yet).",
+    "Authorized playback in ElastOS. Any on-chain resale rights are preserved.",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "incompatible_lit", readability: "foreign", opType: 2, deliveryMode: "local_provider" }),

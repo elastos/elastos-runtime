@@ -1,0 +1,62 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  computeResaleSplitPreview,
+  earningsTotalBadges,
+  formatTokenDecimal,
+  parseDecimalToHex,
+  resaleAttemptStatusCopy,
+  validateResaleForm,
+  withdrawAttemptStatusCopy,
+} from "./earnings-resale.js";
+
+test("exact BigInt token formatting and parsing for 6 and 18 decimals", () => {
+  assert.equal(formatTokenDecimal("0x1cfde0", 6), "1.9");
+  assert.equal(formatTokenDecimal("0x21c0331d5dc000", 18), "0.0095");
+  assert.equal(formatTokenDecimal("0x0", 18), "0");
+  assert.deepEqual(parseDecimalToHex("6", 6).hex, "0x5b8d80");
+  assert.deepEqual(parseDecimalToHex("0.01", 18).hex, "0x2386f26fc10000");
+  assert.equal(parseDecimalToHex("0", 6).ok, false);
+  assert.equal(parseDecimalToHex("-1", 6).ok, false);
+  assert.equal(parseDecimalToHex("1.1234567", 6).ok, false);
+});
+
+test("computeResaleSplitPreview matches deployed 90/10 operative math", () => {
+  assert.equal(
+    computeResaleSplitPreview("0x5b8d80", 6, "USDC", 900),
+    "5.4 USDC to your Earnings (90%) · 0.6 USDC royalties (10%)",
+  );
+  assert.equal(
+    computeResaleSplitPreview("0x2386f26fc10000", 18, "ETH", 900),
+    "0.009 ETH to your Earnings (90%) · 0.001 ETH royalties (10%)",
+  );
+});
+
+test("earningsTotalBadges keeps currencies separate and drops zeros", () => {
+  const badges = earningsTotalBadges([
+    { pay_token: "0x0000000000000000000000000000000000000000", symbol: "ETH", decimals: 18, amount: "0x21c0331d5dc000", amount_display: "0.0095 ETH" },
+    { pay_token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", symbol: "USDC", decimals: 6, amount: "0x1cfde0", amount_display: "1.9 USDC" },
+    { pay_token: "0x1111111111111111111111111111111111111111", symbol: "DAI", decimals: 18, amount: "0x0", amount_display: "0 DAI" },
+  ]);
+  assert.deepEqual(badges.map((b) => b.display), ["0.0095 ETH", "1.9 USDC"]);
+});
+
+test("validateResaleForm rejects unsupported token, zero price, too many decimals, and excess qty", () => {
+  const tokens = [
+    { address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", symbol: "USDC", decimals: 6 },
+    { address: "0x0000000000000000000000000000000000000000", symbol: "ETH", decimals: 18 },
+  ];
+  assert.equal(validateResaleForm({ priceText: "0", payToken: tokens[0].address, accessBalanceHex: "0x1", decimals: 6, payTokens: tokens }).ok, false);
+  assert.equal(validateResaleForm({ priceText: "5", payToken: "0x2222222222222222222222222222222222222222", accessBalanceHex: "0x1", decimals: 6, payTokens: tokens }).ok, false);
+  assert.equal(validateResaleForm({ priceText: "5", payToken: tokens[0].address, quantityText: "2", accessBalanceHex: "0x1", decimals: 6, payTokens: tokens }).ok, false);
+  assert.equal(validateResaleForm({ priceText: "5.25", payToken: tokens[0].address, quantityText: "1", accessBalanceHex: "0x2", decimals: 6, payTokens: tokens }).ok, true);
+});
+
+test("attempt status copy differentiates awaiting approval, signed, settlement, and unknown", () => {
+  assert.match(withdrawAttemptStatusCopy({ progress: "awaiting_approval", amount_display: "1.9 USDC" }), /Approve withdrawal/);
+  assert.match(withdrawAttemptStatusCopy({ progress: "signed_awaiting_broadcast" }), /Signed in Wallet/);
+  assert.match(withdrawAttemptStatusCopy({ progress: "outcome_unknown" }), /unconfirmed/);
+  assert.match(resaleAttemptStatusCopy({ kind: "list", stage: "operator_approval", step: 1, total_steps: 2, progress: "awaiting_approval" }), /Step 1 of 2/);
+  assert.match(resaleAttemptStatusCopy({ kind: "list", stage: "list_resale", step: 2, total_steps: 2, progress: "ready_for_list_step" }), /confirmed/);
+  assert.match(resaleAttemptStatusCopy({ kind: "cancel", stage: "cancel_resale", step: 1, total_steps: 1, progress: "awaiting_chain_settlement" }), /waiting for network confirmation/);
+});
