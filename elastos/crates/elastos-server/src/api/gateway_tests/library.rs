@@ -13909,18 +13909,23 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         .keys()
         .map(String::as_str)
         .collect::<std::collections::BTreeSet<_>>();
-    // The v2 answer: the five kind-independent keys and one entry per
+    // The v2 answer: the six kind-independent keys and one entry per
     // rendition, video first.
     assert_eq!(
         open_keys,
         std::collections::BTreeSet::from([
             "content_kind",
+            "display_title",
             "expires_at",
             "mint_id",
             "renditions",
             "schema",
             "viewer_session_handle",
         ])
+    );
+    assert_eq!(
+        open_payload["data"]["display_title"],
+        "protected-runtime-proof.mp4"
     );
     assert_eq!(
         open_payload["data"]["schema"],
@@ -14585,12 +14590,17 @@ async fn test_runtime_custody_object_publish_buy_open_read_chunk_and_close() {
             "chunk_plaintext_bytes",
             "content_kind",
             "content_type",
+            "display_title",
             "expires_at",
             "mint_id",
             "plaintext_bytes",
             "schema",
             "viewer_session_handle",
         ])
+    );
+    assert_eq!(
+        open_payload["data"]["display_title"],
+        "protected-object-proof.pdf"
     );
     assert_eq!(
         open_payload["data"]["content_kind"],
