@@ -777,10 +777,12 @@ export function createReaderController({
     nextButton.disabled = true;
     try {
       await pager.show(target);
+      if (disposed || closed || failed) return;
       index = target;
       paintPosition();
       setStatus("");
     } catch (error) {
+      if (disposed || closed || error?.name === "RenderingCancelledException") return;
       await fail(messageOf(error, PART_UNAVAILABLE));
     } finally {
       moving = false;
@@ -1210,6 +1212,11 @@ export function createReaderController({
         contentType: session.contentType,
         urlObject,
         setStatus: (message) => setStatus(message),
+        onError: (error) => {
+          if (!disposed && !closed && !failed) {
+            void fail(messageOf(error, PART_UNAVAILABLE));
+          }
+        },
       });
       if (viewTools) {
         const canZoom = typeof view?.setZoom === "function";
