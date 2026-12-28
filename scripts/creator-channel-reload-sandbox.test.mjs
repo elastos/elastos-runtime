@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 import { windowTestOptions } from "./lib/walletconnect-window-resources.mjs";
+import { setPhoneFormFactor } from "./lib/phone-drawer-assert.mjs";
 
 const ROOT = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const CREATOR_DIR = join(ROOT, "capsules/creator/browser");
@@ -146,6 +147,58 @@ async function startCreatorReloadFixture() {
 const playwright = requireProductSmokePlaywright();
 
 for (const engine of ["chromium", "webkit"]) {
+  test(`Creator keeps file actions and the next step in view in ${engine}`,
+    windowTestOptions(engine, 45000), async () => {
+      const fixture = await startCreatorReloadFixture();
+      let browser;
+      try {
+        browser = await playwright[engine].launch({
+          headless: true,
+          ...(engine === "chromium" ? productSmokeLaunchOptions() : {}),
+        });
+        const page = await browser.newPage({ viewport: { width: 1040, height: 604 }, reducedMotion: "reduce" });
+        page.setDefaultTimeout(8000);
+        await page.goto(`${fixture.origin}/host.html`);
+        const frame = await (await page.waitForSelector("#creator")).contentFrame();
+        await frame.locator("#drop").waitFor();
+        const checkBounds = async (selector, vertical = false) => {
+          const box = await frame.locator(selector).evaluate((node) => {
+            const { left, right, top, bottom, width } = node.getBoundingClientRect();
+            return { left, right, top, bottom, width, viewport: innerWidth, height: innerHeight };
+          });
+          const label = `${selector} ${JSON.stringify(box)}`;
+          assert.ok(box.width > 0 && box.left >= 0 && box.right <= box.viewport, label);
+          if (vertical) assert.ok(box.top >= 0 && box.bottom <= box.height, label);
+        };
+        await checkBounds("#btn-to-step-2", true);
+        await page.setViewportSize({ width: 844, height: 390 });
+        await setPhoneFormFactor(frame);
+        await checkBounds("#drop-title", true);
+        await frame.locator("#file-input").setInputFiles({
+          name: "2026_Studio_Annual_Report_Production_Ready_Final_Revision_A.pdf",
+          mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.7\n%%EOF"),
+        });
+        await frame.locator("#file-remove-button").waitFor();
+        for (const [width, height] of [[1040, 604], [390, 844], [320, 640], [844, 390]]) {
+          await page.setViewportSize({ width, height });
+          await setPhoneFormFactor(frame, width !== 1040);
+          for (const selector of ["#drop", "#drop-title", "#btn-create-channel", "#file-remove-button", "#btn-to-step-2"]) {
+            await checkBounds(selector);
+          }
+        }
+        await frame.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        await frame.locator("#btn-to-step-2").click();
+        await checkBounds("#title", true);
+        await frame.locator("#title").fill("Studio report");
+        assert.equal(await frame.locator("#title").evaluate((node) => node === document.activeElement), true);
+        await frame.locator("#btn-to-step-3").click();
+        await checkBounds("#review-title", true);
+      } finally {
+        await browser?.close();
+        await fixture.close();
+      }
+    });
+
   test(
     `Creator opaque-sandbox reload keeps channel creation reconciled in ${engine}`,
     windowTestOptions(engine, 45000),

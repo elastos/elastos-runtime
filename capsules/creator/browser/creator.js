@@ -3428,24 +3428,24 @@ function bootCreatorApp() {
         requireSourceFile();
         return;
       }
-      setActiveStep(targetId);
+      navigateToStep(targetId);
     });
     els.btnToStep2?.addEventListener("click", () => {
       if (!selectedFile && !resumeTarget && !listed) {
         requireSourceFile();
         return;
       }
-      setActiveStep("step-describe");
+      navigateToStep("step-describe");
     });
-    els.btnBackTo1?.addEventListener("click", () => setActiveStep("step-choose"));
+    els.btnBackTo1?.addEventListener("click", () => navigateToStep("step-choose"));
     els.btnToStep3?.addEventListener("click", () => {
       if (!selectedFile && !resumeTarget && !listed) {
         requireSourceFile();
         return;
       }
-      setActiveStep("step-publish");
+      navigateToStep("step-publish");
     });
-    els.btnBackTo2?.addEventListener("click", () => setActiveStep("step-describe"));
+    els.btnBackTo2?.addEventListener("click", () => navigateToStep("step-describe"));
     els.btnCreateChannel?.addEventListener("click", () => {
       if (!els.channelCreateConfig) return;
       const hidden = els.channelCreateConfig.classList.toggle("hidden");
@@ -5552,6 +5552,15 @@ function bootCreatorApp() {
     const match = offeredChannels.find((ch) => String(ch.address || "").toLowerCase() === value.toLowerCase());
     if (!match?.name) return shortAddress(value);
     return includeAddress ? `${match.name} (${shortAddress(value)})` : match.name;
+  }
+
+  function navigateToStep(stepId) {
+    if (stepId === activeStep) return;
+    setActiveStep(stepId);
+    if (activeStep !== stepId) return;
+    // Only explicit navigation moves focus. Validation also refreshes the current step.
+    els.studioStepper?.querySelector('[aria-current="step"]')?.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
   }
 
   function setActiveStep(stepId) {

@@ -5,6 +5,7 @@ import { extname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { windowTestOptions } from "./lib/walletconnect-window-resources.mjs";
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const browserRoot = join(repoRoot, "capsules/marketplace/browser");
@@ -174,8 +175,9 @@ function columnCount(boxes) {
 const playwright = await importProductSmokePlaywright();
 
 for (const engine of ["chromium", "webkit"]) {
-  test(`Marketplace landscape layout and offer focus survive refresh and Escape in ${engine}`, async () => {
+  test(`Marketplace landscape layout and offer focus survive refresh and Escape in ${engine}`, windowTestOptions(engine, 45000), async (t) => {
     const fixture = await startFixtureServer();
+    t.after(() => fixture.close());
     const browser = await playwright[engine].launch({
       headless: true,
       ...(engine === "chromium" ? { channel: "chromium", ...productSmokeLaunchOptions() } : {}),
@@ -282,7 +284,6 @@ for (const engine of ["chromium", "webkit"]) {
       assert.equal(restored.matchesItem, true, `${engine}: Escape must return focus to live card button (${JSON.stringify(restored)})`);
     } finally {
       await browser.close();
-      await fixture.close();
     }
   });
 }

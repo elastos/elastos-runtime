@@ -1444,7 +1444,7 @@ textarea {
    Clean-room MIT implementation keeping every Runtime guard and control.
    ========================================================================== */
 #creator-shell {
-  max-width: 740px;
+  max-width: clamp(740px, 84vw, 880px);
   margin-inline: auto;
   padding: 0 18px 30px;
 }
@@ -1483,11 +1483,13 @@ textarea {
 
 #creator-form {
   width: 100%;
-  max-width: 600px;
+  max-width: clamp(600px, 73vw, 760px);
   margin: 0 auto;
 }
 
 #step-choose {
+  width: 100%;
+  min-width: 0;
   border: 0;
   box-shadow: none;
   background: transparent;
@@ -1496,7 +1498,7 @@ textarea {
 }
 
 #step-choose.active {
-  gap: 16px;
+  gap: clamp(10px, calc(3vh - 8px), 16px);
 }
 
 #step-choose .step-head,
@@ -1541,17 +1543,19 @@ textarea {
 }
 
 #step-choose #drop {
-  min-height: 240px;
+  min-height: clamp(120px, calc(50vh - 190px), 240px);
   width: 100%;
   border: 1px dashed var(--creator-drop-border);
   border-radius: 15px;
   background: var(--creator-drop-bg);
-  padding: 20px 12px;
+  padding: clamp(8px, calc(8vh - 40px), 20px) 12px;
   gap: 7px;
   justify-content: center;
 }
 
 #step-choose #drop-title {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-size: 16px;
   font-weight: 560;
 }
@@ -1665,6 +1669,14 @@ textarea {
 
 #review-summary #review-proceeds-value {
   color: var(--creator-proceeds-ink);
+}
+
+@media (max-height: 700px) {
+  #creator-shell { gap: 10px; }
+  #creator-shell .header-top { min-height: 48px; }
+  #creator-shell .creator-header { padding-bottom: 6px; }
+  #studio-stepper { margin-top: 10px; }
+  #step-choose:has(#file-actions.hidden) #drop::before { margin-bottom: 0; }
 }
 
 @media (max-width: 500px) {
