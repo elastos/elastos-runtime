@@ -569,13 +569,6 @@ pub(crate) async fn runtime_custody_local_holder(
         .await)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum RuntimeCustodyPurchaseTokenDisplay {
-    Resolved { symbol: String, decimals: u8 },
-    Unresolved,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RuntimeCustodyPurchaseStageRecord {
@@ -588,8 +581,6 @@ pub(crate) struct RuntimeCustodyPurchaseStageRecord {
     pub(crate) to: String,
     pub(crate) value: String,
     pub(crate) data: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) token_display: Option<RuntimeCustodyPurchaseTokenDisplay>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

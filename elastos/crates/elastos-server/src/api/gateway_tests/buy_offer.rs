@@ -1630,7 +1630,6 @@ fn pending_listing_purchase(
         to: LISTING_MARKET_CONTRACT.to_string(),
         value: LISTING_NATIVE_PRICE.to_string(),
         data: LISTING_MARKET_BUY_DATA.to_string(),
-        token_display: None,
     };
     crate::protected_content_runtime::RuntimeCustodyPurchaseRecord {
         attempt_id: None,

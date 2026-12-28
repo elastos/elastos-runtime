@@ -182,7 +182,6 @@ fn sample_market_purchase_record() -> (String, RuntimeMarketItem, RuntimeMarketP
             to: "0x0000000000000000000000000000000000000066".to_string(),
             value: "0x1".to_string(),
             data: "0x".to_string(),
-            token_display: None,
         },
         progress: RuntimeCustodyPurchaseProgress::Pending {
             confirmed_approval: None,
@@ -432,7 +431,6 @@ fn sample_listing_purchase(
             to: "0x0000000000000000000000000000000000000066".to_string(),
             value: "0x1".to_string(),
             data: "0x".to_string(),
-            token_display: None,
         },
         acquisition: crate::protected_content_runtime::RuntimeCustodyAcquisitionV1::Bought,
         capsule_uri: None,

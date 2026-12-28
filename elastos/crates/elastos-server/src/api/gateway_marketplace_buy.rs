@@ -1134,7 +1134,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 asset_uri: &asset_uri,
                 attempt_id: &attempt_id,
             };
-            let (approval_request, buy_request, token_display) = build_purchase_stage_requests(
+            let (approval_request, buy_request) = build_purchase_stage_requests(
                 state,
                 &input.principal_id,
                 &buyer_account,
@@ -1158,19 +1158,9 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 attempt_id: attempt_id.clone(),
                 approval_stage: approval_request
                     .as_ref()
-                    .map(|request| {
-                        runtime_custody_purchase_stage_record_with_token(
-                            "approval",
-                            request,
-                            token_display.as_ref(),
-                        )
-                    })
+                    .map(|request| runtime_custody_purchase_stage_record("approval", request))
                     .transpose()?,
-                acquisition_stage: runtime_custody_purchase_stage_record_with_token(
-                    "buy",
-                    &buy_request,
-                    token_display.as_ref(),
-                )?,
+                acquisition_stage: runtime_custody_purchase_stage_record("buy", &buy_request)?,
                 progress:
                     crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
                         confirmed_approval: None,

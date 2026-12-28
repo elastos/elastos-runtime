@@ -135,10 +135,29 @@ pub(in crate::api::gateway) fn sanitize_purchase_display_title(
     }
 }
 
-pub(super) fn purchase_approval_reason(
+pub(in crate::api::gateway) fn extract_purchase_approval_reason_amount_label(
+    reason: &str,
+) -> Option<String> {
+    if let Some(rest) = reason.strip_prefix("Approve ") {
+        let (label, _) = rest.split_once(" spending allowance (step 1 of 2)")?;
+        let label = label.trim();
+        return (!label.is_empty() && label != "token").then(|| label.to_string());
+    }
+    if let Some(rest) = reason.strip_prefix("Buy \"") {
+        let (_, label) = rest.split_once("\" for ")?;
+        let label = label.trim();
+        return (!label.is_empty()).then(|| label.to_string());
+    }
+    if let Some(label) = reason.strip_prefix("Buy protected content access for ") {
+        let label = label.trim();
+        return (!label.is_empty()).then(|| label.to_string());
+    }
+    None
+}
+
+pub(super) fn purchase_approval_reason_with_amount_label(
     stage: &str,
-    price_hex: &str,
-    token_display: Option<(&str, u8)>,
+    amount_label: Option<&str>,
     item_title: Option<&str>,
     binding: &RuntimePurchaseBinding<'_>,
 ) -> String {
@@ -152,13 +171,7 @@ pub(super) fn purchase_approval_reason(
     {
         return "Buy protected content access".to_string();
     }
-    let amount_label = token_display.and_then(|(symbol, decimals)| {
-        let symbol = symbol.trim();
-        if symbol.is_empty() {
-            return None;
-        }
-        format_hex_token_amount(price_hex, decimals).map(|amount| format!("{amount} {symbol}"))
-    });
+    let amount_label = amount_label.map(str::trim).filter(|s| !s.is_empty());
     let title = sanitize_purchase_display_title(item_title);
     if stage == "approval" {
         match (amount_label, title) {
@@ -186,6 +199,28 @@ pub(super) fn purchase_approval_reason(
     }
 }
 
+pub(super) fn purchase_approval_reason(
+    stage: &str,
+    price_hex: &str,
+    token_display: Option<(&str, u8)>,
+    item_title: Option<&str>,
+    binding: &RuntimePurchaseBinding<'_>,
+) -> String {
+    let amount_label = token_display.and_then(|(symbol, decimals)| {
+        let symbol = symbol.trim();
+        if symbol.is_empty() {
+            return None;
+        }
+        format_hex_token_amount(price_hex, decimals).map(|amount| format!("{amount} {symbol}"))
+    });
+    purchase_approval_reason_with_amount_label(
+        stage,
+        amount_label.as_deref(),
+        item_title,
+        binding,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::api::gateway) async fn build_purchase_stage_requests(
     state: &GatewayState,
@@ -196,11 +231,7 @@ pub(in crate::api::gateway) async fn build_purchase_stage_requests(
     binding: &RuntimePurchaseBinding<'_>,
     steps: &[ResolvedProtectedContentPurchaseStep],
     item_title: Option<&str>,
-) -> anyhow::Result<(
-    Option<RuntimeTransactionRequest>,
-    RuntimeTransactionRequest,
-    Option<(String, u8)>,
-)> {
+) -> anyhow::Result<(Option<RuntimeTransactionRequest>, RuntimeTransactionRequest)> {
     let tok =
         resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token).await;
     let approval = match steps {
@@ -230,7 +261,7 @@ pub(in crate::api::gateway) async fn build_purchase_stage_requests(
         tok.as_ref(),
         item_title,
     )?;
-    Ok((approval, buy, tok))
+    Ok((approval, buy))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,9 +278,19 @@ pub(in crate::api::gateway) async fn validate_purchase_stage_requests(
 ) -> anyhow::Result<(Option<RuntimeTransactionRequest>, RuntimeTransactionRequest)> {
     let tok =
         resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token).await;
+    let recorded_amount_label = [
+        approval_stage.map(|stage| stage.effect_id.as_str()),
+        Some(buy_stage.effect_id.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|effect_id| {
+        runtime_transaction_approval_reason(state, principal_id, effect_id)
+            .and_then(|reason| extract_purchase_approval_reason_amount_label(&reason))
+    });
     let approval = approval_stage
         .map(|stage| {
-            validate_runtime_custody_purchase_stage_request_with_token(
+            validate_runtime_custody_purchase_stage_request_with_recorded_label(
                 principal_id,
                 buyer_account,
                 item,
@@ -258,11 +299,12 @@ pub(in crate::api::gateway) async fn validate_purchase_stage_requests(
                 stage,
                 "approval",
                 tok.as_ref(),
+                recorded_amount_label.as_deref(),
                 item_title,
             )
         })
         .transpose()?;
-    let buy = validate_runtime_custody_purchase_stage_request_with_token(
+    let buy = validate_runtime_custody_purchase_stage_request_with_recorded_label(
         principal_id,
         buyer_account,
         item,
@@ -271,6 +313,7 @@ pub(in crate::api::gateway) async fn validate_purchase_stage_requests(
         buy_stage,
         "buy",
         tok.as_ref(),
+        recorded_amount_label.as_deref(),
         item_title,
     )?;
     Ok((approval, buy))
@@ -507,8 +550,15 @@ mod tests {
         assert_eq!(validated_buy.effect_id, buy_req.effect_id);
     }
 
-    #[test]
-    fn non_usdc_erc20_token_display_changes_preserve_recovery_while_rejecting_tampered_terms() {
+    #[tokio::test]
+    async fn non_usdc_erc20_token_display_changes_preserve_recovery_while_rejecting_tampered_terms() {
+        use crate::api::gateway::gateway_transaction_effects::{
+            save_transaction_effect_store, RuntimeTransactionEffect, RuntimeTransactionEffectStore,
+            TransactionAuthorityBinding, NATIVE_TRANSACTION_SOURCE, TRANSACTION_EFFECT_SCHEMA,
+            TRANSACTION_EFFECT_STORE_SCHEMA,
+        };
+        use serde_json::json;
+
         let buyer_account = RuntimeCustodyCreatorAccount {
             account_id: "acct-m6".to_string(),
             address: "0x1111111111111111111111111111111111111111".to_string(),
@@ -546,73 +596,217 @@ mod tests {
             value: "0x0".to_string(),
             data: "0x12345678".to_string(),
         };
-        let token = ("TEST".to_string(), 18u8);
+        let token_a = ("TEST".to_string(), 18u8);
+        let token_b = ("NEWTOK".to_string(), 6u8);
         let title = Some("Audit Film");
 
-        // Transition 1: recorded with token table available, resumed unavailable.
-        for step in [&approval_step, &buy_step] {
-            let req = runtime_custody_purchase_transaction_request_with_token(
-                PERSON,
-                &buyer_account,
-                &item,
-                &offer,
-                &binding,
-                step,
-                Some(&token),
-                title,
-            )
-            .unwrap();
-            let stage = runtime_custody_purchase_stage_record_with_token(
-                &step.stage,
-                &req,
-                Some(&token),
-            )
-            .unwrap();
-            let validated = validate_runtime_custody_purchase_stage_request_with_token(
-                PERSON,
-                &buyer_account,
-                &item,
-                &offer,
-                &binding,
-                &stage,
-                &step.stage,
-                None,
-                title,
-            )
-            .unwrap();
-            assert_eq!(validated.effect_id, req.effect_id);
+        // Store Undo downgrade compatibility: serialized stage record contains ONLY the 9 RC4 keys.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Rc4StrictPurchaseStageRecord {
+            #[allow(dead_code)]
+            stage: String,
+            #[allow(dead_code)]
+            effect_id: String,
+            #[allow(dead_code)]
+            approval_request_id: String,
+            #[allow(dead_code)]
+            request_sha256: String,
+            #[allow(dead_code)]
+            chain_namespace: String,
+            #[allow(dead_code)]
+            network: String,
+            #[allow(dead_code)]
+            to: String,
+            #[allow(dead_code)]
+            value: String,
+            #[allow(dead_code)]
+            data: String,
+        }
+        let sample_req = runtime_custody_purchase_transaction_request_with_token(
+            PERSON,
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &approval_step,
+            Some(&token_a),
+            title,
+        )
+        .unwrap();
+        let sample_stage =
+            runtime_custody_purchase_stage_record("approval", &sample_req).unwrap();
+        let stage_bytes = serde_json::to_vec(&sample_stage).unwrap();
+        let _: Rc4StrictPurchaseStageRecord = serde_json::from_slice(&stage_bytes)
+            .expect("serialized stage record must deserialize under strict RC4 schema");
+        let stage_obj: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&stage_bytes).unwrap();
+        assert_eq!(stage_obj.len(), 9, "must keep exact 9 RC4 fields");
+        assert!(!stage_obj.contains_key("token_display"));
 
-            // Tampered value must still fail closed.
-            let mut tampered = stage.clone();
-            tampered.value = "0x1".to_string();
-            assert!(validate_runtime_custody_purchase_stage_request_with_token(
-                PERSON,
-                &buyer_account,
-                &item,
-                &offer,
-                &binding,
-                &tampered,
-                &step.stage,
-                None,
-                title,
-            )
-            .is_err());
+        // Persist raised allowance stage in transaction-effects-v2.json so
+        // validate_purchase_stage_requests recovers the approved amount label
+        // for resolved(A) -> unresolved and resolved(A) -> resolved(B).
+        let dir = tempfile::tempdir().unwrap();
+        let state = GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(std::sync::OnceLock::new()),
+            cache_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().to_path_buf(),
+        };
+        let now = crate::auth::now_ts();
+        let buy_req_a = runtime_custody_purchase_transaction_request_with_token(
+            PERSON,
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            &buy_step,
+            Some(&token_a),
+            title,
+        )
+        .unwrap();
+        let approval_stage =
+            runtime_custody_purchase_stage_record("approval", &sample_req).unwrap();
+        let buy_stage = runtime_custody_purchase_stage_record("buy", &buy_req_a).unwrap();
+        let effect = RuntimeTransactionEffect {
+            schema: TRANSACTION_EFFECT_SCHEMA.to_string(),
+            effect_id: sample_req.effect_id.clone(),
+            source: NATIVE_TRANSACTION_SOURCE.to_string(),
+            authority: TransactionAuthorityBinding {
+                principal_id: PERSON.to_string(),
+                session_id: "session:m6".to_string(),
+                proof_binding_id: None,
+                grant_id: "grant:m6".to_string(),
+                actor: MARKETPLACE_CAPSULE_ID.to_string(),
+                launch_id: "launch:m6".to_string(),
+            },
+            request_sha256: sample_req.request_sha256.clone(),
+            request_binding: json!({
+                "method": "eth_sendTransaction",
+                "metadata": sample_req.metadata,
+            }),
+            approval_request_id: approval_stage.approval_request_id.clone(),
+            wallet_request_sha256: format!("request:sha256:{}", "f".repeat(64)),
+            approval_expires_at: now.saturating_add(600),
+            approval_reason: sample_req.approval_reason.clone(),
+            account_id: buyer_account.account_id.clone(),
+            address: buyer_account.address.clone(),
+            chain_namespace: item.chain_namespace.clone(),
+            network: item.network.clone(),
+            intent: json!({
+                "to": sample_req.to,
+                "value": sample_req.value,
+                "data": sample_req.data,
+            }),
+            state: crate::api::gateway::gateway_transaction_effects::TransactionEffectState::ApprovalPending,
+            approval_snapshot: None,
+            signed_transaction: None,
+            wallet_binding: None,
+            wallet_transaction_hash: None,
+            signed_result: None,
+            receipt: None,
+            external_fee_recovery: None,
+            requested_audit_completed: false,
+            projection_completed: false,
+            completion_audit_completed: false,
+            completion_error: None,
+            finalized_creator_revert: false,
+            stale_nonce_retired: false,
+            created_at: now,
+            updated_at: now,
+        };
+        save_transaction_effect_store(
+            &state,
+            &RuntimeTransactionEffectStore {
+                schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
+                principal_id: PERSON.to_string(),
+                effects: vec![effect],
+            },
+        )
+        .unwrap();
 
-            // Tampered calldata must still fail closed.
-            let mut tampered_data = stage;
-            tampered_data.data = "0xdeadbeef".to_string();
-            assert!(validate_runtime_custody_purchase_stage_request_with_token(
+        // Transition 1: recorded with token table available (token_a), resumed unavailable
+        // AND resumed with different token table (token_b) — both allowance and buy recover.
+        for resumed_token in [None, Some(&token_b)] {
+            let recorded_label =
+                extract_purchase_approval_reason_amount_label(&sample_req.approval_reason);
+            assert_eq!(recorded_label.as_deref(), Some("1 TEST"));
+            let (val_approval, val_buy) = validate_purchase_stage_requests(
+                &state,
                 PERSON,
                 &buyer_account,
                 &item,
                 &offer,
                 &binding,
-                &tampered_data,
-                &step.stage,
-                None,
+                Some(&approval_stage),
+                &buy_stage,
                 title,
             )
-            .is_err());
+            .await
+            .unwrap();
+            assert_eq!(val_approval.unwrap().effect_id, sample_req.effect_id);
+            assert_eq!(val_buy.effect_id, buy_req_a.effect_id);
+
+            for (step, req, stage) in [
+                (&approval_step, &sample_req, &approval_stage),
+                (&buy_step, &buy_req_a, &buy_stage),
+            ] {
+                let validated = validate_runtime_custody_purchase_stage_request_with_recorded_label(
+                    PERSON,
+                    &buyer_account,
+                    &item,
+                    &offer,
+                    &binding,
+                    stage,
+                    &step.stage,
+                    resumed_token,
+                    recorded_label.as_deref(),
+                    title,
+                )
+                .unwrap();
+                assert_eq!(validated.effect_id, req.effect_id);
+
+                // Tampered value must still fail closed.
+                let mut tampered = stage.clone();
+                tampered.value = "0x1".to_string();
+                assert!(validate_runtime_custody_purchase_stage_request_with_recorded_label(
+                    PERSON,
+                    &buyer_account,
+                    &item,
+                    &offer,
+                    &binding,
+                    &tampered,
+                    &step.stage,
+                    resumed_token,
+                    recorded_label.as_deref(),
+                    title,
+                )
+                .is_err());
+
+                // Tampered calldata must still fail closed.
+                let mut tampered_data = stage.clone();
+                tampered_data.data = "0xdeadbeef".to_string();
+                assert!(validate_runtime_custody_purchase_stage_request_with_recorded_label(
+                    PERSON,
+                    &buyer_account,
+                    &item,
+                    &offer,
+                    &binding,
+                    &tampered_data,
+                    &step.stage,
+                    resumed_token,
+                    recorded_label.as_deref(),
+                    title,
+                )
+                .is_err());
+            }
         }
 
         // Transition 2: recorded with token table unavailable, resumed available.
@@ -628,8 +822,7 @@ mod tests {
                 title,
             )
             .unwrap();
-            let stage =
-                runtime_custody_purchase_stage_record_with_token(&step.stage, &req, None).unwrap();
+            let stage = runtime_custody_purchase_stage_record(&step.stage, &req).unwrap();
             let validated = validate_runtime_custody_purchase_stage_request_with_token(
                 PERSON,
                 &buyer_account,
@@ -638,28 +831,11 @@ mod tests {
                 &binding,
                 &stage,
                 &step.stage,
-                Some(&token),
+                Some(&token_a),
                 title,
             )
             .unwrap();
             assert_eq!(validated.effect_id, req.effect_id);
-
-            // Legacy stage (token_display: None) recorded while unresolved also recovers.
-            let legacy_stage =
-                runtime_custody_purchase_stage_record(&step.stage, &req).unwrap();
-            let validated_legacy = validate_runtime_custody_purchase_stage_request_with_token(
-                PERSON,
-                &buyer_account,
-                &item,
-                &offer,
-                &binding,
-                &legacy_stage,
-                &step.stage,
-                Some(&token),
-                title,
-            )
-            .unwrap();
-            assert_eq!(validated_legacy.effect_id, req.effect_id);
         }
     }
 }

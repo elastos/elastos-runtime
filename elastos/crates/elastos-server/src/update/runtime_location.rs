@@ -157,6 +157,14 @@ pub(super) fn verify_install_target(
     if let Some(current) = installed_source(data_dir) {
         recorded_location(&current, binary, link)?;
         anyhow::ensure!(
+            current.publisher_dids.is_empty()
+                || current
+                    .publisher_dids
+                    .iter()
+                    .any(|did| source.publisher_dids.contains(did)),
+            "This Home trusts a different publisher; this installation was not changed."
+        );
+        anyhow::ensure!(
             super::compare_release_versions(&current.installed_version, &source.installed_version)?
                 != Ordering::Less,
             "Release {} is older than the installed release {}; this installation was not changed.",

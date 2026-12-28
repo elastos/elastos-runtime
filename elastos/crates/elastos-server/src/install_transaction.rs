@@ -956,6 +956,22 @@ impl InstallTransaction {
     }
 
     #[cfg(test)]
+    pub(crate) fn simulate_crash_after_runtime_activation_for_test(&self) -> anyhow::Result<()> {
+        let mut journal = self
+            .read_journal()?
+            .context("prepared release journal missing")?;
+        journal.phase = Phase::Committing;
+        self.write_journal(&journal)?;
+        let stage = self.scratch(ReleaseFile::RuntimeBinary, STAGE);
+        let dest = &self.destinations[&ReleaseFile::RuntimeBinary];
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&stage, dest)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn commit(&self) -> anyhow::Result<()> {
         self.commit_with(|_| Ok(()), || Ok(()))
     }

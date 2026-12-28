@@ -23,7 +23,6 @@ const SETUP_IN_PROGRESS_FILE: &str = ".setup-in-progress.json";
 const SETUP_IN_PROGRESS_SCHEMA: &str = "elastos.setup-in-progress/v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SetupInProgressMarker {
     schema: String,
     publisher_did: String,
@@ -44,16 +43,25 @@ fn read_setup_in_progress(data_dir: &Path) -> anyhow::Result<Option<SetupInProgr
         Err(err) => return Err(err.into()),
     };
     anyhow::ensure!(
-        meta.is_file() && !meta.file_type().is_symlink(),
-        "setup marker {} is not a regular file",
+        meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= METADATA_MAX_BYTES as u64,
+        "setup marker {} is not a bounded regular file",
         path.display()
     );
     let bytes = fs::read(&path)?;
     let marker: SetupInProgressMarker = serde_json::from_slice(&bytes)
         .with_context(|| format!("setup marker {} is invalid", path.display()))?;
+    let valid_sha256 = marker.runtime_sha256.len() == 64
+        && marker
+            .runtime_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     anyhow::ensure!(
-        marker.schema == SETUP_IN_PROGRESS_SCHEMA,
-        "setup marker {} has unexpected schema",
+        marker.schema == SETUP_IN_PROGRESS_SCHEMA
+            && !marker.publisher_did.is_empty()
+            && !marker.head_cid.is_empty()
+            && !marker.version.is_empty()
+            && valid_sha256,
+        "setup marker {} has unexpected fields or schema",
         path.display()
     );
     Ok(Some(marker))
@@ -548,7 +556,18 @@ pub fn install_with_data_dir(
     } else if fs::symlink_metadata(&runtime_bin).is_ok()
         || fs::symlink_metadata(&command_link).is_ok()
     {
-        anyhow::bail!("ElastOS is already installed; remove or repair it before installing here");
+        let link_safe = match fs::symlink_metadata(&command_link) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(_) => fs::canonicalize(&command_link).ok().as_ref()
+                == fs::canonicalize(&runtime_bin).ok().as_ref(),
+            Err(_) => false,
+        };
+        let resumable_activation =
+            crate::install_transaction::InstallTransaction::has_pending_recovery(&runtime_bin)
+                && link_safe;
+        if !resumable_activation {
+            anyhow::bail!("ElastOS is already installed; remove or repair it before installing here");
+        }
     }
 
     // Admission passed above; stage private copies so the folder cannot change under us.
@@ -700,6 +719,7 @@ fn resolve_and_verify_existing_binary(
             "interrupted setup marker does not match this signed release; repair or remove it before continuing"
         );
         verify_runtime_bytes()?;
+        ensure_runtime_command_linked(&resolved, command_link)?;
         return Ok(Some(InstallOutcome::SetupNeeded(resolved)));
     }
     if components_present {
@@ -714,9 +734,42 @@ fn resolve_and_verify_existing_binary(
     }
     if same_release {
         verify_runtime_bytes()?;
+        ensure_runtime_command_linked(&resolved, command_link)?;
+        write_setup_in_progress(
+            data_dir,
+            publisher,
+            head_cid,
+            &verified.version,
+            &verified_sha256,
+        )?;
         return Ok(Some(InstallOutcome::SetupNeeded(resolved)));
     }
     Ok(None)
+}
+
+fn ensure_runtime_command_linked(resolved: &Path, command_link: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(command_link) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = command_link.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            link_runtime_command(resolved, command_link)
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let link_target = fs::canonicalize(command_link).ok();
+            anyhow::ensure!(
+                link_target.is_none() || link_target.as_deref() == Some(resolved),
+                "existing Runtime command {} does not point to this installation's Runtime; repair or remove it before continuing",
+                command_link.display()
+            );
+            link_runtime_command(resolved, command_link)
+        }
+        Ok(_) => anyhow::bail!(
+            "existing Runtime command {} is not a symlink to this installation's Runtime; repair or remove it before continuing",
+            command_link.display()
+        ),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn link_runtime_command(target: &Path, link: &Path) -> anyhow::Result<()> {
@@ -798,7 +851,11 @@ mod tests {
     }
 
     fn write_fixture(version: &str, channel: &str) -> Fixture {
-        let key = SigningKey::from_bytes(&[7u8; 32]);
+        write_fixture_with_key(version, channel, 7)
+    }
+
+    fn write_fixture_with_key(version: &str, channel: &str, key_seed: u8) -> Fixture {
+        let key = SigningKey::from_bytes(&[key_seed; 32]);
         let publisher = did_for_key(&key);
         let dir = tempfile::tempdir().unwrap();
         let platform = crate::update::detect_release_platform();
@@ -1293,5 +1350,200 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("verification"), "{err}");
+    }
+
+    #[test]
+    fn setup_in_progress_marker_tolerates_unknown_fields_and_rejects_malformed() {
+        let fix = write_fixture("2.1.0-rc.5", "canary");
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let bin = root.path().join("bin");
+        install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap();
+        let marker_path = data.join(".setup-in-progress.json");
+        let mut marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+        marker["future_field"] = json!("ignored-for-undo");
+        fs::write(&marker_path, serde_json::to_vec_pretty(&marker).unwrap()).unwrap();
+        let resumed = install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .expect("unknown future field on setup marker must be tolerated");
+        assert!(matches!(resumed, InstallOutcome::SetupNeeded(_)));
+
+        marker["runtime_sha256"] = json!("not-a-sha256");
+        fs::write(&marker_path, serde_json::to_vec_pretty(&marker).unwrap()).unwrap();
+        assert!(install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn install_from_recovers_interrupted_activation_before_sources_json() {
+        let fix = write_fixture("2.1.0-rc.5", "canary");
+        let other = write_fixture_with_key("2.1.0-rc.5", "canary", 9);
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let bin = root.path().join("bin");
+        let bin_dir = data.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        // Existing user data must remain intact across recovery.
+        let user_data = data.join("user-note.txt");
+        fs::write(&user_data, b"keep-me").unwrap();
+
+        let runtime_bin = bin_dir.join("elastos");
+        let verified = verify_folder(
+            fix.dir.path(),
+            &runtime_bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap();
+        let sources_bytes = serde_json::to_vec_pretty(&verified.sources).unwrap();
+        let tx =
+            crate::install_transaction::InstallTransaction::acquire(&data, &runtime_bin).unwrap();
+        tx.prepare_with_controller_receipt(
+            &[
+                (
+                    crate::install_transaction::ReleaseFile::RuntimeBinary,
+                    verified.runtime.as_slice(),
+                ),
+                (
+                    crate::install_transaction::ReleaseFile::Sources,
+                    sources_bytes.as_slice(),
+                ),
+                (
+                    crate::install_transaction::ReleaseFile::ReleaseHead,
+                    verified.head.as_slice(),
+                ),
+                (
+                    crate::install_transaction::ReleaseFile::ReleaseManifest,
+                    verified.release.as_slice(),
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+        tx.simulate_crash_after_runtime_activation_for_test()
+            .unwrap();
+        drop(tx);
+        assert!(runtime_bin.is_file());
+        assert!(!crate::sources::trusted_sources_path(&data).exists());
+        assert!(crate::install_transaction::InstallTransaction::has_pending_recovery(
+            &runtime_bin
+        ));
+
+        // Same trusted release recovers the journal, installs sources.json,
+        // links the command, writes the setup marker, and preserves user data.
+        let outcome = install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .expect("interrupted activation before sources.json must recover");
+        let expected_bin = fs::canonicalize(&runtime_bin).unwrap();
+        assert!(matches!(outcome, InstallOutcome::SetupNeeded(_)));
+        assert_eq!(fs::canonicalize(outcome.binary_path()).unwrap(), expected_bin);
+        assert!(crate::sources::trusted_sources_path(&data).is_file());
+        assert_eq!(
+            fs::canonicalize(bin.join("elastos")).unwrap(),
+            expected_bin
+        );
+        assert!(data.join(".setup-in-progress.json").is_file());
+        assert_eq!(fs::read(&user_data).unwrap(), b"keep-me");
+
+        // Verify a different publisher cannot hijack a recovered Home whose
+        // sources.json is restored by transaction recovery.
+        let err = install_with_data_dir(
+            &data,
+            other.dir.path(),
+            &bin,
+            &other.publisher,
+            &other.head_cid,
+            &other.sources_sha256,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("different publisher"), "{err}");
+        assert_eq!(fs::read(&user_data).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn install_from_recovers_post_commit_before_command_link_and_setup_marker() {
+        let fix = write_fixture("2.1.0-rc.5", "canary");
+        let other = write_fixture_with_key("2.1.0-rc.5", "canary", 9);
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let bin = root.path().join("bin");
+        let user_data = data.join("user-note.txt");
+        install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap();
+        fs::write(&user_data, b"keep-me-post-commit").unwrap();
+        // Simulate crash immediately after install_release_at committed,
+        // before link_runtime_command and write_setup_in_progress ran.
+        fs::remove_file(bin.join("elastos")).unwrap();
+        fs::remove_file(data.join(".setup-in-progress.json")).unwrap();
+
+        // Untrusted publisher must fail closed without touching user data or link.
+        let err = install_with_data_dir(
+            &data,
+            other.dir.path(),
+            &bin,
+            &other.publisher,
+            &other.head_cid,
+            &other.sources_sha256,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("different publisher"), "{err}");
+        assert!(!bin.join("elastos").exists());
+        assert_eq!(fs::read(&user_data).unwrap(), b"keep-me-post-commit");
+
+        // Same trusted release recreates both command link and setup marker.
+        let expected_bin = fs::canonicalize(data.join("bin/elastos")).unwrap();
+        let resumed = install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .expect("post-commit interruption before link and marker must resume");
+        assert_eq!(resumed, InstallOutcome::SetupNeeded(expected_bin.clone()));
+        assert_eq!(
+            fs::canonicalize(bin.join("elastos")).unwrap(),
+            expected_bin
+        );
+        assert!(data.join(".setup-in-progress.json").is_file());
+        assert_eq!(fs::read(&user_data).unwrap(), b"keep-me-post-commit");
     }
 }
