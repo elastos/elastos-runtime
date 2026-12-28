@@ -1495,6 +1495,65 @@ async fn buy_offer_completes_an_erc20_offer_in_two_steps() {
     assert_eq!(env.wallet_transaction_requests().await, 2);
 }
 
+#[tokio::test]
+async fn buy_offer_guards_usdc_post_allowance_custody_transition_and_resumes() {
+    let pool = listing_pool_fixture(LISTING_KID);
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(LISTING_FOLDER, "metadata.json", &pool.metadata),
+    )
+    .await;
+    env.install_known_pool(&pool.descriptor).await;
+
+    let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
+    let (_, first) = env.buy_offer(body.clone()).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "allowance_approval",
+        "{first}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+
+    // Allowance confirms, then hosting custody becomes unavailable before the
+    // first buy payment request is raised.
+    env.wallet.complete_latest_transaction_approval().await;
+    env.clear_known_pools();
+
+    let (_, blocked) = env.buy_offer(body.clone()).await;
+    assert_refused(&blocked, "custody_elsewhere");
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+    let preserved = env.market_purchase().expect("attempt must stay preserved");
+    assert!(
+        matches!(
+            preserved.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
+                confirmed_approval: Some(_),
+                confirmed_buy: None,
+            }
+        ),
+        "{:?}",
+        preserved.progress
+    );
+
+    // Once custody returns, the purchase resumes directly to buy approval
+    // without requesting a duplicate allowance.
+    env.install_known_pool(&pool.descriptor).await;
+    let (_, resumed) = env.buy_offer(body.clone()).await;
+    assert_eq!(
+        resumed["buy_progress"]["stage"], "purchase_approval",
+        "{resumed}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 2);
+
+    // Removing custody after the buy request is raised must never block
+    // reconciliation of the already-raised payment.
+    env.clear_known_pools();
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().has_access = true;
+    let (_, done) = env.buy_offer(body).await;
+    assert_eq!(done["status"], "ok", "{done}");
+    assert_eq!(env.wallet_transaction_requests().await, 2);
+}
+
 /// The native offer's recorded terms, as `attempt_in_progress` states them.
 fn recorded_native_offer() -> Value {
     json!({

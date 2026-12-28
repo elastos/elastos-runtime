@@ -856,6 +856,12 @@ impl ListingEnv {
         )
         .unwrap();
     }
+
+    pub(super) fn clear_known_pools(&self) {
+        let path = crate::protected_content_runtime::protected_content_root(self._dir.path())
+            .join(crate::custody_pool_resolver::KNOWN_POOLS_FILE);
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 pub(super) struct ListingPoolFixture {

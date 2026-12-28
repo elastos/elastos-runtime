@@ -755,108 +755,6 @@ async fn runtime_market_item_already_owned(
     Ok(access.is_some())
 }
 
-/// Fallback signal only: an error whose chain names a revert (the node keeps
-/// its own verdict in the message). The mined receipt's `status` is the
-/// authoritative signal; a revert known only from these words proves nothing
-/// is spent, so its attempt is kept and the answer is the plain failure (M1).
-fn runtime_market_buy_error_is_revert(error: &anyhow::Error) -> bool {
-    format!("{error:#}").to_ascii_lowercase().contains("revert")
-}
-
-/// A receipt -- as a completion carries it, or as the `receipt` op answers --
-/// whose `status` says the transaction was mined and reverted.
-pub(super) fn runtime_market_receipt_reverted(receipt: Option<&serde_json::Value>) -> bool {
-    receipt
-        .and_then(|receipt| receipt.pointer("/receipt/status"))
-        .and_then(serde_json::Value::as_str)
-        == Some("0x0")
-}
-
-/// What the chain's receipt says about a confirmed buy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RuntimeMarketBuyReceipt {
-    /// Mined, `status` 0x1: the buy landed.
-    Succeeded,
-    /// Mined, `status` 0x0: the buy reverted.
-    Reverted,
-    /// Absent, unreadable, or not this transaction's.
-    Unknown,
-}
-
-/// `receipt`'s verdict on transaction `hash` on `network`, when it is a
-/// receipt of that transaction; `Unknown` otherwise.
-fn runtime_market_receipt_verdict(
-    receipt: &serde_json::Value,
-    network: &str,
-    hash: &str,
-) -> RuntimeMarketBuyReceipt {
-    let about_this_buy = receipt.get("network").and_then(serde_json::Value::as_str)
-        == Some(network)
-        && receipt
-            .pointer("/receipt/transactionHash")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|observed| observed.eq_ignore_ascii_case(hash));
-    match receipt
-        .pointer("/receipt/status")
-        .and_then(serde_json::Value::as_str)
-    {
-        Some("0x1") if about_this_buy => RuntimeMarketBuyReceipt::Succeeded,
-        Some("0x0") if about_this_buy => RuntimeMarketBuyReceipt::Reverted,
-        _ => RuntimeMarketBuyReceipt::Unknown,
-    }
-}
-
-/// The confirmed buy `hash`'s receipt: the one the Wallet observed when the
-/// buy confirmed (`observed`), or else the chain's own answer now. Anything
-/// the chain cannot answer, or a receipt that is absent or not for this
-/// transaction, is `Unknown`: the attempt keeps waiting, never decided on a
-/// guess.
-async fn runtime_market_buy_receipt(
-    state: &GatewayState,
-    network: &str,
-    hash: &str,
-    observed: Option<&serde_json::Value>,
-) -> RuntimeMarketBuyReceipt {
-    if let Some(verdict) = observed
-        .map(|receipt| runtime_market_receipt_verdict(receipt, network, hash))
-        .filter(|verdict| *verdict != RuntimeMarketBuyReceipt::Unknown)
-    {
-        return verdict;
-    }
-    // Reads the latest block, not a finalized one. Acceptable: a reorg that
-    // un-reverts this buy leaves the item owned, and the next attempt's
-    // already_owned check refuses to buy it again.
-    match wallet_chain_provider_data(
-        state,
-        serde_json::json!({ "op": "receipt", "network": network, "hash": hash }),
-    )
-    .await
-    {
-        Ok(answer) => runtime_market_receipt_verdict(&answer, network, hash),
-        Err((status, message)) => {
-            tracing::debug!(
-                status = status.as_u16(),
-                error = %message,
-                "market purchase: the buy receipt could not be read"
-            );
-            RuntimeMarketBuyReceipt::Unknown
-        }
-    }
-}
-
-/// Whether the confirmed buy transaction `hash` was mined and reverted, as
-/// the chain's own receipt says. Anything the chain cannot answer, or a
-/// receipt that is absent or not for this transaction, is "not known to have
-/// reverted": the attempt keeps waiting, never retired on a guess.
-pub(super) async fn runtime_market_buy_mined_reverted(
-    state: &GatewayState,
-    network: &str,
-    hash: &str,
-) -> bool {
-    runtime_market_buy_receipt(state, network, hash, None).await
-        == RuntimeMarketBuyReceipt::Reverted
-}
-
 /// A driver whose attempt is no longer the recorded one -- retired, or
 /// superseded by a newer attempt -- stops and leaves the record alone (R26).
 /// The answer is a wait: the next press re-reads whatever is recorded.
@@ -1226,80 +1124,6 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
     .await
 }
 
-/// Refuse a fresh or unraised buy, before any Wallet request, unless this Home
-/// can reach the pool that keeps the item's keys (after cached lookup and one
-/// read-only discovery attempt). Fails closed when custody cannot be checked.
-pub(super) async fn runtime_market_buy_custody_guard(
-    state: &GatewayState,
-    item: &crate::protected_content_market::RuntimeMarketItem,
-    asset_uri: &str,
-) -> anyhow::Result<()> {
-    let folder_cid = asset_uri
-        .strip_prefix("elastos://")
-        .ok_or_else(purchase_unavailable_missing!())?;
-    runtime_market_buy_custody_verdict(
-        runtime_market_buy_item_custody(state, item, folder_cid).await,
-    )
-}
-
-/// Same prepayment custody guard as [`runtime_market_buy_custody_guard`],
-/// reusing shared metadata already read for eligibility verification.
-pub(super) async fn runtime_market_buy_custody_guard_with_metadata(
-    state: &GatewayState,
-    item: &crate::protected_content_market::RuntimeMarketItem,
-    folder_cid: &str,
-    metadata: &serde_json::Value,
-) -> anyhow::Result<()> {
-    runtime_market_buy_custody_verdict(
-        super::gateway_marketplace_listing::runtime_market_buy_item_custody_with_metadata(
-            state, item, folder_cid, metadata,
-        )
-        .await,
-    )
-}
-
-/// Map one [`MarketItemCustody`] answer to the prepayment guard decision.
-/// No rights-only purchases are permitted in RC5 (`NotHeldHere` fails closed).
-pub(crate) fn runtime_market_buy_custody_verdict(custody: MarketItemCustody) -> anyhow::Result<()> {
-    match custody {
-        MarketItemCustody::Pool => Ok(()),
-        MarketItemCustody::Unresolved => Err(runtime_market_buy_refused(
-            RuntimeMarketBuyRefusal::CustodyElsewhere,
-            line!(),
-        )),
-        MarketItemCustody::Unknown => {
-            tracing::debug!(
-                "market purchase: custody cannot be compared now; refused before payment"
-            );
-            Err(purchase_unavailable_missing!()())
-        }
-        MarketItemCustody::NotHeldHere => Err(runtime_market_buy_refused(
-            RuntimeMarketBuyRefusal::CompatibilityUnverified,
-            line!(),
-        )),
-    }
-}
-
-/// Whether `attempt` has asked the Wallet for nothing yet: no stage
-/// confirmed, and the first stage's approval never raised.
-pub(super) fn runtime_market_attempt_unraised(
-    state: &GatewayState,
-    attempt: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
-) -> bool {
-    let crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
-        confirmed_approval: None,
-        confirmed_buy: None,
-    } = &attempt.progress
-    else {
-        return false;
-    };
-    let first = attempt
-        .approval_stage
-        .as_ref()
-        .unwrap_or(&attempt.acquisition_stage);
-    !runtime_transaction_approval_raised(state, &attempt.principal_id, &first.approval_request_id)
-}
-
 /// Access evidence: from `hasAccessByContentId` asked with the item's proven
 /// KID -- never one a request named -- or, with no KID proven, from
 /// `hasAccess` asked by the item itself (R50). `None` while the chain has not
@@ -1490,6 +1314,21 @@ async fn drive_runtime_market_purchase(
         };
         if (resuming || approval_request.is_some()) && buy_unraised() {
             check_unraised_market_offer(state, &purchase).await?;
+        }
+        if !approval_unconfirmed
+            && buy_unraised()
+            && runtime_transaction_approval_confirmed_unraised(
+                state,
+                authority,
+                &purchase.acquisition_stage.approval_request_id,
+            )
+            .await
+        {
+            // Allowance confirmed, buy payment not yet raised in Runtime or
+            // Wallet: verify hosting custody before raising the first payment
+            // request without retiring the attempt so the confirmed allowance is
+            // preserved for resumption when custody returns.
+            runtime_market_buy_custody_guard(state, &purchase.item, &purchase.asset_uri).await?;
         }
         let buy_completion =
             match complete_runtime_custody_purchase_stage(state, authority, &buy_request).await {
