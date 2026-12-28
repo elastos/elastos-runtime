@@ -56,7 +56,7 @@ import {
 // The controls each Explore card offers, from what the page knows.
 import { cardMenuMarkup, catalogCardControl, catalogSecondaryActions, formatBadge } from "./src/market-card.js";
 // Shops cards from the channel list alone.
-import { elaCityChannelUrl, isSubscribedShop, shopActionMarkup, shopFromAnswer } from "./src/shop-card.js?v=marketplace-20261228a";
+import { elaCityChannelUrl, isSubscribedShop, shopActionMarkup, shopFromAnswer } from "./src/shop-card.js?v=marketplace-20261228b";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js?v=marketplace-20261218c";
 import { createInlineOfferPreview, createPreviewDialog, publicPreview } from "./src/listing-preview.js";
@@ -203,6 +203,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   let launchListingUri = params.get("listing_uri");
   const BUY_POLL_BUDGET_MS = 15 * 60 * 1000;
   let detailPreviousFocus = null;
+  let detailReturnTarget = null;
   let detailModels = null;
   let pendingModelLaunch = null;
   const MODEL_CONTENT_CID = /^bafybei[a-z2-7]{51}[aeimquy4]$/;
@@ -1926,28 +1927,30 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ? { id: activeCard.dataset.id, action: activeEl.dataset.action }
       : null;
     drawSections();
-    if (open && !open.isConnected) focusListing(open.dataset.mint);
-    if (menu && !menu.isConnected) {
-      const trigger = cardMenuTrigger(menu.dataset.mint, menu.dataset.catalogKey);
-      if (trigger) {
-        if (menu.getAttribute("aria-expanded") === "true") openCardMenu(trigger);
-        if (focusedAction) {
-          const action = Array.from(trigger.parentElement.querySelectorAll("button:enabled"))
-            .find(button => button.dataset.action === focusedAction);
-          (action || trigger).focus({ preventScroll: true });
+    if (!els.detailModal.classList.contains("active")) {
+      if (open && !open.isConnected) focusListing(open.dataset.mint);
+      if (menu && !menu.isConnected) {
+        const trigger = cardMenuTrigger(menu.dataset.mint, menu.dataset.catalogKey);
+        if (trigger) {
+          if (menu.getAttribute("aria-expanded") === "true") openCardMenu(trigger);
+          if (focusedAction) {
+            const action = Array.from(trigger.parentElement.querySelectorAll("button:enabled"))
+              .find(button => button.dataset.action === focusedAction);
+            (action || trigger).focus({ preventScroll: true });
+          }
         }
       }
-    }
-    if (activeEl && !activeEl.isConnected && !open && !(menu && focusedAction)) {
-      if (focusedStoreAction) {
-        const target = els.storeSections.querySelector?.(`[data-action="${focusedStoreAction}"]:enabled`);
-        target?.focus?.({ preventScroll: true });
-      } else if (focusedCardTarget) {
-        const cards = Array.from(els.storeSections.querySelectorAll?.(".pc2-card") || []);
-        const card = cards.find((node) => node.dataset?.id === focusedCardTarget.id);
-        const btn = Array.from(card?.querySelectorAll?.("button:enabled, a[href]") || [])
-          .find((node) => node.dataset?.action === focusedCardTarget.action);
-        btn?.focus?.({ preventScroll: true });
+      if (activeEl && !activeEl.isConnected && !open && !(menu && focusedAction)) {
+        if (focusedStoreAction) {
+          const target = els.storeSections.querySelector?.(`[data-action="${focusedStoreAction}"]:enabled`);
+          target?.focus?.({ preventScroll: true });
+        } else if (focusedCardTarget) {
+          const cards = Array.from(els.storeSections.querySelectorAll?.(".pc2-card") || []);
+          const card = cards.find((node) => node.dataset?.id === focusedCardTarget.id);
+          const btn = Array.from(card?.querySelectorAll?.("button:enabled, a[href]") || [])
+            .find((node) => node.dataset?.action === focusedCardTarget.action);
+          btn?.focus?.({ preventScroll: true });
+        }
       }
     }
   }
@@ -3688,6 +3691,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     detailModels?.destroy();
     detailModels = null;
     detailPreviousFocus = document.activeElement;
+    detailReturnTarget = captureDetailReturnTarget(detailPreviousFocus);
     els.detailContent.innerHTML = `
       <header class="modal-header">
         ${icon}
@@ -3811,6 +3815,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     detailPreviousFocus = document.activeElement;
+    detailReturnTarget = captureDetailReturnTarget(detailPreviousFocus, { mintId });
     const money = formatMoney(listing);
     const priceLine = money.title || (money.unit ? `${money.value} ${money.unit}` : money.value);
     const payTokenLine = abbreviateAddress(listing.payToken);
@@ -3883,6 +3888,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     // Share replaces the card menu. A single Escape returns to the card.
     detailPreviousFocus = cardMenuTrigger(mintId) || document.activeElement;
+    detailReturnTarget = captureDetailReturnTarget(detailPreviousFocus, { mintId });
     closeCardMenus();
     els.detailContent.innerHTML = `
       <header class="modal-header">
@@ -4099,6 +4105,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
     }
     detailPreviousFocus = returnFocus || document.activeElement;
+    detailReturnTarget = captureDetailReturnTarget(detailPreviousFocus, {
+      ledger: listing.item?.ledger || "",
+      token: listing.item?.tokenId || "",
+      mintId: listing.mintId || "",
+    });
     currentOfferListing = listing;
     renderOfferSheetContent(listing, {});
     els.detailModal.classList.add("active");
@@ -5015,6 +5026,60 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
+  function captureDetailReturnTarget(node, fallbackItem = null) {
+    const menuTrigger = node?.closest?.(".menu")?.querySelector?.('[data-action="card-menu"]');
+    const el = menuTrigger || node;
+    const card = el?.closest?.(".pc2-card") || null;
+    const ledger = el?.dataset?.ledger || fallbackItem?.ledger || "";
+    const token = el?.dataset?.token || fallbackItem?.token || "";
+    const mint = el?.dataset?.mint || fallbackItem?.mintId || "";
+    const catalogKey = el?.dataset?.catalogKey || (ledger && token ? `${ledger}|${token}` : "");
+    const action = el?.dataset?.action || "";
+    const cardId = card?.dataset?.id || "";
+    if (!ledger && !token && !mint && !catalogKey && !cardId) return null;
+    return { action, ledger, token, mint, catalogKey, cardId };
+  }
+
+  function resolveDetailReturnFocus(target) {
+    if (target && els.storeSections?.querySelectorAll) {
+      const enabled = (node) => node && !node.disabled && typeof node.focus === "function"
+        && !node.closest?.(".menu-list") && !node.closest?.("[hidden]");
+      const candidates = Array.from(els.storeSections.querySelectorAll("button:enabled, a[href]"))
+        .filter(enabled);
+      if (target.action && target.ledger && target.token) {
+        const exact = candidates.find(
+          (node) => node.dataset?.action === target.action
+            && node.dataset?.ledger === target.ledger
+            && node.dataset?.token === target.token,
+        );
+        if (enabled(exact)) return exact;
+      }
+      if (target.ledger && target.token) {
+        const itemBtn = candidates.find(
+          (node) => node.dataset?.ledger === target.ledger
+            && node.dataset?.token === target.token
+            && node.dataset?.action !== "card-menu",
+        );
+        if (enabled(itemBtn)) return itemBtn;
+      }
+      if (target.mint) {
+        const mintBtn = candidates.find(
+          (node) => node.dataset?.mint === target.mint && node.dataset?.action !== "card-menu",
+        );
+        if (enabled(mintBtn)) return mintBtn;
+      }
+      const trigger = cardMenuTrigger(target.mint, target.catalogKey);
+      if (enabled(trigger)) return trigger;
+      if (target.cardId) {
+        const cards = Array.from(els.storeSections.querySelectorAll(".pc2-card"));
+        const card = cards.find((node) => node.dataset?.id === target.cardId);
+        const btn = card?.querySelector?.("button:enabled, a[href]");
+        if (enabled(btn)) return btn;
+      }
+    }
+    return els.mediaTabs?.querySelector?.('[aria-selected="true"]') || els.storeSections || null;
+  }
+
   function closeDetail() {
     inlinePreview.close();
     detailModels?.destroy();
@@ -5023,9 +5088,76 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     currentOfferListing = null;
     const restore = detailPreviousFocus?.dataset?.action === "card-menu"
       ? cardMenuTrigger(detailPreviousFocus.dataset.mint, detailPreviousFocus.dataset.catalogKey) : detailPreviousFocus;
+    const returnTarget = detailReturnTarget;
     detailPreviousFocus = null;
+    detailReturnTarget = null;
     if (restore && typeof restore.focus === "function" && document.contains(restore)) {
       restore.focus();
+      return;
+    }
+    resolveDetailReturnFocus(returnTarget)?.focus?.({ preventScroll: true });
+  }
+
+  async function refreshOfferSheetItem(ledger, tokenId, { triggerAction = "", triggerButton = null } = {}) {
+    const key = catalogLedgerKey({ ledger, tokenId });
+    if (catalogListingLoading.has(key)) {
+      return;
+    }
+    const savedFocusMark = offerSheetFocusMark() || (triggerAction ? { action: triggerAction, seller: "" } : null);
+    const row = catalogRowFor(ledger, tokenId);
+    const actionId = newActionId();
+    catalogListingLoading.add(key);
+    markCatalogListingBusy(ledger, tokenId, true);
+    if (triggerButton) {
+      triggerButton.setAttribute("aria-busy", "true");
+      triggerButton.setAttribute("aria-disabled", "true");
+    }
+    try {
+      const result = await readMarketListing({ item: { ledger, token_id: tokenId } }, actionId);
+      if (result.legacy) {
+        showToast("That item could not be loaded.", true);
+        return;
+      }
+      if (result.listing.accessUnknown) {
+        catalogQuoteInvalidated.add(key);
+      } else {
+        catalogQuoteInvalidated.delete(key);
+      }
+      if (row) {
+        row.offers = Array.isArray(result.listing.offers)
+          ? result.listing.offers.map((entry) => ({ ...entry }))
+          : [];
+      }
+      noteListingOnCard(result.listing);
+      if (!offerSheetShowingItem(result.listing.item)) {
+        return;
+      }
+      if (!offerSheetOwnershipCopy(result.listing.accessState) && !result.listing.offers.length) {
+        result.listing.checkAvailability = true;
+        showToast("No copies are currently listed.", false);
+      }
+      renderOfferSheetContent(result.listing, {});
+      if (!els.detailContent.contains(document.activeElement)) {
+        restoreOfferSheetFocus(savedFocusMark || { action: "close-detail", seller: "" });
+      }
+    } catch (error) {
+      if (!notePendingFinality(error)) {
+        if (error?.code === "unbound") {
+          setCardOverride(row || { ledger, tokenId }, "not_for_sale");
+        }
+        showToast(publicError(error.message, "That item could not be loaded."), true);
+      }
+      if (triggerButton?.isConnected) {
+        triggerButton.removeAttribute("aria-busy");
+        triggerButton.removeAttribute("aria-disabled");
+      }
+      if (els.detailModal.classList.contains("active") && !els.detailContent.contains(document.activeElement)) {
+        restoreOfferSheetFocus(savedFocusMark || { action: "close-detail", seller: "" });
+      }
+    } finally {
+      catalogListingLoading.delete(key);
+      markCatalogListingBusy(ledger, tokenId, false);
+      render();
     }
   }
 
@@ -5274,6 +5406,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     currentOfferListing = null;
     pendingImportLink = String(link || "").trim();
     detailPreviousFocus = document.activeElement;
+    detailReturnTarget = captureDetailReturnTarget(detailPreviousFocus);
     els.detailContent.innerHTML = `
       <header class="modal-header">
         <span class="app-icon gradient-blue modal-icon-size" aria-hidden="true">${icons.package}</span>
@@ -5695,9 +5828,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (connected && ledger && tokenId && currentOfferListing && catalogLedgerKey(currentOfferListing.item) === catalogLedgerKey({ ledger, tokenId })) {
       try {
         const refreshed = await readMarketListing({ item: { ledger, token_id: tokenId } }, newActionId());
-        if (!refreshed.legacy && refreshed.listing) {
+        if (!refreshed.legacy && refreshed.listing && offerSheetShowingItem(refreshed.listing.item)) {
+          const savedMark = offerSheetFocusMark();
           noteListingOnCard(refreshed.listing);
-          openOfferSheet(refreshed.listing);
+          renderOfferSheetContent(refreshed.listing, {});
+          if (!els.detailContent.contains(document.activeElement)) {
+            restoreOfferSheetFocus(savedMark || { action: "close-detail", seller: "" });
+          }
         }
       } catch {
         // Leave toast visible; clicking the item again retries with the connected pool.
@@ -5910,14 +6047,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           if (els.detailContent.contains(target)) closeDetail();
           buyCatalogItem(target.dataset.ledger, target.dataset.token);
         }
-        if (action === "check-access") {
+        if (action === "check-access" || action === "refresh-availability") {
           leaveCardMenu(target);
-          if (els.detailContent.contains(target)) closeDetail();
-          buyCatalogItem(target.dataset.ledger, target.dataset.token, { forceLive: true });
-        }
-        if (action === "refresh-availability") {
-          leaveCardMenu(target);
-          if (els.detailContent.contains(target)) closeDetail();
+          if (els.detailContent.contains(target)) {
+            void refreshOfferSheetItem(target.dataset.ledger, target.dataset.token, {
+              triggerAction: action,
+              triggerButton: target,
+            });
+            return;
+          }
           buyCatalogItem(target.dataset.ledger, target.dataset.token, { forceLive: true });
         }
         if (action === "open-catalog-item") {

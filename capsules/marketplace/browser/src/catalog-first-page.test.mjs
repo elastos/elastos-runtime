@@ -438,7 +438,7 @@ test("pending buys are one per account: a catalog sheet keys the last account it
 test("M8/M9/M10: checkHeldOfferStatus, terms_changed, accessUnknown, already_owned, and check-access", async () => {
   // M9: Check access emits data-action="check-access" and accessUnknown retains invalidation.
   assert.match(pageFunction("renderOfferSheetContent"), /data-action="check-access"/);
-  assert.match(PAGE_JS, /action === "check-access"[\s\S]{0,200}forceLive: true/);
+  assert.match(PAGE_JS, /action === "check-access" \|\| action === "refresh-availability"[\s\S]{0,400}refreshOfferSheetItem[\s\S]{0,300}forceLive: true/);
   const unknownPage = buyPage({
     catalog: [row({ offers: [] })],
     listing: { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a" }, offers: [{ seller: SELLER }], accessState: "available", accessUnknown: true },
@@ -805,4 +805,99 @@ test("Subscribe opens the channel on ela.city through Home's link sheet", () => 
     message: { type: "home:open-external", url: `https://base.ela.city/channels/${LEDGER}`, homeToken: "tok" },
     origin: "https://home.local",
   }]);
+});
+
+test("closeDetail restores focus via detailReturnTarget after a background re-render detaches the original trigger", () => {
+  const events = [];
+  const detached = { dataset: { action: "buy-listing", ledger: LEDGER, token: "0x2a" }, focus: () => events.push("detached") };
+  const replacement = { dataset: { action: "buy-listing", ledger: LEDGER, token: "0x2a" }, disabled: false, focus: () => events.push("replacement") };
+  const els = {
+    detailModal: { classList: { remove: () => events.push("close-modal") } },
+    storeSections: { querySelectorAll: () => [replacement] },
+    mediaTabs: { querySelector: () => null },
+  };
+  const fn = new Function(
+    "els", "inlinePreview", "detailModels", "currentOfferListing", "detailPreviousFocus", "detailReturnTarget", "document", "cardMenuTrigger",
+    `${pageFunction("captureDetailReturnTarget")}\n${pageFunction("resolveDetailReturnFocus")}\n${pageFunction("closeDetail")}\nreturn { captureDetailReturnTarget, closeDetail };`,
+  )(
+    els,
+    { close: () => {} },
+    null,
+    null,
+    detached,
+    { action: "buy-listing", ledger: LEDGER, token: "0x2a", mint: "", catalogKey: `${LEDGER}|0x2a`, cardId: "" },
+    { contains: () => false },
+    () => null,
+  );
+  assert.equal(typeof fn.captureDetailReturnTarget, "function");
+  fn.closeDetail();
+  assert.deepEqual(events, ["close-modal", "replacement"]);
+});
+
+test("refreshOfferSheetItem refreshes in place, keeps focus inside the sheet, and never reopens if dismissed mid-flight", async () => {
+  let sheetOpen = true;
+  let activeEl = null;
+  let closeCalled = 0;
+  let rendered = [];
+  let resolveRead = null;
+  const refreshBtn = {
+    attrs: new Map(),
+    setAttribute(k, v) { this.attrs.set(k, v); },
+    removeAttribute(k) { this.attrs.delete(k); },
+    isConnected: true,
+    focus() { activeEl = this; },
+  };
+  const closeBtn = { focus() { activeEl = this; } };
+  activeEl = refreshBtn;
+  const detailContent = {
+    contains: (node) => node === refreshBtn || node === closeBtn,
+    querySelector: (sel) => (sel === "[data-action='close-detail']" ? closeBtn : null),
+  };
+  const listing = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a" }, offers: [], accessState: "available" };
+  const refreshOfferSheetItem = new Function(
+    "catalogLedgerKey", "catalogListingLoading", "offerSheetFocusMark", "catalogRowFor", "newActionId",
+    "markCatalogListingBusy", "readMarketListing", "catalogQuoteInvalidated", "noteListingOnCard",
+    "offerSheetShowingItem", "offerSheetOwnershipCopy", "showToast", "renderOfferSheetContent",
+    "els", "document", "restoreOfferSheetFocus", "notePendingFinality", "setCardOverride", "publicError", "render",
+    `${pageFunction("refreshOfferSheetItem")}\nreturn refreshOfferSheetItem;`,
+  )(
+    catalogLedgerKey,
+    new Set(),
+    () => ({ action: "refresh-availability", seller: "" }),
+    () => row(),
+    () => "act-refresh",
+    () => {},
+    () => new Promise((resolve) => { resolveRead = resolve; }),
+    new Set(),
+    () => {},
+    () => sheetOpen,
+    () => "",
+    () => {},
+    (next) => { rendered.push(next); activeEl = null; },
+    { detailContent, detailModal: { classList: { contains: () => sheetOpen } } },
+    { get activeElement() { return activeEl; } },
+    () => { activeEl = closeBtn; },
+    () => false,
+    () => {},
+    (msg, fb) => msg || fb,
+    () => {},
+  );
+  // 1. In-place refresh retains focus inside sheet without closing.
+  const first = refreshOfferSheetItem(LEDGER, "0x2a", { triggerAction: "refresh-availability", triggerButton: refreshBtn });
+  assert.equal(refreshBtn.attrs.get("aria-busy"), "true");
+  assert.equal(closeCalled, 0);
+  resolveRead({ legacy: false, listing });
+  await first;
+  assert.equal(rendered.length, 1);
+  assert.equal(rendered[0].checkAvailability, true);
+  assert.equal(activeEl, closeBtn);
+  assert.equal(detailContent.contains(activeEl), true);
+
+  // 2. Dismissing while refresh is in flight must not reopen or repaint the sheet.
+  rendered = [];
+  const second = refreshOfferSheetItem(LEDGER, "0x2a", { triggerAction: "refresh-availability", triggerButton: refreshBtn });
+  sheetOpen = false;
+  resolveRead({ legacy: false, listing });
+  await second;
+  assert.equal(rendered.length, 0);
 });

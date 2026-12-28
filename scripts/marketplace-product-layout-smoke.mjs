@@ -1102,6 +1102,7 @@ function startServer() {
         {
           ...firstLoadMarketItem,
           tokenId: "0x5",
+          operative: marketListingOperative,
           displayName: "Market Buyable Film",
           item: {
             chain_namespace: "eip155:8453",
@@ -2539,7 +2540,7 @@ async function runCatalogCardScenario(browser, port, state, requestLog) {
     }));
     assert(
       catalogFirstBuySheet.statusText.includes(
-        "This item's hosting pool availability has not been checked yet. ElastOS will check after purchase.",
+        "This item's hosting pool availability has not been checked yet. ElastOS will verify it before payment.",
       )
         && catalogFirstBuySheet.buyButtons.length > 0
         && catalogFirstBuySheet.buyButtons.every((button) => !button.disabled && button.ariaDisabled !== "true")
@@ -4317,13 +4318,24 @@ async function run() {
     );
     for (const [seller, toast] of [
       [marketSellerOwn, "You can’t buy your own offer."],
-      [marketSellerOwned, "You already own this."],
       [marketSellerMismatch, "This listing no longer matches the item."],
       [marketSellerDeclined, "You declined this in your wallet."],
     ]) {
       await pressBuy(seller);
       await waitForToast(toast);
     }
+    await pressBuy(marketSellerOwned);
+    await waitForToast("You already own this.");
+    const ownedSheetText = await frame.locator("#detail-modal").textContent();
+    const ownedBuyButtons = await frame.locator('#detail-modal [data-action="buy-offer"]').count();
+    assert(
+      /You own this/.test(ownedSheetText || "") && ownedBuyButtons === 0,
+      "already_owned must transition the offer sheet to owned state and remove stale Buy controls",
+      { ownedSheetText, ownedBuyButtons },
+    );
+    await closeSheet();
+    await pasteLink(marketScenarioLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
 
     // A buy whose answer is still on its way holds every other seller's Buy
     // (UI-DEF1), and its answer lands on the sheet that is showing -- even

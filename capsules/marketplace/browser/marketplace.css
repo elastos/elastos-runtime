@@ -2892,7 +2892,7 @@ button {
   }
 }
 
-@media (max-width: 680px) {
+@media (max-width: 600px) {
   .media-studio .grid.videos {
     grid-template-columns: minmax(0, 1fr);
     gap: 16px;
@@ -2944,11 +2944,6 @@ button {
 :root[data-el-form-factor="phone"] .store-main-head {
   margin: 0 -12px 0;
   padding: 0 12px 0 4px;
-}
-
-:root[data-el-form-factor="phone"] .media-studio .grid.videos {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
 }
 
 :root[data-el-form-factor="phone"] .media-studio.store-main,
@@ -4235,14 +4230,47 @@ button {
   max-width: 190px;
 }
 
-:root[data-el-form-factor="phone"] .media-studio .grid.videos,
-:root[data-el-form-factor="phone"] .media-studio .pc2-feed-grid {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 20px;
-}
-
 :root[data-el-form-factor="phone"] .media-studio .explore-more-foot {
   padding: 20px 0 max(96px, calc(24px + env(safe-area-inset-bottom, 0px)));
+}
+
+/* Landscape phone (>= 601px): preserve PC2 multi-column grid with compact chrome. */
+@media (min-width: 601px) {
+  :root[data-el-form-factor="phone"] .store-main.media-studio {
+    padding: 4px 16px 16px;
+  }
+
+  :root[data-el-form-factor="phone"] .store-main.media-studio .store-main-head {
+    margin: 0 0 6px -4px;
+  }
+
+  :root[data-el-form-factor="phone"] .store-main.media-studio .toolbar {
+    margin: 0 0 6px;
+  }
+
+  :root[data-el-form-factor="phone"] .media-studio .grid.videos,
+  :root[data-el-form-factor="phone"] .media-studio .pc2-feed-grid {
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 14px;
+  }
+}
+
+/* Standalone narrow landscape windows without shell phone mode. */
+@media (min-width: 601px) and (max-width: 900px) and (max-height: 500px) {
+  :root:not([data-el-form-factor="phone"]) .store-sidebar:has(+ .media-studio) {
+    padding: 8px 16px 6px;
+  }
+
+  :root:not([data-el-form-factor="phone"]) .store-main.media-studio {
+    padding: 10px 16px 16px;
+  }
+}
+
+/* Keep offer sheets scrollable and footers reachable on short landscape heights. */
+@media (max-height: 500px) {
+  #detail-modal .app-detail-modal {
+    max-height: calc(100dvh - 16px);
+  }
 }
 
 @media (max-width: 600px) {

@@ -407,6 +407,7 @@ async function testMarketplaceCheckoutControllerProperty() {
     "applyTermsChanged",
     "buyOffer",
     "openOfferSheet",
+    "captureDetailReturnTarget",
     "offerSheetShowingItem",
     "buyStateNote",
   ];
@@ -461,7 +462,7 @@ async function testMarketplaceCheckoutControllerProperty() {
     };
     const api = new Function(
       ...Object.keys(env),
-      `let currentOfferListing, detailPreviousFocus;\n${fnSource}\nreturn { buyOffer, openOfferSheet, offerPurchaseKey, buyStateNote };`,
+      `let currentOfferListing, detailPreviousFocus, detailReturnTarget;\n${fnSource}\nreturn { buyOffer, openOfferSheet, offerPurchaseKey, buyStateNote };`,
     )(...Object.values(env));
 
     const display = (buyer, price) => {
