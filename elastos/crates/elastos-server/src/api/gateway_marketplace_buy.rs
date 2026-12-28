@@ -1070,50 +1070,56 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
             }
             // Enforce one purchase eligibility rule for fresh purchases before
             // raising any Wallet request. Existing and interrupted attempts
-            // resumed above are never blocked. Temporary hosting pool
-            // uncertainty stays non-blocking (warning only).
+            // resumed above are never blocked.
             let folder_cid = asset_uri.strip_prefix("elastos://").unwrap_or(&asset_uri);
-            let item_title = match super::gateway_marketplace_listing::fetch_market_shared_metadata(
-                state, folder_cid,
-            )
-            .await
-            {
-                Ok(metadata) => {
-                    let compatibility =
-                        super::gateway_marketplace_listing::classify_metadata_playback_compatibility(
-                            &metadata,
-                        );
-                    let readability =
-                        super::gateway_marketplace_listing::market_listing_readability(&metadata);
-                    match (compatibility, readability) {
-                        ("elastos", "verified") => sanitize_purchase_display_title(
-                            metadata.get("name").and_then(serde_json::Value::as_str),
-                        ),
-                        ("elastos_legacy" | "incompatible_lit" | "incompatible", _) => {
-                            return Err(runtime_market_buy_refused(
-                                RuntimeMarketBuyRefusal::UnsupportedProtection,
-                                line!(),
-                            ));
-                        }
-                        _ => {
-                            return Err(runtime_market_buy_refused(
-                                RuntimeMarketBuyRefusal::CompatibilityUnverified,
-                                line!(),
-                            ));
+            let (item_title, metadata) =
+                match super::gateway_marketplace_listing::fetch_market_shared_metadata(
+                    state, folder_cid,
+                )
+                .await
+                {
+                    Ok(metadata) => {
+                        let compatibility =
+                            super::gateway_marketplace_listing::classify_metadata_playback_compatibility(
+                                &metadata,
+                            );
+                        let readability =
+                            super::gateway_marketplace_listing::market_listing_readability(
+                                &metadata,
+                            );
+                        match (compatibility, readability) {
+                            ("elastos", "verified") => (
+                                sanitize_purchase_display_title(
+                                    metadata.get("name").and_then(serde_json::Value::as_str),
+                                ),
+                                metadata,
+                            ),
+                            ("elastos_legacy" | "incompatible_lit" | "incompatible", _) => {
+                                return Err(runtime_market_buy_refused(
+                                    RuntimeMarketBuyRefusal::UnsupportedProtection,
+                                    line!(),
+                                ));
+                            }
+                            _ => {
+                                return Err(runtime_market_buy_refused(
+                                    RuntimeMarketBuyRefusal::CompatibilityUnverified,
+                                    line!(),
+                                ));
+                            }
                         }
                     }
-                }
-                Err(_) => {
-                    return Err(runtime_market_buy_refused(
-                        RuntimeMarketBuyRefusal::CompatibilityUnverified,
-                        line!(),
-                    ));
-                }
-            };
+                    Err(_) => {
+                        return Err(runtime_market_buy_refused(
+                            RuntimeMarketBuyRefusal::CompatibilityUnverified,
+                            line!(),
+                        ));
+                    }
+                };
             // Verify hosting pool custody availability before checking funds
             // or raising any Wallet allowance/payment request. Already-raised
             // and settled purchases resumed above are never blocked.
-            runtime_market_buy_custody_guard(state, &item, &asset_uri).await?;
+            runtime_market_buy_custody_guard_with_metadata(state, &item, folder_cid, &metadata)
+                .await?;
             // The agreed terms, as the chain spells them: equal to what the
             // buyer agreed to (checked just above), canonical, and carrying
             // the processor an ERC-20 offer pays through.
@@ -1128,7 +1134,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 asset_uri: &asset_uri,
                 attempt_id: &attempt_id,
             };
-            let (approval_request, buy_request) = build_purchase_stage_requests(
+            let (approval_request, buy_request, token_display) = build_purchase_stage_requests(
                 state,
                 &input.principal_id,
                 &buyer_account,
@@ -1152,9 +1158,19 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 attempt_id: attempt_id.clone(),
                 approval_stage: approval_request
                     .as_ref()
-                    .map(|request| runtime_custody_purchase_stage_record("approval", request))
+                    .map(|request| {
+                        runtime_custody_purchase_stage_record_with_token(
+                            "approval",
+                            request,
+                            token_display.as_ref(),
+                        )
+                    })
                     .transpose()?,
-                acquisition_stage: runtime_custody_purchase_stage_record("buy", &buy_request)?,
+                acquisition_stage: runtime_custody_purchase_stage_record_with_token(
+                    "buy",
+                    &buy_request,
+                    token_display.as_ref(),
+                )?,
                 progress:
                     crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
                         confirmed_approval: None,
@@ -1233,6 +1249,22 @@ pub(super) async fn runtime_market_buy_custody_guard(
         .ok_or_else(purchase_unavailable_missing!())?;
     runtime_market_buy_custody_verdict(
         runtime_market_buy_item_custody(state, item, folder_cid).await,
+    )
+}
+
+/// Same prepayment custody guard as [`runtime_market_buy_custody_guard`],
+/// reusing shared metadata already read for eligibility verification.
+pub(super) async fn runtime_market_buy_custody_guard_with_metadata(
+    state: &GatewayState,
+    item: &crate::protected_content_market::RuntimeMarketItem,
+    folder_cid: &str,
+    metadata: &serde_json::Value,
+) -> anyhow::Result<()> {
+    runtime_market_buy_custody_verdict(
+        super::gateway_marketplace_listing::runtime_market_buy_item_custody_with_metadata(
+            state, item, folder_cid, metadata,
+        )
+        .await,
     )
 }
 

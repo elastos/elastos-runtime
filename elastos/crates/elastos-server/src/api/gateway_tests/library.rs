@@ -11691,6 +11691,7 @@ async fn test_runtime_custody_buy_refuses_an_item_a_market_purchase_holds() {
             to: MOCK_PROTECTED_CONTENT_AUTHORITY_GATEWAY.to_ascii_lowercase(),
             value: "0x0".to_string(),
             data: "0x".to_string(),
+            token_display: None,
         },
         progress: crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
             confirmed_approval: None,

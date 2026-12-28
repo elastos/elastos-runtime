@@ -1924,6 +1924,7 @@ pub(super) fn persist_runtime_custody_purchase_for_mint(
             to: "0x2222222222222222222222222222222222222222".to_string(),
             value: "0x1".to_string(),
             data: "0x".to_string(),
+            token_display: None,
         },
         progress: RuntimeCustodyPurchaseProgress::Complete {
             terminal: RuntimeCustodyTerminalPurchaseRecord {
@@ -3655,6 +3656,7 @@ pub(super) fn sample_purchase_record() -> (String, Digest32, RuntimeCustodyPurch
             to: "0x2222222222222222222222222222222222222222".to_string(),
             value: "0x1".to_string(),
             data: "0x".to_string(),
+            token_display: None,
         },
         progress: RuntimeCustodyPurchaseProgress::Complete {
             terminal: RuntimeCustodyTerminalPurchaseRecord {

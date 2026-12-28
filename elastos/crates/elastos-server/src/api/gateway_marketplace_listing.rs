@@ -626,9 +626,7 @@ pub(crate) fn market_item_custody_from_route(route: anyhow::Result<bool>) -> Mar
 }
 
 /// Prepayment custody availability check for `buy_offer`: reads shared
-/// metadata, verifies KID binding, renews expired known pools, checks cached
-/// pool routes, and makes one read-only `discover_item_pool` attempt when
-/// `Unresolved` before failing closed as `Unresolved`.
+/// metadata, then delegates to [`runtime_market_buy_item_custody_with_metadata`].
 pub(crate) async fn runtime_market_buy_item_custody(
     state: &GatewayState,
     item: &RuntimeMarketItem,
@@ -640,7 +638,20 @@ pub(crate) async fn runtime_market_buy_item_custody(
         Ok(Err(true)) | Err(MarketListingRefusal::NoHolder) => return MarketItemCustody::Unknown,
         Ok(Err(false)) | Err(_) => return MarketItemCustody::NotHeldHere,
     };
-    let MetadataKid::Named(kid) = classify_metadata_kid(&metadata) else {
+    runtime_market_buy_item_custody_with_metadata(state, item, folder_cid, &metadata).await
+}
+
+/// Prepayment custody availability check for `buy_offer` using already-fetched
+/// shared metadata: verifies KID binding, renews expired known pools, checks
+/// cached pool routes, and makes one read-only `discover_item_pool` attempt
+/// when `Unresolved` before failing closed as `Unresolved`.
+pub(crate) async fn runtime_market_buy_item_custody_with_metadata(
+    state: &GatewayState,
+    item: &RuntimeMarketItem,
+    folder_cid: &str,
+    metadata: &serde_json::Value,
+) -> MarketItemCustody {
+    let MetadataKid::Named(kid) = classify_metadata_kid(metadata) else {
         return MarketItemCustody::NotHeldHere;
     };
     let proven = match market_kid_binds_to_item(state, item, &kid).await {
@@ -679,7 +690,7 @@ pub(crate) async fn runtime_market_buy_item_custody(
     let Some(registry) = state.provider_registry.as_ref() else {
         return MarketItemCustody::Unresolved;
     };
-    let Ok(Some(dataset)) = crate::protected_content_market::shared_read_dataset(&metadata) else {
+    let Ok(Some(dataset)) = crate::protected_content_market::shared_read_dataset(metadata) else {
         return MarketItemCustody::Unresolved;
     };
     let Some(encoded_share) = dataset.pool_mint_share_b64.as_deref() else {

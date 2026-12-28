@@ -136,8 +136,27 @@ pub(in crate::api::gateway) fn runtime_custody_purchase_stage_record(
             to: request.to.clone(),
             value: request.value.clone(),
             data: request.data.clone(),
+            token_display: None,
         },
     )
+}
+
+pub(in crate::api::gateway) fn runtime_custody_purchase_stage_record_with_token(
+    stage: &str,
+    request: &RuntimeTransactionRequest,
+    token_display: Option<&(String, u8)>,
+) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyPurchaseStageRecord> {
+    let mut record = runtime_custody_purchase_stage_record(stage, request)?;
+    record.token_display = Some(match token_display {
+        Some((symbol, decimals)) => {
+            crate::protected_content_runtime::RuntimeCustodyPurchaseTokenDisplay::Resolved {
+                symbol: symbol.clone(),
+                decimals: *decimals,
+            }
+        }
+        None => crate::protected_content_runtime::RuntimeCustodyPurchaseTokenDisplay::Unresolved,
+    });
+    Ok(record)
 }
 
 /// What the stable request hash binds besides the offer. A listing buy binds
@@ -328,6 +347,16 @@ pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request_w
         value: stage.value.clone(),
         data: stage.data.clone(),
     };
+    let stored_token_display = match stage.token_display.as_ref() {
+        Some(crate::protected_content_runtime::RuntimeCustodyPurchaseTokenDisplay::Resolved {
+            symbol,
+            decimals,
+        }) => Some((symbol.clone(), *decimals)),
+        Some(crate::protected_content_runtime::RuntimeCustodyPurchaseTokenDisplay::Unresolved) => {
+            None
+        }
+        None => token_display.cloned(),
+    };
     let mut request = runtime_custody_purchase_transaction_request_with_token(
         principal_id,
         buyer_account,
@@ -335,7 +364,7 @@ pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request_w
         offer,
         binding,
         &step,
-        token_display,
+        stored_token_display.as_ref(),
         item_title,
     )?;
     if stage.effect_id != request.effect_id {
@@ -346,7 +375,7 @@ pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request_w
             offer,
             binding,
             &step,
-            token_display,
+            stored_token_display.as_ref(),
             None,
         )?;
         let legacy = runtime_custody_purchase_transaction_request_with_reason(
@@ -362,6 +391,34 @@ pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request_w
             request = untitled;
         } else if stage.effect_id == legacy.effect_id {
             request = legacy;
+        } else if stage.token_display.is_none() {
+            // Legacy persisted stages predating token_display recording may
+            // have been created while the token table was unavailable.
+            let unresolved = runtime_custody_purchase_transaction_request_with_token(
+                principal_id,
+                buyer_account,
+                item,
+                offer,
+                binding,
+                &step,
+                None,
+                item_title,
+            )?;
+            let unresolved_untitled = runtime_custody_purchase_transaction_request_with_token(
+                principal_id,
+                buyer_account,
+                item,
+                offer,
+                binding,
+                &step,
+                None,
+                None,
+            )?;
+            if stage.effect_id == unresolved.effect_id {
+                request = unresolved;
+            } else if stage.effect_id == unresolved_untitled.effect_id {
+                request = unresolved_untitled;
+            }
         }
     }
     if stage.stage != expected_stage
@@ -1441,9 +1498,19 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
                 address: buyer_account.address.clone(),
                 approval_stage: approval_request
                     .as_ref()
-                    .map(|request| runtime_custody_purchase_stage_record("approval", request))
+                    .map(|request| {
+                        runtime_custody_purchase_stage_record_with_token(
+                            "approval",
+                            request,
+                            token_display_ref,
+                        )
+                    })
                     .transpose()?,
-                acquisition_stage: runtime_custody_purchase_stage_record("buy", &buy_request)?,
+                acquisition_stage: runtime_custody_purchase_stage_record_with_token(
+                    "buy",
+                    &buy_request,
+                    token_display_ref,
+                )?,
                 acquisition: crate::protected_content_runtime::RuntimeCustodyAcquisitionV1::Bought,
                 capsule_uri: None,
                 progress:

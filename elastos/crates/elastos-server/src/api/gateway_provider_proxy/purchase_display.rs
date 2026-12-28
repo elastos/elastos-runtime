@@ -196,7 +196,11 @@ pub(in crate::api::gateway) async fn build_purchase_stage_requests(
     binding: &RuntimePurchaseBinding<'_>,
     steps: &[ResolvedProtectedContentPurchaseStep],
     item_title: Option<&str>,
-) -> anyhow::Result<(Option<RuntimeTransactionRequest>, RuntimeTransactionRequest)> {
+) -> anyhow::Result<(
+    Option<RuntimeTransactionRequest>,
+    RuntimeTransactionRequest,
+    Option<(String, u8)>,
+)> {
     let tok =
         resolve_purchase_pay_token_display(state, &item.chain_namespace, &offer.pay_token).await;
     let approval = match steps {
@@ -226,7 +230,7 @@ pub(in crate::api::gateway) async fn build_purchase_stage_requests(
         tok.as_ref(),
         item_title,
     )?;
-    Ok((approval, buy))
+    Ok((approval, buy, tok))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,5 +505,161 @@ mod tests {
             approval_req.effect_id
         );
         assert_eq!(validated_buy.effect_id, buy_req.effect_id);
+    }
+
+    #[test]
+    fn non_usdc_erc20_token_display_changes_preserve_recovery_while_rejecting_tampered_terms() {
+        let buyer_account = RuntimeCustodyCreatorAccount {
+            account_id: "acct-m6".to_string(),
+            address: "0x1111111111111111111111111111111111111111".to_string(),
+            external_signer: false,
+            connector_id: None,
+        };
+        let item = crate::protected_content_market::RuntimeMarketItem {
+            chain_namespace: "eip155:8453".to_string(),
+            network: "base-mainnet".to_string(),
+            ledger: "0x2222222222222222222222222222222222222222".to_string(),
+            token_id: "0x1".to_string(),
+            operative: "0x3333333333333333333333333333333333333333".to_string(),
+            kid: None,
+        };
+        let offer = crate::protected_content_market::RuntimeMarketOffer {
+            seller: "0x4444444444444444444444444444444444444444".to_string(),
+            price: "0xde0b6b3a7640000".to_string(),
+            pay_token: "0x5555555555555555555555555555555555555555".to_string(),
+            payment_processor: None,
+            quantity: "0x1".to_string(),
+        };
+        let binding = RuntimePurchaseBinding::Market {
+            asset_uri: "elastos://bafym6fixture",
+            attempt_id: "0123456789abcdef0123456789abcdef",
+        };
+        let approval_step = ResolvedProtectedContentPurchaseStep {
+            stage: "approval".to_string(),
+            to: offer.pay_token.clone(),
+            value: "0x0".to_string(),
+            data: "0x095ea7b3".to_string(),
+        };
+        let buy_step = ResolvedProtectedContentPurchaseStep {
+            stage: "buy".to_string(),
+            to: "0x6666666666666666666666666666666666666666".to_string(),
+            value: "0x0".to_string(),
+            data: "0x12345678".to_string(),
+        };
+        let token = ("TEST".to_string(), 18u8);
+        let title = Some("Audit Film");
+
+        // Transition 1: recorded with token table available, resumed unavailable.
+        for step in [&approval_step, &buy_step] {
+            let req = runtime_custody_purchase_transaction_request_with_token(
+                PERSON,
+                &buyer_account,
+                &item,
+                &offer,
+                &binding,
+                step,
+                Some(&token),
+                title,
+            )
+            .unwrap();
+            let stage = runtime_custody_purchase_stage_record_with_token(
+                &step.stage,
+                &req,
+                Some(&token),
+            )
+            .unwrap();
+            let validated = validate_runtime_custody_purchase_stage_request_with_token(
+                PERSON,
+                &buyer_account,
+                &item,
+                &offer,
+                &binding,
+                &stage,
+                &step.stage,
+                None,
+                title,
+            )
+            .unwrap();
+            assert_eq!(validated.effect_id, req.effect_id);
+
+            // Tampered value must still fail closed.
+            let mut tampered = stage.clone();
+            tampered.value = "0x1".to_string();
+            assert!(validate_runtime_custody_purchase_stage_request_with_token(
+                PERSON,
+                &buyer_account,
+                &item,
+                &offer,
+                &binding,
+                &tampered,
+                &step.stage,
+                None,
+                title,
+            )
+            .is_err());
+
+            // Tampered calldata must still fail closed.
+            let mut tampered_data = stage;
+            tampered_data.data = "0xdeadbeef".to_string();
+            assert!(validate_runtime_custody_purchase_stage_request_with_token(
+                PERSON,
+                &buyer_account,
+                &item,
+                &offer,
+                &binding,
+                &tampered_data,
+                &step.stage,
+                None,
+                title,
+            )
+            .is_err());
+        }
+
+        // Transition 2: recorded with token table unavailable, resumed available.
+        for step in [&approval_step, &buy_step] {
+            let req = runtime_custody_purchase_transaction_request_with_token(
+                PERSON,
+                &buyer_account,
+                &item,
+                &offer,
+                &binding,
+                step,
+                None,
+                title,
+            )
+            .unwrap();
+            let stage =
+                runtime_custody_purchase_stage_record_with_token(&step.stage, &req, None).unwrap();
+            let validated = validate_runtime_custody_purchase_stage_request_with_token(
+                PERSON,
+                &buyer_account,
+                &item,
+                &offer,
+                &binding,
+                &stage,
+                &step.stage,
+                Some(&token),
+                title,
+            )
+            .unwrap();
+            assert_eq!(validated.effect_id, req.effect_id);
+
+            // Legacy stage (token_display: None) recorded while unresolved also recovers.
+            let legacy_stage =
+                runtime_custody_purchase_stage_record(&step.stage, &req).unwrap();
+            let validated_legacy = validate_runtime_custody_purchase_stage_request_with_token(
+                PERSON,
+                &buyer_account,
+                &item,
+                &offer,
+                &binding,
+                &legacy_stage,
+                &step.stage,
+                Some(&token),
+                title,
+            )
+            .unwrap();
+            assert_eq!(validated_legacy.effect_id, req.effect_id);
+        }
     }
 }

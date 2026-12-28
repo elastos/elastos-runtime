@@ -36,15 +36,14 @@ fn native_buy_body() -> Value {
 }
 
 async fn buy_env() -> ListingEnv {
-    ListingEnv::new(
+    let pool = listing_pool_fixture(LISTING_KID);
+    let env = ListingEnv::new(
         chain_with_item(LISTING_FOLDER, LISTING_KID),
-        content_with(
-            LISTING_FOLDER,
-            "metadata.json",
-            &elastos_v1_metadata(LISTING_KID),
-        ),
+        content_with(LISTING_FOLDER, "metadata.json", &pool.metadata),
     )
-    .await
+    .await;
+    env.install_known_pool(&pool.descriptor).await;
+    env
 }
 
 fn assert_refused(answer: &Value, code: &str) {
@@ -811,15 +810,7 @@ async fn buy_offer_refuses_fresh_elastos_legacy_v0_epub_and_pdf_while_preserving
     assert!(unverified_env.market_purchase().is_none());
 
     // An existing attempt started while the document was verified still resumes.
-    let env = ListingEnv::new(
-        chain_with_item(LISTING_FOLDER, LISTING_KID),
-        content_with(
-            LISTING_FOLDER,
-            "metadata.json",
-            &elastos_v1_metadata(LISTING_KID),
-        ),
-    )
-    .await;
+    let env = buy_env().await;
     let (_, first) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
         first["buy_progress"]["stage"], "purchase_approval",
@@ -867,15 +858,7 @@ async fn foreign_purchase_completes_without_adoption() {
 
     // An existing attempt started before the document was seen as foreign
     // still resumes and completes cleanly.
-    let env = ListingEnv::new(
-        chain_with_item(LISTING_FOLDER, LISTING_KID),
-        content_with(
-            LISTING_FOLDER,
-            "metadata.json",
-            &elastos_v1_metadata(LISTING_KID),
-        ),
-    )
-    .await;
+    let env = buy_env().await;
     let (_, first) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
         first["buy_progress"]["stage"], "purchase_approval",
@@ -1037,15 +1020,7 @@ async fn buy_offer_writes_the_capsule_parser_fixture() {
     answers.insert("declined".into(), answer);
 
     // An already-started foreign asset purchase completes as foreign.
-    let env = ListingEnv::new(
-        chain_with_item(LISTING_FOLDER, LISTING_KID),
-        content_with(
-            LISTING_FOLDER,
-            "metadata.json",
-            &elastos_v1_metadata(LISTING_KID),
-        ),
-    )
-    .await;
+    let env = buy_env().await;
     env.buy_offer(native_buy_body()).await;
     add_file(
         &mut env.content.lock().unwrap(),
@@ -1655,6 +1630,7 @@ fn pending_listing_purchase(
         to: LISTING_MARKET_CONTRACT.to_string(),
         value: LISTING_NATIVE_PRICE.to_string(),
         data: LISTING_MARKET_BUY_DATA.to_string(),
+        token_display: None,
     };
     crate::protected_content_runtime::RuntimeCustodyPurchaseRecord {
         attempt_id: None,
@@ -1901,9 +1877,9 @@ fn recorded_kid(env: &ListingEnv) -> Option<Value> {
         .filter(|kid| !kid.is_null())
 }
 
-/// A fresh buy requires readable, compatible shared metadata (`metadata.json`)
-/// before raising any Wallet request, while an unavailable KID binding does
-/// not block a buy once shared metadata is confirmed compatible.
+/// A fresh buy requires readable, compatible shared metadata (`metadata.json`),
+/// a reachable custody pool, and a readable KID binding before raising any
+/// Wallet request.
 #[tokio::test]
 async fn buy_offer_reaches_the_wallet_while_the_item_document_cannot_be_read() {
     for (case, content) in [
@@ -1921,32 +1897,56 @@ async fn buy_offer_reaches_the_wallet_while_the_item_document_cannot_be_read() {
         );
     }
 
+    // Valid pool fixture without an installed known pool -> custody_elsewhere.
+    let pool = listing_pool_fixture(LISTING_KID);
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(LISTING_FOLDER, "metadata.json", &pool.metadata),
+    )
+    .await;
+    let (_, answer) = env.buy_offer(native_buy_body()).await;
+    assert_refused(&answer, "custody_elsewhere");
+    assert_eq!(env.wallet_transaction_requests().await, 0);
+    assert!(env.market_purchase().is_none());
+
+    // Valid pool fixture with known pool installed but KID binding unreadable
+    // -> fails closed as unavailable without raising a Wallet request.
+    let pool = listing_pool_fixture(LISTING_KID);
     let mut binding_unavailable = chain_with_item(LISTING_FOLDER, LISTING_KID);
     binding_unavailable.kid_binding_unavailable = true;
     let env = ListingEnv::new(
         binding_unavailable,
-        content_with(
-            LISTING_FOLDER,
-            "metadata.json",
-            &elastos_v1_metadata(LISTING_KID),
-        ),
+        content_with(LISTING_FOLDER, "metadata.json", &pool.metadata),
     )
     .await;
+    env.install_known_pool(&pool.descriptor).await;
+    let (_, answer) = env.buy_offer(native_buy_body()).await;
+    assert_eq!(answer["status"], "error", "{answer}");
+    assert_eq!(answer["code"], "library_error", "{answer}");
+    assert_eq!(
+        answer["message"],
+        crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE,
+        "{answer}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 0);
+    assert!(env.market_purchase().is_none());
+
+    // With known pool installed and readable KID binding -> reaches Wallet.
+    let env = buy_env().await;
     let (_, answer) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
         answer["buy_progress"]["stage"], "purchase_approval",
-        "binding unavailable: {answer}"
+        "pool reachable and binding valid: {answer}"
     );
     assert_eq!(env.wallet_transaction_requests().await, 1);
     assert!(env.market_purchase().is_some());
     assert_eq!(env.content_paths(), vec!["metadata.json"]);
-    assert!(chain_ops(&env, "resolve_protected_content_kid_binding").is_empty());
 }
 
-/// Before payment a fresh buy reads only `metadata.json` to verify protection
-/// compatibility -- never `manifest.json` and never the chain's KID binding.
-/// The attempt still names no KID, and a KID sent by the page is not a
-/// precondition.
+/// Before payment a fresh buy reads only `metadata.json` once to verify
+/// protection compatibility and custody route -- never `manifest.json`. The
+/// KID binding check uses only the KID named by `metadata.json`, never a KID
+/// supplied by the page, and the purchase attempt still records no KID.
 #[tokio::test]
 async fn buy_offer_reads_no_document_before_the_wallet_and_records_no_kid() {
     let env = buy_env().await;
@@ -1955,19 +1955,23 @@ async fn buy_offer_reads_no_document_before_the_wallet_and_records_no_kid() {
         answer["buy_progress"]["stage"], "purchase_approval",
         "{answer}"
     );
+    let bindings = chain_ops(&env, "resolve_protected_content_kid_binding");
+    assert!(!bindings.is_empty(), "prepayment custody checks metadata KID");
     assert!(
-        chain_ops(&env, "resolve_protected_content_kid_binding").is_empty(),
-        "no KID binding is asked before the Wallet"
+        bindings
+            .iter()
+            .all(|request| request["content_access_id"] == LISTING_KID),
+        "only metadata.json KID is checked: {bindings:?}"
     );
     let paths = env.content_paths();
     assert_eq!(
         paths,
         vec!["metadata.json"],
-        "a buy reads only metadata.json: {paths:?}"
+        "a buy reads only metadata.json once: {paths:?}"
     );
     assert_eq!(recorded_kid(&env), None, "the attempt records no KID");
 
-    // Another item's KID, sent by the page, gates nothing.
+    // Another item's KID, sent by the page, is never queried or recorded.
     let env = buy_env().await;
     let mut body = native_buy_body();
     body["item"]["kid"] = json!(LISTING_OTHER_KID);
@@ -1975,6 +1979,14 @@ async fn buy_offer_reads_no_document_before_the_wallet_and_records_no_kid() {
     assert_eq!(
         answer["buy_progress"]["stage"], "purchase_approval",
         "{answer}"
+    );
+    let bindings = chain_ops(&env, "resolve_protected_content_kid_binding");
+    assert!(!bindings.is_empty());
+    assert!(
+        bindings
+            .iter()
+            .all(|request| request["content_access_id"] == LISTING_KID),
+        "page-supplied KID must never be queried: {bindings:?}"
     );
     assert_eq!(recorded_kid(&env), None);
 }
@@ -1985,20 +1997,13 @@ async fn buy_offer_reads_no_document_before_the_wallet_and_records_no_kid() {
 /// chain's binding, and only then records it.
 #[tokio::test]
 async fn buy_offer_completes_with_an_unknown_kid_and_adoption_learns_it() {
-    let env = ListingEnv::new(
-        chain_with_item(LISTING_FOLDER, LISTING_KID),
-        content_with(
-            LISTING_FOLDER,
-            "metadata.json",
-            &elastos_v1_metadata(LISTING_KID),
-        ),
-    )
-    .await;
+    let env = buy_env().await;
     let (_, first) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
         first["buy_progress"]["stage"], "purchase_approval",
         "{first}"
     );
+    let bindings_before_adoption = chain_ops(&env, "resolve_protected_content_kid_binding").len();
     env.content
         .lock()
         .unwrap()
@@ -2018,9 +2023,6 @@ async fn buy_offer_completes_with_an_unknown_kid_and_adoption_learns_it() {
         crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
     ));
     assert_eq!(recorded_kid(&env), None);
-    // Nothing was asked about a KID before payment, and the purchase itself
-    // learned none.
-    assert!(chain_ops(&env, "resolve_protected_content_kid_binding").is_empty());
     assert_eq!(env.wallet_transaction_requests().await, 1);
 
     env.content.lock().unwrap().unreadable_paths.clear();
@@ -2029,7 +2031,10 @@ async fn buy_offer_completes_with_an_unknown_kid_and_adoption_learns_it() {
     assert_eq!(again["status"], "ok", "{again}");
     assert_eq!(again["data"]["item"]["kid"], LISTING_KID, "{again}");
     let bindings = chain_ops(&env, "resolve_protected_content_kid_binding");
-    assert!(!bindings.is_empty(), "adoption checks the binding");
+    assert!(
+        bindings.len() > bindings_before_adoption,
+        "adoption checks the binding"
+    );
     assert!(bindings
         .iter()
         .all(|request| request["content_access_id"] == LISTING_KID));
@@ -2059,9 +2064,10 @@ async fn buy_offer_completes_with_an_unknown_kid_and_adoption_learns_it() {
     assert_eq!(env.wallet_transaction_requests().await, 1);
 }
 
-/// R46: a document whose KID the chain binds to another item is a proven
-/// mismatch. Adoption refuses it as it refuses a foreign asset, records no
-/// KID and writes no mint.
+/// R46/H5: a document whose KID the chain binds to another item is refused
+/// before Wallet approval on a fresh buy; if the binding changes after an
+/// attempt was already raised, adoption refuses it as foreign without
+/// recording a KID or mint.
 #[tokio::test]
 async fn adoption_refuses_a_document_whose_kid_the_chain_binds_elsewhere() {
     let mut chain = chain_with_item(LISTING_FOLDER, LISTING_KID);
@@ -2072,19 +2078,32 @@ async fn adoption_refuses_a_document_whose_kid_the_chain_binds_elsewhere() {
             LISTING_OTHER_TOKEN_ID.to_string(),
         ),
     );
-    let env = ListingEnv::new(
+    let fresh_env = ListingEnv::new(
         chain,
         content_with(
             LISTING_FOLDER,
             "metadata.json",
-            &elastos_v1_metadata(LISTING_KID),
+            &listing_pool_fixture(LISTING_KID).metadata,
         ),
     )
     .await;
+    let (_, refused) = fresh_env.buy_offer(native_buy_body()).await;
+    assert_refused(&refused, "compatibility_unverified");
+    assert_eq!(fresh_env.wallet_transaction_requests().await, 0);
+    assert!(fresh_env.market_purchase().is_none());
+
+    let env = buy_env().await;
     let (_, first) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
         first["buy_progress"]["stage"], "purchase_approval",
         "{first}"
+    );
+    env.chain.lock().unwrap().bindings.insert(
+        LISTING_KID.to_string(),
+        (
+            LISTING_LEDGER.to_string(),
+            LISTING_OTHER_TOKEN_ID.to_string(),
+        ),
     );
     env.content
         .lock()
@@ -2120,15 +2139,7 @@ async fn adoption_refuses_a_document_whose_kid_the_chain_binds_elsewhere() {
 /// adoption stays `pending` for the next answer (or Download copy) to retry.
 #[tokio::test]
 async fn adoption_stays_pending_while_the_kid_binding_cannot_be_read() {
-    let env = ListingEnv::new(
-        chain_with_item(LISTING_FOLDER, LISTING_KID),
-        content_with(
-            LISTING_FOLDER,
-            "metadata.json",
-            &elastos_v1_metadata(LISTING_KID),
-        ),
-    )
-    .await;
+    let env = buy_env().await;
     let (_, first) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
         first["buy_progress"]["stage"], "purchase_approval",
@@ -2296,15 +2307,7 @@ async fn buy_offer_refuses_an_item_owned_through_another_home_with_an_unknown_ki
 /// record carries that evidence, keyed by the item.
 #[tokio::test]
 async fn buy_offer_completes_a_kidless_purchase_on_item_access_evidence() {
-    let env = ListingEnv::new(
-        chain_with_item(LISTING_FOLDER, LISTING_KID),
-        content_with(
-            LISTING_FOLDER,
-            "metadata.json",
-            &elastos_v1_metadata(LISTING_KID),
-        ),
-    )
-    .await;
+    let env = buy_env().await;
     let (_, first) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
         first["buy_progress"]["stage"], "purchase_approval",

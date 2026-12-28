@@ -1928,6 +1928,7 @@ pub(crate) fn runtime_custody_grant_stage(
         to: String::new(),
         value: String::new(),
         data: String::new(),
+        token_display: None,
     }
 }
 

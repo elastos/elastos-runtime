@@ -3556,6 +3556,7 @@ async fn repair_runtime_custody_minted_owned_copy(
         to: settled.to.clone(),
         value: settled.value.clone(),
         data: settled.data.clone(),
+        token_display: None,
     };
     if owned.as_ref().is_some_and(|record| {
         record.listing_sha256 != listing.portable_package_digest()

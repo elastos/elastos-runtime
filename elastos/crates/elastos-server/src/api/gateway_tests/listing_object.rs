@@ -841,6 +841,70 @@ impl ListingEnv {
             .map(|(_, path)| path.clone())
             .collect()
     }
+
+    pub(super) async fn install_known_pool(
+        &self,
+        descriptor: &elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+    ) {
+        let write = crate::custody_consent::lock_custody_writes().await;
+        crate::custody_pool_resolver::keep_known_pool_for_test(
+            &write,
+            self._dir.path(),
+            "pool-test-address",
+            descriptor,
+            crate::auth::now_ts(),
+        )
+        .unwrap();
+    }
+}
+
+pub(super) struct ListingPoolFixture {
+    pub(super) metadata: Value,
+    pub(super) descriptor: elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+}
+
+pub(super) fn listing_pool_fixture(kid: &str) -> ListingPoolFixture {
+    use elastos_protected_content_contracts::test_fixtures::{pool_bundle, pool_descriptor};
+    use elastos_protected_content_contracts::{
+        CanonicalContract as _, RuntimeOperationIssuerKeyV1, SignedPoolDescriptorAnyV1,
+        PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+    };
+    use x_wing::Decapsulator as _;
+    use x_wing::KeyExport as _;
+
+    let now = crate::auth::now_ts();
+    let xwing = |seed: u8| -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
+        x_wing::DecapsulationKey::from([seed; x_wing::DECAPSULATION_KEY_SIZE])
+            .encapsulation_key()
+            .to_bytes()
+            .into()
+    };
+    let draft = crate::protected_content_runtime::tests::mint_draft_for_composition_journal_test();
+    let bundle = pool_bundle(xwing, now);
+    let signer_key = ed25519_dalek::SigningKey::from_bytes(&[0x43; 32]);
+    let issuer = RuntimeOperationIssuerKeyV1::new(signer_key.verifying_key().to_bytes()).unwrap();
+    let descriptor: SignedPoolDescriptorAnyV1 = pool_descriptor(&bundle, 3, issuer, now).into();
+    let key_envelope = elastos_protected_content_contracts::test_fixtures::key_envelope_for(
+        &bundle,
+        draft.encrypted_content(),
+    );
+    let key_env_b64 =
+        base64::engine::general_purpose::STANDARD.encode(key_envelope.canonical_bytes().unwrap());
+    let content_id_bytes = match draft.content_identity() {
+        elastos_protected_content_runtime::RuntimeContentIdentityV1::Media(media) => {
+            media.canonical_bytes().unwrap()
+        }
+        other => other.canonical_bytes().unwrap(),
+    };
+    let content_id_b64 = base64::engine::general_purpose::STANDARD.encode(content_id_bytes);
+    let mut metadata = elastos_v1_metadata(kid);
+    metadata["properties"]["chainId"] = json!(8453);
+    metadata["asset"]["protections"][0]["key_envelope_identity_base64"] = json!(key_env_b64);
+    metadata["asset"]["protections"][0]["content_identity_base64"] = json!(content_id_b64);
+    ListingPoolFixture {
+        metadata,
+        descriptor,
+    }
 }
 
 pub(super) fn chain_with_item(folder: &str, kid: &str) -> ListingChainFixture {
