@@ -266,7 +266,8 @@ async fn marketplace_catalog_items_inner(
     // 2. The buyer account, when this launch has wallet authority and the
     // Wallet has an account on that chain. Optional: without one the catalog
     // is still read, and every card offers Buy.
-    let signer = market_catalog_signer(state, headers, &source.chain_namespace).await;
+    let (signer, access_subject) =
+        market_catalog_signer_and_subject(state, headers, &source.chain_namespace).await;
     let account_ms = started.elapsed().as_millis() - source_ms;
     // 3. The index, asked once.
     let now = now_ts();
@@ -319,11 +320,13 @@ async fn marketplace_catalog_items_inner(
                 index_ms,
                 "marketplace catalog answered"
             );
-            Json(market_catalog_items_answer(
+            Json(market_catalog_items_answer_with_subject(
                 now,
                 &answer,
                 page,
                 has_wallet_account,
+                (!source.chain_namespace.is_empty()).then_some(source.chain_namespace.as_str()),
+                access_subject.as_deref(),
             ))
             .into_response()
         }
@@ -389,16 +392,29 @@ pub(in crate::api::gateway) async fn market_catalog_source(
 /// The address the catalog names to the index, when there is one. Every
 /// reason there is none is a debug line, never a refusal: the catalog is
 /// still answered, with every card offering Buy.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::api::gateway) async fn market_catalog_signer(
     state: &GatewayState,
     headers: &HeaderMap,
     chain_namespace: &str,
 ) -> Option<DirectorySigner> {
+    market_catalog_signer_and_subject(state, headers, chain_namespace)
+        .await
+        .0
+}
+
+/// Resolves both the index signer and the opaque Home-keyed `accessSubject`
+/// (identical HMAC to `/listing`, never exposing the raw EVM address).
+pub(in crate::api::gateway) async fn market_catalog_signer_and_subject(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    chain_namespace: &str,
+) -> (Option<DirectorySigner>, Option<String>) {
     if chain_namespace.is_empty() {
         tracing::debug!("market catalog: no market chain, so no wallet account is asked");
-        return None;
+        return (None, None);
     }
-    let authority = require_app_runtime_wallet_authority(
+    let Some(authority) = require_app_runtime_wallet_authority(
         &state.data_dir,
         headers,
         &[MARKETPLACE_CAPSULE_ID, SYSTEM_CAPSULE_ID],
@@ -406,18 +422,34 @@ pub(in crate::api::gateway) async fn market_catalog_signer(
     .map_err(|error| {
         tracing::debug!(%error, "market catalog: launch has no wallet authority");
     })
-    .ok()?;
-    let account = resolve_runtime_custody_buyer_account(state, &authority, chain_namespace)
+    .ok() else {
+        return (None, None);
+    };
+    let Some(account) = resolve_runtime_custody_buyer_account(state, &authority, chain_namespace)
         .await
         .map_err(|error| {
             tracing::debug!(%error, "market catalog: no buyer account on the market chain");
         })
-        .ok()?;
+        .ok()
+    else {
+        return (None, None);
+    };
     let signer = DirectorySigner::parse(&account.address);
     if signer.is_none() {
         tracing::warn!("market catalog: the buyer account is not an EVM address; no signer sent");
     }
-    signer
+    let access_subject = super::gateway_marketplace_listing::market_listing_access_subject_key(
+        &state.data_dir,
+    )
+    .map(|home_key| {
+        super::gateway_marketplace_listing::market_listing_access_subject(
+            &home_key,
+            authority.verified_context().principal_id(),
+            chain_namespace,
+            &account,
+        )
+    });
+    (signer, access_subject)
 }
 
 /// The chain the catalog's items are claimed on, and how their prices scale.
@@ -604,7 +636,18 @@ pub(in crate::api::gateway) fn market_catalog_items_answer(
     page: MarketCatalogPage,
     has_wallet_account: bool,
 ) -> serde_json::Value {
-    serde_json::json!({
+    market_catalog_items_answer_with_subject(now, answer, page, has_wallet_account, None, None)
+}
+
+pub(in crate::api::gateway) fn market_catalog_items_answer_with_subject(
+    now: u64,
+    answer: &MarketCatalogPageAnswer,
+    page: MarketCatalogPage,
+    has_wallet_account: bool,
+    chain_namespace: Option<&str>,
+    access_subject: Option<&str>,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
         "asOf": now,
         "unavailable": false,
         "needsApproval": false,
@@ -615,7 +658,14 @@ pub(in crate::api::gateway) fn market_catalog_items_answer(
         "nextOffset": answer.next_offset,
         "truncated": answer.truncated,
         "finalityLagSecs": 0,
-    })
+    });
+    if let Some(chain) = chain_namespace.filter(|c| !c.is_empty()) {
+        payload["chainNamespace"] = serde_json::Value::String(chain.to_string());
+    }
+    if let Some(subject) = access_subject.filter(|s| !s.is_empty()) {
+        payload["accessSubject"] = serde_json::Value::String(subject.to_string());
+    }
+    payload
 }
 
 /// The catalog's answer when the index could not be read: no items and the

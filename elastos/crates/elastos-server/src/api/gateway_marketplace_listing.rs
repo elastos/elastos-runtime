@@ -1884,7 +1884,9 @@ async fn resolve_market_item_offers(
 /// This Home's key for `access_subject`: derived from its own device signing
 /// key under a label of its own, so it never leaves this Home and differs
 /// from every other Home's. `None` on a Home without a device key.
-fn market_listing_access_subject_key(data_dir: &std::path::Path) -> Option<[u8; 32]> {
+pub(in crate::api::gateway) fn market_listing_access_subject_key(
+    data_dir: &std::path::Path,
+) -> Option<[u8; 32]> {
     let (device_key, _) =
         crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)
             .ok()

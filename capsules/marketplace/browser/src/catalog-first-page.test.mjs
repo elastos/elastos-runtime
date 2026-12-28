@@ -39,6 +39,7 @@ function row(overrides = {}) {
   return catalogItemFromAnswer({
     ledger: LEDGER,
     tokenId: "0x2a",
+    operative: `0x${"12".repeat(20)}`,
     displayName: "Field notes",
     contentCategory: "video",
     price: "1000000",
@@ -382,25 +383,321 @@ test("buyOffer leaves its outcome on the card and sends one action id per Confir
 
 test("pending buys are one per account: a catalog sheet keys the last account its chain answered", () => {
   const knownAccessSubjects = new Map();
-  const { noteAccessSubject, offerPurchaseKey, purchaseSubject } = new Function("marketItemKey", "knownAccessSubjects",
-    `${pageFunction("noteAccessSubject")}\n${pageFunction("purchaseSubject")}\n${pageFunction("offerPurchaseKey")}\n`
-    + "return { noteAccessSubject, offerPurchaseKey, purchaseSubject };")(marketItemKey, knownAccessSubjects);
+  const cardOverrides = createCardOverrides();
+  const pendingOfferBuys = new Map();
+  const recordedOfferAttempts = new Map();
+  const { observeAccessSubject, noteAccessSubject, offerPurchaseKey, purchaseSubject } = new Function(
+    "marketItemKey",
+    "knownAccessSubjects",
+    "cardOverrides",
+    "pendingOfferBuys",
+    "recordedOfferAttempts",
+    `${pageFunction("observeAccessSubject")}\n${pageFunction("noteAccessSubject")}\n${pageFunction("purchaseSubject")}\n${pageFunction("offerPurchaseKey")}\n`
+      + "return { observeAccessSubject, noteAccessSubject, offerPurchaseKey, purchaseSubject };",
+  )(marketItemKey, knownAccessSubjects, cardOverrides, pendingOfferBuys, recordedOfferAttempts);
   const fromCatalog = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a", kid: null }, asset: { uri: `elastos://${CID}` } };
   const a = { ...fromCatalog, accessSubject: "ab".repeat(16) };
   const b = { ...fromCatalog, accessSubject: "bc".repeat(16) };
   assert.notEqual(offerPurchaseKey(a), offerPurchaseKey(b), "two accounts on one asset are two purchases");
   assert.equal(purchaseSubject(fromCatalog), "", "no account is known before any listing answer");
 
+  // M7: unassigned pending buy migrates in place on first verified subject.
+  const unassignedKey = offerPurchaseKey(fromCatalog);
+  const live = { body: { item: { chain_namespace: CHAIN } }, subject: "", key: unassignedKey, paused: false };
+  pendingOfferBuys.set(unassignedKey, live);
   noteAccessSubject(a);
   assert.equal(offerPurchaseKey(fromCatalog), offerPurchaseKey(a), "a catalog sheet keys the account its chain last answered");
+  assert.equal(pendingOfferBuys.has(unassignedKey), false);
+  assert.equal(pendingOfferBuys.get(offerPurchaseKey(a)), live, "in-flight poll reference stays identical");
+  assert.equal(live.key, offerPurchaseKey(a));
+  assert.equal(live.subject, a.accessSubject);
+  assert.equal(live.paused, false);
+
+  // Real account switch pauses previous buyer's poll without migrating it.
+  cardOverrides.set(fromCatalog.item, "already_owned");
   noteAccessSubject(b);
   assert.equal(offerPurchaseKey(fromCatalog), offerPurchaseKey(b), "a new account takes over the catalog sheet");
   assert.notEqual(offerPurchaseKey(fromCatalog), offerPurchaseKey(a));
+  assert.equal(pendingOfferBuys.get(offerPurchaseKey(a)).paused, true);
+  assert.equal(pendingOfferBuys.has(offerPurchaseKey(b)), false);
+  assert.equal(cardOverrides.get(fromCatalog.item), "", "account switch clears already_owned override");
 
   const otherChain = { ...fromCatalog, item: { ...fromCatalog.item, chainNamespace: "eip155:1" } };
   assert.equal(purchaseSubject(otherChain), "", "an account is known per chain");
   noteAccessSubject({ ...b, accessSubject: null });
   assert.equal(purchaseSubject(fromCatalog), b.accessSubject, "an answer without an account keeps the known one");
+
+  // Explicit wallet removal clears known subject and pauses active buy.
+  const liveB = { body: { item: { chain_namespace: CHAIN } }, subject: b.accessSubject, key: offerPurchaseKey(b), paused: false };
+  pendingOfferBuys.set(offerPurchaseKey(b), liveB);
+  observeAccessSubject(CHAIN, "");
+  assert.equal(purchaseSubject(fromCatalog), "");
+  assert.equal(liveB.paused, true);
+});
+
+test("M8/M9/M10: checkHeldOfferStatus, terms_changed, accessUnknown, already_owned, and check-access", async () => {
+  // M9: Check access emits data-action="check-access" and accessUnknown retains invalidation.
+  assert.match(pageFunction("renderOfferSheetContent"), /data-action="check-access"/);
+  assert.match(PAGE_JS, /action === "check-access"[\s\S]{0,200}forceLive: true/);
+  const unknownPage = buyPage({
+    catalog: [row({ offers: [] })],
+    listing: { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a" }, offers: [{ seller: SELLER }], accessState: "available", accessUnknown: true },
+  });
+  await unknownPage.api.buyCatalogItem(LEDGER, "0x2a");
+  assert.equal(unknownPage.deps.catalogQuoteInvalidated.has(`${LEDGER}|0x2a`), true);
+
+  // M8: checkHeldOfferStatus performs read-only readMarketListing with zero buy_offer calls.
+  const heldItem = { chainNamespace: CHAIN, network: "base", ledger: LEDGER, tokenId: "0x2a", operative: `0x${"12".repeat(20)}` };
+  const heldListing = { item: heldItem, offers: [{ seller: SELLER, price: "0xf4240", payToken: USDC, quantity: "0x3" }], accessState: "available" };
+  const pendingOfferBuys = new Map();
+  const heldKey = `${LEDGER}|0x2a`;
+  pendingOfferBuys.set(heldKey, { key: heldKey, checkOnly: true, paused: true, checking: false, seller: SELLER });
+  const reads = [];
+  let refreshed = 0;
+  let shownListing = heldListing;
+  const checkHeldOfferStatus = new Function(
+    "pendingOfferBuys",
+    "offerPurchaseKey",
+    "renderOfferSheetIfShowing",
+    "readMarketListing",
+    "newActionId",
+    "noteListingOnCard",
+    "offerSheetShowingItem",
+    "renderOfferSheetContent",
+    "offerSheetOwnershipCopy",
+    "loadMediaData",
+    "state",
+    "loadCatalogItems",
+    "render",
+    "showToast",
+    "publicError",
+    "currentOfferListing",
+    `${pageFunction("checkHeldOfferStatus")}\nreturn checkHeldOfferStatus;`,
+  )(
+    pendingOfferBuys,
+    () => heldKey,
+    () => {},
+    async (start, actionId) => {
+      reads.push({ start, actionId });
+      return { legacy: false, listing: { ...heldListing, accessState: "purchased" } };
+    },
+    () => "read-1",
+    () => {},
+    () => true,
+    (next) => { shownListing = next; },
+    (accessState) => (accessState === "purchased" ? "You own this" : ""),
+    async () => { refreshed += 1; },
+    { catalogLoaded: true },
+    async () => { refreshed += 1; },
+    () => {},
+    () => {},
+    (m, fb) => m || fb,
+    heldListing,
+  );
+  await checkHeldOfferStatus(heldListing, heldListing.offers[0]);
+  assert.equal(reads.length, 1);
+  assert.equal(pendingOfferBuys.size, 0);
+  assert.equal(shownListing.accessState, "purchased");
+  assert.equal(refreshed, 2);
+
+  // M9 & M10: behavioral execution of buyOffer for M7, M8, M9, and M10.
+  const makeBuyOfferHarness = ({ catalog = [], knownSubjects = new Map(), overrides = createCardOverrides(), postImpl, readImpl } = {}) => {
+    const stateH = { catalog, mediaListings: [], catalogLoaded: false };
+    const pendingH = new Map();
+    const recordedH = new Map();
+    const invalidatedH = new Set();
+    const toastsH = [];
+    const postCalls = [];
+    const readCalls = [];
+    const sheetListing = {
+      item: { chainNamespace: CHAIN, network: "base", ledger: LEDGER, tokenId: "0x2a", operative: `0x${"12".repeat(20)}`, kid: null },
+      asset: { uri: `elastos://${CID}`, title: "Field notes" },
+      playbackCompatibility: "elastos",
+      offers: [{ seller: SELLER, price: "0xf4240", payToken: USDC, quantity: "0x3" }],
+      accessState: "available",
+      accessUnknown: true,
+    };
+    const depsH = {
+      state: stateH,
+      pendingOfferBuys: pendingH,
+      recordedOfferAttempts: recordedH,
+      knownAccessSubjects: knownSubjects,
+      cardOverrides: overrides,
+      catalogQuoteInvalidated: invalidatedH,
+      currentOfferListing: sheetListing,
+      marketItemKey,
+      catalogLedgerKey,
+      newActionId: () => "act-1",
+      renderOfferSheetIfShowing: () => {},
+      offerSheetShowingItem: (item) => marketItemKey(item) === marketItemKey(sheetListing.item),
+      renderOfferSheetContent: () => {},
+      loadMediaData: async () => {},
+      loadCatalogItems: async () => {},
+      render: () => {},
+      showToast: (text, error) => toastsH.push({ text, error }),
+      publicError: (m, fb) => m || fb,
+      noteListingOnCard: () => {},
+      readMarketListing: async (start, actionId) => {
+        readCalls.push({ start, actionId });
+        if (readImpl) return readImpl(start, actionId);
+        return { legacy: false, listing: { ...sheetListing, accessState: "purchased", accessUnknown: false } };
+      },
+      offerSheetOwnershipCopy: (accessState) => (accessState === "purchased" ? "You own this" : ""),
+      postObjectProvider: async (op, body, actionId) => {
+        postCalls.push({ op, body, actionId });
+        return postImpl(postCalls.length - 1, { op, body, actionId });
+      },
+      parseBuyOfferAnswer: (answer) => answer,
+      overrideFromBuyOutcome: (kind) => (kind === "already_owned" || kind === "complete" ? "already_owned" : ""),
+      setCardOverride: (item, value) => overrides.set(item, value),
+      offerCompletionMessage: () => "Done.",
+      markListingCustodyUnresolved: () => {},
+      closeDetail: () => {},
+      offerBareOutcomeMessage: (kind) => kind,
+      buyRefusalCopy: () => "",
+      MARKET_UNREACHABLE_COPY: "Unreachable.",
+      isMarketplaceOfferBuyBlocked: () => false,
+      buyOfferRequestBody: (l, o) => ({
+        item: { chain_namespace: l.item.chainNamespace, network: l.item.network, ledger: l.item.ledger, token_id: l.item.tokenId },
+        asset_uri: l.asset.uri,
+        seller: o.seller,
+        agreed: { price: o.price, pay_token: o.payToken, quantity: "0x1" },
+      }),
+      window: { setTimeout: (fn) => setTimeout(fn, 0) },
+      BUY_POLL_BUDGET_MS: 5_000,
+      BUY_POLL_MS: 0,
+    };
+    const names = Object.keys(depsH);
+    const fns = [
+      "observeAccessSubject",
+      "purchaseSubject",
+      "offerPurchaseKey",
+      "offerItemPurchaseInProgress",
+      "catalogRowFor",
+      "applyTermsChanged",
+      "checkHeldOfferStatus",
+      "buyOffer",
+    ].map(pageFunction).join("\n");
+    const apiH = new Function(...names, `${fns}\nreturn { observeAccessSubject, offerPurchaseKey, buyOffer };`)(...names.map((n) => depsH[n]));
+    return { apiH, stateH, pendingH, invalidatedH, toastsH, postCalls, readCalls, sheetListing, overrides };
+  };
+
+  // M7: in-flight unassigned buyOffer migrates cleanly when first buyer subject arrives mid-poll.
+  {
+    const subjA = "aa".repeat(16);
+    const h = makeBuyOfferHarness({
+      postImpl: async (idx) => {
+        if (idx === 0) {
+          h.apiH.observeAccessSubject(CHAIN, subjA);
+          return { kind: "wait", stage: "purchase_approval", awaitsPerson: true };
+        }
+        return { kind: "already_owned" };
+      },
+    });
+    await h.apiH.buyOffer(h.sheetListing, h.sheetListing.offers[0]);
+    assert.equal(h.postCalls.length, 2, "mid-poll subject migration keeps the poll loop running");
+    assert.equal(h.pendingH.size, 0, "migrated entry is cleared when the loop completes");
+    assert.equal(h.sheetListing.accessState, "purchased");
+  }
+
+  // M8: buyOffer on a checkOnly hold runs read-only checkHeldOfferStatus (0 buy_offer calls, 1 readMarketListing call).
+  {
+    const h = makeBuyOfferHarness({
+      postImpl: async () => { throw new Error("must not call buy_offer"); },
+    });
+    const key = h.apiH.offerPurchaseKey(h.sheetListing);
+    h.pendingH.set(key, { key, checkOnly: true, paused: true, checking: false, seller: SELLER });
+    await h.apiH.buyOffer(h.sheetListing, h.sheetListing.offers[0]);
+    assert.equal(h.postCalls.length, 0);
+    assert.equal(h.readCalls.length, 1);
+    assert.equal(h.pendingH.size, 0);
+    assert.match(h.toastsH.at(-1).text, /Purchase confirmed/);
+  }
+
+  // M9: terms_changed (changed price and withdrawn seller) updates catalog row and invalidates quote across reopen.
+  {
+    const catalogRow = row();
+    const h = makeBuyOfferHarness({
+      catalog: [catalogRow],
+      postImpl: async () => ({
+        kind: "terms_changed",
+        current: { seller: SELLER, price: "0x1e8480", payToken: USDC, quantity: "0x2" },
+      }),
+    });
+    await h.apiH.buyOffer(h.sheetListing, h.sheetListing.offers[0]);
+    assert.equal(h.invalidatedH.has(`${LEDGER}|0x2a`), true);
+    assert.equal(catalogRow.offers[0].price, "0x1e8480");
+    const reopenCalls = [];
+    const reopenPage = buyPage({
+      catalog: [catalogRow],
+      listing: { item: h.sheetListing.item, offers: catalogRow.offers, accessState: "available" },
+    });
+    reopenPage.deps.catalogQuoteInvalidated.add(`${LEDGER}|0x2a`);
+    await reopenPage.api.buyCatalogItem(LEDGER, "0x2a");
+    assert.equal(reopenPage.calls.reads.length, 1, "invalidated quote forces live read on reopen");
+    assert.equal(reopenCalls.length, 0);
+
+    const withdrawnRow = row();
+    const h2 = makeBuyOfferHarness({
+      catalog: [withdrawnRow],
+      postImpl: async () => ({ kind: "terms_changed", current: null }),
+    });
+    await h2.apiH.buyOffer(h2.sheetListing, h2.sheetListing.offers[0]);
+    assert.equal(h2.invalidatedH.has(`${LEDGER}|0x2a`), true);
+    assert.deepEqual(withdrawnRow.offers, []);
+  }
+
+  // M10: already_owned updates sheet, catalog row, and card override together.
+  {
+    const catalogRow = row({ cardAction: "buy" });
+    const h = makeBuyOfferHarness({
+      catalog: [catalogRow],
+      postImpl: async () => ({ kind: "already_owned" }),
+    });
+    await h.apiH.buyOffer(h.sheetListing, h.sheetListing.offers[0]);
+    assert.equal(h.sheetListing.accessState, "purchased");
+    assert.equal(h.sheetListing.accessUnknown, false);
+    assert.equal(catalogRow.cardAction, "open");
+    assert.equal(h.overrides.get(h.sheetListing.item), "already_owned");
+  }
+});
+
+test("restored catalog-first invariants: stale catalog response ignored, no-account state synced, pending_finality parsed", async () => {
+  const { pendingFinalityFromAnswer, finalityCopy } = await import("./market-finality.js");
+  const nowMs = Date.now();
+  const readyAt = Math.floor(nowMs / 1000) + 120;
+  const parsed = pendingFinalityFromAnswer({ code: "pending_finality", ready_at: readyAt });
+  assert.equal(parsed, readyAt);
+  assert.match(finalityCopy(parsed, nowMs), /Confirming on Base · ready in about 2 min/);
+
+  const observed = [];
+  const state = { catalog: [], exploreGroup: "", catalogTotal: null, catalogNextOffset: null, catalogQuery: "", catalogNeedsApproval: false, catalogReady: false };
+  const readCatalogOnce = new Function(
+    "state",
+    "catalogItemsUrl",
+    "fetchCatalogPage",
+    "catalogItemFromAnswer",
+    "cardIdentityKey",
+    "catalogCount",
+    "observeAccessSubject",
+    `${pageFunction("readCatalogOnce")}\nreturn readCatalogOnce;`,
+  )(
+    state,
+    () => "/api/apps/marketplace/items",
+    async () => ({ items: [row()], total: 1, nextOffset: null, hasWalletAccount: false, chainNamespace: CHAIN }),
+    catalogItemFromAnswer,
+    cardIdentityKey,
+    (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null),
+    (chain, subject) => observed.push({ chain, subject }),
+  );
+  // Stale response (current() === false) leaves state and subject untouched.
+  assert.equal(await readCatalogOnce(() => false), true);
+  assert.equal(state.catalog.length, 0);
+  assert.deepEqual(observed, []);
+  // Current no-account response clears subject on chain.
+  assert.equal(await readCatalogOnce(() => true), true);
+  assert.equal(state.catalog.length, 1);
+  assert.deepEqual(observed, [{ chain: CHAIN, subject: "" }]);
 });
 
 test("the account a purchase belongs to is learned from listing answers and used by every buy", () => {

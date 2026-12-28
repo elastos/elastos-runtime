@@ -280,7 +280,7 @@ assert(
   js.includes("function offerSheetOwnershipCopy(accessState) {")
     && js.includes('const OFFER_IN_PROGRESS_COPY = "Another purchase of this item is in progress";')
     && js.includes('outcome.kind === "attempt_in_progress"')
-    && js.includes("recordedOfferAttempts.set(key, { offer: outcome.current });")
+    && js.includes("recordedOfferAttempts.set(currentKey, { offer: outcome.current });")
     && marketListingJs.includes("export function offerCompletionMessage(adoption) {")
     && marketListingJs.includes('"Bought. It opens on ela.city."')
     && marketListingJs.includes('"Bought. Use Download copy to add it to your Library here."')
@@ -595,6 +595,7 @@ assert(
   const makeRow = (playbackCompatibility) => catalogItemFromAnswer({
     ledger,
     tokenId: "0x2a",
+    operative: `0x${"12".repeat(20)}`,
     displayName: "Field notes",
     contentCategory: "video",
     price: "1000000",

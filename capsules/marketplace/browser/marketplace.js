@@ -1157,6 +1157,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     state.catalogQuery = asked;
     state.catalogNeedsApproval = answer.needsApproval === true;
     state.catalogReady = true;
+    const answerChain = typeof answer.chainNamespace === "string" && answer.chainNamespace
+      ? answer.chainNamespace
+      : state.catalog.find((row) => row.chainNamespace)?.chainNamespace || "";
+    if (answerChain) {
+      if (typeof answer.accessSubject === "string" && /^[0-9a-f]{32}$/.test(answer.accessSubject)) {
+        observeAccessSubject(answerChain, answer.accessSubject);
+      } else if (answer.hasWalletAccount === false) {
+        observeAccessSubject(answerChain, "");
+      }
+    }
     return true;
   }
 
@@ -3998,8 +4008,64 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
+  function observeAccessSubject(chainNamespace, subject) {
+    if (!chainNamespace) {
+      return;
+    }
+    const next = typeof subject === "string" ? subject.trim().toLowerCase() : "";
+    const prev = knownAccessSubjects.get(chainNamespace) || "";
+    cardOverrides.syncSubject(chainNamespace, next);
+    if (!prev && next) {
+      knownAccessSubjects.set(chainNamespace, next);
+      for (const [oldKey, pending] of [...pendingOfferBuys.entries()]) {
+        if (pending.body?.item?.chain_namespace !== chainNamespace || pending.subject !== "") {
+          continue;
+        }
+        const parsed = JSON.parse(oldKey);
+        parsed[3] = next;
+        const newKey = JSON.stringify(parsed);
+        if (newKey === oldKey || pendingOfferBuys.has(newKey)) {
+          continue;
+        }
+        pending.subject = next;
+        pending.key = newKey;
+        pendingOfferBuys.delete(oldKey);
+        pendingOfferBuys.set(newKey, pending);
+      }
+      for (const [oldKey, recorded] of [...recordedOfferAttempts.entries()]) {
+        const parsed = JSON.parse(oldKey);
+        if (parsed[3] !== "" || !String(parsed[0] || "").toLowerCase().startsWith(`${chainNamespace.toLowerCase()}|`)) {
+          continue;
+        }
+        parsed[3] = next;
+        const newKey = JSON.stringify(parsed);
+        if (newKey === oldKey || recordedOfferAttempts.has(newKey)) {
+          continue;
+        }
+        recordedOfferAttempts.delete(oldKey);
+        recordedOfferAttempts.set(newKey, recorded);
+      }
+      return;
+    }
+    if (prev && prev !== next) {
+      if (next) {
+        knownAccessSubjects.set(chainNamespace, next);
+      } else {
+        knownAccessSubjects.delete(chainNamespace);
+      }
+      for (const [other, pending] of [...pendingOfferBuys.entries()]) {
+        if (pending.body?.item?.chain_namespace === chainNamespace && pending.subject !== next && !pending.paused) {
+          pending.paused = true;
+          pendingOfferBuys.set(other, pending);
+        }
+      }
+    }
+  }
+
   function noteAccessSubject(listing) {
-    if (listing.accessSubject) knownAccessSubjects.set(listing.item.chainNamespace, listing.accessSubject);
+    if (listing.accessSubject) {
+      observeAccessSubject(listing.item.chainNamespace, listing.accessSubject);
+    }
   }
 
   // The account a purchase belongs to: the one the listing names, else the
@@ -4240,7 +4306,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             ? `<button class="modal-btn primary" type="button" data-action="open-wallet">Open Wallet</button>`
             : ""}
           ${checkAccess
-            ? `<button class="modal-btn primary" type="button" data-action="view-offers" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check access</button>`
+            ? `<button class="modal-btn primary" type="button" data-action="check-access" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check access</button>`
             : ""}
           ${checkAvailability
             ? `<button class="modal-btn primary" type="button" data-action="refresh-availability" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check availability</button>`
@@ -4361,6 +4427,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       action = `<button class="modal-btn secondary" type="button" disabled aria-disabled="true" data-seller="${seller}">Buy</button>`;
     } else if (readOnly) {
       action = "";
+    } else if (busy?.checking) {
+      meta = "Checking status…";
+      action = `<button class="modal-btn secondary" type="button" disabled aria-disabled="true" aria-busy="true" data-seller="${seller}">Checking status…</button>`;
     } else if (busy && !busy.paused) {
       action = busy.awaitsPerson
         ? `<button class="modal-btn primary" type="button" data-action="open-wallet" data-seller="${seller}">Approve in wallet</button>`
@@ -4457,10 +4526,55 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // One Confirm is one action id: every poll of it names the same click.
   // Runtime checks item, ownership, price and funds on chain; an answer that
   // says something about the card (owned, pool, Wallet) is kept on it.
+  async function checkHeldOfferStatus(listing, offer) {
+    const key = offerPurchaseKey(listing);
+    const held = pendingOfferBuys.get(key);
+    if (!held?.checkOnly || held.checking) {
+      return;
+    }
+    const checking = { ...held, key, checking: true };
+    pendingOfferBuys.set(key, checking);
+    renderOfferSheetIfShowing(listing.item);
+    try {
+      const result = await readMarketListing(
+        { item: { ledger: listing.item.ledger, token_id: listing.item.tokenId } },
+        newActionId(),
+      );
+      if (result.legacy) {
+        throw new Error("That item could not be loaded.");
+      }
+      pendingOfferBuys.delete(checking.key);
+      noteListingOnCard(result.listing);
+      if (offerSheetShowingItem(listing.item)) {
+        currentOfferListing = result.listing;
+        renderOfferSheetContent(result.listing, {});
+      }
+      showToast(
+        offerSheetOwnershipCopy(result.listing.accessState)
+          ? "Purchase confirmed. You now own this item."
+          : "Purchase status refreshed. Check Wallet before trying again.",
+        false,
+      );
+      if (result.listing.accessState === "purchased" || result.listing.accessState === "creator") {
+        await Promise.all([loadMediaData(), state.catalogLoaded ? loadCatalogItems() : Promise.resolve()]);
+      }
+      render();
+    } catch (error) {
+      if (pendingOfferBuys.get(checking.key) === checking) {
+        pendingOfferBuys.set(checking.key, { ...held, key: checking.key, checking: false });
+      }
+      showToast(publicError(error?.message, "Check payment status before trying again."), true);
+      renderOfferSheetIfShowing(listing.item);
+    }
+  }
+
   async function buyOffer(listing, offer) {
     const key = offerPurchaseKey(listing);
     const pending = pendingOfferBuys.get(key);
-    if (pending && (!pending.paused || pending.checkOnly)) return;
+    if (pending?.checkOnly) {
+      return checkHeldOfferStatus(listing, offer);
+    }
+    if (pending && !pending.paused) return;
     // One purchase of an item at a time: while one runs, or while Runtime
     // holds one recorded for another seller, only that seller's row acts.
     const inProgress = offerItemPurchaseInProgress(listing);
@@ -4479,11 +4593,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const body = pending?.body || buyOfferRequestBody(listing, offer);
     const purchase = { seller: offer.seller, offer, body, subject: purchaseSubject(listing) };
     const actionId = newActionId();
-    let active = { ...purchase, kind: "wait", stage: pending?.stage || "", awaitsPerson: false, connectorId: "" };
-    pendingOfferBuys.set(key, active);
+    let active = { ...purchase, key, kind: "wait", stage: pending?.stage || "", awaitsPerson: false, connectorId: "" };
+    pendingOfferBuys.set(active.key, active);
     renderOfferSheetIfShowing(listing.item);
     const deadline = Date.now() + BUY_POLL_BUDGET_MS;
-    while (pendingOfferBuys.get(key) === active) {
+    while (pendingOfferBuys.get(active.key) === active) {
       let answer;
       let lostResponse = false;
       try {
@@ -4494,7 +4608,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           lostResponse = true;
         }
       }
-      if (pendingOfferBuys.get(key) !== active) return;
+      if (pendingOfferBuys.get(active.key) !== active) return;
+      const currentKey = active.key;
       const outcome = parseBuyOfferAnswer(answer);
       const inFlightStage = Boolean(active?.stage);
       const uncertainResponse = lostResponse || (inFlightStage && (outcome.kind === "unavailable" || (outcome.kind === "failed" && !outcome.stage)));
@@ -4509,13 +4624,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           || outcome.item.operative.toLowerCase() !== listing.item.operative.toLowerCase()
         )
       ) {
-        pendingOfferBuys.set(key, { ...active, paused: true, checkOnly: true });
+        pendingOfferBuys.set(currentKey, { ...active, paused: true, checkOnly: true });
         renderOfferSheetIfShowing(listing.item);
         showToast("Check payment status before trying again.", true);
         return;
       }
       if (uncertainResponse) {
-        pendingOfferBuys.set(key, { ...active, paused: true, uncertain: true });
+        pendingOfferBuys.set(currentKey, { ...active, paused: true, uncertain: true });
         renderOfferSheetIfShowing(listing.item);
         showToast(
           active.stage === "chain_settlement"
@@ -4535,15 +4650,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // for a seller that no longer lists the item must stay on the sheet
       // while that purchase settles, or its progress would have no row.
       if (!uncertainResponse && outcome.kind !== "attempt_in_progress" && outcome.kind !== "wait") {
-        recordedOfferAttempts.delete(key);
+        recordedOfferAttempts.delete(currentKey);
       }
       if (outcome.kind === "attempt_in_progress") {
         // Another purchase of this item is already under way on terms
         // Runtime recorded earlier. Nothing was started for this press; the
         // sheet now shows which seller that purchase is with, and holds
         // every other seller's Buy until it is done.
-        pendingOfferBuys.delete(key);
-        recordedOfferAttempts.set(key, { offer: outcome.current });
+        pendingOfferBuys.delete(currentKey);
+        recordedOfferAttempts.set(currentKey, { offer: outcome.current });
         renderOfferSheetIfShowing(listing.item);
         // The in-sheet note is rebuilt on every paint; the toast is the
         // persistent status region, so this is what gets announced.
@@ -4551,7 +4666,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return;
       }
       if (outcome.kind === "complete") {
-        pendingOfferBuys.delete(key);
+        pendingOfferBuys.delete(currentKey);
         // The card turned Open above; an item that opens only on ela.city
         // says so instead.
         if (outcome.adoption === "foreign") {
@@ -4569,7 +4684,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return;
       }
       if (outcome.kind === "terms_changed") {
-        pendingOfferBuys.delete(key);
+        pendingOfferBuys.delete(currentKey);
+        catalogQuoteInvalidated.add(catalogLedgerKey(listing.item));
+        const changedRow = catalogRowFor(listing.item.ledger, listing.item.tokenId);
+        if (changedRow && Array.isArray(changedRow.offers)) {
+          if (outcome.current === null) {
+            changedRow.offers = changedRow.offers.filter((entry) => entry.seller !== offer.seller);
+          } else {
+            const idx = changedRow.offers.findIndex((entry) => entry.seller === offer.seller);
+            if (idx >= 0) {
+              changedRow.offers[idx] = { ...outcome.current };
+            }
+          }
+        }
         applyTermsChanged(listing, offer.seller, outcome.current);
         // The sheet may have been closed and reopened while this answer was
         // on its way, onto a fresh listing object: the terms go there too,
@@ -4591,7 +4718,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         // account for the chain (D5, STAB-24). Nothing was paid; the words
         // say what to add, the sheet offers Open Wallet, and the card offers
         // Add a Wallet account.
-        pendingOfferBuys.delete(key);
+        pendingOfferBuys.delete(currentKey);
         listing.walletMissing = true;
         if (offerSheetShowingItem(listing.item)) {
           currentOfferListing.walletMissing = true;
@@ -4616,7 +4743,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         || outcome.kind === "compatibility_unverified"
         || outcome.kind === "custody_elsewhere"
       ) {
-        pendingOfferBuys.delete(key);
+        pendingOfferBuys.delete(currentKey);
+        if (outcome.kind === "already_owned") {
+          listing.accessState = "purchased";
+          listing.accessUnknown = false;
+          if (offerSheetShowingItem(listing.item) && currentOfferListing !== listing) {
+            currentOfferListing.accessState = "purchased";
+            currentOfferListing.accessUnknown = false;
+          }
+          const ownedRow = catalogRowFor(listing.item.ledger, listing.item.tokenId);
+          if (ownedRow) {
+            ownedRow.cardAction = "open";
+          }
+        }
         if (outcome.kind === "custody_elsewhere") {
           markListingCustodyUnresolved(listing);
         }
@@ -4648,33 +4787,33 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         // Keep an already-broadcast/reconciling purchase open so the buyer can
         // refresh its settlement state instead of assuming nothing was paid.
         if (active && (active.stage === "chain_settlement" || active.stage === "external_wallet_result")) {
-          pendingOfferBuys.set(key, { ...active, paused: true });
+          pendingOfferBuys.set(currentKey, { ...active, paused: true });
           showToast("Waiting to confirm on chain. Check Wallet or retry to refresh status.", true);
           renderOfferSheetIfShowing(listing.item);
           return;
         }
         // Runtime could not reach the market or the chain (R48). Nothing
         // was bought; the same Buy tries again.
-        pendingOfferBuys.delete(key);
+        pendingOfferBuys.delete(currentKey);
         showToast(MARKET_UNREACHABLE_COPY, true);
         renderOfferSheetIfShowing(listing.item);
         return;
       }
       if (outcome.kind === "wait") {
-        active = { ...purchase, ...outcome, uncertain: false };
+        active = { ...purchase, ...outcome, key: currentKey, subject: active.subject, uncertain: false };
         if (active.stage === "external_wallet_result" || Date.now() > deadline) {
-          pendingOfferBuys.set(key, { ...active, paused: true });
+          pendingOfferBuys.set(currentKey, { ...active, paused: true });
           renderOfferSheetIfShowing(listing.item);
           return;
         }
-        pendingOfferBuys.set(key, active);
+        pendingOfferBuys.set(currentKey, active);
         renderOfferSheetIfShowing(listing.item);
         await new Promise((resolve) => { window.setTimeout(resolve, BUY_POLL_MS); });
         continue;
       }
       // failed -- a real failed purchase, including a declined or expired
       // unsigned approval, which stops polling cleanly.
-      pendingOfferBuys.delete(key);
+      pendingOfferBuys.delete(currentKey);
       showToast(
         outcome.stage === "declined"
           ? "You declined this in your wallet."
@@ -4761,7 +4900,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         showToast("That item could not be loaded.", true);
         return;
       }
-      catalogQuoteInvalidated.delete(key);
+      if (result.listing.accessUnknown) {
+        catalogQuoteInvalidated.add(key);
+      } else {
+        catalogQuoteInvalidated.delete(key);
+      }
       if (row) {
         row.offers = Array.isArray(result.listing.offers)
           ? result.listing.offers.map((entry) => ({ ...entry }))
@@ -5766,6 +5909,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           leaveCardMenu(target);
           if (els.detailContent.contains(target)) closeDetail();
           buyCatalogItem(target.dataset.ledger, target.dataset.token);
+        }
+        if (action === "check-access") {
+          leaveCardMenu(target);
+          if (els.detailContent.contains(target)) closeDetail();
+          buyCatalogItem(target.dataset.ledger, target.dataset.token, { forceLive: true });
         }
         if (action === "refresh-availability") {
           leaveCardMenu(target);

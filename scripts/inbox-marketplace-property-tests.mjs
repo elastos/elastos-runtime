@@ -426,12 +426,18 @@ async function testMarketplaceCheckoutControllerProperty() {
     const overrides = cards.createCardOverrides();
     const pending = new Map();
     const recorded = new Map();
+    const statusChecks = [];
     const env = {
       ...market,
       ...cards,
       knownAccessSubjects: new Map(),
       pendingOfferBuys: pending,
       recordedOfferAttempts: recorded,
+      catalogQuoteInvalidated: new Set(),
+      catalogRowFor: () => null,
+      checkHeldOfferStatus: async (listing) => {
+        statusChecks.push(listing.item);
+      },
       state: { defaultPoolStatus: "ready", catalog: [] },
       catalogLedgerKey: (item) => `${item.ledger}|${item.tokenId}`,
       els: { detailContent: { querySelector: () => null }, detailModal: { classList: { add: noop, contains: () => true } } },
@@ -551,6 +557,7 @@ async function testMarketplaceCheckoutControllerProperty() {
         toast: lastToast,
         override: overrides.get(shown.item),
         timers: wakes.length,
+        statusChecks: statusChecks.length,
         note: p ? api.buyStateNote(p) : "",
       };
     };
@@ -571,6 +578,7 @@ async function testMarketplaceCheckoutControllerProperty() {
     assert.equal(bad.note, "Check payment status before trying again.");
     const retry = await run({ press: 1 });
     assert.equal(retry.sent.length, 0);
+    assert.equal(retry.statusChecks, 1);
   }
 
   // Minimized regression: approval -> lost response -> retry preserves intent and completes.
@@ -812,6 +820,7 @@ async function testMarketplacePlaybackCapabilityProperty() {
     const catalogRow = ci.catalogItemFromAnswer({
       ledger: row.ledger,
       tokenId: row.tokenId,
+      operative: `0x${"3".repeat(40)}`,
       displayName: "Property Test Item",
       contentCategory: "video",
       price: "1000000",

@@ -1011,3 +1011,126 @@ async fn v1_other_pdf_like_kidpreneur_playbook_classifies_under_documents_and_ca
         .unwrap();
     assert_eq!(playbook_all.content_category, "application/pdf");
 }
+
+#[tokio::test]
+async fn catalog_answer_emits_opaque_access_subject_without_leaking_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority_with_profile(dir.path(), "buyer");
+    let token = app_token_for_authority(dir.path(), MARKETPLACE_CAPSULE_ID, &authority);
+    let wallet = Arc::new(MockWalletProvider::default());
+    let account_a = wallet
+        .seed_managed_evm_account_for_principal_with_index(&authority.principal_id, 1)
+        .await;
+    let account_b = wallet
+        .seed_managed_evm_account_for_principal_with_index(&authority.principal_id, 2)
+        .await;
+    let addr_a = mock_managed_evm_address(1).unwrap();
+    let addr_b = mock_managed_evm_address(2).unwrap();
+    let set_default = |wallet: Arc<MockWalletProvider>, account_id: &str| {
+        let principal_id = authority.principal_id.clone();
+        let account_id = account_id.to_string();
+        async move {
+            let mut defaults = wallet.defaults.lock().await;
+            defaults.clear();
+            defaults.push(json!({
+                "schema": "elastos.wallet.default_account/v1",
+                "principal_id": principal_id,
+                "chain_namespace": "eip155:8453",
+                "intent": "transaction_intent",
+                "account_id": account_id,
+                "set_at": 10,
+            }));
+        }
+    };
+    set_default(wallet.clone(), &account_a).await;
+
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register_sub_provider("wallet", wallet.clone())
+        .await
+        .unwrap();
+    let state = GatewayState {
+        provider_registry: Some(registry),
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: Arc::new(std::sync::OnceLock::new()),
+        cache_dir: dir.path().to_path_buf(),
+        data_dir: dir.path().to_path_buf(),
+    };
+    let headers = test_browser_request("localhost:61180", "null")
+        .header("x-elastos-home-token", &token)
+        .body(())
+        .unwrap()
+        .headers()
+        .clone();
+    let check_authority = require_app_runtime_wallet_authority(
+        &state.data_dir,
+        &headers,
+        &[MARKETPLACE_CAPSULE_ID, SYSTEM_CAPSULE_ID],
+    )
+    .expect("valid marketplace wallet authority");
+    resolve_runtime_custody_buyer_account(&state, &check_authority, "eip155:8453")
+        .await
+        .expect("default buyer account resolves");
+
+    let home_key =
+        super::super::gateway_marketplace_listing::market_listing_access_subject_key(dir.path())
+            .expect("device signing key present");
+    let expected_a = super::super::gateway_marketplace_listing::market_listing_access_subject(
+        &home_key,
+        &authority.principal_id,
+        "eip155:8453",
+        &RuntimeCustodyCreatorAccount {
+            account_id: account_a.clone(),
+            address: addr_a.clone(),
+            external_signer: false,
+            connector_id: None,
+        },
+    );
+    let expected_b = super::super::gateway_marketplace_listing::market_listing_access_subject(
+        &home_key,
+        &authority.principal_id,
+        "eip155:8453",
+        &RuntimeCustodyCreatorAccount {
+            account_id: account_b.clone(),
+            address: addr_b.clone(),
+            external_signer: false,
+            connector_id: None,
+        },
+    );
+    assert_ne!(expected_a, expected_b);
+
+    let (signer_a, subject_a) =
+        market_catalog_signer_and_subject(&state, &headers, "eip155:8453").await;
+    assert_eq!(signer_a.as_ref().map(DirectorySigner::address), Some(addr_a.as_str()));
+    assert_eq!(subject_a.as_deref(), Some(expected_a.as_str()));
+
+    let payload = market_catalog_items_answer_with_subject(
+        10,
+        &MarketCatalogPageAnswer {
+            items: Vec::new(),
+            total: Some(0),
+            next_offset: None,
+            truncated: false,
+        },
+        MarketCatalogPage::default(),
+        true,
+        Some("eip155:8453"),
+        subject_a.as_deref(),
+    );
+    assert_eq!(payload["chainNamespace"], "eip155:8453");
+    assert_eq!(payload["accessSubject"], expected_a);
+    let serialized = serde_json::to_string(&payload).unwrap().to_ascii_lowercase();
+    assert!(!serialized.contains(&addr_a.trim_start_matches("0x").to_ascii_lowercase()));
+
+    set_default(wallet.clone(), &account_b).await;
+    let (signer_b, subject_b) =
+        market_catalog_signer_and_subject(&state, &headers, "eip155:8453").await;
+    assert_eq!(signer_b.as_ref().map(DirectorySigner::address), Some(addr_b.as_str()));
+    assert_eq!(subject_b.as_deref(), Some(expected_b.as_str()));
+    assert_ne!(subject_a, subject_b);
+}

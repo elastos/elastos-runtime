@@ -161,13 +161,50 @@ test("a claim, offer or asset the row cannot vouch for is dropped, never trusted
 
 // --- Step 3: what a Buy click needs ---------------------------------------
 
-test("Buy reads the listing only when the row has no offer, no asset, no claim, or unknown compatibility", () => {
+test("Buy reads the listing only when the row has no offer, no operative, no asset, no claim, or unknown compatibility", () => {
   assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow())), false);
   assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ playbackCompatibility: "elastos_legacy" }))), false);
   assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ playbackCompatibility: "unknown" }))), true);
+  assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ operative: "" }))), true);
+  assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ operative: "not-an-address" }))), true);
   assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ offers: [] }))), true);
   assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ assetUri: "" }))), true);
   assert.equal(catalogNeedsListingRead(catalogItemFromAnswer(answerRow({ item: undefined }))), true);
+});
+
+test("cardOverrides.syncSubject preserves first-subject click state, clears on switch/removal, and clears no_wallet on add", () => {
+  const overrides = createCardOverrides();
+  const item = { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x1" };
+  const otherChain = { chainNamespace: "eip155:1", ledger: LEDGER, tokenId: "0x1" };
+  const chainless = { ledger: LEDGER, tokenId: "0x2" };
+  overrides.set(item, "already_owned");
+  overrides.set(otherChain, "already_owned");
+  overrides.set(chainless, "already_owned");
+
+  // First non-empty observation keeps pre-existing click overrides.
+  assert.equal(overrides.syncSubject(CHAIN, "a".repeat(32)), false);
+  assert.equal(overrides.get(item), "already_owned");
+  assert.equal(overrides.get(otherChain), "already_owned");
+  assert.equal(overrides.get(chainless), "already_owned");
+
+  // Real account switch clears durable overrides on that chain and chain-less keys only.
+  assert.equal(overrides.syncSubject(CHAIN, "b".repeat(32)), true);
+  assert.equal(overrides.get(item), "");
+  assert.equal(overrides.get(chainless), "");
+  assert.equal(overrides.get(otherChain), "already_owned");
+
+  // Wallet removal clears that chain's overrides as well.
+  overrides.set(item, "already_owned");
+  assert.equal(overrides.syncSubject(CHAIN, ""), true);
+  assert.equal(overrides.get(item), "");
+  assert.equal(overrides.get(otherChain), "already_owned");
+
+  // Re-adding a wallet after explicit empty state clears no_wallet overrides only.
+  overrides.set(item, "no_wallet");
+  overrides.set(chainless, "no_wallet");
+  assert.equal(overrides.syncSubject(CHAIN, "c".repeat(32)), false);
+  assert.equal(overrides.get(item), "");
+  assert.equal(overrides.get(chainless), "");
 });
 
 test("the offer sheet opens from the catalog row and buys exactly the row's claim", () => {

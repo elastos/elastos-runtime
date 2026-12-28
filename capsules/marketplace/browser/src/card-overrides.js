@@ -59,6 +59,7 @@ function canonicalTokenId(value) {
 /** The page's one map of click results, keyed by `cardIdentityKey`. */
 export function createCardOverrides() {
   const values = new Map();
+  const subjectsByChain = new Map();
   return {
     get(item) {
       return values.get(cardIdentityKey(item)) || "";
@@ -80,6 +81,42 @@ export function createCardOverrides() {
           values.delete(key);
         }
       }
+    },
+    // Keep overrides scoped to the current opaque buyer subject per chain.
+    // First non-empty observation keeps pre-existing click overrides; a real
+    // account switch or wallet removal clears all overrides (including
+    // `already_owned`) for that chain and any chain-less keys.
+    syncSubject(chainNamespace, subject) {
+      const chainKey = String(chainNamespace || "").trim().toLowerCase();
+      if (!chainKey) {
+        return false;
+      }
+      const next = String(subject || "").trim().toLowerCase();
+      const had = subjectsByChain.has(chainKey);
+      const prev = had ? subjectsByChain.get(chainKey) : undefined;
+      if (!had) {
+        subjectsByChain.set(chainKey, next);
+        return false;
+      }
+      if (prev && prev !== next) {
+        for (const key of [...values.keys()]) {
+          if (key.startsWith(`${chainKey}|`) || key.startsWith("|")) {
+            values.delete(key);
+          }
+        }
+        subjectsByChain.set(chainKey, next);
+        return true;
+      }
+      if (prev === "" && next) {
+        for (const [key, value] of [...values.entries()]) {
+          if (value === "no_wallet" && (key.startsWith(`${chainKey}|`) || key.startsWith("|"))) {
+            values.delete(key);
+          }
+        }
+        subjectsByChain.set(chainKey, next);
+        return false;
+      }
+      return false;
     },
   };
 }
