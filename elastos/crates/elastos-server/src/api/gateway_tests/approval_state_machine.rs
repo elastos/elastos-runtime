@@ -1315,7 +1315,7 @@ async fn ownership_resale_revocation_and_quorum_failover_invariants() {
                         encrypted.clone(),
                         key_envelope_id.clone(),
                         policy_id.clone(),
-                        profile.clone(),
+                        profile,
                         wallet_address(actor_seed),
                         session_binding,
                     )
