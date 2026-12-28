@@ -60,18 +60,48 @@ pub(super) fn bound_runtime_directory(
     Ok(())
 }
 
+fn check_or_rescue_pending_restart(
+    data_dir: &Path,
+    binary: &Path,
+    runtime_directory: Option<(u64, u64)>,
+    source: &crate::sources::TrustedSource,
+) -> anyhow::Result<InstallTransaction> {
+    let mut transaction = InstallTransaction::acquire(data_dir, binary)?;
+    bound_runtime_directory(&transaction, runtime_directory)?;
+    if transaction.restart_record_if_any()?.is_some() {
+        let rescued = match transaction.pre_activation_restart_request_id()? {
+            Some(id) => {
+                super::rescue::rescue_abandoned_pre_activation_restart(&transaction, source, &id)?
+            }
+            None => false,
+        };
+        if !rescued {
+            anyhow::bail!("A Home update is still in progress. Open Home to let it finish, then run the installer again; this installation was not changed.");
+        }
+        drop(transaction);
+        transaction = InstallTransaction::acquire(data_dir, binary)?;
+        bound_runtime_directory(&transaction, runtime_directory)?;
+    } else if crate::update_controller::has_queued_update(transaction.data_dir())? {
+        anyhow::bail!("A Home update is still in progress. Open Home to let it finish, then run the installer again; this installation was not changed.");
+    }
+    Ok(transaction)
+}
+
 pub(super) fn recover_legacy_location(
     data_dir: &Path,
     legacy: &Path,
+    source: &crate::sources::TrustedSource,
 ) -> anyhow::Result<crate::install_transaction::InstallationGuard> {
     if InstallTransaction::has_pending_recovery(legacy) {
-        let transaction = InstallTransaction::acquire(data_dir, legacy)?;
-        let _offline = crate::host_lock::acquire_host_process_lock(
-            transaction.data_dir(),
-            "update",
-            "offline",
-        )?;
-        transaction.recover()?;
+        let transaction = check_or_rescue_pending_restart(data_dir, legacy, None, source)?;
+        if InstallTransaction::has_pending_recovery(legacy) {
+            let _offline = crate::host_lock::acquire_host_process_lock(
+                transaction.data_dir(),
+                "update",
+                "offline",
+            )?;
+            transaction.recover()?;
+        }
     }
     crate::install_transaction::InstallationGuard::acquire(
         legacy.parent().context("legacy Runtime parent missing")?,
@@ -175,32 +205,16 @@ pub(super) fn install_release_at(
         }
         None => None,
     };
-    let legacy = match installed_source(data_dir) {
+    let mut legacy = match installed_source(data_dir) {
         Some(current) => recorded_location(&current, binary, link)?,
         None => None,
     };
-    let legacy_writer = legacy
+    let mut legacy_writer = legacy
         .as_deref()
-        .map(|legacy| recover_legacy_location(data_dir, legacy))
+        .map(|legacy| recover_legacy_location(data_dir, legacy, source))
         .transpose()?;
-    let mut transaction = InstallTransaction::acquire(data_dir, binary)?;
-    bound_runtime_directory(&transaction, runtime_directory)?;
-    if transaction.restart_record_if_any()?.is_some() {
-        let rescued = match transaction.pre_activation_restart_request_id()? {
-            Some(id) => {
-                super::rescue::rescue_abandoned_pre_activation_restart(&transaction, source, &id)?
-            }
-            None => false,
-        };
-        if !rescued {
-            anyhow::bail!("A Home update is still in progress. Open Home to let it finish, then run the installer again; this installation was not changed.");
-        }
-        drop(transaction);
-        transaction = InstallTransaction::acquire(data_dir, binary)?;
-        bound_runtime_directory(&transaction, runtime_directory)?;
-    } else if crate::update_controller::has_queued_update(transaction.data_dir())? {
-        anyhow::bail!("A Home update is still in progress. Open Home to let it finish, then run the installer again; this installation was not changed.");
-    }
+    let mut transaction =
+        check_or_rescue_pending_restart(data_dir, binary, runtime_directory, source)?;
     if InstallTransaction::has_pending_recovery(transaction.binary_path()) {
         let offline = crate::host_lock::acquire_host_process_lock(
             transaction.data_dir(),
@@ -209,6 +223,21 @@ pub(super) fn install_release_at(
         )?;
         transaction.recover()?;
         drop((offline, transaction));
+        transaction = InstallTransaction::acquire(data_dir, binary)?;
+        bound_runtime_directory(&transaction, runtime_directory)?;
+    }
+    let recovered_legacy = match installed_source(data_dir) {
+        Some(current) => recorded_location(&current, binary, link)?,
+        None => None,
+    };
+    if recovered_legacy != legacy {
+        drop(transaction);
+        drop(legacy_writer);
+        legacy = recovered_legacy;
+        legacy_writer = legacy
+            .as_deref()
+            .map(|legacy_path| recover_legacy_location(data_dir, legacy_path, source))
+            .transpose()?;
         transaction = InstallTransaction::acquire(data_dir, binary)?;
         bound_runtime_directory(&transaction, runtime_directory)?;
     }

@@ -7951,6 +7951,55 @@ fn interrupted_controller_receipt_migration_rolls_back_and_retries_cleanly() {
         installed_host_binary(&fixture.data).unwrap(),
         Some(fs::canonicalize(&new_binary).unwrap())
     );
+    assert_eq!(
+        installed_writer_binary(&fixture.data).unwrap(),
+        Some(fs::canonicalize(&new_binary).unwrap())
+    );
+}
+
+#[test]
+fn one_pass_migration_retry_after_sources_swap_migrates_controller_receipt() {
+    use crate::install_transaction::ReleaseFile;
+
+    let (fixture, legacy, new_binary, cand) = legacy_upgrade_fixture();
+    let receipt_path = fixture.directory.join(RECEIPT);
+    let migration = prepare_legacy_receipt_migration(&fixture.data, &legacy, &new_binary)
+        .unwrap()
+        .unwrap();
+    let tx = InstallTransaction::acquire(&fixture.data, &new_binary).unwrap();
+    tx.prepare_with_controller_receipt(
+        &[
+            (ReleaseFile::RuntimeBinary, &fs::read(&cand[0]).unwrap()),
+            (ReleaseFile::Sources, &fs::read(&cand[1]).unwrap()),
+            (ReleaseFile::ReleaseHead, &fs::read(&cand[2]).unwrap()),
+            (ReleaseFile::ReleaseManifest, &fs::read(&cand[3]).unwrap()),
+        ],
+        Some(&migration),
+    )
+    .unwrap();
+    // Simulate a hard crash right after sources.json and receipt.json swapped
+    // into place, leaving the journal active before commit cleanup completes.
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tx.commit_checked(|| panic!("simulated crash after sources swap"))
+    }));
+    drop(tx);
+    assert!(stopped.is_err());
+    assert!(InstallTransaction::has_pending_recovery(&new_binary));
+    assert_eq!(fs::read(&receipt_path).unwrap(), migration.migrated_bytes);
+
+    // One-pass migration retry must recover, notice sources.json reverted to
+    // legacy, and still migrate receipt.json to new_binary in that single pass.
+    let paths = cand.each_ref().map(PathBuf::as_path);
+    crate::update::install_release_at(&fixture.data, &new_binary, Some(&legacy), paths, false)
+        .unwrap();
+    assert_eq!(
+        installed_host_binary(&fixture.data).unwrap(),
+        Some(fs::canonicalize(&new_binary).unwrap())
+    );
+    assert_eq!(
+        installed_writer_binary(&fixture.data).unwrap(),
+        Some(fs::canonicalize(&new_binary).unwrap())
+    );
 }
 
 #[test]

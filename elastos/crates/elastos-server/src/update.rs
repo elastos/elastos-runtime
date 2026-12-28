@@ -6154,6 +6154,163 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn installer_rescues_abandoned_pre_activation_restart_at_distinct_legacy_location() {
+            use sha2::Digest;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let (fixture, data, legacy_binary) = migrated().await;
+            let new_binary = data.join("bin").join("elastos");
+            std::fs::create_dir_all(new_binary.parent().unwrap()).unwrap();
+            std::fs::set_permissions(
+                new_binary.parent().unwrap(),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+            let device_key = data.join("identity").join("device.key");
+            std::fs::create_dir_all(device_key.parent().unwrap()).unwrap();
+            std::fs::write(&device_key, b"device-key-preserved").unwrap();
+
+            let request_id = "f".repeat(32);
+            let transaction = InstallTransaction::acquire(&data, &legacy_binary).unwrap();
+            transaction
+                .prepare(
+                    &[
+                        ReleaseFile::RuntimeBinary,
+                        ReleaseFile::Components,
+                        ReleaseFile::Sources,
+                        ReleaseFile::ReleaseHead,
+                        ReleaseFile::ReleaseManifest,
+                    ]
+                    .map(|id| (id, b"candidate".as_slice())),
+                )
+                .unwrap();
+            transaction
+                .prepare_restart(RestartPlan {
+                    request_id: request_id.clone(),
+                    controller_sha256: "b".repeat(64),
+                    launch_plan_sha256: "c".repeat(64),
+                    support_sha256: "d".repeat(64),
+                    previous_version: "0.7.1".into(),
+                    candidate_version: "0.7.2".into(),
+                    previous_binary_sha256: hex::encode(sha2::Sha256::digest(
+                        std::fs::read(&legacy_binary).unwrap(),
+                    )),
+                    support_paths: Default::default(),
+                })
+                .unwrap();
+            drop(transaction);
+
+            let controller_dir = data.join("update-controller");
+            std::fs::create_dir_all(&controller_dir).unwrap();
+            std::fs::set_permissions(&controller_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let active_request_path = controller_dir.join("active-request.json");
+            let active_request = crate::update_controller::UpdateRequest {
+                id: request_id,
+                source_name: "fixture".into(),
+                channel: "stable".into(),
+                publisher_did: did(7),
+                current_version: "0.7.1".into(),
+                new_version: "0.7.2".into(),
+                head_cid: "head".into(),
+                release_cid: "release".into(),
+            };
+            serde_json::to_writer(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&active_request_path)
+                    .unwrap(),
+                &active_request,
+            )
+            .unwrap();
+
+            let candidates = tempfile::tempdir().unwrap();
+            let newer = candidate(candidates.path(), &new_binary, "0.7.2", 7);
+            let paths = newer.each_ref().map(PathBuf::as_path);
+            install_release_at(&data, &new_binary, Some(&legacy_binary), paths, true).unwrap();
+            assert!(!InstallTransaction::has_pending_recovery(&legacy_binary));
+            assert!(!active_request_path.exists());
+            install_release_at(&data, &new_binary, Some(&legacy_binary), paths, false).unwrap();
+            assert_eq!(std::fs::read(&new_binary).unwrap(), runtime("0.7.2"));
+            assert_eq!(std::fs::read(&device_key).unwrap(), b"device-key-preserved");
+            let _ = fixture;
+        }
+
+        #[tokio::test]
+        async fn installer_refuses_live_or_queued_update_at_distinct_legacy_location() {
+            use sha2::Digest;
+
+            for pending in ["restart", "queued"] {
+                let (fixture, data, legacy_binary) = migrated().await;
+                let new_binary = data.join("bin").join("elastos");
+                std::fs::create_dir_all(new_binary.parent().unwrap()).unwrap();
+                std::fs::set_permissions(
+                    new_binary.parent().unwrap(),
+                    std::fs::Permissions::from_mode(0o700),
+                )
+                .unwrap();
+                if pending == "restart" {
+                    let transaction = InstallTransaction::acquire(&data, &legacy_binary).unwrap();
+                    transaction
+                        .prepare(
+                            &[
+                                ReleaseFile::RuntimeBinary,
+                                ReleaseFile::Components,
+                                ReleaseFile::Sources,
+                                ReleaseFile::ReleaseHead,
+                                ReleaseFile::ReleaseManifest,
+                            ]
+                            .map(|id| (id, b"candidate".as_slice())),
+                        )
+                        .unwrap();
+                    transaction
+                        .prepare_restart(RestartPlan {
+                            request_id: "a".repeat(32),
+                            controller_sha256: "b".repeat(64),
+                            launch_plan_sha256: "c".repeat(64),
+                            support_sha256: "d".repeat(64),
+                            previous_version: "0.7.1".into(),
+                            candidate_version: "0.7.2".into(),
+                            previous_binary_sha256: hex::encode(sha2::Sha256::digest(
+                                std::fs::read(&legacy_binary).unwrap(),
+                            )),
+                            support_paths: Default::default(),
+                        })
+                        .unwrap();
+                } else {
+                    std::fs::create_dir_all(data.join("update-controller")).unwrap();
+                    std::fs::write(data.join("update-controller/request.json"), b"{}").unwrap();
+                }
+                let candidates = tempfile::tempdir().unwrap();
+                let newer = candidate(candidates.path(), &new_binary, "0.7.2", 7);
+                let before = files(fixture.path(), false);
+                for check in [true, false] {
+                    let paths = newer.each_ref().map(PathBuf::as_path);
+                    let error =
+                        install_release_at(&data, &new_binary, Some(&legacy_binary), paths, check)
+                            .unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("Home update is still in progress"),
+                        "{pending}: {error:#}"
+                    );
+                    let mut after = files(fixture.path(), false);
+                    let lock_suffix = Path::new("data/bin/.elastos.install.lock");
+                    after.retain(|path, entry| {
+                        let is_new_empty_lock = path.ends_with(lock_suffix)
+                            && !before.contains_key(path)
+                            && *entry == (0o600, Vec::new());
+                        !is_new_empty_lock
+                    });
+                    assert_eq!(after, before, "{pending}");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn installer_refuses_abandoned_pre_activation_rescue_when_live_child_or_post_activation_or_older(
         ) {
             use sha2::Digest;
