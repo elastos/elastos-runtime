@@ -558,15 +558,19 @@ pub fn install_with_data_dir(
     {
         let link_safe = match fs::symlink_metadata(&command_link) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-            Ok(_) => fs::canonicalize(&command_link).ok().as_ref()
-                == fs::canonicalize(&runtime_bin).ok().as_ref(),
+            Ok(_) => {
+                fs::canonicalize(&command_link).ok().as_ref()
+                    == fs::canonicalize(&runtime_bin).ok().as_ref()
+            }
             Err(_) => false,
         };
         let resumable_activation =
             crate::install_transaction::InstallTransaction::has_pending_recovery(&runtime_bin)
                 && link_safe;
         if !resumable_activation {
-            anyhow::bail!("ElastOS is already installed; remove or repair it before installing here");
+            anyhow::bail!(
+                "ElastOS is already installed; remove or repair it before installing here"
+            );
         }
     }
 
@@ -1449,9 +1453,7 @@ mod tests {
         drop(tx);
         assert!(runtime_bin.is_file());
         assert!(!crate::sources::trusted_sources_path(&data).exists());
-        assert!(crate::install_transaction::InstallTransaction::has_pending_recovery(
-            &runtime_bin
-        ));
+        assert!(crate::install_transaction::InstallTransaction::has_pending_recovery(&runtime_bin));
 
         // Same trusted release recovers the journal, installs sources.json,
         // links the command, writes the setup marker, and preserves user data.
@@ -1466,12 +1468,12 @@ mod tests {
         .expect("interrupted activation before sources.json must recover");
         let expected_bin = fs::canonicalize(&runtime_bin).unwrap();
         assert!(matches!(outcome, InstallOutcome::SetupNeeded(_)));
-        assert_eq!(fs::canonicalize(outcome.binary_path()).unwrap(), expected_bin);
-        assert!(crate::sources::trusted_sources_path(&data).is_file());
         assert_eq!(
-            fs::canonicalize(bin.join("elastos")).unwrap(),
+            fs::canonicalize(outcome.binary_path()).unwrap(),
             expected_bin
         );
+        assert!(crate::sources::trusted_sources_path(&data).is_file());
+        assert_eq!(fs::canonicalize(bin.join("elastos")).unwrap(), expected_bin);
         assert!(data.join(".setup-in-progress.json").is_file());
         assert_eq!(fs::read(&user_data).unwrap(), b"keep-me");
 
@@ -1539,10 +1541,7 @@ mod tests {
         )
         .expect("post-commit interruption before link and marker must resume");
         assert_eq!(resumed, InstallOutcome::SetupNeeded(expected_bin.clone()));
-        assert_eq!(
-            fs::canonicalize(bin.join("elastos")).unwrap(),
-            expected_bin
-        );
+        assert_eq!(fs::canonicalize(bin.join("elastos")).unwrap(), expected_bin);
         assert!(data.join(".setup-in-progress.json").is_file());
         assert_eq!(fs::read(&user_data).unwrap(), b"keep-me-post-commit");
     }

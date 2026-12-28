@@ -1106,7 +1106,10 @@ async fn catalog_answer_emits_opaque_access_subject_without_leaking_address() {
 
     let (signer_a, subject_a) =
         market_catalog_signer_and_subject(&state, &headers, "eip155:8453").await;
-    assert_eq!(signer_a.as_ref().map(DirectorySigner::address), Some(addr_a.as_str()));
+    assert_eq!(
+        signer_a.as_ref().map(DirectorySigner::address),
+        Some(addr_a.as_str())
+    );
     assert_eq!(subject_a.as_deref(), Some(expected_a.as_str()));
 
     let payload = market_catalog_items_answer_with_subject(
@@ -1124,13 +1127,18 @@ async fn catalog_answer_emits_opaque_access_subject_without_leaking_address() {
     );
     assert_eq!(payload["chainNamespace"], "eip155:8453");
     assert_eq!(payload["accessSubject"], expected_a);
-    let serialized = serde_json::to_string(&payload).unwrap().to_ascii_lowercase();
+    let serialized = serde_json::to_string(&payload)
+        .unwrap()
+        .to_ascii_lowercase();
     assert!(!serialized.contains(&addr_a.trim_start_matches("0x").to_ascii_lowercase()));
 
     set_default(wallet.clone(), &account_b).await;
     let (signer_b, subject_b) =
         market_catalog_signer_and_subject(&state, &headers, "eip155:8453").await;
-    assert_eq!(signer_b.as_ref().map(DirectorySigner::address), Some(addr_b.as_str()));
+    assert_eq!(
+        signer_b.as_ref().map(DirectorySigner::address),
+        Some(addr_b.as_str())
+    );
     assert_eq!(subject_b.as_deref(), Some(expected_b.as_str()));
     assert_ne!(subject_a, subject_b);
 }

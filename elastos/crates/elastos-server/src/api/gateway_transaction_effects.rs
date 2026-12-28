@@ -20,18 +20,6 @@ mod store_validation;
 use reconcile::{
     map_approval_closed_message, reconcile_transaction_effect, refresh_external_chain_observation,
 };
-#[cfg(test)]
-pub(in crate::api::gateway) use store::{
-    load_transaction_effect_store, save_transaction_effect_store, RuntimeTransactionEffect,
-    RuntimeTransactionEffectStore, RuntimeTransactionWalletBinding, TransactionAuthorityBinding,
-    TRANSACTION_EFFECT_SCHEMA, TRANSACTION_EFFECT_STORE_SCHEMA,
-};
-#[cfg(not(test))]
-use store::{
-    load_transaction_effect_store, save_transaction_effect_store, RuntimeTransactionEffect,
-    RuntimeTransactionEffectStore, RuntimeTransactionWalletBinding, TransactionAuthorityBinding,
-    TRANSACTION_EFFECT_SCHEMA,
-};
 use store::{
     append_transaction_effect_audit, bad_gateway_error, canonical_json, conflict_error,
     find_effect_index, internal_error, product_chain_outcome, require_effect_authority,
@@ -39,6 +27,18 @@ use store::{
     valid_effect_id, valid_sha256, validate_authority_binding, validate_bounded_object,
     validate_chain_result, validate_signed_evm_transaction_authority, validate_transaction_hash,
     validated_chain_outcome, MAX_TRANSACTION_INTENT_BYTES, MAX_TRANSACTION_RECEIPT_BYTES,
+};
+#[cfg(not(test))]
+use store::{
+    load_transaction_effect_store, save_transaction_effect_store, RuntimeTransactionEffect,
+    RuntimeTransactionEffectStore, RuntimeTransactionWalletBinding, TransactionAuthorityBinding,
+    TRANSACTION_EFFECT_SCHEMA,
+};
+#[cfg(test)]
+pub(in crate::api::gateway) use store::{
+    load_transaction_effect_store, save_transaction_effect_store, RuntimeTransactionEffect,
+    RuntimeTransactionEffectStore, RuntimeTransactionWalletBinding, TransactionAuthorityBinding,
+    TRANSACTION_EFFECT_SCHEMA, TRANSACTION_EFFECT_STORE_SCHEMA,
 };
 
 pub(in crate::api::gateway) use reconcile::reconcile_legacy_protected_content_purchase;
@@ -1621,7 +1621,8 @@ pub(in crate::api::gateway) async fn observe_native_send_transaction_effect(
                     }
                 }
                 if !observed_unmined
-                    && store.effects[effect_index].state == TransactionEffectState::BroadcastInFlight
+                    && store.effects[effect_index].state
+                        == TransactionEffectState::BroadcastInFlight
                     && !store.effects[effect_index].has_verified_broadcast_submission()
                 {
                     let effect = &mut store.effects[effect_index];

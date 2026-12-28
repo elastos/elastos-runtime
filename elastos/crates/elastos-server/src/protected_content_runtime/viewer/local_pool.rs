@@ -739,7 +739,10 @@ where
             active_op = Some((persisted_op_key, persisted_op_expires_at));
             active_signed_op = Some(stored_op);
             active_auth = Some(stored_auth);
-            match coordinator.resume_exact(persisted_op_key, release_now).await {
+            match coordinator
+                .resume_exact(persisted_op_key, release_now)
+                .await
+            {
                 Ok(resumed_outcome) => {
                     outcome = Some(resumed_outcome);
                 }
@@ -779,12 +782,11 @@ where
     let outcome = match outcome {
         Some(existing) => existing,
         None => {
-            let operation = build_op(release_now).map_err(|error| {
-                LocalPoolReleaseError::Unavailable {
+            let operation =
+                build_op(release_now).map_err(|error| LocalPoolReleaseError::Unavailable {
                     error: release_unavailable!()(error),
                     must_cleanup: true,
-                }
-            })?;
+                })?;
             let operation_auth = operation
                 .verify(RuntimeIssuerPolicyV1::Expected(runtime_issuer), release_now)
                 .map_err(|error| LocalPoolReleaseError::Unavailable {
@@ -794,14 +796,15 @@ where
                     must_cleanup: true,
                 })?;
             let op_any = RuntimeReleaseOperationAnyV1::V2Direct(operation.clone());
-            let op_key = op_any.journal_key().map_err(|error| {
-                LocalPoolReleaseError::Unavailable {
-                    error: release_unavailable!()(format!(
-                        "local pool release journal key failed: {error:?}"
-                    )),
-                    must_cleanup: true,
-                }
-            })?;
+            let op_key =
+                op_any
+                    .journal_key()
+                    .map_err(|error| LocalPoolReleaseError::Unavailable {
+                        error: release_unavailable!()(format!(
+                            "local pool release journal key failed: {error:?}"
+                        )),
+                        must_cleanup: true,
+                    })?;
             let op_expires_at = operation_auth.expires_at();
             persist_op(open_pending, op_key, op_expires_at, &mut persist_pending)?;
             active_op = Some((op_key, op_expires_at));
@@ -1051,12 +1054,11 @@ mod tests {
         use elastos_protected_content_contracts::{
             validate_custody_epoch_for_release_at, CanonicalContract, ContentAccessIdV1,
             CustodyNodeProvisioningRecordV1, EvmContractAddressV1, EvmFunctionSelectorV1,
-            EvmRightsMethodAbiV1, ProfileIdentityV1, ProtectedContentBindingV1,
-            RightsDecisionV1, RightsObservationFinalityV1, RightsPolicyBodyV1,
-            RightsSubjectSourceV1, RuntimeCustodyProvisioningIdV1,
-            RuntimeCustodyProvisioningStatementV1, SignedPoolDescriptorAnyV1,
-            SignedRuntimeCustodyProvisioningV1, WalletSignedRightsRequestV2,
-            PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+            EvmRightsMethodAbiV1, ProfileIdentityV1, ProtectedContentBindingV1, RightsDecisionV1,
+            RightsObservationFinalityV1, RightsPolicyBodyV1, RightsSubjectSourceV1,
+            RuntimeCustodyProvisioningIdV1, RuntimeCustodyProvisioningStatementV1,
+            SignedPoolDescriptorAnyV1, SignedRuntimeCustodyProvisioningV1,
+            WalletSignedRightsRequestV2, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
         };
         use elastos_protected_content_custody::{
             provision_custody_envelope, ContentEncryptionKeyV1, DurableReplayClaimStoreV1,
@@ -1179,8 +1181,10 @@ mod tests {
                 if self.drop_contributions.load(Ordering::SeqCst) {
                     return Err(RuntimeProviderCallError::NoExactResult);
                 }
-                Ok(PoolCustodyResponseV1::new_pool_contributions(&validated, &contributions)
-                    .unwrap())
+                Ok(
+                    PoolCustodyResponseV1::new_pool_contributions(&validated, &contributions)
+                        .unwrap(),
+                )
             }
         }
 
@@ -1189,12 +1193,12 @@ mod tests {
             secret.encapsulation_key().to_bytes().into()
         };
         let device_key = ed25519_dalek::SigningKey::from_bytes(&[0x43; 32]);
-        let issuer =
-            elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1::new(
-                device_key.verifying_key().to_bytes(),
-            )
-            .unwrap();
-        let draft = crate::protected_content_runtime::tests::mint_draft_for_composition_journal_test();
+        let issuer = elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1::new(
+            device_key.verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let draft =
+            crate::protected_content_runtime::tests::mint_draft_for_composition_journal_test();
         let encrypted = draft.encrypted_content().clone();
         let bundle = pool_bundle(xwing, BASE_NOW);
         let committee = validate_custody_epoch_for_release_at(
@@ -1260,10 +1264,9 @@ mod tests {
         .unwrap();
         let recipient_secret = RecipientSecretKeyV1::generate().unwrap();
         let recipient_identity = recipient_secret.identity().unwrap();
-        let recipient_public = RecipientPublicKeyBytesV1::new(
-            *recipient_secret.public_key().unwrap().as_bytes(),
-        )
-        .unwrap();
+        let recipient_public =
+            RecipientPublicKeyBytesV1::new(*recipient_secret.public_key().unwrap().as_bytes())
+                .unwrap();
         let local_recipient = LocalPlaybackRecipientV1::new(
             recipient_public,
             recipient_identity.clone(),

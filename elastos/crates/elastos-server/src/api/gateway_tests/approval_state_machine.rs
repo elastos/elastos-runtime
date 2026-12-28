@@ -689,83 +689,79 @@ fn payment_effect_recovery_enforces_single_intent_and_distinct_outcomes() {
         })
     };
 
-    let build_effect = |principal_id: &str,
-                        req_id: &str,
-                        now: u64,
-                        sim: PaymentSim|
-     -> RuntimeTransactionEffect {
-        let is_post_unsigned = !matches!(
-            sim.state,
-            TransactionEffectState::Prepared | TransactionEffectState::ApprovalPending
-        );
-        let wallet_binding = is_post_unsigned.then(|| {
-            if sim.external {
-                RuntimeTransactionWalletBinding::ExternalConnector {
-                    connector_id: "wallet-walletconnect".to_string(),
-                    originating_address: from_addr.clone(),
+    let build_effect =
+        |principal_id: &str, req_id: &str, now: u64, sim: PaymentSim| -> RuntimeTransactionEffect {
+            let is_post_unsigned = !matches!(
+                sim.state,
+                TransactionEffectState::Prepared | TransactionEffectState::ApprovalPending
+            );
+            let wallet_binding = is_post_unsigned.then(|| {
+                if sim.external {
+                    RuntimeTransactionWalletBinding::ExternalConnector {
+                        connector_id: "wallet-walletconnect".to_string(),
+                        originating_address: from_addr.clone(),
+                    }
+                } else {
+                    RuntimeTransactionWalletBinding::ManagedSigned {
+                        signed_transaction_sha256: signed_sha256.clone(),
+                    }
                 }
-            } else {
-                RuntimeTransactionWalletBinding::ManagedSigned {
-                    signed_transaction_sha256: signed_sha256.clone(),
-                }
-            }
-        });
-        let signed_transaction =
-            (sim.state == TransactionEffectState::Signed && !sim.external)
+            });
+            let signed_transaction = (sim.state == TransactionEffectState::Signed && !sim.external)
                 .then(|| signed_tx_hex.clone());
-        let receipt = match sim.state {
-            TransactionEffectState::ReceiptConfirmed
-            | TransactionEffectState::CompletionPending
-            | TransactionEffectState::Complete => {
-                Some(make_receipt(if sim.reverted { "0x0" } else { "0x1" }))
+            let receipt = match sim.state {
+                TransactionEffectState::ReceiptConfirmed
+                | TransactionEffectState::CompletionPending
+                | TransactionEffectState::Complete => {
+                    Some(make_receipt(if sim.reverted { "0x0" } else { "0x1" }))
+                }
+                _ => None,
+            };
+            let complete_flags = sim.state == TransactionEffectState::Complete;
+            RuntimeTransactionEffect {
+                schema: TRANSACTION_EFFECT_SCHEMA.to_string(),
+                effect_id: format!("transaction-effect:sha256:{}", "a".repeat(64)),
+                source: NATIVE_TRANSACTION_SOURCE.to_string(),
+                authority: TransactionAuthorityBinding {
+                    principal_id: principal_id.to_string(),
+                    session_id: "session:l2-pay".to_string(),
+                    proof_binding_id: None,
+                    grant_id: "grant:l2-pay".to_string(),
+                    actor: WALLET_CAPSULE_ID.to_string(),
+                    launch_id: "launch:l2-pay".to_string(),
+                },
+                request_sha256: "b".repeat(64),
+                request_binding: json!({
+                    "method": "wallet_send",
+                    "metadata": { "client_intent_id": "intent-l2-1" },
+                }),
+                approval_request_id: req_id.to_string(),
+                wallet_request_sha256: format!("request:sha256:{}", "c".repeat(64)),
+                approval_expires_at: now.saturating_add(600),
+                approval_reason: "Send 0.01 ETH".to_string(),
+                account_id: format!("wallet:eip155:8453:{from_addr}"),
+                address: from_addr.clone(),
+                chain_namespace: "eip155:8453".to_string(),
+                network: "base-mainnet".to_string(),
+                intent: intent.clone(),
+                state: sim.state,
+                approval_snapshot: None,
+                signed_transaction,
+                wallet_binding,
+                wallet_transaction_hash: is_post_unsigned.then(|| tx_hash.clone()),
+                signed_result: None,
+                receipt,
+                external_fee_recovery: None,
+                requested_audit_completed: complete_flags,
+                projection_completed: complete_flags,
+                completion_audit_completed: complete_flags,
+                completion_error: None,
+                finalized_creator_revert: false,
+                stale_nonce_retired: sim.stale_nonce_retired,
+                created_at: now,
+                updated_at: now,
             }
-            _ => None,
         };
-        let complete_flags = sim.state == TransactionEffectState::Complete;
-        RuntimeTransactionEffect {
-            schema: TRANSACTION_EFFECT_SCHEMA.to_string(),
-            effect_id: format!("transaction-effect:sha256:{}", "a".repeat(64)),
-            source: NATIVE_TRANSACTION_SOURCE.to_string(),
-            authority: TransactionAuthorityBinding {
-                principal_id: principal_id.to_string(),
-                session_id: "session:l2-pay".to_string(),
-                proof_binding_id: None,
-                grant_id: "grant:l2-pay".to_string(),
-                actor: WALLET_CAPSULE_ID.to_string(),
-                launch_id: "launch:l2-pay".to_string(),
-            },
-            request_sha256: "b".repeat(64),
-            request_binding: json!({
-                "method": "wallet_send",
-                "metadata": { "client_intent_id": "intent-l2-1" },
-            }),
-            approval_request_id: req_id.to_string(),
-            wallet_request_sha256: format!("request:sha256:{}", "c".repeat(64)),
-            approval_expires_at: now.saturating_add(600),
-            approval_reason: "Send 0.01 ETH".to_string(),
-            account_id: format!("wallet:eip155:8453:{from_addr}"),
-            address: from_addr.clone(),
-            chain_namespace: "eip155:8453".to_string(),
-            network: "base-mainnet".to_string(),
-            intent: intent.clone(),
-            state: sim.state,
-            approval_snapshot: None,
-            signed_transaction,
-            wallet_binding,
-            wallet_transaction_hash: is_post_unsigned.then(|| tx_hash.clone()),
-            signed_result: None,
-            receipt,
-            external_fee_recovery: None,
-            requested_audit_completed: complete_flags,
-            projection_completed: complete_flags,
-            completion_audit_completed: complete_flags,
-            completion_error: None,
-            finalized_creator_revert: false,
-            stale_nonce_retired: sim.stale_nonce_retired,
-            created_at: now,
-            updated_at: now,
-        }
-    };
 
     let now = now_ts();
     let mut steps = 0usize;
@@ -957,24 +953,21 @@ async fn ownership_resale_revocation_and_quorum_failover_invariants() {
 
     use ed25519_dalek::Signer as _;
     use elastos_protected_content_contracts::test_fixtures::{
-        node_public_key, pool_authority, pool_bundle, pool_descriptor,
-        signed_node_rights_decision, signing_key, wallet_address, wallet_signing_key,
-        CUSTODY_KEY_SEED_BASE,
+        node_public_key, pool_authority, pool_bundle, pool_descriptor, signed_node_rights_decision,
+        signing_key, wallet_address, wallet_signing_key, CUSTODY_KEY_SEED_BASE,
     };
     use elastos_protected_content_contracts::{
         validate_custody_epoch_for_release_at, AuthenticatedRuntimeReleaseOperationAnyV1,
         CanonicalContract as _, ContentAccessIdV1, CustodyNodeProvisioningRecordV1, Digest32,
-        EvmContractAddressV1, EvmFunctionSelectorV1, EvmRightsMethodAbiV1,
-        KeyReleaseOutcomeV1, LocalPlaybackRecipientV1, NodeContributionRefV1,
-        PlaybackIsolationTierV1, ProfileIdentityV1, ProtectedContentBindingV1,
-        RecipientPublicKeyBytesV1, RightsActionV1, RightsDecisionV1,
-        RightsObservationFinalityV1, RightsPolicyBodyV1, RightsSubjectSourceV1,
+        EvmContractAddressV1, EvmFunctionSelectorV1, EvmRightsMethodAbiV1, KeyReleaseOutcomeV1,
+        LocalPlaybackRecipientV1, NodeContributionRefV1, PlaybackIsolationTierV1,
+        ProfileIdentityV1, ProtectedContentBindingV1, RecipientPublicKeyBytesV1, RightsActionV1,
+        RightsDecisionV1, RightsObservationFinalityV1, RightsPolicyBodyV1, RightsSubjectSourceV1,
         RuntimeCustodyProvisioningIdV1, RuntimeCustodyProvisioningStatementV1,
         RuntimeIssuerPolicyV1, RuntimeOperationIssuerKeyV1, RuntimeReleaseAuditIdV1,
         RuntimeReleaseOperationAnyV1, RuntimeSessionBindingV1, SignedPoolDescriptorAnyV1,
         SignedRuntimeCustodyProvisioningV1, SignedTerminalReceiptV1, TerminalReceiptIssuerKey,
-        TerminalReceiptStatementV1, WalletSignedRightsRequestV2,
-        PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+        TerminalReceiptStatementV1, WalletSignedRightsRequestV2, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
     };
     use elastos_protected_content_custody::{
         provision_custody_envelope, reconstruct_content_key_for_object_session_v2,
@@ -983,14 +976,13 @@ async fn ownership_resale_revocation_and_quorum_failover_invariants() {
     };
     use elastos_protected_content_provider_contracts::{
         PoolCustodyRequestV1, PoolCustodyResponseV1, RightsProviderRequestV1,
-        RightsProviderResponseV1, ValidatedPoolCustodyRequestV1,
-        ValidatedRightsProviderRequestV1,
+        RightsProviderResponseV1, ValidatedPoolCustodyRequestV1, ValidatedRightsProviderRequestV1,
     };
     use elastos_protected_content_runtime::{
-        resolve_pool_from_candidates, sign_pool_mint_share, AcceptAnyPool,
-        RuntimeCustodyProvider, RuntimeProviderCallError, RuntimeReleaseCoordinator,
-        RuntimeReleaseCoordinatorOutcome, RuntimeReleaseJournal, RuntimeReleaseTerminalResult,
-        RuntimeRightsProvider, RuntimeSelectedProvider,
+        resolve_pool_from_candidates, sign_pool_mint_share, AcceptAnyPool, RuntimeCustodyProvider,
+        RuntimeProviderCallError, RuntimeReleaseCoordinator, RuntimeReleaseCoordinatorOutcome,
+        RuntimeReleaseJournal, RuntimeReleaseTerminalResult, RuntimeRightsProvider,
+        RuntimeSelectedProvider,
     };
     use elastos_wallet_contract::{
         ProtectedContentRightsSignatureResultV1, VerifiedWalletInvocationContext,
@@ -1123,8 +1115,7 @@ async fn ownership_resale_revocation_and_quorum_failover_invariants() {
             .into()
     };
     let device_key = ed25519_dalek::SigningKey::from_bytes(&[0x43; 32]);
-    let issuer =
-        RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes()).unwrap();
+    let issuer = RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes()).unwrap();
     let terminal_issuer =
         TerminalReceiptIssuerKey::new(device_key.verifying_key().to_bytes()).unwrap();
     let draft = crate::protected_content_runtime::tests::mint_draft_for_composition_journal_test();
@@ -1187,8 +1178,7 @@ async fn ownership_resale_revocation_and_quorum_failover_invariants() {
     let recipient_secret = RecipientSecretKeyV1::generate().unwrap();
     let recipient_identity = recipient_secret.identity().unwrap();
     let recipient_public =
-        RecipientPublicKeyBytesV1::new(*recipient_secret.public_key().unwrap().as_bytes())
-            .unwrap();
+        RecipientPublicKeyBytesV1::new(*recipient_secret.public_key().unwrap().as_bytes()).unwrap();
     let local_recipient = LocalPlaybackRecipientV1::new(
         recipient_public,
         recipient_identity.clone(),
@@ -1496,6 +1486,12 @@ async fn ownership_resale_revocation_and_quorum_failover_invariants() {
     assert_eq!(steps, 300);
     assert!(auth_checks >= 50, "auth_checks={auth_checks}");
     assert!(saw_allowed > 0, "saw_allowed={saw_allowed}");
-    assert!(saw_revoked_denied > 0, "saw_revoked_denied={saw_revoked_denied}");
-    assert!(saw_quorum_denied > 0, "saw_quorum_denied={saw_quorum_denied}");
+    assert!(
+        saw_revoked_denied > 0,
+        "saw_revoked_denied={saw_revoked_denied}"
+    );
+    assert!(
+        saw_quorum_denied > 0,
+        "saw_quorum_denied={saw_quorum_denied}"
+    );
 }

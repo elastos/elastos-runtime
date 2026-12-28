@@ -1139,7 +1139,9 @@ async fn test_wallet_resume_send_provider_failure_persists_unknown_and_requires_
 
     let persisted = transaction_effect_store_for_test(&state, principal_id);
     assert_eq!(persisted["effects"][0]["state"], json!("indeterminate"));
-    assert!(persisted["effects"][0].get("receipt").is_none_or(Value::is_null));
+    assert!(persisted["effects"][0]
+        .get("receipt")
+        .is_none_or(Value::is_null));
 
     // Wallet and Inbox summaries must report unknown (never submitted) with resume disabled.
     let wallet_summary: serde_json::Value = serde_json::from_slice(
@@ -1193,12 +1195,20 @@ async fn test_wallet_resume_send_provider_failure_persists_unknown_and_requires_
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["id"] == format!("wallet-approval-history:{}", entry["request_id"].as_str().unwrap()))
+        .find(|r| {
+            r["id"]
+                == format!(
+                    "wallet-approval-history:{}",
+                    entry["request_id"].as_str().unwrap()
+                )
+        })
         .expect("uncertain send in inbox history");
-    assert_eq!(history_entry["decision_status"], "unknown", "{history_entry}");
     assert_eq!(
-        history_entry["outcome"],
-        "Outcome unknown — check network status",
+        history_entry["decision_status"], "unknown",
+        "{history_entry}"
+    );
+    assert_eq!(
+        history_entry["outcome"], "Outcome unknown — check network status",
         "{history_entry}"
     );
 
@@ -1256,8 +1266,14 @@ async fn test_wallet_resume_send_provider_failure_persists_unknown_and_requires_
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(reconcile_unseen["send_outcome"], "unknown", "{reconcile_unseen}");
-    assert_eq!(reconcile_unseen["resume_send_available"], false, "{reconcile_unseen}");
+    assert_eq!(
+        reconcile_unseen["send_outcome"], "unknown",
+        "{reconcile_unseen}"
+    );
+    assert_eq!(
+        reconcile_unseen["resume_send_available"], false,
+        "{reconcile_unseen}"
+    );
     assert_eq!(mock_chain_broadcast_count(&expected_signed_tx), 1);
 
     // Once visible on chain, reconcile confirms without rebroadcasting.
@@ -1284,7 +1300,10 @@ async fn test_wallet_resume_send_provider_failure_persists_unknown_and_requires_
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(reconcile_mined["send_outcome"], "confirmed", "{reconcile_mined}");
+    assert_eq!(
+        reconcile_mined["send_outcome"], "confirmed",
+        "{reconcile_mined}"
+    );
     assert_eq!(mock_chain_broadcast_count(&expected_signed_tx), 1);
     mock_chain_uncertain_broadcasts()
         .lock()
@@ -1465,9 +1484,18 @@ async fn test_wallet_unverified_broadcast_in_flight_reports_unknown_until_observ
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["id"] == format!("wallet-approval-history:{}", entry["request_id"].as_str().unwrap()))
+        .find(|r| {
+            r["id"]
+                == format!(
+                    "wallet-approval-history:{}",
+                    entry["request_id"].as_str().unwrap()
+                )
+        })
         .expect("unverified broadcast in inbox history");
-    assert_eq!(history_entry["decision_status"], "unknown", "{history_entry}");
+    assert_eq!(
+        history_entry["decision_status"], "unknown",
+        "{history_entry}"
+    );
 
     let blocked = app
         .clone()
@@ -1511,7 +1539,10 @@ async fn test_wallet_unverified_broadcast_in_flight_reports_unknown_until_observ
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(reconcile_unseen["send_outcome"], "unknown", "{reconcile_unseen}");
+    assert_eq!(
+        reconcile_unseen["send_outcome"], "unknown",
+        "{reconcile_unseen}"
+    );
     assert_eq!(mock_chain_broadcast_count(&expected_signed_tx), 0);
     let persisted = transaction_effect_store_for_test(&state, principal_id);
     assert_eq!(persisted["effects"][0]["state"], json!("indeterminate"));
@@ -1540,6 +1571,9 @@ async fn test_wallet_unverified_broadcast_in_flight_reports_unknown_until_observ
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(reconcile_mined["send_outcome"], "confirmed", "{reconcile_mined}");
+    assert_eq!(
+        reconcile_mined["send_outcome"], "confirmed",
+        "{reconcile_mined}"
+    );
     assert_eq!(mock_chain_broadcast_count(&expected_signed_tx), 0);
 }

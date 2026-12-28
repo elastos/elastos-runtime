@@ -1953,8 +1953,7 @@ async fn test_retired_stale_nonce_renders_expired_terminal_and_hides_recovery_in
     assert_eq!(w_entry["effect_outcome"], "expired", "{w_entry}");
     assert_eq!(w_entry["decision_status"], "expired", "{w_entry}");
     assert_eq!(
-        w_entry["history_outcome"],
-        "Superseded — no transaction executed",
+        w_entry["history_outcome"], "Superseded — no transaction executed",
         "{w_entry}"
     );
     assert!(
@@ -1994,8 +1993,7 @@ async fn test_retired_stale_nonce_renders_expired_terminal_and_hides_recovery_in
         .unwrap();
     assert_eq!(i_entry["decision_status"], "expired", "{i_entry}");
     assert_eq!(
-        i_entry["outcome"],
-        "Superseded — no transaction executed",
+        i_entry["outcome"], "Superseded — no transaction executed",
         "{i_entry}"
     );
 }

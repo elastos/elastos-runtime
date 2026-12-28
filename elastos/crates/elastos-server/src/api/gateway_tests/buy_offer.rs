@@ -2014,7 +2014,10 @@ async fn buy_offer_reads_no_document_before_the_wallet_and_records_no_kid() {
         "{answer}"
     );
     let bindings = chain_ops(&env, "resolve_protected_content_kid_binding");
-    assert!(!bindings.is_empty(), "prepayment custody checks metadata KID");
+    assert!(
+        !bindings.is_empty(),
+        "prepayment custody checks metadata KID"
+    );
     assert!(
         bindings
             .iter()

@@ -22,9 +22,7 @@ use super::{
     verify_protected_content_dash_manifest, MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2,
     RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE, RUNTIME_VIEWER_LEAVES_MAGIC,
 };
-use crate::protected_content_runtime::{
-    write_owner_only_bytes, RuntimeCustodyPoolReadUnavailable,
-};
+use crate::protected_content_runtime::{write_owner_only_bytes, RuntimeCustodyPoolReadUnavailable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SegmentCacheOutcome {
@@ -468,7 +466,11 @@ mod tests {
             leaf,
             || {
                 attempts.fetch_add(1, Ordering::SeqCst);
-                async { super::super::map_dash_segment_fetch_error::<Vec<u8>>(Err(anyhow::anyhow!("timeout"))) }
+                async {
+                    super::super::map_dash_segment_fetch_error::<Vec<u8>>(Err(anyhow::anyhow!(
+                        "timeout"
+                    )))
+                }
             },
         )
         .await

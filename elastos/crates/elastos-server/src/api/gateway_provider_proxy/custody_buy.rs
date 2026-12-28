@@ -1538,18 +1538,19 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         _ => return Err(purchase_denied_missing!()()),
     };
 
-    let (approval_request, buy_request) = super::purchase_display::validate_purchase_stage_requests(
-        state,
-        &input.principal_id,
-        &buyer_account,
-        &item,
-        &offer,
-        &binding,
-        purchase.approval_stage.as_ref(),
-        &purchase.acquisition_stage,
-        Some(listing.display_name.as_str()),
-    )
-    .await?;
+    let (approval_request, buy_request) =
+        super::purchase_display::validate_purchase_stage_requests(
+            state,
+            &input.principal_id,
+            &buyer_account,
+            &item,
+            &offer,
+            &binding,
+            purchase.approval_stage.as_ref(),
+            &purchase.acquisition_stage,
+            Some(listing.display_name.as_str()),
+        )
+        .await?;
 
     let fresh_receipt_digest = runtime_custody_purchase_availability_digest(&fresh_availability);
     if purchase.availability_receipt_digest != fresh_receipt_digest {

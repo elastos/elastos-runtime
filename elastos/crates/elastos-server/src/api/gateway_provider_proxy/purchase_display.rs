@@ -213,12 +213,7 @@ pub(super) fn purchase_approval_reason(
         }
         format_hex_token_amount(price_hex, decimals).map(|amount| format!("{amount} {symbol}"))
     });
-    purchase_approval_reason_with_amount_label(
-        stage,
-        amount_label.as_deref(),
-        item_title,
-        binding,
-    )
+    purchase_approval_reason_with_amount_label(stage, amount_label.as_deref(), item_title, binding)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -551,7 +546,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_usdc_erc20_token_display_changes_preserve_recovery_while_rejecting_tampered_terms() {
+    async fn non_usdc_erc20_token_display_changes_preserve_recovery_while_rejecting_tampered_terms()
+    {
         use crate::api::gateway::gateway_transaction_effects::{
             save_transaction_effect_store, RuntimeTransactionEffect, RuntimeTransactionEffectStore,
             TransactionAuthorityBinding, NATIVE_TRANSACTION_SOURCE, TRANSACTION_EFFECT_SCHEMA,
@@ -634,8 +630,7 @@ mod tests {
             title,
         )
         .unwrap();
-        let sample_stage =
-            runtime_custody_purchase_stage_record("approval", &sample_req).unwrap();
+        let sample_stage = runtime_custody_purchase_stage_record("approval", &sample_req).unwrap();
         let stage_bytes = serde_json::to_vec(&sample_stage).unwrap();
         let _: Rc4StrictPurchaseStageRecord = serde_json::from_slice(&stage_bytes)
             .expect("serialized stage record must deserialize under strict RC4 schema");
@@ -758,54 +753,59 @@ mod tests {
                 (&approval_step, &sample_req, &approval_stage),
                 (&buy_step, &buy_req_a, &buy_stage),
             ] {
-                let validated = validate_runtime_custody_purchase_stage_request_with_recorded_label(
-                    PERSON,
-                    &buyer_account,
-                    &item,
-                    &offer,
-                    &binding,
-                    stage,
-                    &step.stage,
-                    resumed_token,
-                    recorded_label.as_deref(),
-                    title,
-                )
-                .unwrap();
+                let validated =
+                    validate_runtime_custody_purchase_stage_request_with_recorded_label(
+                        PERSON,
+                        &buyer_account,
+                        &item,
+                        &offer,
+                        &binding,
+                        stage,
+                        &step.stage,
+                        resumed_token,
+                        recorded_label.as_deref(),
+                        title,
+                    )
+                    .unwrap();
                 assert_eq!(validated.effect_id, req.effect_id);
 
                 // Tampered value must still fail closed.
                 let mut tampered = stage.clone();
                 tampered.value = "0x1".to_string();
-                assert!(validate_runtime_custody_purchase_stage_request_with_recorded_label(
-                    PERSON,
-                    &buyer_account,
-                    &item,
-                    &offer,
-                    &binding,
-                    &tampered,
-                    &step.stage,
-                    resumed_token,
-                    recorded_label.as_deref(),
-                    title,
-                )
-                .is_err());
+                assert!(
+                    validate_runtime_custody_purchase_stage_request_with_recorded_label(
+                        PERSON,
+                        &buyer_account,
+                        &item,
+                        &offer,
+                        &binding,
+                        &tampered,
+                        &step.stage,
+                        resumed_token,
+                        recorded_label.as_deref(),
+                        title,
+                    )
+                    .is_err()
+                );
 
                 // Tampered calldata must still fail closed.
                 let mut tampered_data = stage.clone();
                 tampered_data.data = "0xdeadbeef".to_string();
-                assert!(validate_runtime_custody_purchase_stage_request_with_recorded_label(
-                    PERSON,
-                    &buyer_account,
-                    &item,
-                    &offer,
-                    &binding,
-                    &tampered_data,
-                    &step.stage,
-                    resumed_token,
-                    recorded_label.as_deref(),
-                    title,
-                )
-                .is_err());
+                assert!(
+                    validate_runtime_custody_purchase_stage_request_with_recorded_label(
+                        PERSON,
+                        &buyer_account,
+                        &item,
+                        &offer,
+                        &binding,
+                        &tampered_data,
+                        &step.stage,
+                        resumed_token,
+                        recorded_label.as_deref(),
+                        title,
+                    )
+                    .is_err()
+                );
             }
         }
 
