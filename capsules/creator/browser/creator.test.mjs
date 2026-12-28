@@ -3155,3 +3155,18 @@ test("formatChannelCreateApprovalStatus shows exact channel creation fee separat
     "Approve channel creation in Wallet (Review exact channel fee plus network gas in Wallet)...",
   );
 });
+
+test("formatChannelCreatePendingStatus distinguishes unknown external handoff from signed settlement", () => {
+  assert.equal(
+    creator.formatChannelCreatePendingStatus({ status: "awaiting_external_wallet_result" }),
+    "Check your external wallet; result unknown.",
+  );
+  assert.doesNotMatch(
+    creator.formatChannelCreatePendingStatus({ status: "awaiting_external_wallet_result" }),
+    /signed/i,
+  );
+  assert.equal(
+    creator.formatChannelCreatePendingStatus({ status: "awaiting_chain_settlement" }),
+    "Transaction signed. Waiting for network confirmation...",
+  );
+});

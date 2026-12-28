@@ -143,6 +143,14 @@ test("isReconcilableNativeSend and createSendIntentId enforce distinct restart-s
     isResumableSignedNativeSend({ ...base, effect_outcome: "approved" }),
     false,
   );
+  assert.equal(activityOutcome({ ...base, effect_outcome: "expired" }), "expired");
+  assert.equal(activityIcon({ ...base, effect_outcome: "expired" }), "×");
+  assert.match(activityTitle({ ...base, effect_outcome: "expired" }), /Superseded — no transaction executed/);
+  assert.equal(isReconcilableNativeSend({ ...base, effect_outcome: "expired" }), false);
+  assert.equal(
+    isResumableSignedNativeSend({ ...base, effect_outcome: "expired", resume_send_available: true }),
+    false,
+  );
 });
 
 test("resolveSendOutcome requires send_outcome or receipt before reporting submitted", () => {

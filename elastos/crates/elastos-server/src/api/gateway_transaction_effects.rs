@@ -204,6 +204,7 @@ pub(in crate::api::gateway) fn approval_native_send_intents(
                 .into_iter()
                 .filter_map(|effect| {
                     if effect.source != NATIVE_TRANSACTION_SOURCE
+                        || effect.stale_nonce_retired
                         || !matches!(
                             effect.state,
                             TransactionEffectState::Signed

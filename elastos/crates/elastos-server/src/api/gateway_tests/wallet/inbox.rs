@@ -1817,3 +1817,185 @@ async fn test_wallet_and_inbox_history_unify_decisions_and_require_confirmation_
         Some("reverted"),
     );
 }
+
+#[tokio::test]
+async fn test_retired_stale_nonce_renders_expired_terminal_and_hides_recovery_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let wallet_token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let inbox_token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let now = crate::auth::now_ts();
+    let request_id = "req-retired-stale-nonce";
+    let from_addr = "0x1111111111111111111111111111111111111111";
+    let to_addr = "0x2222222222222222222222222222222222222222";
+    let effect_id = format!("transaction-effect:sha256:{}", "d".repeat(64));
+    let principal_id = authority.principal_id.clone();
+
+    let provider = MockWalletProvider {
+        challenges: TokioMutex::default(),
+        bitcoin_challenges: TokioMutex::default(),
+        accounts: TokioMutex::default(),
+        approvals: TokioMutex::new(vec![json!({
+            "request_id": request_id,
+            "status": "completed",
+            "intent": "transaction_intent",
+            "capsule_id": WALLET_CAPSULE_ID,
+            "requested_by_actor": WALLET_CAPSULE_ID,
+            "resource": "elastos://chain/base-mainnet/broadcast_transaction",
+            "reason": "Send 0.01 ETH",
+            "account_id": format!("wallet:eip155:8453:{from_addr}"),
+            "chain_namespace": "eip155:8453",
+            "address": from_addr,
+            "proof_type": "passkey",
+            "payload_hash": format!("sha256:{}", "b".repeat(64)),
+            "principal_id": principal_id,
+            "session_id": authority.session_id,
+            "created_at": now,
+            "approved_at": now,
+            "completed_at": now,
+            "expires_at": now.saturating_add(600),
+        })]),
+        defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
+    };
+    let (state, _) = wallet_test_state_with_recording_provider(dir.path(), provider).await;
+    let app = gateway_router(state.clone());
+
+    let store = json!({
+        "schema": "elastos.runtime.transaction-effect-store/v2",
+        "principal_id": principal_id,
+        "effects": [{
+            "schema": "elastos.runtime.transaction-effect/v1",
+            "effect_id": effect_id,
+            "source": "native_wallet",
+            "authority": {
+                "principal_id": principal_id,
+                "session_id": authority.session_id,
+                "grant_id": authority.grant_id,
+                "actor": WALLET_CAPSULE_ID,
+                "launch_id": "launch:retired-stale-nonce",
+            },
+            "request_sha256": "e".repeat(64),
+            "request_binding": {
+                "method": "wallet_send",
+                "metadata": { "client_intent_id": "intent-retired-1" },
+            },
+            "approval_request_id": request_id,
+            "wallet_request_sha256": format!("request:sha256:{}", "f".repeat(64)),
+            "approval_expires_at": now.saturating_add(600),
+            "approval_reason": "Send 0.01 ETH",
+            "account_id": format!("wallet:eip155:8453:{from_addr}"),
+            "address": from_addr,
+            "chain_namespace": "eip155:8453",
+            "network": "base-mainnet",
+            "intent": { "to": to_addr, "value": "0x2386f26fc10000", "data": "0x" },
+            "state": "indeterminate",
+            "wallet_binding": {
+                "kind": "managed_signed",
+                "signed_transaction_sha256": format!("sha256:{}", "c".repeat(64)),
+            },
+            "wallet_transaction_hash": format!("0x{}", "a".repeat(64)),
+            "stale_nonce_retired": true,
+            "requested_audit_completed": true,
+            "projection_completed": false,
+            "completion_audit_completed": false,
+            "created_at": now,
+            "updated_at": now,
+        }]
+    });
+    let localhost_root = crate::auth::principal_localhost_root(&principal_id);
+    let uri = format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+    let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::auth::write_principal_root_object(
+        dir.path(),
+        &principal_id,
+        &localhost_root,
+        &uri,
+        &path,
+        &serde_json::to_vec_pretty(&store).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        gateway_transaction_effects::approval_effect_outcomes(&state, &principal_id)
+            .get(request_id)
+            .copied(),
+        Some(("expired", "Superseded — no transaction executed")),
+        "retired effect fixture must validate and load from disk"
+    );
+
+    let w = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/wallet/wallet/summary")
+                .header("x-elastos-home-token", wallet_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(w.status(), StatusCode::OK);
+    let w_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(w.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let w_entry = w_json["wallet_approvals"]["approval_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["request_id"] == request_id)
+        .unwrap();
+    assert_eq!(w_entry["effect_outcome"], "expired", "{w_entry}");
+    assert_eq!(w_entry["decision_status"], "expired", "{w_entry}");
+    assert_eq!(
+        w_entry["history_outcome"],
+        "Superseded — no transaction executed",
+        "{w_entry}"
+    );
+    assert!(
+        w_entry.get("client_intent_id").is_none_or(Value::is_null),
+        "retired stale nonce must not expose client_intent_id: {w_entry}"
+    );
+    assert!(
+        w_entry
+            .get("resume_send_available")
+            .is_none_or(Value::is_null),
+        "retired stale nonce must not expose resume_send_available: {w_entry}"
+    );
+
+    let i = app
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/inbox/summary")
+                .header("x-elastos-home-token", inbox_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(i.status(), StatusCode::OK);
+    let i_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(i.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let hist_id = format!("wallet-approval-history:{request_id}");
+    let i_entry = i_json["approval_history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == hist_id)
+        .unwrap();
+    assert_eq!(i_entry["decision_status"], "expired", "{i_entry}");
+    assert_eq!(
+        i_entry["outcome"],
+        "Superseded — no transaction executed",
+        "{i_entry}"
+    );
+}

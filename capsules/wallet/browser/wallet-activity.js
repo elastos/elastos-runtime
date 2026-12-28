@@ -1,4 +1,4 @@
-import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20261228b";
+import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20261228c";
 
 export function isReconcilableNativeSend(request) {
   if (readText(request?.capsule_id) !== "wallet") return false;
@@ -81,7 +81,7 @@ function decisionWasDismissed(request) {
 export function activityOutcome(request) {
   const explicit = readText(request.effect_outcome || request.outcome).toLowerCase();
   if (explicit) {
-    return ["approved", "submitted", "confirmed", "reverted", "unknown"].includes(explicit)
+    return ["approved", "submitted", "confirmed", "reverted", "expired", "unknown"].includes(explicit)
       ? explicit
       : "unknown";
   }
@@ -104,6 +104,7 @@ export function activityIcon(request) {
   const status = readText(request.status);
   const outcome = activityOutcome(request);
   if (outcome === "reverted") return "×";
+  if (outcome === "expired") return "×";
   if (outcome === "unknown") return "?";
   if (outcome === "submitted" || outcome === "approved") return "…";
   if (outcome === "confirmed") return "✓";
@@ -143,6 +144,9 @@ export function activityTitle(request) {
       return `${capsule} · Expired after handoff, but your wallet reported it as sent`;
     }
     return `${capsule} · Expired after handoff — check your wallet`;
+  }
+  if (outcome === "expired") {
+    return `${capsule} · Superseded — no transaction executed`;
   }
   if (outcome === "unknown") {
     return `${capsule} · Outcome unknown — check network status`;

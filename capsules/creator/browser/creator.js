@@ -1820,6 +1820,13 @@ export function poolReadinessUiState({
   };
 }
 
+export function formatChannelCreatePendingStatus(answer) {
+  if (answer?.status === "awaiting_external_wallet_result") {
+    return "Check your external wallet; result unknown.";
+  }
+  return "Transaction signed. Waiting for network confirmation...";
+}
+
 export function formatChannelCreateApprovalStatus(answer) {
   const where = typeof answer?.connector_id === "string" && answer.connector_id.trim()
     ? answer.connector_id.trim()
@@ -5638,7 +5645,7 @@ function bootCreatorApp() {
         if (answer.status === "awaiting_approval") {
           setChannelCreateStatus(formatChannelCreateApprovalStatus(answer), "");
         } else if (answer.status === "awaiting_chain_settlement" || answer.status === "awaiting_external_wallet_result") {
-          setChannelCreateStatus("Transaction signed. Waiting for network confirmation...", "");
+          setChannelCreateStatus(formatChannelCreatePendingStatus(answer), "");
         }
         await sleep(PENDING_POLL_INTERVAL_MS);
       }
