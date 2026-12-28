@@ -19,6 +19,112 @@ static SELECTED: OnceLock<PathBuf> = OnceLock::new();
 const METADATA_MAX_BYTES: usize = 256 * 1024;
 const SOURCES_MAX_BYTES: usize = 64 * 1024;
 const RUNTIME_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const SETUP_IN_PROGRESS_FILE: &str = ".setup-in-progress.json";
+const SETUP_IN_PROGRESS_SCHEMA: &str = "elastos.setup-in-progress/v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupInProgressMarker {
+    schema: String,
+    publisher_did: String,
+    head_cid: String,
+    version: String,
+    runtime_sha256: String,
+}
+
+fn setup_in_progress_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(SETUP_IN_PROGRESS_FILE)
+}
+
+fn read_setup_in_progress(data_dir: &Path) -> anyhow::Result<Option<SetupInProgressMarker>> {
+    let path = setup_in_progress_path(data_dir);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    anyhow::ensure!(
+        meta.is_file() && !meta.file_type().is_symlink(),
+        "setup marker {} is not a regular file",
+        path.display()
+    );
+    let bytes = fs::read(&path)?;
+    let marker: SetupInProgressMarker = serde_json::from_slice(&bytes)
+        .with_context(|| format!("setup marker {} is invalid", path.display()))?;
+    anyhow::ensure!(
+        marker.schema == SETUP_IN_PROGRESS_SCHEMA,
+        "setup marker {} has unexpected schema",
+        path.display()
+    );
+    Ok(Some(marker))
+}
+
+fn write_setup_in_progress(
+    data_dir: &Path,
+    publisher_did: &str,
+    head_cid: &str,
+    version: &str,
+    runtime_sha256: &str,
+) -> anyhow::Result<()> {
+    let path = setup_in_progress_path(data_dir);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        anyhow::ensure!(
+            meta.is_file() && !meta.file_type().is_symlink(),
+            "setup marker {} must not be a symlink or directory",
+            path.display()
+        );
+    }
+    let marker = SetupInProgressMarker {
+        schema: SETUP_IN_PROGRESS_SCHEMA.to_string(),
+        publisher_did: publisher_did.to_string(),
+        head_cid: head_cid.to_string(),
+        version: version.to_string(),
+        runtime_sha256: runtime_sha256.to_string(),
+    };
+    let bytes = serde_json::to_vec_pretty(&marker)?;
+    let temp = data_dir.join(format!(".setup-in-progress.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&temp);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&temp, &bytes)?;
+    }
+    if let Err(err) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Remove `.setup-in-progress.json` only after `installed_release::read_without_migration`
+/// verifies the installed release is intact and complete.
+pub(crate) fn clear_setup_in_progress_if_admitted(data_dir: &Path) -> anyhow::Result<()> {
+    if read_setup_in_progress(data_dir)?.is_none() {
+        return Ok(());
+    }
+    let source = super::installed_release_source(data_dir)?
+        .context("cannot clear setup marker without an installed release source")?;
+    let binary = fs::canonicalize(&source.install_path)?;
+    crate::installed_release::read_without_migration(data_dir, &binary, &source).with_context(
+        || "refusing to clear setup marker because installed release verification failed",
+    )?;
+    let path = setup_in_progress_path(data_dir);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
 
 /// Result of `elastos install --from`: either fresh/resumed setup should run, or
 /// an existing Home from the same trusted publisher was adopted intact.
@@ -512,6 +618,13 @@ pub fn install_with_data_dir(
     )?;
     link_runtime_command(&runtime_bin, &command_link)?;
     migrate_principal_roots(data_dir)?;
+    write_setup_in_progress(
+        data_dir,
+        publisher,
+        head_cid,
+        &verified.version,
+        &sha256_hex(&verified.runtime),
+    )?;
     Ok(InstallOutcome::SetupNeeded(runtime_bin))
 }
 
@@ -563,19 +676,33 @@ fn resolve_and_verify_existing_binary(
     let same_release = current.head_cid == head_cid
         && current.publisher_dids == [publisher]
         && current.installed_version == verified.version;
-    let setup_finished = data_dir.join("components.json").is_file();
-    if same_release && !setup_finished {
+    let verified_sha256 = sha256_hex(&verified.runtime);
+    let setup_marker = read_setup_in_progress(data_dir)?;
+    let components_present = data_dir.join("components.json").is_file();
+    let verify_runtime_bytes = || -> anyhow::Result<()> {
         let actual_bytes = fs::read(&resolved)
             .with_context(|| format!("existing Runtime at {} is unreadable", resolved.display()))?;
         anyhow::ensure!(
             actual_bytes.len() == verified.runtime.len()
-                && sha256_hex(&actual_bytes) == sha256_hex(&verified.runtime),
+                && sha256_hex(&actual_bytes) == verified_sha256,
             "existing Runtime at {} does not match the signed release; repair or remove it before resuming setup",
             resolved.display()
         );
+        Ok(())
+    };
+    if let Some(marker) = setup_marker {
+        let marker_matches = marker.publisher_did == publisher
+            && marker.head_cid == head_cid
+            && marker.version == verified.version
+            && marker.runtime_sha256 == verified_sha256;
+        anyhow::ensure!(
+            same_release && marker_matches,
+            "interrupted setup marker does not match this signed release; repair or remove it before continuing"
+        );
+        verify_runtime_bytes()?;
         return Ok(Some(InstallOutcome::SetupNeeded(resolved)));
     }
-    if setup_finished {
+    if components_present {
         crate::installed_release::read_without_migration(data_dir, &resolved, current)
             .with_context(|| {
                 format!(
@@ -584,6 +711,10 @@ fn resolve_and_verify_existing_binary(
                 )
             })?;
         return Ok(Some(InstallOutcome::AdoptedExisting(resolved)));
+    }
+    if same_release {
+        verify_runtime_bytes()?;
+        return Ok(Some(InstallOutcome::SetupNeeded(resolved)));
     }
     Ok(None)
 }
@@ -807,6 +938,7 @@ mod tests {
             br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
         )
         .unwrap();
+        clear_setup_in_progress_if_admitted(&data).unwrap();
         fs::create_dir_all(data.join("identity")).unwrap();
         fs::write(data.join("identity/marker"), b"keep-me").unwrap();
 
@@ -958,5 +1090,208 @@ mod tests {
                 .contains("does not point to this installation"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn install_from_resumes_after_components_json_written() {
+        let fix = write_fixture("2.1.0-rc.5", "canary");
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let bin = root.path().join("bin");
+        let first = install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap();
+        let expected_bin = fs::canonicalize(data.join("bin/elastos")).unwrap();
+        assert_eq!(fs::canonicalize(first.binary_path()).unwrap(), expected_bin);
+        assert!(matches!(first, InstallOutcome::SetupNeeded(_)));
+        assert!(data.join(".setup-in-progress.json").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(data.join(".setup-in-progress.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Simulate interruption right after components.json publication (providers/Home missing).
+        fs::write(
+            data.join("components.json"),
+            br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        )
+        .unwrap();
+        let resumed = install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .expect("interrupted install after components.json must resume");
+        assert_eq!(resumed, InstallOutcome::SetupNeeded(expected_bin));
+
+        // Clearing the marker succeeds only when installed release verification passes.
+        clear_setup_in_progress_if_admitted(&data).expect("admitted release clears marker");
+        assert!(!data.join(".setup-in-progress.json").exists());
+    }
+
+    #[test]
+    fn install_from_resumes_midway_through_component_installation() {
+        let fix = write_fixture("2.1.0-rc.5", "canary");
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let bin = root.path().join("bin");
+        let expected = fs::canonicalize(
+            install_with_data_dir(
+                &data,
+                fix.dir.path(),
+                &bin,
+                &fix.publisher,
+                &fix.head_cid,
+                &fix.sources_sha256,
+            )
+            .unwrap()
+            .binary_path(),
+        )
+        .unwrap();
+
+        fs::write(
+            data.join("components.json"),
+            br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        )
+        .unwrap();
+        let partial_dir = data.join("capsules/wallet");
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(partial_dir.join(".partial"), b"half-extracted").unwrap();
+
+        let resumed = install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .expect("midway interrupted component install must resume");
+        assert_eq!(resumed, InstallOutcome::SetupNeeded(expected));
+    }
+
+    #[test]
+    fn install_from_refuses_tampered_runtime_during_interrupted_resume() {
+        let fix = write_fixture("2.1.0-rc.5", "canary");
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let bin = root.path().join("bin");
+        install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap();
+        fs::write(
+            data.join("components.json"),
+            br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        )
+        .unwrap();
+        let installed_bin = data.join("bin/elastos");
+        let mut bytes = fs::read(&installed_bin).unwrap();
+        bytes[0] ^= 0x42;
+        fs::write(&installed_bin, &bytes).unwrap();
+
+        let err = install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
+    }
+
+    #[test]
+    fn install_from_refuses_different_release_during_interrupted_resume() {
+        let fix_a = write_fixture("2.1.0-rc.5", "canary");
+        let fix_b = write_fixture("2.1.0-rc.6", "canary");
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let bin = root.path().join("bin");
+        install_with_data_dir(
+            &data,
+            fix_a.dir.path(),
+            &bin,
+            &fix_a.publisher,
+            &fix_a.head_cid,
+            &fix_a.sources_sha256,
+        )
+        .unwrap();
+        fs::write(
+            data.join("components.json"),
+            br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        )
+        .unwrap();
+
+        let err = install_with_data_dir(
+            &data,
+            fix_b.dir.path(),
+            &bin,
+            &fix_b.publisher,
+            &fix_b.head_cid,
+            &fix_b.sources_sha256,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("verification") || err.to_string().contains("release"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn install_from_fails_closed_on_post_completion_corruption() {
+        let fix = write_fixture("2.1.0-rc.5", "canary");
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let bin = root.path().join("bin");
+        install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap();
+        fs::write(
+            data.join("components.json"),
+            br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        )
+        .unwrap();
+        // Simulate completed setup clearing the marker; subsequent corrupt release state must fail closed.
+        let _ = fs::remove_file(data.join(".setup-in-progress.json"));
+        fs::write(data.join("installation/release.json"), b"{corrupt").unwrap();
+
+        let err = install_with_data_dir(
+            &data,
+            fix.dir.path(),
+            &bin,
+            &fix.publisher,
+            &fix.head_cid,
+            &fix.sources_sha256,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("verification"), "{err}");
     }
 }

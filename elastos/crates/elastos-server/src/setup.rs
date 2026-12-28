@@ -640,6 +640,10 @@ pub async fn run_with_data_dir(
     )
     .await;
 
+    if signed_setup.is_some() && !prerequisites_only {
+        release_dir::clear_setup_in_progress_if_admitted(&data_dir)?;
+    }
+
     println!();
     if !stamped.is_empty() {
         println!(
