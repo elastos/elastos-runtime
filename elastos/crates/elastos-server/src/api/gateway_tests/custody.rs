@@ -585,6 +585,23 @@ async fn protected_content_false_refuses_its_http_routes_while_absent_defaults_o
         ("GET", "/api/apps/marketplace/channels", None),
         ("GET", "/api/apps/marketplace/pay-tokens", None),
         ("GET", "/api/apps/marketplace/items", None),
+        ("GET", "/api/apps/marketplace/earnings", None),
+        (
+            "POST",
+            "/api/apps/marketplace/earnings/withdraw",
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            "/api/apps/marketplace/resale/terms",
+            Some(json!({})),
+        ),
+        ("POST", "/api/apps/marketplace/resale/list", Some(json!({}))),
+        (
+            "POST",
+            "/api/apps/marketplace/resale/cancel",
+            Some(json!({})),
+        ),
         (
             "POST",
             "/api/apps/marketplace/listing",

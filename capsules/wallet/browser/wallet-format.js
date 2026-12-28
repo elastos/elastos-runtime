@@ -336,6 +336,10 @@ const TRANSACTION_OPERATION_TITLES = {
   protected_content_purchase_buy: "Purchase payment",
   protected_content_creator_mint: "Publish release",
   protected_content_channel_create: "Create channel",
+  protected_content_earnings_withdraw: "Withdraw earnings",
+  protected_content_resale_approval: "Resale approval",
+  protected_content_resale_list: "List for resale",
+  protected_content_resale_cancel: "Cancel resale listing",
 };
 
 export function requestTitle(request) {

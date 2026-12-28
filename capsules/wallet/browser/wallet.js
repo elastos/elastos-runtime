@@ -1,12 +1,12 @@
 import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
-import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261228d";
+import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261228e";
 import {
   createWalletApi,
   readHomeOrigin,
   readLaunchToken,
   readQueryParam,
-} from "./wallet-api.js?v=wallet-20261228d";
-import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261228d";
+} from "./wallet-api.js?v=wallet-20261228e";
+import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261228e";
 import {
   BALANCE_NETWORKS,
   MANAGED_CHAIN_NAMESPACES,
@@ -30,14 +30,14 @@ import {
   readText,
   shortAddress,
   validateAddress,
-} from "./wallet-format.js?v=wallet-20261228d";
-import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261228d";
-import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261228d";
-import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261228d";
-import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261228d";
-import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261228d";
-import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261228d";
-import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261228d";
+} from "./wallet-format.js?v=wallet-20261228e";
+import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261228e";
+import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261228e";
+import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261228e";
+import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261228e";
+import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261228e";
+import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261228e";
+import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261228e";
 import {
   accountCard,
   assetRow,
@@ -47,7 +47,7 @@ import {
   emptyHero,
   setBusy,
   textNode,
-} from "./wallet-render.js?v=wallet-20261228d";
+} from "./wallet-render.js?v=wallet-20261228e";
 import {
   createHomeClipboardClient,
 } from "/apps/home/home-clipboard-client.js?v=home-20261111a";

@@ -223,6 +223,22 @@ test("requestTitle reuses Inbox operation labels for protected-content requests"
     "Create channel",
   );
   assert.equal(
+    requestTitle({ intent: "transaction_intent", product_operation: "protected_content_earnings_withdraw" }),
+    "Withdraw earnings",
+  );
+  assert.equal(
+    requestTitle({ intent: "transaction_intent", product_operation: "protected_content_resale_approval" }),
+    "Resale approval",
+  );
+  assert.equal(
+    requestTitle({ intent: "transaction_intent", product_operation: "protected_content_resale_list" }),
+    "List for resale",
+  );
+  assert.equal(
+    requestTitle({ intent: "transaction_intent", product_operation: "protected_content_resale_cancel" }),
+    "Cancel resale listing",
+  );
+  assert.equal(
     requestTitle({ intent: "protected_content_rights_signature" }),
     "Playback access",
   );

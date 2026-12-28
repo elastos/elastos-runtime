@@ -549,6 +549,10 @@ fn wallet_approval_display_title(
             Some("protected_content_purchase_buy") => "Purchase payment".to_string(),
             Some("protected_content_creator_mint") => "Publish release".to_string(),
             Some("protected_content_channel_create") => "Create channel".to_string(),
+            Some("protected_content_earnings_withdraw") => "Withdraw earnings".to_string(),
+            Some("protected_content_resale_approval") => "Resale approval".to_string(),
+            Some("protected_content_resale_list") => "List for resale".to_string(),
+            Some("protected_content_resale_cancel") => "Cancel resale listing".to_string(),
             _ => wallet_approval_title(intent),
         };
     }
@@ -1218,6 +1222,38 @@ mod wallet_approval_title_tests {
                 Some("protected_content_channel_create"),
             ),
             "Create channel"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_earnings_withdraw"),
+            ),
+            "Withdraw earnings"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_resale_approval"),
+            ),
+            "Resale approval"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_resale_list"),
+            ),
+            "List for resale"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_resale_cancel"),
+            ),
+            "Cancel resale listing"
         );
         assert_eq!(
             wallet_approval_display_title(

@@ -875,6 +875,98 @@ pub(in crate::api::gateway) async fn runtime_transaction_effect_progress(
     })
 }
 
+/// Strictly observational snapshot of one effect's state, recorded tx hash,
+/// and mined receipt status (`"0x1"` or `"0x0"`). Never broadcasts or mutates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::api::gateway) struct RuntimeTransactionEffectSnapshot {
+    pub(in crate::api::gateway) progress: RuntimeTransactionEffectProgress,
+    pub(in crate::api::gateway) state: Option<TransactionEffectState>,
+    pub(in crate::api::gateway) tx_hash: Option<String>,
+    pub(in crate::api::gateway) mined_status: Option<String>,
+    pub(in crate::api::gateway) has_verified_broadcast: bool,
+}
+
+pub(in crate::api::gateway) async fn runtime_transaction_effect_snapshot(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    effect_id: &str,
+) -> Result<RuntimeTransactionEffectSnapshot, (StatusCode, String)> {
+    let principal_id = authority.verified_context().principal_id();
+    let lock = transaction_effect_lock(&state.data_dir, principal_id).await;
+    let _guard = lock.lock().await;
+    let store = load_transaction_effect_store(state, principal_id)?;
+    let Some(effect) = store
+        .effects
+        .iter()
+        .find(|effect| effect.effect_id == effect_id)
+    else {
+        return Ok(RuntimeTransactionEffectSnapshot {
+            progress: RuntimeTransactionEffectProgress::Unknown,
+            state: None,
+            tx_hash: None,
+            mined_status: None,
+            has_verified_broadcast: false,
+        });
+    };
+    let tx_hash = effect
+        .product_transaction()
+        .ok()
+        .map(|(h, _)| h.to_string())
+        .or_else(|| effect.wallet_transaction_hash.clone());
+    let mined_status = effect.mined_receipt_status().map(ToString::to_string);
+    let has_verified_broadcast = effect.has_verified_broadcast_submission();
+    let progress = if effect.finalized_creator_revert {
+        RuntimeTransactionEffectProgress::FinalizedCreatorRevert
+    } else if effect.stale_nonce_retired {
+        RuntimeTransactionEffectProgress::StaleNonceRetired
+    } else if effect.has_fee_replacement()
+        || effect.receipt.as_ref().is_some_and(|receipt| {
+            !effect.allows_external_fee_recovery()
+                || effect
+                    .product_transaction()
+                    .is_ok_and(|(hash, _)| reconcile::managed_receipt_looks_mined(receipt, hash))
+        })
+    {
+        RuntimeTransactionEffectProgress::Mined
+    } else if !effect.produced_nothing() {
+        RuntimeTransactionEffectProgress::Signed
+    } else {
+        let approval =
+            exact_wallet_approval_by_id(state, authority, &effect.approval_request_id).await?;
+        if approval.as_ref().is_some_and(expired_connector_handoff) {
+            RuntimeTransactionEffectProgress::HandoffExpired
+        } else {
+            let connector = approval
+                .as_ref()
+                .and_then(|approval| approval.get("connector_id"))
+                .and_then(Value::as_str)
+                .filter(|connector| !connector.is_empty());
+            let status = approval
+                .as_ref()
+                .and_then(|approval| approval.get("status"))
+                .and_then(Value::as_str);
+            match (status, connector) {
+                (Some("pending" | "approved" | "expired" | "rejected"), Some(connector)) => {
+                    RuntimeTransactionEffectProgress::InConnector(connector.to_string())
+                }
+                (Some("expired" | "rejected"), None) => {
+                    RuntimeTransactionEffectProgress::ClosedWithoutSignature
+                }
+                (Some("pending"), None) => RuntimeTransactionEffectProgress::AwaitingApproval,
+                (Some(_), _) => RuntimeTransactionEffectProgress::Signed,
+                (None, _) => RuntimeTransactionEffectProgress::Unknown,
+            }
+        }
+    };
+    Ok(RuntimeTransactionEffectSnapshot {
+        progress,
+        state: Some(effect.state),
+        tx_hash,
+        mined_status,
+        has_verified_broadcast,
+    })
+}
+
 /// Record the chain provider's corroborated finality verdict for a reverted
 /// creator mint so Start over unlocks cleanly while keeping audit/receipt history.
 pub(in crate::api::gateway) async fn record_finalized_creator_revert(

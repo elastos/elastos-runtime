@@ -1291,6 +1291,7 @@ pub(in crate::api) mod cs_child_saves;
 #[cfg(unix)]
 mod custody;
 mod documents;
+mod earnings_resale;
 mod esp;
 mod fee_replacement_route;
 mod frontdoor;

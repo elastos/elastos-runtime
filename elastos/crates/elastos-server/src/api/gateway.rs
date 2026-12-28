@@ -107,6 +107,8 @@ mod gateway_marketplace_buy_reconcile;
 mod gateway_marketplace_channels;
 #[path = "gateway_marketplace_directory.rs"]
 mod gateway_marketplace_directory;
+#[path = "gateway_marketplace_earnings.rs"]
+mod gateway_marketplace_earnings;
 #[path = "gateway_marketplace_listing.rs"]
 pub(crate) mod gateway_marketplace_listing;
 #[path = "gateway_model_remote.rs"]
@@ -1480,6 +1482,7 @@ fn gateway_router_with_public_viewer(
             "/api/apps/marketplace/pay-tokens",
             get(marketplace_pay_tokens),
         )
+        .merge(gateway_marketplace_earnings::routes())
         // Reachable only with a Services token, which Home stops issuing while
         // Services is hidden (0.8.0; see capsule_is_offered). The share and
         // request backend stays: Inbox approval, grant use and revocation run on
