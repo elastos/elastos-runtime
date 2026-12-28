@@ -21,6 +21,10 @@ import { tmpdir } from "node:os";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import {
+  evaluateCapsuleFrameFailures,
+  measureCapsuleFrame as measureAppCapsuleFrame,
+} from "./lib/home-phone-layout-measurements.mjs";
 
 import { LONG_PRESS_MS } from "../capsules/home-gui/browser/shell-touch.js";
 import { EXTERNAL_LINK_OPEN_GUARD_MS } from "../capsules/home/browser/home-external-link.js";
@@ -875,17 +879,11 @@ const SHELL_SURFACES = [
 
 // Targets and text inside a capsule's own frame, and the size class it landed.
 async function measureCapsuleFrame(page, target) {
-  const capsuleFrame = page.frames().find((candidate) => candidate.url().includes(`/apps/${target}/`));
-  if (!capsuleFrame) {
-    return { capsule: null, capsuleLayout: null };
-  }
-  return {
-    capsule: await capsuleFrame.evaluate(measureSurface, { minTarget: MIN_TARGET_PX, minText: MIN_TEXT_PX }).catch(() => null),
-    capsuleLayout: await capsuleFrame.evaluate(() => ({
-      sharedTheme: Boolean(document.querySelector('script[src*="elastos-theme.js"]')),
-      formFactor: document.documentElement.getAttribute("data-el-form-factor"),
-    })).catch(() => null),
-  };
+  return measureAppCapsuleFrame(page, target, {
+    measureSurface,
+    minTarget: MIN_TARGET_PX,
+    minText: MIN_TEXT_PX,
+  });
 }
 
 // The Dock tile, else the phone Home grid icon, else the launcher card.
@@ -3667,21 +3665,14 @@ const CAPSULE_TARGET_BASELINE = {
 };
 
 function shellFailures(run) {
-  const failures = [];
+  const failures = evaluateCapsuleFrameFailures(run, {
+    expectedTargets: FIRST_PARTY_APPS.map(([target]) => target),
+    expectedFormFactors: EXPECTED_CAPSULE_FORM_FACTOR,
+    targetBaselines: CAPSULE_TARGET_BASELINE,
+    minTargetPx: MIN_TARGET_PX,
+  });
   const baseline = BASELINE[run.profile] || {};
   for (const surface of run.surfaces) {
-    const layout = surface.capsuleLayout;
-    if (layout?.sharedTheme && layout.formFactor !== EXPECTED_CAPSULE_FORM_FACTOR[run.profile]) {
-      failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule frame form factor ${layout.formFactor} (expected ${EXPECTED_CAPSULE_FORM_FACTOR[run.profile]})`);
-    }
-    const capsuleLimit = CAPSULE_TARGET_BASELINE[run.profile]?.[surface.target];
-    const capsuleSmall = surface.capsule?.smallTargets.length ?? 0;
-    if (capsuleLimit !== undefined && surface.capsule?.overflow) {
-      failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule horizontal overflow`);
-    }
-    if (capsuleLimit !== undefined && capsuleSmall > capsuleLimit) {
-      failures.push(`${run.engine}/${run.profile}/window:${surface.target}: ${capsuleSmall} capsule targets < ${MIN_TARGET_PX}px (baseline ${capsuleLimit})`);
-    }
     const limits = baseline[surface.surface];
     if (!limits) continue;
     const label = `${run.engine}/${run.profile}/${surface.surface}${surface.target ? `:${surface.target}` : ""}`;
