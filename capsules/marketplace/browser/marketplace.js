@@ -56,7 +56,7 @@ import {
 // The controls each Explore card offers, from what the page knows.
 import { cardMenuMarkup, catalogCardControl, catalogSecondaryActions, formatBadge } from "./src/market-card.js";
 // Shops cards from the channel list alone.
-import { elaCityChannelUrl, shopActionMarkup, shopFromAnswer } from "./src/shop-card.js";
+import { elaCityChannelUrl, isSubscribedShop, shopActionMarkup, shopFromAnswer } from "./src/shop-card.js?v=marketplace-20261228a";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js?v=marketplace-20261218c";
 import { createInlineOfferPreview, createPreviewDialog, publicPreview } from "./src/listing-preview.js";
@@ -78,6 +78,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       contentReader.setToken(token);
       detailModels?.setToken(token);
       homeToken = token;
+      if (typeof syncLibraryShortcuts === "function") syncLibraryShortcuts();
     },
   });
 
@@ -115,6 +116,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     shopsNeedsApproval: false,
     shopsUnavailable: false,
     shopsAwaitingApproval: false,
+    shopsFilter: "all",
     selectedShop: "",
     importLinkOpen: false,
     // The group a person opened from a "See all" link, or "" for the shelf.
@@ -266,11 +268,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     feeReplacementDialog: document.querySelector("#fee-replacement-dialog"),
     searchInput: document.querySelector("#search-input"),
     mediaHead: document.querySelector("#media-head"),
+    mediaNavGroup: document.querySelector("#media-nav-group"),
     mediaTabs: document.querySelector("#media-tabs"),
+    mediaSubscriptionsShortcut: document.querySelector("#media-subscriptions-shortcut"),
+    mediaLibraryShortcut: document.querySelector("#media-library-shortcut"),
     mediaViewPicker: document.querySelector("#media-view-picker"),
     mediaViewTrigger: document.querySelector("#media-view-trigger"),
     mediaViewLabel: document.querySelector("#media-view-label"),
     mediaViewMenu: document.querySelector("#media-view-menu"),
+    mediaViewLibrary: document.querySelector("#media-view-library"),
     mediaToolbar: document.querySelector("#media-toolbar"),
     mediaChips: document.querySelector("#media-chips"),
     mediaOptionsToggle: document.querySelector("#media-options-toggle"),
@@ -363,6 +369,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // The app that makes a listing. Named once: this app launches it, and never
   // pretends to do its work.
   const CREATOR_CAPSULE_ID = "creator";
+  const LIBRARY_CAPSULE_ID = "library";
   // A title longer than this is not a title. Bounded because it comes from a
   // document published by whoever minted the item.
   const MAX_LISTING_TITLE_CHARS = 120;
@@ -498,6 +505,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
       });
     });
+    els.mediaSubscriptionsShortcut?.addEventListener("click", () => {
+      openSubscriptions();
+    });
+    els.mediaLibraryShortcut?.addEventListener("click", () => {
+      openLibrary();
+    });
     els.mediaViewTrigger?.addEventListener("click", (event) => {
       event.stopPropagation();
       const opening = Boolean(els.mediaViewMenu?.hidden);
@@ -511,8 +524,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       node.addEventListener("click", (event) => {
         event.stopPropagation();
         closeMediaPopovers();
+        if (node.dataset.mediaView === "subscriptions") {
+          openSubscriptions();
+          return;
+        }
         selectMediaTab(node.dataset.mediaView);
       });
+    });
+    els.mediaViewLibrary?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openLibrary();
     });
     els.mediaOptionsToggle?.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -580,7 +601,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ) {
         return;
       }
-      const items = [...document.querySelectorAll(".store-nav-item")];
+      const items = [...document.querySelectorAll(".store-nav-item")]
+        .filter((node) => !node.hidden && !node.closest("[hidden]"));
       if (!items.length) {
         return;
       }
@@ -597,7 +619,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         : Math.max(0, index - 1);
       const item = items[next];
       item.focus();
-      selectDestination(item.dataset.destination);
+      if (item.dataset.destination && !item.dataset.mediaTab) {
+        selectDestination(item.dataset.destination);
+      } else if (item.dataset.mediaTab) {
+        userSelectedDestination = true;
+        if (state.destination !== "media") {
+          selectDestination("media", { silent: true });
+          selectMediaTab(item.dataset.mediaTab, { force: true });
+        } else {
+          selectMediaTab(item.dataset.mediaTab);
+        }
+      }
     });
     document.addEventListener("click", (event) => {
       if (!event.target.closest(".menu")) {
@@ -1396,12 +1428,64 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     openPendingModelDetail();
   }
 
+  function canLaunchHomeTarget() {
+    return Boolean(String(homeToken || "").trim() && homeParentOrigin && window.top && window.top !== window);
+  }
+
+  function canOpenLibrary() {
+    if (!state.protectedContent || state.appLoading || state.appLoadError || !canLaunchHomeTarget()) {
+      return false;
+    }
+    const library = state.apps.find((app) => app.id === LIBRARY_CAPSULE_ID);
+    return Boolean(library && library.installed && library.launchable && library.launchTarget);
+  }
+
+  function syncLibraryShortcuts() {
+    const available = canOpenLibrary();
+    if (els.mediaLibraryShortcut) {
+      els.mediaLibraryShortcut.hidden = !available;
+    }
+    if (els.mediaViewLibrary) {
+      els.mediaViewLibrary.hidden = !available;
+    }
+  }
+
+  function openLibrary() {
+    if (!canOpenLibrary()) {
+      return;
+    }
+    closeMediaPopovers();
+    openApp(LIBRARY_CAPSULE_ID);
+  }
+
+  function openSubscriptions() {
+    if (!state.protectedContent) {
+      return;
+    }
+    userSelectedDestination = true;
+    state.shopsFilter = "subscribed";
+    state.selectedShop = "";
+    if (state.destination !== "media") {
+      selectDestination("media", { silent: true });
+    }
+    selectMediaTab("shops", { force: true, shopsFilter: "subscribed" });
+  }
+
   function syncProtectedContent() {
     document.querySelectorAll('[data-destination="media"]').forEach((node) => {
       node.hidden = !state.protectedContent;
     });
+    if (els.mediaNavGroup) {
+      els.mediaNavGroup.hidden = !state.protectedContent;
+    }
     if (els.mediaTabs) {
       els.mediaTabs.hidden = !state.protectedContent;
+    }
+    if (els.mediaSubscriptionsShortcut) {
+      els.mediaSubscriptionsShortcut.hidden = !state.protectedContent;
+    }
+    if (typeof syncLibraryShortcuts === "function") {
+      syncLibraryShortcuts();
     }
     if (els.storeModeSwitch) {
       els.storeModeSwitch.hidden = !state.protectedContent;
@@ -1414,7 +1498,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function mediaViewLabel(tab) {
-    if (tab === "shops") return "Channels";
+    if (tab === "shops") return state.shopsFilter === "subscribed" ? "Subscriptions" : "Channels";
     if (tab === "mine") return "My listings";
     return "Feed";
   }
@@ -1447,6 +1531,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     state.destination = normalizeDestination(id);
     if (state.destination !== "media") {
       state.selectedShop = "";
+      state.shopsFilter = "all";
     }
     if (state.destination === "models" && !state.sharedLoaded) void loadSharedModels();
     document.querySelectorAll("[data-destination]").forEach((node) => {
@@ -1543,8 +1628,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return button?.closest(".card");
   }
 
-  function selectMediaTab(id, { force = false } = {}) {
+  function selectMediaTab(id, { force = false, shopsFilter = "all" } = {}) {
     const next = normalizeMediaTab(id);
+    const nextShopsFilter = next === "shops" && shopsFilter === "subscribed" ? "subscribed" : "all";
+    const previousTab = state.mediaTab;
     if (!force && next === state.mediaTab && next !== "mine") {
       // The tab a person is already on still takes them back to the whole of
       // it. Pressing Explore while inside one of its sections is how anyone
@@ -1554,6 +1641,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         state.exploreFilter = "all";
         refreshCatalogForView();
         renderSections();
+      } else if (next === "shops" && (state.shopsFilter !== nextShopsFilter || state.selectedShop)) {
+        state.shopsFilter = nextShopsFilter;
+        state.selectedShop = "";
+        if (els.storeTitle && state.destination === "media") {
+          els.storeTitle.textContent = mediaViewLabel(state.mediaTab);
+        }
+        syncMediaTabSelection();
+        renderSections();
       }
       return;
     }
@@ -1561,6 +1656,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     state.exploreGroup = "";
     state.exploreFilter = "all";
     state.selectedShop = "";
+    state.shopsFilter = nextShopsFilter;
     closeMediaPopovers();
     if (els.storeTitle && state.destination === "media") {
       els.storeTitle.textContent = mediaViewLabel(state.mediaTab);
@@ -1570,7 +1666,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // The surface a person left must not still be in the page while the one
     // they chose is loading. It is hidden rather than gone otherwise, which
     // leaves a shelf of items sitting underneath the word "Shops".
-    els.storeSections.innerHTML = "";
+    if (previousTab !== next || (next === "shops" && !state.shopsLoaded)) {
+      els.storeSections.innerHTML = "";
+    }
     reloadMyListings();
     // Asked for the first time the person looks, and not before: asking is
     // what raises the approval request, and a Home whose owner never opened
@@ -1644,9 +1742,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (state.shopsNeedsApproval) {
         return "Channels need your approval.";
       }
-      return state.shopsUnavailable
-        ? "Channel list unavailable."
-        : `${state.shops.length} ${state.shops.length === 1 ? "channel" : "channels"}.`;
+      if (state.shopsUnavailable) {
+        return "Channel list unavailable.";
+      }
+      if (state.shopsFilter === "subscribed") {
+        const subscribed = state.shops.filter(isSubscribedShop).length;
+        return `${subscribed} ${subscribed === 1 ? "subscription" : "subscriptions"} in this list.`;
+      }
+      return `${state.shops.length} ${state.shops.length === 1 ? "channel" : "channels"}.`;
     }
     const mine = state.mediaListings.filter((listing) => listing.accessState === "creator").length;
     const total = exploreSourceItems().length;
@@ -1681,18 +1784,28 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function syncMediaTabSelection() {
     const onMedia = state.destination === "media";
+    const onSubscriptions = onMedia && state.mediaTab === "shops" && state.shopsFilter === "subscribed";
     els.mediaTabs.querySelectorAll("[data-media-tab]").forEach((node) => {
-      const selected = onMedia && node.dataset.mediaTab === state.mediaTab;
+      const selected = onMedia
+        && node.dataset.mediaTab === state.mediaTab
+        && !(node.dataset.mediaTab === "shops" && onSubscriptions);
       node.classList.toggle("selected", selected);
       node.setAttribute("aria-selected", selected ? "true" : "false");
       if (selected) node.setAttribute("aria-current", "page");
       else node.removeAttribute("aria-current");
     });
+    if (els.mediaSubscriptionsShortcut) {
+      els.mediaSubscriptionsShortcut.classList.toggle("selected", onSubscriptions);
+      if (onSubscriptions) els.mediaSubscriptionsShortcut.setAttribute("aria-current", "page");
+      else els.mediaSubscriptionsShortcut.removeAttribute("aria-current");
+    }
     if (els.mediaViewLabel) {
       els.mediaViewLabel.textContent = mediaViewLabel(state.mediaTab);
     }
     els.mediaViewMenu?.querySelectorAll("[data-media-view]").forEach((node) => {
-      const checked = node.dataset.mediaView === state.mediaTab;
+      const checked = onSubscriptions
+        ? node.dataset.mediaView === "subscriptions"
+        : node.dataset.mediaView === state.mediaTab;
       node.setAttribute("aria-checked", checked ? "true" : "false");
       node.classList.toggle("selected", checked);
     });
@@ -1955,6 +2068,34 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     renderExploreSections();
   }
 
+  function applyShopsFilter(nextFilter, { clearSearch = false } = {}) {
+    state.shopsFilter = nextFilter === "subscribed" ? "subscribed" : "all";
+    state.selectedShop = "";
+    if (clearSearch) {
+      state.search = "";
+      if (els.searchInput) {
+        els.searchInput.value = "";
+      }
+    }
+    if (els.storeTitle && state.destination === "media") {
+      els.storeTitle.textContent = mediaViewLabel(state.mediaTab);
+    }
+    syncMediaTabSelection();
+    renderSections();
+  }
+
+  function renderShopsFilterBar() {
+    const subscribed = state.shopsFilter === "subscribed";
+    return `
+      <div class="channels-toolbar">
+        <div class="chips" role="group" aria-label="Filter channels">
+          <button class="chip" type="button" data-action="shops-filter" data-shops-filter="all" aria-pressed="${subscribed ? "false" : "true"}">All</button>
+          <button class="chip" type="button" data-action="shops-filter" data-shops-filter="subscribed" aria-pressed="${subscribed ? "true" : "false"}">Subscribed</button>
+        </div>
+      </div>
+    `;
+  }
+
   // Four answers, and each one says which it is. An unapproved read, an index
   // that could not be reached and a market with nothing in it look identical
   // on screen unless the page insists on telling them apart.
@@ -2000,15 +2141,32 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       state.selectedShop = "";
     }
+    const filterBar = renderShopsFilterBar();
+    const subscribedOnly = state.shopsFilter === "subscribed";
     if (!shops.length) {
-      els.storeSections.innerHTML = emptyState(
-        state.search ? "No results" : "No channels listed",
-        state.search ? "Try a different search." : "The index answered with no channels.",
-        icons.package,
-      );
+      els.storeSections.innerHTML = `
+        ${filterBar}
+        ${emptyState(
+          state.search
+            ? "No results"
+            : subscribedOnly
+            ? "No subscriptions found in this list"
+            : "No channels listed",
+          state.search
+            ? (subscribedOnly ? "Try a different search or show all channels in this list." : "Try a different search.")
+            : subscribedOnly
+            ? "Only channels in this list can appear here. Check your active wallet or browse all channels."
+            : "The index answered with no channels.",
+          icons.package,
+        )}
+        ${subscribedOnly ? `<div class="store-empty-actions"><button type="button" class="store-pill" data-action="shops-filter" data-shops-filter="all" data-clear-search="true">Show all channels</button></div>` : ""}
+      `;
+      bindAppActions(els.storeSections);
       return;
     }
     els.storeSections.innerHTML = `
+      ${filterBar}
+      ${subscribedOnly ? `<p class="store-inline-note" data-shops-scope-note>Showing subscriptions in this channel list.</p>` : ""}
       <section class="store-section">
         <div class="store-row-grid">
           ${shops.map(renderShopRow).join("")}
@@ -2045,9 +2203,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const categories = shop.categories
       .map((category) => `<span class="store-row-fact">${escapeHtml(channelCategoryLabel(category))}</span>`)
       .join("");
+    const backLabel = state.shopsFilter === "subscribed" ? "&larr; Subscribed channels" : "&larr; All channels";
     els.storeSections.innerHTML = `
       <section class="store-section channel-detail">
-        <button type="button" class="store-see-all channel-detail-back" data-action="all-channels">&larr; All channels</button>
+        <button type="button" class="store-see-all channel-detail-back" data-action="all-channels">${backLabel}</button>
         <div class="channel-detail-head">
           ${shopIconHtml(shop)}
           <div class="channel-detail-copy">
@@ -2071,7 +2230,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function filteredShops() {
+    const subscribedOnly = state.shopsFilter === "subscribed";
     return state.shops.filter((shop) => {
+      if (subscribedOnly && !isSubscribedShop(shop)) {
+        return false;
+      }
       if (!state.search) {
         return true;
       }
@@ -5496,6 +5659,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
         if (action === "open-creator") {
           openApp(CREATOR_CAPSULE_ID);
+        }
+        if (action === "shops-filter") {
+          applyShopsFilter(target.dataset.shopsFilter, {
+            clearSearch: target.dataset.clearSearch === "true",
+          });
         }
         if (action === "open-inbox") {
           openInboxFromMarketplace(target.dataset.requestId || "", {

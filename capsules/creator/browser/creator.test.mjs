@@ -3053,3 +3053,79 @@ test("captureDraft awaits in-flight cover preparation before reading customThumb
   const thumbIdx = body.indexOf("thumbnail: customThumbnail");
   assert(awaitIdx > 0 && awaitIdx < thumbIdx, "captureDraft must await coverPreparePromise before serializing thumbnail");
 });
+
+test("studioStepStates keeps all steps complete after listing while preserving real pre-publish validation", () => {
+  assert.deepEqual(
+    creator.studioStepStates({
+      listed: false,
+      chooseReady: false,
+      describeReady: false,
+      legalAttested: false,
+    }),
+    [
+      ["step-choose", false],
+      ["step-describe", false],
+      ["step-publish", false],
+      ["step-done", false],
+    ],
+  );
+  assert.deepEqual(
+    creator.studioStepStates({
+      listed: false,
+      chooseReady: true,
+      describeReady: false,
+      legalAttested: false,
+    }),
+    [
+      ["step-choose", true],
+      ["step-describe", false],
+      ["step-publish", false],
+      ["step-done", false],
+    ],
+  );
+  assert.deepEqual(
+    creator.studioStepStates({
+      listed: false,
+      chooseReady: true,
+      describeReady: true,
+      legalAttested: true,
+    }),
+    [
+      ["step-choose", true],
+      ["step-describe", true],
+      ["step-publish", true],
+      ["step-done", false],
+    ],
+  );
+  // Failed or pending publish after edits: real validation still governs steps.
+  assert.deepEqual(
+    creator.studioStepStates({
+      listed: false,
+      chooseReady: false,
+      describeReady: true,
+      legalAttested: true,
+    }),
+    [
+      ["step-choose", false],
+      ["step-describe", true],
+      ["step-publish", false],
+      ["step-done", false],
+    ],
+  );
+  // After a successful listing, all steps stay complete even if source is cleared,
+  // title was left blank (defaulted), or channel/pool/attestation state changes.
+  assert.deepEqual(
+    creator.studioStepStates({
+      listed: true,
+      chooseReady: false,
+      describeReady: false,
+      legalAttested: false,
+    }),
+    [
+      ["step-choose", true],
+      ["step-describe", true],
+      ["step-publish", true],
+      ["step-done", true],
+    ],
+  );
+});

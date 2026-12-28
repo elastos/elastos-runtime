@@ -918,6 +918,273 @@ async function run() {
     assert.equal(await frame.locator("#submit-button").isEnabled(), true, "Publish must unlock after pool refresh recovers");
     customChannelsHandler = null;
 
+    // Regression #3: USDC "Listed for sale." receipt must mark Choose, Describe, Publish, and Done
+    // all complete even when Library handoff source is cleared or channel/pool state changes after
+    // listing, while preserving real validation in failed/retry cases and reset/next item.
+    const usdcToken = { symbol: "USDC", decimals: 6, address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913" };
+    payTokens = [usdcToken, originalToken];
+    let usdcChannelsMode = "ready";
+    customChannelsHandler = async (_req, res) => {
+      if (usdcChannelsMode === "empty") {
+        json(res, { channels: [], payTokens: [originalToken], pools: [], poolStartupState: "inactive" });
+        return;
+      }
+      json(res, {
+        channels: [{ name: "Studio", address: channel }],
+        payTokens,
+        pools: [{ pool_did: "did:key:fixture", label: "Test pool" }],
+        poolStartupState: "connected",
+      });
+    };
+    const readStepperState = () => frame.evaluate(() => {
+      const nav = document.querySelector("#studio-stepper");
+      const items = [...(nav?.querySelectorAll(".stepper-item") || [])].map((btn) => {
+        const target = btn.dataset.stepTarget;
+        const card = target ? document.getElementById(target) : null;
+        const num = btn.querySelector(".stepper-num");
+        const label = btn.querySelector(".stepper-label")?.textContent?.trim() || "";
+        return {
+          target,
+          label,
+          done: btn.classList.contains("done"),
+          active: btn.classList.contains("active"),
+          disabled: btn.disabled,
+          ariaCurrent: btn.getAttribute("aria-current"),
+          cardComplete: Boolean(card?.classList.contains("step-complete")),
+          cardActive: Boolean(card?.classList.contains("active")),
+          numBg: num ? getComputedStyle(num).backgroundColor : "",
+        };
+      });
+      return {
+        ariaLabel: nav?.getAttribute("aria-label") || "",
+        items,
+      };
+    });
+
+    const usdcUrl = new URL(frame.url());
+    usdcUrl.searchParams.set("library_uri", "localhost://Users/test/usdc-release.pdf");
+    usdcUrl.searchParams.set("library_revision", "rev1");
+    usdcUrl.searchParams.set("reload", "usdc-stepper-success");
+    fileRevision = "rev1";
+    await frame.goto(usdcUrl.href);
+    const usdcUnfinishedShown = await frame.locator("#unfinished-dialog").waitFor({ state: "visible", timeout: 5000 }).then(() => true).catch(() => false);
+    if (usdcUnfinishedShown) {
+      await frame.locator("#unfinished-close").click();
+    }
+    await frame.locator("#channel").selectOption(channel);
+    await frame.locator('[data-method="buy_once"]').click();
+    await frame.locator("#currency").selectOption("USDC");
+    await frame.locator("#price-input").fill("5");
+    await frame.locator("#copies-input").fill("3");
+
+    // Pre-publish real validation: Choose done, Describe incomplete (blank title), Publish incomplete, Done disabled.
+    const preDescribeState = await readStepperState();
+    assert.equal(preDescribeState.ariaLabel, "Creator steps");
+    assert.deepEqual(
+      preDescribeState.items.map((s) => s.label),
+      ["Choose", "Describe", "Publish", "Done"],
+    );
+    assert.deepEqual(
+      preDescribeState.items.map((s) => [s.target, s.done, s.disabled, s.ariaCurrent]),
+      [
+        ["step-choose", true, false, "step"],
+        ["step-describe", false, false, null],
+        ["step-publish", false, false, null],
+        ["step-done", false, true, null],
+      ],
+    );
+
+    await frame.locator("#btn-to-step-2").click();
+    await frame.locator("#title").fill("USDC Paid Release");
+    await frame.locator("#btn-to-step-3").click();
+    await frame.locator("#legal-attest").check();
+
+    // Failed attempt first: step-done must stay incomplete & disabled, and invalidating Choose must clear done.
+    let usdcPublishAttempts = 0;
+    customPublishHandler = async (_body, _req, res) => {
+      usdcPublishAttempts += 1;
+      if (usdcPublishAttempts === 1) {
+        json(res, { status: "error", code: "library_error", message: "Simulated wallet rejection" }, 400);
+        return;
+      }
+      json(res, {
+        status: "ok",
+        data: {
+          listing_uri,
+          terms: {
+            access_method: "buy_once",
+            copies: "0x3",
+            price: "5000000",
+            pay_token: usdcToken.address,
+            channel,
+          },
+          content_security: {
+            mint_id,
+            asset_mime: "application/pdf",
+            status: "runtime_custody_available",
+            terms: {
+              copies: "0x3",
+              price: "5000000",
+              pay_token: usdcToken.address,
+            },
+          },
+          object: {
+            uri: "localhost://Users/test/Creator/usdc-release.ddrm",
+            metadata: { protected_content: { mint_id, asset_mime: "application/pdf" } },
+          },
+        },
+      });
+    };
+
+    await frame.locator("#submit-button").click();
+    await frame.locator("#status-text.err").filter({ hasText: /wallet rejection/i }).waitFor({ timeout: 5000 });
+    const afterFailureState = await readStepperState();
+    assert.deepEqual(
+      afterFailureState.items.map((s) => [s.target, s.done, s.disabled, s.ariaCurrent]),
+      [
+        ["step-choose", true, false, null],
+        ["step-describe", true, false, null],
+        ["step-publish", true, false, "step"],
+        ["step-done", false, true, null],
+      ],
+    );
+
+    // Real validation during retry: invalid price clears Choose & Publish done state; fixing restores them.
+    await frame.locator('[data-step-target="step-choose"]').click();
+    await frame.locator("#price-input").fill("0.");
+    const invalidRetryState = await readStepperState();
+    assert.deepEqual(
+      invalidRetryState.items.map((s) => [s.target, s.done]),
+      [
+        ["step-choose", false],
+        ["step-describe", true],
+        ["step-publish", false],
+        ["step-done", false],
+      ],
+    );
+    await frame.locator("#price-input").fill("5");
+    await frame.locator('[data-step-target="step-publish"]').click();
+
+    // Retry succeeds: publishWithProgress clears resumeTarget before showSuccess ("Listed for sale.").
+    await frame.locator("#submit-button").click();
+    await frame.locator("#step-done.active #success-title").waitFor({ state: "visible", timeout: 10000 });
+    assert.equal(await frame.locator("#success-title").innerText(), "Listed for sale.");
+
+    const assertAllStepsGreenAndAccessible = async (contextLabel) => {
+      const state = await readStepperState();
+      assert.equal(state.ariaLabel, "Creator steps", `${contextLabel}: aria-label`);
+      assert.deepEqual(
+        state.items.map((s) => s.label),
+        ["Choose", "Describe", "Publish", "Done"],
+        `${contextLabel}: labels`,
+      );
+      assert.deepEqual(
+        state.items.map((s) => [s.target, s.done, s.cardComplete, s.disabled, s.ariaCurrent]),
+        [
+          ["step-choose", true, true, false, null],
+          ["step-describe", true, true, false, null],
+          ["step-publish", true, true, false, null],
+          ["step-done", true, true, false, "step"],
+        ],
+        `${contextLabel}: all four steps must be complete with Done active`,
+      );
+      const doneBg = state.items[3].numBg;
+      assert(doneBg && doneBg !== "rgba(0, 0, 0, 0)", `${contextLabel}: Done pill should have green fill, got ${doneBg}`);
+      for (const item of state.items) {
+        assert.equal(
+          item.numBg,
+          doneBg,
+          `${contextLabel}: ${item.target} num background (${item.numBg}) must match Done green (${doneBg})`,
+        );
+      }
+    };
+
+    await assertAllStepsGreenAndAccessible("USDC receipt immediately after listing");
+
+    // Simulate post-success channel/pool state change and blanked title; success state must stay consistent.
+    usdcChannelsMode = "empty";
+    await frame.evaluate(() => {
+      const ch = document.querySelector("#channel");
+      if (ch) {
+        ch.value = "";
+        ch.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      const title = document.querySelector("#title");
+      if (title) {
+        title.value = "";
+        title.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      const poolRefresh = document.querySelector("#pool-refresh-button");
+      if (poolRefresh) poolRefresh.click();
+    });
+    await frame.waitForTimeout(250);
+    assert.equal(await frame.locator("#success-title").innerText(), "Listed for sale.");
+    await assertAllStepsGreenAndAccessible("USDC receipt after channel/pool/title state change");
+
+    // Check 320px, 390px, and desktop (1040px) layout on the "Listed for sale." receipt.
+    for (const [label, viewport] of [
+      ["320px", { width: 320, height: PHONE_VIEWPORT.height }],
+      ["390px", { width: 390, height: PHONE_VIEWPORT.height }],
+      ["desktop", { width: 1040, height: 720 }],
+    ]) {
+      await page.setViewportSize(viewport);
+      await setPhoneFormFactor(frame, viewport.width <= 430);
+      await assertAllStepsGreenAndAccessible(`USDC receipt at ${label}`);
+      const layout = await frame.evaluate(() => {
+        const nav = document.querySelector("#studio-stepper");
+        const navRect = nav?.getBoundingClientRect();
+        const rects = [...(nav?.querySelectorAll(".stepper-item") || [])].map((el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            target: el.dataset.stepTarget,
+            left: r.left,
+            right: r.right,
+            width: r.width,
+            height: r.height,
+          };
+        });
+        let overlaps = false;
+        for (let i = 1; i < rects.length; i += 1) {
+          if (rects[i].left < rects[i - 1].right - 1) overlaps = true;
+        }
+        return {
+          docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+          stepperOverflow: nav ? nav.scrollWidth > nav.clientWidth + 1 : true,
+          stepperFitsViewport: Boolean(navRect && navRect.right <= window.innerWidth + 1),
+          allVisible: rects.length === 4 && rects.every((r) => r.width > 0 && r.height > 0),
+          overlaps,
+        };
+      });
+      assert.deepEqual(
+        layout,
+        {
+          docOverflow: false,
+          stepperOverflow: false,
+          stepperFitsViewport: true,
+          allVisible: true,
+          overlaps: false,
+        },
+        `Stepper layout check failed at ${label}: ${JSON.stringify(layout)}`,
+      );
+    }
+
+    // Reset / next item must clear all completed steps and re-disable Done.
+    usdcChannelsMode = "ready";
+    await frame.locator("#reset-button").click();
+    const afterResetState = await readStepperState();
+    assert.deepEqual(
+      afterResetState.items.map((s) => [s.target, s.done, s.cardComplete, s.disabled, s.ariaCurrent]),
+      [
+        ["step-choose", false, false, false, "step"],
+        ["step-describe", false, false, false, null],
+        ["step-publish", false, false, false, null],
+        ["step-done", false, false, true, null],
+      ],
+      "Reset for another file must clear all done flags and return to Choose",
+    );
+    customPublishHandler = null;
+    customChannelsHandler = null;
+
     assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join("; ")}`);
     console.log("creator-dialog-layout-smoke: OK");
   } finally {

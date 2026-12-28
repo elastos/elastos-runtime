@@ -626,4 +626,18 @@ assert(
   );
 }
 
+assert(
+  html.includes('id="media-library-shortcut"')
+    && html.includes('id="media-view-library"')
+    && html.includes('id="media-subscriptions-shortcut"')
+    && html.includes('id="media-view-subscriptions"')
+    && js.includes("isSubscribedShop")
+    && js.includes("function canLaunchHomeTarget()")
+    && js.includes("function canOpenLibrary()")
+    && js.includes("function openLibrary()")
+    && js.includes("function openSubscriptions()")
+    && js.includes("function renderShopsFilterBar()"),
+  "Marketplace must expose Home-authorized My Library launch and real subscribed-channel filtering.",
+);
+
 console.log("marketplace-product-behavior-smoke: OK");

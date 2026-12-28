@@ -26,6 +26,8 @@ const marketDownToken = "marketplace-market-down-token";
 const marketUnpricedToken = "marketplace-unpriced-token";
 const marketCardOpenToken = "marketplace-card-open-token";
 const marketSortPaginationToken = "marketplace-sort-pagination-token";
+const marketNavLibraryToken = "marketplace-nav-library-token";
+const marketNavNoSubToken = "marketplace-nav-no-sub-token";
 const mediaCreatorMint = "a".repeat(64);
 const mediaPurchasedMint = "b".repeat(64);
 const mediaAvailableMint = "c".repeat(64);
@@ -977,6 +979,65 @@ function startServer() {
     [mediaEmptyToken]: { catalogFailuresRemaining: 0 },
     [marketRetryToken]: firstLoadScenario(1),
     [marketDownToken]: firstLoadScenario(Number.POSITIVE_INFINITY),
+    [marketNavLibraryToken]: {
+      catalogFailuresRemaining: 0,
+      includeLibraryCapsule: true,
+      channelsNeedApproval: false,
+      channels: [
+        {
+          address: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+          name: "Test CH-3.0-rc7",
+          description: "Public publisher channel",
+          categories: ["audio"],
+          itemsCount: 12,
+          state: "none",
+          plans: [
+            { planId: 0, label: "Monthly", price: "0x2dc6c0", payToken: mediaPayToken, duration: { value: 1, unit: "month" } },
+          ],
+        },
+        {
+          address: "0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0",
+          name: "Owned Channel",
+          itemsCount: 1,
+          state: "owned",
+        },
+        {
+          address: "0x1234567890abcdef1234567890abcdef12345678",
+          name: "Subscribed Channel",
+          description: "Subscribed creator feed",
+          categories: ["video"],
+          itemsCount: 3,
+          state: "subscribed",
+          plans: [
+            { planId: 0, label: "Monthly", price: "0x2dc6c0", payToken: mediaPayToken, duration: { value: 1, unit: "month" } },
+          ],
+        },
+      ],
+      mediaListings: [],
+      catalogItems: [],
+    },
+    [marketNavNoSubToken]: {
+      catalogFailuresRemaining: 0,
+      includeLibraryCapsule: true,
+      channelsNeedApproval: false,
+      channels: [
+        {
+          address: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+          name: "Public Channel",
+          itemsCount: 4,
+          state: "none",
+          plans: [],
+        },
+        {
+          address: "0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0",
+          name: "Owned Channel",
+          itemsCount: 2,
+          state: "owned",
+        },
+      ],
+      mediaListings: [],
+      catalogItems: [],
+    },
     [marketSortPaginationToken]: {
       catalogFailuresRemaining: 0,
       catalogPageSize: 2,
@@ -1215,7 +1276,26 @@ function startServer() {
           json(response, { message: "provider launch failed" }, 500);
           return;
         }
-        json(response, { schema: "elastos.capsules.catalog/v1", capsules: catalogCapsules, model_catalog_state: "verified", policy: { protected_content: true } });
+        const capsules = state[token]?.includeLibraryCapsule
+          ? [
+            ...catalogCapsules,
+            {
+              name: "library",
+              title: "Library",
+              author: "Elastos",
+              description: "Browse local files, folders, and published content.",
+              category: "apps",
+              role: "app",
+              installed: true,
+              launchable: true,
+              launch_target: "library",
+              type: "wasm",
+              trust_state: "local-manifest-signature",
+              signature_state: "manifest-signature-declared",
+            },
+          ]
+          : catalogCapsules;
+        json(response, { schema: "elastos.capsules.catalog/v1", capsules, model_catalog_state: "verified", policy: { protected_content: true } });
         return;
       }
       // The market, as Runtime hands it over: the index's dialect already
@@ -2739,6 +2819,14 @@ async function run() {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const pageErrors = [];
   const consoleErrors = [];
+  const recordConsoleError = (message) => {
+    if (message.type() === "error") {
+      consoleErrors.push({
+        text: message.text(),
+        url: message.location()?.url || "",
+      });
+    }
+  };
   const nonOkResponses = [];
   const requestFailures = [];
   try {
@@ -2760,11 +2848,7 @@ async function run() {
     page.on("pageerror", (error) => {
       pageErrors.push(error?.stack || String(error));
     });
-    page.on("console", (message) => {
-      if (message.type() === "error") {
-        consoleErrors.push(message.text());
-      }
-    });
+    page.on("console", recordConsoleError);
     page.on("response", async (response) => {
       if (response.status() < 400) {
         return;
@@ -3567,6 +3651,43 @@ async function run() {
     );
     await frame.locator('[data-action="all-channels"]').click();
     await frame.locator(".store-row-shop").first().waitFor();
+
+    // Without Library in catalog, the My Library shortcut stays hidden.
+    assert(
+      !(await frame.locator("#media-library-shortcut").isVisible()),
+      "My Library shortcut must stay hidden when Library is not available in catalog",
+    );
+    // Filtering Channels to Subscribed shows only shop.state === 'subscribed',
+    // preserves channel detail/back, and lets the user return to All channels.
+    await frame.locator('[data-action="shops-filter"][data-shops-filter="subscribed"]').click();
+    await frame.locator('.store-row-shop[data-shop="0x1234567890abcdef1234567890abcdef12345678"]').waitFor();
+    assert(
+      (await frame.locator(".store-row-shop").count()) === 1
+        && (await frame.locator("#store-title").textContent())?.trim() === "Subscriptions"
+        && (await frame.locator('[data-action="shops-filter"][data-shops-filter="subscribed"]').getAttribute("aria-pressed")) === "true"
+        && (await frame.locator("#media-subscriptions-shortcut").getAttribute("aria-current")) === "page",
+      "Subscribed filter must show only subscribed channels and reflect active Subscriptions navigation",
+    );
+    await frame.locator('.store-row-shop [data-action="open-channel"]').first().click();
+    await frame.locator(".channel-detail").waitFor();
+    assert(
+      /Subscribed channels/.test((await frame.locator('[data-action="all-channels"]').textContent()) || ""),
+      "Channel detail opened from Subscribed view must offer back to Subscribed channels",
+    );
+    await frame.locator('[data-action="all-channels"]').click();
+    await frame.locator(".store-row-shop").first().waitFor();
+    assert(
+      (await frame.locator(".store-row-shop").count()) === 1
+        && (await frame.locator('[data-action="shops-filter"][data-shops-filter="subscribed"]').getAttribute("aria-pressed")) === "true",
+      "Returning from channel detail must preserve the active Subscribed filter",
+    );
+    await frame.locator('[data-action="shops-filter"][data-shops-filter="all"]').click();
+    await frame.locator(".store-row-shop").nth(2).waitFor();
+    assert(
+      (await frame.locator(".store-row-shop").count()) === 3
+        && (await frame.locator("#store-title").textContent())?.trim() === "Channels",
+      "Switching back to All must restore all channels",
+    );
 
 
     // Making a listing is Creator's job. The tile that launches it belongs to
@@ -5446,7 +5567,7 @@ async function run() {
     state[marketSortPaginationToken].holdMetaTokenOnce = { tokenId: "0x11", gate: slowMetaGate };
     const metaPage = await browser.newPage({ viewport: { width: 1040, height: 900 } });
     metaPage.on("pageerror", (error) => pageErrors.push(String(error)));
-    metaPage.on("console", (message) => { if (message.type() === "error") consoleErrors.push(message.text()); });
+    metaPage.on("console", recordConsoleError);
     metaPage.on("response", (response) => { if (response.status() >= 400) nonOkResponses.push({ url: response.url(), status: response.status(), method: response.request().method(), token: response.request().headers()["x-elastos-home-token"] || "" }); });
     metaPage.on("requestfailed", (request) => requestFailures.push({ url: request.url(), error: request.failure()?.errorText || "failed" }));
     try {
@@ -5543,6 +5664,167 @@ async function run() {
     await raceFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
     await setPhoneFormFactor(raceFrame, false);
 
+    // PC2 navigation shortcuts: authorized My Library launch + Subscriptions
+    // shortcut & Channels filter across desktop, 390px phone, and 320px phone,
+    // plus signed-out/empty and standalone unauthorized gating.
+    const navPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    navPage.on("pageerror", (error) => pageErrors.push(String(error)));
+    navPage.on("console", recordConsoleError);
+    navPage.on("response", (response) => { if (response.status() >= 400) nonOkResponses.push({ url: response.url(), status: response.status(), method: response.request().method(), token: response.request().headers()["x-elastos-home-token"] || "" }); });
+    navPage.on("requestfailed", (request) => requestFailures.push({ url: request.url(), error: request.failure()?.errorText || "failed" }));
+    try {
+      const channelsReadsFor = (tok) => requestLog.filter((entry) =>
+        entry.token === tok && entry.path === "/api/apps/marketplace/channels").length;
+      await navPage.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketNavLibraryToken)}`);
+      const navFrame = await waitForMarketplaceFrame(navPage);
+      await navFrame.locator("#media-library-shortcut").waitFor({ state: "visible" });
+      await navFrame.locator("#media-subscriptions-shortcut").waitFor({ state: "visible" });
+      assert(
+        channelsReadsFor(marketNavLibraryToken) === 0,
+        "Subscriptions shortcut must not trigger a background /channels read before selection",
+      );
+      const libOpenBefore = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target").length;
+      await navFrame.locator("#media-library-shortcut").click();
+      const libOpens = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target");
+      const libOpen = libOpens.at(-1);
+      assert(
+        libOpens.length === libOpenBefore + 1
+          && libOpen?.target === "library"
+          && libOpen.homeToken === marketNavLibraryToken
+          && JSON.stringify(libOpen.keys) === JSON.stringify(["homeToken", "target", "type"]),
+        "My Library shortcut must send the exact authorized Home launch command",
+        libOpen,
+      );
+      await navFrame.locator("#media-subscriptions-shortcut").click();
+      await navFrame.locator('.store-row-shop[data-shop="0x1234567890abcdef1234567890abcdef12345678"]').waitFor();
+      assert(
+        channelsReadsFor(marketNavLibraryToken) === 1
+          && (await navFrame.locator(".store-row-shop").count()) === 1
+          && (await navFrame.locator("#store-title").textContent())?.trim() === "Subscriptions"
+          && /Showing subscriptions in this channel list\./.test((await navFrame.locator("[data-shops-scope-note]").textContent()) || ""),
+        "Subscriptions shortcut must load channels on demand, filter to subscribed channels, and state list scope",
+      );
+      await navFrame.locator("#search-input").fill("Subscribed");
+      assert((await navFrame.locator(".store-row-shop").count()) === 1, "Search must match subscribed channel");
+      await navFrame.locator("#search-input").fill("NoSuchChannelXYZ");
+      await navFrame.locator("#store-sections").filter({ hasText: "No results" }).waitFor();
+      await navFrame.locator('.store-empty-actions [data-action="shops-filter"][data-clear-search="true"]').click();
+      await navFrame.locator(".store-row-shop").nth(2).waitFor();
+      assert(
+        (await navFrame.locator("#search-input").inputValue()) === ""
+          && (await navFrame.locator(".store-row-shop").count()) === 3,
+        "Empty-state Show all channels must clear the no-match search and reveal all loaded channels",
+      );
+      await navFrame.locator("#media-subscriptions-shortcut").click();
+      await navFrame.locator(".store-row-shop").first().waitFor();
+
+      // Verify 390px phone and 320px narrow phone layouts & interactions.
+      for (const vp of [{ width: 390, height: 844 }, { width: 320, height: 640 }]) {
+        await navPage.setViewportSize(vp);
+        await waitForFrameWidth(navFrame, vp.width);
+        await setPhoneFormFactor(navFrame, true);
+        await navFrame.locator("#media-view-trigger").click();
+        await navFrame.locator("#media-view-menu").waitFor({ state: "visible" });
+        const menuButtons = await navFrame.locator("#media-view-menu button:visible").evaluateAll((nodes) =>
+          nodes.map((node) => ({
+            text: node.textContent?.trim() || "",
+            height: Math.round(node.getBoundingClientRect().height),
+          })),
+        );
+        assert(
+          menuButtons.map((b) => b.text).join("|") === "Feed|Channels|Subscriptions|My listings|My Library"
+            && menuButtons.every((b) => b.height >= 44),
+          `Phone media view menu at ${vp.width}px must expose Subscriptions and My Library as >= 44px targets`,
+          menuButtons,
+        );
+        const beforeMenuLib = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target").length;
+        await navFrame.locator("#media-view-library").click();
+        const afterMenuLib = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target");
+        assert(
+          afterMenuLib.length === beforeMenuLib + 1 && afterMenuLib.at(-1)?.target === "library",
+          `Phone view menu My Library at ${vp.width}px must launch Library through Home`,
+          afterMenuLib.at(-1),
+        );
+        await navFrame.locator("#media-view-trigger").click();
+        await navFrame.locator("#media-view-subscriptions").click();
+        await navFrame.locator(".store-row-shop").first().waitFor();
+        const subOverflow = await navFrame.evaluate(() => ({
+          label: document.getElementById("media-view-label")?.textContent?.trim() || "",
+          overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          scrollW: document.documentElement.scrollWidth,
+          innerW: window.innerWidth,
+        }));
+        assert(
+          subOverflow.label === "Subscriptions" && !subOverflow.overflowX,
+          `Phone Subscriptions at ${vp.width}px must fit without horizontal overflow`,
+          subOverflow,
+        );
+        await navFrame.locator('[data-action="shops-filter"][data-shops-filter="all"]').click();
+        await navFrame.locator(".store-row-shop").nth(2).waitFor();
+        const allOverflow = await navFrame.evaluate(() => ({
+          overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          scrollW: document.documentElement.scrollWidth,
+          innerW: window.innerWidth,
+        }));
+        assert(
+          !allOverflow.overflowX,
+          `Phone All channels at ${vp.width}px must fit without horizontal overflow`,
+          allOverflow,
+        );
+        await navFrame.locator('[data-el-drawer-toggle="store-sidebar"]').click();
+        await navFrame.locator('#store-sidebar[data-el-drawer-state="open"]').waitFor();
+        const drawerItems = await navFrame.locator("#media-subscriptions-shortcut, #media-library-shortcut").evaluateAll((nodes) =>
+          nodes.map((node) => ({
+            id: node.id,
+            visible: node.getBoundingClientRect().height > 0,
+            height: Math.round(node.getBoundingClientRect().height),
+          })),
+        );
+        assert(
+          drawerItems.length === 2 && drawerItems.every((item) => item.visible && item.height >= 44),
+          `Phone drawer at ${vp.width}px must expose Subscriptions and My Library as >= 44px targets`,
+          drawerItems,
+        );
+        const beforeDrawerLib = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target").length;
+        await navFrame.locator("#media-library-shortcut").click();
+        const afterDrawerLib = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target");
+        assert(
+          afterDrawerLib.length === beforeDrawerLib + 1 && afterDrawerLib.at(-1)?.target === "library",
+          `Phone drawer My Library at ${vp.width}px must launch Library through Home`,
+          afterDrawerLib.at(-1),
+        );
+      }
+
+      // Signed-out / zero-subscriptions state: excludes owned & none, offers Show all channels.
+      await navPage.setViewportSize({ width: 1280, height: 900 });
+      await navPage.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketNavNoSubToken)}`);
+      const noSubFrame = await waitForMarketplaceFrame(navPage);
+      await noSubFrame.locator("#media-subscriptions-shortcut").waitFor({ state: "visible" });
+      await noSubFrame.locator("#media-subscriptions-shortcut").click();
+      await noSubFrame.locator("#store-sections").filter({ hasText: "No subscriptions found in this list" }).waitFor();
+      assert(
+        (await noSubFrame.locator(".store-row-shop").count()) === 0,
+        "Owned and unsubscribed channels must not appear under Subscriptions",
+      );
+      await noSubFrame.locator('.store-empty-actions [data-action="shops-filter"][data-clear-search="true"]').click();
+      await noSubFrame.locator(".store-row-shop").nth(1).waitFor();
+      assert(
+        (await noSubFrame.locator(".store-row-shop").count()) === 2,
+        "Show all channels from empty Subscriptions must reveal all channels",
+      );
+
+      // Standalone / missing Home authorization: My Library shortcuts stay hidden.
+      await navPage.goto(`http://127.0.0.1:${port}/apps/marketplace/`);
+      await navPage.locator("#store-title").waitFor();
+      assert(
+        !(await navPage.locator("#media-library-shortcut").isVisible())
+          && !(await navPage.locator("#media-view-library").isVisible()),
+        "Standalone Marketplace without Home authorization must hide My Library shortcuts",
+      );
+    } finally {
+      await navPage.close();
+    }
+
     assert(notFoundPaths.length === 0, "Marketplace layout smoke hit unexpected fixture paths", notFoundPaths);
     // An item that published no metadata document answers 404, and the shelf
     // renders its file name instead. That is an expected answer rather than a
@@ -5580,6 +5862,10 @@ async function run() {
     );
     assert(pageErrors.length === 0, "Marketplace layout smoke saw page errors", pageErrors);
     const expectedConsoleError = "Failed to load resource: the server responded with a status of 500 (Internal Server Error)";
+    const expectedConsole500Urls = [
+      `http://127.0.0.1:${port}/api/capsules/catalog`,
+      `http://127.0.0.1:${port}/api/provider/object/list_runtime_custody`,
+    ];
     const expectedMetadataMiss = "Failed to load resource: the server responded with a status of 404 (Not Found)";
     const expectedListingRefusals = [
       "Failed to load resource: the server responded with a status of 400 (Bad Request)",
@@ -5587,13 +5873,18 @@ async function run() {
       "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
     ];
     assert(listingRefusals.length === 4, "Each deliberate listing refusal must be answered once", listingRefusals);
+    const console500Errors = consoleErrors.filter((entry) => entry.text === expectedConsoleError);
     const unexpectedConsoleErrors = consoleErrors.filter(
-      (entry) => entry !== expectedConsoleError && entry !== expectedMetadataMiss && !expectedListingRefusals.includes(entry),
+      (entry) => entry.text !== expectedConsoleError
+        && entry.text !== expectedMetadataMiss
+        && !expectedListingRefusals.includes(entry.text),
     );
+    const observedConsole500Urls = [...new Set(console500Errors.map((entry) => entry.url))].sort();
     assert(
-      consoleErrors.filter((entry) => entry === expectedConsoleError).length === 2,
-      "Marketplace layout smoke must see only the deliberate catalog and media fixture console errors",
-      consoleErrors,
+      console500Errors.every((entry) => expectedConsole500Urls.includes(entry.url))
+        && JSON.stringify(observedConsole500Urls) === JSON.stringify([...expectedConsole500Urls].sort()),
+      "Marketplace layout smoke must see console 500 errors only for the deliberate catalog and media fixture URLs",
+      { console500Errors, expectedConsole500Urls },
     );
     assert(unexpectedConsoleErrors.length === 0, "Marketplace layout smoke saw console errors", unexpectedConsoleErrors);
     // A person can leave the shelf while its documents are still arriving, and

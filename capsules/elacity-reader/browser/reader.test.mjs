@@ -7,6 +7,7 @@ import {
   assertNoKeyMaterial,
   chunkByteLength,
   closableSession,
+  formatPosition,
   parseViewerOpenData,
   parseViewerPartData,
   readLaunchContext,
@@ -340,4 +341,37 @@ test("parseViewerOpenData accepts valid display_title and rejects invalid values
   for (const bad of ["", "   ", 42, "Bad\u0007Title", "x".repeat(121)]) {
     assert.throws(() => parseViewerOpenData({ ...base, display_title: bad }, base.mint_id));
   }
+});
+
+test("formatPosition preserves short page status and EPUB semantics while compacting long page counts", () => {
+  assert.deepEqual(formatPosition({ unit: "Page", count: 2 }, 0), {
+    text: "Page 1 of 2",
+    label: "Page 1 of 2",
+    compact: false,
+  });
+  assert.deepEqual(formatPosition({ unit: "Page", count: 9 }, 8), {
+    text: "Page 9 of 9",
+    label: "Page 9 of 9",
+    compact: false,
+  });
+  assert.deepEqual(formatPosition({ unit: "Page", count: 10 }, 0), {
+    text: "1 / 10",
+    label: "Page 1 of 10",
+    compact: true,
+  });
+  assert.deepEqual(formatPosition({ unit: "Page", count: 990 }, 887), {
+    text: "888 / 990",
+    label: "Page 888 of 990",
+    compact: true,
+  });
+  assert.deepEqual(formatPosition({ unit: "Chapter", count: 3 }, 0), {
+    text: "Chapter 1 of 3",
+    label: "Chapter 1 of 3",
+    compact: false,
+  });
+  assert.deepEqual(formatPosition({ unit: "Chapter", count: 24 }, 11), {
+    text: "Chapter 12 of 24",
+    label: "Chapter 12 of 24",
+    compact: false,
+  });
 });

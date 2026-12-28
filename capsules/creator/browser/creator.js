@@ -931,6 +931,29 @@ export function defaultPoolConnectIntent() {
   return { schema: DEFAULT_POOL_CONNECT_SCHEMA };
 }
 
+/**
+ * Completion state for the four Creator steps.
+ *
+ * Once a listing succeeds (`listed === true`), every step in the completed
+ * journey stays marked complete even if the source reference was cleared or
+ * channel/pool/form state changes afterward. Before listing, each step
+ * reflects live form validation.
+ */
+export function studioStepStates({
+  listed = false,
+  chooseReady = false,
+  describeReady = false,
+  legalAttested = false,
+} = {}) {
+  const complete = Boolean(listed);
+  return [
+    ["step-choose", complete || Boolean(chooseReady)],
+    ["step-describe", complete || Boolean(describeReady)],
+    ["step-publish", complete || (Boolean(chooseReady) && Boolean(legalAttested))],
+    ["step-done", complete],
+  ];
+}
+
 /** Verbatim copy of Library's model.js decimalIntegerToHexQuantity. */
 export function decimalIntegerToHexQuantity(value) {
   const text = String(value ?? "").trim();
@@ -3376,7 +3399,7 @@ function bootCreatorApp() {
       setActiveStep(targetId);
     });
     els.btnToStep2?.addEventListener("click", () => {
-      if (!selectedFile && !resumeTarget) {
+      if (!selectedFile && !resumeTarget && !listed) {
         requireSourceFile();
         return;
       }
@@ -3384,7 +3407,7 @@ function bootCreatorApp() {
     });
     els.btnBackTo1?.addEventListener("click", () => setActiveStep("step-choose"));
     els.btnToStep3?.addEventListener("click", () => {
-      if (!selectedFile && !resumeTarget) {
+      if (!selectedFile && !resumeTarget && !listed) {
         requireSourceFile();
         return;
       }
@@ -5727,19 +5750,19 @@ function bootCreatorApp() {
         ? "Public catalog listing + shareable elastos:// link"
         : "Shareable elastos:// link";
     }
-    const stepStates = [
-      ["step-choose", chooseReady],
-      ["step-describe", describeReady],
-      ["step-publish", listed || (chooseReady && Boolean(els.legalAttest?.checked))],
-      ["step-done", listed],
-    ];
+    const stepStates = studioStepStates({
+      listed,
+      chooseReady,
+      describeReady,
+      legalAttested: Boolean(els.legalAttest?.checked),
+    });
     for (const [id, done] of stepStates) {
       const card = document.getElementById(id);
       if (card) card.classList.toggle("step-complete", done);
       const pill = els.studioStepper?.querySelector(`[data-step-target="${id}"]`);
       if (pill) pill.classList.toggle("done", done);
     }
-    setActiveStep(activeStep);
+    setActiveStep(!listed && activeStep === "step-done" ? "step-choose" : activeStep);
   }
 
   function renderReceiptSummary(published, terms) {

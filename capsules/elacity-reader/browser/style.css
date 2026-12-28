@@ -150,6 +150,7 @@ body {
 }
 
 .reader-actions button {
+  flex: 0 0 auto;
   min-width: 40px;
   height: 40px;
   padding: 0;
@@ -191,7 +192,9 @@ body {
 }
 
 .reader-actions .reader-position {
-  width: 78px;
+  width: auto;
+  min-width: 78px;
+  padding-inline: 4px;
 }
 
 .reader-bar {
@@ -300,15 +303,25 @@ body {
   }
 }
 
-@media (max-width: 369px) {
-  .reader-actions {
+@media (max-width: 380px) {
+  .reader-shell .reader-actions {
     gap: 0;
     padding: 0;
   }
 
+  .reader-actions .reader-controls {
+    padding-inline: 0;
+  }
+
+  .reader-actions .reader-zoom-value,
   .reader-actions .reader-position {
-    width: 66px;
     font-size: 11px;
+  }
+
+  .reader-actions .reader-position {
+    width: auto;
+    min-width: 0;
+    padding-inline: 0;
   }
 }
 

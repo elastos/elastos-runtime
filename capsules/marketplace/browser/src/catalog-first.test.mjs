@@ -28,7 +28,7 @@ import {
   marketItemClaim,
   parseBuyOfferAnswer,
 } from "./market-listing.js";
-import { cheapestPlan, elaCityChannelUrl, shopActionMarkup, shopFromAnswer } from "./shop-card.js";
+import { cheapestPlan, elaCityChannelUrl, isSubscribedShop, shopActionMarkup, shopFromAnswer } from "./shop-card.js";
 
 const LEDGER = `0x${"ab".repeat(20)}`;
 const SELLER = `0x${"cd".repeat(20)}`;
@@ -374,6 +374,14 @@ test("a channel card says Yours, Subscribed, or offers Subscribe at its cheapest
 test("Subscribe opens the channel's own page on ela.city", () => {
   assert.equal(elaCityChannelUrl(CHANNEL), `https://base.ela.city/channels/${CHANNEL}`);
   assert.equal(elaCityChannelUrl("javascript:alert(1)"), "");
+});
+
+test("isSubscribedShop accepts only shop.state === subscribed and never assumes ownership", () => {
+  assert.equal(isSubscribedShop(shopFromAnswer({ address: CHANNEL, state: "subscribed" })), true);
+  assert.equal(isSubscribedShop(shopFromAnswer({ address: CHANNEL, state: "owned" })), false);
+  assert.equal(isSubscribedShop(shopFromAnswer({ address: CHANNEL, state: "none" })), false);
+  assert.equal(isSubscribedShop(shopFromAnswer({ address: CHANNEL, state: "admin" })), false);
+  assert.equal(isSubscribedShop(null), false);
 });
 
 test("Open and Download say why a copy could not be built", () => {

@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-TjveGTlxVFTGeJb7FRPimOCdzEDxa2eVlMln+FIWZoM='; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'none'; child-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
   <title>Elacity Reader - ElastOS</title>
   <link rel="icon" href="icons/icon-64.png" type="image/png">
-  <link rel="stylesheet" href="style.css?v=reader-20261227b">
+  <link rel="stylesheet" href="style.css?v=reader-20261228a">
   <script type="importmap">{"imports":{"three":"./vendor/three/three.module.js?v=three-0.160.0"}}</script>
 </head>
 <body>
@@ -25,7 +25,7 @@
       </div>
       <div id="reader-controls" class="reader-controls" hidden>
         <button id="reader-previous" class="reader-step" type="button" aria-label="Previous page" title="Previous page">&lsaquo;</button>
-        <p id="reader-position" class="reader-position" aria-live="polite"></p>
+        <p id="reader-position" class="reader-position" role="status" aria-live="polite" aria-atomic="true"></p>
         <button id="reader-next" class="reader-step" type="button" aria-label="Next page" title="Next page">&rsaquo;</button>
       </div>
       <button id="reader-fullscreen" class="reader-tool" type="button" aria-label="Toggle fullscreen" title="Toggle fullscreen">&#x26F6;</button>
@@ -38,6 +38,6 @@
     <p id="reader-status" class="reader-status" role="status" aria-live="polite">Opening the file...</p>
   </main>
 
-  <script type="module" src="reader.js?v=reader-20261227a"></script>
+  <script type="module" src="reader.js?v=reader-20261228a"></script>
 </body>
 </html>

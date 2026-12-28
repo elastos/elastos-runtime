@@ -33,6 +33,11 @@ export function shopFromAnswer(entry) {
   };
 }
 
+/** True only when the gateway reported an active subscription for this account. */
+export function isSubscribedShop(shop) {
+  return shop?.state === "subscribed";
+}
+
 function shopPlans(value) {
   if (!Array.isArray(value)) {
     return [];

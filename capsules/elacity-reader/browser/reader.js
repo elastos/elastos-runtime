@@ -552,6 +552,25 @@ export function chunkByteLength(session, index) {
   return Math.min(session.chunkBytes, session.plaintextBytes - start);
 }
 
+/**
+ * Formats the visual page/chapter counter and its full accessible status.
+ * Keeps full wording for short page counts and EPUB chapters, and uses the
+ * compact counter (`888 / 990`) once page counts reach two or more digits so
+ * narrow toolbars stay on-screen without shrinking 44px phone hit targets.
+ */
+export function formatPosition(pager, index) {
+  const unit = pager.unit || "Page";
+  const current = index + 1;
+  const total = pager.count;
+  const label = `${unit} ${current} of ${total}`;
+  const compact = unit === "Page" && total >= 10;
+  return {
+    text: compact ? `${current} / ${total}` : label,
+    label,
+    compact,
+  };
+}
+
 function responseFallback(op) {
   if (op === "open_viewer") return FILE_UNAVAILABLE;
   if (op === "read_viewer") return PART_UNAVAILABLE;
@@ -732,7 +751,17 @@ export function createReaderController({
   }
 
   function paintPosition() {
-    position.textContent = `${pager.unit} ${index + 1} of ${pager.count}`;
+    const display = formatPosition(pager, index);
+    position.textContent = display.text;
+    position.setAttribute?.("aria-label", display.label);
+    position.title = display.label;
+    const stepUnit = String(pager.unit || "Page").toLowerCase();
+    const previousLabel = `Previous ${stepUnit}`;
+    const nextLabel = `Next ${stepUnit}`;
+    previousButton.setAttribute?.("aria-label", previousLabel);
+    previousButton.title = previousLabel;
+    nextButton.setAttribute?.("aria-label", nextLabel);
+    nextButton.title = nextLabel;
     previousButton.disabled = index === 0;
     nextButton.disabled = index + 1 >= pager.count;
   }
