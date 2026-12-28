@@ -21,17 +21,24 @@ use reconcile::{
     map_approval_closed_message, reconcile_transaction_effect, refresh_external_chain_observation,
 };
 #[cfg(test)]
-use store::TRANSACTION_EFFECT_STORE_SCHEMA;
+pub(in crate::api::gateway) use store::{
+    load_transaction_effect_store, save_transaction_effect_store, RuntimeTransactionEffect,
+    RuntimeTransactionEffectStore, RuntimeTransactionWalletBinding, TransactionAuthorityBinding,
+    TRANSACTION_EFFECT_SCHEMA, TRANSACTION_EFFECT_STORE_SCHEMA,
+};
+#[cfg(not(test))]
+use store::{
+    load_transaction_effect_store, save_transaction_effect_store, RuntimeTransactionEffect,
+    RuntimeTransactionEffectStore, RuntimeTransactionWalletBinding, TransactionAuthorityBinding,
+    TRANSACTION_EFFECT_SCHEMA,
+};
 use store::{
     append_transaction_effect_audit, bad_gateway_error, canonical_json, conflict_error,
-    find_effect_index, internal_error, load_transaction_effect_store, product_chain_outcome,
-    require_effect_authority, require_effect_principal, save_transaction_effect_store,
-    transaction_authority, transaction_effect_lock, valid_bounded_text, valid_effect_id,
-    valid_sha256, validate_authority_binding, validate_bounded_object, validate_chain_result,
-    validate_signed_evm_transaction_authority, validate_transaction_hash, validated_chain_outcome,
-    RuntimeTransactionEffect, RuntimeTransactionEffectStore, RuntimeTransactionWalletBinding,
-    TransactionAuthorityBinding, MAX_TRANSACTION_INTENT_BYTES, MAX_TRANSACTION_RECEIPT_BYTES,
-    TRANSACTION_EFFECT_SCHEMA,
+    find_effect_index, internal_error, product_chain_outcome, require_effect_authority,
+    require_effect_principal, transaction_authority, transaction_effect_lock, valid_bounded_text,
+    valid_effect_id, valid_sha256, validate_authority_binding, validate_bounded_object,
+    validate_chain_result, validate_signed_evm_transaction_authority, validate_transaction_hash,
+    validated_chain_outcome, MAX_TRANSACTION_INTENT_BYTES, MAX_TRANSACTION_RECEIPT_BYTES,
 };
 
 pub(in crate::api::gateway) use reconcile::reconcile_legacy_protected_content_purchase;
@@ -95,6 +102,13 @@ fn effect_display_state_and_reverted(
         effect.state
     };
     (effective_state, reverted)
+}
+
+#[cfg(test)]
+pub(in crate::api::gateway) fn effect_display_state_and_reverted_for_test(
+    effect: &RuntimeTransactionEffect,
+) -> (TransactionEffectState, bool) {
+    effect_display_state_and_reverted(effect)
 }
 
 pub(in crate::api::gateway) fn approval_effect_outcomes(

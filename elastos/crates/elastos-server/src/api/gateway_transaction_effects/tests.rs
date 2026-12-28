@@ -2778,7 +2778,8 @@ mod approved_request_resume_tests {
         )
         .unwrap();
 
-        // First call: initial broadcast fails -> retains signed_transaction in BroadcastInFlight.
+        // First call: initial broadcast fails -> delivery is uncertain (Indeterminate / unknown),
+        // while retaining signed_transaction so exact resend / spent-nonce retirement stay possible.
         let first_err = complete_runtime_transaction_effect(
             &state,
             &authority,
@@ -2792,7 +2793,12 @@ mod approved_request_resume_tests {
         let after_refusal = load_transaction_effect_store(&state, "principal:test").unwrap();
         assert_eq!(
             after_refusal.effects[0].state,
-            TransactionEffectState::BroadcastInFlight
+            TransactionEffectState::Indeterminate
+        );
+        assert!(!after_refusal.effects[0].has_verified_broadcast_submission());
+        assert_eq!(
+            approval_wallet_activity_outcomes(&state, "principal:test").get(&approval_id),
+            Some(&"unknown")
         );
         assert!(after_refusal.effects[0].signed_transaction.is_some());
         assert_eq!(
@@ -3235,6 +3241,8 @@ mod approved_request_resume_tests {
         let tx_unknown = format!("0x{}", "d2".repeat(32));
         let tx_confirmed = format!("0x{}", "d3".repeat(32));
         let tx_submitted = format!("0x{}", "d4".repeat(32));
+        let tx_unverified_inflight = format!("0x{}", "d5".repeat(32));
+        let tx_external_submitted = format!("0x{}", "d6".repeat(32));
         let reverted_effect = base_effect(
             format!("transaction-effect:sha256:{}", "a".repeat(64)),
             "req:reverted",
@@ -3264,13 +3272,39 @@ mod approved_request_resume_tests {
                 "receipt": { "status": "0x1", "blockNumber": "0x11" }
             }),
         );
-        let submitted_effect = base_effect(
+        // Managed broadcast_in_flight with NO receipt is uncertain delivery -> unknown.
+        let unverified_inflight_effect = base_effect(
             format!("transaction-effect:sha256:{}", "2".repeat(64)),
-            "req:submitted",
+            "req:unverified_inflight",
             "broadcast_in_flight",
-            tx_submitted,
+            tx_unverified_inflight,
             Value::Null,
         );
+        // Managed broadcast_in_flight WITH verified broadcast receipt -> submitted.
+        let submitted_effect = base_effect(
+            format!("transaction-effect:sha256:{}", "3".repeat(64)),
+            "req:submitted",
+            "broadcast_in_flight",
+            tx_submitted.clone(),
+            json!({
+                "schema": "elastos.chain.broadcast_receipt/v1",
+                "network": "base-mainnet",
+                "transaction_hash": tx_submitted,
+            }),
+        );
+        // External connector handoff with hash reports submitted without confirmation receipt.
+        let mut external_submitted_effect = base_effect(
+            format!("transaction-effect:sha256:{}", "4".repeat(64)),
+            "req:external_submitted",
+            "broadcast_in_flight",
+            tx_external_submitted,
+            Value::Null,
+        );
+        external_submitted_effect.wallet_binding =
+            Some(RuntimeTransactionWalletBinding::ExternalConnector {
+                connector_id: "wallet-walletconnect".to_string(),
+                originating_address: from_addr.to_string(),
+            });
         let store = RuntimeTransactionEffectStore {
             schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
             principal_id: principal_id.to_string(),
@@ -3278,7 +3312,9 @@ mod approved_request_resume_tests {
                 reverted_effect,
                 unknown_effect,
                 confirmed_effect,
+                unverified_inflight_effect,
                 submitted_effect,
+                external_submitted_effect,
             ],
         };
         save_transaction_effect_store(&state, &store).unwrap();
@@ -3291,11 +3327,31 @@ mod approved_request_resume_tests {
             outcomes.get("req:unknown"),
             Some(&("unknown", "Outcome unknown — check network status"))
         );
+        assert_eq!(
+            outcomes.get("req:unverified_inflight"),
+            Some(&("unknown", "Outcome unknown — check network status"))
+        );
+        assert_eq!(
+            outcomes.get("req:submitted"),
+            Some(&("approved", "Approved — awaiting network confirmation"))
+        );
+        assert_eq!(
+            outcomes.get("req:external_submitted"),
+            Some(&("approved", "Approved — awaiting network confirmation"))
+        );
         let wallet_outcomes = approval_wallet_activity_outcomes(&state, principal_id);
         assert_eq!(wallet_outcomes.get("req:reverted"), Some(&"reverted"));
         assert_eq!(wallet_outcomes.get("req:unknown"), Some(&"unknown"));
+        assert_eq!(
+            wallet_outcomes.get("req:unverified_inflight"),
+            Some(&"unknown")
+        );
         assert_eq!(wallet_outcomes.get("req:confirmed"), Some(&"confirmed"));
         assert_eq!(wallet_outcomes.get("req:submitted"), Some(&"submitted"));
+        assert_eq!(
+            wallet_outcomes.get("req:external_submitted"),
+            Some(&"submitted")
+        );
         assert_eq!(
             wallet_activity_outcome_for_effect(TransactionEffectState::Signed, false, false),
             Some("approved")
