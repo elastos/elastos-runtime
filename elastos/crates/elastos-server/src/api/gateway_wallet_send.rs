@@ -110,12 +110,63 @@ pub(in crate::api::gateway) fn wallet_send_and_token_routes() -> Router<GatewayS
             post(wallet_app_reconcile_send),
         )
         .route(
+            "/api/apps/wallet/wallet/send/resume",
+            post(wallet_app_resume_send),
+        )
+        .route(
             "/api/apps/wallet/wallet/token-balance",
             post(wallet_app_token_balance),
         )
 }
 
 pub(in crate::api::gateway) async fn wallet_app_reconcile_send(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<WalletSendReconcileRequest>,
+) -> Response {
+    let launch =
+        match require_home_launch_token_binding(&state.data_dir, &headers, &[WALLET_CAPSULE_ID]) {
+            Ok(launch) => launch,
+            Err(err) => return system_error_response(err),
+        };
+    let authority = match runtime_wallet_authority(&launch) {
+        Ok(authority) => authority,
+        Err(err) => return system_error_response(err),
+    };
+    let Some(client_intent_id) = (match validate_client_intent_id(Some(&input.client_intent_id)) {
+        Ok(id) => id,
+        Err((status, message)) => return (status, message).into_response(),
+    }) else {
+        return (StatusCode::BAD_REQUEST, "Invalid send intent identifier.").into_response();
+    };
+    let effect_id = match native_send_intent_effect_id(
+        authority.verified_context().principal_id(),
+        client_intent_id,
+    ) {
+        Ok(effect_id) => effect_id,
+        Err(err) => return system_error_response(err),
+    };
+    match observe_native_send_transaction_effect(
+        &state,
+        &authority,
+        RuntimeTransactionLookup::NativeSendIntentEffectId(&effect_id),
+    )
+    .await
+    {
+        Ok(completion) => Json(wallet_send_completion_payload(&completion)).into_response(),
+        Err((status, message)) => {
+            let reason_code = classify_wallet_send_error_code(status, &message);
+            tracing::warn!(
+                status = %status,
+                reason_code = reason_code,
+                "wallet send reconcile rejected"
+            );
+            (status, public_wallet_send_error_message(status, &message)).into_response()
+        }
+    }
+}
+
+pub(in crate::api::gateway) async fn wallet_app_resume_send(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     Json(input): Json<WalletSendReconcileRequest>,
@@ -157,7 +208,7 @@ pub(in crate::api::gateway) async fn wallet_app_reconcile_send(
             tracing::warn!(
                 status = %status,
                 reason_code = reason_code,
-                "wallet send reconcile rejected"
+                "wallet send resume rejected"
             );
             (status, public_wallet_send_error_message(status, &message)).into_response()
         }
@@ -180,6 +231,11 @@ fn wallet_send_completion_payload(completion: &RuntimeTransactionCompletion) -> 
         "send_outcome": send_outcome,
         "completion_status": if completion.completion_pending { "pending" } else { "complete" },
         "completion_error": public_completion_error,
+        "resume_send_available": completion.resume_send_available,
+        "send_to": completion.send_to,
+        "send_value_hex": completion.send_value_hex,
+        "network": completion.network,
+        "chain_namespace": completion.chain_namespace,
     })
 }
 
@@ -221,6 +277,12 @@ pub(in crate::api::gateway) fn wallet_send_outcome(
             || lower.contains("could not independently determine")
     }) {
         return "unknown";
+    }
+    if completion.indeterminate {
+        return "unknown";
+    }
+    if completion.awaiting_broadcast {
+        return "approved";
     }
     if !completion.transaction_hash.trim().is_empty() {
         return "submitted";

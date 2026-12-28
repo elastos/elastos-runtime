@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { activityIcon, activityOutcome, activityTitle, isReconcilableNativeSend } from "./wallet-activity.js";
+import { activityIcon, activityOutcome, activityTitle, isReconcilableNativeSend, isResumableSignedNativeSend } from "./wallet-activity.js";
 import { publicWalletText } from "./wallet-render.js";
 import { createSendIntentId, resolveSendOutcome, sendOutcomeStatus } from "./wallet-send-flow.js";
 import { shortAddress } from "./wallet-format.js";
@@ -126,6 +126,23 @@ test("isReconcilableNativeSend and createSendIntentId enforce distinct restart-s
   assert.equal(isReconcilableNativeSend({ ...base, effect_outcome: "reverted" }), false);
   assert.equal(isReconcilableNativeSend({ capsule_id: "wallet", effect_outcome: "submitted" }), false);
   assert.equal(isReconcilableNativeSend({ ...base, capsule_id: "marketplace", effect_outcome: "submitted" }), false);
+
+  assert.equal(
+    isResumableSignedNativeSend({ ...base, effect_outcome: "approved", resume_send_available: true }),
+    true,
+  );
+  assert.equal(
+    isResumableSignedNativeSend({ ...base, effect_outcome: "approved", resume_send_available: false }),
+    false,
+  );
+  assert.equal(
+    isResumableSignedNativeSend({ ...base, effect_outcome: "submitted", resume_send_available: true }),
+    false,
+  );
+  assert.equal(
+    isResumableSignedNativeSend({ ...base, effect_outcome: "approved" }),
+    false,
+  );
 });
 
 test("accountDisplayBalance never shows partial USD or mixes symbols across EVM chains", async () => {

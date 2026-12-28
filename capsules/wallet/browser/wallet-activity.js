@@ -1,4 +1,4 @@
-import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20261227b";
+import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20261228a";
 
 export function isReconcilableNativeSend(request) {
   if (readText(request?.capsule_id) !== "wallet") return false;
@@ -7,7 +7,14 @@ export function isReconcilableNativeSend(request) {
   return outcome === "submitted" || outcome === "approved" || outcome === "unknown";
 }
 
-export function createWalletActivity({ activityNode, textNode, onReconcileSend = null }) {
+export function isResumableSignedNativeSend(request) {
+  return readText(request?.capsule_id) === "wallet"
+    && Boolean(readText(request?.client_intent_id))
+    && request?.resume_send_available === true
+    && activityOutcome(request) === "approved";
+}
+
+export function createWalletActivity({ activityNode, textNode, onReconcileSend = null, onResumeSend = null }) {
   function renderActivity(requests) {
     activityNode.replaceChildren();
     if (requests.length === 0) {
@@ -26,6 +33,17 @@ export function createWalletActivity({ activityNode, textNode, onReconcileSend =
         textNode("small", activitySubtitle(request)),
       );
       row.append(body);
+      if (typeof onResumeSend === "function" && isResumableSignedNativeSend(request)) {
+        const resumeButton = document.createElement("button");
+        resumeButton.className = "wallet-button";
+        resumeButton.type = "button";
+        resumeButton.textContent = "Resume send";
+        resumeButton.dataset.walletResumeIntent = readText(request.client_intent_id);
+        resumeButton.addEventListener("click", () => {
+          Promise.resolve(onResumeSend(request, resumeButton)).catch(() => {});
+        });
+        row.append(resumeButton);
+      }
       if (typeof onReconcileSend === "function" && isReconcilableNativeSend(request)) {
         const checkButton = document.createElement("button");
         checkButton.className = "wallet-button wallet-button-secondary";

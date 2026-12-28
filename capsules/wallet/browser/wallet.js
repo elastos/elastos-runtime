@@ -1,12 +1,12 @@
 import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
-import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261227b";
+import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261228a";
 import {
   createWalletApi,
   readHomeOrigin,
   readLaunchToken,
   readQueryParam,
-} from "./wallet-api.js?v=wallet-20261227b";
-import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261227b";
+} from "./wallet-api.js?v=wallet-20261228a";
+import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261228a";
 import {
   BALANCE_NETWORKS,
   MANAGED_CHAIN_NAMESPACES,
@@ -30,14 +30,14 @@ import {
   readText,
   shortAddress,
   validateAddress,
-} from "./wallet-format.js?v=wallet-20261227b";
-import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261227b";
-import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261227b";
-import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261227b";
-import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261227b";
-import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261227b";
-import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261227b";
-import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261227b";
+} from "./wallet-format.js?v=wallet-20261228a";
+import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261228a";
+import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261228a";
+import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261228a";
+import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261228a";
+import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261228a";
+import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261228a";
+import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261228a";
 import {
   accountCard,
   assetRow,
@@ -47,7 +47,7 @@ import {
   emptyHero,
   setBusy,
   textNode,
-} from "./wallet-render.js?v=wallet-20261227b";
+} from "./wallet-render.js?v=wallet-20261228a";
 import {
   createHomeClipboardClient,
 } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
@@ -132,10 +132,12 @@ const {
   showStatus,
 });
 let reconcileSendByIntentId = null;
+let resumeSendByRequest = null;
 const { renderActivity } = createWalletActivity({
   activityNode,
   textNode,
   onReconcileSend: (intentId, button) => reconcileSendByIntentId?.(intentId, button),
+  onResumeSend: (request, button) => resumeSendByRequest?.(request, button),
 });
 const { loadBalanceRows, loadPrices } = createWalletStateLoader({ fetchJson, shellHeaders });
 const {
@@ -221,7 +223,7 @@ const { onCreateManagedWallet, openCreateAccountFlow, openImportRecoveryKeyFlow 
   shellHeaders,
   showStatus,
 });
-const { canSendFromAccount, openSendFlow, reconcileSendByIntentId: reconcileSend } = createWalletSendFlow({
+const { canSendFromAccount, openResumeSendModal, openSendFlow, reconcileSendByIntentId: reconcileSend } = createWalletSendFlow({
   METHOD_LABELS,
   accountDisplayBalance,
   buildViewAccounts,
@@ -253,6 +255,7 @@ const { canSendFromAccount, openSendFlow, reconcileSendByIntentId: reconcileSend
   validateAddress,
 });
 reconcileSendByIntentId = reconcileSend;
+resumeSendByRequest = openResumeSendModal;
 const { onAccountClick, onDocumentClick } = createWalletAccountActions({
   buildViewAccounts,
   clearAccountSelection,

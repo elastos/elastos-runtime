@@ -872,6 +872,8 @@ fn public_inbox_card_states_public_metadata() {
         client_intent_id: None,
         send_to: None,
         send_value_hex: None,
+        send_network: None,
+        resume_send_available: None,
     };
     let mut notifications = HomeNotificationsSummary::default();
     append_wallet_approval_notifications(
@@ -931,6 +933,8 @@ fn public_inbox_line_only_when_offered() {
             client_intent_id: None,
             send_to: None,
             send_value_hex: None,
+            send_network: None,
+            resume_send_available: None,
         }],
         false,
     );

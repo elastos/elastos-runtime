@@ -324,8 +324,11 @@ export function createWalletSendFlow({
       const outcome = resolveSendOutcome(payload, hash);
       recordSendActivity(payload, payload.approval_request || original || {}, outcome, {
         client_intent_id: outcome === "confirmed" || outcome === "reverted" ? "" : intentId,
-        send_to: original?.send_to,
-        send_value_hex: original?.send_value_hex,
+        send_to: readText(payload.send_to) || original?.send_to,
+        send_value_hex: readText(payload.send_value_hex) || original?.send_value_hex,
+        send_network: readText(payload.network) || original?.send_network,
+        chain_namespace: readText(payload.chain_namespace) || original?.chain_namespace,
+        resume_send_available: payload.resume_send_available === true,
       });
       return { reconciled: true, outcome, payload, hash };
     } catch (error) {
@@ -377,6 +380,15 @@ export function createWalletSendFlow({
         ? `An earlier identical send (${shortAddress(pendingHash)}) is still pending or uncertain.`
         : "An earlier identical send is still pending or uncertain.";
       rows.push(flowStaticRow("Pending send", pendingNote));
+      if (pendingMatch.resume_send_available === true) {
+        actions.push(
+          modalButton(
+            "Resume send",
+            () => openResumeSendModal(pendingMatch),
+            true,
+          ),
+        );
+      }
       actions.push(
         modalButton(
           "Check earlier send status",
@@ -518,9 +530,12 @@ export function createWalletSendFlow({
       showStatus(message, tone);
       notifyHomeSummaryChanged();
       recordSendActivity(payload, account, outcome, {
-        client_intent_id: intentId,
-        send_to: to,
-        send_value_hex: wei ? `0x${BigInt(wei).toString(16)}` : "",
+        client_intent_id: outcome === "confirmed" || outcome === "reverted" ? "" : intentId,
+        send_to: readText(payload.send_to) || to,
+        send_value_hex: readText(payload.send_value_hex) || (wei ? `0x${BigInt(wei).toString(16)}` : ""),
+        send_network: readText(payload.network) || account.network,
+        chain_namespace: readText(payload.chain_namespace) || account.chain_namespace,
+        resume_send_available: payload.resume_send_available === true,
       });
       await refreshWalletState();
       schedulePostSendBalanceRefresh();
@@ -565,6 +580,11 @@ export function createWalletSendFlow({
       notifyHomeSummaryChanged();
       recordSendActivity(payload, payload.approval_request || {}, outcome, {
         client_intent_id: outcome === "confirmed" || outcome === "reverted" ? "" : intentId,
+        send_to: readText(payload.send_to),
+        send_value_hex: readText(payload.send_value_hex),
+        send_network: readText(payload.network),
+        chain_namespace: readText(payload.chain_namespace),
+        resume_send_available: payload.resume_send_available === true,
       });
       await refreshWalletState();
       if (outcome !== "confirmed" && outcome !== "reverted") {
@@ -581,6 +601,83 @@ export function createWalletSendFlow({
     } finally {
       setBusy(button, false);
     }
+  }
+
+  function formatHexWeiDisplay(valueHex, chainNamespace) {
+    const raw = readText(valueHex);
+    if (!/^0x[0-9a-fA-F]+$/.test(raw)) {
+      return raw || "Original signed amount";
+    }
+    const wei = BigInt(raw);
+    const whole = wei / 10n ** 18n;
+    const frac = (wei % 10n ** 18n).toString().padStart(18, "0").replace(/0+$/, "");
+    const amount = frac ? `${whole}.${frac}` : whole.toString();
+    const symbol = chainNamespace === "eip155:20" ? "ELA" : chainNamespace === "eip155:8453" ? "ETH" : "native units";
+    return `${amount} ${symbol}`;
+  }
+
+  async function resumeSendByIntentId(clientIntentId, button) {
+    const intentId = readText(clientIntentId);
+    if (!intentId) {
+      return;
+    }
+    setBusy(button, true);
+    try {
+      const payload = await fetchJson("/api/apps/wallet/wallet/send/resume", {
+        method: "POST",
+        headers: shellHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ client_intent_id: intentId }),
+      });
+      uncertainSends.delete(intentId);
+      const hash = readText(payload.transaction_hash);
+      const outcome = resolveSendOutcome(payload, hash);
+      closeModal();
+      const [message, tone] = sendOutcomeStatus(outcome, hash, shortAddress);
+      showStatus(message, tone);
+      notifyHomeSummaryChanged();
+      recordSendActivity(payload, payload.approval_request || {}, outcome, {
+        client_intent_id: outcome === "confirmed" || outcome === "reverted" ? "" : intentId,
+        send_to: readText(payload.send_to),
+        send_value_hex: readText(payload.send_value_hex),
+        send_network: readText(payload.network),
+        chain_namespace: readText(payload.chain_namespace),
+        resume_send_available: payload.resume_send_available === true,
+      });
+      await refreshWalletState();
+      if (outcome !== "confirmed" && outcome !== "reverted") {
+        schedulePostSendBalanceRefresh();
+      }
+    } catch (error) {
+      showStatus(String(error.message || error), "error");
+    } finally {
+      setBusy(button, false);
+    }
+  }
+
+  function openResumeSendModal(request) {
+    const intentId = readText(request?.client_intent_id);
+    if (!intentId) {
+      return;
+    }
+    const chainNamespace = readText(request?.chain_namespace);
+    const network = readText(request?.send_network || request?.network)
+      || (chainNamespace === "eip155:20" ? "esc-mainnet" : chainNamespace === "eip155:8453" ? "base-mainnet" : chainNamespace || "Configured network");
+    const toRaw = readText(request?.send_to);
+    const toDisplay = toRaw ? shortAddress(toRaw) : "Original recipient";
+    const rows = [
+      flowStaticRow("To", toDisplay),
+      flowStaticRow("Amount", formatHexWeiDisplay(request?.send_value_hex, chainNamespace)),
+      flowStaticRow("Network", network),
+      textNode(
+        "p",
+        "This transaction is already signed and has not been broadcast yet. Confirm to send these exact original terms.",
+        "wallet-flow-hint",
+      ),
+    ];
+    openFlowModal("Resume send", "Confirm original signed transaction", rows, [
+      modalButton("Cancel", closeModal, true),
+      modalButton("Resume send", (button) => resumeSendByIntentId(intentId, button)),
+    ]);
   }
 
   function recordSendActivity(payload, account, outcome, extra = {}) {
@@ -606,6 +703,11 @@ export function createWalletSendFlow({
       ...(extra.client_intent_id ? { client_intent_id: extra.client_intent_id } : {}),
       ...(extra.send_to ? { send_to: extra.send_to } : {}),
       ...(extra.send_value_hex ? { send_value_hex: extra.send_value_hex } : {}),
+      ...(extra.send_network ? { send_network: extra.send_network } : {}),
+      ...(extra.chain_namespace ? { chain_namespace: extra.chain_namespace } : {}),
+      ...(typeof extra.resume_send_available === "boolean"
+        ? { resume_send_available: extra.resume_send_available }
+        : {}),
     };
     const currentRequests = getCurrentRequests();
     const nextRequests = [
@@ -628,6 +730,7 @@ export function createWalletSendFlow({
 
   return {
     canSendFromAccount,
+    openResumeSendModal,
     openSendFlow,
     reconcileSendByIntentId,
     sendUnavailableReason,

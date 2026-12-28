@@ -38,6 +38,8 @@ fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets(
                 client_intent_id: None,
                 send_to: None,
                 send_value_hex: None,
+                send_network: None,
+                resume_send_available: None,
             }
         };
     let mut notifications = HomeNotificationsSummary::default();

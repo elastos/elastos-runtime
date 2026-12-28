@@ -743,3 +743,234 @@ async fn test_wallet_send_stays_submitted_until_mined_reconciles_and_separates_i
     assert_eq!(mock_chain_broadcast_count(&signed_rev), 1);
     mark_mock_chain_receipt_reverted(&hash_rev, false);
 }
+
+#[tokio::test]
+async fn test_wallet_send_reconcile_is_observational_for_signed_effect_and_resume_broadcasts_once()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let wallet_read_authority =
+        runtime_wallet_authority_for_app_token(dir.path(), WALLET_CAPSULE_ID, &token);
+    let principal_id = wallet_read_authority.verified_context().principal_id();
+    let (state, _wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
+    let app = gateway_router(state.clone());
+
+    let created = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/wallet/wallet/managed")
+                .header("x-elastos-home-token", token.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"chain_namespace":"eip155:20","label":"ELA Wallet","create_new":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let created_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(created.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let account = created_json["accounts"]
+        .as_array()
+        .and_then(|accounts| accounts.iter().find(|a| a["chain_namespace"] == "eip155:20"))
+        .expect("created ESC account");
+    let account_id = account["account_id"].as_str().unwrap().to_string();
+    let account_address = account["address"].as_str().unwrap().to_string();
+    let to = "0x4444444444444444444444444444444444444444";
+    let expected_signed_tx = mock_sign_eip155_transaction(&json!({
+        "from": account_address,
+        "to": to,
+        "value": "0x5",
+        "data": "0x",
+        "chain_id": 20,
+        "nonce": "0x1",
+        "gas_price": "0x3b9aca00",
+        "gas_limit": "0x5208"
+    }))
+    .unwrap();
+    let expected_hash = signed_evm_transaction_hash_for_test(&expected_signed_tx);
+    reset_mock_chain_broadcast_count(&expected_signed_tx);
+    hide_mock_chain_transaction(&expected_hash, true);
+    mark_mock_chain_receipt_reverted(&expected_hash, false);
+
+    // Run a send while unmined, then simulate a crash right after `Signed` was persisted
+    // (before any broadcast reached the chain).
+    let intent_id = "send-intent-signed-0001";
+    let fields = json!({
+        "account_id": account_id,
+        "chain_namespace": "eip155:20",
+        "to": to,
+        "amount": "0.000000000000000005",
+        "client_intent_id": intent_id,
+    });
+    let step_up = step_up_token_for_app_context(
+        dir.path(),
+        WALLET_CAPSULE_ID,
+        &token,
+        "wallet.send",
+        &fields,
+    );
+    let sent = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/wallet/wallet/send")
+                .header("x-elastos-home-token", token.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "account_id": account_id,
+                        "chain_namespace": "eip155:20",
+                        "to": to,
+                        "amount": "0.000000000000000005",
+                        "client_intent_id": intent_id,
+                        "step_up_token": step_up,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::OK);
+    let mut store = transaction_effect_store_for_test(&state, principal_id);
+    store["effects"][0]["state"] = json!("signed");
+    store["effects"][0]["signed_transaction"] = json!(expected_signed_tx);
+    store["effects"][0]["receipt"] = Value::Null;
+    store["effects"][0]["completion_error"] = Value::Null;
+    store["effects"][0]["projection_completed"] = json!(false);
+    store["effects"][0]["completion_audit_completed"] = json!(false);
+    let localhost_root = crate::auth::principal_localhost_root(principal_id);
+    let uri = format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+    let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+    crate::auth::write_principal_root_object(
+        dir.path(),
+        principal_id,
+        &localhost_root,
+        &uri,
+        &path,
+        &serde_json::to_vec_pretty(&store).unwrap(),
+    )
+    .unwrap();
+    reset_mock_chain_broadcast_count(&expected_signed_tx);
+    hide_mock_chain_transaction(&expected_hash, true);
+
+    // Check status / reconcile MUST be strictly observational (0 broadcasts).
+    let reconciled = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/wallet/wallet/send/reconcile")
+                .header("x-elastos-home-token", token.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "client_intent_id": intent_id }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reconciled.status(), StatusCode::OK);
+    let reconciled_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(reconciled.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reconciled_json["send_outcome"], "approved", "{reconciled_json}");
+    assert_eq!(reconciled_json["completion_status"], "pending", "{reconciled_json}");
+    assert_eq!(reconciled_json["resume_send_available"], true, "{reconciled_json}");
+    assert_eq!(mock_chain_broadcast_count(&expected_signed_tx), 0);
+
+    // Wallet summary exposes resume_send_available and original terms.
+    let summary = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/wallet/wallet/summary")
+                .header("x-elastos-home-token", token.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.status(), StatusCode::OK);
+    let summary_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(summary.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let entry = summary_json["wallet_approvals"]["approval_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client_intent_id"] == intent_id)
+        .expect("signed native send in summary");
+    assert_eq!(entry["effect_outcome"], "approved", "{entry}");
+    assert_eq!(entry["resume_send_available"], true, "{entry}");
+    assert_eq!(entry["send_to"], to, "{entry}");
+    assert_eq!(entry["send_value_hex"], "0x5", "{entry}");
+
+    // Explicit Resume send broadcasts exactly once; repeating it does not rebroadcast.
+    let resumed_1 = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/wallet/wallet/send/resume")
+                .header("x-elastos-home-token", token.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "client_intent_id": intent_id }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed_1.status(), StatusCode::OK);
+    let resumed_1_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resumed_1.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resumed_1_json["send_outcome"], "submitted", "{resumed_1_json}");
+    assert_eq!(resumed_1_json["resume_send_available"], false, "{resumed_1_json}");
+    assert_eq!(mock_chain_broadcast_count(&expected_signed_tx), 1);
+
+    hide_mock_chain_transaction(&expected_hash, false);
+    let resumed_2 = app
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/wallet/wallet/send/resume")
+                .header("x-elastos-home-token", token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "client_intent_id": intent_id }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed_2.status(), StatusCode::OK);
+    let resumed_2_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resumed_2.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resumed_2_json["send_outcome"], "confirmed", "{resumed_2_json}");
+    assert_eq!(mock_chain_broadcast_count(&expected_signed_tx), 1);
+}

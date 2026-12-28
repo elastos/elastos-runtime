@@ -672,6 +672,8 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
                         summary.client_intent_id = Some(meta.client_intent_id.clone());
                         summary.send_to = meta.to.clone();
                         summary.send_value_hex = meta.value_hex.clone();
+                        summary.send_network = Some(meta.network.clone());
+                        summary.resume_send_available = Some(meta.resume_send_available);
                     }
                     let actor = authority.verified_context().actor();
                     let private_audience = matches!(actor, WALLET_CAPSULE_ID | INBOX_CAPSULE_ID)
@@ -866,6 +868,8 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
         client_intent_id: None,
         send_to: None,
         send_value_hex: None,
+        send_network: None,
+        resume_send_available: None,
         status: value.get("status")?.as_str()?.to_string(),
         intent: value.get("intent")?.as_str()?.to_string(),
         capsule_id: value

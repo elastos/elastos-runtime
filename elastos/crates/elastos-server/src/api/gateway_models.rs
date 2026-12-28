@@ -724,6 +724,10 @@ struct SystemWalletApprovalSummary {
     send_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     send_value_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_network: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume_send_available: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

@@ -31,6 +31,7 @@ async function startWalletSandboxFixture() {
     requests: [],
     sendCalls: [],
     reconcileCalls: [],
+    resumeCalls: [],
     passkeyCalls: [],
     nextOutcome: 'confirmed',
     nextHash: TX_HASH,
@@ -212,6 +213,38 @@ async function startWalletSandboxFixture() {
             approval_request: updated,
             send_outcome: outcome,
             completion_status: outcome === 'confirmed' || outcome === 'reverted' ? 'complete' : 'pending',
+            resume_send_available: updated.resume_send_available === true,
+            send_to: updated.send_to,
+            send_value_hex: updated.send_value_hex,
+            network: updated.send_network || 'base-mainnet',
+            chain_namespace: updated.chain_namespace,
+          });
+        }
+        if (path === '/api/apps/wallet/wallet/send/resume') {
+          state.resumeCalls.push(body);
+          const existing = state.requests.find((r) => r.client_intent_id === body.client_intent_id);
+          if (!existing) {
+            return sendJson('not found', 404);
+          }
+          const updated = {
+            ...existing,
+            status: 'approved',
+            effect_outcome: 'submitted',
+            resume_send_available: false,
+          };
+          state.requests = state.requests.map((r) => (r.request_id === existing.request_id ? updated : r));
+          return sendJson({
+            schema: 'elastos.wallet.send-transaction-result/v1',
+            request_id: updated.request_id,
+            transaction_hash: updated.transaction_hash || TX_HASH,
+            approval_request: updated,
+            send_outcome: 'submitted',
+            completion_status: 'pending',
+            resume_send_available: false,
+            send_to: updated.send_to,
+            send_value_hex: updated.send_value_hex,
+            network: updated.send_network || 'base-mainnet',
+            chain_namespace: updated.chain_namespace,
           });
         }
         return sendJson({}, 404);
@@ -510,6 +543,51 @@ for (const engine of ['chromium', 'webkit']) {
       await wallet.locator('#wallet-status').filter({ hasText: 'Transaction confirmed:' }).waitFor();
       assert.equal(fixture.state.sendCalls.length, sendCallsBeforeRepeat + 2);
       assert.notEqual(fixture.state.sendCalls[sendCallsBeforeRepeat + 1].client_intent_id, repeatDroppedId);
+
+      // Signed native send awaiting broadcast: Check status & Review remain observational (0 resume calls),
+      // and explicit Resume send shows original recipient/amount/network before POSTing /send/resume once.
+      const signedIntentId = 'signed-awaiting-bcast-01';
+      fixture.state.requests = [{
+        request_id: 'req-signed-01',
+        capsule_id: 'wallet',
+        intent: 'transaction_intent',
+        status: 'approved',
+        effect_outcome: 'approved',
+        account_id: 'home-base',
+        chain_namespace: 'eip155:8453',
+        send_network: 'base-mainnet',
+        address: BASE_ADDRESS,
+        reason: 'Wallet sends 0.05 native units on base-mainnet',
+        transaction_hash: TX_HASH,
+        client_intent_id: signedIntentId,
+        send_to: RECIPIENT,
+        send_value_hex: `0x${(50_000_000_000_000_000n).toString(16)}`,
+        resume_send_available: true,
+        created_at: Math.floor(Date.now() / 1000),
+        expires_at: Math.floor(Date.now() / 1000) + 600,
+      }];
+      fixture.state.reconcileOutcome = 'approved';
+      const resumeBefore = fixture.state.resumeCalls.length;
+      const reconcileBeforeSigned = fixture.state.reconcileCalls.length;
+      await reloadedPage.evaluate(() => window.reloadWallet());
+      await wallet.locator('#wallet-account-state').filter({ hasText: '1 address' }).waitFor();
+      await wallet.locator('#wallet-activity-open').click();
+      await wallet.locator(`[data-wallet-reconcile-intent="${signedIntentId}"]`).click();
+      await wallet.locator('#wallet-status').filter({ hasText: 'Approved — awaiting broadcast.' }).waitFor();
+      assert.equal(fixture.state.reconcileCalls.length, reconcileBeforeSigned + 1);
+      assert.equal(fixture.state.resumeCalls.length, resumeBefore);
+
+      // Reopen Activity and click Resume send: modal shows original terms before broadcasting once.
+      await wallet.locator(`[data-wallet-resume-intent="${signedIntentId}"]`).waitFor();
+      await wallet.locator(`[data-wallet-resume-intent="${signedIntentId}"]`).click();
+      await wallet.getByRole('heading', { name: 'Resume send' }).waitFor();
+      await wallet.getByText('0.05 ETH', { exact: true }).waitFor();
+      await wallet.getByText('base-mainnet', { exact: true }).waitFor();
+      await wallet.getByText('0x2222…2222', { exact: true }).waitFor();
+      await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Resume send', exact: true }).click();
+      await wallet.locator('#wallet-status').filter({ hasText: `Transaction submitted: ${SHORT_HASH}` }).waitFor();
+      assert.equal(fixture.state.resumeCalls.length, resumeBefore + 1);
+      assert.equal(fixture.state.resumeCalls.at(-1).client_intent_id, signedIntentId);
 
       await fixture.waitForIdle();
       const passkeyCount = passkeyCountBeforeReload + await reloadedPage.evaluate(() => window.passkeyCalls.length);

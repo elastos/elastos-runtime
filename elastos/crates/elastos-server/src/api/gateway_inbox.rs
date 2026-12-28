@@ -1271,6 +1271,8 @@ mod wallet_approval_title_tests {
             client_intent_id: None,
             send_to: None,
             send_value_hex: None,
+            send_network: None,
+            resume_send_available: None,
         };
         let mut fallback = base.clone();
         fallback.request_id = "req-fallback".to_string();
