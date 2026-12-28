@@ -246,6 +246,7 @@ pub(super) async fn reconcile_transaction_effect(
     };
     let mut lookup_errors = Vec::new();
     let mut seen_unmined = false;
+    let mut observed_unmined_result: Option<Value> = None;
     for op in lookup_operations {
         match transaction_chain_data(
             state,
@@ -313,11 +314,13 @@ pub(super) async fn reconcile_transaction_effect(
                         && !managed_receipt_looks_mined(&result, &expected_hash)
                     {
                         seen_unmined = true;
+                        observed_unmined_result.get_or_insert_with(|| result.clone());
                         continue;
                     }
                     if *op == "transaction" && (retry.is_some() || legacy_ack || is_native_managed)
                     {
                         seen_unmined = true;
+                        observed_unmined_result.get_or_insert_with(|| result.clone());
                         continue;
                     }
                     if !keep_projection {
@@ -420,9 +423,14 @@ pub(super) async fn reconcile_transaction_effect(
 
     if is_native_managed
         && retry.is_none()
-        && (seen_unmined || !allow_exact_resend || lookup_errors.is_empty())
+        && (seen_unmined
+            || (store.effects[effect_index].has_verified_broadcast_submission()
+                && lookup_errors.is_empty()))
     {
         let effect = &mut store.effects[effect_index];
+        if seen_unmined && effect.receipt.is_none() {
+            effect.receipt = observed_unmined_result;
+        }
         effect.state = TransactionEffectState::BroadcastInFlight;
         effect.completion_error = None;
         effect.updated_at = now_ts();

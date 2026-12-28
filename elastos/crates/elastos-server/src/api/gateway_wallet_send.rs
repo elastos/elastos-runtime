@@ -193,12 +193,10 @@ pub(in crate::api::gateway) async fn wallet_app_resume_send(
         Ok(effect_id) => effect_id,
         Err(err) => return system_error_response(err),
     };
-    match complete_runtime_transaction_effect(
+    match resume_signed_native_send_transaction_effect(
         &state,
         &authority,
         RuntimeTransactionLookup::NativeSendIntentEffectId(&effect_id),
-        None,
-        None,
     )
     .await
     {
@@ -342,6 +340,9 @@ fn public_wallet_send_error_message(status: StatusCode, raw: &str) -> &'static s
         || lower.contains("precision is unsupported")
     {
         return "Enter a valid amount greater than zero.";
+    }
+    if status == StatusCode::CONFLICT && lower.contains("transaction delivery is uncertain") {
+        return "Transaction delivery is uncertain. Check status before trying again.";
     }
     if status == StatusCode::CONFLICT && lower.contains("intent identifier was reused") {
         return "This send request does not match an earlier send with the same intent.";

@@ -1,12 +1,12 @@
 import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
-import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261228a";
+import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261228b";
 import {
   createWalletApi,
   readHomeOrigin,
   readLaunchToken,
   readQueryParam,
-} from "./wallet-api.js?v=wallet-20261228a";
-import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261228a";
+} from "./wallet-api.js?v=wallet-20261228b";
+import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261228b";
 import {
   BALANCE_NETWORKS,
   MANAGED_CHAIN_NAMESPACES,
@@ -30,14 +30,14 @@ import {
   readText,
   shortAddress,
   validateAddress,
-} from "./wallet-format.js?v=wallet-20261228a";
-import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261228a";
-import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261228a";
-import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261228a";
-import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261228a";
-import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261228a";
-import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261228a";
-import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261228a";
+} from "./wallet-format.js?v=wallet-20261228b";
+import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261228b";
+import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261228b";
+import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261228b";
+import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261228b";
+import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261228b";
+import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261228b";
+import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261228b";
 import {
   accountCard,
   assetRow,
@@ -47,7 +47,7 @@ import {
   emptyHero,
   setBusy,
   textNode,
-} from "./wallet-render.js?v=wallet-20261228a";
+} from "./wallet-render.js?v=wallet-20261228b";
 import {
   createHomeClipboardClient,
 } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
@@ -133,6 +133,7 @@ const {
 });
 let reconcileSendByIntentId = null;
 let resumeSendByRequest = null;
+let overlayUncertainSends = (requests) => requests;
 const { renderActivity } = createWalletActivity({
   activityNode,
   textNode,
@@ -173,7 +174,7 @@ const {
 } = createWalletRequests({
   clearRequestSelection: () => {
     reviewWalletRequestId = "";
-    currentRequests = requestsWithDecisions(currentRequests);
+    currentRequests = overlayUncertainSends(requestsWithDecisions(currentRequests));
     renderActivity(currentRequests);
     renderApprovalsBadge(pendingWalletRequests(currentRequests).length);
   },
@@ -223,7 +224,7 @@ const { onCreateManagedWallet, openCreateAccountFlow, openImportRecoveryKeyFlow 
   shellHeaders,
   showStatus,
 });
-const { canSendFromAccount, openResumeSendModal, openSendFlow, reconcileSendByIntentId: reconcileSend } = createWalletSendFlow({
+const { applyUncertainSends, canSendFromAccount, openResumeSendModal, openSendFlow, reconcileSendByIntentId: reconcileSend } = createWalletSendFlow({
   METHOD_LABELS,
   accountDisplayBalance,
   buildViewAccounts,
@@ -233,7 +234,7 @@ const { canSendFromAccount, openResumeSendModal, openSendFlow, reconcileSendByIn
   flowStaticRow,
   formatAmount,
   getCurrentPrices: () => currentPrices,
-  getCurrentRequests: () => requestsWithDecisions(currentRequests),
+  getCurrentRequests: () => overlayUncertainSends(requestsWithDecisions(currentRequests)),
   getDisplayCurrency,
   isPasskeyManagedAccount,
   modalButton,
@@ -256,6 +257,7 @@ const { canSendFromAccount, openResumeSendModal, openSendFlow, reconcileSendByIn
 });
 reconcileSendByIntentId = reconcileSend;
 resumeSendByRequest = openResumeSendModal;
+overlayUncertainSends = applyUncertainSends;
 const { onAccountClick, onDocumentClick } = createWalletAccountActions({
   buildViewAccounts,
   clearAccountSelection,
@@ -623,8 +625,8 @@ async function loadWalletState() {
       unavailable: true,
     };
   }
-  if (!requestsUnavailable) currentRequests = requestsWithDecisions(Array.isArray(walletApprovals && walletApprovals.approval_requests)
-    ? walletApprovals.approval_requests : []);
+  if (!requestsUnavailable) currentRequests = overlayUncertainSends(requestsWithDecisions(Array.isArray(walletApprovals && walletApprovals.approval_requests)
+    ? walletApprovals.approval_requests : []));
   // Only a committed account read can supersede an in-flight market result.
   walletStateRevision += 1;
   // Saved addresses are ready before market reads.
@@ -669,7 +671,7 @@ async function refreshWalletMarketState() {
 
 function renderAll() {
   const scrollY = window.scrollY;
-  currentRequests = requestsWithDecisions(currentRequests);
+  currentRequests = overlayUncertainSends(requestsWithDecisions(currentRequests));
   const allAccounts = buildViewAccounts();
   const pending = pendingWalletRequests(currentRequests);
   renderHero(allAccounts);

@@ -14,7 +14,7 @@ export function resolveSendOutcome(payload, hash = "") {
   if (receiptStatus === "0x1" || receiptStatus === "confirmed") {
     return "confirmed";
   }
-  if (payload?.completion_status === "pending" || hash) return "submitted";
+  if (payload?.receipt) return "submitted";
   return "unknown";
 }
 
@@ -208,6 +208,35 @@ export function createWalletSendFlow({
 
   const uncertainSends = new Map();
 
+  function applyUncertainSends(requests) {
+    if (!uncertainSends.size) {
+      return requests;
+    }
+    const seen = new Set();
+    const overlaid = requests.map((request) => {
+      const intentId = readText(request?.client_intent_id);
+      if (!intentId || !uncertainSends.has(intentId)) {
+        return request;
+      }
+      seen.add(intentId);
+      return {
+        ...request,
+        effect_outcome: "unknown",
+        resume_send_available: false,
+      };
+    });
+    for (const [intentId, entry] of uncertainSends) {
+      if (!seen.has(intentId)) {
+        overlaid.unshift({
+          ...entry,
+          effect_outcome: "unknown",
+          resume_send_available: false,
+        });
+      }
+    }
+    return overlaid;
+  }
+
   function renderSendForm(account, asset) {
     const sendAccount = accountForAsset(account, asset);
     const form = document.createElement("form");
@@ -361,6 +390,9 @@ export function createWalletSendFlow({
     }
     let activeIntentId = createSendIntentId();
     const pendingMatch = priorTerminal ? null : matchingPendingSend(account, amount, to);
+    const pendingUnreconciled = Boolean(
+      pendingMatch && uncertainSends.has(readText(pendingMatch.client_intent_id)),
+    );
     const rows = [
       flowStaticRow("From", account.name),
       flowStaticRow("To", shortAddress(to)),
@@ -376,11 +408,13 @@ export function createWalletSendFlow({
       rows.push(flowStaticRow("Previous send", priorLabel));
     } else if (pendingMatch) {
       const pendingHash = readText(pendingMatch.transaction_hash);
-      const pendingNote = pendingHash
+      const pendingNote = pendingUnreconciled
+        ? "Reconcile the earlier uncertain send before sending again."
+        : pendingHash
         ? `An earlier identical send (${shortAddress(pendingHash)}) is still pending or uncertain.`
         : "An earlier identical send is still pending or uncertain.";
       rows.push(flowStaticRow("Pending send", pendingNote));
-      if (pendingMatch.resume_send_available === true) {
+      if (!pendingUnreconciled && pendingMatch.resume_send_available === true) {
         actions.push(
           modalButton(
             "Resume send",
@@ -407,7 +441,7 @@ export function createWalletSendFlow({
         activeIntentId = "";
       }),
     );
-    sign.disabled = Boolean(unavailableReason);
+    sign.disabled = Boolean(unavailableReason) || pendingUnreconciled;
     actions.push(sign);
     openFlowModal("Review send", "Confirm details", rows, actions);
   }
@@ -616,12 +650,51 @@ export function createWalletSendFlow({
     return `${amount} ${symbol}`;
   }
 
-  async function resumeSendByIntentId(clientIntentId, button) {
+  function openUncertainResumeModal(request, intentId, error) {
+    const chainNamespace = readText(request?.chain_namespace);
+    const network = readText(request?.send_network || request?.network)
+      || (chainNamespace === "eip155:20" ? "esc-mainnet" : chainNamespace === "eip155:8453" ? "base-mainnet" : chainNamespace || "Configured network");
+    const toRaw = readText(request?.send_to);
+    const toDisplay = toRaw ? shortAddress(toRaw) : "Original recipient";
+    const detail = error?.status
+      ? "The network provider reported an error while sending. Delivery is uncertain until reconciled with the network. Check status before trying again."
+      : "Connection was lost while sending. Delivery is uncertain — this transaction may or may not have reached the network. Check status before trying again.";
+    const rows = [
+      flowStaticRow("To", toDisplay),
+      flowStaticRow("Amount", formatHexWeiDisplay(request?.send_value_hex, chainNamespace)),
+      flowStaticRow("Network", network),
+      textNode("p", detail, "wallet-flow-hint"),
+    ];
+    if (error?.status && readText(error?.message)) {
+      rows.push(flowStaticRow("Error", readText(error.message)));
+    }
+    openFlowModal("Delivery uncertain", "Check status before trying again", rows, [
+      modalButton("Close", closeModal, true),
+      modalButton("Check status", (button) => reconcileSendByIntentId(intentId, button)),
+    ]);
+  }
+
+  async function resumeSendByIntentId(clientIntentId, button, originalRequest = null) {
     const intentId = readText(clientIntentId);
     if (!intentId) {
       return;
     }
     setBusy(button, true);
+    const uncertainEntry = {
+      ...(originalRequest || {}),
+      request_id: readText(originalRequest?.request_id) || `uncertain:${intentId}`,
+      capsule_id: "wallet",
+      intent: "transaction_intent",
+      status: "approved",
+      effect_outcome: "unknown",
+      client_intent_id: intentId,
+      resume_send_available: false,
+      created_at: Number(originalRequest?.created_at) || Math.floor(Date.now() / 1000),
+    };
+    uncertainSends.set(intentId, uncertainEntry);
+    const overlaidBefore = applyUncertainSends(getCurrentRequests());
+    setCurrentRequests(overlaidBefore);
+    renderActivity(overlaidBefore);
     try {
       const payload = await fetchJson("/api/apps/wallet/wallet/send/resume", {
         method: "POST",
@@ -648,7 +721,12 @@ export function createWalletSendFlow({
         schedulePostSendBalanceRefresh();
       }
     } catch (error) {
-      showStatus(String(error.message || error), "error");
+      const overlaidAfter = applyUncertainSends(getCurrentRequests());
+      setCurrentRequests(overlaidAfter);
+      renderActivity(overlaidAfter);
+      openUncertainResumeModal(uncertainEntry, intentId, error);
+      showStatus("Transaction outcome unknown — check network status before retrying.", "muted");
+      void refreshWalletState().catch(() => {});
     } finally {
       setBusy(button, false);
     }
@@ -676,7 +754,7 @@ export function createWalletSendFlow({
     ];
     openFlowModal("Resume send", "Confirm original signed transaction", rows, [
       modalButton("Cancel", closeModal, true),
-      modalButton("Resume send", (button) => resumeSendByIntentId(intentId, button)),
+      modalButton("Resume send", (button) => resumeSendByIntentId(intentId, button, request)),
     ]);
   }
 
@@ -729,6 +807,7 @@ export function createWalletSendFlow({
   }
 
   return {
+    applyUncertainSends,
     canSendFromAccount,
     openResumeSendModal,
     openSendFlow,

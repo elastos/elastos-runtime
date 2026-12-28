@@ -145,6 +145,16 @@ test("isReconcilableNativeSend and createSendIntentId enforce distinct restart-s
   );
 });
 
+test("resolveSendOutcome requires send_outcome or receipt before reporting submitted", () => {
+  const hash = "0x" + "aa".repeat(32);
+  assert.equal(resolveSendOutcome({ transaction_hash: hash }, hash), "unknown");
+  assert.equal(resolveSendOutcome({ transaction_hash: hash, completion_status: "pending" }, hash), "unknown");
+  assert.equal(resolveSendOutcome({ send_outcome: "submitted", transaction_hash: hash }, hash), "submitted");
+  assert.equal(resolveSendOutcome({ transaction_hash: hash, receipt: { transaction: { hash } } }, hash), "submitted");
+  assert.equal(resolveSendOutcome({ transaction_hash: hash, receipt: { receipt: { status: "0x1" } } }, hash), "confirmed");
+  assert.equal(resolveSendOutcome({ transaction_hash: hash, receipt: { receipt: { status: "0x0" } } }, hash), "reverted");
+});
+
 test("accountDisplayBalance never shows partial USD or mixes symbols across EVM chains", async () => {
   const { accountDisplayBalance } = await import("./wallet-format.js");
   const partial = {
@@ -318,10 +328,11 @@ test("transaction hash alone or completed tx without confirmation evidence never
     "Marketplace · Transaction reverted (request expired after handoff)",
   );
 
-  // resolveSendOutcome must not infer confirmed without explicit send_outcome or 0x1 receipt.
+  // resolveSendOutcome must not infer confirmed or submitted from a bare hash
+  // without explicit send_outcome or verified receipt/chain observation.
   assert.equal(
     resolveSendOutcome({ completion_status: "complete", transaction_hash: hash }, hash),
-    "submitted",
+    "unknown",
   );
   assert.equal(
     resolveSendOutcome({ completion_status: "complete", transaction_hash: hash, receipt: { receipt: { status: "0x1" } } }, hash),

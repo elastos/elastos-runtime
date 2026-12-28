@@ -1,4 +1,4 @@
-import { pendingRequests } from "./wallet-activity.js?v=wallet-20261228a";
+import { pendingRequests } from "./wallet-activity.js?v=wallet-20261228b";
 import {
   isBitcoinProofRequest,
   isManagedRequest,
@@ -8,8 +8,8 @@ import {
   shortAddress,
   chainLabel,
   requestingAppName,
-} from "./wallet-format.js?v=wallet-20261228a";
-import { actionButton, setBusy, textNode } from "./wallet-render.js?v=wallet-20261228a";
+} from "./wallet-format.js?v=wallet-20261228b";
+import { actionButton, setBusy, textNode } from "./wallet-render.js?v=wallet-20261228b";
 
 export function createWalletRequests({
   fetchJson,

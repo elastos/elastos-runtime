@@ -86,6 +86,11 @@ fn effect_display_state_and_reverted(
             == Some("0x0");
     let effective_state = if !reverted && effect.external_awaiting_mined_receipt() {
         TransactionEffectState::BroadcastInFlight
+    } else if !reverted
+        && effect.state == TransactionEffectState::BroadcastInFlight
+        && !effect.has_verified_broadcast_submission()
+    {
+        TransactionEffectState::Indeterminate
     } else {
         effect.state
     };
@@ -1429,7 +1434,10 @@ fn completion_from_effect(
 ) -> Result<RuntimeTransactionCompletion, (StatusCode, String)> {
     let product_outcome = product_chain_outcome(effect).ok();
     let awaiting_broadcast = effect.state == TransactionEffectState::Signed;
-    let indeterminate = effect.state == TransactionEffectState::Indeterminate;
+    let unverified_broadcast = effect.state == TransactionEffectState::BroadcastInFlight
+        && !effect.has_verified_broadcast_submission();
+    let indeterminate =
+        effect.state == TransactionEffectState::Indeterminate || unverified_broadcast;
     let resume_send_available = awaiting_broadcast && effect.signed_transaction.is_some();
     Ok(RuntimeTransactionCompletion {
         effect_id: effect.effect_id.clone(),
@@ -1529,6 +1537,7 @@ pub(in crate::api::gateway) async fn observe_native_send_transaction_effect(
             let external_originating_address = store.effects[effect_index]
                 .external_originating_address()
                 .map(ToString::to_string);
+            let mut observed_mined = false;
             if let Ok(result) = transaction_chain_data(
                 state,
                 &store.effects[effect_index].authority,
@@ -1557,6 +1566,57 @@ pub(in crate::api::gateway) async fn observe_native_send_transaction_effect(
                     effect.completion_error = None;
                     effect.updated_at = now_ts();
                     save_transaction_effect_store(state, &store)?;
+                    observed_mined = true;
+                }
+            }
+            if !observed_mined
+                && store.effects[effect_index].state != TransactionEffectState::Signed
+            {
+                let mut observed_unmined = false;
+                if let Ok(result) = transaction_chain_data(
+                    state,
+                    &store.effects[effect_index].authority,
+                    json!({
+                        "op": "transaction",
+                        "network": network,
+                        "hash": expected_hash,
+                    }),
+                )
+                .await
+                {
+                    if result
+                        .get("transaction")
+                        .is_some_and(|value| !value.is_null())
+                        && validate_chain_result(
+                            &result,
+                            &network,
+                            &expected_hash,
+                            false,
+                            external_originating_address.as_deref(),
+                        )
+                        .is_ok()
+                    {
+                        let effect = &mut store.effects[effect_index];
+                        effect.receipt = Some(result);
+                        effect.state = TransactionEffectState::BroadcastInFlight;
+                        effect.completion_error = None;
+                        effect.updated_at = now_ts();
+                        save_transaction_effect_store(state, &store)?;
+                        observed_unmined = true;
+                    }
+                }
+                if !observed_unmined
+                    && store.effects[effect_index].state == TransactionEffectState::BroadcastInFlight
+                    && !store.effects[effect_index].has_verified_broadcast_submission()
+                {
+                    let effect = &mut store.effects[effect_index];
+                    effect.state = TransactionEffectState::Indeterminate;
+                    effect.completion_error = Some(
+                        "Chain could not independently determine the prior broadcast outcome"
+                            .to_string(),
+                    );
+                    effect.updated_at = now_ts();
+                    save_transaction_effect_store(state, &store)?;
                 }
             }
         }
@@ -1578,6 +1638,41 @@ pub(in crate::api::gateway) async fn observe_native_send_transaction_effect(
         }
     }
     completion_from_effect(&store.effects[effect_index], already_confirmed)
+}
+
+pub(in crate::api::gateway) async fn resume_signed_native_send_transaction_effect(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    lookup: RuntimeTransactionLookup<'_>,
+) -> Result<RuntimeTransactionCompletion, (StatusCode, String)> {
+    {
+        let principal_id = authority.verified_context().principal_id();
+        let lock = transaction_effect_lock(&state.data_dir, principal_id).await;
+        let _guard = lock.lock().await;
+        let store = load_transaction_effect_store(state, principal_id)?;
+        if let Some(effect_index) = find_effect_index(&store, &lookup) {
+            let effect = &store.effects[effect_index];
+            if effect.source != NATIVE_TRANSACTION_SOURCE
+                || authority.verified_context().actor() != WALLET_CAPSULE_ID
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "native send intent recovery is restricted to Wallet native sends".to_string(),
+                ));
+            }
+            require_effect_principal(effect, authority)?;
+            let unverified_broadcast = effect.state == TransactionEffectState::BroadcastInFlight
+                && !effect.has_verified_broadcast_submission();
+            if effect.state == TransactionEffectState::Indeterminate || unverified_broadcast {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Transaction delivery is uncertain. Check status before trying again."
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    complete_runtime_transaction_effect(state, authority, lookup, None, None).await
 }
 
 pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
@@ -1830,7 +1925,7 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
             store.effects[effect_index].state = TransactionEffectState::BroadcastInFlight;
             store.effects[effect_index].updated_at = now_ts();
             save_transaction_effect_store(state, &store)?;
-            let receipt = transaction_chain_data(
+            let receipt = match transaction_chain_data(
                 state,
                 &store.effects[effect_index].authority,
                 json!({
@@ -1839,7 +1934,18 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                     "signed_transaction": signed_transaction,
                 }),
             )
-            .await?;
+            .await
+            {
+                Ok(receipt) => receipt,
+                Err((status, err)) => {
+                    let effect = &mut store.effects[effect_index];
+                    effect.state = TransactionEffectState::Indeterminate;
+                    effect.completion_error = Some(err.clone());
+                    effect.updated_at = now_ts();
+                    let _ = save_transaction_effect_store(state, &store);
+                    return Err((status, err));
+                }
+            };
             if let Err(err) = validate_chain_result(&receipt, &network, &expected_hash, true, None)
             {
                 let effect = &mut store.effects[effect_index];

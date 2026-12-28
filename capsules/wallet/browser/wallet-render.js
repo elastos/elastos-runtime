@@ -7,7 +7,7 @@ import {
   walletDisplay,
   accountDisplayName,
   isPasskeyManagedAccount,
-} from "./wallet-format.js?v=wallet-20261228a";
+} from "./wallet-format.js?v=wallet-20261228b";
 
 const METHOD_ICON_SRC = Object.freeze({
   metamask: "./icons/metamask.png",
@@ -76,6 +76,7 @@ const SAFE_RUNTIME_WALLET_HTTP_ERRORS = new Set([
   "Selected wallet address is not linked on this Home.",
   "This address requires passkey signing on this device.",
   "Wallet network service is temporarily unavailable.",
+  "Transaction delivery is uncertain. Check status before trying again.",
   "Wallet action could not be completed.",
 ]);
 

@@ -197,6 +197,15 @@ async function startWalletSandboxFixture() {
           if (!existing) {
             return sendJson('not found', 404);
           }
+          if (state.failNextReconcile) {
+            state.failNextReconcile = false;
+            const message = 'Wallet network service is temporarily unavailable.';
+            res.writeHead(503, {
+              'content-type': 'text/plain',
+              'content-length': Buffer.byteLength(message),
+            }).end(message);
+            return;
+          }
           const outcome = state.reconcileOutcome;
           const updated = {
             ...existing,
@@ -204,6 +213,7 @@ async function startWalletSandboxFixture() {
             effect_outcome: outcome,
             completed_at: outcome === 'confirmed' || outcome === 'reverted' ? Math.floor(Date.now() / 1000) : undefined,
             client_intent_id: outcome === 'confirmed' || outcome === 'reverted' ? undefined : existing.client_intent_id,
+            ...(outcome === 'approved' ? {} : { resume_send_available: false }),
           };
           state.requests = state.requests.map((r) => (r.request_id === existing.request_id ? updated : r));
           return sendJson({
@@ -225,6 +235,30 @@ async function startWalletSandboxFixture() {
           const existing = state.requests.find((r) => r.client_intent_id === body.client_intent_id);
           if (!existing) {
             return sendJson('not found', 404);
+          }
+          if (state.failNextResume) {
+            state.failNextResume = false;
+            const uncertain = {
+              ...existing,
+              status: 'approved',
+              effect_outcome: 'unknown',
+              resume_send_available: false,
+            };
+            state.requests = state.requests.map((r) => (r.request_id === existing.request_id ? uncertain : r));
+            const message = 'Wallet network service is temporarily unavailable.';
+            res.writeHead(502, {
+              'content-type': 'text/plain',
+              'content-length': Buffer.byteLength(message),
+            }).end(message);
+            return;
+          }
+          if (state.dropNextResumeResponse) {
+            state.dropNextResumeResponse = false;
+            res.writeHead(200, { 'content-type': 'application/json', 'content-length': '128' });
+            res.flushHeaders();
+            res.write('{');
+            req.socket.destroy();
+            return;
           }
           const updated = {
             ...existing,
@@ -588,6 +622,114 @@ for (const engine of ['chromium', 'webkit']) {
       await wallet.locator('#wallet-status').filter({ hasText: `Transaction submitted: ${SHORT_HASH}` }).waitFor();
       assert.equal(fixture.state.resumeCalls.length, resumeBefore + 1);
       assert.equal(fixture.state.resumeCalls.at(-1).client_intent_id, signedIntentId);
+
+      // Provider failure during Resume send: modal must switch to Delivery uncertain,
+      // remove "has not been broadcast yet" copy and Resume send button, require reconciliation
+      // before offering another send attempt, and reconcile cleanly.
+      const refusedResumeId = 'signed-resume-refused-01';
+      fixture.state.requests = [{
+        request_id: 'req-resume-refused-01',
+        capsule_id: 'wallet',
+        intent: 'transaction_intent',
+        status: 'approved',
+        effect_outcome: 'approved',
+        account_id: 'home-base',
+        chain_namespace: 'eip155:8453',
+        send_network: 'base-mainnet',
+        address: BASE_ADDRESS,
+        reason: 'Wallet sends 0.06 native units on base-mainnet',
+        transaction_hash: TX_HASH,
+        client_intent_id: refusedResumeId,
+        send_to: RECIPIENT,
+        send_value_hex: `0x${(60_000_000_000_000_000n).toString(16)}`,
+        resume_send_available: true,
+        created_at: Math.floor(Date.now() / 1000),
+        expires_at: Math.floor(Date.now() / 1000) + 600,
+      }];
+      fixture.state.failNextResume = true;
+      fixture.state.failNextReconcile = true;
+      fixture.state.reconcileOutcome = 'unknown';
+      const resumeBeforeRefused = fixture.state.resumeCalls.length;
+      const reconcileBeforeRefused = fixture.state.reconcileCalls.length;
+      await reloadedPage.evaluate(() => window.reloadWallet());
+      await wallet.locator('#wallet-account-state').filter({ hasText: '1 address' }).waitFor();
+      await wallet.locator('#wallet-activity-open').click();
+      await wallet.locator(`[data-wallet-resume-intent="${refusedResumeId}"]`).click();
+      await wallet.getByRole('heading', { name: 'Resume send' }).waitFor();
+      await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Resume send', exact: true }).click();
+      await wallet.getByRole('heading', { name: 'Delivery uncertain' }).waitFor();
+      const refusedModalText = await wallet.locator('.wallet-modal').innerText();
+      assert.doesNotMatch(refusedModalText, /has not been broadcast/i);
+      assert.equal(await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Resume send', exact: true }).count(), 0);
+      await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Check status', exact: true }).waitFor();
+      await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Close', exact: true }).click();
+      await wallet.locator('#wallet-activity-drawer').waitFor({ state: 'visible' });
+      assert.equal(await wallet.locator(`[data-wallet-resume-intent="${refusedResumeId}"]`).count(), 0);
+      await wallet.locator(`[data-wallet-reconcile-intent="${refusedResumeId}"]`).waitFor();
+      assert.equal(fixture.state.resumeCalls.length, resumeBeforeRefused + 1);
+      await wallet.locator('#wallet-activity-drawer [data-wallet-close-drawer]').click();
+      await wallet.locator('#wallet-drawer-backdrop').waitFor({ state: 'hidden' });
+
+      // Reopening Send -> Review for identical terms while reconcile fails must keep send disabled.
+      await wallet.locator('#wallet-send').click();
+      await wallet.getByRole('button', { name: /0\.5 ETH/ }).click();
+      await wallet.locator('.wallet-flow-form input[name="amount"]').fill('0.06');
+      await wallet.locator('.wallet-flow-form input[name="to"]').fill(RECIPIENT);
+      await wallet.getByRole('button', { name: 'Review', exact: true }).click();
+      await wallet.getByText('Reconcile the earlier uncertain send before sending again.', { exact: false }).waitFor();
+      assert.equal(await wallet.getByRole('button', { name: 'Resume send', exact: true }).count(), 0);
+      assert.equal(await wallet.getByRole('button', { name: 'Send new payment', exact: true }).isDisabled(), true);
+      assert.equal(fixture.state.reconcileCalls.length, reconcileBeforeRefused + 1);
+
+      // Explicit Check earlier send status reconciles cleanly (0 extra resume broadcasts).
+      fixture.state.reconcileOutcome = 'submitted';
+      await wallet.getByRole('button', { name: 'Check earlier send status', exact: true }).click();
+      await wallet.locator('#wallet-status').filter({ hasText: `Transaction submitted: ${SHORT_HASH}` }).waitFor();
+      assert.equal(fixture.state.resumeCalls.length, resumeBeforeRefused + 1);
+      assert.equal(fixture.state.reconcileCalls.length, reconcileBeforeRefused + 2);
+
+      // Lost response during Resume send: modal must switch to Delivery uncertain without
+      // claiming "has not been broadcast yet" or leaving Resume send enabled; explicit Check status
+      // reconciles (0 extra resume broadcasts).
+      const lostResumeId = 'signed-resume-lost-01';
+      fixture.state.requests = [{
+        request_id: 'req-resume-lost-01',
+        capsule_id: 'wallet',
+        intent: 'transaction_intent',
+        status: 'approved',
+        effect_outcome: 'approved',
+        account_id: 'home-base',
+        chain_namespace: 'eip155:8453',
+        send_network: 'base-mainnet',
+        address: BASE_ADDRESS,
+        reason: 'Wallet sends 0.07 native units on base-mainnet',
+        transaction_hash: TX_HASH,
+        client_intent_id: lostResumeId,
+        send_to: RECIPIENT,
+        send_value_hex: `0x${(70_000_000_000_000_000n).toString(16)}`,
+        resume_send_available: true,
+        created_at: Math.floor(Date.now() / 1000),
+        expires_at: Math.floor(Date.now() / 1000) + 600,
+      }];
+      fixture.state.dropNextResumeResponse = true;
+      fixture.state.reconcileOutcome = 'approved';
+      const resumeBeforeLost = fixture.state.resumeCalls.length;
+      const reconcileBeforeLost = fixture.state.reconcileCalls.length;
+      await reloadedPage.evaluate(() => window.reloadWallet());
+      await wallet.locator('#wallet-account-state').filter({ hasText: '1 address' }).waitFor();
+      await wallet.locator('#wallet-activity-open').click();
+      await wallet.locator(`[data-wallet-resume-intent="${lostResumeId}"]`).click();
+      await wallet.getByRole('heading', { name: 'Resume send' }).waitFor();
+      await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Resume send', exact: true }).click();
+      await wallet.getByRole('heading', { name: 'Delivery uncertain' }).waitFor();
+      const lostModalText = await wallet.locator('.wallet-modal').innerText();
+      assert.doesNotMatch(lostModalText, /has not been broadcast/i);
+      assert.match(lostModalText, /connection was lost/i);
+      assert.equal(await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Resume send', exact: true }).count(), 0);
+      await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Check status', exact: true }).click();
+      await wallet.locator('#wallet-status').filter({ hasText: 'Approved — awaiting broadcast.' }).waitFor();
+      assert.equal(fixture.state.resumeCalls.length, resumeBeforeLost + 1);
+      assert.equal(fixture.state.reconcileCalls.length, reconcileBeforeLost + 1);
 
       await fixture.waitForIdle();
       const passkeyCount = passkeyCountBeforeReload + await reloadedPage.evaluate(() => window.passkeyCalls.length);

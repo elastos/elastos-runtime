@@ -794,6 +794,13 @@ impl RuntimeTransactionEffect {
         )
     }
 
+    /// True only when broadcast submission has been verified by an external
+    /// connector report or a validated provider broadcast/chain observation.
+    /// A locally computed transaction hash alone is never sufficient.
+    pub(in crate::api::gateway) fn has_verified_broadcast_submission(&self) -> bool {
+        self.externally_completed() || self.receipt.is_some()
+    }
+
     /// Returns the mined receipt execution status (`"0x1"` or `"0x0"`) when Chain
     /// has confirmed execution of this effect (directly or via a validated fee
     /// replacement). Returns `None` while only an unmined mempool observation exists.
