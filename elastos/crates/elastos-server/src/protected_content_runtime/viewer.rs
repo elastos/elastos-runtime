@@ -690,6 +690,10 @@ pub(super) struct RuntimeCustodyPendingRelease {
     pool: Option<crate::protected_content_pool_open::PoolPendingSessions>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) local_pool: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) release_operation_hash_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) release_operation_expires_at: Option<u64>,
 }
 
 /// A pending open is resumable only while the Wallet request it replays is
@@ -718,6 +722,8 @@ impl RuntimeCustodyPendingRelease {
             recipient_key_id_hex: hex::encode(prepared.recipient_identity().key_id().as_bytes()),
             pool: None,
             local_pool,
+            release_operation_hash_hex: None,
+            release_operation_expires_at: None,
         }
     }
 
@@ -747,6 +753,8 @@ impl RuntimeCustodyPendingRelease {
             recipient_key_id_hex: String::new(),
             pool: Some(pending.sessions.clone()),
             local_pool: false,
+            release_operation_hash_hex: None,
+            release_operation_expires_at: None,
         }
     }
 
@@ -789,6 +797,23 @@ impl RuntimeCustodyPendingRelease {
         &self,
     ) -> Option<&crate::protected_content_pool_open::PoolPendingSessions> {
         self.pool.as_ref()
+    }
+
+    pub(super) fn release_operation(&self) -> Option<(Digest32, u64)> {
+        let hex = self.release_operation_hash_hex.as_deref()?;
+        let expires_at = self.release_operation_expires_at?;
+        let bytes: [u8; 32] = decode_hex_bytes(hex).ok()?.try_into().ok()?;
+        Some((Digest32::new(bytes), expires_at))
+    }
+
+    pub(super) fn set_release_operation(&mut self, operation_key: Digest32, expires_at: u64) {
+        self.release_operation_hash_hex = Some(hex::encode(operation_key.as_bytes()));
+        self.release_operation_expires_at = Some(expires_at);
+    }
+
+    pub(super) fn clear_release_operation(&mut self) {
+        self.release_operation_hash_hex = None;
+        self.release_operation_expires_at = None;
     }
 }
 
@@ -3388,18 +3413,15 @@ pub(crate) async fn read_runtime_custody_viewer(
                             registry_ref,
                             cid,
                             || async move {
-                                crate::content::fetch_bytes_via_provider_capped(
-                                    registry_ref,
-                                    cid,
-                                    Some(path_ref),
-                                    MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2,
-                                )
-                                .await
-                                .map_err(|_| {
-                                    anyhow::anyhow!(
-                                        RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE
+                                map_dash_segment_fetch_error(
+                                    crate::content::fetch_bytes_via_provider_capped(
+                                        registry_ref,
+                                        cid,
+                                        Some(path_ref),
+                                        MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2,
                                     )
-                                })
+                                    .await,
+                                )
                             },
                         ),
                     )
@@ -4211,6 +4233,10 @@ pub(super) async fn fetch_runtime_custody_open_media_dash(
 /// open does one verified fetch and stages the file, and a read that finds no
 /// staged file does one fetch and stages it again, instead of one fetch per
 /// chunk.
+fn map_dash_segment_fetch_error<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+    result.map_err(|_| RuntimeCustodyPoolReadUnavailable::error())
+}
+
 async fn fetch_runtime_custody_open_object(
     registry: &ProviderRegistry,
     cid: &str,

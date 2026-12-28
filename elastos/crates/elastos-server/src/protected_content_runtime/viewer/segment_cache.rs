@@ -22,7 +22,9 @@ use super::{
     verify_protected_content_dash_manifest, MAX_CENC_DASH_PROTECTED_SEGMENT_BYTES_V2,
     RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE, RUNTIME_VIEWER_LEAVES_MAGIC,
 };
-use crate::protected_content_runtime::write_owner_only_bytes;
+use crate::protected_content_runtime::{
+    write_owner_only_bytes, RuntimeCustodyPoolReadUnavailable,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SegmentCacheOutcome {
@@ -89,7 +91,7 @@ pub(super) async fn load_or_fetch_media_dash_part_verification(
         None => {
             let manifest = crate::content::fetch_content_object_manifest(registry, cid)
                 .await
-                .map_err(|_| anyhow::anyhow!(RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE))?;
+                .map_err(|_| RuntimeCustodyPoolReadUnavailable::error())?;
             let leaves = verify_protected_content_dash_manifest(&manifest, head)
                 .map_err(|_| anyhow::anyhow!(RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE))?;
             let _ = stage_runtime_custody_media_dash_leaves(
@@ -440,6 +442,61 @@ mod tests {
         assert!(err
             .to_string()
             .contains(RUNTIME_CUSTODY_AVAILABILITY_UNAVAILABLE_MESSAGE));
+        assert!(
+            !RuntimeCustodyPoolReadUnavailable::is(&err),
+            "integrity failures must not be retried as transient transport errors"
+        );
         assert!(!segment_cache_path(data_dir, "default", mint_id, 0, 2).exists());
+    }
+
+    #[tokio::test]
+    async fn cold_dash_segment_transient_transport_failure_retries_before_renewal() {
+        let temp = temp_root();
+        let data_dir = temp.path();
+        let mint_id = Digest32::new([0xef; 32]);
+        let payload = b"encrypted-dash-segment-retry".to_vec();
+        let leaf = test_leaf(CencDashRenditionKindV2::Video, 3, &payload);
+        let attempts = AtomicUsize::new(0);
+
+        let first_err = read_or_fetch_verified_dash_segment(
+            data_dir,
+            "default",
+            mint_id,
+            0,
+            CencDashRenditionKindV2::Video,
+            3,
+            leaf,
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async { super::super::map_dash_segment_fetch_error::<Vec<u8>>(Err(anyhow::anyhow!("timeout"))) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            RuntimeCustodyPoolReadUnavailable::is(&first_err),
+            "transient provider transport failure must map to pool_read_unavailable"
+        );
+        assert!(!segment_cache_path(data_dir, "default", mint_id, 0, 3).exists());
+
+        let (bytes, outcome) = read_or_fetch_verified_dash_segment(
+            data_dir,
+            "default",
+            mint_id,
+            0,
+            CencDashRenditionKindV2::Video,
+            3,
+            leaf,
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let bytes = payload.clone();
+                async move { Ok(bytes) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(outcome, SegmentCacheOutcome::Miss);
+        assert_eq!(bytes, payload);
     }
 }
