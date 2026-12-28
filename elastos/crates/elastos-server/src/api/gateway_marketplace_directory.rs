@@ -630,6 +630,7 @@ impl MarketCatalogPage {
 ///
 /// Both catalog answers carry `finalityLagSecs` for wire compatibility (0 now
 /// that reads corroborate `latest` rather than waiting for L1 finality).
+#[cfg(test)]
 pub(in crate::api::gateway) fn market_catalog_items_answer(
     now: u64,
     answer: &MarketCatalogPageAnswer,

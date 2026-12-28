@@ -310,6 +310,7 @@ fn runtime_custody_purchase_transaction_request_with_reason(
     Ok(request)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::api::gateway) fn validate_runtime_custody_purchase_stage_request_with_token(
     principal_id: &str,

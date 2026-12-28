@@ -224,19 +224,42 @@ pub(in crate::api::gateway) async fn fetch_market_channels(
     now: u64,
 ) -> anyhow::Result<Vec<MarketChannelEntry>> {
     MARKET_DIRECTORY.validate_source(data_dir)?;
-    let payload = MARKET_DIRECTORY
-        .post_graphql_signed_at(
-            endpoint,
-            MARKET_CHANNELS_QUERY,
-            serde_json::json!({
-                "query": {},
-                "filters": { "limit": MARKET_CHANNELS_PAGE_LIMIT, "offset": 0 },
-            }),
-            OnchainDirectoryTimeouts::DEFAULT,
-            viewer,
-        )
-        .await?;
-    market_channels_from_directory_payload(&payload, viewer, pay_tokens, now)
+    let mut channels = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut offset: u32 = 0;
+    for _ in 0..MARKET_CHANNELS_MAX_PAGES {
+        let payload = MARKET_DIRECTORY
+            .post_graphql_signed_at(
+                endpoint,
+                MARKET_CHANNELS_QUERY,
+                serde_json::json!({
+                    "query": {},
+                    "filters": { "limit": MARKET_CHANNELS_PAGE_LIMIT, "offset": offset },
+                }),
+                OnchainDirectoryTimeouts::DEFAULT,
+                viewer,
+            )
+            .await?;
+        let raw_count = MARKET_DIRECTORY.rows(&payload, "result")?.len();
+        let total = payload
+            .pointer("/data/result/total")
+            .and_then(serde_json::Value::as_u64)
+            .map(|value| value as usize);
+        let page = market_channels_from_directory_payload(&payload, viewer, pay_tokens, now)?;
+        for entry in page {
+            if seen.insert(entry.address.clone()) {
+                channels.push(entry);
+            }
+        }
+        offset = offset.saturating_add(raw_count as u32);
+        if raw_count == 0
+            || raw_count < MARKET_CHANNELS_PAGE_LIMIT as usize
+            || total.is_some_and(|total| (offset as usize) >= total)
+        {
+            break;
+        }
+    }
+    Ok(channels)
 }
 
 /// What a shop card shows and nothing else. `itemsCount` and `floorPrice` are
@@ -245,6 +268,7 @@ pub(in crate::api::gateway) async fn fetch_market_channels(
 pub(in crate::api::gateway) const MARKET_CHANNELS_QUERY: &str = "query FetchChannels($query: ChannelQueryInput, $filters: FilterPaginationInput) { result: fetchChannels(query: $query, filters: $filters) { total data { address name description categories itemsCount image coverImage creator { address } plans { planId label price payToken duration { value unit } } subscription { planId expireAt } } } }";
 
 pub(in crate::api::gateway) const MARKET_CHANNELS_PAGE_LIMIT: u32 = 50;
+const MARKET_CHANNELS_MAX_PAGES: usize = 10;
 
 pub(in crate::api::gateway) fn market_channels_from_directory_payload(
     payload: &serde_json::Value,

@@ -580,10 +580,39 @@ async fn content_sandbox_browser() {
     );
 }
 
+#[test]
+fn capsule_browser_entrypoints_omit_duplicate_meta_csp() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let capsules_dir = repo.join("capsules");
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&capsules_dir).unwrap() {
+        let index = entry.unwrap().path().join("browser/index.html");
+        if !index.is_file() {
+            continue;
+        }
+        let html = std::fs::read_to_string(&index)
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            !html.contains("http-equiv=\"content-security-policy\"")
+                && !html.contains("http-equiv='content-security-policy'"),
+            "{} must rely on Runtime's HTTP CSP header instead of a duplicate meta CSP tag",
+            index.display()
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= 9,
+        "expected to scan capsule entrypoints, saw {checked}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires Playwright Chromium and WebKit; CI runs the content_sandbox_browser filter"]
 async fn content_sandbox_browser_capsule_scripts() {
     let dir = tempfile::tempdir().unwrap();
+    // Enable Custody UI in this isolated test Home so /api/apps/home/launch serves it.
+    std::fs::write(dir.path().join("config.toml"), "custody_ui = true\n").unwrap();
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let state = test_state(dir.path());
     // Serve the source Home and real app files through the product router and
@@ -596,6 +625,10 @@ async fn content_sandbox_browser_capsule_scripts() {
         "library",
         "gba-emulator",
         "elacity-player",
+        "elacity-reader",
+        "creator",
+        "custody",
+        "marketplace",
     ] {
         let destination = dir.path().join("capsules").join(name);
         activate_test_capsule(dir.path(), name);

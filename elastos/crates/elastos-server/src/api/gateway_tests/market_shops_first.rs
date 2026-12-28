@@ -239,3 +239,73 @@ async fn signed_shops_read_neither_uses_nor_replaces_the_shared_cache() {
     assert_eq!(hits(), 2, "the unsigned read was served from the cache");
     reset_market_channels_cache().await;
 }
+
+/// Subscriptions living past the first 50-row page are discovered through
+/// bounded offset pagination and deduplicated by lowercase channel address.
+#[tokio::test]
+async fn shops_paginates_channels_and_discovers_subscriptions_past_first_page() {
+    let dir = tempfile::tempdir().unwrap();
+    MARKET_DIRECTORY
+        .store_policy(dir.path(), "principal-shops-pagination-test", 1)
+        .unwrap();
+    let now = 1_800_000_000_u64;
+    let addr = |index: u64| format!("0x{index:040x}");
+    let page1_rows: Vec<Value> = (1..=50)
+        .map(|i| {
+            channel(
+                &addr(i),
+                "0x34daf31b99b5a59ceb18e424dbc112fa6e5f3dc3",
+                Value::Null,
+            )
+        })
+        .collect();
+    let dup_addr = addr(50);
+    let sub_addr = addr(52);
+    let page2_rows = vec![
+        channel(
+            &dup_addr,
+            "0x34daf31b99b5a59ceb18e424dbc112fa6e5f3dc3",
+            Value::Null,
+        ),
+        channel(
+            &addr(51),
+            "0x34daf31b99b5a59ceb18e424dbc112fa6e5f3dc3",
+            Value::Null,
+        ),
+        channel(
+            &sub_addr,
+            "0x34daf31b99b5a59ceb18e424dbc112fa6e5f3dc3",
+            json!({ "planId": 1, "expireAt": now + 3600 }),
+        ),
+    ];
+    let page1 = Box::leak(
+        serde_json::to_string(&json!({
+            "data": { "result": { "total": 53, "data": page1_rows } }
+        }))
+        .unwrap()
+        .into_boxed_str(),
+    );
+    let page2 = Box::leak(
+        serde_json::to_string(&json!({
+            "data": { "result": { "total": 53, "data": page2_rows } }
+        }))
+        .unwrap()
+        .into_boxed_str(),
+    );
+    let (endpoint, served) = spawn_sequenced_index(vec![page1, page2]).await;
+    let viewer = DirectorySigner::parse(VIEWER).unwrap();
+    let channels = fetch_market_channels(dir.path(), &endpoint, Some(&viewer), &pay_tokens(), now)
+        .await
+        .unwrap();
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        channels.len(),
+        52,
+        "cross-page duplicate must be deduplicated"
+    );
+    let subscribed = channels
+        .iter()
+        .find(|entry| entry.address == sub_addr)
+        .expect("channel past page 1 must be present");
+    assert_eq!(subscribed.state, ChannelState::Subscribed);
+}

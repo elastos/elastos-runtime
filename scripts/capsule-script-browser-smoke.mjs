@@ -55,7 +55,7 @@ try {
       const host = await page.goto(`${origin}/home/`, { waitUntil: 'domcontentloaded' });
       assert.equal(host.status(), 200);
       assert.equal(host.headers()['content-security-policy'], "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
-      for (const app of ['home-gui', 'documents', 'library', 'gba-emulator', 'elacity-player']) {
+      for (const app of ['home-gui', 'documents', 'library', 'gba-emulator', 'elacity-player', 'elacity-reader', 'creator', 'custody', 'marketplace']) {
         try {
           if (app !== 'home-gui') {
             const route = await page.evaluate(async ({ app, token, origin }) => {
@@ -111,6 +111,19 @@ try {
           assert.equal(blocked.executed, false);
           assert.equal(foreignRequests, before, `${app}: foreign server received no script request`);
           console.log(`BOUNDARY ${engine} ${app}: origin null; foreign script blocked`);
+          const metaAndStyles = await frame.evaluate(() => {
+            const metaCsp = document.querySelectorAll('meta[http-equiv="Content-Security-Policy" i]').length;
+            const declared = document.querySelectorAll('link[rel="stylesheet"]').length;
+            const loaded = [...document.styleSheets].filter(sheet => !sheet.disabled).length;
+            const loadedHrefs = [...document.styleSheets].map(sheet => sheet.href || '').filter(Boolean);
+            return { metaCsp, declared, loaded, loadedHrefs };
+          });
+          assert.equal(metaAndStyles.metaCsp, 0, `${app}: no duplicate meta CSP element`);
+          assert.ok(metaAndStyles.declared >= 1, `${app}: declares stylesheet(s)`);
+          assert.ok(
+            metaAndStyles.loaded >= metaAndStyles.declared,
+            `${app}: all ${metaAndStyles.declared} stylesheet(s) loaded (got ${metaAndStyles.loaded})`,
+          );
           await frame.waitForFunction(app => {
             if (app === 'home-gui') return document.body.dataset.homeStatus === 'ready' && !!document.querySelector('#desktop');
             if (app === 'documents') return !!document.querySelector('#documents-shell') && !document.querySelector('#documents-shell').classList.contains('hidden');
@@ -118,6 +131,40 @@ try {
             // Launched with nothing chosen: the Player settles in its neutral
             // state, which names where media comes from (not an error).
             if (app === 'elacity-player') return document.querySelector('#player-status')?.dataset.state === 'info';
+            if (app === 'elacity-reader') {
+              const direct = document.querySelector('#reader-direct-launch');
+              return Boolean(direct && !direct.hidden);
+            }
+            if (app === 'creator') {
+              const shell = document.querySelector('#creator-shell');
+              const locked = document.querySelector('#locked-shell');
+              return Boolean(
+                (shell && !shell.classList.contains('hidden'))
+                || (locked && !locked.classList.contains('hidden')),
+              );
+            }
+            if (app === 'custody') {
+              const shell = document.querySelector('#custody-shell');
+              const locked = document.querySelector('#locked-shell');
+              return Boolean(
+                (shell && !shell.classList.contains('hidden'))
+                || (locked && !locked.classList.contains('hidden')),
+              );
+            }
+            if (app === 'marketplace') {
+              const loading = document.querySelector('#loading-state');
+              const loadError = document.querySelector('#load-error');
+              const sections = document.querySelector('#store-sections');
+              const categories = document.querySelector('#category-list');
+              return Boolean(
+                categories && categories.children.length > 0
+                && (
+                  (loading && loading.hidden)
+                  || (loadError && !loadError.classList.contains('hidden'))
+                  || (sections && sections.children.length > 0)
+                ),
+              );
+            }
             return typeof window.__libraryPerf === 'object' && !!document.querySelector('#library-shell') && !document.querySelector('#library-shell').classList.contains('hidden');
           }, app);
           if (app === 'documents') {
@@ -126,6 +173,9 @@ try {
           }
           if (app === 'elacity-player') {
             assert.equal(await frame.locator('#player-status').textContent(), 'Open something from your Library to play it here.');
+          }
+          if (app === 'elacity-reader') {
+            assert.ok((await frame.locator('#reader-direct-launch-copy').textContent() || '').length > 0, 'Reader shows settled empty launch guidance');
           }
           // DEMO-ISSUES A: under the policy Runtime serves, the Player's own
           // attach opens a MediaSource. Chromium takes it only as a blob: URL,
