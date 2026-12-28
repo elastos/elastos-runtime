@@ -106,7 +106,7 @@ pub(super) enum RpcReply {
     Error(Value),
 }
 
-pub(super) fn spawn_rpc_sequence_asserting_server(
+pub(crate) fn spawn_rpc_sequence_asserting_server(
     responses: Vec<(&'static str, Value, Value)>,
 ) -> String {
     spawn_rpc_sequence_asserting_server_with_replies(

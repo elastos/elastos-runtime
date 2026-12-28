@@ -588,6 +588,41 @@ pub(super) enum Request {
         token_id: String,
         block: ProtectedContentAccessBlock,
     },
+    ReadProtectedContentEarnings {
+        network: String,
+        account: String,
+        operatives: Vec<String>,
+        pay_tokens: Vec<String>,
+    },
+    ResolveProtectedContentWithdrawRewards {
+        network: String,
+        account: String,
+        operative: String,
+        pay_token: String,
+    },
+    ReadProtectedContentResaleTerms {
+        network: String,
+        account: String,
+        ledger: String,
+        token_id: String,
+    },
+    ResolveProtectedContentResaleList {
+        network: String,
+        account: String,
+        ledger: String,
+        token_id: String,
+        quantity: String,
+        price: String,
+        pay_token: String,
+    },
+    ResolveProtectedContentResaleCancel {
+        network: String,
+        account: String,
+        ledger: String,
+        token_id: String,
+        #[serde(default)]
+        quantity: Option<String>,
+    },
     Proof {
         network: String,
         proof_kind: ChainProofKind,

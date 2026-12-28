@@ -24,6 +24,8 @@ mod backends;
 mod channel_create;
 mod config;
 mod lifecycle;
+mod protected_content_earnings;
+mod protected_content_resale;
 mod protected_content_tx;
 mod protocol;
 mod rpc;
@@ -610,6 +612,50 @@ impl ChainProvider {
                 &ledger,
                 &token_id,
                 block,
+            ),
+            Request::ReadProtectedContentEarnings {
+                network,
+                account,
+                operatives,
+                pay_tokens,
+            } => self.read_protected_content_earnings(&network, &account, &operatives, &pay_tokens),
+            Request::ResolveProtectedContentWithdrawRewards {
+                network,
+                account,
+                operative,
+                pay_token,
+            } => self.resolve_protected_content_withdraw_rewards(
+                &network, &account, &operative, &pay_token,
+            ),
+            Request::ReadProtectedContentResaleTerms {
+                network,
+                account,
+                ledger,
+                token_id,
+            } => self.read_protected_content_resale_terms(&network, &account, &ledger, &token_id),
+            Request::ResolveProtectedContentResaleList {
+                network,
+                account,
+                ledger,
+                token_id,
+                quantity,
+                price,
+                pay_token,
+            } => self.resolve_protected_content_resale_list(
+                &network, &account, &ledger, &token_id, &quantity, &price, &pay_token,
+            ),
+            Request::ResolveProtectedContentResaleCancel {
+                network,
+                account,
+                ledger,
+                token_id,
+                quantity,
+            } => self.resolve_protected_content_resale_cancel(
+                &network,
+                &account,
+                &ledger,
+                &token_id,
+                quantity.as_deref(),
             ),
             Request::Proof {
                 network,

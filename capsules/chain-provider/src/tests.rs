@@ -39,7 +39,7 @@ mod mint_revert;
 mod rate_limit;
 mod rights_read;
 mod rights_v2;
-mod support;
+pub(crate) mod support;
 
 use support::*;
 
