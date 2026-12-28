@@ -133,8 +133,6 @@ mod plan_b_custody_route {
     const NOW: u64 = 2_000_000_000;
 
     const LISTING_SOURCE: &str = include_str!("../gateway_marketplace_listing.rs");
-    const BUY_SOURCE: &str = include_str!("../gateway_marketplace_buy.rs");
-    const RECONCILE_SOURCE: &str = include_str!("../gateway_marketplace_buy_reconcile.rs");
     const RUNTIME_SOURCE: &str = concat!(
         include_str!("../../protected_content_runtime.rs"),
         include_str!("../../protected_content_runtime/custody.rs"),
@@ -239,25 +237,34 @@ mod plan_b_custody_route {
         );
     }
 
-    /// D1: a buy asks nothing about custody before the Wallet, new or resumed.
+    /// Prepayment custody guard fails closed for unresolved, unknown, and
+    /// non-held items before any Wallet allowance or payment request.
     #[test]
-    fn buy_asks_nothing_about_custody_before_the_wallet() {
-        for (source, name) in [
-            (BUY_SOURCE, "runtime_custody_buy_offer_via_gateway"),
-            (RECONCILE_SOURCE, "preflight_existing_market_attempt"),
-        ] {
-            let body = fn_body(source, name);
-            for forbidden in [
-                "custody_guard",
-                "MarketItemCustody",
-                "read_market_shared_metadata",
-                "market_kid_binds_to_item",
-                "custody_pool_route",
-                "verify_fresh_runtime_custody_availability",
-            ] {
-                assert!(!body.contains(forbidden), "{name} reads {forbidden}");
-            }
-        }
+    fn prepayment_custody_verdict_enforces_all_variants() {
+        assert!(runtime_market_buy_custody_verdict(MarketItemCustody::Pool).is_ok());
+
+        let unresolved = runtime_market_buy_custody_verdict(MarketItemCustody::Unresolved)
+            .expect_err("unresolved custody must refuse before payment");
+        assert_eq!(
+            unresolved
+                .downcast_ref::<RuntimeMarketBuyRefusal>()
+                .map(RuntimeMarketBuyRefusal::code),
+            Some("custody_elsewhere")
+        );
+
+        let unknown = runtime_market_buy_custody_verdict(MarketItemCustody::Unknown)
+            .expect_err("unknown custody must refuse as unavailable");
+        assert!(unknown.downcast_ref::<RuntimeMarketBuyRefusal>().is_none());
+
+        let not_held = runtime_market_buy_custody_verdict(MarketItemCustody::NotHeldHere)
+            .expect_err("no rights-only purchases in RC5");
+        assert_eq!(
+            not_held
+                .downcast_ref::<RuntimeMarketBuyRefusal>()
+                .map(RuntimeMarketBuyRefusal::code),
+            Some("compatibility_unverified")
+        );
+
         assert_eq!(
             crate::protected_content_runtime::RUNTIME_CUSTODY_ELSEWHERE_MESSAGE,
             "This item's hosting pool cannot be reached from this Home yet. Add the hosting pool in Custody."

@@ -298,13 +298,17 @@ word one Stable release after the validator accepts it.
 
 ### Buying from an offer
 
-Buying and reading are two workflows over two datasets. Buying from a live
-offer (`buy_offer`) never runs the read-side checks above: the access token
-exists on chain whether or not the file is retrievable, and the read-side
-checks answer "can this be opened?", never "can this be bought?". Buying an
-imported listing package (`buy`, the legacy path step 8 also names) still
-runs them — its terms are frozen into the package it imports rather than
-read fresh from a live offer.
+Fresh and unraised `buy_offer` attempts verify both protection compatibility
+and hosting pool custody availability **before** raising any Wallet allowance
+or payment approval. Rights-only purchases are outside RC5: if this Home
+cannot verify compatible ElastOS protection or cannot reach a hosting pool
+that keeps the item's keys, the purchase is refused before payment with an
+actionable recovery path (`Connect default hosting pool` for
+`custody_elsewhere`, retry for transient `unavailable`). Already-raised or
+completed purchases are never blocked by this check and continue reconciling
+or adopting without charging again. Buying an imported listing package (`buy`,
+the legacy path step 8 also names) runs the same prepayment checks — its terms
+are frozen into the package it imports rather than read fresh from a live offer.
 
 An item's key is `(chain_namespace, ledger, token_id)`; a KID is only an
 alias for it, trusted after `ipReference(kid)` returns that same tuple. An
@@ -328,11 +332,14 @@ request names the item, the asset URI, the seller and the terms the buyer
 agreed to. A purchase rests on the chain's terms only: Runtime verifies the
 item from the chain alone — `(ledger, token_id)` to a non-zero operative,
 and `tokenURI` to the asset folder the request names. Before any Wallet
-request it also reads the folder's shared `metadata.json`, and the chain's
-binding of the KID that document names, only to tell whether this Home's
-custody pool holds the item's keys, or else whether this Home can reach the
-item's pool. When either cannot be read, the buy is
-refused as unavailable and the same Buy tries again (see below). Nothing
+request it also reads the folder's shared `metadata.json`, confirms
+compatible ElastOS protection, checks the chain's binding of the KID that
+document names, checks cached pool routes, and runs a read-only pool
+discovery attempt (`discover_item_pool`) when unresolved. If no reachable
+hosting pool is established, `buy_offer` refuses with `custody_elsewhere` so
+the buyer can connect the hosting pool without paying first. When metadata or
+the KID binding cannot be read, the buy is refused as `unavailable` (retryable)
+or `compatibility_unverified` (no rights-only purchases in RC5). Nothing
 the buy learns from them is recorded. When the fresh read disagrees, the answer is `terms_changed`
 with the current terms (`null` once the offer is sold out or gone), and no
 Wallet request is raised. A press naming a different seller or different
@@ -576,16 +583,19 @@ checks the chunk again before encrypting it for the selected upload session.
 The file adapter takes an already authorized descriptor and creates no
 plaintext copy on disk. The installed Library workflow still needs wiring.
 
-`buy_offer` goes to the Wallet whatever custody says, for a new attempt and
-for an earlier attempt whose first Wallet request was never raised: buying
-and opening are separate workflows, and the access token exists on chain
-whether or not this Home can open the item yet. It reads no document, KID
-binding or pool route before the Wallet request. The Buy sheet warns, without
-blocking, when the listing's `custody_route` is `unresolved`.
-The already-owned check still fails closed before any Wallet request.
-After payment completes, adoption runs automatic pool discovery through
-the canonical resolver (`discover_item_pool`) without charging again if
-discovery or open needs to be retried.
+`buy_offer` verifies protection compatibility and hosting pool custody
+availability before raising any Wallet allowance or payment request, for both
+fresh attempts and earlier attempts whose first Wallet request was never
+raised. Rights-only purchases are outside RC5. When the item's hosting pool
+is unresolved after cached lookup and one read-only `discover_item_pool`
+attempt, `buy_offer` refuses with `custody_elsewhere` and Marketplace offers
+`Connect default hosting pool` recovery before the buyer pays. When custody
+or metadata cannot be read right now, it fails closed with retryable
+`unavailable` (or `compatibility_unverified` for unsupported/unbound items).
+The already-owned check also fails closed before any Wallet request.
+Already-raised or completed purchases are never blocked by this check:
+adoption runs automatic pool discovery through `discover_item_pool` and
+reconciles without charging again if discovery or open needs to be retried.
 
 A completed market purchase that cannot resolve custody reports that adoption
 is unresolved; it must not ask the person to pay again. `custody_route` is a

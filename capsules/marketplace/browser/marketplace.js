@@ -4614,8 +4614,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         || outcome.kind === "insufficient_gas"
         || outcome.kind === "unsupported_protection"
         || outcome.kind === "compatibility_unverified"
+        || outcome.kind === "custody_elsewhere"
       ) {
         pendingOfferBuys.delete(key);
+        if (outcome.kind === "custody_elsewhere") {
+          markListingCustodyUnresolved(listing);
+        }
         if (outcome.kind === "transaction_reverted") {
           catalogQuoteInvalidated.add(catalogLedgerKey(listing.item));
           const staleRow = catalogRowFor(listing.item.ledger, listing.item.tokenId);

@@ -130,6 +130,7 @@ const BUY_OFFER_BARE_CODES = [
   "insufficient_gas",
   "unsupported_protection",
   "compatibility_unverified",
+  "custody_elsewhere",
 ];
 // R48: a `buy_offer` refused because Runtime could not reach the market or
 // the chain. `provider_error_from` carries it under the generic
@@ -499,7 +500,7 @@ export const BUY_OPEN_UNRESOLVED_WARNING = "This item's hosting pool is not conn
  * listing read: this Home has not checked hosting pool availability yet.
  */
 export const BUY_OPEN_UNKNOWN_WARNING =
-  "This item's hosting pool availability has not been checked yet. ElastOS will check after purchase.";
+  "This item's hosting pool availability has not been checked yet. ElastOS will verify it before payment.";
 
 /**
  * The Buy sheet's note for an item this person does not hold whose listing

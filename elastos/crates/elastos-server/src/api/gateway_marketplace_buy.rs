@@ -975,12 +975,10 @@ async fn resume_runtime_market_attempt(
 
 /// `buy_offer`: buy one copy of any live offer, on the terms the buyer saw.
 ///
-/// D1 -- buy and read are separate workflows. This function deliberately
-/// never calls `verify_fresh_runtime_custody_availability`, and runs no
-/// availability receipt, content verification, draft rebuild or
-/// `manifest.json` read. Those answer "can I open it", which is the open
-/// path's question; the access token this buys exists on chain whether or
-/// not any file is retrievable, so nothing about the content decides a buy.
+/// Fresh and unraised purchases verify protection compatibility and hosting
+/// pool custody availability BEFORE raising any Wallet allowance or payment
+/// approval (no rights-only purchases in RC5). Already-raised or completed
+/// purchases are never blocked here and reconcile without charging again.
 pub(crate) async fn runtime_custody_buy_offer_via_gateway(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -1112,6 +1110,10 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     ));
                 }
             };
+            // Verify hosting pool custody availability before checking funds
+            // or raising any Wallet allowance/payment request. Already-raised
+            // and settled purchases resumed above are never blocked.
+            runtime_market_buy_custody_guard(state, &item, &asset_uri).await?;
             // The agreed terms, as the chain spells them: equal to what the
             // buyer agreed to (checked just above), canonical, and carrying
             // the processor an ERC-20 offer pays through.
@@ -1216,6 +1218,44 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
         item_title,
     )
     .await
+}
+
+/// Refuse a fresh or unraised buy, before any Wallet request, unless this Home
+/// can reach the pool that keeps the item's keys (after cached lookup and one
+/// read-only discovery attempt). Fails closed when custody cannot be checked.
+pub(super) async fn runtime_market_buy_custody_guard(
+    state: &GatewayState,
+    item: &crate::protected_content_market::RuntimeMarketItem,
+    asset_uri: &str,
+) -> anyhow::Result<()> {
+    let folder_cid = asset_uri
+        .strip_prefix("elastos://")
+        .ok_or_else(purchase_unavailable_missing!())?;
+    runtime_market_buy_custody_verdict(
+        runtime_market_buy_item_custody(state, item, folder_cid).await,
+    )
+}
+
+/// Map one [`MarketItemCustody`] answer to the prepayment guard decision.
+/// No rights-only purchases are permitted in RC5 (`NotHeldHere` fails closed).
+pub(crate) fn runtime_market_buy_custody_verdict(custody: MarketItemCustody) -> anyhow::Result<()> {
+    match custody {
+        MarketItemCustody::Pool => Ok(()),
+        MarketItemCustody::Unresolved => Err(runtime_market_buy_refused(
+            RuntimeMarketBuyRefusal::CustodyElsewhere,
+            line!(),
+        )),
+        MarketItemCustody::Unknown => {
+            tracing::debug!(
+                "market purchase: custody cannot be compared now; refused before payment"
+            );
+            Err(purchase_unavailable_missing!()())
+        }
+        MarketItemCustody::NotHeldHere => Err(runtime_market_buy_refused(
+            RuntimeMarketBuyRefusal::CompatibilityUnverified,
+            line!(),
+        )),
+    }
 }
 
 /// Whether `attempt` has asked the Wallet for nothing yet: no stage

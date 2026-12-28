@@ -75,6 +75,8 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer, buyOfferImpl }) {
     "isMarketplaceOfferBuyBlocked",
     "MARKET_UNREACHABLE_COPY",
     "offerCompletionMessage",
+    "markListingCustodyUnresolved",
+    "offerBareOutcomeMessage",
     "offerSheetShowingItem",
     "closeDetail",
     "loadMediaData",
@@ -107,7 +109,7 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer, buyOfferImpl }) {
       return buyOfferAnswer;
     },
     parseBuyOfferAnswer,
-    () => "Hosting pool unavailable.",
+    buyRefusalCopy,
     (msg) => calls.toasts.push(msg),
     () => {},
     () => null,
@@ -117,6 +119,8 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer, buyOfferImpl }) {
     isMarketplaceOfferBuyBlocked,
     "The market couldn’t be reached. Try again.",
     offerCompletionMessage,
+    (target) => calls.unresolved.push(target),
+    (kind) => buyRefusalCopy({ code: kind }) || "The purchase did not finish.",
     () => false,
     () => {},
     async () => {},
@@ -127,6 +131,17 @@ function makeHarness({ defaultPoolStatus, buyOfferAnswer, buyOfferImpl }) {
   );
   return { buyOfferFn, listing, offer, calls, pendingOfferBuys };
 }
+
+test("buyOffer clears pending state and marks listing unresolved on custody_elsewhere refusal", async () => {
+  const { buyOfferFn, listing, offer, calls, pendingOfferBuys } = makeHarness({
+    defaultPoolStatus: "needs_connect",
+    buyOfferAnswer: { status: "error", code: "custody_elsewhere" },
+  });
+  await buyOfferFn(listing, offer);
+  assert.equal(pendingOfferBuys.size, 0, "custody_elsewhere refusal clears pending state");
+  assert.equal(calls.unresolved.length, 1, "marks listing unresolved so Connect default hosting pool appears");
+  assert.equal(calls.toasts.at(-1), buyRefusalCopy({ code: "custody_elsewhere" }));
+});
 
 test("buyOffer lets Runtime discover item custody before Buy when defaultPoolStatus is needs_connect", async () => {
   const { buyOfferFn, listing, offer, calls } = makeHarness({

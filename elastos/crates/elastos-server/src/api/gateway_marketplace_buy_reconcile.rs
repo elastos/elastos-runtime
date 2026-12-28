@@ -1,7 +1,8 @@
 use super::gateway_marketplace_buy::{
     retire_runtime_market_attempt, runtime_market_attempt_superseded,
-    runtime_market_attempt_unraised, runtime_market_buy_mined_reverted, runtime_market_buy_refused,
-    runtime_market_current_offer, runtime_market_terms_changed,
+    runtime_market_attempt_unraised, runtime_market_buy_custody_guard,
+    runtime_market_buy_mined_reverted, runtime_market_buy_refused, runtime_market_current_offer,
+    runtime_market_terms_changed,
 };
 use super::*;
 
@@ -169,15 +170,38 @@ pub(super) async fn preflight_existing_market_attempt(
     if !attempt.item.same_item_as(item) || attempt.asset_uri != asset_uri {
         return Err(runtime_market_buy_denied_missing_for_reconcile());
     }
-    if runtime_market_attempt_unraised(state, attempt) {
+    let first_stage = attempt
+        .approval_stage
+        .as_ref()
+        .unwrap_or(&attempt.acquisition_stage);
+    let pending_none = matches!(
+        &attempt.progress,
+        crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
+            confirmed_approval: None,
+            confirmed_buy: None,
+        }
+    );
+    if runtime_market_attempt_unraised(state, attempt)
+        || (pending_none
+            && runtime_transaction_approval_confirmed_unraised(
+                state,
+                authority,
+                &first_stage.approval_request_id,
+            )
+            .await)
+    {
         if attempt.offer.same_terms_as(agreed) {
-            // Only the first unsigned request can still avoid approval costs.
-            // A later balance must not block collection of a dispatched payment.
+            // Only an attempt confirmed unraised in Runtime and Wallet can
+            // still avoid approval costs. A later custody or balance change
+            // must not block reconciliation of a raised or completed payment.
+            runtime_market_buy_custody_guard(state, item, asset_uri).await?;
             runtime_market_buy_funds_guard(state, &item.network, &attempt.offer, &attempt.address)
                 .await?;
             return Ok(false);
         }
-        return retire_runtime_market_attempt(state, attempt);
+        if runtime_market_attempt_unraised(state, attempt) {
+            return retire_runtime_market_attempt(state, attempt);
+        }
     }
     if let crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
         confirmed_approval,

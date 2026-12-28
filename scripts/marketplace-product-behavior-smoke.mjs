@@ -547,9 +547,8 @@ assert(
   "Marketplace cards must settle as Unavailable when a click found no reachable holder, with nothing to press.",
 );
 
-// An item whose pool this Home cannot reach can still be bought (D1): the
-// Buy sheet warns without blocking, and only an item this person holds gets
-// the card's connect-pool state instead of Open or Download.
+// An item whose pool this Home cannot reach refuses fresh/unraised purchases
+// with `custody_elsewhere` before payment, and offers Connect default hosting pool.
 assert(
   marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "delivery_mode", "playback_compatibility", "access_subject", "no_reachable_holder", "buyer_balances"];')
     && marketListingJs.includes('export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];')
@@ -567,7 +566,8 @@ assert(
     && js.includes("const override = overrideFromListing(listing);")
     && !cardOverridesJs.includes('case "custody_elsewhere":\n      return "custody_elsewhere";\n    case "wallet_default":')
     && marketListingJs.includes('if (adoption === "custody_elsewhere") {\n    return CUSTODY_ELSEWHERE_PURCHASE_COPY;')
-    && !js.includes('outcome.kind === "custody_elsewhere"')
+    && js.includes('outcome.kind === "custody_elsewhere"')
+    && js.includes('markListingCustodyUnresolved(listing);')
     && js.includes('showToast(buyRefusalCopy(error.answer) || publicError(error.message, "The purchase did not finish."), true);'),
   "Marketplace must offer a default pool connection when this Home cannot reach the item’s pool.",
 );

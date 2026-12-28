@@ -2593,6 +2593,36 @@ pub(in crate::api::gateway) fn runtime_transaction_approval_raised(
     }
 }
 
+/// Returns `true` only when no Wallet approval has been raised yet: either no
+/// effect exists for `approval_request_id`, or the effect is still `Prepared`
+/// AND live Wallet state confirms no approval record exists. Fails safe to
+/// `false` if either store is unreadable or the approval already exists.
+pub(in crate::api::gateway) async fn runtime_transaction_approval_confirmed_unraised(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    approval_request_id: &str,
+) -> bool {
+    let principal_id = authority.verified_context().principal_id();
+    let effect_state = match load_transaction_effect_store(state, principal_id) {
+        Ok(store) => find_effect_index(
+            &store,
+            &RuntimeTransactionLookup::ApprovalId(approval_request_id),
+        )
+        .map(|idx| store.effects[idx].state),
+        Err(_) => return false,
+    };
+    match effect_state {
+        None => true,
+        Some(TransactionEffectState::Prepared) => {
+            matches!(
+                exact_wallet_approval_by_id(state, authority, approval_request_id).await,
+                Ok(None)
+            )
+        }
+        Some(_) => false,
+    }
+}
+
 pub(in crate::api::gateway) fn runtime_transaction_approval_reason(
     state: &GatewayState,
     principal_id: &str,

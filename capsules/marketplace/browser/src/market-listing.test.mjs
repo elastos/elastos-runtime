@@ -807,9 +807,11 @@ test("access_subject is an opaque 32-hex tag, never anything else", () => {
   }
 });
 
-test("a buy is never refused because the item's pool cannot be reached", () => {
-  // D1: buy_offer has no such refusal; the code is not a buy outcome.
-  assert.notEqual(parseBuyOfferAnswer({ status: "error", code: "custody_elsewhere" }).kind, "custody_elsewhere");
+test("a fresh buy refused for an unreachable pool surfaces custody_elsewhere for pool-connect recovery", () => {
+  assert.deepEqual(parseBuyOfferAnswer({ status: "error", code: "custody_elsewhere" }), {
+    kind: "custody_elsewhere",
+  });
+  assert.equal(buyRefusalCopy({ code: "custody_elsewhere" }), CUSTODY_ELSEWHERE_REFUSAL_COPY);
 });
 
 test("the Buy sheet notes, without blocking, an item whose pool is not connected or not yet checked", () => {
@@ -819,7 +821,7 @@ test("the Buy sheet notes, without blocking, an item whose pool is not connected
   assert.equal(buyOpenWarning(listing({ custodyRoute: "unknown" })), BUY_OPEN_UNKNOWN_WARNING);
   assert.equal(
     BUY_OPEN_UNKNOWN_WARNING,
-    "This item's hosting pool availability has not been checked yet. ElastOS will check after purchase.",
+    "This item's hosting pool availability has not been checked yet. ElastOS will verify it before payment.",
   );
   // A route not stated, or a known pool, says nothing.
   assert.equal(buyOpenWarning(listing({})), "");
