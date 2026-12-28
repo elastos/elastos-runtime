@@ -212,6 +212,90 @@ test("approved transaction_intent without effect_outcome stays neutral awaiting 
   assert.match(activityTitle(req), /Approved — awaiting broadcast/);
 });
 
+test("transaction hash alone or completed tx without confirmation evidence never shows confirmed", () => {
+  const hash = "0x" + "12".repeat(32);
+  const completedWithHashOnly = {
+    request_id: "req-hash-only",
+    capsule_id: "wallet",
+    intent: "transaction_intent",
+    status: "completed",
+    transaction_hash: hash,
+  };
+  assert.equal(activityOutcome(completedWithHashOnly), "submitted");
+  assert.equal(activityIcon(completedWithHashOnly), "…");
+  assert.match(activityTitle(completedWithHashOnly), /Submitted — awaiting confirmation/);
+
+  const completedWithoutHash = {
+    request_id: "req-tx-no-hash",
+    capsule_id: "wallet",
+    intent: "transaction_intent",
+    status: "completed",
+  };
+  assert.equal(activityOutcome(completedWithoutHash), "approved");
+  assert.equal(activityIcon(completedWithoutHash), "…");
+  assert.match(activityTitle(completedWithoutHash), /Approved — awaiting broadcast/);
+
+  // Non-transaction completed request still shows confirmed checkmark.
+  const nonTxCompleted = {
+    request_id: "req-sign-in",
+    capsule_id: "browser",
+    intent: "auth_challenge",
+    status: "completed",
+  };
+  assert.equal(activityIcon(nonTxCompleted), "✓");
+
+  // Dismissed with late hash: unmined, confirmed, reverted; and without hash; and expired after handoff.
+  const dismissedBase = {
+    request_id: "req-dismissed",
+    capsule_id: "creator",
+    intent: "transaction_intent",
+    connector_id: "wallet-walletconnect",
+    status: "rejected",
+    approved_at: 100,
+  };
+  assert.equal(activityIcon(dismissedBase), "·");
+  assert.match(activityTitle(dismissedBase), /Dismissed transaction request/);
+
+  const dismissedLateUnmined = { ...dismissedBase, transaction_hash: hash };
+  assert.equal(activityOutcome(dismissedLateUnmined), "submitted");
+  assert.equal(activityIcon(dismissedLateUnmined), "…");
+  assert.match(activityTitle(dismissedLateUnmined), /Dismissed, but your wallet reported it as sent/);
+
+  const dismissedLateConfirmed = { ...dismissedBase, transaction_hash: hash, effect_outcome: "confirmed" };
+  assert.equal(activityOutcome(dismissedLateConfirmed), "confirmed");
+  assert.equal(activityIcon(dismissedLateConfirmed), "✓");
+  assert.match(activityTitle(dismissedLateConfirmed), /Dismissed, but transaction confirmed/);
+
+  const dismissedLateReverted = { ...dismissedBase, transaction_hash: hash, effect_outcome: "reverted" };
+  assert.equal(activityOutcome(dismissedLateReverted), "reverted");
+  assert.equal(activityIcon(dismissedLateReverted), "×");
+  assert.match(activityTitle(dismissedLateReverted), /Dismissed, but transaction reverted/);
+
+  const expiredAfterHandoff = {
+    request_id: "req-expired-handoff",
+    capsule_id: "marketplace",
+    intent: "transaction_intent",
+    connector_id: "wallet-walletconnect",
+    status: "expired",
+    approved_at: 100,
+  };
+  assert.match(activityTitle(expiredAfterHandoff), /Expired after handoff/);
+
+  // resolveSendOutcome must not infer confirmed without explicit send_outcome or 0x1 receipt.
+  assert.equal(
+    resolveSendOutcome({ completion_status: "complete", transaction_hash: hash }, hash),
+    "submitted",
+  );
+  assert.equal(
+    resolveSendOutcome({ completion_status: "complete", transaction_hash: hash, receipt: { receipt: { status: "0x1" } } }, hash),
+    "confirmed",
+  );
+  assert.equal(
+    resolveSendOutcome({ completion_status: "complete", transaction_hash: hash, receipt: { receipt: { status: "0x0" } } }, hash),
+    "reverted",
+  );
+});
+
 test("wallet browser index and modules share one unified cache tag", async () => {
   const { readdirSync, readFileSync } = await import("node:fs");
   const { fileURLToPath } = await import("node:url");

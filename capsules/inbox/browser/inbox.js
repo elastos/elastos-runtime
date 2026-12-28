@@ -674,6 +674,7 @@
       if (status === "approved") return "Approved";
       if (status === "completed") return "Completed";
       if (status === "declined") return "Declined";
+      if (status === "dismissed") return "Dismissed";
       if (status === "revoked") return "Revoked";
       if (status === "expired") return "Expired";
       if (status === "failed") return "Failed";

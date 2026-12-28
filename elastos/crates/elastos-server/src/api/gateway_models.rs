@@ -681,6 +681,12 @@ struct SystemWalletApprovalSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     effect_outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    approval_decision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     product_operation: Option<String>,
     /// Internal display-only title resolved from verified local listing records
     /// for Inbox playback/opening history. Never serialized on the wire.
@@ -941,8 +947,12 @@ struct HomeNotificationEntrySummary {
     /// Canonical Runtime-assigned section: "pending", "permission", or "history".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approval_section: Option<String>,
+    /// Original approval decision ("approved", "dismissed", "declined",
+    /// "expired", "closed"), preserved independently of later execution outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval_decision: Option<String>,
     /// Decision lifecycle state ("pending", "active", "approved", "declined",
-    /// "revoked", "expired", "completed", "failed").
+    /// "dismissed", "revoked", "expired", "completed", "failed", "unknown").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision_status: Option<String>,
     /// Distinct execution outcome summary (separate from the approval decision).

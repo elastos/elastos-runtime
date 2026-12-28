@@ -256,6 +256,10 @@ fn wallet_approval_history_entries(
 ) -> Vec<HomeNotificationEntrySummary> {
     let effects_by_approval =
         gateway_transaction_effects::approval_effect_outcomes(state, &context.principal_id);
+    let wallet_outcomes_by_approval = gateway_transaction_effects::approval_wallet_activity_outcomes(
+        state,
+        &context.principal_id,
+    );
     resolved
         .into_iter()
         .map(|request| {
@@ -270,10 +274,11 @@ fn wallet_approval_history_entries(
                         request.capsule_id.clone()
                     }
                 });
-            let (decision_status, outcome) = effects_by_approval
-                .get(&request.request_id)
-                .copied()
-                .unwrap_or_else(|| wallet_history_fallback(&request));
+            let projection = project_wallet_approval_history(
+                &request,
+                effects_by_approval.get(&request.request_id).copied(),
+                wallet_outcomes_by_approval.get(&request.request_id).copied(),
+            );
             let timestamp = request
                 .completed_at
                 .or(request.approved_at)
@@ -295,39 +300,19 @@ fn wallet_approval_history_entries(
                     &request.resource,
                     request.product_operation.as_deref(),
                 ),
-                body: format!("{capsule} · {reason_text}. {outcome}."),
+                body: format!("{capsule} · {reason_text}. {}.", projection.outcome),
                 action_ref: None,
                 severity: "info".to_string(),
                 read: true,
                 created_at: timestamp,
                 approval_section: Some("history".to_string()),
-                decision_status: Some(decision_status.to_string()),
-                outcome: Some(outcome.to_string()),
+                approval_decision: Some(projection.approval_decision.to_string()),
+                decision_status: Some(projection.decision_status.to_string()),
+                outcome: Some(projection.outcome.to_string()),
                 ..Default::default()
             }
         })
         .collect()
-}
-
-fn wallet_history_fallback(request: &SystemWalletApprovalSummary) -> (&'static str, &'static str) {
-    match request.status.as_str() {
-        "approved" | "completed" => {
-            if request.intent == "transaction_intent" {
-                ("approved", "Signed — execution outcome tracked in Wallet")
-            } else {
-                ("approved", "Approved")
-            }
-        }
-        "rejected" | "declined" => {
-            if request.intent == "transaction_intent" {
-                ("declined", "Declined — no transaction sent")
-            } else {
-                ("declined", "Declined")
-            }
-        }
-        "expired" => ("expired", "Expired before approval"),
-        _ => ("failed", "Closed"),
-    }
 }
 
 /// Hosted access decisions and their history. They are the owner's alone, so
@@ -1258,6 +1243,9 @@ mod wallet_approval_title_tests {
         let base = SystemWalletApprovalSummary {
             wallet_outcome: None,
             effect_outcome: None,
+            approval_decision: None,
+            decision_status: None,
+            history_outcome: None,
             product_operation: None,
             playback_item_title: Some("RC5 UX Audit Feature".to_string()),
             requesting_app_name: Some("Runtime".to_string()),

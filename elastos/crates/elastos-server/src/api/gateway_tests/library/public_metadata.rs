@@ -845,6 +845,9 @@ fn public_inbox_card_states_public_metadata() {
     let request = |reason: &str| SystemWalletApprovalSummary {
         wallet_outcome: None,
         effect_outcome: None,
+        approval_decision: None,
+        decision_status: None,
+        history_outcome: None,
         product_operation: None,
         playback_item_title: None,
         requesting_app_name: None,
@@ -901,6 +904,9 @@ fn public_inbox_line_only_when_offered() {
         vec![SystemWalletApprovalSummary {
             wallet_outcome: None,
             effect_outcome: None,
+            approval_decision: None,
+            decision_status: None,
+            history_outcome: None,
             product_operation: None,
             playback_item_title: None,
             requesting_app_name: None,

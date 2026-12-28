@@ -5,7 +5,15 @@ export function resolveSendOutcome(payload, hash = "") {
   if (rawOutcome) {
     return KNOWN_SEND_OUTCOMES.has(rawOutcome) ? rawOutcome : "unknown";
   }
-  if (payload?.completion_status === "complete") return "confirmed";
+  const receiptStatus = String(
+    payload?.receipt?.receipt?.status ?? payload?.receipt?.status ?? payload?.receipt_status ?? "",
+  ).trim().toLowerCase();
+  if (receiptStatus === "0x0" || receiptStatus === "reverted" || receiptStatus === "failed") {
+    return "reverted";
+  }
+  if (receiptStatus === "0x1" || receiptStatus === "confirmed") {
+    return "confirmed";
+  }
   if (payload?.completion_status === "pending" || hash) return "submitted";
   return "unknown";
 }

@@ -77,9 +77,8 @@ export function activityOutcome(request) {
     return "confirmed";
   }
   const status = readText(request.status);
-  if (request.transaction_hash && status === "completed") return "confirmed";
   if (request.transaction_hash) return "submitted";
-  if (status === "approved" && readText(request.intent) === "transaction_intent") return "approved";
+  if ((status === "approved" || status === "completed") && readText(request.intent) === "transaction_intent") return "approved";
   return "";
 }
 
@@ -90,7 +89,7 @@ export function activityIcon(request) {
   if (outcome === "unknown") return "?";
   if (outcome === "submitted" || outcome === "approved") return "…";
   if (outcome === "confirmed") return "✓";
-  if (request.transaction_hash || status === "completed") return "✓";
+  if (status === "completed" && readText(request.intent) !== "transaction_intent") return "✓";
   if (status === "rejected" && decisionWasDismissed(request)) return "·";
   if (status === "rejected" || status === "expired") return "×";
   return "!";
@@ -100,8 +99,26 @@ export function activityTitle(request) {
   const status = readText(request.status);
   const capsule = requestingAppName(request);
   const outcome = activityOutcome(request);
-  if (request.transaction_hash && status === "rejected" && decisionWasDismissed(request)) {
-    return `${capsule} · Dismissed, but your wallet reported it as sent`;
+  const dismissed = status === "rejected" && decisionWasDismissed(request);
+  const expiredAfterHandoff = status === "expired"
+    && readText(request.intent) === "transaction_intent"
+    && Boolean(request.approved_at);
+  if (dismissed) {
+    if (outcome === "reverted") return `${capsule} · Dismissed, but transaction reverted`;
+    if (outcome === "confirmed") return `${capsule} · Dismissed, but transaction confirmed`;
+    if (outcome === "unknown") return `${capsule} · Dismissed, outcome unknown — check network status`;
+    if (request.transaction_hash || outcome === "submitted") {
+      return `${capsule} · Dismissed, but your wallet reported it as sent`;
+    }
+    return `${capsule} · Dismissed transaction request`;
+  }
+  if (expiredAfterHandoff) {
+    if (outcome === "reverted") return `${capsule} · Expired after handoff, but transaction reverted`;
+    if (outcome === "confirmed") return `${capsule} · Expired after handoff, but transaction confirmed`;
+    if (request.transaction_hash || outcome === "submitted") {
+      return `${capsule} · Expired after handoff, but your wallet reported it as sent`;
+    }
+    return `${capsule} · Expired after handoff — check your wallet`;
   }
   if (outcome === "reverted") {
     return `${capsule} · Transaction reverted`;
@@ -126,9 +143,6 @@ export function activityTitle(request) {
   }
   if (status === "rejected") {
     if (request.wallet_outcome === "declined") return `${capsule} · Wallet declined ${requestOutcomeName(request)}`;
-    if (request.intent === "transaction_intent" && decisionWasDismissed(request) && readText(request.connector_id)) {
-      return `${capsule} · Dismissed transaction request`;
-    }
     return `${capsule} · Rejected ${requestOutcomeName(request)}`;
   }
   if (status === "expired") {

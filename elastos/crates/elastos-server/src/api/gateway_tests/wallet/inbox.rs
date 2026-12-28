@@ -11,6 +11,9 @@ fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets(
             SystemWalletApprovalSummary {
                 wallet_outcome: None,
                 effect_outcome: None,
+                approval_decision: None,
+                decision_status: None,
+                history_outcome: None,
                 product_operation: None,
                 playback_item_title: None,
                 requesting_app_name: None,
@@ -1397,4 +1400,311 @@ async fn test_external_walletconnect_unmined_tx_stays_pending_in_wallet_and_inbo
             "{inbox_entry}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_wallet_and_inbox_history_unify_decisions_and_require_confirmation_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let wallet_token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let inbox_token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let now = crate::auth::now_ts();
+    let principal_id = authority.principal_id.clone();
+    let from_addr = "0x1111111111111111111111111111111111111111";
+    let to_addr = "0x2222222222222222222222222222222222222222";
+    let hash_late = format!("0x{}", "11".repeat(32));
+    let hash_only = format!("0x{}", "22".repeat(32));
+    let late_effect_id = format!("transaction-effect:sha256:{}", "d".repeat(64));
+
+    let make_approval = |id: &str,
+                         status: &str,
+                         approved_at: Option<u64>,
+                         tx_hash: Option<&str>,
+                         wallet_outcome: Option<&str>| {
+        let mut rec = json!({
+            "request_id": id,
+            "status": status,
+            "intent": "transaction_intent",
+            "capsule_id": CREATOR_CAPSULE_ID,
+            "requested_by_actor": CREATOR_CAPSULE_ID,
+            "resource": "elastos://chain/base-mainnet/broadcast_transaction",
+            "reason": format!("Test {id}"),
+            "account_id": format!("wallet:eip155:8453:{from_addr}"),
+            "chain_namespace": "eip155:8453",
+            "address": from_addr,
+            "proof_type": "walletconnect",
+            "connector_id": "wallet-walletconnect",
+            "payload_hash": format!("sha256:{}", "b".repeat(64)),
+            "principal_id": principal_id,
+            "session_id": authority.session_id,
+            "created_at": now,
+            "completed_at": now,
+            "expires_at": now.saturating_add(600),
+        });
+        if let Some(ts) = approved_at {
+            rec["approved_at"] = json!(ts);
+        }
+        if let Some(h) = tx_hash {
+            rec["signed_result"] = json!({
+                "schema": "elastos.wallet.external-transaction-result/v1",
+                "connector_id": "wallet-walletconnect",
+                "transaction_hash": h,
+            });
+        }
+        if let Some(wo) = wallet_outcome {
+            rec["wallet_outcome"] = json!(wo);
+        }
+        rec
+    };
+
+    let provider = MockWalletProvider {
+        challenges: TokioMutex::default(),
+        bitcoin_challenges: TokioMutex::default(),
+        accounts: TokioMutex::default(),
+        approvals: TokioMutex::new(vec![
+            make_approval("req-refused", "rejected", None, None, None),
+            make_approval("req-dismissed-no-hash", "rejected", Some(now), None, None),
+            make_approval(
+                "req-dismissed-late",
+                "rejected",
+                Some(now),
+                Some(&hash_late),
+                None,
+            ),
+            make_approval("req-expired-before", "expired", None, None, None),
+            make_approval("req-expired-after", "expired", Some(now), None, None),
+            make_approval(
+                "req-hash-only",
+                "completed",
+                Some(now),
+                Some(&hash_only),
+                None,
+            ),
+        ]),
+        defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
+    };
+    let (state, _) = wallet_test_state_with_recording_provider(dir.path(), provider).await;
+    let app = gateway_router(state.clone());
+
+    let fetch_pair = |app: Router| async {
+        let w = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .uri("/api/apps/wallet/wallet/summary")
+                    .header("x-elastos-home-token", wallet_token.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(w.status(), StatusCode::OK);
+        let w_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(w.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let i = app
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .uri("/api/apps/inbox/summary")
+                    .header("x-elastos-home-token", inbox_token.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(i.status(), StatusCode::OK);
+        let i_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(i.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        (w_json, i_json)
+    };
+
+    let assert_unified = |w_json: &serde_json::Value,
+                          i_json: &serde_json::Value,
+                          id: &str,
+                          expected_approval_decision: &str,
+                          expected_decision_status: &str,
+                          expected_outcome: &str,
+                          expected_effect_outcome: Option<&str>| {
+        let w_entry = w_json["wallet_approvals"]["approval_requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["request_id"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in wallet"));
+        let hist_id = format!("wallet-approval-history:{id}");
+        let i_entry = i_json["approval_history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == hist_id)
+            .unwrap_or_else(|| panic!("missing {hist_id} in inbox"));
+        assert_eq!(w_entry["approval_decision"], expected_approval_decision, "{w_entry}");
+        assert_eq!(i_entry["approval_decision"], expected_approval_decision, "{i_entry}");
+        assert_eq!(w_entry["decision_status"], expected_decision_status, "{w_entry}");
+        assert_eq!(i_entry["decision_status"], expected_decision_status, "{i_entry}");
+        assert_eq!(w_entry["history_outcome"], expected_outcome, "{w_entry}");
+        assert_eq!(i_entry["outcome"], expected_outcome, "{i_entry}");
+        assert_eq!(
+            w_entry.get("effect_outcome").and_then(Value::as_str),
+            expected_effect_outcome,
+            "{w_entry}"
+        );
+    };
+
+    let (w_json, i_json) = fetch_pair(app.clone()).await;
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-refused",
+        "declined",
+        "declined",
+        "Declined — no transaction sent",
+        None,
+    );
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-no-hash",
+        "dismissed",
+        "dismissed",
+        "Dismissed — check your wallet before retrying",
+        None,
+    );
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-late",
+        "dismissed",
+        "dismissed",
+        "Dismissed, but your wallet reported it as sent — awaiting confirmation",
+        Some("submitted"),
+    );
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-expired-before",
+        "expired",
+        "expired",
+        "Expired before approval — no transaction sent",
+        None,
+    );
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-expired-after",
+        "expired",
+        "expired",
+        "Expired after handoff — check your wallet before retrying",
+        None,
+    );
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-hash-only",
+        "approved",
+        "approved",
+        "Submitted — awaiting confirmation",
+        Some("submitted"),
+    );
+
+    // Transition the dismissed late-hash request through mined 0x1 (confirmed) and 0x0 (reverted),
+    // preserving `approval_decision == "dismissed"` independently.
+    let write_late_effect = |receipt_status: &str| {
+        let store = json!({
+            "schema": "elastos.runtime.transaction-effect-store/v2",
+            "principal_id": principal_id,
+            "effects": [{
+                "schema": "elastos.runtime.transaction-effect/v1",
+                "effect_id": late_effect_id,
+                "source": "native_wallet",
+                "authority": {
+                    "principal_id": principal_id,
+                    "session_id": authority.session_id,
+                    "grant_id": authority.grant_id,
+                    "actor": CREATOR_CAPSULE_ID,
+                    "launch_id": "launch:dismissed-late",
+                },
+                "request_sha256": "e".repeat(64),
+                "request_binding": { "method": "wallet_send", "metadata": {} },
+                "approval_request_id": "req-dismissed-late",
+                "wallet_request_sha256": format!("request:sha256:{}", "f".repeat(64)),
+                "approval_expires_at": now.saturating_add(600),
+                "approval_reason": "Test req-dismissed-late",
+                "account_id": format!("wallet:eip155:8453:{from_addr}"),
+                "address": from_addr,
+                "chain_namespace": "eip155:8453",
+                "network": "base-mainnet",
+                "intent": { "to": to_addr, "value": "0x0", "data": "0x1234" },
+                "state": "complete",
+                "wallet_binding": {
+                    "kind": "external_connector",
+                    "connector_id": "wallet-walletconnect",
+                    "originating_address": from_addr,
+                },
+                "wallet_transaction_hash": hash_late,
+                "receipt": {
+                    "network": "base-mainnet",
+                    "hash": hash_late,
+                    "receipt": {
+                        "transactionHash": hash_late,
+                        "blockNumber": "0x2a",
+                        "status": receipt_status,
+                    },
+                },
+                "requested_audit_completed": true,
+                "projection_completed": true,
+                "completion_audit_completed": true,
+                "created_at": now,
+                "updated_at": now,
+            }]
+        });
+        let localhost_root = crate::auth::principal_localhost_root(&principal_id);
+        let uri =
+            format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+        let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            dir.path(),
+            &principal_id,
+            &localhost_root,
+            &uri,
+            &path,
+            &serde_json::to_vec_pretty(&store).unwrap(),
+        )
+        .unwrap();
+    };
+
+    write_late_effect("0x1");
+    let (w_json, i_json) = fetch_pair(app.clone()).await;
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-late",
+        "dismissed",
+        "completed",
+        "Dismissed, but transaction confirmed on chain",
+        Some("confirmed"),
+    );
+
+    write_late_effect("0x0");
+    let (w_json, i_json) = fetch_pair(app).await;
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-late",
+        "dismissed",
+        "failed",
+        "Dismissed, but transaction reverted",
+        Some("reverted"),
+    );
 }
