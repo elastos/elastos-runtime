@@ -158,6 +158,27 @@ pub(in crate::api::gateway) fn approval_wallet_activity_outcomes(
         .unwrap_or_default()
 }
 
+pub(in crate::api::gateway) fn approval_transaction_hashes(
+    state: &GatewayState,
+    principal_id: &str,
+) -> std::collections::HashMap<String, String> {
+    load_transaction_effect_store(state, principal_id)
+        .ok()
+        .map(|store| {
+            store
+                .effects
+                .into_iter()
+                .filter_map(|effect| {
+                    effect
+                        .wallet_transaction_hash
+                        .filter(|h| !h.trim().is_empty())
+                        .map(|h| (effect.approval_request_id, h))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(in crate::api::gateway) struct NativeSendIntentMeta {
     pub(in crate::api::gateway) client_intent_id: String,
     pub(in crate::api::gateway) to: Option<String>,

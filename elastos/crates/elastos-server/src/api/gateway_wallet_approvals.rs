@@ -493,12 +493,12 @@ pub(in crate::api::gateway) fn project_wallet_approval_history(
             match effect_wallet {
                 Some("reverted") => (
                     "failed",
-                    "Dismissed, but transaction reverted",
+                    "Transaction reverted (request was dismissed)",
                     Some("reverted"),
                 ),
                 Some("confirmed") => (
                     "completed",
-                    "Dismissed, but transaction confirmed on chain",
+                    "Transaction confirmed (request was dismissed)",
                     Some("confirmed"),
                 ),
                 Some("submitted") => (
@@ -517,12 +517,12 @@ pub(in crate::api::gateway) fn project_wallet_approval_history(
             match effect_wallet {
                 Some("reverted") => (
                     "failed",
-                    "Expired after handoff, but transaction reverted",
+                    "Transaction reverted (request expired after handoff)",
                     Some("reverted"),
                 ),
                 Some("confirmed") => (
                     "completed",
-                    "Expired after handoff, but transaction confirmed on chain",
+                    "Transaction confirmed (request expired after handoff)",
                     Some("confirmed"),
                 ),
                 Some("submitted") => (
@@ -632,6 +632,10 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
                 state,
                 authority.verified_context().principal_id(),
             );
+            let effect_tx_hashes = gateway_transaction_effects::approval_transaction_hashes(
+                state,
+                authority.verified_context().principal_id(),
+            );
             let product_operations = gateway_transaction_effects::approval_product_operations(
                 state,
                 authority.verified_context().principal_id(),
@@ -647,6 +651,10 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
                 .flatten()
                 .filter_map(|record| {
                     let mut summary = system_wallet_approval_summary(record)?;
+                    if summary.transaction_hash.is_none() {
+                        summary.transaction_hash =
+                            effect_tx_hashes.get(&summary.request_id).cloned();
+                    }
                     let effect_inbox = effect_inbox_outcomes
                         .get(&summary.request_id)
                         .copied();

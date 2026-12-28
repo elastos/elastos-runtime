@@ -121,9 +121,17 @@ export function activityTitle(request) {
   const expiredAfterHandoff = status === "expired"
     && readText(request.intent) === "transaction_intent"
     && Boolean(request.approved_at);
+  if (outcome === "reverted") {
+    if (dismissed) return `${capsule} · Transaction reverted (request was dismissed)`;
+    if (expiredAfterHandoff) return `${capsule} · Transaction reverted (request expired after handoff)`;
+    return `${capsule} · Transaction reverted`;
+  }
+  if (outcome === "confirmed") {
+    if (dismissed) return `${capsule} · Transaction confirmed (request was dismissed)`;
+    if (expiredAfterHandoff) return `${capsule} · Transaction confirmed (request expired after handoff)`;
+    return `${capsule} · Confirmed transaction`;
+  }
   if (dismissed) {
-    if (outcome === "reverted") return `${capsule} · Dismissed, but transaction reverted`;
-    if (outcome === "confirmed") return `${capsule} · Dismissed, but transaction confirmed`;
     if (outcome === "unknown") return `${capsule} · Dismissed, outcome unknown — check network status`;
     if (request.transaction_hash || outcome === "submitted") {
       return `${capsule} · Dismissed, but your wallet reported it as sent`;
@@ -131,15 +139,10 @@ export function activityTitle(request) {
     return `${capsule} · Dismissed transaction request`;
   }
   if (expiredAfterHandoff) {
-    if (outcome === "reverted") return `${capsule} · Expired after handoff, but transaction reverted`;
-    if (outcome === "confirmed") return `${capsule} · Expired after handoff, but transaction confirmed`;
     if (request.transaction_hash || outcome === "submitted") {
       return `${capsule} · Expired after handoff, but your wallet reported it as sent`;
     }
     return `${capsule} · Expired after handoff — check your wallet`;
-  }
-  if (outcome === "reverted") {
-    return `${capsule} · Transaction reverted`;
   }
   if (outcome === "unknown") {
     return `${capsule} · Outcome unknown — check network status`;
@@ -149,9 +152,6 @@ export function activityTitle(request) {
   }
   if (outcome === "approved") {
     return `${capsule} · Approved — awaiting broadcast`;
-  }
-  if (outcome === "confirmed" && request.transaction_hash) {
-    return `${capsule} · Confirmed transaction`;
   }
   if (request.transaction_hash) {
     return `${capsule} · Submitted — awaiting confirmation`;

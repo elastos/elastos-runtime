@@ -265,6 +265,7 @@ test("transaction hash alone or completed tx without confirmation evidence never
   const dismissedBase = {
     request_id: "req-dismissed",
     capsule_id: "creator",
+    requesting_app_name: "Creator",
     intent: "transaction_intent",
     connector_id: "wallet-walletconnect",
     status: "rejected",
@@ -281,22 +282,41 @@ test("transaction hash alone or completed tx without confirmation evidence never
   const dismissedLateConfirmed = { ...dismissedBase, transaction_hash: hash, effect_outcome: "confirmed" };
   assert.equal(activityOutcome(dismissedLateConfirmed), "confirmed");
   assert.equal(activityIcon(dismissedLateConfirmed), "✓");
-  assert.match(activityTitle(dismissedLateConfirmed), /Dismissed, but transaction confirmed/);
+  assert.equal(activityTitle(dismissedLateConfirmed), "Creator · Transaction confirmed (request was dismissed)");
+
+  const dismissedLateConfirmedNoHash = { ...dismissedBase, effect_outcome: "confirmed" };
+  assert.equal(activityOutcome(dismissedLateConfirmedNoHash), "confirmed");
+  assert.equal(activityIcon(dismissedLateConfirmedNoHash), "✓");
+  assert.equal(activityTitle(dismissedLateConfirmedNoHash), "Creator · Transaction confirmed (request was dismissed)");
 
   const dismissedLateReverted = { ...dismissedBase, transaction_hash: hash, effect_outcome: "reverted" };
   assert.equal(activityOutcome(dismissedLateReverted), "reverted");
   assert.equal(activityIcon(dismissedLateReverted), "×");
-  assert.match(activityTitle(dismissedLateReverted), /Dismissed, but transaction reverted/);
+  assert.equal(activityTitle(dismissedLateReverted), "Creator · Transaction reverted (request was dismissed)");
+
+  const dismissedLateRevertedNoHash = { ...dismissedBase, effect_outcome: "reverted" };
+  assert.equal(activityOutcome(dismissedLateRevertedNoHash), "reverted");
+  assert.equal(activityIcon(dismissedLateRevertedNoHash), "×");
+  assert.equal(activityTitle(dismissedLateRevertedNoHash), "Creator · Transaction reverted (request was dismissed)");
 
   const expiredAfterHandoff = {
     request_id: "req-expired-handoff",
     capsule_id: "marketplace",
+    requesting_app_name: "Marketplace",
     intent: "transaction_intent",
     connector_id: "wallet-walletconnect",
     status: "expired",
     approved_at: 100,
   };
   assert.match(activityTitle(expiredAfterHandoff), /Expired after handoff/);
+  assert.equal(
+    activityTitle({ ...expiredAfterHandoff, effect_outcome: "confirmed" }),
+    "Marketplace · Transaction confirmed (request expired after handoff)",
+  );
+  assert.equal(
+    activityTitle({ ...expiredAfterHandoff, effect_outcome: "reverted" }),
+    "Marketplace · Transaction reverted (request expired after handoff)",
+  );
 
   // resolveSendOutcome must not infer confirmed without explicit send_outcome or 0x1 receipt.
   assert.equal(
@@ -311,6 +331,70 @@ test("transaction hash alone or completed tx without confirmation evidence never
     resolveSendOutcome({ completion_status: "complete", transaction_hash: hash, receipt: { receipt: { status: "0x0" } } }, hash),
     "reverted",
   );
+});
+
+test("wallet-requests never lets local dismissed acknowledgement override verified confirmed or reverted outcome", async (t) => {
+  const { createWalletRequests } = await import("./wallet-requests.js");
+  class FakeEl {
+    children = []; dataset = {}; hidden = false; textContent = "";
+    classList = { toggle() {} };
+    constructor(tag) { this.tagName = tag; }
+    append(...kids) { this.children.push(...kids); }
+    replaceChildren(...kids) { this.children = kids; }
+    closest(sel) {
+      return sel === "[data-wallet-request-reject]" && this.dataset.walletRequestReject ? this : null;
+    }
+  }
+  const prevDoc = globalThis.document;
+  globalThis.document = { createElement: (tag) => new FakeEl(tag) };
+  t.after(() => { globalThis.document = prevDoc; });
+
+  for (const terminal of ["confirmed", "reverted"]) {
+    const req = {
+      request_id: `req-override-${terminal}`,
+      status: "approved",
+      intent: "transaction_intent",
+      connector_id: "wallet-walletconnect",
+      capsule_id: "creator",
+      address: `0x${"12".repeat(20)}`,
+      approved_at: 100,
+      created_at: 90,
+      expires_at: 9999999999,
+      reason: "Send tx",
+    };
+    const root = new FakeEl("section");
+    const panel = new FakeEl("section");
+    const api = createWalletRequests({
+      requestsNode: root,
+      requestsPanelNode: panel,
+      shellHeaders: (h) => h,
+      fetchJson: async () => ({ receipt_status: "dismissed" }),
+      notifyHomeSummaryChanged() {},
+      openApprovalMethod() {},
+      requestPasskeyStepUp: async () => "",
+      showStatus() {},
+      refreshWalletState: async () => {},
+    });
+    api.renderRequests([req]);
+    const findButtons = (node) => [
+      ...(node.tagName === "button" ? [node] : []),
+      ...node.children.flatMap(findButtons),
+    ];
+    const dismissBtn = findButtons(root)[0];
+    await api.onRequestClick({ target: dismissBtn });
+    assert.equal(root.children.length, 1, "local dismissal acknowledgement appears");
+
+    const verified = { ...req, status: "rejected", effect_outcome: terminal };
+    const merged = api.requestsWithDecisions([verified]);
+    assert.equal(merged[0].effect_outcome, terminal);
+    api.renderRequests([verified]);
+    assert.equal(root.children.length, 1);
+    assert.equal(
+      root.children[0].children.some((c) => String(c.textContent || "").includes("Request dismissed.")),
+      false,
+      `verified ${terminal} outcome must clear local dismissal acknowledgement`,
+    );
+  }
 });
 
 test("wallet browser index and modules share one unified cache tag", async () => {

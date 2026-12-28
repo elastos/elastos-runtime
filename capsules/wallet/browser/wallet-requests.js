@@ -50,6 +50,15 @@ export function createWalletRequests({
     }
     requestsNode.replaceChildren();
     visibleRequests = requests;
+    if (acknowledgement) {
+      const serverMatch = requests.find(r => readText(r.request_id) === acknowledgement.request_id);
+      const serverOutcome = readText(serverMatch?.effect_outcome || serverMatch?.outcome).toLowerCase();
+      if (serverOutcome === "confirmed" || serverOutcome === "reverted") {
+        decisions.delete(acknowledgement.request_id);
+        acknowledgement = null;
+        focusAcknowledgement = false;
+      }
+    }
     const displayed = acknowledgement
       ? [...requests.filter(r => readText(r.request_id) !== acknowledgement.request_id), acknowledgement]
       : requests;
@@ -190,8 +199,18 @@ export function createWalletRequests({
       const known = { ...decision };
       delete known.localAcknowledgement;
       const index = merged.findIndex(request => readText(request.request_id) === id);
-      if (index < 0) merged.push(known);
-      else if (!merged[index].transaction_hash && !["completed", "rejected"].includes(merged[index].status)) merged[index] = known;
+      if (index < 0) {
+        merged.push(known);
+        continue;
+      }
+      const serverOutcome = readText(merged[index].effect_outcome || merged[index].outcome).toLowerCase();
+      if (serverOutcome === "confirmed" || serverOutcome === "reverted" || serverOutcome === "submitted") {
+        decisions.delete(id);
+        continue;
+      }
+      if (!merged[index].transaction_hash && !["completed", "rejected"].includes(merged[index].status)) {
+        merged[index] = known;
+      }
     }
     return merged;
   }

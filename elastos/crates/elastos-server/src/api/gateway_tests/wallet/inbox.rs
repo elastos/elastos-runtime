@@ -1694,19 +1694,116 @@ async fn test_wallet_and_inbox_history_unify_decisions_and_require_confirmation_
         "req-dismissed-late",
         "dismissed",
         "completed",
-        "Dismissed, but transaction confirmed on chain",
+        "Transaction confirmed (request was dismissed)",
         Some("confirmed"),
     );
 
     write_late_effect("0x0");
-    let (w_json, i_json) = fetch_pair(app).await;
+    let (w_json, i_json) = fetch_pair(app.clone()).await;
     assert_unified(
         &w_json,
         &i_json,
         "req-dismissed-late",
         "dismissed",
         "failed",
-        "Dismissed, but transaction reverted",
+        "Transaction reverted (request was dismissed)",
+        Some("reverted"),
+    );
+
+    // Also prove verified effect overrides dismissal when `signed_result.transaction_hash`
+    // is absent from the Wallet approval record (backfilled from persisted effect).
+    let write_no_hash_effect = |receipt_status: &str| {
+        let store = json!({
+            "schema": "elastos.runtime.transaction-effect-store/v2",
+            "principal_id": principal_id,
+            "effects": [{
+                "schema": "elastos.runtime.transaction-effect/v1",
+                "effect_id": late_effect_id,
+                "source": "native_wallet",
+                "authority": {
+                    "principal_id": principal_id,
+                    "session_id": authority.session_id,
+                    "grant_id": authority.grant_id,
+                    "actor": CREATOR_CAPSULE_ID,
+                    "launch_id": "launch:dismissed-no-hash",
+                },
+                "request_sha256": "e".repeat(64),
+                "request_binding": { "method": "wallet_send", "metadata": {} },
+                "approval_request_id": "req-dismissed-no-hash",
+                "wallet_request_sha256": format!("request:sha256:{}", "f".repeat(64)),
+                "approval_expires_at": now.saturating_add(600),
+                "approval_reason": "Test req-dismissed-no-hash",
+                "account_id": format!("wallet:eip155:8453:{from_addr}"),
+                "address": from_addr,
+                "chain_namespace": "eip155:8453",
+                "network": "base-mainnet",
+                "intent": { "to": to_addr, "value": "0x0", "data": "0x1234" },
+                "state": "complete",
+                "wallet_binding": {
+                    "kind": "external_connector",
+                    "connector_id": "wallet-walletconnect",
+                    "originating_address": from_addr,
+                },
+                "wallet_transaction_hash": hash_late,
+                "receipt": {
+                    "network": "base-mainnet",
+                    "hash": hash_late,
+                    "receipt": {
+                        "transactionHash": hash_late,
+                        "blockNumber": "0x2a",
+                        "status": receipt_status,
+                    },
+                },
+                "requested_audit_completed": true,
+                "projection_completed": true,
+                "completion_audit_completed": true,
+                "created_at": now,
+                "updated_at": now,
+            }]
+        });
+        let localhost_root = crate::auth::principal_localhost_root(&principal_id);
+        let uri =
+            format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+        let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            dir.path(),
+            &principal_id,
+            &localhost_root,
+            &uri,
+            &path,
+            &serde_json::to_vec_pretty(&store).unwrap(),
+        )
+        .unwrap();
+    };
+    write_no_hash_effect("0x1");
+    let (w_json, i_json) = fetch_pair(app.clone()).await;
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-no-hash",
+        "dismissed",
+        "completed",
+        "Transaction confirmed (request was dismissed)",
+        Some("confirmed"),
+    );
+    let backfilled = w_json["wallet_approvals"]["approval_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["request_id"] == "req-dismissed-no-hash")
+        .unwrap();
+    assert_eq!(backfilled["transaction_hash"], hash_late);
+
+    write_no_hash_effect("0x0");
+    let (w_json, i_json) = fetch_pair(app).await;
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-no-hash",
+        "dismissed",
+        "failed",
+        "Transaction reverted (request was dismissed)",
         Some("reverted"),
     );
 }
