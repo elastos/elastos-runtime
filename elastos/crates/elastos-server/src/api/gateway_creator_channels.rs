@@ -369,8 +369,7 @@ fn channel_create_fee_display_parts(
         "eip155:20" => ("ELA", 18, "ESC"),
         _ => return None,
     };
-    let amount =
-        super::gateway_provider_proxy::format_hex_token_amount(value_hex, decimals)?;
+    let amount = super::gateway_provider_proxy::format_hex_token_amount(value_hex, decimals)?;
     Some((format!("{amount} {symbol}"), network_label.to_string()))
 }
 
@@ -460,16 +459,15 @@ pub(in crate::api::gateway) fn prepare_creator_channel_create_tx(
         "uri": trimmed_uri,
         "request_id": trimmed_request_id,
     });
-    let request_sha256 = super::gateway_transaction_effects::runtime_transaction_request_sha256(
-        &stable_request,
-    )
-    .map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "channel_create_prepare_failed",
-            err.to_string(),
-        )
-    })?;
+    let request_sha256 =
+        super::gateway_transaction_effects::runtime_transaction_request_sha256(&stable_request)
+            .map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "channel_create_prepare_failed",
+                    err.to_string(),
+                )
+            })?;
     let mut tx_request = super::gateway_transaction_effects::RuntimeTransactionRequest {
         source: super::gateway_transaction_effects::NATIVE_TRANSACTION_SOURCE,
         effect_id: String::new(),
@@ -652,18 +650,24 @@ pub(in crate::api::gateway) async fn creator_channel_create(
         Err((status, code, msg)) => return creator_channel_error_response(status, code, &msg),
     };
 
-    if let Some(existing) = match super::gateway_transaction_effects::find_reconcilable_creator_channel_request(
-        &state,
-        &authority,
-        &tx_request,
-    )
-    .await
-    {
-        Ok(existing) => existing,
-        Err((status, msg)) => {
-            return creator_channel_error_response(status, "channel_create_reconcile_failed", &msg);
+    if let Some(existing) =
+        match super::gateway_transaction_effects::find_reconcilable_creator_channel_request(
+            &state,
+            &authority,
+            &tx_request,
+        )
+        .await
+        {
+            Ok(existing) => existing,
+            Err((status, msg)) => {
+                return creator_channel_error_response(
+                    status,
+                    "channel_create_reconcile_failed",
+                    &msg,
+                );
+            }
         }
-    } {
+    {
         if let Some(wei) =
             super::gateway_provider_proxy::format_hex_token_amount(&existing.value, 0)
         {

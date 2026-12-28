@@ -256,10 +256,11 @@ fn wallet_approval_history_entries(
 ) -> Vec<HomeNotificationEntrySummary> {
     let effects_by_approval =
         gateway_transaction_effects::approval_effect_outcomes(state, &context.principal_id);
-    let wallet_outcomes_by_approval = gateway_transaction_effects::approval_wallet_activity_outcomes(
-        state,
-        &context.principal_id,
-    );
+    let wallet_outcomes_by_approval =
+        gateway_transaction_effects::approval_wallet_activity_outcomes(
+            state,
+            &context.principal_id,
+        );
     resolved
         .into_iter()
         .map(|request| {
@@ -277,7 +278,9 @@ fn wallet_approval_history_entries(
             let projection = project_wallet_approval_history(
                 &request,
                 effects_by_approval.get(&request.request_id).copied(),
-                wallet_outcomes_by_approval.get(&request.request_id).copied(),
+                wallet_outcomes_by_approval
+                    .get(&request.request_id)
+                    .copied(),
             );
             let timestamp = request
                 .completed_at

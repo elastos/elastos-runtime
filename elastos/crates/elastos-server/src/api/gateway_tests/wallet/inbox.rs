@@ -1550,10 +1550,22 @@ async fn test_wallet_and_inbox_history_unify_decisions_and_require_confirmation_
             .iter()
             .find(|e| e["id"] == hist_id)
             .unwrap_or_else(|| panic!("missing {hist_id} in inbox"));
-        assert_eq!(w_entry["approval_decision"], expected_approval_decision, "{w_entry}");
-        assert_eq!(i_entry["approval_decision"], expected_approval_decision, "{i_entry}");
-        assert_eq!(w_entry["decision_status"], expected_decision_status, "{w_entry}");
-        assert_eq!(i_entry["decision_status"], expected_decision_status, "{i_entry}");
+        assert_eq!(
+            w_entry["approval_decision"], expected_approval_decision,
+            "{w_entry}"
+        );
+        assert_eq!(
+            i_entry["approval_decision"], expected_approval_decision,
+            "{i_entry}"
+        );
+        assert_eq!(
+            w_entry["decision_status"], expected_decision_status,
+            "{w_entry}"
+        );
+        assert_eq!(
+            i_entry["decision_status"], expected_decision_status,
+            "{i_entry}"
+        );
         assert_eq!(w_entry["history_outcome"], expected_outcome, "{w_entry}");
         assert_eq!(i_entry["outcome"], expected_outcome, "{i_entry}");
         assert_eq!(
@@ -1671,8 +1683,7 @@ async fn test_wallet_and_inbox_history_unify_decisions_and_require_confirmation_
             }]
         });
         let localhost_root = crate::auth::principal_localhost_root(&principal_id);
-        let uri =
-            format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+        let uri = format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
         let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         crate::auth::write_principal_root_object(
@@ -1762,8 +1773,7 @@ async fn test_wallet_and_inbox_history_unify_decisions_and_require_confirmation_
             }]
         });
         let localhost_root = crate::auth::principal_localhost_root(&principal_id);
-        let uri =
-            format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+        let uri = format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
         let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         crate::auth::write_principal_root_object(

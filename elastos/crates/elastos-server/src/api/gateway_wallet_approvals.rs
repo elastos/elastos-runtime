@@ -589,7 +589,11 @@ pub(in crate::api::gateway) fn project_wallet_approval_history(
                     None,
                 )
             } else if is_tx {
-                ("expired", "Expired before approval — no transaction sent", None)
+                (
+                    "expired",
+                    "Expired before approval — no transaction sent",
+                    None,
+                )
             } else {
                 ("expired", "Expired before approval", None)
             }
@@ -655,18 +659,14 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
                         summary.transaction_hash =
                             effect_tx_hashes.get(&summary.request_id).cloned();
                     }
-                    let effect_inbox = effect_inbox_outcomes
-                        .get(&summary.request_id)
-                        .copied();
+                    let effect_inbox = effect_inbox_outcomes.get(&summary.request_id).copied();
                     let effect_wallet = effect_outcomes.get(&summary.request_id).copied();
                     if summary.status != "pending" {
                         let projection =
                             project_wallet_approval_history(&summary, effect_inbox, effect_wallet);
-                        summary.effect_outcome = projection
-                            .wallet_activity_outcome
-                            .map(ToString::to_string);
-                        summary.approval_decision =
-                            Some(projection.approval_decision.to_string());
+                        summary.effect_outcome =
+                            projection.wallet_activity_outcome.map(ToString::to_string);
+                        summary.approval_decision = Some(projection.approval_decision.to_string());
                         summary.decision_status = Some(projection.decision_status.to_string());
                         summary.history_outcome = Some(projection.outcome.to_string());
                     } else {

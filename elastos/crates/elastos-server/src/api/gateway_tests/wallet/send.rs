@@ -780,7 +780,11 @@ async fn test_wallet_send_reconcile_is_observational_for_signed_effect_and_resum
     .unwrap();
     let account = created_json["accounts"]
         .as_array()
-        .and_then(|accounts| accounts.iter().find(|a| a["chain_namespace"] == "eip155:20"))
+        .and_then(|accounts| {
+            accounts
+                .iter()
+                .find(|a| a["chain_namespace"] == "eip155:20")
+        })
         .expect("created ESC account");
     let account_id = account["account_id"].as_str().unwrap().to_string();
     let account_address = account["address"].as_str().unwrap().to_string();
@@ -887,9 +891,18 @@ async fn test_wallet_send_reconcile_is_observational_for_signed_effect_and_resum
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(reconciled_json["send_outcome"], "approved", "{reconciled_json}");
-    assert_eq!(reconciled_json["completion_status"], "pending", "{reconciled_json}");
-    assert_eq!(reconciled_json["resume_send_available"], true, "{reconciled_json}");
+    assert_eq!(
+        reconciled_json["send_outcome"], "approved",
+        "{reconciled_json}"
+    );
+    assert_eq!(
+        reconciled_json["completion_status"], "pending",
+        "{reconciled_json}"
+    );
+    assert_eq!(
+        reconciled_json["resume_send_available"], true,
+        "{reconciled_json}"
+    );
     assert_eq!(mock_chain_broadcast_count(&expected_signed_tx), 0);
 
     // Wallet summary exposes resume_send_available and original terms.
@@ -945,8 +958,14 @@ async fn test_wallet_send_reconcile_is_observational_for_signed_effect_and_resum
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(resumed_1_json["send_outcome"], "submitted", "{resumed_1_json}");
-    assert_eq!(resumed_1_json["resume_send_available"], false, "{resumed_1_json}");
+    assert_eq!(
+        resumed_1_json["send_outcome"], "submitted",
+        "{resumed_1_json}"
+    );
+    assert_eq!(
+        resumed_1_json["resume_send_available"], false,
+        "{resumed_1_json}"
+    );
     assert_eq!(mock_chain_broadcast_count(&expected_signed_tx), 1);
 
     hide_mock_chain_transaction(&expected_hash, false);
@@ -971,6 +990,9 @@ async fn test_wallet_send_reconcile_is_observational_for_signed_effect_and_resum
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(resumed_2_json["send_outcome"], "confirmed", "{resumed_2_json}");
+    assert_eq!(
+        resumed_2_json["send_outcome"], "confirmed",
+        "{resumed_2_json}"
+    );
     assert_eq!(mock_chain_broadcast_count(&expected_signed_tx), 1);
 }

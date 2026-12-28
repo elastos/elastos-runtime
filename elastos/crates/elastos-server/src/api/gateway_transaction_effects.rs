@@ -408,7 +408,9 @@ pub(in crate::api::gateway) async fn find_reconcilable_creator_channel_request(
     for effect in pending_effects {
         let approval_status = approval_list
             .iter()
-            .find(|a| a.get("request_id").and_then(Value::as_str) == Some(&effect.approval_request_id))
+            .find(|a| {
+                a.get("request_id").and_then(Value::as_str) == Some(&effect.approval_request_id)
+            })
             .and_then(|a| a.get("status").and_then(Value::as_str));
         match approval_status {
             Some("rejected") | Some("declined") | Some("expired") => continue,
@@ -1428,8 +1430,7 @@ fn completion_from_effect(
     let product_outcome = product_chain_outcome(effect).ok();
     let awaiting_broadcast = effect.state == TransactionEffectState::Signed;
     let indeterminate = effect.state == TransactionEffectState::Indeterminate;
-    let resume_send_available =
-        awaiting_broadcast && effect.signed_transaction.is_some();
+    let resume_send_available = awaiting_broadcast && effect.signed_transaction.is_some();
     Ok(RuntimeTransactionCompletion {
         effect_id: effect.effect_id.clone(),
         approval_request_id: effect.approval_request_id.clone(),

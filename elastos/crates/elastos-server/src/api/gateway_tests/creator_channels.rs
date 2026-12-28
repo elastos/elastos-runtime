@@ -334,7 +334,8 @@ fn test_channel_create_fee_display_and_binding_across_zero_nonzero_and_changed_f
 }
 
 #[tokio::test]
-async fn test_channel_create_persisted_fee_terms_match_across_inbox_and_wallet_and_changed_fee_keeps_prior_request() {
+async fn test_channel_create_persisted_fee_terms_match_across_inbox_and_wallet_and_changed_fee_keeps_prior_request(
+) {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
     let creator_token =
@@ -372,7 +373,11 @@ async fn test_channel_create_persisted_fee_terms_match_across_inbox_and_wallet_a
     .unwrap();
     let account = created_json["accounts"]
         .as_array()
-        .and_then(|accounts| accounts.iter().find(|a| a["chain_namespace"] == "eip155:8453"))
+        .and_then(|accounts| {
+            accounts
+                .iter()
+                .find(|a| a["chain_namespace"] == "eip155:8453")
+        })
         .expect("Base account");
     let account_id = account["account_id"].as_str().unwrap();
     let address = account["address"].as_str().unwrap();
@@ -432,14 +437,13 @@ async fn test_channel_create_persisted_fee_terms_match_across_inbox_and_wallet_a
     .unwrap();
 
     for prepared in [&zero, &first_paid, &changed_paid] {
-        let outcome =
-            super::gateway_provider_proxy::complete_runtime_custody_purchase_stage(
-                &state,
-                &creator_authority,
-                &prepared.tx_request,
-            )
-            .await
-            .expect("stage channel create");
+        let outcome = super::gateway_provider_proxy::complete_runtime_custody_purchase_stage(
+            &state,
+            &creator_authority,
+            &prepared.tx_request,
+        )
+        .await
+        .expect("stage channel create");
         assert!(
             matches!(
                 outcome,
@@ -452,7 +456,10 @@ async fn test_channel_create_persisted_fee_terms_match_across_inbox_and_wallet_a
     let store = transaction_effect_store_for_test(&state, &authority.principal_id);
     let effects = store["effects"].as_array().unwrap();
     assert_eq!(effects.len(), 3, "{store}");
-    assert_ne!(first_paid.tx_request.effect_id, changed_paid.tx_request.effect_id);
+    assert_ne!(
+        first_paid.tx_request.effect_id,
+        changed_paid.tx_request.effect_id
+    );
 
     let wallet_res = app
         .clone()
@@ -525,8 +532,8 @@ async fn test_channel_create_persisted_fee_terms_match_across_inbox_and_wallet_a
 }
 
 #[tokio::test]
-async fn test_channel_create_reconciles_across_reload_and_upgrade_and_reconsents_changed_or_undisclosed_fees()
-{
+async fn test_channel_create_reconciles_across_reload_and_upgrade_and_reconsents_changed_or_undisclosed_fees(
+) {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
     let creator_token =
@@ -562,7 +569,11 @@ async fn test_channel_create_reconciles_across_reload_and_upgrade_and_reconsents
     .unwrap();
     let account = created_json["accounts"]
         .as_array()
-        .and_then(|accounts| accounts.iter().find(|a| a["chain_namespace"] == "eip155:8453"))
+        .and_then(|accounts| {
+            accounts
+                .iter()
+                .find(|a| a["chain_namespace"] == "eip155:8453")
+        })
         .expect("Base account");
     let account_id = account["account_id"].as_str().unwrap();
     let address = account["address"].as_str().unwrap();
@@ -591,8 +602,7 @@ async fn test_channel_create_reconciles_across_reload_and_upgrade_and_reconsents
 
     let write_store = |store: &serde_json::Value| {
         let localhost_root = crate::auth::principal_localhost_root(&authority.principal_id);
-        let uri =
-            format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+        let uri = format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
         let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
         crate::auth::write_principal_root_object(
             dir.path(),
@@ -690,7 +700,10 @@ async fn test_channel_create_reconciles_across_reload_and_upgrade_and_reconsents
         .await
         .unwrap()
         .expect("already-approved Wallet request must reconcile even when chain fee changes");
-    assert_eq!(reconciled_approved.effect_id, attempt_1.tx_request.effect_id);
+    assert_eq!(
+        reconciled_approved.effect_id,
+        attempt_1.tx_request.effect_id
+    );
 
     // (c) Signed effect + changed request_id + changed chain fee -> reconciles existing Signed effect.
     let approval_snapshot = wallet_provider.provider.approvals.lock().await[0].clone();
