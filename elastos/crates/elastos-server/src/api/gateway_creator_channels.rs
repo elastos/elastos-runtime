@@ -350,6 +350,170 @@ fn sanitize_channel_input(value: &str, max_chars: usize, label: &str) -> Result<
     Ok(trimmed.to_string())
 }
 
+pub(in crate::api::gateway) struct PreparedCreatorChannelCreate {
+    pub(in crate::api::gateway) tx_request:
+        super::gateway_transaction_effects::RuntimeTransactionRequest,
+    pub(in crate::api::gateway) network: String,
+    pub(in crate::api::gateway) fee_wei: String,
+    pub(in crate::api::gateway) fee_display: String,
+    pub(in crate::api::gateway) network_label: String,
+    pub(in crate::api::gateway) approval_summary: String,
+}
+
+fn channel_create_fee_display_parts(
+    chain_namespace: &str,
+    value_hex: &str,
+) -> Option<(String, String)> {
+    let (symbol, decimals, network_label) = match chain_namespace {
+        "eip155:8453" => ("ETH", 18, "Base"),
+        "eip155:20" => ("ELA", 18, "ESC"),
+        _ => return None,
+    };
+    let amount =
+        super::gateway_provider_proxy::format_hex_token_amount(value_hex, decimals)?;
+    Some((format!("{amount} {symbol}"), network_label.to_string()))
+}
+
+pub(in crate::api::gateway) fn prepare_creator_channel_create_tx(
+    principal_id: &str,
+    creator_account_id: &str,
+    creator_address: &str,
+    trimmed_name: &str,
+    trimmed_uri: &str,
+    trimmed_request_id: &str,
+    prepared: &serde_json::Value,
+) -> Result<PreparedCreatorChannelCreate, (StatusCode, &'static str, String)> {
+    let (Some(to), Some(value), Some(data), Some(network), Some(chain_namespace)) = (
+        prepared
+            .get("to")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        prepared
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        prepared
+            .get("data")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        prepared
+            .get("network")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        prepared
+            .get("chain_namespace")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    ) else {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "channel_create_prepare_invalid",
+            "Chain provider returned an incomplete channel transaction.".to_string(),
+        ));
+    };
+    let Some(derived_fee_wei) = super::gateway_provider_proxy::format_hex_token_amount(&value, 0)
+    else {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "channel_create_prepare_invalid",
+            "Chain provider returned an invalid channel creation fee value.".to_string(),
+        ));
+    };
+    let fee_wei = match prepared.get("fee_wei") {
+        Some(raw) => match raw.as_str().map(str::trim) {
+            Some(supplied) if supplied == derived_fee_wei => supplied.to_string(),
+            _ => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "channel_create_prepare_invalid",
+                    "Chain provider returned mismatched channel creation fee fields.".to_string(),
+                ));
+            }
+        },
+        None => derived_fee_wei,
+    };
+    let Some((fee_display, network_label)) =
+        channel_create_fee_display_parts(&chain_namespace, &value)
+    else {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "channel_create_prepare_invalid",
+            "Chain provider returned an unsupported channel network.".to_string(),
+        ));
+    };
+    // Authoritative display terms are derived from the verified signed value
+    // and chain namespace rather than trusting a free-form provider summary.
+    let approval_summary = format!(
+        "Create private channel '{trimmed_name}' on {network_label} · Channel fee: {fee_display} (plus network gas)"
+    );
+    let stable_request = serde_json::json!({
+        "domain": "elastos.protected-content.creator-channel-create/v1",
+        "effect_id": "",
+        "wallet_account_id": creator_account_id,
+        "address": creator_address,
+        "chain_namespace": chain_namespace,
+        "network": network,
+        "to": to,
+        "value": value,
+        "data": data,
+        "name": trimmed_name,
+        "uri": trimmed_uri,
+        "request_id": trimmed_request_id,
+    });
+    let request_sha256 = super::gateway_transaction_effects::runtime_transaction_request_sha256(
+        &stable_request,
+    )
+    .map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "channel_create_prepare_failed",
+            err.to_string(),
+        )
+    })?;
+    let mut tx_request = super::gateway_transaction_effects::RuntimeTransactionRequest {
+        source: super::gateway_transaction_effects::NATIVE_TRANSACTION_SOURCE,
+        effect_id: String::new(),
+        request_sha256,
+        account_id: creator_account_id.to_string(),
+        address: creator_address.to_string(),
+        chain_namespace,
+        network: network.clone(),
+        to,
+        value,
+        data,
+        approval_reason: approval_summary.clone(),
+        metadata: serde_json::json!({
+            "product_operation": "protected_content_channel_create",
+            "channel_name": trimmed_name,
+            "channel_fee_wei": fee_wei,
+            "channel_fee_display": fee_display,
+        }),
+    };
+    let request_binding =
+        super::gateway_transaction_effects::transaction_request_binding(&tx_request);
+    tx_request.effect_id = super::gateway_transaction_effects::exact_runtime_transaction_effect_id(
+        super::gateway_transaction_effects::NATIVE_TRANSACTION_SOURCE,
+        principal_id,
+        &tx_request.request_sha256,
+        &request_binding,
+    )
+    .map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "channel_create_prepare_failed",
+            err.to_string(),
+        )
+    })?;
+    Ok(PreparedCreatorChannelCreate {
+        tx_request,
+        network,
+        fee_wei,
+        fee_display,
+        network_label,
+        approval_summary,
+    })
+}
+
 pub(in crate::api::gateway) async fn creator_channel_create(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -468,93 +632,25 @@ pub(in crate::api::gateway) async fn creator_channel_create(
             return creator_channel_error_response(status, "channel_create_prepare_failed", &msg);
         }
     };
-    let (Some(to), Some(value), Some(data), Some(network), Some(chain_namespace), Some(summary)) = (
-        prepared
-            .get("to")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        prepared
-            .get("value")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        prepared
-            .get("data")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        prepared
-            .get("network")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        prepared
-            .get("chain_namespace")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        prepared
-            .get("summary")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    ) else {
-        return creator_channel_error_response(
-            StatusCode::BAD_GATEWAY,
-            "channel_create_prepare_invalid",
-            "Chain provider returned an incomplete channel transaction.",
-        );
+    let PreparedCreatorChannelCreate {
+        tx_request,
+        network,
+        fee_wei,
+        fee_display,
+        network_label,
+        approval_summary,
+    } = match prepare_creator_channel_create_tx(
+        &context.principal_id,
+        &creator_account.account_id,
+        &creator_account.address,
+        &trimmed_name,
+        &trimmed_uri,
+        &trimmed_request_id,
+        &prepared,
+    ) {
+        Ok(prepared_tx) => prepared_tx,
+        Err((status, code, msg)) => return creator_channel_error_response(status, code, &msg),
     };
-    let fee_wei = prepared
-        .get("fee_wei")
-        .and_then(Value::as_str)
-        .unwrap_or("0")
-        .to_string();
-    let stable_request = serde_json::json!({
-        "domain": "elastos.protected-content.creator-channel-create/v1",
-        "effect_id": "",
-        "wallet_account_id": creator_account.account_id,
-        "address": creator_account.address,
-        "chain_namespace": chain_namespace,
-        "network": network,
-        "to": to,
-        "value": value,
-        "data": data,
-        "name": trimmed_name,
-        "uri": trimmed_uri,
-        "request_id": trimmed_request_id,
-    });
-    let request_sha256 =
-        match super::gateway_transaction_effects::runtime_transaction_request_sha256(
-            &stable_request,
-        ) {
-            Ok(sha) => sha,
-            Err(err) => return system_error_response(err),
-        };
-    let mut tx_request = super::gateway_transaction_effects::RuntimeTransactionRequest {
-        source: super::gateway_transaction_effects::NATIVE_TRANSACTION_SOURCE,
-        effect_id: String::new(),
-        request_sha256,
-        account_id: creator_account.account_id.clone(),
-        address: creator_account.address.clone(),
-        chain_namespace,
-        network: network.clone(),
-        to,
-        value,
-        data,
-        approval_reason: summary,
-        metadata: serde_json::json!({
-            "product_operation": "protected_content_channel_create",
-            "channel_name": trimmed_name,
-        }),
-    };
-    let request_binding =
-        super::gateway_transaction_effects::transaction_request_binding(&tx_request);
-    tx_request.effect_id =
-        match super::gateway_transaction_effects::exact_runtime_transaction_effect_id(
-            super::gateway_transaction_effects::NATIVE_TRANSACTION_SOURCE,
-            &context.principal_id,
-            &tx_request.request_sha256,
-            &request_binding,
-        ) {
-            Ok(id) => id,
-            Err(err) => return system_error_response(err),
-        };
 
     use super::gateway_provider_proxy::RuntimeCustodyPurchaseStageOutcome as StageOutcome;
     let completion = match super::gateway_provider_proxy::complete_runtime_custody_purchase_stage(
@@ -570,6 +666,9 @@ pub(in crate::api::gateway) async fn creator_channel_create(
                 "status": "awaiting_approval",
                 "effect_id": tx_request.effect_id,
                 "fee_wei": fee_wei,
+                "fee_display": fee_display,
+                "network_label": network_label,
+                "approval_summary": approval_summary,
                 "external_signer": creator_account.external_signer,
                 "connector_id": creator_account.connector_id,
             }))

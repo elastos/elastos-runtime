@@ -1820,6 +1820,17 @@ export function poolReadinessUiState({
   };
 }
 
+export function formatChannelCreateApprovalStatus(answer) {
+  const where = typeof answer?.connector_id === "string" && answer.connector_id.trim()
+    ? answer.connector_id.trim()
+    : "Wallet";
+  const feeDisplay = typeof answer?.fee_display === "string" ? answer.fee_display.trim() : "";
+  const feePart = feeDisplay
+    ? `Channel fee: ${feeDisplay} plus network gas`
+    : "Review exact channel fee plus network gas in Wallet";
+  return `Approve channel creation in ${where} (${feePart})...`;
+}
+
 export function channelBlockerHint(reason) {
   return Object.hasOwn(CHANNEL_BLOCKER_HINTS, reason)
     ? CHANNEL_BLOCKER_HINTS[reason]
@@ -5625,8 +5636,7 @@ function bootCreatorApp() {
           throw new Error("Timed out waiting for channel creation. Check Wallet and try again.");
         }
         if (answer.status === "awaiting_approval") {
-          const where = answer.connector_id || "Wallet";
-          setChannelCreateStatus(`Approve channel creation in ${where}...`, "");
+          setChannelCreateStatus(formatChannelCreateApprovalStatus(answer), "");
         } else if (answer.status === "awaiting_chain_settlement" || answer.status === "awaiting_external_wallet_result") {
           setChannelCreateStatus("Transaction signed. Waiting for network confirmation...", "");
         }

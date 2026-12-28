@@ -162,6 +162,26 @@ fn channel_created_from_logs(
     }
 }
 
+fn format_eth_wei(fee_u128: u128) -> String {
+    const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
+    let whole = fee_u128 / WEI_PER_ETH;
+    let frac = fee_u128 % WEI_PER_ETH;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac_str = format!("{frac:018}");
+    let trimmed = frac_str.trim_end_matches('0');
+    format!("{whole}.{trimmed}")
+}
+
+fn channel_creation_summary(trimmed_name: &str, fee_wei: &str) -> String {
+    let fee_display = fee_wei
+        .parse::<u128>()
+        .map(|wei| format!("{} ETH", format_eth_wei(wei)))
+        .unwrap_or_else(|_| format!("{fee_wei} wei"));
+    format!("Create private channel '{trimmed_name}' on Base · Channel fee: {fee_display} (plus network gas)")
+}
+
 impl ChainProvider {
     pub(super) fn resolve_protected_content_channel_create(
         &self,
@@ -221,6 +241,7 @@ impl ChainProvider {
             Ok(calldata) => calldata,
             Err(err) => return Response::error("invalid_protected_content_channel_request", &err),
         };
+        let summary = channel_creation_summary(&trimmed_name, &fee_wei);
         Response::ok(json!({
             "schema": PROTECTED_CONTENT_CHANNEL_CREATE_SCHEMA,
             "network": network.id,
@@ -231,7 +252,7 @@ impl ChainProvider {
             "fee_wei": fee_wei,
             "data": data,
             "name": trimmed_name,
-            "summary": format!("Create private channel '{trimmed_name}'"),
+            "summary": summary,
         }))
     }
 
@@ -381,5 +402,25 @@ mod unit_tests {
         wrong_scope_logs[0]["topics"][2] =
             json!("0x0000000000000000000000000000000000000000000000000000000000000001");
         assert!(channel_created_from_logs(&wrong_scope_logs, creator).is_err());
+    }
+
+    #[test]
+    fn channel_creation_summary_reports_exact_fee_separately_from_gas() {
+        assert_eq!(
+            channel_creation_summary("My Studio", "0"),
+            "Create private channel 'My Studio' on Base · Channel fee: 0 ETH (plus network gas)"
+        );
+        assert_eq!(
+            channel_creation_summary("My Studio", "5000000000000000"),
+            "Create private channel 'My Studio' on Base · Channel fee: 0.005 ETH (plus network gas)"
+        );
+        assert_eq!(
+            channel_creation_summary("My Studio", "1005000000000000000"),
+            "Create private channel 'My Studio' on Base · Channel fee: 1.005 ETH (plus network gas)"
+        );
+        assert_eq!(
+            channel_creation_summary("My Studio", "1"),
+            "Create private channel 'My Studio' on Base · Channel fee: 0.000000000000000001 ETH (plus network gas)"
+        );
     }
 }

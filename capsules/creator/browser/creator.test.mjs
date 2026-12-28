@@ -3129,3 +3129,29 @@ test("studioStepStates keeps all steps complete after listing while preserving r
     ],
   );
 });
+
+test("formatChannelCreateApprovalStatus shows exact channel creation fee separately from gas", () => {
+  assert.equal(
+    creator.formatChannelCreateApprovalStatus({
+      status: "awaiting_approval",
+      fee_display: "0 ETH",
+      network_label: "Base",
+    }),
+    "Approve channel creation in Wallet (Channel fee: 0 ETH plus network gas)...",
+  );
+  assert.equal(
+    creator.formatChannelCreateApprovalStatus({
+      status: "awaiting_approval",
+      fee_display: "0.005 ETH",
+      network_label: "Base",
+      connector_id: "wallet-metamask",
+    }),
+    "Approve channel creation in wallet-metamask (Channel fee: 0.005 ETH plus network gas)...",
+  );
+  assert.equal(
+    creator.formatChannelCreateApprovalStatus({
+      status: "awaiting_approval",
+    }),
+    "Approve channel creation in Wallet (Review exact channel fee plus network gas in Wallet)...",
+  );
+});

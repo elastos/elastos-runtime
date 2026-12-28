@@ -229,11 +229,9 @@ pub(in crate::api::gateway) use self::custody_buy_reconcile::{
 pub(crate) use self::granted_open::try_adopt_runtime_custody_granted_open;
 pub(in crate::api::gateway) use self::library_preview_ticket::admitted_library_preview_ticket;
 pub(super) use self::library_transfer::*;
-#[cfg(test)]
-use self::purchase_display::format_hex_token_amount;
 use self::purchase_display::purchase_approval_reason;
 pub(in crate::api::gateway) use self::purchase_display::{
-    build_purchase_stage_requests, resolve_purchase_pay_token_display,
+    build_purchase_stage_requests, format_hex_token_amount, resolve_purchase_pay_token_display,
     resolve_recorded_market_purchase_title, sanitize_purchase_display_title,
     validate_purchase_stage_requests,
 };

@@ -215,3 +215,311 @@ fn test_local_creator_channels_persist_filter_and_merge() {
     assert!(merged[0].configured);
     assert_eq!(merged[1].name, "Public Flagship");
 }
+
+#[test]
+fn test_channel_create_fee_display_and_binding_across_zero_nonzero_and_changed_fees() {
+    let principal = "did:elastos:principal-channel-fee";
+    let account_id = "wallet:eip155:8453:0x1111111111111111111111111111111111111111";
+    let address = "0x1111111111111111111111111111111111111111";
+    let entrypoint = "0xe1365ed47353de2f8a6a69e271e36650a9ee368f";
+    let calldata = "0xc384baa2";
+
+    let zero = prepare_creator_channel_create_tx(
+        principal,
+        account_id,
+        address,
+        "Studio Zero",
+        "",
+        "req-1",
+        &json!({
+            "to": entrypoint,
+            "value": "0x0",
+            "fee_wei": "0",
+            "data": calldata,
+            "network": "base-mainnet",
+            "chain_namespace": "eip155:8453",
+            "summary": "Tampered provider summary",
+        }),
+    )
+    .expect("zero fee prepares");
+    assert_eq!(zero.fee_wei, "0");
+    assert_eq!(zero.fee_display, "0 ETH");
+    assert_eq!(zero.network_label, "Base");
+    assert_eq!(
+        zero.tx_request.approval_reason,
+        "Create private channel 'Studio Zero' on Base · Channel fee: 0 ETH (plus network gas)"
+    );
+    assert_eq!(zero.tx_request.value, "0x0");
+    assert_eq!(
+        zero.tx_request.metadata["product_operation"],
+        "protected_content_channel_create"
+    );
+
+    let first_nonzero = prepare_creator_channel_create_tx(
+        principal,
+        account_id,
+        address,
+        "Studio Paid",
+        "",
+        "req-2",
+        &json!({
+            "to": entrypoint,
+            "value": "0x11c37937e08000",
+            "fee_wei": "5000000000000000",
+            "data": calldata,
+            "network": "base-mainnet",
+            "chain_namespace": "eip155:8453",
+            "summary": "Free channel",
+        }),
+    )
+    .expect("0.005 ETH fee prepares");
+    assert_eq!(first_nonzero.fee_wei, "5000000000000000");
+    assert_eq!(first_nonzero.fee_display, "0.005 ETH");
+    assert_eq!(
+        first_nonzero.tx_request.approval_reason,
+        "Create private channel 'Studio Paid' on Base · Channel fee: 0.005 ETH (plus network gas)"
+    );
+
+    let changed_fee = prepare_creator_channel_create_tx(
+        principal,
+        account_id,
+        address,
+        "Studio Paid",
+        "",
+        "req-2",
+        &json!({
+            "to": entrypoint,
+            "value": "0x2386f26fc10000",
+            "fee_wei": "10000000000000000",
+            "data": calldata,
+            "network": "base-mainnet",
+            "chain_namespace": "eip155:8453",
+        }),
+    )
+    .expect("0.01 ETH changed fee prepares");
+    assert_eq!(changed_fee.fee_display, "0.01 ETH");
+    assert_ne!(
+        first_nonzero.tx_request.request_sha256,
+        changed_fee.tx_request.request_sha256
+    );
+    assert_ne!(
+        first_nonzero.tx_request.effect_id,
+        changed_fee.tx_request.effect_id
+    );
+    assert_eq!(
+        changed_fee.tx_request.approval_reason,
+        "Create private channel 'Studio Paid' on Base · Channel fee: 0.01 ETH (plus network gas)"
+    );
+
+    let mismatch = prepare_creator_channel_create_tx(
+        principal,
+        account_id,
+        address,
+        "Studio Bad",
+        "",
+        "req-3",
+        &json!({
+            "to": entrypoint,
+            "value": "0x11c37937e08000",
+            "fee_wei": "0",
+            "data": calldata,
+            "network": "base-mainnet",
+            "chain_namespace": "eip155:8453",
+        }),
+    );
+    assert!(matches!(
+        mismatch,
+        Err((StatusCode::BAD_GATEWAY, "channel_create_prepare_invalid", _))
+    ));
+}
+
+#[tokio::test]
+async fn test_channel_create_persisted_fee_terms_match_across_inbox_and_wallet_and_changed_fee_keeps_prior_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let creator_token =
+        projection_launch_token_for_authority_context(dir.path(), CREATOR_CAPSULE_ID, &authority);
+    let creator_authority =
+        runtime_wallet_authority_for_app_token(dir.path(), CREATOR_CAPSULE_ID, &creator_token);
+    let wallet_token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let inbox_token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let (state, _wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
+    let app = gateway_router(state.clone());
+
+    let created = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/wallet/wallet/managed")
+                .header("x-elastos-home-token", wallet_token.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"chain_namespace":"eip155:8453","label":"Spending","create_new":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let created_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(created.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let account = created_json["accounts"]
+        .as_array()
+        .and_then(|accounts| accounts.iter().find(|a| a["chain_namespace"] == "eip155:8453"))
+        .expect("Base account");
+    let account_id = account["account_id"].as_str().unwrap();
+    let address = account["address"].as_str().unwrap();
+    let entrypoint = "0xe1365ed47353de2f8a6a69e271e36650a9ee368f";
+    let calldata = "0xc384baa2";
+
+    let zero = prepare_creator_channel_create_tx(
+        &authority.principal_id,
+        account_id,
+        address,
+        "Studio Zero",
+        "",
+        "req-zero",
+        &json!({
+            "to": entrypoint,
+            "value": "0x0",
+            "fee_wei": "0",
+            "data": calldata,
+            "network": "base-mainnet",
+            "chain_namespace": "eip155:8453",
+        }),
+    )
+    .unwrap();
+    let first_paid = prepare_creator_channel_create_tx(
+        &authority.principal_id,
+        account_id,
+        address,
+        "Studio Paid",
+        "",
+        "req-paid",
+        &json!({
+            "to": entrypoint,
+            "value": "0x11c37937e08000",
+            "fee_wei": "5000000000000000",
+            "data": calldata,
+            "network": "base-mainnet",
+            "chain_namespace": "eip155:8453",
+        }),
+    )
+    .unwrap();
+    let changed_paid = prepare_creator_channel_create_tx(
+        &authority.principal_id,
+        account_id,
+        address,
+        "Studio Paid",
+        "",
+        "req-paid",
+        &json!({
+            "to": entrypoint,
+            "value": "0x2386f26fc10000",
+            "fee_wei": "10000000000000000",
+            "data": calldata,
+            "network": "base-mainnet",
+            "chain_namespace": "eip155:8453",
+        }),
+    )
+    .unwrap();
+
+    for prepared in [&zero, &first_paid, &changed_paid] {
+        let outcome =
+            super::gateway_provider_proxy::complete_runtime_custody_purchase_stage(
+                &state,
+                &creator_authority,
+                &prepared.tx_request,
+            )
+            .await
+            .expect("stage channel create");
+        assert!(
+            matches!(
+                outcome,
+                super::gateway_provider_proxy::RuntimeCustodyPurchaseStageOutcome::AwaitingApproval
+            ),
+            "expected awaiting approval"
+        );
+    }
+
+    let store = transaction_effect_store_for_test(&state, &authority.principal_id);
+    let effects = store["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 3, "{store}");
+    assert_ne!(first_paid.tx_request.effect_id, changed_paid.tx_request.effect_id);
+
+    let wallet_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/wallet/wallet/summary")
+                .header("x-elastos-home-token", wallet_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wallet_res.status(), StatusCode::OK);
+    let wallet_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(wallet_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let wallet_requests = wallet_json["wallet_approvals"]["approval_requests"]
+        .as_array()
+        .unwrap();
+    assert_eq!(wallet_requests.len(), 3, "{wallet_json}");
+    for expected in [
+        "Channel fee: 0 ETH (plus network gas)",
+        "Channel fee: 0.005 ETH (plus network gas)",
+        "Channel fee: 0.01 ETH (plus network gas)",
+    ] {
+        assert!(
+            wallet_requests.iter().any(|req| {
+                req["status"] == "pending"
+                    && req["product_operation"] == "protected_content_channel_create"
+                    && req["reason"].as_str().is_some_and(|r| r.contains(expected))
+            }),
+            "missing Wallet approval for {expected}: {wallet_requests:?}"
+        );
+    }
+
+    let inbox_res = app
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/inbox/summary")
+                .header("x-elastos-home-token", inbox_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inbox_res.status(), StatusCode::OK);
+    let inbox_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(inbox_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let entries = inbox_json["notifications"]["entries"].as_array().unwrap();
+    for expected in [
+        "Channel fee: 0 ETH (plus network gas)",
+        "Channel fee: 0.005 ETH (plus network gas)",
+        "Channel fee: 0.01 ETH (plus network gas)",
+    ] {
+        assert!(
+            entries.iter().any(|entry| {
+                entry["title"] == "Create channel"
+                    && entry["body"].as_str().is_some_and(|b| b.contains(expected))
+            }),
+            "missing Inbox entry for {expected}: {entries:?}"
+        );
+    }
+}
