@@ -523,3 +523,224 @@ async fn test_channel_create_persisted_fee_terms_match_across_inbox_and_wallet_a
         );
     }
 }
+
+#[tokio::test]
+async fn test_channel_create_reconciles_across_reload_and_upgrade_and_reconsents_changed_or_undisclosed_fees()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let creator_token =
+        projection_launch_token_for_authority_context(dir.path(), CREATOR_CAPSULE_ID, &authority);
+    let creator_authority =
+        runtime_wallet_authority_for_app_token(dir.path(), CREATOR_CAPSULE_ID, &creator_token);
+    let wallet_token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
+    let app = gateway_router(state.clone());
+
+    let created = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/wallet/wallet/managed")
+                .header("x-elastos-home-token", wallet_token.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"chain_namespace":"eip155:8453","label":"Spending","create_new":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let created_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(created.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let account = created_json["accounts"]
+        .as_array()
+        .and_then(|accounts| accounts.iter().find(|a| a["chain_namespace"] == "eip155:8453"))
+        .expect("Base account");
+    let account_id = account["account_id"].as_str().unwrap();
+    let address = account["address"].as_str().unwrap();
+    let entrypoint = "0xe1365ed47353de2f8a6a69e271e36650a9ee368f";
+    let calldata = "0xc384baa201";
+
+    let prep = |req_id: &str, value: &str, fee_wei: &str| {
+        prepare_creator_channel_create_tx(
+            &authority.principal_id,
+            account_id,
+            address,
+            "Reload Studio",
+            "",
+            req_id,
+            &json!({
+                "to": entrypoint,
+                "value": value,
+                "fee_wei": fee_wei,
+                "data": calldata,
+                "network": "base-mainnet",
+                "chain_namespace": "eip155:8453",
+            }),
+        )
+        .unwrap()
+    };
+
+    let write_store = |store: &serde_json::Value| {
+        let localhost_root = crate::auth::principal_localhost_root(&authority.principal_id);
+        let uri =
+            format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+        let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+        crate::auth::write_principal_root_object(
+            dir.path(),
+            &authority.principal_id,
+            &localhost_root,
+            &uri,
+            &path,
+            &serde_json::to_vec_pretty(store).unwrap(),
+        )
+        .unwrap();
+    };
+
+    // (a) Pending + changed request_id + same disclosed fee -> reconciles exact existing effect (1 approval).
+    let attempt_1 = prep("req-reload-1", "0x11c37937e08000", "5000000000000000");
+    let stage_1 = super::gateway_provider_proxy::complete_runtime_custody_purchase_stage(
+        &state,
+        &creator_authority,
+        &attempt_1.tx_request,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        stage_1,
+        super::gateway_provider_proxy::RuntimeCustodyPurchaseStageOutcome::AwaitingApproval
+    ));
+    let reload_same_fee = prep("req-reload-2", "0x11c37937e08000", "5000000000000000");
+    let reconciled_pending =
+        super::gateway_transaction_effects::find_reconcilable_creator_channel_request(
+            &state,
+            &creator_authority,
+            &reload_same_fee.tx_request,
+        )
+        .await
+        .unwrap()
+        .expect("reconciles pending same-fee attempt across reload");
+    assert_eq!(reconciled_pending.effect_id, attempt_1.tx_request.effect_id);
+    let _ = super::gateway_provider_proxy::complete_runtime_custody_purchase_stage(
+        &state,
+        &creator_authority,
+        &reconciled_pending,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        transaction_effect_store_for_test(&state, &authority.principal_id)["effects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // (e) Pending + changed fee (0.005 -> 0.01 ETH) -> requires fresh consent (returns None).
+    let reload_changed_fee = prep("req-reload-3", "0x2386f26fc10000", "10000000000000000");
+    assert!(
+        super::gateway_transaction_effects::find_reconcilable_creator_channel_request(
+            &state,
+            &creator_authority,
+            &reload_changed_fee.tx_request,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "changed fee must require fresh consent"
+    );
+
+    // (f) Upgraded pre-H1 pending attempt with undisclosed fee -> requires fresh consent (returns None).
+    let mut store = transaction_effect_store_for_test(&state, &authority.principal_id);
+    store["effects"][0]["approval_reason"] = json!("Create private channel 'Reload Studio'");
+    write_store(&store);
+    assert!(
+        super::gateway_transaction_effects::find_reconcilable_creator_channel_request(
+            &state,
+            &creator_authority,
+            &reload_same_fee.tx_request,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "pre-H1 pending attempt without fee disclosure must require fresh consent"
+    );
+
+    // Restore disclosed reason and test (b): approval already completed/approved in Wallet -> reconciles even if fee changed!
+    store["effects"][0]["approval_reason"] = json!(attempt_1.tx_request.approval_reason);
+    write_store(&store);
+    {
+        let mut approvals = wallet_provider.provider.approvals.lock().await;
+        approvals[0]["status"] = json!("completed");
+    }
+    let reconciled_approved =
+        super::gateway_transaction_effects::find_reconcilable_creator_channel_request(
+            &state,
+            &creator_authority,
+            &reload_changed_fee.tx_request,
+        )
+        .await
+        .unwrap()
+        .expect("already-approved Wallet request must reconcile even when chain fee changes");
+    assert_eq!(reconciled_approved.effect_id, attempt_1.tx_request.effect_id);
+
+    // (c) Signed effect + changed request_id + changed chain fee -> reconciles existing Signed effect.
+    let approval_snapshot = wallet_provider.provider.approvals.lock().await[0].clone();
+    let mut store = transaction_effect_store_for_test(&state, &authority.principal_id);
+    let mut signed_intent = store["effects"][0]["intent"].clone();
+    signed_intent["from"] = json!(address);
+    signed_intent["chain_id"] = json!(8453);
+    signed_intent["nonce"] = json!("0x1");
+    signed_intent["gas_price"] = json!("0x3b9aca00");
+    signed_intent["gas_limit"] = json!("0x5208");
+    let signed_tx = mock_sign_eip155_transaction(&signed_intent).expect("mock signed channel tx");
+    let signed_tx_hash = signed_evm_transaction_hash_for_test(&signed_tx);
+    let signed_tx_bytes = hex::decode(signed_tx.strip_prefix("0x").unwrap()).unwrap();
+    let signed_tx_sha256 = format!("sha256:{}", hex::encode(Sha256::digest(signed_tx_bytes)));
+    store["effects"][0]["intent"] = signed_intent;
+    store["effects"][0]["state"] = json!("signed");
+    store["effects"][0]["approval_snapshot"] = approval_snapshot;
+    store["effects"][0]["signed_transaction"] = json!(signed_tx);
+    store["effects"][0]["wallet_binding"] = json!({
+        "kind": "managed_signed",
+        "signed_transaction_sha256": signed_tx_sha256,
+    });
+    store["effects"][0]["wallet_transaction_hash"] = json!(signed_tx_hash);
+    write_store(&store);
+    let reconciled_signed =
+        super::gateway_transaction_effects::find_reconcilable_creator_channel_request(
+            &state,
+            &creator_authority,
+            &reload_changed_fee.tx_request,
+        )
+        .await
+        .unwrap()
+        .expect("signed effect must reconcile across reload and fee change");
+    assert_eq!(reconciled_signed.effect_id, attempt_1.tx_request.effect_id);
+    assert_eq!(reconciled_signed.value, "0x11c37937e08000");
+
+    // (d) BroadcastInFlight (submitted) effect + changed request_id -> reconciles existing submitted effect.
+    store["effects"][0]["state"] = json!("broadcast_in_flight");
+    write_store(&store);
+    let reconciled_submitted =
+        super::gateway_transaction_effects::find_reconcilable_creator_channel_request(
+            &state,
+            &creator_authority,
+            &reload_changed_fee.tx_request,
+        )
+        .await
+        .unwrap()
+        .expect("submitted effect must reconcile across reload");
+    assert_eq!(
+        reconciled_submitted.effect_id,
+        attempt_1.tx_request.effect_id
+    );
+}

@@ -246,6 +246,176 @@ pub(in crate::api::gateway) fn approval_product_operations(
         .unwrap_or_default()
 }
 
+fn reconstruct_creator_channel_request(
+    effect: &RuntimeTransactionEffect,
+) -> Option<RuntimeTransactionRequest> {
+    let to = effect.intent.get("to").and_then(Value::as_str)?.to_string();
+    let value = effect
+        .intent
+        .get("value")
+        .and_then(Value::as_str)?
+        .to_string();
+    let data = effect
+        .intent
+        .get("data")
+        .and_then(Value::as_str)?
+        .to_string();
+    let metadata = effect
+        .request_binding
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    Some(RuntimeTransactionRequest {
+        source: NATIVE_TRANSACTION_SOURCE,
+        effect_id: effect.effect_id.clone(),
+        request_sha256: effect.request_sha256.clone(),
+        account_id: effect.account_id.clone(),
+        address: effect.address.clone(),
+        chain_namespace: effect.chain_namespace.clone(),
+        network: effect.network.clone(),
+        to,
+        value,
+        data,
+        approval_reason: effect.approval_reason.clone(),
+        metadata,
+    })
+}
+
+/// Reconcile an in-flight or matching pending channel-creation effect across
+/// opaque-sandbox iframe reloads (where the client `request_id` changes) and
+/// upgrades.
+///
+/// - Committed or in-flight effects (`Signed`, `BroadcastInFlight`,
+///   `ReceiptConfirmed`, `CompletionPending`, `Indeterminate`) and already
+///   approved/completed Wallet requests are always reconciled so Runtime never
+///   creates duplicate approvals or broadcasts.
+/// - Still-pending approvals are reused only when both exact wei value and
+///   disclosed `approval_reason` match the candidate terms. Changed or
+///   undisclosed (pre-upgrade) fees return `Ok(None)` so Runtime requests fresh
+///   consent bound to the newly disclosed terms.
+pub(in crate::api::gateway) async fn find_reconcilable_creator_channel_request(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    candidate: &RuntimeTransactionRequest,
+) -> Result<Option<RuntimeTransactionRequest>, (StatusCode, String)> {
+    let principal_id = authority.verified_context().principal_id();
+    let store = match load_transaction_effect_store(state, principal_id) {
+        Ok(store) => store,
+        Err((StatusCode::NOT_FOUND, _)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut matches = store
+        .effects
+        .into_iter()
+        .filter(|effect| {
+            effect.source == NATIVE_TRANSACTION_SOURCE
+                && effect
+                    .request_binding
+                    .pointer("/metadata/product_operation")
+                    .and_then(Value::as_str)
+                    == Some("protected_content_channel_create")
+                && effect.account_id == candidate.account_id
+                && effect.address.eq_ignore_ascii_case(&candidate.address)
+                && effect.chain_namespace == candidate.chain_namespace
+                && effect.network == candidate.network
+                && effect
+                    .intent
+                    .get("to")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&candidate.to))
+                && effect
+                    .intent
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&candidate.data))
+                && !effect.stale_nonce_retired
+                && effect.mined_receipt_status() != Some("0x0")
+                && effect.state != TransactionEffectState::Complete
+        })
+        .collect::<Vec<_>>();
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    matches.sort_by(|a, b| (b.updated_at, b.created_at).cmp(&(a.updated_at, a.created_at)));
+
+    // Priority 1: committed or in-flight attempts always reconcile unchanged.
+    if let Some(in_flight) = matches.iter().find(|effect| {
+        matches!(
+            effect.state,
+            TransactionEffectState::Signed
+                | TransactionEffectState::BroadcastInFlight
+                | TransactionEffectState::ReceiptConfirmed
+                | TransactionEffectState::CompletionPending
+                | TransactionEffectState::Indeterminate
+        )
+    }) {
+        return Ok(reconstruct_creator_channel_request(in_flight));
+    }
+
+    // Priority 2: Prepared / ApprovalPending checked against live Wallet status.
+    let pending_effects = matches
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect.state,
+                TransactionEffectState::Prepared | TransactionEffectState::ApprovalPending
+            )
+        })
+        .collect::<Vec<_>>();
+    if pending_effects.is_empty() {
+        return Ok(None);
+    }
+    let approvals = runtime_wallet_data(
+        state,
+        authority,
+        WalletProviderOperationV2::ListApprovals {
+            include_resolved: true,
+        },
+    )
+    .await
+    .map_err(wallet_unavailable)?;
+    let approval_list = approvals
+        .get("approval_requests")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Wallet approval store returned an invalid approvals list".to_string(),
+            )
+        })?;
+    let candidate_wei = super::gateway_provider_proxy::format_hex_token_amount(&candidate.value, 0);
+    for effect in pending_effects {
+        let approval_status = approval_list
+            .iter()
+            .find(|a| a.get("request_id").and_then(Value::as_str) == Some(&effect.approval_request_id))
+            .and_then(|a| a.get("status").and_then(Value::as_str));
+        match approval_status {
+            Some("rejected") | Some("declined") | Some("expired") => continue,
+            Some("approved") | Some("completed") => {
+                return Ok(reconstruct_creator_channel_request(effect));
+            }
+            Some("pending") | None => {
+                if approval_status.is_none() && effect.state != TransactionEffectState::Prepared {
+                    continue;
+                }
+                let stored_wei = effect
+                    .intent
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .and_then(|v| super::gateway_provider_proxy::format_hex_token_amount(v, 0));
+                if candidate_wei.is_some()
+                    && stored_wei == candidate_wei
+                    && effect.approval_reason == candidate.approval_reason
+                {
+                    return Ok(reconstruct_creator_channel_request(effect));
+                }
+            }
+            Some(_) => continue,
+        }
+    }
+    Ok(None)
+}
+
 /// A wallet approval that will never complete. Callers that poll for
 /// completion match on these to stop waiting, so they are constants rather
 /// than literals repeated at each end.

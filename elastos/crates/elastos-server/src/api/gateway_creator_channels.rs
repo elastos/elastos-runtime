@@ -633,12 +633,12 @@ pub(in crate::api::gateway) async fn creator_channel_create(
         }
     };
     let PreparedCreatorChannelCreate {
-        tx_request,
+        mut tx_request,
         network,
-        fee_wei,
-        fee_display,
-        network_label,
-        approval_summary,
+        mut fee_wei,
+        mut fee_display,
+        mut network_label,
+        mut approval_summary,
     } = match prepare_creator_channel_create_tx(
         &context.principal_id,
         &creator_account.account_id,
@@ -651,6 +651,33 @@ pub(in crate::api::gateway) async fn creator_channel_create(
         Ok(prepared_tx) => prepared_tx,
         Err((status, code, msg)) => return creator_channel_error_response(status, code, &msg),
     };
+
+    if let Some(existing) = match super::gateway_transaction_effects::find_reconcilable_creator_channel_request(
+        &state,
+        &authority,
+        &tx_request,
+    )
+    .await
+    {
+        Ok(existing) => existing,
+        Err((status, msg)) => {
+            return creator_channel_error_response(status, "channel_create_reconcile_failed", &msg);
+        }
+    } {
+        if let Some(wei) =
+            super::gateway_provider_proxy::format_hex_token_amount(&existing.value, 0)
+        {
+            fee_wei = wei;
+        }
+        if let Some((display, label)) =
+            channel_create_fee_display_parts(&existing.chain_namespace, &existing.value)
+        {
+            fee_display = display;
+            network_label = label;
+        }
+        approval_summary = existing.approval_reason.clone();
+        tx_request = existing;
+    }
 
     use super::gateway_provider_proxy::RuntimeCustodyPurchaseStageOutcome as StageOutcome;
     let completion = match super::gateway_provider_proxy::complete_runtime_custody_purchase_stage(
