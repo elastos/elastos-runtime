@@ -218,7 +218,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // catalog's answer unless a click learned otherwise.
   const cardOverrides = createCardOverrides();
   // The Buy cards whose access the chain was already asked about, keyed by
-  // `cardIdentityKey`: each is asked once, until a Refresh or a new account.
+  // `cardIdentityKey`: each is asked once, until a Refresh, a return to this
+  // page or a new account.
   const checkedCards = new Set();
   // The items whose offer Runtime said has changed, keyed the same way: their
   // catalog row is behind the chain, so the next sheet reads the listing.
@@ -413,6 +414,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     ensureMediaTabData();
+    // The Wallet account may have been added or changed meanwhile.
+    checkedCards.clear();
     void checkShownCards();
   }
 
@@ -3314,6 +3317,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // What the last account held says nothing about this one.
       cardOverrides.clearAll();
       checkedCards.clear();
+      render();
     }
   }
 
@@ -3348,9 +3352,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     checkingCards = true;
     try {
       for (let row = nextCardToCheck(); row; row = nextCardToCheck()) {
+        const asked = new Map(knownAccessSubjects);
         try {
           const start = { item: { ledger: row.ledger, token_id: row.tokenId } };
           const answer = parseMarketCardAccess(await requestMarketListing(start, "", { cardAccess: true }));
+          const chain = answer.ok ? answer.listing.item.chainNamespace : "";
+          if (knownAccessSubjects.get(chain) !== asked.get(chain)) {
+            continue; // the account changed while this was read: ask again
+          }
           if (answer.ok && catalogLedgerKey(answer.listing.item) === catalogLedgerKey(row)) {
             noteAccessSubject(answer.listing);
             noteListingOnCard(answer.listing);

@@ -99,11 +99,14 @@ function accessPage({ rows, answers }) {
     getBoundingClientRect() { return this.rect; },
   }));
   const calls = { reads: [], renders: 0, active: 0, most: 0 };
+  let painted = buttons;
   const deps = {
     document: { hidden: false },
     window: { innerHeight: 1000, innerWidth: 1000 },
     els: {
-      storeSections: { querySelectorAll: () => buttons },
+      // What is painted: a card that turned to Open has no Buy to find until
+      // a repaint puts one back.
+      storeSections: { querySelectorAll: () => painted },
       detailModal: { classList: { contains: () => deps.sheetOpen } },
     },
     state: { catalog: rows },
@@ -121,20 +124,24 @@ function accessPage({ rows, answers }) {
     requestMarketListing: async (start, actionId, options) => {
       calls.reads.push(start.item.token_id);
       assert.deepEqual(options, { cardAccess: true });
+      const answer = answers[start.item.token_id];
       calls.active += 1;
       calls.most = Math.max(calls.most, calls.active);
       await Promise.resolve();
       calls.active -= 1;
-      const answer = answers[start.item.token_id];
       if (answer instanceof Error) throw answer;
       return answer;
     },
-    render: () => { calls.renders += 1; },
+    render: () => {
+      calls.renders += 1;
+      painted = buttons.filter((button, index) => !deps.cardOverrides.get(rows[index]));
+    },
+    ensureMediaTabData: () => {},
   };
   const names = Object.keys(deps);
-  const functions = ["catalogRowFor", "setCardOverride", "noteListingOnCard", "noteAccessSubject", "nextCardToCheck", "checkShownCards"];
+  const functions = ["onVisibilityChange", "catalogRowFor", "setCardOverride", "noteListingOnCard", "noteAccessSubject", "nextCardToCheck", "checkShownCards"];
   const api = new Function(...names, `let checkingCards = false;
-    ${functions.map(pageFunction).join("\n")}\nreturn { checkShownCards };`)(...names.map((name) => deps[name]));
+    ${functions.map(pageFunction).join("\n")}\nreturn { checkShownCards, noteAccessSubject, onVisibilityChange };`)(...names.map((name) => deps[name]));
   return { answers, api, buttons, calls, deps };
 }
 
@@ -211,6 +218,37 @@ test("a new Wallet account drops what the last one held", async () => {
   await page.api.checkShownCards();
   assert.deepEqual(page.calls.reads, ["0x1", "0x2", "0x1"]);
   assert.equal(page.deps.cardOverrides.get(rows[0]), "");
+});
+
+test("coming back to the page asks again: the Wallet account may have changed there", async () => {
+  const rows = ["0x1", "0x2"].map(itemRow);
+  const page = accessPage({ rows, answers: {
+    "0x1": accessAnswer("0x1", "purchased"),
+    "0x2": accessAnswer("0x2", "available"),
+  } });
+  await page.api.checkShownCards();
+  assert.equal(page.deps.cardOverrides.get(rows[0]), "already_owned");
+  page.answers["0x1"] = accessAnswer("0x1", "available", "cd".repeat(16));
+  page.answers["0x2"] = accessAnswer("0x2", "available", "cd".repeat(16));
+  page.api.onVisibilityChange();
+  await new Promise((resolve) => { setImmediate(resolve); });
+  assert.deepEqual(page.calls.reads, ["0x1", "0x2", "0x2", "0x1"]);
+  assert.equal(page.deps.cardOverrides.get(rows[0]), "", "the first account's Open is gone");
+});
+
+test("an answer read for the last account is dropped when the account changed meanwhile", async () => {
+  const rows = [itemRow("0x1")];
+  const page = accessPage({ rows, answers: { "0x1": accessAnswer("0x1", "available") } });
+  await page.api.checkShownCards();
+  page.deps.checkedCards.clear();
+  page.answers["0x1"] = accessAnswer("0x1", "purchased");
+  const running = page.api.checkShownCards();
+  page.answers["0x1"] = accessAnswer("0x1", "available", "cd".repeat(16));
+  page.api.noteAccessSubject({ item: { chainNamespace: CHAIN }, accessSubject: "cd".repeat(16) });
+  await running;
+  assert.equal(page.deps.cardOverrides.get(rows[0]), "");
+  assert.equal(page.deps.knownAccessSubjects.get(CHAIN), "cd".repeat(16));
+  assert.equal(page.calls.reads.length, 3, "the card is asked again for the new account");
 });
 
 // --- Step 3: the Buy click -------------------------------------------------
@@ -480,9 +518,9 @@ test("a Buy refused as already owned leaves a sheet that offers Open and Downloa
 
 test("pending buys are one per account: a catalog sheet keys the last account its chain answered", () => {
   const knownAccessSubjects = new Map();
-  const { noteAccessSubject, offerPurchaseKey, purchaseSubject } = new Function("marketItemKey", "knownAccessSubjects", "firstAccessSubjects", "cardOverrides", "checkedCards",
+  const { noteAccessSubject, offerPurchaseKey, purchaseSubject } = new Function("marketItemKey", "knownAccessSubjects", "firstAccessSubjects", "cardOverrides", "checkedCards", "render",
     `${pageFunction("noteAccessSubject")}\n${pageFunction("purchaseSubject")}\n${pageFunction("offerPurchaseKey")}\n`
-    + "return { noteAccessSubject, offerPurchaseKey, purchaseSubject };")(marketItemKey, knownAccessSubjects, new Map(), createCardOverrides(), new Set());
+    + "return { noteAccessSubject, offerPurchaseKey, purchaseSubject };")(marketItemKey, knownAccessSubjects, new Map(), createCardOverrides(), new Set(), () => {});
   const fromCatalog = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a", kid: null }, asset: { uri: `elastos://${CID}` } };
   const a = { ...fromCatalog, accessSubject: "ab".repeat(16) };
   const b = { ...fromCatalog, accessSubject: "bc".repeat(16) };

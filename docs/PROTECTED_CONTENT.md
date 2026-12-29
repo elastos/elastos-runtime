@@ -602,9 +602,10 @@ open or a purchase, an open or a download is running. The read
 (`card_access`) names the item and answers only the account's access: it
 fetches no document and no offers. An answer of no access, or none at all,
 leaves Buy as it is, and Buy checks access again before any Wallet request.
-Each card is asked once, until a Refresh. Runtime names the account by an
-opaque `access_subject`; when that changes, Marketplace drops everything it
-learned for the previous account. Open checks access again before it reads any
+Each card is asked once, until a Refresh or a return to the page, where the
+Wallet account may have changed. Runtime names the account by an opaque
+`access_subject`; when that changes, Marketplace drops everything it learned
+for the previous account. Open checks access again before it reads any
 protected content.
 
 ## Listing metadata
