@@ -74,9 +74,21 @@ try {
     await draft.filter({ visible: true }).waitFor({ timeout: 5000 });
     await frame.locator("#agent-composer-send:enabled").waitFor();
     assert.equal(await draft.inputValue(), "Keep my draft");
+    // The frame takes a new viewport on one of its next frames, and the
+    // composer moves with it. A click sent before that lands where the
+    // picker was -- outside it, which opens nothing -- so each resize waits
+    // until the frame has the new width (the page's margin and a scrollbar
+    // take less than 64px of it) and two frames have settled.
+    const settleFrameWidth = (width) => frame.locator("body").evaluate(async (_body, limit) => {
+      const nextFrame = () => new Promise((resolveFrame) => requestAnimationFrame(resolveFrame));
+      while (innerWidth > limit || innerWidth <= limit - 64) await nextFrame();
+      await nextFrame();
+      await nextFrame();
+    }, width);
     {
       for (const width of [680, 420]) {
         await page.setViewportSize({ width, height: 800 });
+        await settleFrameWidth(width);
         await frame.locator("#agent-model-picker").click();
         await frame.locator("#agent-model-menu").waitFor({ state: "visible" });
         await frame.locator("#agent-model-menu").evaluate(async element => {
@@ -97,9 +109,12 @@ try {
         const [a, b] = controls;
         assert.ok(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top,
           `Assistant model controls overlap at ${width}px`);
+        // The picker toggles: the next pass opens the menu only from closed.
         await frame.locator("#agent-model-picker").click();
+        await frame.locator("#agent-model-menu").waitFor({ state: "hidden" });
       }
       await page.setViewportSize({ width: 1100, height: 800 });
+      await settleFrameWidth(1100);
     }
     await frame.locator("#agent-model-picker").click();
     const menu = frame.locator("#agent-model-menu");

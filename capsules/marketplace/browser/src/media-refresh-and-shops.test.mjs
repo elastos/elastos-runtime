@@ -24,39 +24,6 @@ function pageFunction(name) {
   throw new Error(`unbalanced ${name}`);
 }
 
-test("loadShopAccess settles unavailable or omitted channels to unknown instead of Checking…", async () => {
-  const SHOP_ACCESS_STATES = ["administrator", "subscribed", "none", "unknown"];
-  const state = { shopAccess: new Map() };
-  let fetchResult;
-  const fetchWithTimeout = async () => fetchResult;
-  const loadShopAccess = new Function(
-    "state",
-    "SHOP_ACCESS_STATES",
-    "homeToken",
-    "fetchWithTimeout",
-    `${pageFunction("loadShopAccess")}\nreturn loadShopAccess;`,
-  )(state, SHOP_ACCESS_STATES, "tok", fetchWithTimeout);
-
-  fetchResult = {
-    ok: true,
-    json: async () => ({ unavailable: true, channels: [] }),
-  };
-  await loadShopAccess(["0xaaa", "0xbbb"]);
-  assert.equal(state.shopAccess.get("0xaaa"), "unknown");
-  assert.equal(state.shopAccess.get("0xbbb"), "unknown");
-
-  fetchResult = {
-    ok: true,
-    json: async () => ({
-      unavailable: false,
-      channels: [{ channel: "0xaaa", state: "subscribed" }],
-    }),
-  };
-  await loadShopAccess(["0xaaa", "0xbbb"]);
-  assert.equal(state.shopAccess.get("0xaaa"), "subscribed");
-  assert.equal(state.shopAccess.get("0xbbb"), "unknown");
-});
-
 test("fetchWithTimeout aborts stalled reads so refresh controls recover cleanly", async () => {
   const stalledFetch = (_url, init) =>
     new Promise((_resolve, reject) => {
@@ -131,81 +98,12 @@ test("Free no-sale listings (quantity=0x0, price=0x0) render Free / Channel acce
   assert.match(priceBlock({ catalogOnly: true, quantity: "0x0", price: "0x0", accessState: "available" }, "default"), />Free</);
   assert.doesNotMatch(priceBlock({ catalogOnly: true, quantity: "1", price: "0", accessState: "available" }, "default"), />Free</);
 
-  const listing = { ledger: "0x" + "ab".repeat(20), tokenId: "0x2", accessState: "available", price: "0x0", quantity: "0x0" };
-  const checkingHtml = catalogCardControl(listing, { key: "k", mint: "m".repeat(64), freeNoSale: true, access: "unavailable", channelAccess: "" });
-  assert.match(checkingHtml, />Checking…</);
-  assert.doesNotMatch(checkingHtml, /data-access-key=/);
-
-  for (const channelAccess of ["none", "unknown"]) {
-    const html = catalogCardControl(listing, { key: "k", mint: "m".repeat(64), freeNoSale: true, access: "unavailable", channelAccess });
-    assert.match(html, />Channel access</);
-    assert.doesNotMatch(html, /data-action="buy-media"/);
-    assert.doesNotMatch(html, /data-action="buy-listing"/);
-  }
-
-  for (const channelAccess of ["subscribed", "administrator"]) {
-    const localHeld = catalogCardControl(listing, { key: "k", mint: "m".repeat(64), freeNoSale: true, access: "unavailable", channelAccess });
-    assert.match(localHeld, /data-action="open-media"/);
-    assert.match(localHeld, />Open</);
-
-    const catalogHeldWithItem = catalogCardControl(listing, { key: "k", mint: "", hasItem: true, freeNoSale: true, access: "unavailable", channelAccess });
-    assert.match(catalogHeldWithItem, /data-action="open-market-item"/);
-    assert.match(catalogHeldWithItem, />Open</);
-
-    const catalogHeldWithoutItem = catalogCardControl(listing, { key: "k", mint: "", hasItem: false, freeNoSale: true, access: "unavailable", channelAccess });
-    assert.match(catalogHeldWithoutItem, />Channel access</);
-    assert.doesNotMatch(catalogHeldWithoutItem, /data-action="open-market-item"/);
-    assert.doesNotMatch(catalogHeldWithoutItem, /data-access-key=/);
-  }
-
-  const pendingFree = catalogCardControl(listing, { key: "k", mint: "", freeNoSale: true, finalityPending: true, access: "unavailable", channelAccess: "none" });
-  assert.match(pendingFree, />Channel access</);
-  assert.doesNotMatch(pendingFree, /data-finality-key=/);
-  assert.doesNotMatch(pendingFree, /data-access-key=/);
-});
-
-test("readCatalogOnce skips finalityWatch for recent Free no-sale items and estimates Paid items only", async () => {
-  const estimates = [];
-  const ledger = "0x" + "ab".repeat(20);
-  const state = { catalog: [], catalogNeedsApproval: false, catalogReady: false, catalogReadAt: 0 };
-  const readCatalogOnce = new Function(
-    "state",
-    "fetchWithTimeout",
-    "homeToken",
-    "estimatedReadyAt",
-    "finalityWatch",
-    "catalogLedgerKey",
-    "ensureFreeChannelAccess",
-    "catalogMimeType",
-    "cidOrEmpty",
-    "ACCESS_STATES",
-    "uint256Decimal",
-    `${pageFunction("catalogItemFromAnswer")}\n${pageFunction("readCatalogOnce")}\nreturn readCatalogOnce;`,
-  )(
-    state,
-    async () => ({
-      ok: true,
-      json: async () => ({
-        finalityLagSecs: 60,
-        items: [
-          { ledger, tokenId: "0x1", displayName: "Free Primer", quantity: 0, price: "0", accessState: "available", publishedAt: 1800000000 },
-          { ledger, tokenId: "0x2", displayName: "Paid Guide", quantity: 1, price: "100", accessState: "available", publishedAt: 1800000000 },
-        ],
-      }),
-    }),
-    "token",
-    (publishedAt) => publishedAt + 60,
-    { estimate: (key, readyAt) => estimates.push({ key, readyAt }) },
-    (item) => `${item.ledger}|${item.tokenId}`,
-    () => {},
-    () => "application/pdf",
-    (v) => v || "",
-    ["available", "purchased", "creator"],
-    uint256Decimal,
-  );
-  const ok = await readCatalogOnce(() => true);
-  assert.equal(ok, true);
-  assert.deepEqual(estimates, [{ key: `${ledger}|0x2`, readyAt: 1800000060 }]);
+  // #781: a free item follows its cardAction like every card: Buy or Open.
+  const listing = { ledger: "0x" + "ab".repeat(20), tokenId: "0x2", price: "0x0", quantity: "0x0" };
+  const buy = catalogCardControl(listing, { action: "buy" });
+  assert.match(buy, /data-action="buy-listing"[^>]*>Buy</);
+  assert.doesNotMatch(buy, /channel-access|>Get<|Checking…|data-access-key=|data-finality-key=/);
+  assert.match(catalogCardControl(listing, { action: "open" }), /data-action="open-catalog-item"[^>]*>Open</);
 });
 
 test("loadMediaData aborts timed-out list_runtime_custody fetches cleanly", async () => {

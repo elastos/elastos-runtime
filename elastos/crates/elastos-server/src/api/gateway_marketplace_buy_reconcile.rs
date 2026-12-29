@@ -1,8 +1,7 @@
 use super::gateway_marketplace_buy::{
     retire_runtime_market_attempt, runtime_market_attempt_superseded,
-    runtime_market_attempt_unraised, runtime_market_buy_custody_guard,
-    runtime_market_buy_mined_reverted, runtime_market_buy_refused, runtime_market_current_offer,
-    runtime_market_terms_changed,
+    runtime_market_attempt_unraised, runtime_market_buy_mined_reverted, runtime_market_buy_refused,
+    runtime_market_current_offer, runtime_market_terms_changed,
 };
 use super::*;
 
@@ -172,7 +171,6 @@ pub(super) async fn preflight_existing_market_attempt(
     }
     if runtime_market_attempt_unraised(state, attempt) {
         if attempt.offer.same_terms_as(agreed) {
-            runtime_market_buy_custody_guard(state, item, asset_uri).await?;
             // Only the first unsigned request can still avoid approval costs.
             // A later balance must not block collection of a dispatched payment.
             runtime_market_buy_funds_guard(state, &item.network, &attempt.offer, &attempt.address)

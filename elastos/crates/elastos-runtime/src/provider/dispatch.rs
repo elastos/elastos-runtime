@@ -51,6 +51,11 @@ impl DispatchFence {
         self
     }
 
+    /// The earliest deadline inherited by this dispatch.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     pub fn with_async_check(
         mut self,
         check: impl Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>

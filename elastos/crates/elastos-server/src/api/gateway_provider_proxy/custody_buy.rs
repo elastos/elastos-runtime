@@ -1122,7 +1122,7 @@ async fn runtime_custody_market_copy_mint(
         crate::protected_content_market::AdoptionOutcome::Foreign
         | crate::protected_content_market::AdoptionOutcome::Mismatch => {
             tracing::debug!("runtime custody download: a foreign asset has no copy here");
-            Err(download_unavailable_missing!()())
+            Err(crate::protected_content_runtime::RuntimeCustodyDownloadRefusal::Foreign.error())
         }
         crate::protected_content_market::AdoptionOutcome::NotYet(reason) => {
             tracing::debug!(%reason, "runtime custody download: adoption is not possible yet");
@@ -1213,7 +1213,9 @@ async fn runtime_custody_granted_copy_mint(
         Ok(Some(dataset)) => dataset,
         Ok(None) => {
             tracing::debug!("runtime custody download: a foreign asset has no copy here");
-            return Err(download_unavailable_missing!()());
+            return Err(
+                crate::protected_content_runtime::RuntimeCustodyDownloadRefusal::Foreign.error(),
+            );
         }
         Err(error) => return Err(download_unavailable!()(error)),
     };

@@ -57,7 +57,7 @@ const manifests = Object.fromEntries(await Promise.all(["marketplace", "system"]
   [name, JSON.parse(await readFile(resolve(root, `capsules/${name}/capsule.json`), "utf8"))])));
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, "http://fixture");
-  const headers = { "access-control-allow-origin": "null", "access-control-allow-headers": "content-type,x-elastos-home-token", "access-control-allow-methods": "GET,POST,OPTIONS" };
+  const headers = { "access-control-allow-origin": "null", "access-control-allow-headers": "content-type,x-elastos-home-token,x-elastos-action-id", "access-control-allow-methods": "GET,POST,OPTIONS" };
   const json = (value, status = 200) => { res.writeHead(status, { ...headers, "content-type": "application/json" }); res.end(JSON.stringify(value)); };
   try {
     if (req.method === "OPTIONS") { res.writeHead(204, headers); res.end(); return; }

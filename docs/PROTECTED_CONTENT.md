@@ -397,7 +397,8 @@ has no access to this item."). A chain, folder or KID binding that cannot
 be read leaves the download unavailable and writes nothing.
 
 An item's keys are held by the custody pool that minted it. A Home can
-build, buy into or open a copy of an item when it can reach that pool: its
+build or open a copy of an item when it can reach that pool (buying does
+not depend on it): its
 own pool, a pool it serves, or a pool an admin added in Custody under "Pools
 this Home uses". Runtime first compares the node set the item's key envelope
 names with the nodes this Home's composition selects, and the envelope's
@@ -577,15 +578,13 @@ checks the chunk again before encrypting it for the selected upload session.
 The file adapter takes an already authorized descriptor and creates no
 plaintext copy on disk. The installed Library workflow still needs wiring.
 
-`buy_offer` checks whether this Home can resolve custody before any Wallet
-request, for a new attempt and for an earlier attempt whose first Wallet
-request was never raised. Its check fails closed. It is `custody_elsewhere` when no pool this
-Home knows keeps the item. It is `unavailable` (nothing paid; try again)
-when the document, the KID's binding or this Home's custody state cannot be
-read now. It passes for an item of a pool this Home can reach, or one whose
-document names no ElastOS protection this Home could adopt. An attempt whose
-Wallet request is already out is never refused: the person may already be
-paying.
+`buy_offer` goes to the Wallet whatever custody says, for a new attempt and
+for an earlier attempt whose first Wallet request was never raised: buying
+and opening are separate workflows, and the access token exists on chain
+whether or not this Home can open the item yet. It reads no document, KID
+binding or pool route before the Wallet request. The Buy sheet warns, without
+blocking, when the listing's `custody_route` is `unresolved`.
+The already-owned check still fails closed before any Wallet request.
 
 A completed market purchase that cannot resolve custody reports that adoption
 is unresolved; it must not ask the person to pay again. `custody_route` is a
@@ -594,24 +593,21 @@ verified fact: `pool` means Runtime has a matching pool descriptor, while
 nor a contact relationship substitutes for descriptor verification. Failure to
 resolve or fetch content does not revoke the account's chain rights.
 
-Explore asks the chain whether the current account has access, including when
-this Home holds no copy. Visible cards read bounded listing/access results.
-Card reads can ask for the access result first. When Runtime can identify the
-account and establish its access, it returns an account-bound card response
-without fetching sale offers. When listing metadata holders are unavailable,
-Runtime can still resolve the item's verified chain identity and return a
-positive account access result. Cards with no positive access result, full
-listing details, and Buy still use verified offers. Open checks access again
-before it reads any protected content.
-Held access shows Open; an available offer without access shows Buy; an account
-that needs setup shows Add Wallet. Unknown results show View and retryable
-failures offer Try again. A manual retry shows Checking immediately and
-takes the next free card-access slot ahead of queued background cards.
-Automatic retries show Checking while a read is running. Add listing lets
-already running card checks finish and defers new ones in that Marketplace
-tab until Add settles. A refresh invalidates cached results and retries.
-Runtime returns an opaque account-bound `access_subject`, so an answer from a
-previous account cannot become the current account's access result.
+Explore cards come from the market index alone, and no card waits for the
+chain. The index does not know what this Home's account holds, so a card can
+offer Buy for an item the account already has. Marketplace therefore asks the
+chain in the background, for the Buy cards on screen, one at a time, and turns
+a card to Open when access is granted. It starts no such read while a sheet is
+open or a purchase, an open or a download is running. The read
+(`card_access`) names the item and answers only the account's access: it
+fetches no document and no offers. An answer of no access, or none at all,
+leaves Buy as it is, and Buy checks access again before any Wallet request.
+Each card is asked once, until a Refresh or a return to the page, where the
+Wallet account may have changed. Runtime names the account by an opaque
+`access_subject`; when that changes, Marketplace drops everything it learned
+for the previous account. Open checks access again before it reads any
+protected content. An item with no ElastOS copy answers `foreign`, and its
+card then says where it opens.
 
 ## Listing metadata
 

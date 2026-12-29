@@ -250,12 +250,16 @@ pub(crate) const RUNTIME_CUSTODY_DOWNLOAD_DENIED_MESSAGE: &str =
 pub(crate) enum RuntimeCustodyDownloadRefusal {
     /// The chain grants this account no access to the item.
     NoAccess,
+    /// The item has no ElastOS copy: it opens where it was protected, for
+    /// example on ela.city.
+    Foreign,
 }
 
 impl RuntimeCustodyDownloadRefusal {
     pub(crate) const fn code(self) -> &'static str {
         match self {
             Self::NoAccess => "no_access",
+            Self::Foreign => "foreign",
         }
     }
 
@@ -268,6 +272,7 @@ impl std::fmt::Display for RuntimeCustodyDownloadRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::NoAccess => "the chain grants this account no access to the item",
+            Self::Foreign => "the item has no ElastOS copy",
         })
     }
 }

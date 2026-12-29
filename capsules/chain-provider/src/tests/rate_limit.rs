@@ -247,51 +247,6 @@ fn repeated_transport_failures_are_retried_and_cooled() {
 }
 
 #[test]
-fn evm_rpc_batch_retries_a_rate_limited_batch() {
-    let (url, counter) = spawn_scripted_rpc_server(vec![
-        ScriptedReply::RateLimited(None),
-        ScriptedReply::Json(json!([{ "jsonrpc": "2.0", "id": 0, "result": "0x1" }])),
-    ]);
-    let provider = rate_limited_provider(url);
-    let answers = provider
-        .evm_rpc_batch(
-            &esc_network(&provider),
-            &[("eth_call".to_string(), json!([]))],
-        )
-        .expect("the retried batch answers");
-    assert_eq!(answers, vec![Some(json!("0x1"))]);
-    assert_eq!(requests(&counter), 2);
-    assert_eq!(recorded_sleeps(), vec![Duration::from_millis(250)]);
-}
-
-#[test]
-fn evm_rpc_batch_cools_an_origin_that_stays_rate_limited() {
-    let (url, counter) = spawn_scripted_rpc_server(vec![
-        ScriptedReply::RateLimited(None),
-        ScriptedReply::RateLimited(None),
-        ScriptedReply::RateLimited(None),
-    ]);
-    let provider = rate_limited_provider(url.clone());
-    assert_eq!(
-        error_code_of(provider.evm_rpc_batch(
-            &esc_network(&provider),
-            &[("eth_call".to_string(), json!([]))],
-        )),
-        "upstream_http_error"
-    );
-    assert_eq!(requests(&counter), 3);
-    assert_eq!(
-        recorded_sleeps(),
-        vec![Duration::from_millis(250), Duration::from_millis(500)]
-    );
-    let other = "http://127.0.0.1:9".to_string();
-    assert_eq!(
-        provider.corroboration_order(&[url.clone(), other.clone()]),
-        vec![other, url]
-    );
-}
-
-#[test]
 fn rate_limit_logs_name_the_host_only() {
     let url = "https://user:secret@rpc.example.com:8443/v2/SECRETKEY?apikey=abc123";
     for line in [

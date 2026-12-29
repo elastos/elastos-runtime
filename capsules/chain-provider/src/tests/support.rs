@@ -120,10 +120,18 @@ pub(super) fn spawn_rpc_sequence_asserting_server(
 pub(super) fn spawn_rpc_sequence_asserting_server_with_replies(
     responses: Vec<(&'static str, Value, RpcReply)>,
 ) -> String {
+    spawn_rpc_sequence_with_hook(responses, |_| {})
+}
+
+pub(super) fn spawn_rpc_sequence_with_hook(
+    responses: Vec<(&'static str, Value, RpcReply)>,
+    on_request: impl Fn(usize) + Send + 'static,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
-        for (expected_method, expected_params, reply) in responses {
+        for (index, (expected_method, expected_params, reply)) in responses.into_iter().enumerate()
+        {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut buf = [0u8; 1024];
@@ -157,6 +165,7 @@ pub(super) fn spawn_rpc_sequence_asserting_server_with_replies(
             let rpc: Value = serde_json::from_slice(body).unwrap();
             assert_eq!(rpc["method"], expected_method);
             assert_eq!(rpc["params"], expected_params);
+            on_request(index);
             let body = match reply {
                 RpcReply::Result(result) => json!({
                     "jsonrpc": "2.0",
@@ -335,8 +344,6 @@ pub(super) enum ScriptedReply {
     Status(u16),
     /// A JSON-RPC answer to a request that must carry this method and params.
     Rpc(&'static str, Value, RpcReply),
-    /// A 200 answer with this exact JSON body, request not inspected (batches).
-    Json(Value),
     /// The inner answer, given only after this wait: a slow source.
     Delayed(Duration, Box<ScriptedReply>),
     /// No answer at all: a stalled source holds the connection open.
@@ -376,9 +383,6 @@ fn write_scripted_reply(stream: &mut std::net::TcpStream, body: &[u8], reply: Sc
                     json!({ "jsonrpc": "2.0", "id": 1, "error": error })
                 }
             };
-            write_http_reply(stream, "200 OK", "", &body.to_string());
-        }
-        ScriptedReply::Json(body) => {
             write_http_reply(stream, "200 OK", "", &body.to_string());
         }
         ScriptedReply::Delayed(wait, reply) => {

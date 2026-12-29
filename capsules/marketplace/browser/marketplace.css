@@ -207,6 +207,10 @@ button {
   flex: 1;
   min-width: 0;
   overflow: auto;
+  /* The room a scrollbar takes is kept whether or not one shows, so a shelf
+     whose height brings a scrollbar in or out keeps its width, and with it
+     the number of cards its row holds (marketplace.js shelfCapacity). */
+  scrollbar-gutter: stable;
   padding: 28px 32px 48px;
 }
 
@@ -246,6 +250,13 @@ button {
   font-size: 22px;
   font-weight: 700;
   letter-spacing: 0;
+}
+
+/* The foot of a kind the market holds more of: its next page. */
+.explore-more-foot {
+  display: flex;
+  justify-content: center;
+  padding: 20px 0 8px;
 }
 
 .store-see-all {
@@ -1225,22 +1236,25 @@ button {
   letter-spacing: 0;
 }
 
-/* A bought row's state shares the action slot with its Download copy; on a
-   narrow card the two wrap rather than push past the card's edge. */
-.card-actions:has(> .store-row-state),
-.card-actions:has(> [data-action="item-details"]) {
+/* A card's controls sit beside its price, or under it when both do not fit:
+   nothing is pushed past the card's edge. */
+.card-foot {
+  flex-wrap: wrap;
+}
+
+.card-actions {
   flex-wrap: wrap;
   justify-content: flex-end;
-}
-
-.card-foot:has([data-action="view-offers"]),
-.card-actions:has(> [data-action="view-offers"]) {
-  flex-wrap: wrap;
-}
-
-.card-actions:has(> [data-action="view-offers"]) {
   margin-inline-start: auto;
-  justify-content: flex-end;
+}
+
+/* The button under a state's text can be wider than a document card: its
+   label takes a second line. */
+.card-actions > .store-row-state + .btn-sm {
+  height: auto;
+  min-height: 36px;
+  padding-block: 4px;
+  white-space: normal;
 }
 
 /* A bought item's properties in the item sheet: a label and its value per
