@@ -693,14 +693,14 @@ pub(crate) async fn build_market_listing_object(
         }
     };
     let (proven, account, offers) = if card_access {
-        let (proven, account) = tokio::try_join!(document, account)?;
-        (proven, account, None)
+        // A card asks one thing, on chain: does this account have access?
+        (None, account.await?, None)
     } else {
         let (proven, account, offers) =
             tokio::try_join!(document, account, resolve_market_item_offers(state, &item))?;
         (proven, account, Some(offers))
     };
-    let no_holder = proven.is_none();
+    let no_holder = !card_access && proven.is_none();
     let verified = proven.unwrap_or(unread);
     let started = tokio::time::Instant::now();
     let (access_state, access_unknown) =
@@ -723,11 +723,6 @@ pub(crate) async fn build_market_listing_object(
             account,
         ))
     });
-    let offers = match offers {
-        None if access_subject.is_some() && matches!(access_state, "creator" | "purchased") => None,
-        None => Some(resolve_market_item_offers(state, &item).await?),
-        Some(offers) => Some(offers),
-    };
     let metadata = verified
         .metadata
         .as_ref()
@@ -773,8 +768,7 @@ pub(crate) async fn build_market_listing_object(
         if offers.truncated {
             object["offers_truncated"] = serde_json::Value::Bool(true);
         }
-        // Explore checks every visible card. Only a full listing needs balances.
-        if let Some(account) = account.as_ref().filter(|_| !card_access) {
+        if let Some(account) = account.as_ref() {
             let pay_tokens = offers
                 .offers
                 .iter()

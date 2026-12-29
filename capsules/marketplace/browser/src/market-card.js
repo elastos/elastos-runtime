@@ -66,8 +66,8 @@ export function formatBadge(listing, fileName = "") {
  * - `busy`: a Buy click is reading its listing;
  * - `size`: the button size class.
  *
- * Every state here is final: the card never waits for a read. Checks run
- * after a click, in the Buy or Open workflow.
+ * The card never waits for a read. A background check may turn a Buy to Open;
+ * every other check runs after a click, in the Buy or Open workflow.
  */
 export function catalogCardControl(listing, ctx = {}) {
   const size = ctx.size || "";

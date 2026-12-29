@@ -8,10 +8,10 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { cardIdentityKey, createCardOverrides, overrideFromBuyOutcome, overrideFromOpenRefusal } from "./card-overrides.js";
+import { cardIdentityKey, createCardOverrides, overrideFromBuyOutcome, overrideFromListing, overrideFromOpenRefusal } from "./card-overrides.js";
 import { catalogItemFromAnswer, offerListingFromCatalogRow } from "./catalog-item.js";
 import { RUNTIME_CUSTODY_MINT_ID } from "./listing.js";
-import { downloadControl, marketItemClaim, marketItemKey } from "./market-listing.js";
+import { MARKET_CARD_ACCESS_SCHEMA_V1, downloadControl, marketItemClaim, marketItemKey, parseMarketCardAccess } from "./market-listing.js";
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const PAGE_JS = readFileSync(here("../marketplace.js"), "utf8");
@@ -54,10 +54,10 @@ function row(overrides = {}) {
 
 const catalogLedgerKey = new Function(`${pageFunction("catalogLedgerKey")}\nreturn catalogLedgerKey;`)();
 
-// --- Step 2: no card reads anything ---------------------------------------
+// --- Step 2: no card waits for a read ---------------------------------------
 
-test("no card reads the chain: the access watch, card reads and finality watch are gone", () => {
-  for (const removed of ["createAccessWatch", "accessWatch", "card_access", "finalityWatch", "readCatalogAccess", "retry-access", "Checking…"]) {
+test("no card waits for the chain: the access watch, its states and the finality watch are gone", () => {
+  for (const removed of ["createAccessWatch", "accessWatch", "finalityWatch", "readCatalogAccess", "retry-access", "Checking…"]) {
     assert.equal(PAGE_JS.includes(removed), false, `marketplace.js still names ${removed}`);
   }
   assert.doesNotMatch(pageFunction("readCatalogOnce"), /ensureFreeChannelAccess|channel-access/);
@@ -90,6 +90,129 @@ test("a local listing's card offers Open or Buy by its mint, from the catalog's 
   assert.equal(mediaActionButton({ ...row(), catalogOnly: true }), "catalog");
 });
 
+// --- An item this person already holds, before any click ---------------------
+
+function accessPage({ rows, answers }) {
+  const buttons = rows.map((entry, index) => ({
+    dataset: { ledger: entry.ledger, token: entry.tokenId },
+    rect: { top: index * 100, bottom: index * 100 + 40, left: 0, right: 80, width: 80, height: 40 },
+    getBoundingClientRect() { return this.rect; },
+  }));
+  const calls = { reads: [], renders: 0, active: 0, most: 0 };
+  const deps = {
+    document: { hidden: false },
+    window: { innerHeight: 1000, innerWidth: 1000 },
+    els: {
+      storeSections: { querySelectorAll: () => buttons },
+      detailModal: { classList: { contains: () => deps.sheetOpen } },
+    },
+    state: { catalog: rows },
+    cardOverrides: createCardOverrides(),
+    checkedCards: new Set(),
+    knownAccessSubjects: new Map(),
+    firstAccessSubjects: new Map(),
+    pendingOfferBuys: new Map(),
+    pendingMarketDownloads: new Set(),
+    catalogListingLoading: new Set(),
+    cardIdentityKey,
+    catalogLedgerKey,
+    overrideFromListing,
+    parseMarketCardAccess,
+    requestMarketListing: async (start, actionId, options) => {
+      calls.reads.push(start.item.token_id);
+      assert.deepEqual(options, { cardAccess: true });
+      calls.active += 1;
+      calls.most = Math.max(calls.most, calls.active);
+      await Promise.resolve();
+      calls.active -= 1;
+      const answer = answers[start.item.token_id];
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+    render: () => { calls.renders += 1; },
+  };
+  const names = Object.keys(deps);
+  const functions = ["catalogRowFor", "setCardOverride", "noteListingOnCard", "noteAccessSubject", "nextCardToCheck", "checkShownCards"];
+  const api = new Function(...names, `let checkingCards = false;
+    ${functions.map(pageFunction).join("\n")}\nreturn { checkShownCards };`)(...names.map((name) => deps[name]));
+  return { answers, api, buttons, calls, deps };
+}
+
+function accessAnswer(tokenId, accessState, subject = "ab".repeat(16)) {
+  return {
+    schema: MARKET_CARD_ACCESS_SCHEMA_V1,
+    item: { chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: tokenId, operative: SELLER, kid: null },
+    asset: { uri: `elastos://${CID}`, title: "", description: "", cover_cid: null, category: "", mime_type: "", readability: "unknown" },
+    access_state: accessState,
+    access_subject: subject,
+  };
+}
+
+const itemRow = (tokenId) => row({
+  tokenId, item: { chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: tokenId },
+});
+
+test("a card on screen turns to Open when the chain grants its item, one read at a time", async () => {
+  const rows = ["0x1", "0x2", "0x3", "0x4"].map(itemRow);
+  const page = accessPage({ rows, answers: {
+    "0x1": accessAnswer("0x1", "purchased"),
+    "0x2": accessAnswer("0x2", "available"),
+    "0x3": new Error("unreachable"),
+    "0x4": accessAnswer("0x4", "purchased"),
+  } });
+  page.buttons[3].rect = { top: 5000, bottom: 5040, left: 0, right: 80, width: 80, height: 40 };
+  await Promise.all([page.api.checkShownCards(), page.api.checkShownCards()]);
+  assert.deepEqual(page.calls.reads, ["0x1", "0x2", "0x3"], "a card out of sight is not read");
+  assert.equal(page.calls.most, 1);
+  assert.deepEqual(rows.map((entry) => page.deps.cardOverrides.get(entry)), ["already_owned", "", "", ""]);
+  assert.equal(page.calls.renders, 1, "only a changed card repaints");
+
+  await page.api.checkShownCards();
+  assert.equal(page.calls.reads.length, 3, "a card is asked once, whatever the answer");
+});
+
+test("nothing is checked while a person is buying, opening, downloading, or away", async () => {
+  const page = accessPage({ rows: [itemRow("0x1")], answers: { "0x1": accessAnswer("0x1", "available") } });
+  const quiet = async (label) => {
+    await page.api.checkShownCards();
+    assert.equal(page.calls.reads.length, 0, label);
+  };
+  page.deps.sheetOpen = true;
+  await quiet("a sheet is open");
+  page.deps.sheetOpen = false;
+  page.deps.pendingOfferBuys.set("a", { paused: false });
+  await quiet("a purchase is running");
+  page.deps.pendingOfferBuys.set("a", { paused: true });
+  page.deps.pendingMarketDownloads.add("a");
+  await quiet("a copy is downloading");
+  page.deps.pendingMarketDownloads.clear();
+  page.deps.catalogListingLoading.add("a");
+  await quiet("a click is reading");
+  page.deps.catalogListingLoading.clear();
+  page.deps.document.hidden = true;
+  await quiet("the tab is hidden");
+  page.deps.document.hidden = false;
+  await page.api.checkShownCards();
+  assert.equal(page.calls.reads.length, 1);
+});
+
+test("a new Wallet account drops what the last one held", async () => {
+  const rows = ["0x1", "0x2"].map(itemRow);
+  const page = accessPage({ rows, answers: {
+    "0x1": accessAnswer("0x1", "purchased"),
+    "0x2": accessAnswer("0x2", "available", "cd".repeat(16)),
+  } });
+  page.buttons[1].rect = { ...page.buttons[1].rect, top: 5000, bottom: 5040 };
+  await page.api.checkShownCards();
+  assert.equal(page.deps.cardOverrides.get(rows[0]), "already_owned");
+  page.buttons[1].rect = { ...page.buttons[1].rect, top: 100, bottom: 140 };
+  // Asked again for the new account; it holds nothing.
+  page.answers["0x1"] = accessAnswer("0x1", "available", "cd".repeat(16));
+  await page.api.checkShownCards();
+  assert.deepEqual(page.calls.reads, ["0x1", "0x2", "0x1"]);
+  assert.equal(page.deps.cardOverrides.get(rows[0]), "");
+});
+
 // --- Step 3: the Buy click -------------------------------------------------
 
 function buyPage({ catalog = [row()], mediaListings = [], listing = null, readError = null } = {}) {
@@ -102,6 +225,7 @@ function buyPage({ catalog = [row()], mediaListings = [], listing = null, readEr
     catalogLedgerKey,
     catalogListingLoading: new Set(),
     downloadedMints: new Map(),
+    changedOffers: new Set(),
     listingMetadata: new Map(),
     itemKey: (item) => item.mintId || item.catalogId || "",
     offerListingFromCatalogRow,
@@ -114,7 +238,7 @@ function buyPage({ catalog = [row()], mediaListings = [], listing = null, readEr
     },
     noteListingOnCard: () => {},
     openOfferSheet: (sheet) => calls.sheets.push(sheet),
-    offerSheetOwnershipCopy: (accessState) => (accessState === "purchased" ? "You own this" : ""),
+    offerSheetOwnershipCopy: (accessState) => (accessState === "purchased" ? "You already have access to this item" : ""),
     openMedia: (mint) => calls.opened.push(mint),
     openMintInViewer: (mint) => calls.opened.push(mint),
     showToast: (text, error) => calls.toasts.push({ text, error }),
@@ -147,6 +271,24 @@ test("Buy opens the offer sheet from the catalog's own offers, with no chain rea
   assert.equal(page.calls.reads.length, 0);
   assert.equal(page.calls.sheets.length, 1);
   assert.equal(page.calls.sheets[0].offers[0].seller, SELLER);
+});
+
+test("after an offer changed, and for Check access, the sheet comes from a fresh read", async () => {
+  const listing = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a" }, offers: [{ seller: SELLER, price: "0x2" }], accessState: "available" };
+  const page = buyPage({ listing });
+  const applyTermsChanged = new Function("changedOffers", "cardIdentityKey",
+    `${pageFunction("applyTermsChanged")}\nreturn applyTermsChanged;`)(page.deps.changedOffers, cardIdentityKey);
+
+  await page.api.buyCatalogItem(LEDGER, "0x2a", true);
+  assert.equal(page.calls.reads.length, 1, "Check access asks the chain, whatever the row holds");
+
+  await page.api.buyCatalogItem(LEDGER, "0x2a");
+  assert.equal(page.calls.reads.length, 1);
+  applyTermsChanged(page.calls.sheets[1], SELLER, null);
+  await page.api.buyCatalogItem(LEDGER, "0x2a");
+  assert.equal(page.calls.reads.length, 2, "the row still has the offer Runtime refused");
+  assert.equal(page.calls.sheets[2], listing);
+  assert.match(PAGE_JS, /buyCatalogItem\(target\.dataset\.ledger, target\.dataset\.token, action === "view-offers"\)/);
 });
 
 test("Buy reads the listing once, with the click's action id, when the row has no offer", async () => {
@@ -300,7 +442,7 @@ test("a Buy refused as already owned leaves a sheet that offers Open and Downloa
     overrideFromBuyOutcome,
     setCardOverride: () => {},
     offerSheetShowingItem: () => true,
-    offerBareOutcomeMessage: () => "You already own this.",
+    offerBareOutcomeMessage: () => "You already have access to this item.",
     showToast: (text, error) => calls.toasts.push({ text, error }),
     render: () => {},
     offerSheetFocusMark: () => null,
@@ -325,7 +467,7 @@ test("a Buy refused as already owned leaves a sheet that offers Open and Downloa
 
   await api.buyOffer(listing, listing.offers[0]);
   assert.deepEqual(calls.posted, ["buy_offer"], "the refusal alone changes the sheet: nothing more is read");
-  assert.deepEqual(calls.toasts, [{ text: "You already own this.", error: false }]);
+  assert.deepEqual(calls.toasts, [{ text: "You already have access to this item.", error: false }]);
   assert.doesNotMatch(els.detailContent.innerHTML, /data-action="buy-offer"/);
   assert.match(els.detailContent.innerHTML,
     new RegExp(`data-action="open-catalog-item" data-ledger="${LEDGER}" data-token="0x2a"[^>]*>Open<`));
@@ -338,16 +480,18 @@ test("a Buy refused as already owned leaves a sheet that offers Open and Downloa
 
 test("pending buys are one per account: a catalog sheet keys the last account its chain answered", () => {
   const knownAccessSubjects = new Map();
-  const { noteAccessSubject, offerPurchaseKey, purchaseSubject } = new Function("marketItemKey", "knownAccessSubjects",
+  const { noteAccessSubject, offerPurchaseKey, purchaseSubject } = new Function("marketItemKey", "knownAccessSubjects", "firstAccessSubjects", "cardOverrides", "checkedCards",
     `${pageFunction("noteAccessSubject")}\n${pageFunction("purchaseSubject")}\n${pageFunction("offerPurchaseKey")}\n`
-    + "return { noteAccessSubject, offerPurchaseKey, purchaseSubject };")(marketItemKey, knownAccessSubjects);
+    + "return { noteAccessSubject, offerPurchaseKey, purchaseSubject };")(marketItemKey, knownAccessSubjects, new Map(), createCardOverrides(), new Set());
   const fromCatalog = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a", kid: null }, asset: { uri: `elastos://${CID}` } };
   const a = { ...fromCatalog, accessSubject: "ab".repeat(16) };
   const b = { ...fromCatalog, accessSubject: "bc".repeat(16) };
   assert.notEqual(offerPurchaseKey(a), offerPurchaseKey(b), "two accounts on one asset are two purchases");
   assert.equal(purchaseSubject(fromCatalog), "", "no account is known before any listing answer");
 
+  const unnamed = offerPurchaseKey(fromCatalog);
   noteAccessSubject(a);
+  assert.equal(offerPurchaseKey(fromCatalog), unnamed, "a purchase begun before any answer keeps its key once the account is named");
   assert.equal(offerPurchaseKey(fromCatalog), offerPurchaseKey(a), "a catalog sheet keys the account its chain last answered");
   noteAccessSubject(b);
   assert.equal(offerPurchaseKey(fromCatalog), offerPurchaseKey(b), "a new account takes over the catalog sheet");
@@ -377,6 +521,8 @@ test("every listing read carries an action id", async () => {
   assert.equal(sent[0].headers["x-elastos-action-id"], "generated");
   assert.equal(sent[1].headers["x-elastos-action-id"], "click");
   assert.equal(JSON.parse(sent[0].body).card_access, undefined);
+  await requestMarketListing({ item: { ledger: LEDGER, token_id: "0x2a" } }, "", { cardAccess: true });
+  assert.equal(JSON.parse(sent[2].body).card_access, true);
 });
 
 // --- Step 8: menu focus across renders --------------------------------------

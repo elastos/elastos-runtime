@@ -233,7 +233,7 @@ assert(
     && js.includes("parseBuyOfferAnswer(")
     && js.includes("marketItemKey(listing.item)")
     && js.includes('data-action="buy-listing"')
-    && js.includes("async function buyCatalogItem(ledger, tokenId) {")
+    && js.includes("async function buyCatalogItem(ledger, tokenId, live = false) {")
     && js.includes("{ item: { ledger, token_id: tokenId } }")
     && js.includes("The seller changed the terms. Review and confirm.")
     && js.includes("Not yet verified to open here")
@@ -462,15 +462,16 @@ assert(
     && marketFinalityJs.includes('export const PENDING_FINALITY_CODE = "pending_finality";')
     && !/createFinalityWatch|finalityWatch|data-finality-key/.test(js + cardJs)
     && !/setInterval/.test(js)
-    && catalogFirstPageTests.includes("no card reads the chain: the access watch, card reads and finality watch are gone"),
+    && catalogFirstPageTests.includes("no card waits for the chain: the access watch, its states and the finality watch are gone"),
   "Marketplace must tell a click on an item Base has not finalized how long it usually takes, and never hold a card's Buy or Open on a watch.",
 );
 
 // A catalog card's main control is the catalog's `cardAction` -- Open when
 // the index reports access, otherwise Buy -- unless a click on that card
-// learned otherwise (the override map). No card reads the chain: the access
-// watch, its read slots and its Checking…/Try again/View states are gone,
-// and Buy and Open run their checks on click, each with its action id.
+// or the background access check learned otherwise (the override map). No card
+// waits for the chain: the access watch, its read slots and its
+// Checking…/Try again/View states are gone, and Buy and Open run their checks
+// on click, each with its action id.
 assert(
   !js.includes("market-access.js")
     && !/accessWatch|createReadSlots|data-access-key|retry-access|view-listing|Checking…/.test(js + cardJs)
@@ -482,7 +483,7 @@ assert(
     && cardOverridesJs.includes("export function overrideFromOpenRefusal(code) {")
     && cardJs.includes('data-action="open-catalog-item"')
     && cardJs.includes('data-action="buy-listing"')
-    && js.includes("async function buyCatalogItem(ledger, tokenId) {")
+    && js.includes("async function buyCatalogItem(ledger, tokenId, live = false) {")
     && js.includes("async function openCatalogItem(ledger, tokenId, actionId = newActionId()) {")
     && js.includes("await downloadMarketCopy(item, { open: true, actionId });")
     && js.includes('"x-elastos-action-id": actionId || newActionId(),')

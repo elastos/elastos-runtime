@@ -133,11 +133,11 @@ test("j2_f9 Explore asks the market again when it is looked at after its read we
 test("j2_f9 a page coming back into view asks what its surface needs", () => {
   const calls = [];
   const onVisibilityChange = (hidden) => new Function(
-    "document", "ensureMediaTabData",
+    "document", "ensureMediaTabData", "checkShownCards",
     `${pageFunction("onVisibilityChange")}\nreturn onVisibilityChange;`,
-  )({ hidden }, () => calls.push("ensure"));
+  )({ hidden }, () => calls.push("ensure"), () => calls.push("cards"));
   onVisibilityChange(false)();
-  assert.deepEqual(calls, ["ensure"], "back in sight, the surface's reads are checked");
+  assert.deepEqual(calls, ["ensure", "cards"], "back in sight, the surface's reads are checked");
   calls.length = 0;
   onVisibilityChange(true)();
   assert.deepEqual(calls, [], "a hidden tab reads nothing");

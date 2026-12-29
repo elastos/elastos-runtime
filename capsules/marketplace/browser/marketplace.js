@@ -29,6 +29,7 @@ import {
   marketItemKey,
   offersWithRecordedAttempt,
   parseBuyOfferAnswer,
+  parseMarketCardAccess,
   parseMarketListing,
 } from "./src/market-listing.js";
 // An item Base has not finalized yet: Runtime answers a click's listing read
@@ -40,7 +41,8 @@ import {
 } from "./src/market-finality.js";
 // Explore cards come from the catalog alone (#781): each row carries its buy
 // claim, its offers and `cardAction`, and a click's own answer is kept as a
-// card override. No card reads the chain.
+// card override. No card waits for the chain: a Buy on screen is checked in
+// the background, and turns to Open when this account already has access.
 import { catalogItemFromAnswer, offerListingFromCatalogRow } from "./src/catalog-item.js";
 import {
   cardIdentityKey,
@@ -204,6 +206,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // opaque access subject). A sheet opened from the catalog has no answer
   // yet, so its purchase belongs to this account.
   const knownAccessSubjects = new Map();
+  const firstAccessSubjects = new Map();
   // Which items a click is reading now, keyed by `catalogLedgerKey`, so a
   // second press on the same Explore card cannot start a second read.
   const catalogListingLoading = new Set();
@@ -214,6 +217,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // connected, no access...), for this page's life. A card shows the
   // catalog's answer unless a click learned otherwise.
   const cardOverrides = createCardOverrides();
+  // The Buy cards whose access the chain was already asked about, keyed by
+  // `cardIdentityKey`: each is asked once, until a Refresh or a new account.
+  const checkedCards = new Set();
+  // The items whose offer Runtime said has changed, keyed the same way: their
+  // catalog row is behind the chain, so the next sheet reads the listing.
+  const changedOffers = new Set();
+  let checkingCards = false;
   // The copies a download on this page built, keyed by `cardIdentityKey`:
   // `{mintId, contentKind}`. A bought copy is on no shelf, so this is how
   // Open finds it again without asking the chain.
@@ -403,10 +413,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     ensureMediaTabData();
+    void checkShownCards();
   }
 
   function bindEvents() {
     document.addEventListener("visibilitychange", onVisibilityChange);
+    let scrolled = 0;
+    els.storeMain.addEventListener("scroll", () => {
+      window.clearTimeout(scrolled);
+      scrolled = window.setTimeout(checkShownCards, 200);
+    }, { passive: true });
     els.importForm.addEventListener("submit", (event) => {
     event.preventDefault();
     importListing(els.importInput.value);
@@ -1307,6 +1323,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // a card on Unavailable or Pool not connected is asked again on its
       // next click. A purchase stays Open until the index says the same.
       cardOverrides.clearTransient();
+      checkedCards.clear();
       const reads = state.mediaTab === "shops"
         ? [loadShopsData()]
         : [loadMediaData(), loadCatalogItems(), loadPayTokens()];
@@ -1466,6 +1483,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
       }
     }
+    void checkShownCards();
   }
 
   function drawSections() {
@@ -2799,8 +2817,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   // A catalog item's main control: the chain's own key, never a mint, and
-  // never an account. Its state is the catalog's answer, unless a click on
-  // this card learned otherwise; every check runs after the click.
+  // never an account. Its state is the catalog's answer, unless a click or
+  // the background check (`checkShownCards`) learned otherwise.
   function catalogActionButton(listing, size) {
     const key = catalogLedgerKey(listing);
     const override = cardOverrides.get(listing);
@@ -3229,7 +3247,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return { legacy: false, listing: parsed.listing };
   }
 
-  async function requestMarketListing(start, actionId) {
+  async function requestMarketListing(start, actionId, { cardAccess = false } = {}) {
     const response = await fetch("/api/apps/marketplace/listing", {
       method: "POST",
       headers: {
@@ -3238,7 +3256,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         "x-elastos-home-token": homeToken,
         "x-elastos-action-id": actionId || newActionId(),
       },
-      body: JSON.stringify({ start }),
+      body: JSON.stringify(cardAccess ? { start, card_access: true } : { start }),
       signal: AbortSignal.timeout(35000),
     });
     const data = await response.json().catch(() => ({}));
@@ -3288,13 +3306,74 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function noteAccessSubject(listing) {
-    if (listing.accessSubject) knownAccessSubjects.set(listing.item.chainNamespace, listing.accessSubject);
+    if (!listing.accessSubject) return;
+    const known = knownAccessSubjects.get(listing.item.chainNamespace);
+    knownAccessSubjects.set(listing.item.chainNamespace, listing.accessSubject);
+    if (!known) firstAccessSubjects.set(listing.item.chainNamespace, listing.accessSubject);
+    if (known && known !== listing.accessSubject) {
+      // What the last account held says nothing about this one.
+      cardOverrides.clearAll();
+      checkedCards.clear();
+    }
+  }
+
+  // The next Buy on screen to ask the chain about, or null. Nothing starts
+  // while the person has a sheet open or something of theirs is running: the
+  // chain answers one read at a time, and theirs comes first.
+  function nextCardToCheck() {
+    if (document.hidden || els.detailModal.classList.contains("active")
+      || catalogListingLoading.size || pendingMarketDownloads.size
+      || [...pendingOfferBuys.values()].some((pending) => !pending.paused)) {
+      return null;
+    }
+    for (const button of els.storeSections.querySelectorAll('[data-action="buy-listing"]')) {
+      const { top, bottom, left, right, width, height } = button.getBoundingClientRect();
+      if (!width || !height || bottom <= 0 || right <= 0 || top >= window.innerHeight || left >= window.innerWidth) {
+        continue;
+      }
+      const row = catalogRowFor(button.dataset.ledger, button.dataset.token);
+      if (row && !cardOverrides.get(row) && !checkedCards.has(cardIdentityKey(row))) {
+        return row;
+      }
+    }
+    return null;
+  }
+
+  // The index cannot say what this account holds, so a card may offer Buy for
+  // an item it already has. Each Buy on screen is asked on chain, one at a
+  // time, and turns to Open when access is granted. Any other answer leaves
+  // the card as it is; Buy checks again before it pays.
+  async function checkShownCards() {
+    if (checkingCards) return;
+    checkingCards = true;
+    try {
+      for (let row = nextCardToCheck(); row; row = nextCardToCheck()) {
+        try {
+          const start = { item: { ledger: row.ledger, token_id: row.tokenId } };
+          const answer = parseMarketCardAccess(await requestMarketListing(start, "", { cardAccess: true }));
+          if (answer.ok && catalogLedgerKey(answer.listing.item) === catalogLedgerKey(row)) {
+            noteAccessSubject(answer.listing);
+            noteListingOnCard(answer.listing);
+          }
+        } catch {
+          // Unreachable now: the card keeps its Buy.
+        }
+        checkedCards.add(cardIdentityKey(row));
+        if (cardOverrides.get(row)) render();
+      }
+    } finally {
+      checkingCards = false;
+    }
   }
 
   // The account a purchase belongs to: the one the listing names, else the
-  // last one this chain answered with.
+  // last one this chain answered with. The first account named on a chain is
+  // "", as before it was named: a purchase begun from the catalog keeps its
+  // key when a later read names the account.
   function purchaseSubject(listing) {
-    return listing.accessSubject || knownAccessSubjects.get(listing.item.chainNamespace) || "";
+    const chain = listing.item.chainNamespace;
+    const subject = listing.accessSubject || knownAccessSubjects.get(chain) || "";
+    return subject === firstAccessSubjects.get(chain) ? "" : subject;
   }
 
   // One purchase per account and asset. A sheet opened from the catalog keys
@@ -3389,7 +3468,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // on either would only be refused.
   function offerSheetOwnershipCopy(accessState) {
     if (accessState === "purchased") {
-      return "You own this";
+      return "You already have access to this item";
     }
     if (accessState === "creator") {
       return "You listed this";
@@ -3434,7 +3513,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (ownership) {
       notes.push(`${ownership}.`);
     } else if (checkAccess) {
-      notes.push("We couldn’t check whether you already own this item.");
+      notes.push("We couldn’t check whether you already have access to this item.");
     }
     if (downloadState.status) {
       notes.push(downloadState.status);
@@ -3653,6 +3732,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // future Buy reads from -- never again shows or resubmits terms Runtime
   // already refused.
   function applyTermsChanged(listing, seller, current) {
+    changedOffers.add(cardIdentityKey(listing.item));
     const index = listing.offers.findIndex((entry) => entry.seller === seller);
     if (index === -1) {
       return;
@@ -3677,7 +3757,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return "You can’t buy your own offer.";
     }
     if (kind === "already_owned") {
-      return "You already own this.";
+      return "You already have access to this item.";
     }
     if (kind === "asset_mismatch") {
       return "This listing no longer matches the item.";
@@ -3902,7 +3982,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // listing read only when the row names no offer, asset or claim. Confirm
   // then asks Runtime, which checks item, ownership, price and funds on
   // chain (`buyOffer`). The chain's own key, never an account (D14).
-  async function buyCatalogItem(ledger, tokenId) {
+  async function buyCatalogItem(ledger, tokenId, live = false) {
     const key = catalogLedgerKey({ ledger, tokenId });
     if (catalogListingLoading.has(key)) {
       return;
@@ -3919,7 +3999,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         await openCatalogItem(ledger, tokenId);
         return;
       }
-      const fromCatalog = offerListingFromCatalogRow(row, listingMetadata.get(itemKey(row)) || {});
+      const fromCatalog = live || changedOffers.has(cardIdentityKey(row))
+        ? null : offerListingFromCatalogRow(row, listingMetadata.get(itemKey(row)) || {});
       if (fromCatalog) {
         openOfferSheet(fromCatalog);
         return;
@@ -4034,6 +4115,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     detailModels?.destroy();
     detailModels = null;
     els.detailModal.classList.remove("active");
+    void checkShownCards();
     currentOfferListing = null;
     const restore = detailPreviousFocus?.dataset?.action === "card-menu"
       ? cardMenuTrigger(detailPreviousFocus.dataset.mint, detailPreviousFocus.dataset.catalogKey) : detailPreviousFocus;
@@ -4780,7 +4862,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "buy-listing" || action === "view-offers") {
           leaveCardMenu(target);
           if (els.detailContent.contains(target)) closeDetail();
-          buyCatalogItem(target.dataset.ledger, target.dataset.token);
+          buyCatalogItem(target.dataset.ledger, target.dataset.token, action === "view-offers");
         }
         if (action === "open-catalog-item") {
           leaveCardMenu(target);

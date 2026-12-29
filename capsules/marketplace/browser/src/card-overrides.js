@@ -1,4 +1,5 @@
-// What this page learned about one Explore card from a click.
+// What this page learned about one Explore card, from a click or from the
+// background access check.
 //
 // A card's state comes from the catalog's `cardAction` (the index's own
 // `access` answer). The index can trail the chain, and a click can learn
@@ -7,12 +8,13 @@
 // card shows it at once without asking anything again.
 //
 // Nothing here reads anything. A value is set only from the answer to a
-// person's own click, for that one item.
+// person's own click, or from the chain granting this account the item
+// (`checkShownCards`), for that one item.
 
 /**
  * The answers a click can leave on a card:
- * - `already_owned`: the item is this person's (a Buy found it owned, or a
- *   purchase completed); the card offers Open.
+ * - `already_owned`: this person has access (the background check or a Buy
+ *   found it, or a purchase completed); the card offers Open.
  * - `no_access`: Open found no access; the card offers Buy.
  * - `custody_elsewhere`: this Home cannot reach the item's hosting pool.
  * - `unavailable`: no reachable Home serves the item's document now.
@@ -67,6 +69,10 @@ export function createCardOverrides() {
     },
     clear(item) {
       values.delete(cardIdentityKey(item));
+    },
+    // Another Wallet account: nothing learned for the last one holds.
+    clearAll() {
+      values.clear();
     },
     // A Refresh asks again about reach and setup; a purchase stays Open
     // until the index reports the same.

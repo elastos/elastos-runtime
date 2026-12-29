@@ -1406,7 +1406,15 @@ async fn an_entitled_market_card_does_not_wait_for_sale_offers() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["schema"], "elastos.marketplace.card-access/v1");
     assert_eq!(answer["access_state"], "purchased");
-    assert_eq!(answer["item"]["kid"], LISTING_KID);
+    assert!(answer.get("offers").is_none());
+
+    // Neither does a card the account holds nothing of: it says so.
+    env.chain.lock().unwrap().has_access = false;
+    let (status, answer) = env.post(card).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["schema"], "elastos.marketplace.card-access/v1");
+    assert_eq!(answer["access_state"], "available");
+    assert!(answer["access_subject"].is_string(), "{answer}");
     assert!(answer.get("offers").is_none());
     assert!(!env
         .chain
@@ -1415,15 +1423,10 @@ async fn an_entitled_market_card_does_not_wait_for_sale_offers() {
         .requests
         .iter()
         .any(|request| { request["op"] == "resolve_protected_content_item_offers" }));
-
-    env.chain.lock().unwrap().has_access = false;
-    let (status, answer) = env.post(card).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
-    assert_eq!(answer, json!({ "code": "unavailable" }));
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_entitled_market_card_uses_item_rights_when_metadata_holders_refuse() {
+async fn a_market_card_asks_the_chain_by_item_and_reads_no_document() {
     let mut chain = chain_with_item(LISTING_FOLDER, LISTING_KID);
     chain.has_access = true;
     chain.never_answers = Some("resolve_protected_content_item_offers");
@@ -1441,18 +1444,12 @@ async fn an_entitled_market_card_uses_item_rights_when_metadata_holders_refuse()
     assert_eq!(answer["item"]["kid"], Value::Null);
     assert_eq!(answer["asset"]["readability"], "unknown");
     assert!(answer.get("offers").is_none());
-    assert_eq!(
-        answer["no_reachable_holder"],
-        Value::Bool(true),
-        "the card is told no reachable Home serves the item: {answer}"
-    );
-    assert_eq!(env.content_paths(), vec!["metadata.json"]);
 
     env.chain.lock().unwrap().has_access = false;
     let (status, answer) = env.post(card).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
-    assert_eq!(answer, json!({ "code": "no_holder" }));
-    assert_eq!(env.content_paths(), vec!["metadata.json", "metadata.json"]);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["access_state"], "available");
+    assert!(env.content_paths().is_empty(), "a card fetches no document");
     let chain = env.chain.lock().unwrap();
     assert_eq!(
         chain
@@ -3370,7 +3367,7 @@ async fn listing_balances_skip_cards_and_keep_completed_reads_when_one_stalls() 
     card["card_access"] = json!(true);
     let (status, answer) = env.post(card).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(answer["offers"].as_array().unwrap().len(), 32);
+    assert!(answer.get("offers").is_none());
     assert!(answer.get("buyer_balances").is_none());
     assert_eq!((count("balance"), count("contract_call")), (0, 0));
 

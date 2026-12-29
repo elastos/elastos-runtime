@@ -246,13 +246,13 @@ function parseBuyerBalances(value) {
   return { ok: true, balances };
 }
 
-/** A positive card answer carries no offer terms or purchase authority. */
+/** A card's access answer carries no offer terms or purchase authority. */
 export function parseMarketCardAccess(value) {
   const error = keysError(value,
     ["schema", "item", "asset", "access_state", "access_subject"], ["custody_route", "no_reachable_holder"]);
   if (error) return fail(error);
   if (value.schema !== MARKET_CARD_ACCESS_SCHEMA_V1
-    || !["creator", "purchased"].includes(value.access_state)
+    || !MARKET_ACCESS_STATES.includes(value.access_state)
     || typeof value.access_subject !== "string" || !ACCESS_SUBJECT.test(value.access_subject)
     || ("custody_route" in value && !MARKET_CUSTODY_ROUTES.includes(value.custody_route))
     || ("no_reachable_holder" in value && value.no_reachable_holder !== true)) {

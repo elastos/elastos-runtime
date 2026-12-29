@@ -593,24 +593,19 @@ verified fact: `pool` means Runtime has a matching pool descriptor, while
 nor a contact relationship substitutes for descriptor verification. Failure to
 resolve or fetch content does not revoke the account's chain rights.
 
-Explore asks the chain whether the current account has access, including when
-this Home holds no copy. Visible cards read bounded listing/access results.
-Card reads can ask for the access result first. When Runtime can identify the
-account and establish its access, it returns an account-bound card response
-without fetching sale offers. When listing metadata holders are unavailable,
-Runtime can still resolve the item's verified chain identity and return a
-positive account access result. Cards with no positive access result, full
-listing details, and Buy still use verified offers. Open checks access again
-before it reads any protected content.
-Held access shows Open; an available offer without access shows Buy; an account
-that needs setup shows Add Wallet. Unknown results show View and retryable
-failures offer Try again. A manual retry shows Checking immediately and
-takes the next free card-access slot ahead of queued background cards.
-Automatic retries show Checking while a read is running. Add listing lets
-already running card checks finish and defers new ones in that Marketplace
-tab until Add settles. A refresh invalidates cached results and retries.
-Runtime returns an opaque account-bound `access_subject`, so an answer from a
-previous account cannot become the current account's access result.
+Explore cards come from the market index alone, and no card waits for the
+chain. The index does not know what this Home's account holds, so a card can
+offer Buy for an item the account already has. Marketplace therefore asks the
+chain in the background, for the Buy cards on screen, one at a time, and turns
+a card to Open when access is granted. It starts no such read while a sheet is
+open or a purchase, an open or a download is running. The read
+(`card_access`) names the item and answers only the account's access: it
+fetches no document and no offers. An answer of no access, or none at all,
+leaves Buy as it is, and Buy checks access again before any Wallet request.
+Each card is asked once, until a Refresh. Runtime names the account by an
+opaque `access_subject`; when that changes, Marketplace drops everything it
+learned for the previous account. Open checks access again before it reads any
+protected content.
 
 ## Listing metadata
 

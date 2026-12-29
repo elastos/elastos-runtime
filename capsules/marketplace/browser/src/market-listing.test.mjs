@@ -31,14 +31,15 @@ import {
   BUY_OPEN_UNRESOLVED_WARNING,
 } from "./market-listing.js";
 
-test("card access accepts only an account-bound positive answer without offers", () => {
+test("card access accepts only an account-bound answer without offers", () => {
   const { item, asset } = listingFixture();
   const card = { schema: MARKET_CARD_ACCESS_SCHEMA_V1, item, asset,
     access_state: "purchased", access_subject: "ab".repeat(16) };
   assert.equal(parseMarketCardAccess(card).listing?.accessState, "purchased");
+  assert.equal(parseMarketCardAccess({ ...card, access_state: "available" }).listing?.accessState, "available");
   assert.equal(parseMarketListing(card).ok, false);
   for (const invalid of [
-    { access_state: "available" }, { access_subject: null }, { custody_route: "other" }, { offers: [] },
+    { access_state: "other" }, { access_unknown: true }, { access_subject: null }, { custody_route: "other" }, { offers: [] },
   ]) {
     assert.equal(parseMarketCardAccess({ ...card, ...invalid }).ok, false);
   }

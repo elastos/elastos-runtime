@@ -110,6 +110,21 @@ function marketOfferFixture(overrides = {}) {
   };
 }
 
+const cardAccessLog = "card-access-check";
+
+// Runtime's answer to the background access check: the account's access to one
+// item, with no offers.
+function marketCardAccessFixture(item, accessState) {
+  const listing = marketListingFixture();
+  return {
+    schema: "elastos.marketplace.card-access/v1",
+    item: { ...listing.item, ledger: item.ledger, token_id: item.token_id },
+    asset: listing.asset,
+    access_state: accessState,
+    access_subject: "ab".repeat(16),
+  };
+}
+
 function marketListingFixture(overrides = {}) {
   return {
     schema: "elastos.marketplace.listing/v1",
@@ -1191,8 +1206,16 @@ function startServer() {
       if (url.pathname === "/api/apps/marketplace/listing") {
         const token = String(request.headers["x-elastos-home-token"] || "");
         const body = await readJsonBody(request);
-        requestLog.push({ path: url.pathname, token, method: request.method, body });
         const start = (body && body.start) || {};
+        // The background access check is logged apart: every count of the
+        // listing path below is a full listing read.
+        if (body?.card_access === true) {
+          requestLog.push({ path: cardAccessLog, token, method: request.method, body });
+          json(response, marketCardAccessFixture(start.item,
+            state[token]?.heldTokens?.includes(start.item.token_id) ? "purchased" : "available"));
+          return;
+        }
+        requestLog.push({ path: url.pathname, token, method: request.method, body });
         const refreshed = state[token]?.refreshedListing;
         if (refreshed && (start.token_uri === refreshed.asset.uri
             || (start.item?.ledger === refreshed.item.ledger && start.item?.token_id === refreshed.item.token_id))) {
@@ -2179,6 +2202,9 @@ async function runUnpricedOffersScenario(browser, port) {
   let reads = 0;
   try {
     await page.route("**/api/apps/marketplace/listing", async (route) => {
+      if (route.request().postDataJSON()?.card_access === true) {
+        return route.continue();
+      }
       reads += 1;
       if (reads === 1) {
         await pending.promise;
@@ -2223,7 +2249,8 @@ async function runUnpricedOffersScenario(browser, port) {
 }
 
 // Catalog-first cards: Open or Buy comes straight from the catalog's
-// `cardAction`, with no access read, no "Checking…" and no retry. The menu
+// `cardAction`, with no "Checking…" and no retry; the background access check
+// turns a Buy to Open for an item this account already has. The menu
 // follows what the person holds; Open builds a copy by the item's claim.
 async function runCatalogCardScenario(browser, port, state, requestLog) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -2317,6 +2344,13 @@ async function runCatalogCardScenario(browser, port, state, requestLog) {
       "Download is disabled once a copy is in this Home",
       held,
     );
+
+    // The chain says this account has the other item: its Buy turns to Open
+    // with no click, after a Refresh asks again.
+    state[marketCardOpenToken].heldTokens = ["0x5"];
+    await frame.locator('[data-action="refresh-media"]').first().click();
+    await buyCard.locator('.card-actions > [data-action="open-catalog-item"]').waitFor();
+    assert(listingReads() === 0, "The access check reads no listing", listingReads());
   } finally {
     await page.close();
   }
@@ -3770,14 +3804,14 @@ async function run() {
     // Runtime answers that this person already holds the item: the sheet they
     // pressed Buy on now offers Open and Download copy, and no Buy.
     await pressBuy(marketSellerOwned);
-    await waitForToast("You already own this.");
+    await waitForToast("You already have access to this item.");
     const ownedSheet = await frame.locator("#detail-modal").evaluate((node) => ({
       text: node.textContent || "",
       actions: [...node.querySelectorAll(".modal-footer-actions [data-action]")].map((button) => button.dataset.action),
       buys: node.querySelectorAll('[data-action="buy-offer"], .offer-row').length,
     }));
     assert(
-      /You own this\./.test(ownedSheet.text) && ownedSheet.buys === 0
+      /You already have access to this item\./.test(ownedSheet.text) && ownedSheet.buys === 0
         && JSON.stringify(ownedSheet.actions) === JSON.stringify(["open-catalog-item", "download-market-copy", "close-detail"]),
       "A Buy refused as already owned must leave Open and Download copy on the sheet, and no Buy",
       ownedSheet,
@@ -4003,7 +4037,7 @@ async function run() {
     // A bought item's sheet shows what the item is instead of who else
     // sells it: offers are for a person who does not own it yet.
     for (const [link, copy, downloads, offerLists] of [
-      [marketPurchasedLink, "You own this.", 1, 0],
+      [marketPurchasedLink, "You already have access to this item.", 1, 0],
       [marketCreatorLink, "You listed this.", 0, 1],
     ]) {
       await pasteLink(link);
