@@ -164,6 +164,18 @@ impl ChainProvider {
         ready.into_iter().chain(cooled).collect()
     }
 
+    pub(super) fn is_rpc_origin_cooled(&self, rpc_url: &str) -> bool {
+        let now = (self.now_unix_seconds)();
+        let mut health = self
+            .rpc_health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        health
+            .origins
+            .retain(|_, origin| now < origin.cooldown_until);
+        health.origins.contains_key(&rpc_origin(rpc_url))
+    }
+
     fn record_rpc_origin_healthy(&self, rpc_url: &str) {
         self.rpc_health
             .lock()
@@ -215,6 +227,11 @@ impl ChainProvider {
             }),
             (read, card) => read.or(card),
         };
+        let max_retries = if self.is_rpc_origin_cooled(rpc_url) {
+            0
+        } else {
+            EVM_RPC_TRANSIENT_RETRIES
+        };
         let mut retry = 0;
         let mut reserved_wait = Duration::ZERO;
         loop {
@@ -234,7 +251,7 @@ impl ChainProvider {
                 Err(err) => {
                     self.rpc_telemetry.record_failure();
                     let transient = err.is_timeout() || err.is_connect();
-                    if transient && retry < EVM_RPC_TRANSIENT_RETRIES {
+                    if transient && retry < max_retries {
                         let wait = transient_wait(None, retry, (self.retry_jitter)(rpc_url, retry));
                         if deadline
                             .is_none_or(|deadline| deadline.allows_wait_after(reserved_wait, wait))
@@ -259,7 +276,7 @@ impl ChainProvider {
                 } else {
                     "http_5xx"
                 };
-                if retry < EVM_RPC_TRANSIENT_RETRIES {
+                if retry < max_retries {
                     let wait = transient_wait(
                         retry_after_secs(&response),
                         retry,

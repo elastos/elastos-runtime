@@ -948,7 +948,16 @@ impl ChainProvider {
             Ok(block) => block,
             Err(err) => return Response::error("invalid_block", &err),
         };
-        match self.evm_rpc(network, "eth_getBalance", json!([address, block])) {
+        // Keep background balance checks bounded so an unreachable network
+        // (for example ESC when only Base is reachable) cannot stall rights
+        // or receipt calls behind 15s x 3 blocking retries.
+        let deadline = RpcReadDeadline::after(Duration::from_secs(4), Duration::from_millis(2500));
+        match self.evm_rpc_within(
+            network,
+            "eth_getBalance",
+            json!([address, block]),
+            Some(deadline),
+        ) {
             Ok(balance) => Response::ok(json!({
                 "network": network.id,
                 "address": address,

@@ -54,8 +54,13 @@ impl HomeEventsSignal {
 
 pub(super) static GLOBAL_HOME_EVENTS_SIGNAL: HomeEventsSignal = HomeEventsSignal::new();
 
-pub(in crate::api::gateway) fn notify_home_events_changed() {
+pub(crate) fn notify_home_events_changed() {
     GLOBAL_HOME_EVENTS_SIGNAL.notify();
+}
+
+#[cfg(test)]
+pub(crate) fn home_events_signal_version() -> u64 {
+    GLOBAL_HOME_EVENTS_SIGNAL.version()
 }
 
 /// Waits one poll interval (or an explicit change notification) before every

@@ -12,7 +12,9 @@ mod events_signal;
 #[path = "gateway_home_system/service_history.rs"]
 mod service_history;
 
-pub(in crate::api::gateway) use self::events_signal::notify_home_events_changed;
+#[cfg(test)]
+pub(crate) use self::events_signal::home_events_signal_version;
+pub(crate) use self::events_signal::notify_home_events_changed;
 use self::events_signal::{next_home_events_stream_response, GLOBAL_HOME_EVENTS_SIGNAL};
 #[cfg(test)]
 use self::events_signal::{next_home_events_stream_response_with_signal, HomeEventsSignal};
@@ -9450,6 +9452,16 @@ mod home_events_pacing_tests {
             start.elapsed() < Duration::from_millis(300),
             "expected immediate wake, took {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn notify_home_events_changed_advances_global_signal_version() {
+        let before = home_events_signal_version();
+        notify_home_events_changed();
+        assert!(
+            home_events_signal_version() > before,
+            "notify_home_events_changed must bump global signal version"
         );
     }
 }

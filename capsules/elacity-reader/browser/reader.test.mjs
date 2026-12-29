@@ -375,3 +375,162 @@ test("formatPosition preserves short page status and EPUB semantics while compac
     compact: false,
   });
 });
+
+test("trusted elastos:runtime-events wakes rights_approval immediately and ignores untrusted messages", async () => {
+  const { createReaderController } = await import("./reader.js");
+  const listeners = new Map();
+  const topWindow = { name: "home" };
+  const parentWindow = { name: "home-gui" };
+  const nodes = new Map();
+  const makeNode = (id) => {
+    const node = {
+      id,
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      title: "",
+      dir: "ltr",
+      dataset: {},
+      className: "",
+      children: [],
+      replaceChildren(...items) { this.children = items; },
+      append(...items) { this.children.push(...items); },
+      appendChild(item) { this.children.push(item); return item; },
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector() { return null; },
+      focus() {},
+    };
+    nodes.set(id, node);
+    return node;
+  };
+  for (const id of [
+    "reader-stage", "reader-direct-launch", "reader-direct-launch-copy",
+    "reader-open-library", "reader-status", "reader-kind", "reader-format",
+    "reader-controls", "reader-actions", "reader-previous", "reader-next",
+    "reader-position", "reader-view-tools", "reader-zoom-out", "reader-zoom-in",
+    "reader-zoom-value", "reader-fullscreen",
+  ]) {
+    makeNode(id);
+  }
+  const fakeDoc = {
+    getElementById(id) { return nodes.get(id) || null; },
+    createElement() { return makeNode(`el-${nodes.size}`); },
+    querySelector() { return null; },
+    fullscreenElement: null,
+  };
+  const fakeWindow = {
+    top: topWindow,
+    parent: parentWindow,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+  const timers = [];
+  let openCalls = 0;
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith("/open_viewer")) {
+      openCalls += 1;
+      if (openCalls === 1) {
+        return {
+          ok: false,
+          text: async () => JSON.stringify({
+            status: "error",
+            code: "rights_approval_required",
+            message: "Waiting for Wallet approval",
+            open_progress: {
+              schema: "elastos.protected-content.open-progress/v1",
+              stage: "rights_approval",
+              resumable: true,
+              awaits_person: true,
+              connector_id: "",
+              approval_request_id: "wallet-request:123",
+              expires_at: Math.floor(Date.now() / 1000) + 300,
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          status: "ok",
+          data: openData({ content_type: "text/plain", plaintext_bytes: 5, chunk_count: 1 }),
+        }),
+      };
+    }
+    if (String(url).endsWith("/read_viewer")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          status: "ok",
+          data: partData({ chunk_index: 0, data: Buffer.from("hello").toString("base64") }),
+        }),
+      };
+    }
+    return { ok: true, text: async () => JSON.stringify({ status: "ok", data: {} }) };
+  };
+  const controller = createReaderController({
+    documentObject: fakeDoc,
+    windowObject: fakeWindow,
+    locationObject: { search: `?mint_id=${MINT}&home_origin=https://home.example`, hash: "#home_token=tok-1", origin: "https://home.example" },
+    fetchImpl,
+    render: () => async () => ({ pager: null, release() {} }),
+    setTimeoutImpl(fn, delay) {
+      const handle = { fn, delay, cleared: false };
+      timers.push(handle);
+      return handle;
+    },
+    clearTimeoutImpl(handle) {
+      if (handle) handle.cleared = true;
+    },
+  });
+  await controller.open();
+  assert.equal(openCalls, 1);
+  assert.equal(controller.getState().waiting, true);
+  assert.equal(controller.getState().waitingStage, "rights_approval");
+
+  const dispatch = (event) => {
+    for (const fn of listeners.get("message") || []) fn(event);
+  };
+  // Untrusted origin and unrelated source must be ignored.
+  dispatch({
+    source: topWindow,
+    origin: "https://evil.example",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 1 }],
+    },
+  });
+  dispatch({
+    source: { name: "other" },
+    origin: "https://home.example",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 1 }],
+    },
+  });
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  assert.equal(openCalls, 1, "untrusted events must not wake rights_approval");
+
+  // Trusted approval event from sandboxed parent (null origin) wakes immediately without waiting for timer.
+  dispatch({
+    source: parentWindow,
+    origin: "null",
+    data: {
+      type: "elastos:runtime-events",
+      schema: "elastos.home.runtime-events/v1",
+      events: [{ kind: "wallet.approvals.changed", scope: "wallet", at: 2 }],
+    },
+  });
+  for (let i = 0; i < 20; i += 1) await new Promise((r) => setImmediate(r));
+  assert.equal(openCalls, 2, "trusted approval event must immediately retry open_viewer");
+  assert.equal(controller.getState().waiting, false);
+  controller.dispose();
+  assert.equal(listeners.get("message")?.size || 0, 0, "dispose removes message listener");
+});

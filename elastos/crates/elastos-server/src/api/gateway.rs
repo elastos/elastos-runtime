@@ -82,7 +82,7 @@ mod gateway_home_runtime;
 #[path = "gateway_home_shared_content.rs"]
 mod gateway_home_shared_content;
 #[path = "gateway_home_system.rs"]
-mod gateway_home_system;
+pub(crate) mod gateway_home_system;
 #[path = "gateway_home_system_ai_provider.rs"]
 mod gateway_home_system_ai_provider;
 #[path = "gateway_home_terminal.rs"]

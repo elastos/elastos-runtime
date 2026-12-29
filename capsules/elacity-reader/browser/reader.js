@@ -621,6 +621,15 @@ export function createReaderController({
   const zoomValueLabel = documentObject.getElementById("reader-zoom-value");
   const fullscreenButton = documentObject.getElementById("reader-fullscreen");
   const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
+  const homeOrigin = (() => {
+    const raw = readSearchParam(locationObject, "home_origin").trim();
+    if (!/^https?:\/\//.test(raw)) return "";
+    try {
+      return new URL(raw).origin;
+    } catch {
+      return "";
+    }
+  })();
   const rawTitle = (
     readSearchParam(locationObject, "title") ||
     readSearchParam(locationObject, "name") ||
@@ -645,6 +654,7 @@ export function createReaderController({
   let resumeTimer = null;
   let resumeStage = "";
   let attempts = 0;
+  let rightsApprovalWakeQueued = false;
   let disposed = false;
   let retryButton = null;
   // Plan B T4.5: lets a reopen waiting on the Wallet go when the page does.
@@ -919,10 +929,12 @@ export function createReaderController({
     setStatus(waitingMessage(progress, nowSeconds()));
     showEmpty(waitingMessage(progress, nowSeconds()), approvalAction);
     cancelResume();
+    const delayMs = progress.stage === "rights_approval" && rightsApprovalWakeQueued ? 0 : policy.intervalMs;
+    if (progress.stage === "rights_approval") rightsApprovalWakeQueued = false;
     resumeTimer = setTimeoutImpl(() => {
       resumeTimer = null;
       void attemptOpen();
-    }, policy.intervalMs);
+    }, delayMs);
     return true;
   }
 
@@ -1205,6 +1217,7 @@ export function createReaderController({
       cancelResume();
       resumeStage = "";
       attempts = 0;
+      rightsApprovalWakeQueued = false;
       session = parseViewerOpenData(reply, mintId);
       const kind = kindFor(session.contentType);
       const displayTitle = session.displayTitle || rawTitle || describeKind(kind);
@@ -1275,14 +1288,78 @@ export function createReaderController({
    * place the timer, the renderer's resources and the session are released
    * together.
    */
+  function isTrustedHomeRuntimeMessage(event) {
+    const parentWindow = windowObject?.parent;
+    const topWindow = windowObject?.top;
+    const openerWindow = windowObject?.opener;
+    const hasHomeOrigin = Boolean(homeOrigin);
+    if (topWindow && event?.source === topWindow && hasHomeOrigin && event?.origin === homeOrigin) {
+      return true;
+    }
+    if (
+      parentWindow &&
+      parentWindow !== windowObject &&
+      event?.source === parentWindow &&
+      (event?.origin === "null" || (hasHomeOrigin && event?.origin === homeOrigin))
+    ) {
+      return true;
+    }
+    if (
+      openerWindow &&
+      event?.source === openerWindow &&
+      hasHomeOrigin &&
+      event?.origin === homeOrigin
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function onHomeRuntimeMessage(event) {
+    if (disposed || failed || !isTrustedHomeRuntimeMessage(event)) {
+      return;
+    }
+    const message = event.data;
+    if (
+      message?.type !== "elastos:runtime-events" ||
+      message?.schema !== "elastos.home.runtime-events/v1" ||
+      !Array.isArray(message.events)
+    ) {
+      return;
+    }
+    const relevant = message.events.some(
+      (entry) =>
+        entry?.kind === "wallet.approvals.changed" ||
+        entry?.kind === "wallet.requests.changed" ||
+        entry?.kind === "wallet.accounts.changed",
+    );
+    if (!relevant || resumeStage !== "rights_approval") {
+      return;
+    }
+    if (resumeTimer === null) {
+      rightsApprovalWakeQueued = true;
+      return;
+    }
+    cancelResume();
+    rightsApprovalWakeQueued = false;
+    if (reopenWake) {
+      wakeReopen();
+    } else {
+      void attemptOpen();
+    }
+  }
+
   function dispose() {
     if (disposed) return;
     disposed = true;
+    windowObject.removeEventListener?.("message", onHomeRuntimeMessage);
     cancelResume();
     wakeReopen();
     releaseView();
     void closeViewer({ keepalive: true, quiet: true });
   }
+
+  windowObject.addEventListener?.("message", onHomeRuntimeMessage);
 
   previousButton.addEventListener("click", () => {
     void goTo(index - 1);

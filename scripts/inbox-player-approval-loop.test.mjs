@@ -403,3 +403,15 @@ test("Runtime SSE wallet.requests.changed wakes Player once and Inbox refresh st
 
   world.controller.dispose();
 });
+
+test("home-gui-shell forwards trusted elastos:runtime-events to mounted app frames via broadcastHomeGuiRuntimeEvents", async () => {
+  const source = readFileSync(
+    new URL("../capsules/home-gui/browser/home-gui-shell.js", import.meta.url),
+    "utf8",
+  );
+  assert.match(source, /import\s*\{[\s\S]*broadcastHomeGuiRuntimeEvents[\s\S]*\}\s*from\s*"\.\/home-gui\.js/);
+  assert.match(
+    source,
+    /if\s*\(\s*message\.type\s*===\s*"elastos:runtime-events"\s*&&\s*Array\.isArray\(message\.events\)\s*\)\s*\{[\s\S]*?broadcastHomeGuiRuntimeEvents\(message\.events\);[\s\S]*?postToHome\(\{\s*type:\s*"home:refresh-summary"\s*\}\);/,
+  );
+});
