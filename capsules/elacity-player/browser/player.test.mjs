@@ -464,6 +464,41 @@ test("a renewed Home token is used by the next viewer request", async () => {
   assert.deepEqual(world.requests.map((request) => request.token), [TOKEN, "home-token-2"]);
 });
 
+test("a denied open explains lost access or the correct viewer without a retry or read", async () => {
+  const lost = "This account no longer holds access to this item";
+  const viewer = "Open this item in Elacity Reader";
+  const fallback = "This account cannot open this item.";
+  for (const [detail, expected, ok] of [
+    [lost, lost, true],
+    [viewer, viewer, false],
+    ["This item belongs to a different account", "This item belongs to a different account", true],
+    [lost + " (diagnostic data)", fallback, false],
+    [null, fallback, true],
+  ]) {
+    const payload = {
+      status: "error",
+      code: "library_error",
+      message: "Runtime custody open is denied before purchase",
+      detail,
+      open_progress: {
+        schema: OPEN_PROGRESS_SCHEMA,
+        stage: "denied",
+        resumable: false,
+        awaits_person: false,
+      },
+    };
+    const world = harness({ replies: [{ ok, payload }] });
+    const video = world.elements.get("player-video");
+    video.controls = true;
+    await world.controller.startPlayback();
+    assert.equal(video.controls, false, "a denied open has no playable media");
+    assert.equal(world.overlayText(), expected);
+    assert.equal(world.controller.getState().retryOffered, false);
+    assert.equal(world.pendingTimers(), 0);
+    assert.deepEqual(world.requests.map(({ url }) => url), ["/api/provider/object/open_viewer"]);
+  }
+});
+
 test("a refusal Runtime calls final stops at once and offers nothing to press", async () => {
   const world = harness({
     replies: [

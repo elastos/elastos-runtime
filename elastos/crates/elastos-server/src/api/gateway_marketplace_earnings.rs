@@ -27,12 +27,16 @@ use super::*;
 mod gateway_marketplace_resale;
 #[path = "gateway_marketplace_earnings/store.rs"]
 mod store;
+#[cfg(test)]
+pub(in crate::api::gateway) use gateway_marketplace_resale::resale_lock;
 use store::*;
 pub(in crate::api::gateway) use store::{
     classify_effect_progress_label, format_amount_with_unit, network_display_label,
     normalize_pay_token_infos, pay_token_info_json, record_principal_earnings_operative,
     resolve_pay_token_meta, EarningsPayTokenInfo,
 };
+#[cfg(test)]
+pub(in crate::api::gateway) use store::{remove_withdraw_attempt, withdraw_lock};
 
 #[derive(Debug, Deserialize)]
 pub(super) struct MarketplaceEarningsQuery {
@@ -155,10 +159,36 @@ pub(in crate::api::gateway) async fn marketplace_earnings(
     };
 
     let principal_id = launch.context.principal_id.clone();
-    // Strictly observational reconciliation of persisted withdrawal attempts.
+    // Refresh local records without starting or broadcasting a transaction.
     let mut active_attempts: BTreeMap<(String, String), Value> = BTreeMap::new();
     let mut pending_attempts_list: Vec<Value> = Vec::new();
-    for attempt in list_withdraw_attempts(&state.data_dir, &principal_id) {
+    for listed in list_withdraw_attempts(&state.data_dir, &principal_id) {
+        // A retry can replace the record after enumeration. Read the current
+        // attempt under the writer's lock and keep it through terminal cleanup.
+        let lock = withdraw_lock(
+            &state.data_dir,
+            &principal_id,
+            &listed.operative,
+            &listed.pay_token,
+        )
+        .await;
+        let _guard = lock.lock().await;
+        let attempt = match load_withdraw_attempt(
+            &state.data_dir,
+            &principal_id,
+            &listed.operative,
+            &listed.pay_token,
+        ) {
+            Ok(Some(current)) => current,
+            Ok(None) => continue,
+            Err(_) => {
+                return earnings_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "earnings_store_error",
+                    "Could not check the withdrawal. Refresh Earnings to try again.",
+                );
+            }
+        };
         if let Ok(snapshot) =
             runtime_transaction_effect_snapshot(&state, &authority, &attempt.effect_id).await
         {
@@ -561,11 +591,18 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
             let amount_display = format_amount_with_unit(&amount_hex, decimals, &symbol);
             let net_label = network_display_label(&source.chain_namespace, &source.network);
             let title_label = clean_title.as_deref().unwrap_or("protected asset");
-            let approval_reason = format!(
-                "Withdraw {amount_display} earnings from \"{title_label}\" ({}) to {} on {net_label} (plus network gas)",
-                short_hex_address(&operative),
-                short_hex_address(&account.address),
-            );
+            let Some(approval_reason) = market_approval_reason(
+                &format!("Withdraw {amount_display} from"),
+                title_label,
+                &operative,
+                &format!(" to {} on {net_label}. Gas applies", account.address),
+            ) else {
+                return earnings_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "withdraw_summary_too_long",
+                    "Wallet cannot display the full withdrawal terms. No request was sent.",
+                );
+            };
             let attempt_id = random_attempt_id();
             let stable_request = json!({
                 "domain": "elastos.protected-content.earnings-withdraw/v1",

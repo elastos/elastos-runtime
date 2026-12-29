@@ -390,11 +390,17 @@ function startServer() {
         const path = join(browserRoot, relative);
         assert(path === join(browserRoot, "index.html") || path.startsWith(`${browserRoot}/`), "unsafe asset path", { path });
         const body = await readFile(path);
-        response.writeHead(200, {
+        const headers = {
           ...ASSET_HEADERS,
           "content-length": body.length,
           "content-type": CONTENT_TYPES[extname(path)] || "application/octet-stream",
-        });
+        };
+        if (relative === "index.html") {
+          const origin = `http://127.0.0.1:${server.address().port}`;
+          headers["content-security-policy"] =
+            `default-src ${origin}; script-src 'self' 'sha256-TjveGTlxVFTGeJb7FRPimOCdzEDxa2eVlMln+FIWZoM=' ${origin}; style-src ${origin}; img-src ${origin} data: blob:; connect-src ${origin}; worker-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
+        }
+        response.writeHead(200, headers);
         response.end(body);
         return;
       }

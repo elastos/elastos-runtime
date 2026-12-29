@@ -234,7 +234,7 @@ pub(super) fn remove_resale_attempt(
     }
 }
 
-pub(super) async fn resale_lock(
+pub(in crate::api::gateway) async fn resale_lock(
     data_dir: &Path,
     principal_id: &str,
     ledger: &str,
@@ -251,6 +251,8 @@ pub(super) async fn resale_lock(
     if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
         return existing;
     }
+    // Viewing terms also takes this lock. Drop keys for previously viewed items.
+    guard.retain(|_, entry| entry.strong_count() != 0);
     let lock = Arc::new(Mutex::new(()));
     guard.insert(key, Arc::downgrade(&lock));
     lock

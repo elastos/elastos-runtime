@@ -325,6 +325,19 @@ function providerError(message, progress, code) {
 function providerRefusalMessage(payload, fallback, progress) {
   const terminal = terminalOpenDetail(progress);
   if (terminal) return terminal;
+  if (progress?.stage === "denied") {
+    // Runtime decides whether access ended. Display only its public
+    // explanations here. Other provider details can contain diagnostics.
+    switch (payload?.detail) {
+      case "This account no longer holds access to this item":
+      case "Open this item in Elacity Player":
+      case "Open this item in Elacity Reader":
+      case "This item belongs to a different account":
+        return payload.detail;
+      default:
+        return "This account cannot open this item.";
+    }
+  }
   if (typeof payload?.message === "string" && payload.message.trim()) {
     return payload.message.trim();
   }
@@ -1566,6 +1579,8 @@ export function createPlayerController({
     // gets the same choice, unless it is a refusal asking again cannot change.
     // A reopen at rights expiry already waited through its own stages.
     if (!error?.renewal && progress?.resumable && scheduleResume(progress)) return;
+    // Native play controls can cover the refusal on a phone.
+    if (progress?.stage === "denied") video.controls = false;
     const message = buyerFacingPlayerMessage(error?.message, MEDIA_UNAVAILABLE, {
       code: error?.code,
       hostRetryActive: false,

@@ -1546,6 +1546,7 @@ h3 {
 
 .wallet-request-main {
   display: grid;
+  overflow-wrap: anywhere;
   gap: 3px;
 }
 

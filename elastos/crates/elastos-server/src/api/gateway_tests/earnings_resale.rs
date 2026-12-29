@@ -458,6 +458,65 @@ impl EarningsResaleEnv {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn status_refresh_waits_for_the_writer_and_reloads_the_current_attempt() {
+    use super::super::gateway_marketplace_earnings::{
+        remove_withdraw_attempt, resale_lock, withdraw_lock,
+    };
+    use std::time::Duration;
+
+    let env = EarningsResaleEnv::new(true, EarningsResaleChainState::default()).await;
+    let principal = &env.authority.principal_id;
+    let (_, first) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/earnings/withdraw",
+            Some(json!({ "operative": OP_A, "pay_token": USDC })),
+        )
+        .await;
+    assert_eq!(first["status"], "awaiting_approval");
+
+    // Simulate a writer retiring the attempt after the reader enumerated it.
+    let lock = withdraw_lock(&env.data_dir, principal, OP_A, USDC).await;
+    let writer = lock.lock().await;
+    let refresh = env.call(
+        &env.market_token,
+        "GET",
+        "/api/apps/marketplace/earnings",
+        None,
+    );
+    tokio::pin!(refresh);
+    assert!(tokio::time::timeout(Duration::from_secs(1), &mut refresh)
+        .await
+        .is_err());
+    remove_withdraw_attempt(&env.data_dir, principal, OP_A, USDC);
+    drop(writer);
+    let (status, after) = refresh.await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["pending_attempts"], json!([]));
+
+    // Terms can also retire a record or save approval progress, so wait
+    // for a concurrent list or cancel before checking for an attempt.
+    let lock = resale_lock(&env.data_dir, principal, LEDGER, TOKEN_ID).await;
+    let writer = lock.lock().await;
+    let terms = env.call(
+        &env.market_token,
+        "POST",
+        "/api/apps/marketplace/resale/terms",
+        Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID })),
+    );
+    tokio::pin!(terms);
+    assert!(tokio::time::timeout(Duration::from_secs(1), &mut terms)
+        .await
+        .is_err());
+    drop(writer);
+    let (status, current) = terms.await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    assert!(current["pending_attempt"].is_null());
+    assert_eq!(env.chain.lock().unwrap().broadcast_calls, 0);
+}
+
 #[tokio::test]
 async fn earnings_groups_tokens_separately_and_reports_wallet_missing() {
     let missing_env = EarningsResaleEnv::new(false, EarningsResaleChainState::default()).await;
@@ -564,11 +623,15 @@ async fn earnings_withdraw_blocks_zero_balance_and_completes_with_unified_labels
             &env.market_token,
             "POST",
             "/api/apps/marketplace/earnings/withdraw",
-            Some(json!({ "operative": OP_A, "pay_token": USDC, "title": "Alpha Film" })),
+            Some(json!({ "operative": OP_A, "pay_token": USDC, "title": "🎬".repeat(80) })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["status"], "awaiting_approval");
+    let summary = first["approval_summary"].as_str().unwrap();
+    assert!(summary.len() <= 160);
+    assert!(summary.contains("1.9 USDC") && summary.contains("Gas applies"));
+    assert!(summary.contains(first["account"].as_str().unwrap()));
     let effect_id = first["effect_id"].as_str().unwrap().to_string();
 
     // H4: GET /earnings stays strictly observational (0 broadcasts).
@@ -769,7 +832,7 @@ async fn resale_terms_guards_and_two_step_list_update_cancel() {
                 "quantity": "0x1",
                 "price": "0x5b8d80",
                 "pay_token": USDC,
-                "title": "Resellable Film"
+                "title": "🎬".repeat(80)
             })),
         )
         .await;
@@ -777,6 +840,9 @@ async fn resale_terms_guards_and_two_step_list_update_cancel() {
     assert_eq!(step1["stage"], "operator_approval");
     assert_eq!(step1["step"], 1);
     assert_eq!(step1["total_steps"], 2);
+    let scope = step1["approval_summary"].as_str().unwrap();
+    assert!(scope.len() <= 160 && scope.contains(GW) && scope.contains(OP_A));
+    assert!(scope.contains("all your tokens") && scope.contains("until you revoke"));
     let step1_effect = step1["effect_id"].as_str().unwrap().to_string();
 
     // Conflicting price edit while Step 1 is pending returns 409 attempt_in_progress.
@@ -859,6 +925,9 @@ async fn resale_terms_guards_and_two_step_list_update_cancel() {
     assert_eq!(step2["total_steps"], 2);
     assert!(step2["operator_approval_tx_hash"].is_string());
 
+    let terms = step2["approval_summary"].as_str().unwrap();
+    assert!(terms.len() <= 160 && terms.contains("6 USDC each"));
+    assert!(terms.contains("90%") && terms.contains("10%") && terms.contains("Gas applies"));
     let ops2 = approval_product_operations(&env.state_for_check(), &env.authority.principal_id);
     assert_eq!(
         ops2.get(step2["approval_request_id"].as_str().unwrap())
@@ -950,6 +1019,8 @@ async fn resale_terms_guards_and_two_step_list_update_cancel() {
         )
         .await;
     assert_eq!(cancel_ask["status"], "awaiting_approval");
+    let cancel = cancel_ask["approval_summary"].as_str().unwrap();
+    assert!(cancel.len() <= 160 && cancel.contains("permission stays unchanged"));
     let ops3 = approval_product_operations(&env.state_for_check(), &env.authority.principal_id);
     assert_eq!(
         ops3.get(cancel_ask["approval_request_id"].as_str().unwrap())

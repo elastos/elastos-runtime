@@ -467,9 +467,6 @@ fn validate_runtime_custody_purchase_record_identity(
         || purchase.content_id != expected.content_id
         || purchase.cid != expected.content_cid
         || purchase.listing_sha256 != expected.listing_sha256
-        || !purchase
-            .seller_address
-            .eq_ignore_ascii_case(&expected.listing.seller_address)
         || purchase.chain_namespace != expected.listing.chain_namespace
         || purchase.network != expected.listing.network
         || !purchase
@@ -481,6 +478,32 @@ fn validate_runtime_custody_purchase_record_identity(
         || !purchase
             .operative
             .eq_ignore_ascii_case(&expected.listing.operative)
+        || purchase.account_id != expected.buyer_account.account_id
+        || !purchase
+            .address
+            .eq_ignore_ascii_case(&expected.buyer_account.address)
+    {
+        return Err(purchase_denied_missing!()());
+    }
+    // R29 applies before and after adoption. A market receipt binds to
+    // the held package digest above, while the actual offer can be from
+    // another seller. Never drive such a receipt as a Library payment.
+    if purchase.acquisition == crate::protected_content_runtime::RuntimeCustodyAcquisitionV1::Market
+    {
+        if !matches!(
+            purchase.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+        ) {
+            return Err(purchase_denied_missing!()());
+        }
+        return Err(runtime_market_buy_refused(
+            RuntimeMarketBuyRefusal::AlreadyOwned,
+            line!(),
+        ));
+    }
+    if !purchase
+        .seller_address
+        .eq_ignore_ascii_case(&expected.listing.seller_address)
         || purchase.price != expected.listing.price
         || !purchase
             .pay_token
@@ -494,10 +517,6 @@ fn validate_runtime_custody_purchase_record_identity(
                 .payment_processor
                 .as_deref()
                 .map(str::to_ascii_lowercase)
-        || purchase.account_id != expected.buyer_account.account_id
-        || !purchase
-            .address
-            .eq_ignore_ascii_case(&expected.buyer_account.address)
     {
         return Err(purchase_denied_missing!()());
     }
@@ -855,6 +874,12 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
                 "runtime custody purchase: unsigned approval expired before signing"
             );
             return Ok(RuntimeCustodyPurchaseStageOutcome::Expired);
+        }
+        Err((StatusCode::CONFLICT, message))
+            if message == super::gateway_transaction_effects::TRANSACTION_APPROVAL_NOT_VISIBLE =>
+        {
+            // Keep this attempt available for status checks and exact retries.
+            anyhow::bail!(super::gateway_transaction_effects::TRANSACTION_APPROVAL_NOT_VISIBLE);
         }
         Err(error) => {
             if let Some(refusal) =

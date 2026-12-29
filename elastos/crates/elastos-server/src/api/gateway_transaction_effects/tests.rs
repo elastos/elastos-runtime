@@ -346,6 +346,7 @@ mod approved_request_resume_tests {
     #[derive(Clone, Copy)]
     enum ApprovalListMode {
         Stored,
+        SessionScoped,
         Unavailable,
         Malformed,
     }
@@ -507,8 +508,18 @@ mod approved_request_resume_tests {
                 WalletProviderOperationV2::ListApprovals { .. } => {
                     self.list_calls.fetch_add(1, Ordering::SeqCst);
                     match self.list_mode {
-                        ApprovalListMode::Stored => {
-                            let approvals = self.approvals.lock().await.clone();
+                        ApprovalListMode::Stored | ApprovalListMode::SessionScoped => {
+                            let mut approvals = self.approvals.lock().await.clone();
+                            if matches!(self.list_mode, ApprovalListMode::SessionScoped) {
+                                // Wallet lists pending approvals only for the original session.
+                                approvals.retain(|a| {
+                                    a["principal_id"]
+                                        == wallet_request.authority.principal_id.as_str()
+                                        && (a["status"] != "pending"
+                                            || a["session_id"]
+                                                == wallet_request.authority.session_id.as_str())
+                                });
+                            }
                             json!({ "approval_requests": approvals })
                         }
                         ApprovalListMode::Unavailable => {
@@ -3775,8 +3786,7 @@ mod approved_request_resume_tests {
     }
 
     #[tokio::test]
-    async fn cross_session_missing_unsigned_approval_expires_while_same_session_and_approved_preserve_invariants(
-    ) {
+    async fn only_wallet_confirmed_expiry_retires_a_cross_session_approval() {
         let session_1 = test_authority("principal:test", "session:one", "library", "launch:one");
         let session_2 = test_authority("principal:test", "session:two", "library", "launch:two");
         let (request, mut effect, mut approval, _hash) = exact_resume_fixture(&session_1);
@@ -3786,11 +3796,13 @@ mod approved_request_resume_tests {
         approval.as_object_mut().unwrap().remove("signed_result");
         effect.approval_snapshot = Some(approval.clone());
 
-        // 1. Cross-session unseen unsigned approval (N4 session filter after restart)
-        // expires cleanly so the caller can retire and raise a fresh approval.
+        // Two Home sessions can coexist. Session two cannot see session one's
+        // pending request even when ListApprovals includes resolved requests.
         {
             let root = tempfile::tempdir().unwrap();
-            let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
+            let mut provider = MockApprovedWalletProvider::new(vec![approval.clone()]);
+            provider.list_mode = ApprovalListMode::SessionScoped;
+            let wallet = Arc::new(provider);
             let chain = Arc::new(MockPrepareChainProvider::new(
                 request.clone(),
                 effect.intent.clone(),
@@ -3813,12 +3825,34 @@ mod approved_request_resume_tests {
                 ensure_exact_runtime_transaction_approval(&state, &session_2, request.clone())
                     .await
                     .unwrap_err();
-            assert_eq!(err.0, StatusCode::BAD_REQUEST);
-            assert_eq!(err.1, TRANSACTION_APPROVAL_EXPIRED);
+            assert_eq!(err.0, StatusCode::CONFLICT);
+            assert_eq!(err.1, TRANSACTION_APPROVAL_NOT_VISIBLE);
+            let stored = load_transaction_effect_store(&state, "principal:test").unwrap();
+            assert_eq!(stored.effects.len(), 1);
+            assert_eq!(
+                stored.effects[0].approval_snapshot.as_ref(),
+                Some(&approval)
+            );
+
+            let resumed =
+                ensure_exact_runtime_transaction_approval(&state, &session_1, request.clone())
+                    .await
+                    .unwrap();
+            assert_eq!(resumed.effect_id, request.effect_id);
+            assert_eq!(resumed.approval_request, approval);
+
+            // Once Wallet reports expiry, session two can retire the old attempt.
+            wallet.approvals.lock().await[0]["status"] = json!("expired");
+            let expired =
+                ensure_exact_runtime_transaction_approval(&state, &session_2, request.clone())
+                    .await
+                    .unwrap_err();
+            assert_eq!(expired.0, StatusCode::BAD_REQUEST);
+            assert_eq!(expired.1, TRANSACTION_APPROVAL_EXPIRED);
             assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
         }
 
-        // 2. Same-session missing approval still fails closed with 503.
+        // Same-session missing approval still fails closed with 503.
         {
             let root = tempfile::tempdir().unwrap();
             let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
@@ -3849,16 +3883,16 @@ mod approved_request_resume_tests {
             assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
         }
 
-        // 3. Cross-session resolved/approved approval returned by ListApprovals
+        // Cross-session resolved/approved approval returned by ListApprovals
         // resumes the exact effect_id with zero duplicate approval requests.
         {
             let root = tempfile::tempdir().unwrap();
-            let (_, _, completed_approval, _hash) = exact_resume_fixture(&session_1);
-            let mut resolved_effect = effect.clone();
+            let (resolved_request, mut resolved_effect, completed_approval, _hash) =
+                exact_resume_fixture(&session_1);
             resolved_effect.approval_snapshot = Some(completed_approval.clone());
             let wallet = Arc::new(MockApprovedWalletProvider::new(vec![completed_approval]));
             let chain = Arc::new(MockPrepareChainProvider::new(
-                request.clone(),
+                resolved_request.clone(),
                 resolved_effect.intent.clone(),
             ));
             let registry = Arc::new(ProviderRegistry::new());
@@ -3875,11 +3909,14 @@ mod approved_request_resume_tests {
             store.effects.push(resolved_effect);
             save_transaction_effect_store(&state, &store).unwrap();
 
-            let resumed =
-                ensure_exact_runtime_transaction_approval(&state, &session_2, request.clone())
-                    .await
-                    .unwrap();
-            assert_eq!(resumed.effect_id, request.effect_id);
+            let resumed = ensure_exact_runtime_transaction_approval(
+                &state,
+                &session_2,
+                resolved_request.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resumed.effect_id, resolved_request.effect_id);
             assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
         }
     }

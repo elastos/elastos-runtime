@@ -468,6 +468,8 @@ pub(in crate::api::gateway) const TRANSACTION_APPROVAL_EXPIRED: &str =
     "transaction approval expired";
 pub(in crate::api::gateway) const TRANSACTION_APPROVAL_HANDOFF_EXPIRED: &str =
     crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE;
+pub(in crate::api::gateway) const TRANSACTION_APPROVAL_NOT_VISIBLE: &str =
+    "Wallet cannot confirm this request here. Check Wallet in the original session or check again after the approval window closes.";
 pub(in crate::api::gateway) const TRANSACTION_PURCHASE_OUTCOME_UNKNOWN: &str =
     "the dispatched purchase request has no external wallet outcome";
 pub(in crate::api::gateway) const TRANSACTION_EFFECT_CANNOT_LAND: &str =
@@ -1281,12 +1283,15 @@ pub(in crate::api::gateway) async fn ensure_exact_runtime_transaction_approval(
             None => {
                 let effect = &mut store.effects[effect_index];
                 if effect.approval_snapshot.is_some() {
+                    // Wallet hides pending approvals from other sessions. The
+                    // original session may still approve. Only a matching Wallet
+                    // response above can establish expiry.
                     if effect.produced_nothing()
                         && effect.authority.session_id != authority.verified_context().session_id()
                     {
                         return Err((
-                            StatusCode::BAD_REQUEST,
-                            TRANSACTION_APPROVAL_EXPIRED.to_string(),
+                            StatusCode::CONFLICT,
+                            TRANSACTION_APPROVAL_NOT_VISIBLE.to_string(),
                         ));
                     }
                     return Err((

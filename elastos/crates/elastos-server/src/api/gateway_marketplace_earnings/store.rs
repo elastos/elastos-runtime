@@ -111,6 +111,28 @@ pub(super) fn random_attempt_id() -> String {
         .expect("OS randomness unavailable")
 }
 
+/// Wallet measures approval reasons in UTF-8 bytes. Only the display title
+/// can shrink. Keep every financial term and the contract identifier intact.
+pub(super) fn market_approval_reason(
+    action: &str,
+    title: &str,
+    operative: &str,
+    terms: &str,
+) -> Option<String> {
+    let contract = short_hex_address(operative);
+    let base = format!("{action} {contract}{terms}");
+    let budget = 160usize.checked_sub(base.len())?;
+    let label = if title.len() + 3 <= budget {
+        format!("\"{title}\" ")
+    } else if budget >= 10 {
+        let end = title.floor_char_boundary(budget - 6);
+        format!("\"{}…\" ", title[..end].trim_end())
+    } else {
+        String::new()
+    };
+    Some(format!("{action} {label}{contract}{terms}"))
+}
+
 pub(in crate::api::gateway) fn short_hex_address(addr: &str) -> String {
     let lower = addr.trim().to_ascii_lowercase();
     if lower.len() < 12 {
@@ -430,7 +452,7 @@ pub(super) fn save_withdraw_attempt(
     owner_only_write_json(&dir, &path, &serde_json::to_vec_pretty(record)?)
 }
 
-pub(super) fn remove_withdraw_attempt(
+pub(in crate::api::gateway) fn remove_withdraw_attempt(
     data_dir: &Path,
     principal_id: &str,
     operative: &str,
@@ -467,7 +489,7 @@ pub(super) fn list_withdraw_attempts(
     out
 }
 
-pub(super) async fn withdraw_lock(
+pub(in crate::api::gateway) async fn withdraw_lock(
     data_dir: &Path,
     principal_id: &str,
     operative: &str,

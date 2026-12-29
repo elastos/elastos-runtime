@@ -3929,6 +3929,20 @@ async function run() {
       "Marketplace must send the listing link as the one typed request Runtime verifies",
       importRequest,
     );
+    // A verified import opens the live offers for that item before the
+    // person can return to the shelf and refresh its missing preview.
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    const followUp = requestLog.slice(requestLog.indexOf(importRequest) + 1).find(
+      (entry) => entry.token === normalToken && entry.path === "/api/apps/marketplace/listing",
+    );
+    assert(
+      followUp?.body?.start?.item?.ledger === localMediaLedger
+        && followUp.body.start.item.token_id === `0x${mediaImportedMint.slice(0, 2)}`,
+      "The imported package must open offers for its own ledger and token",
+      followUp?.body?.start,
+    );
+    await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
+    await frame.locator("#detail-modal:not(.active)").waitFor({ state: "attached" });
     await ensureCard(mediaImportedMint);
     const importedCard = frame.locator(`.store-row-media[data-mint="${mediaImportedMint}"]`);
     await importedCard.locator('[data-action="buy-media"]').waitFor();

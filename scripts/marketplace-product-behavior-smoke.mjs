@@ -217,7 +217,8 @@ assert(
   // true` keeps reaching the old import path -- unchanged, and still with
   // the shape Runtime has always required of it.
   js.includes("async function readMarketListing(start, actionId) {")
-    && js.includes('postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId)')
+    && js.includes("const normalizedUri = legacyListingUriFromLink(link);")
+    && js.includes('postObjectProvider("import_runtime_custody", { listing_uri: normalizedUri }, actionId)')
     && js.includes("const start = marketListingStartFromInput(value);")
     && js.includes("function legacyListingUriFromLink(link) {")
     && listingJs.includes("export function marketListingStartFromInput(value) {")

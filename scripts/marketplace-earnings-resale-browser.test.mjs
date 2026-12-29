@@ -5,6 +5,7 @@ import { extname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { formatTokenDecimal } from "../capsules/marketplace/browser/src/earnings-resale.js";
 import { windowTestOptions } from "./lib/walletconnect-window-resources.mjs";
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
@@ -22,6 +23,7 @@ const MIME = {
 };
 
 const LEDGER = `0x${"aa".repeat(20)}`;
+const GATEWAY = "0x1234567890abcdef1234567890abcdef12345678";
 const OP_A = `0x${"cc".repeat(20)}`;
 const OP_B = `0x${"dd".repeat(20)}`;
 const ACCOUNT = `0x${"11".repeat(20)}`;
@@ -38,25 +40,7 @@ async function readBodyJson(req) {
 
 function makeCatalogItems() {
   return [
-    {
-      chainNamespace: "eip155:8453",
-      network: "base-mainnet",
-      ledger: LEDGER,
-      tokenId: "0x1",
-      operative: OP_A,
-      displayName: "Resellable Feature",
-      channelName: "Studio Channel",
-      contentCategory: "video",
-      price: "2000000",
-      payToken: USDC,
-      quantity: 1,
-      assetUri: `elastos://${ASSET_CID}`,
-      playbackCompatibility: "elastos",
-      opType: 2,
-      item: { chain_namespace: "eip155:8453", network: "base-mainnet", ledger: LEDGER, token_id: "0x1" },
-      offers: [],
-      cardAction: "open",
-    },
+    // Token 0x1 is held locally and absent from this page of the public catalog.
     {
       chainNamespace: "eip155:8453",
       network: "base-mainnet",
@@ -139,7 +123,7 @@ async function startFixtureServer() {
         items: makeCatalogItems(),
         offset: 0,
         nextOffset: null,
-        total: 2,
+        total: 1,
         payTokens: [
           { address: ETH, symbol: "ETH", decimals: 18 },
           { address: USDC, symbol: "USDC", decimals: 6 },
@@ -235,6 +219,7 @@ async function startFixtureServer() {
         account: ACCOUNT,
         ledger: LEDGER,
         token_id: "0x1",
+        authority_gateway: GATEWAY,
         operative: OP_A,
         op_type: 2,
         resellable: true,
@@ -275,8 +260,12 @@ async function startFixtureServer() {
       }
       approvedForAll = true;
       resalePending = null;
-      activeListing = { quantity: body.quantity, price: body.price, pay_token: body.pay_token, symbol: "USDC", decimals: 6, price_display: "6 USDC" };
-      return json(200, { status: "confirmed", updating_existing: false, active_listing: activeListing });
+      const updating = activeListing !== null;
+      activeListing = {
+        quantity: body.quantity, price: body.price, pay_token: body.pay_token,
+        symbol: "USDC", decimals: 6, price_display: `${formatTokenDecimal(body.price, 6)} USDC`,
+      };
+      return json(200, { status: "confirmed", updating_existing: updating, active_listing: activeListing });
     }
     if (url.pathname === "/api/apps/marketplace/resale/cancel" && req.method === "POST") {
       calls.cancelPost += 1;
@@ -315,7 +304,7 @@ async function startFixtureServer() {
                 status: "last_verified_fetch",
                 checked_at: 1_760_000_000,
                 required_replicas: 1,
-                observed_replicas: 1,
+                observed_replicas: 0,
                 receipt_digest: "",
                 recheck_before_buy: true,
                 recheck_before_open: true,
@@ -357,6 +346,89 @@ async function startFixtureServer() {
 const playwright = await importProductSmokePlaywright();
 
 for (const engineName of ["chromium", "webkit"]) {
+  test(`Marketplace recovers a lost withdrawal response on phone in ${engineName}`, windowTestOptions(engineName, 45_000), async (t) => {
+    const fixture = await startFixtureServer();
+    t.after(() => new Promise((r) => { fixture.server.closeAllConnections?.(); fixture.server.close(r); }));
+    const browser = await playwright[engineName].launch({
+      headless: true,
+      ...(engineName === "chromium" ? { channel: "chromium", ...productSmokeLaunchOptions() } : {}),
+    });
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      page.setDefaultTimeout(5_000);
+      const url = `${fixture.baseUrl}/apps/marketplace/index.html?home_origin=${encodeURIComponent(fixture.baseUrl)}#home_token=test-token`;
+      const tab = async (name) => {
+        await page.click("#media-view-trigger");
+        await page.click(`#media-view-menu [data-media-view="${name}"]`);
+      };
+      const enter = async () => {
+        await page.goto(url, { waitUntil: "networkidle" });
+        await page.evaluate(() => document.documentElement.setAttribute("data-el-form-factor", "phone"));
+        await tab("earnings");
+        await page.waitForSelector(".earnings-dashboard-cards");
+      };
+      const usdc = page.locator(`[data-action="withdraw-earnings"][data-pay-token="${USDC}"]`);
+      const check = page.locator('[data-action="check-earnings-status"]');
+      const endpoint = "**/api/apps/marketplace/earnings/withdraw";
+      await enter();
+      // Hold a read from before the withdrawal until Runtime has returned the pending attempt.
+      const earnings = "**/api/apps/marketplace/earnings";
+      await page.evaluate(() => {
+        const original = window.fetch;
+        const held = Promise.withResolvers();
+        window.releaseBalance = held.resolve;
+        window.fetch = async (...args) => {
+          if (args[0] !== "/api/apps/marketplace/earnings") return original(...args);
+          window.fetch = original;
+          const response = await original(...args);
+          await held.promise;
+          return response;
+        };
+      });
+      const oldBalance = page.waitForResponse(earnings);
+      await page.click('[data-action="refresh-earnings"]');
+      await (await oldBalance).finished();
+      await page.route(endpoint, async route => {
+        await route.fetch(); // The fixture saved the attempt. Only the reply is lost.
+        await route.abort("failed");
+      }, { times: 1 });
+      await usdc.click();
+      await page.locator(".earnings-view [role=status]").first().waitFor();
+      assert.equal(fixture.calls.withdrawPost, 1);
+      assert.equal(await check.count(), 1, "A lost response must leave a read-only status check");
+      assert.equal(await usdc.innerText(), "Resume withdrawal");
+      await page.evaluate(() => {
+        window.releaseBalance();
+        return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      assert.equal(await usdc.innerText(), "Resume withdrawal", "An older balance must not replace the saved request");
+      const read = page.waitForResponse(earnings);
+      await check.click();
+      await (await read).finished();
+      await page.getByRole("button", { name: "Resume withdrawal" }).waitFor();
+      await page.goto("about:blank");
+      await enter();
+      assert.equal(await usdc.innerText(), "Resume withdrawal");
+      assert.equal(fixture.calls.withdrawPost, 1, "Checking and reopening must not resubmit");
+      await page.route(endpoint, async route => {
+        const response = await route.fetch();
+        await tab("explore");
+        await page.locator(".pc2-card").first().waitFor();
+        await route.fulfill({ response });
+      }, { times: 1 });
+      const refreshed = page.waitForResponse(r => new URL(r.url()).pathname === "/api/apps/marketplace/earnings");
+      await usdc.click();
+      await (await refreshed).finished();
+      await page.waitForLoadState("networkidle");
+      assert.equal(fixture.calls.withdrawPost, 2);
+      assert.equal(await page.locator(".earnings-view").count(), 0, "A late withdrawal must leave the Feed in place");
+      await tab("earnings");
+      await page.waitForSelector('button[disabled]:has-text("Nothing to withdraw")');
+    } finally {
+      await browser.close();
+    }
+  });
+
   test(`Marketplace Earnings tab and Resale sheet pass desktop, portrait, and landscape in ${engineName}`, windowTestOptions(engineName, 60_000), async (t) => {
     const fixture = await startFixtureServer();
     t.after(() => new Promise((r) => { fixture.server.closeAllConnections?.(); fixture.server.close(r); }));
@@ -438,15 +510,24 @@ for (const engineName of ["chromium", "webkit"]) {
       await page.waitForSelector("#detail-modal:not(.active)");
 
       // Item 1 (opType=2): Sell copy -> live BigInt split -> 2-step approval -> observational Check status -> Resume -> Update -> Cancel
-      await page.locator('.pc2-card:has-text("Resellable Feature") [data-action="card-menu"]').click();
-      await page.locator('.pc2-card:has-text("Resellable Feature") [role="menuitem"][data-action="list-catalog-item"]').click();
+      const ownedCard = page.locator(`.pc2-card[data-mint="${"1".repeat(64)}"][data-state="owned"]`);
+      assert.equal(await ownedCard.count(), 1, "Home must show its purchased copy without a catalog row");
+      await ownedCard.locator('[data-action="card-menu"]').click();
+      await ownedCard.locator('[role="menuitem"][data-action="list-catalog-item"]').click();
       await page.waitForSelector("#detail-modal.active #resale-price-input");
       assert.match(await page.textContent("#detail-modal .resale-panel"), /Requires 2 separate Wallet approvals/);
+      const permission = page.locator("#detail-modal [data-resale-permission]");
+      assert.match(await permission.innerText(), /all your tokens on this contract/i);
+      assert.match(await permission.innerText(), /until you revoke/i);
+      assert.match(await permission.innerText(), /0x1234…5678/);
       await page.fill("#resale-price-input", "6");
       assert.match(await page.textContent("[data-resale-split]"), /5\.4 USDC to your Earnings \(90%\) · 0\.6 USDC royalties \(10%\)/);
       await page.click('#detail-modal button[type="submit"]');
       await page.waitForSelector('[data-action="check-resale-status"]');
+      assert.match(await permission.innerText(), /until you revoke/i);
       assert.equal(fixture.calls.listPost, 1);
+      assert.equal(fixture.calls.lastListBody.ledger, LEDGER);
+      assert.equal(fixture.calls.lastListBody.token_id, "0x1");
       assert.equal(fixture.calls.lastListBody.price, "0x5b8d80");
       assert.equal(fixture.calls.lastListBody.quantity, "0x1");
 
@@ -469,10 +550,27 @@ for (const engineName of ["chromium", "webkit"]) {
       await page.click('[data-action="cancel-resale-edit"]');
       await page.waitForSelector(".resale-active-summary");
 
-      // Cancel listing clears active listing and restores Sell copy form
+      assert.equal(fixture.calls.listPost, 2, "Abandoning an edit must preserve the current offer");
+      await page.click('[data-action="edit-resale-listing"]');
+      await page.fill("#resale-price-input", "8");
+      await page.click('#detail-modal button[type="submit"]');
+      await page.waitForSelector('.resale-active-summary:has-text("8 USDC")');
+      assert.equal(fixture.calls.listPost, 3);
+      assert.equal(fixture.calls.lastListBody.price, "0x7a1200");
+
+      // Cancel the updated offer and list the same copy again.
       await page.click('[data-action="cancel-resale-listing"]');
       await page.waitForSelector("#detail-modal #resale-price-input");
       assert.equal(fixture.calls.cancelPost, 1);
+      assert.match(await permission.innerText(), /already|still/i);
+      assert.match(await permission.innerText(), /until you revoke/i);
+      await page.fill("#resale-price-input", "7");
+      await page.click('#detail-modal button[type="submit"]');
+      await page.waitForSelector('.resale-active-summary:has-text("7 USDC")');
+      assert.equal(fixture.calls.listPost, 4);
+      assert.equal(fixture.calls.lastListBody.price, "0x6acfc0");
+      assert.equal(fixture.calls.lastListBody.ledger, LEDGER);
+      assert.equal(fixture.calls.lastListBody.token_id, "0x1");
       await context.close();
     } finally {
       await browser.close();

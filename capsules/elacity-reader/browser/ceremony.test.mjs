@@ -318,6 +318,38 @@ test("an open waiting on the wallet keeps waiting, and opens once the person ans
   assert.equal(world.controller.getSession().contentType, "text/plain");
 });
 
+test("a denied open explains lost access or the correct viewer without a retry or read", async () => {
+  const lost = "This account no longer holds access to this item";
+  const viewer = "Open this item in Elacity Player";
+  const fallback = "This account cannot open this item.";
+  for (const [detail, expected, ok] of [
+    [lost, lost, true],
+    [viewer, viewer, false],
+    ["This item belongs to a different account", "This item belongs to a different account", true],
+    [lost + " (diagnostic data)", fallback, false],
+    [null, fallback, true],
+  ]) {
+    const payload = {
+      status: "error",
+      code: "library_error",
+      message: "Runtime custody open is denied before purchase",
+      detail,
+      open_progress: {
+        schema: OPEN_PROGRESS_SCHEMA,
+        stage: "denied",
+        resumable: false,
+        awaits_person: false,
+      },
+    };
+    const world = harness({ replies: [{ ok, payload }] });
+    await world.controller.open();
+    assert.equal(world.statusText(), expected);
+    assert.equal(world.controller.getState().retryOffered, false);
+    assert.equal(world.pendingTimers(), 0);
+    assert.deepEqual(world.requests.map(({ url }) => url), ["/api/provider/object/open_viewer"]);
+  }
+});
+
 test("a refusal Runtime calls final stops at once and offers nothing to press", async () => {
   const world = harness({
     replies: [

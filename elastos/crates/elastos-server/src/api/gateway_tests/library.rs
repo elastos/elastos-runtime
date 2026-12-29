@@ -16076,6 +16076,21 @@ async fn v2_pool_share_adoption_verifies_the_sealed_origin_for_video_and_pdf() {
     }
 }
 
+/// R29 also applies once Marketplace has filed a Library copy. A stale
+/// Library Buy is a different entry point, not a retry of its own payment.
+async fn assert_library_buy_after_market_adoption(buyer: &AdoptionBuyer, mint_id: &str) {
+    let before = buyer.wallet.provider.approvals.lock().await.len();
+    let (_, retry) = post_library(
+        buyer.app.clone(),
+        &buyer.library_token,
+        "buy",
+        json!({"mint_id": mint_id}),
+    )
+    .await;
+    assert_eq!(retry["code"], "already_owned", "{retry}");
+    assert_eq!(buyer.wallet.provider.approvals.lock().await.len(), before);
+}
+
 /// R39 (T8-I1): a Home that already holds a listing of the mint -- imported
 /// from the creator's published package -- on exactly the terms the market
 /// purchase paid binds the purchase to that listing, instead of leaving the
@@ -16145,6 +16160,8 @@ async fn adoption_binds_to_a_listing_already_held_on_the_same_terms() {
         purchase.acquisition,
         crate::protected_content_runtime::RuntimeCustodyAcquisitionV1::Market
     );
+
+    assert_library_buy_after_market_adoption(&buyer, &package.mint_id).await;
 
     let player_token = projection_launch_token_for_authority_context(
         buyer.runtime.path(),
@@ -16274,6 +16291,8 @@ async fn adoption_binds_market_resale_purchase_to_held_listing_from_another_sell
         .expect("resale purchase appears on buyer shelf");
     assert_eq!(row["access_state"], "purchased", "{row}");
 
+    assert_library_buy_after_market_adoption(&buyer, &package.mint_id).await;
+
     let player_token = projection_launch_token_for_authority_context(
         buyer.runtime.path(),
         ELACITY_PLAYER_CAPSULE_ID_FOR_TEST,
@@ -16298,7 +16317,6 @@ async fn adoption_binds_market_resale_purchase_to_held_listing_from_another_sell
     assert_eq!(closed["status"], "ok", "{closed}");
 
     // Mismatched content key commitment on the held listing must still refuse adoption.
-    let bad_buyer = adoption_buyer(&asset).await;
     let base64 = base64::engine::general_purpose::STANDARD;
     let mut bad_commitment = base64
         .decode(&creator_record.package.content_key_commitment_base64)
@@ -16317,23 +16335,28 @@ async fn adoption_binds_market_resale_purchase_to_held_listing_from_another_sell
         package: bad_pkg,
         ..creator_record
     };
-    crate::protected_content_runtime::persist_runtime_custody_listing(
-        bad_buyer.runtime.path(),
-        &bad_listing,
-    )
-    .unwrap();
-    let refused = complete_adoption_market_purchase(&bad_buyer, &resale_package).await;
-    assert_eq!(refused["adoption"], "pending", "{refused}");
-    assert!(
-        crate::protected_content_runtime::load_runtime_custody_purchase(
+    // Neither a matching offer nor a different reseller can turn a
+    // conflicting held package into a paid copy.
+    for offer in [&package, &resale_package] {
+        let bad_buyer = adoption_buyer(&asset).await;
+        crate::protected_content_runtime::persist_runtime_custody_listing(
             bad_buyer.runtime.path(),
-            &bad_buyer.buyer.principal_id,
-            mint_id,
+            &bad_listing,
         )
-        .unwrap()
-        .is_none(),
-        "mismatched key commitment must not produce a purchase record"
-    );
+        .unwrap();
+        let refused = complete_adoption_market_purchase(&bad_buyer, offer).await;
+        assert_eq!(refused["adoption"], "pending", "{refused}");
+        assert!(
+            crate::protected_content_runtime::load_runtime_custody_purchase(
+                bad_buyer.runtime.path(),
+                &bad_buyer.buyer.principal_id,
+                mint_id,
+            )
+            .unwrap()
+            .is_none(),
+            "mismatched key commitment must not produce a purchase record"
+        );
+    }
 }
 
 /// A buyer Home holding an imported copy of the creator's listing, so the

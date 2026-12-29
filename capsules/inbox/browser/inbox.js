@@ -1149,7 +1149,9 @@
         const requestId = actionId.slice("wallet-approve-request:".length);
         // Inbox signs only with a built-in wallet, after a passkey. Any other
         // account, such as an external wallet, is approved in Wallet.
-        const passkeyApproval = entry.passkey_approval === true;
+        // A filtered or missing explanation cannot support informed consent.
+        // Wallet still shows the original request for review.
+        const passkeyApproval = entry.passkey_approval === true && Boolean(inboxEntryText(entry, "body", ""));
         if (passkeyApproval) {
           actions.appendChild(createButton("Approve", (button) => approveWalletRequest(button, requestId), "primary"));
         }

@@ -164,6 +164,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // pending withdrawal status). Never persisted in browser storage.
     earningsData: null,
     earningsLoading: false,
+    earningsReadId: 0,
     earningsLoaded: false,
     earningsError: null,
     earningsBusyKey: "",
@@ -2132,8 +2133,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     renderExploreSections();
   }
 
-  async function loadEarningsData() {
-    if (state.earningsLoading) return;
+  async function loadEarningsData({ afterWithdrawal = false } = {}) {
+    // A refresh started before the withdrawal cannot settle its outcome.
+    if (state.earningsLoading && !afterWithdrawal) return;
+    const readId = ++state.earningsReadId;
     state.earningsLoading = true;
     state.earningsError = null;
     try {
@@ -2141,17 +2144,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         method: "GET",
         headers: { "x-elastos-home-token": homeToken },
       });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) {
+      const payload = await response.json();
+      if (readId !== state.earningsReadId) return;
+      if (!response.ok || !["ready", "wallet_missing"].includes(payload.status)) {
         state.earningsError = payload.message || "Earnings could not be loaded right now.";
         return;
       }
       state.earningsData = payload;
       state.earningsLoaded = true;
     } catch {
+      if (readId !== state.earningsReadId) return;
       state.earningsError = "Earnings could not be reached. Try again.";
     } finally {
-      state.earningsLoading = false;
+      if (readId === state.earningsReadId) state.earningsLoading = false;
     }
   }
 
@@ -2171,7 +2176,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         },
         body: JSON.stringify({ operative, pay_token: payToken, title }),
       }, 30_000);
-      const payload = await response.json().catch(() => ({}));
+      const payload = await response.json();
       if (payload.status === "confirmed") {
         state.earningsStatusNote = `Withdrew ${payload.withdrawn_display || payload.symbol || "earnings"}.`;
         state.earningsStatusError = false;
@@ -2195,13 +2200,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         state.earningsStatusNote = payload.message || "Could not start withdrawal right now.";
         state.earningsStatusError = true;
       }
-      await loadEarningsData();
     } catch {
-      state.earningsStatusNote = "Withdrawal response was interrupted. Check status before trying again.";
+      state.earningsStatusNote = "Withdrawal response interrupted. Check Wallet before trying again.";
       state.earningsStatusError = true;
     } finally {
+      // Runtime may have recorded the withdrawal even if its reply was lost.
+      // Only read its status. A new POST needs a separate user action.
+      await loadEarningsData({ afterWithdrawal: true });
       state.earningsBusyKey = "";
-      renderEarningsSections();
+      if (state.destination === "media" && state.mediaTab === "earnings") render();
     }
   }
 
@@ -2401,6 +2408,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const splitPreview = parsedPreviewPrice.ok
       ? computeResaleSplitPreview(parsedPreviewPrice.hex, selectedDecimals, selectedSymbol, terms.reseller_cut)
       : "";
+    const gateway = terms.authority_gateway ? " " + shortContractAddress(terms.authority_gateway) : "";
+    const permissionText = terms.approved_for_all
+      ? `Marketplace${gateway} can still transfer all your tokens on this contract until you revoke permission. Cancelling a listing keeps this permission.`
+      : `The first approval lets Marketplace${gateway} transfer all your tokens on this contract until you revoke permission. Cancelling a listing keeps this permission.`;
+    const permissionMarkup = `<p class="resale-terms-hint" data-resale-permission>${escapeHtml(permissionText)}</p>`;
     const pendingMarkup = pending
       ? `<p class="resale-pending-note" role="status">${escapeHtml(resaleAttemptStatusCopy(pending))}</p>
          <div class="resale-actions">
@@ -2417,7 +2429,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       : "";
 
     if (pending) {
-      return `<section class="resale-panel"><div class="modal-section-title">Resale</div>${pendingMarkup}${noteMarkup}${errorMarkup}</section>`;
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div>${permissionMarkup}${pendingMarkup}${noteMarkup}${errorMarkup}</section>`;
     }
     if (balance <= 0n && !activeListing) {
       return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">You do not currently hold a transferable copy to list for resale.</p></section>`;
@@ -2430,6 +2442,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           <p class="resale-active-summary">Listed for resale: ${escapeHtml(qtyText)} ${qtyText === "1" ? "copy" : "copies"} at ${escapeHtml(activeListing.price_display || "")}</p>
           <p class="resale-terms-hint">When sold, ${escapeHtml(terms.reseller_percent_display || "90%")} goes to your Earnings to withdraw and ${escapeHtml(terms.royalty_percent_display || "10%")} goes to royalties. You keep access until someone buys it.</p>
           ${noteMarkup}${errorMarkup}
+          ${permissionMarkup}
           <div class="resale-actions">
             <button type="button" class="btn btn-sm" data-action="edit-resale-listing"${ui.busy ? " disabled" : ""}>Update price</button>
             <button type="button" class="btn btn-sm" data-action="cancel-resale-listing"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Cancel listing"}</button>
@@ -2463,6 +2476,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           </div>
           <p class="resale-split-preview" data-resale-split>${escapeHtml(splitPreview || `Proceeds split: ${terms.reseller_percent_display || "90%"} to your Earnings (withdraw anytime) · ${terms.royalty_percent_display || "10%"} royalties.`)}</p>
           <p class="resale-terms-hint">${escapeHtml(approvalNotice)}</p>
+          ${permissionMarkup}
           ${noteMarkup}${errorMarkup}
           <div class="resale-actions">
             <button type="submit" class="btn btn-sm btn-primary"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : activeListing ? "Update listing" : "List for resale"}</button>
@@ -2541,9 +2555,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       } else if (payload.status === "awaiting_chain_settlement") {
         ui.note = "Submitted — waiting for network confirmation.";
       } else if (payload.status === "declined") {
-        ui.note = "Resale request declined.";
+        ui.note = payload.stage === "list_resale" ? "Listing declined." : "Transfer permission declined.";
       } else if (payload.status === "expired") {
-        ui.note = "Resale approval expired before signing.";
+        ui.note = payload.stage === "list_resale" ? "Listing request expired before signing." : "Transfer request expired before signing.";
       } else {
         ui.error = payload.message || "Could not submit resale listing.";
       }
@@ -5138,12 +5152,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         currentOfferListing = result.listing;
         renderOfferSheetContent(result.listing, {});
       }
-      showToast(
-        offerSheetOwnershipCopy(result.listing.accessState)
-          ? "Purchase confirmed. You now own this item."
-          : "Purchase status refreshed. Check Wallet before trying again.",
-        false,
-      );
+      // A listing can show an older purchase or the creator's own item.
+      // Only a matching receipt can confirm this payment.
+      showToast("Listing refreshed. Check Wallet for this payment before trying again.", false);
       if (result.listing.accessState === "purchased" || result.listing.accessState === "creator") {
         await Promise.all([loadMediaData(), state.catalogLoaded ? loadCatalogItems() : Promise.resolve()]);
       }
@@ -5930,18 +5941,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           showToast("That item could not be loaded.", true);
           return;
         }
-        const beforeMints = new Set(state.mediaListings.map((item) => item.mintId));
         const normalizedUri = legacyListingUriFromLink(link);
-        const importAnswer = await postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId);
+        const importAnswer = await postObjectProvider("import_runtime_custody", { listing_uri: normalizedUri }, actionId);
         els.importInput.value = "";
         showToast("Listing added.", false);
         await loadMediaData();
         const importedMintId = String(importAnswer?.mint_id || importAnswer?.content_security?.mint_id || "");
-        const imported = state.mediaListings.find((item) =>
-          (importedMintId && item.mintId === importedMintId)
-          || (!beforeMints.has(item.mintId) && item.accessState === "available")
-          || item.listingUri === normalizedUri,
+        // Other items may arrive during the refresh. Use the verified mint,
+        // or the exact package URI only when the import omitted the mint.
+        const matches = state.mediaListings.filter((item) =>
+          importedMintId ? item.mintId === importedMintId : item.listingUri === normalizedUri,
         );
+        const imported = matches.length === 1 ? matches[0] : null;
         if (imported && (imported.accessState === "available" || imported.accessState === "purchased")
             && imported.ledger && imported.tokenId
             && typeof readMarketListing === "function" && typeof openOfferSheet === "function") {

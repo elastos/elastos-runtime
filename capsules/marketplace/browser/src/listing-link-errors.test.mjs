@@ -249,7 +249,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   assert.doesNotMatch(page.els.storeSections.innerHTML, /Added clip|Loading the market/);
 });
 
-test("legacy direct-link import opens the offer sheet for an available listing and falls back on error", async () => {
+test("legacy direct links only open the imported item and keep the shelf on errors", async (t) => {
   const source = readFileSync(PAGE, "utf8");
   const extractFn = (name) => {
     const start = source.indexOf(`async function ${name}(`);
@@ -267,7 +267,7 @@ test("legacy direct-link import opens the offer sheet for an available listing a
     mint_id: "ab".repeat(32),
     display_name: "Direct Link Clip",
     listing_uri: `elastos://${cid}`,
-    metadata_cid: cid,
+    metadata_cid: "bafy" + "a".repeat(55),
     content_kind: "media",
     mime_type: "video/mp4",
     codecs: "avc1.640028",
@@ -293,7 +293,7 @@ test("legacy direct-link import opens the offer sheet for an available listing a
     },
   };
   const payload = { schema: "elastos.library.runtime-custody-listings/v1", truncated: false, listings: [row] };
-  const makePage = (failFollowUp) => {
+  const makePage = (failFollowUp, rows = [row], result = { mint_id: row.mint_id }) => {
     const readStarts = [];
     const opened = [];
     const noted = [];
@@ -324,8 +324,8 @@ test("legacy direct-link import opens the offer sheet for an available listing a
     `,
     )(async (route) => {
       const data = route.endsWith("list_runtime_custody")
-        ? { status: "ok", data: payload }
-        : { status: "ok", data: { mint_id: row.mint_id } };
+        ? { status: "ok", data: { ...payload, listings: rows } }
+        : { status: "ok", data: result };
       return { ok: true, json: async () => data };
     }, parseRuntimeCustodyListings, marketListingStartFromInput, readStarts, opened, noted, toasts, failFollowUp);
     return { page, readStarts, opened, noted, toasts };
@@ -340,6 +340,39 @@ test("legacy direct-link import opens the offer sheet for an available listing a
   assert.equal(okCase.noted.length, 1);
   assert.equal(okCase.opened.length, 1);
   assert.equal(okCase.opened[0].item.token_id, tokenId);
+
+  const owned = { ...row, access_state: "purchased" };
+  const unrelated = {
+    ...row, mint_id: "01".repeat(32), token_id: "0x1",
+    listing_uri: "elastos://bafy" + "b".repeat(55),
+  };
+  await t.test("a new shelf row cannot replace the purchased item named by Runtime", async () => {
+    const click = makePage(false, [unrelated, owned]);
+    click.page.state.mediaListings = parseRuntimeCustodyListings({ ...payload, listings: [owned] }).listings;
+    await click.page.importListing(row.listing_uri);
+    assert.deepEqual(click.readStarts, [{ token_uri: row.listing_uri }, { item: { ledger, token_id: tokenId } }]);
+    assert.deepEqual(click.opened.map((sheet) => sheet.item.token_id), [tokenId]);
+  });
+
+  await t.test("a missing mint leaves the sheet closed even when another item arrives", async () => {
+    const click = makePage(false, [unrelated, { ...owned, mint_id: "02".repeat(32) }]);
+    await click.page.importListing(row.listing_uri);
+    assert.deepEqual(click.readStarts, [{ token_uri: row.listing_uri }]);
+    assert.equal(click.opened.length, 0);
+  });
+
+  await t.test("an older response without a mint matches the exact package URI", async () => {
+    const click = makePage(false, [unrelated, owned], {});
+    await click.page.importListing(row.listing_uri);
+    assert.deepEqual(click.opened.map((sheet) => sheet.item.token_id), [tokenId]);
+  });
+
+  await t.test("an ambiguous package without a mint never opens another item", async () => {
+    const click = makePage(false, [{ ...unrelated, listing_uri: row.listing_uri }, owned], {});
+    await click.page.importListing(row.listing_uri);
+    assert.deepEqual(click.readStarts, [{ token_uri: row.listing_uri }]);
+    assert.equal(click.opened.length, 0);
+  });
 
   const fallbackCase = makePage(true);
   await fallbackCase.page.importListing(`elastos://${cid}`);

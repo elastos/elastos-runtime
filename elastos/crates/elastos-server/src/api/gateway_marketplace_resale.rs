@@ -14,12 +14,15 @@ use super::super::gateway_provider_proxy::{
 use super::super::gateway_wallet_send::wallet_chain_provider_call;
 use super::super::*;
 use super::{
-    format_amount_with_unit, network_display_label, normalize_pay_token_infos, pay_token_info_json,
-    record_principal_earnings_operative, resolve_pay_token_meta,
+    format_amount_with_unit, market_approval_reason, network_display_label,
+    normalize_pay_token_infos, pay_token_info_json, record_principal_earnings_operative,
+    resolve_pay_token_meta,
 };
 
 #[path = "gateway_marketplace_resale/store.rs"]
 mod store;
+#[cfg(test)]
+pub(in crate::api::gateway) use store::resale_lock;
 use store::*;
 
 #[derive(Debug, Deserialize)]
@@ -198,6 +201,16 @@ pub(in crate::api::gateway) async fn marketplace_resale_terms(
         );
     }
 
+    // Reconciliation can retire the attempt or save an operator approval.
+    // Serialize it with listing and cancellation, after the chain read.
+    let lock = resale_lock(
+        &state.data_dir,
+        &launch.context.principal_id,
+        &ledger,
+        &token_id,
+    )
+    .await;
+    let _guard = lock.lock().await;
     let pending_attempt = if let Ok(Some(mut existing)) = load_resale_attempt(
         &state.data_dir,
         &launch.context.principal_id,
@@ -466,8 +479,21 @@ pub(in crate::api::gateway) async fn marketplace_resale_list(
                     );
                 };
                 if stage == "operator_approval" {
+                    let gateway = prepared["authority_gateway"].as_str().unwrap_or_default();
+                    if !is_evm_address_lowercase(gateway)
+                        || !is_evm_address_lowercase(&operative)
+                        || to != operative
+                    {
+                        return resale_error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "resale_prepare_invalid",
+                            "Could not verify the resale operator and contract.",
+                        );
+                    }
+                    // setApprovalForAll is independent of this listing's quantity,
+                    // price and lifetime. Both addresses fit without shortening.
                     let reason = format!(
-                        "Allow Elacity Marketplace to transfer copies of \"{title_label}\" when sold (step 1 of 2 — no funds spent; plus network gas)"
+                        "Let {gateway} transfer all your tokens on {operative} until you revoke permission. Gas applies"
                     );
                     let meta = json!({
                         "product_operation": PRODUCT_OP_RESALE_APPROVAL,
@@ -503,20 +529,21 @@ pub(in crate::api::gateway) async fn marketplace_resale_list(
                     }
                 } else if stage == "list_resale" {
                     let verb = if updating_existing {
-                        "Update resale listing of"
+                        "Update listing for"
                     } else {
                         "List"
                     };
-                    let reason = if updating_existing {
-                        format!(
-                            "{verb} \"{title_label}\" to {price_display} for {} ({reseller_pct} goes to your Earnings to withdraw, {royalty_pct} royalties; plus network gas)",
-                            copy_noun(&quantity),
-                        )
-                    } else {
-                        format!(
-                            "{verb} {} of \"{title_label}\" for {price_display} ({reseller_pct} goes to your Earnings to withdraw, {royalty_pct} royalties; plus network gas)",
-                            copy_noun(&quantity),
-                        )
+                    let Some(reason) = market_approval_reason(
+                        &format!("{verb} {} of", copy_noun(&quantity)),
+                        title_label,
+                        &operative,
+                        &format!(" at {price_display} each. You get {reseller_pct}, royalties {royalty_pct}. Gas applies"),
+                    ) else {
+                        return resale_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "resale_summary_too_long",
+                            "Wallet cannot display the full terms. Reduce the quantity or price.",
+                        );
                     };
                     let meta = json!({
                         "product_operation": PRODUCT_OP_RESALE_LIST,
@@ -1094,10 +1121,18 @@ pub(in crate::api::gateway) async fn marketplace_resale_cancel(
             let clean_title = sanitize_purchase_display_title(body.title.as_deref());
             let title_label = clean_title.as_deref().unwrap_or("protected item");
             let net_label = network_display_label(&source.chain_namespace, &source.network);
-            let reason = format!(
-                "Cancel resale listing of {} of \"{title_label}\" on {net_label} (plus network gas)",
-                copy_noun(&cancel_qty),
-            );
+            let Some(reason) = market_approval_reason(
+                &format!("Cancel listing for {} of", copy_noun(&cancel_qty)),
+                title_label,
+                &operative,
+                &format!(" on {net_label}. Transfer permission stays unchanged. Gas applies"),
+            ) else {
+                return resale_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "resale_summary_too_long",
+                    "Wallet cannot display the full cancellation terms. No request was sent.",
+                );
+            };
             let attempt_id = random_attempt_id();
             let meta = json!({
                 "product_operation": PRODUCT_OP_RESALE_CANCEL,

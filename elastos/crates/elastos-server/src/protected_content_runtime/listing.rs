@@ -2135,37 +2135,6 @@ pub(crate) fn decode_runtime_shared_content_identity(
 pub(crate) const RUNTIME_MARKET_ADOPTION_CONFLICT_MESSAGE: &str =
     "another listing already records this mint";
 
-/// R39: whether `package` sells exactly what `purchase` paid for -- the same
-/// item (chain, network, ledger, token, operative, KID) from the same seller at
-/// the same price, pay token and processor. Addresses compare without regard
-/// to case; quantity is availability, not a term.
-fn runtime_listing_sells_on_market_terms(
-    package: &RuntimePortableListingPackage,
-    purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
-) -> bool {
-    let item = &purchase.item;
-    let offer = &purchase.offer;
-    let same_address = |left: Option<&str>, right: Option<&str>| match (left, right) {
-        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
-        (None, None) => true,
-        _ => false,
-    };
-    package.chain_namespace == item.chain_namespace
-        && package.network == item.network
-        && package.ledger.eq_ignore_ascii_case(&item.ledger)
-        && package.token_id.eq_ignore_ascii_case(&item.token_id)
-        && package.operative.eq_ignore_ascii_case(&item.operative)
-        && crate::protected_content_market::normalize_runtime_market_kid(&package.content_access_id)
-            .is_some_and(|kid| item.kid.as_deref() == Some(kid.as_str()))
-        && package.seller_address.eq_ignore_ascii_case(&offer.seller)
-        && package.price == offer.price
-        && package.pay_token.eq_ignore_ascii_case(&offer.pay_token)
-        && same_address(
-            package.payment_processor.as_deref(),
-            offer.payment_processor.as_deref(),
-        )
-}
-
 #[path = "unlisted.rs"]
 mod unlisted;
 pub(crate) use unlisted::{bind_granted_listing, granted_viewer_listing};
@@ -2412,7 +2381,7 @@ pub(crate) fn record_runtime_custody_granted_purchase_if_absent(
 ///
 /// Nothing is written unless every check passed. Returns the listing record
 /// the purchase record is bound to: the adopted one, or (R39) the listing of
-/// the same mint this Home already held on the same terms.
+/// the same immutable asset this Home already held.
 pub(crate) async fn adopt_runtime_market_listing(
     data_dir: &Path,
     registry: &Arc<ProviderRegistry>,
@@ -2459,9 +2428,8 @@ pub(crate) async fn adopt_runtime_market_listing(
     )
     .await?;
     let draft_mint_id = parse_mint_id_hex(&expected.package.mint_id)?;
-    // The listing the purchase record binds to: the adopted one, or (R39) a
-    // listing of this same mint this Home already holds on exactly the terms
-    // the purchase paid.
+    // Keep the immutable asset and the settled offer separate. A listing
+    // already held here can be from a different seller or at another price.
     let expected = match load_runtime_custody_listing(data_dir, draft_mint_id)? {
         Some(existing)
             if existing.origin == expected.origin && existing.package == expected.package =>
@@ -2470,18 +2438,6 @@ pub(crate) async fn adopt_runtime_market_listing(
                 persist_runtime_custody_listing(data_dir, &expected)?;
             }
             expected
-        }
-        // R39: this Home already holds a listing of this mint -- imported from
-        // its published package, say -- on the very terms this purchase paid.
-        // The purchase opens through it, bound to its own package digest;
-        // nothing is overwritten.
-        Some(existing) if runtime_listing_sells_on_market_terms(&existing.package, purchase) => {
-            existing.validate()?;
-            tracing::debug!(
-                mint_id = %existing.package.mint_id,
-                "runtime custody: market purchase bound to the listing already held for its mint"
-            );
-            existing
         }
         // A granted listing states terms nobody offered, so the listing this
         // purchase paid on replaces it. The granted copies bound to it are
@@ -2494,8 +2450,9 @@ pub(crate) async fn adopt_runtime_market_listing(
             persist_runtime_custody_listing(data_dir, &expected)?;
             expected
         }
-        // Same immutable asset held from another seller/price (e.g. a resale):
-        // keep the held listing intact and bind the market purchase to it.
+        // R39: a matching offer alone cannot identify the asset. Check the
+        // same commitments for original sales and resales, then validate
+        // the complete held package, including any remote seal proof.
         Some(existing)
             if unlisted::runtime_listing_matches_market_asset(
                 &existing.package,

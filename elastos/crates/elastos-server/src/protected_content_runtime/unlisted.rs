@@ -173,5 +173,7 @@ pub(super) fn runtime_listing_matches_market_asset(
         && existing.content_key_commitment_base64 == expected.content_key_commitment_base64
         && existing.sealed_rights_policy_base64 == expected.sealed_rights_policy_base64
         && existing.pool_mint_share_b64 == expected.pool_mint_share_b64
-        && existing.remote_seal == expected.remote_seal
+        // Shared metadata omits the remote seal. The caller validates
+        // the held proof against the asset above before binding to it.
+        && (expected.remote_seal.is_none() || existing.remote_seal == expected.remote_seal)
 }

@@ -600,18 +600,24 @@ test("M8/M9/M10: checkHeldOfferStatus, terms_changed, accessUnknown, already_own
     assert.equal(h.sheetListing.accessState, "purchased");
   }
 
-  // M8: buyOffer on a checkOnly hold runs read-only checkHeldOfferStatus (0 buy_offer calls, 1 readMarketListing call).
-  {
+  // M8: an answer for another item leaves a read-only status check.
+  // The listing reports access, not the outcome of this payment.
+  for (const accessState of ["purchased", "creator", "available"]) {
     const h = makeBuyOfferHarness({
-      postImpl: async () => { throw new Error("must not call buy_offer"); },
+      postImpl: async () => ({ kind: "complete", assetUri: "elastos://other" }),
+      readImpl: async () => ({ legacy: false, listing: { ...h.sheetListing, accessState } }),
     });
     const key = h.apiH.offerPurchaseKey(h.sheetListing);
-    h.pendingH.set(key, { key, checkOnly: true, paused: true, checking: false, seller: SELLER });
     await h.apiH.buyOffer(h.sheetListing, h.sheetListing.offers[0]);
-    assert.equal(h.postCalls.length, 0);
+    assert.equal(h.pendingH.get(key)?.checkOnly, true);
+    assert.equal(h.postCalls.length, 1);
+    assert.equal(h.readCalls.length, 0);
+    await h.apiH.buyOffer(h.sheetListing, h.sheetListing.offers[0]);
+    assert.equal(h.postCalls.length, 1, "Checking status must not send another order");
     assert.equal(h.readCalls.length, 1);
     assert.equal(h.pendingH.size, 0);
-    assert.match(h.toastsH.at(-1).text, /Purchase confirmed/);
+    assert.doesNotMatch(h.toastsH.at(-1).text, /purchase confirmed|you now own/i);
+    assert.match(h.toastsH.at(-1).text, /check wallet/i);
   }
 
   // M9: terms_changed (changed price and withdrawn seller) updates catalog row and invalidates quote across reopen.

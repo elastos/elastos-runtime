@@ -609,13 +609,15 @@ async function runInboxHomeChromeSmoke() {
   // Inbox can only sign with a built-in wallet after a passkey, so Approve
   // appears only on a request the server marks as passkey-approvable. An
   // external wallet (MetaMask) request goes to Wallet instead.
-  for (const [passkeyApproval, expected] of [
+  for (const [passkeyApproval, expected, body = "Open protected content."] of [
     [undefined, ["Review in Wallet", "Reject"]],
     [true, ["Approve", "Review in Wallet", "Reject"]],
+    [true, ["Review in Wallet", "Reject"], 'List 1 copy of "Projection 404" at 6 USDC.'],
+    [true, ["Review in Wallet", "Reject"], "Withdraw 500 USDC."],
   ]) {
     context.fetch = async () => jsonResponse({ notifications: { entries: [{
       id: "entry-wallet-approval", kind: "wallet_approval_request", title: "Wallet approval request",
-      body: "runtime requests wallet approval for Open protected content.", severity: "attention", read: false,
+      body: `Marketplace requests wallet approval for ${body}`, severity: "attention", read: false,
       action_ref: { action_id: "wallet-approve-request:wallet-request-2" },
       ...(passkeyApproval === undefined ? {} : { passkey_approval: passkeyApproval }),
     }] } });
