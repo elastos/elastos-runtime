@@ -26,7 +26,7 @@ import { createLibraryActions } from "./actions.js?v=library-20261029b";
 import { createLibraryDialog } from "./dialog.js?v=download-progress-20261112";
 import { createLibraryEditor } from "./editor.js";
 import { bindLibraryEvents } from "./events.js";
-import { createLibraryMenu } from "./menu.js";
+import { createLibraryMenu } from "./menu.js?v=library-20261229b";
 import { createLibraryNavigation } from "./navigation.js";
 import { createLibraryPreview } from "./preview.js";
 import { createLibraryRealtime } from "./realtime.js";

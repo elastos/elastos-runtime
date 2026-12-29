@@ -166,6 +166,7 @@ function harness({ replies, now = 1_000_000, render = () => async () => ({ relea
   };
   const windowListeners = {};
   const windowObject = {
+    parent: {},
     addEventListener(name, handler) {
       (windowListeners[name] ||= []).push(handler);
     },
@@ -184,7 +185,7 @@ function harness({ replies, now = 1_000_000, render = () => async () => ({ relea
         body: JSON.parse(options.body),
         token: options.headers["x-elastos-home-token"],
       });
-      const reply = replies.shift();
+      const reply = await replies.shift();
       if (!reply) throw new Error("no reply queued");
       return {
         ok: reply.ok !== false,
@@ -194,8 +195,8 @@ function harness({ replies, now = 1_000_000, render = () => async () => ({ relea
     urlObject: { createObjectURL: () => "blob:x", revokeObjectURL() {} },
     render,
     nowSeconds: () => clock,
-    setTimeoutImpl: (handler) => {
-      timers.push(handler);
+    setTimeoutImpl: (handler, delay) => {
+      timers.push({ handler, delay });
       return timers.length;
     },
     clearTimeoutImpl: () => {},
@@ -217,11 +218,25 @@ function harness({ replies, now = 1_000_000, render = () => async () => ({ relea
     /** Runs every timer the controller set, the way a clock eventually would. */
     async tick() {
       const pending = timers.splice(0, timers.length);
-      for (const handler of pending) handler();
+      for (const { handler } of pending) handler();
       await new Promise((resolve) => setImmediate(resolve));
       await new Promise((resolve) => setImmediate(resolve));
     },
     pendingTimers: () => timers.length,
+    delays: () => timers.map(timer => timer.delay),
+    walletChanged() {
+      for (const handler of windowListeners.message || []) {
+        handler({
+          source: windowObject.parent,
+          origin: "null",
+          data: {
+            type: "elastos:runtime-events",
+            schema: "elastos.home.runtime-events/v1",
+            events: [{ kind: "wallet.requests.changed", scope: "wallet", at: clock }],
+          },
+        });
+      }
+    },
   };
 }
 
@@ -795,6 +810,46 @@ test("rights_expiry_shows_the_approval_stage_not_retry", async () => {
   assert.equal(opensOf(world).length, 3);
   assert.deepEqual(opensOf(world)[2].body, opensOf(world)[1].body);
   assert.equal(world.controller.getSession().viewerSessionHandle, RENEWED);
+});
+
+test("a Wallet change during a renewal retry wakes the same part exactly once", async () => {
+  const pending = { ok: false, payload: progressPayload() };
+  let answer;
+  const retry = new Promise(resolve => { answer = resolve; });
+  const world = harness({
+    replies: [
+      sizedOpenReply(2, 5),
+      sizedPartReply(0, OBJECT_CHUNK_BYTES),
+      renewalRequired(),
+      pending,
+      retry,
+      pending,
+      renewedOpenReply(2, 5),
+      renewedPartReply(1, 5),
+    ],
+  });
+  const opening = world.controller.open();
+  await settle();
+  assert.deepEqual(world.delays(), [2000]);
+  await world.tick();
+  assert.equal(opensOf(world).length, 3);
+  world.walletChanged();
+  world.walletChanged();
+  assert.equal(opensOf(world).length, 3, "one renewal at a time");
+  answer(pending);
+  await settle();
+  assert.deepEqual(world.delays(), [0], "a late pending reply must not delay approval");
+  await world.tick();
+  assert.deepEqual(world.delays(), [2000], "duplicate events coalesce and the normal delay returns");
+  await world.tick();
+  await opening;
+  assert.equal(opensOf(world).length, 5);
+  assert.equal(world.controller.getState().failed, false);
+  const reads = world.requests.filter(request => request.url.endsWith("read_viewer"));
+  assert.deepEqual(
+    reads.map(({ body }) => [body.chunk_index, body.viewer_session_handle]),
+    [[0, HANDLE], [1, HANDLE], [1, RENEWED]],
+  );
 });
 
 test("an early read error is not a reopen: no extra open, no Wallet", async () => {

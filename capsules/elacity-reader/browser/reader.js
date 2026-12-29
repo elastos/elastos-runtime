@@ -886,12 +886,21 @@ export function createReaderController({
     session = null;
     attempts = 0;
     resumeStage = "";
+    rightsApprovalWakeQueued = false;
     retryButton = null;
     try {
       await attemptOpen();
     } finally {
       restartInFlight = false;
     }
+  }
+
+  // A trusted Wallet event can arrive while Runtime is answering an open.
+  // Consume it once, only for the approval stage that was in flight.
+  function resumeDelay(stage, intervalMs) {
+    const immediate = stage === "rights_approval" && rightsApprovalWakeQueued;
+    rightsApprovalWakeQueued = false;
+    return immediate ? 0 : intervalMs;
   }
 
   /**
@@ -929,12 +938,10 @@ export function createReaderController({
     setStatus(waitingMessage(progress, nowSeconds()));
     showEmpty(waitingMessage(progress, nowSeconds()), approvalAction);
     cancelResume();
-    const delayMs = progress.stage === "rights_approval" && rightsApprovalWakeQueued ? 0 : policy.intervalMs;
-    if (progress.stage === "rights_approval") rightsApprovalWakeQueued = false;
     resumeTimer = setTimeoutImpl(() => {
       resumeTimer = null;
       void attemptOpen();
-    }, delayMs);
+    }, resumeDelay(progress.stage, policy.intervalMs));
     return true;
   }
 
@@ -1016,6 +1023,7 @@ export function createReaderController({
         cancelResume();
         resumeStage = "";
         attempts = 0;
+        rightsApprovalWakeQueued = false;
         const next = parseViewerOpenData(reply, mintId);
         session = next;
         if (!sameShape(next, stale)) throw new Error(FILE_UNAVAILABLE);
@@ -1052,7 +1060,7 @@ export function createReaderController({
             : null;
           showEmpty(waiting, approvalAction);
         }
-        await waitBeforeReopen(policy.intervalMs);
+        await waitBeforeReopen(resumeDelay(progress.stage, policy.intervalMs));
       }
     }
   }

@@ -1207,6 +1207,10 @@
       display: none;
       width: 218px;
       max-width: calc(100vw - 16px);
+      max-height: calc(100vh - 16px);
+      max-height: calc(100dvh - 16px);
+      overflow-y: auto;
+      overscroll-behavior: contain;
       border: 1px solid var(--line);
       border-radius: 7px;
       background: var(--menu-fill);
@@ -1223,10 +1227,43 @@
       right: calc(100% - 4px);
     }
 
-    .menu-entry:hover > .menu-submenu,
-    .menu-entry:focus-within > .menu-submenu,
+    .context-menu:not([data-submenu-side="inline"]) .menu-entry:hover > .menu-submenu,
+    .context-menu:not([data-submenu-side="inline"]) .menu-entry:focus-within > .menu-submenu,
     .menu-entry[data-open="true"] > .menu-submenu {
       display: block;
+    }
+
+    .context-menu[data-submenu-side="inline"] {
+      max-height: calc(100vh - 16px);
+      max-height: calc(100dvh - 16px);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+
+    .context-menu[data-submenu-side="inline"] .menu-submenu {
+      position: static;
+      top: auto;
+      left: auto;
+      right: auto;
+      width: auto;
+      max-width: none;
+      max-height: none;
+      overflow: visible;
+      border: 0;
+      border-radius: 0;
+      box-shadow: none;
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+      padding: 2px 0 4px;
+      background: color-mix(in srgb, var(--ink) 4%, transparent);
+    }
+
+    .context-menu[data-submenu-side="inline"] .menu-submenu .menu-item {
+      padding-left: 30px;
+    }
+
+    .context-menu[data-submenu-side="inline"] .menu-entry[data-open="true"] > .menu-item .menu-item-arrow {
+      transform: rotate(90deg);
     }
 
     .dialog-backdrop {
@@ -2070,4 +2107,18 @@
 
     :root[data-el-form-factor="phone"] .statusbar {
       padding-bottom: max(14px, env(safe-area-inset-bottom, 0px));
+    }
+
+    :root[data-el-form-factor="phone"] .context-menu {
+      width: min(260px, calc(100vw - 16px));
+    }
+
+    :root[data-el-form-factor="phone"] .context-menu .menu-item {
+      min-height: 44px;
+      font-size: 15px;
+      line-height: 20px;
+    }
+
+    :root[data-el-form-factor="phone"] .context-menu[data-submenu-side="inline"] .menu-submenu .menu-item {
+      padding-left: 32px;
     }
