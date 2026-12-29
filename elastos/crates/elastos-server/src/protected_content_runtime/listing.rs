@@ -2024,7 +2024,7 @@ pub(crate) async fn import_runtime_custody_listing(
             package,
         )
     };
-    let mut expected = RuntimeCustodyListingRecord {
+    let expected = RuntimeCustodyListingRecord {
         schema: RUNTIME_LISTING_SCHEMA_V1.to_string(),
         origin,
         package,
@@ -2040,51 +2040,17 @@ pub(crate) async fn import_runtime_custody_listing(
     let existing = stage
         .checked(load_runtime_custody_listing(data_dir, draft.mint_id()))?
         .filter(|existing| !existing.origin.is_granted());
-    if let Some(mut existing) = existing {
-        let source_added = match (&mut existing.origin, &mut expected.origin) {
-            (
-                RuntimeCustodyListingOrigin::Asset {
-                    asset_uri,
-                    source_listing,
+    let mint_id = expected.package.mint_id.clone();
+    if let Some(existing) = existing {
+        if let Some(merged) =
+            reconcile_imported_runtime_listing_record(existing, expected, &source_name).map_err(
+                |err| {
+                    stage.finish("conflict");
+                    err
                 },
-                RuntimeCustodyListingOrigin::Asset {
-                    asset_uri: expected_asset,
-                    source_listing: Some(source),
-                },
-            ) if runtime_adopted_asset_cid(asset_uri)
-                .is_some_and(|cid| Some(cid) == runtime_adopted_asset_cid(expected_asset)) =>
-            {
-                *expected_asset = asset_uri.clone();
-                // Earlier imports kept the verified source title, even if
-                // the optional source write was interrupted. Preserve the
-                // package digest. The full origin comparison below still
-                // rejects any conflicting source.
-                if existing.package.display_name == source_name {
-                    expected.package.display_name = source_name;
-                }
-                if source_listing.is_none() {
-                    *source_listing = Some(source.clone());
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-        if existing.schema != expected.schema
-            || existing.origin != expected.origin
-            || existing.package != expected.package
-            || (existing.availability.checked_at == expected.availability.checked_at
-                && existing.availability != expected.availability)
+            )?
         {
-            stage.finish("conflict");
-            anyhow::bail!("Runtime custody listing is invalid");
-        }
-        if source_added && expected.availability.checked_at < existing.availability.checked_at {
-            expected.availability = existing.availability.clone();
-        }
-        if source_added || expected.availability.checked_at > existing.availability.checked_at {
-            stage.checked(persist_runtime_custody_listing(data_dir, &expected))?;
+            stage.checked(persist_runtime_custody_listing(data_dir, &merged))?;
         }
     } else {
         stage.checked(persist_runtime_custody_listing(data_dir, &expected))?;
@@ -2093,9 +2059,78 @@ pub(crate) async fn import_runtime_custody_listing(
     Ok(json!({
         "schema": "elastos.library.runtime-custody-import/v1",
         "listing_uri": listing_uri,
-        "mint_id": expected.package.mint_id,
+        "mint_id": mint_id,
         "status": "verified",
     }))
+}
+
+pub(super) fn reconcile_imported_runtime_listing_record(
+    mut existing: RuntimeCustodyListingRecord,
+    mut expected: RuntimeCustodyListingRecord,
+    source_name: &str,
+) -> anyhow::Result<Option<RuntimeCustodyListingRecord>> {
+    let mut preserve_existing_package = false;
+    let source_added = match (&mut existing.origin, &mut expected.origin) {
+        (
+            RuntimeCustodyListingOrigin::Asset {
+                asset_uri,
+                source_listing,
+            },
+            RuntimeCustodyListingOrigin::Asset {
+                asset_uri: expected_asset,
+                source_listing: Some(source),
+            },
+        ) if runtime_adopted_asset_cid(asset_uri)
+            .is_some_and(|cid| Some(cid) == runtime_adopted_asset_cid(expected_asset)) =>
+        {
+            *expected_asset = asset_uri.clone();
+            // Earlier imports kept the verified source title, even if the
+            // optional source write was interrupted. Preserve the package
+            // digest. The full origin comparison below still rejects any
+            // conflicting source.
+            if existing.package.display_name == source_name {
+                expected.package.display_name = source_name.to_string();
+            }
+            let matches_held_asset = existing.package != expected.package
+                && unlisted::runtime_listing_matches_market_asset(
+                    &existing.package,
+                    &expected.package,
+                );
+            if source_listing.is_none() {
+                if matches_held_asset {
+                    preserve_existing_package = true;
+                }
+                *source_listing = Some(source.clone());
+                true
+            } else {
+                if source_listing.as_ref() == Some(source) && matches_held_asset {
+                    preserve_existing_package = true;
+                }
+                false
+            }
+        }
+        _ => false,
+    };
+    if preserve_existing_package {
+        existing.validate()?;
+        expected.package = existing.package.clone();
+    }
+    if existing.schema != expected.schema
+        || existing.origin != expected.origin
+        || existing.package != expected.package
+        || (existing.availability.checked_at == expected.availability.checked_at
+            && existing.availability != expected.availability)
+    {
+        anyhow::bail!("Runtime custody listing is invalid");
+    }
+    if source_added && expected.availability.checked_at < existing.availability.checked_at {
+        expected.availability = existing.availability.clone();
+    }
+    if source_added || expected.availability.checked_at > existing.availability.checked_at {
+        Ok(Some(expected))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Decode the `content_identity_base64` a shared document's ElastOS

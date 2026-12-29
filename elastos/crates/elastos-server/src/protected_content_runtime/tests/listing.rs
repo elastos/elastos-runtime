@@ -1085,6 +1085,90 @@ fn adopted_source_provenance_preserves_old_bytes_and_local_package_identity() {
     }
 }
 
+#[test]
+fn import_reconciles_multi_copy_source_onto_adopted_listing_and_rejects_conflicts() {
+    let mut adopted = adopted_listing_record_for_test();
+    adopted.package.quantity = "0x1".to_string();
+    adopted.validate().unwrap();
+    let held_digest = adopted.portable_package_digest();
+    let asset_uri = match &adopted.origin {
+        super::super::RuntimeCustodyListingOrigin::Asset { asset_uri, .. } => asset_uri.clone(),
+        _ => unreachable!(),
+    };
+    let source = super::super::RuntimeSourceListing {
+        listing_uri: format!("elastos://{}", adopted.package.content_cid),
+        package_sha256: "cd".repeat(32),
+    };
+    let mut incoming = adopted.clone();
+    incoming.origin = super::super::RuntimeCustodyListingOrigin::Asset {
+        asset_uri: asset_uri.clone(),
+        source_listing: Some(source.clone()),
+    };
+    incoming.package.quantity = "0x3".to_string();
+
+    // 1) Multi-copy Creator package (0x3) attaches cleanly onto adopted copy (0x1)
+    //    while preserving the held package digest.
+    let merged = super::super::reconcile_imported_runtime_listing_record(
+        adopted.clone(),
+        incoming.clone(),
+        "Creator Source Filename.mp4",
+    )
+    .expect("matching asset with different quantity should reconcile")
+    .expect("attaching source_listing should persist");
+    assert_eq!(merged.package.quantity, "0x1");
+    assert_eq!(merged.portable_package_digest(), held_digest);
+    assert_eq!(
+        merged.origin.listing_uri(),
+        Some(source.listing_uri.as_str())
+    );
+
+    // 2) Re-importing the exact same source stays idempotent (and keeps digest if newer).
+    assert!(super::super::reconcile_imported_runtime_listing_record(
+        merged.clone(),
+        incoming.clone(),
+        "Creator Source Filename.mp4",
+    )
+    .expect("re-import of same source must succeed")
+    .is_none());
+    let mut newer_incoming = incoming.clone();
+    newer_incoming.availability.checked_at += 10;
+    let refreshed = super::super::reconcile_imported_runtime_listing_record(
+        merged.clone(),
+        newer_incoming,
+        "Creator Source Filename.mp4",
+    )
+    .expect("newer availability check of same source must succeed")
+    .expect("newer availability should persist");
+    assert_eq!(refreshed.package.quantity, "0x1");
+    assert_eq!(refreshed.portable_package_digest(), held_digest);
+
+    // 3) Conflicting source_listing on the same mint is rejected.
+    let mut other_source = incoming.clone();
+    other_source.origin = super::super::RuntimeCustodyListingOrigin::Asset {
+        asset_uri,
+        source_listing: Some(super::super::RuntimeSourceListing {
+            listing_uri: format!("elastos://{}", adopted.package.content_cid),
+            package_sha256: "ef".repeat(32),
+        }),
+    };
+    assert!(super::super::reconcile_imported_runtime_listing_record(
+        merged,
+        other_source,
+        "Creator Source Filename.mp4",
+    )
+    .is_err());
+
+    // 4) Tampered cryptographic commitment on the same mint is rejected even before source_listing.
+    let mut tampered = incoming;
+    tampered.package.content_key_commitment_base64 = "AAAA".to_string();
+    assert!(super::super::reconcile_imported_runtime_listing_record(
+        adopted,
+        tampered,
+        "Creator Source Filename.mp4",
+    )
+    .is_err());
+}
+
 /// A granted listing is an adopted one on zero terms nobody offered: it
 /// states nothing else, and travels nowhere.
 #[test]
