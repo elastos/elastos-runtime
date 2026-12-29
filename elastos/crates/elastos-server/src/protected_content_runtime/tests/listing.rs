@@ -1140,7 +1140,13 @@ fn import_reconciles_multi_copy_source_onto_adopted_listing_and_rejects_conflict
             "Creator Source Filename.mp4",
         )
         .expect("the verified source filename is a valid earlier title");
-        if held.origin.listing_uri().is_none() {
+        if matches!(
+            &held.origin,
+            super::super::RuntimeCustodyListingOrigin::Asset {
+                source_listing: None,
+                ..
+            }
+        ) {
             let saved = saved.expect("repair the missing source");
             assert_eq!(
                 saved.origin.listing_uri(),
