@@ -12,10 +12,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const helperPath =
   process.env.ELASTOS_PLAYWRIGHT_HELPER ||
   path.resolve(__dirname, '../../product-smoke-browser.mjs');
-const { requireProductSmokePlaywright, productSmokeLaunchOptions } = await import(
-  pathToFileURL(helperPath).href
-);
-const { chromium } = requireProductSmokePlaywright();
+const smokeHelper = await import(pathToFileURL(helperPath).href);
+const { chromium } = smokeHelper.requireProductSmokePlaywright();
+const { productSmokeLaunchOptions } = smokeHelper;
 
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const switchTo = async (frame, selector) => {
