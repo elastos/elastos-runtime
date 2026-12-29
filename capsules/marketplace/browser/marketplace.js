@@ -4659,6 +4659,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const override = overrideFromListing(listing);
     if (override) {
       setCardOverride(listing.item, override);
+    } else if (listing.accessState === "available" && !listing.accessUnknown) {
+      setCardOverride(listing.item, "no_access");
+      const key = cardIdentityKey(listing.item);
+      for (const local of state.mediaListings) {
+        if (local.ledger && cardIdentityKey(local) === key && local.accessState === "purchased") {
+          local.accessState = "available";
+        }
+      }
     }
   }
 
@@ -5540,7 +5548,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         openMedia(local.mintId);
         return;
       }
-      if (localCopyFor(row) || cardOverrides.get(row) === "already_owned") {
+      const override = cardOverrides.get(row);
+      if (override !== "no_access" && (localCopyFor(row) || override === "already_owned")) {
         await openCatalogItem(ledger, tokenId);
         return;
       }

@@ -229,6 +229,8 @@ async fn buy_offer_refuses_the_buyers_own_offer() {
 #[tokio::test]
 async fn buy_offer_refuses_an_item_this_person_already_owns() {
     let env = buy_env().await;
+    // Active owner on chain: live check confirms access and refuses repurchase.
+    env.chain.lock().unwrap().has_access = true;
     crate::protected_content_runtime::persist_runtime_custody_purchase(
         env._dir.path(),
         &completed_listing_purchase(&env.authority.principal_id, &env.buyer_address),
@@ -238,7 +240,6 @@ async fn buy_offer_refuses_an_item_this_person_already_owns() {
     assert_refused(&answer, "already_owned");
     assert_eq!(env.wallet_transaction_requests().await, 0);
     assert!(env.market_purchase().is_none());
-    assert!(chain_ops(&env, "resolve_protected_content_purchase_access").is_empty());
 }
 
 /// D1: a buy runs no read-side check. The content plane answers nothing but
@@ -963,6 +964,7 @@ async fn buy_offer_writes_the_capsule_parser_fixture() {
     answers.insert("complete".into(), answer["data"].clone());
 
     let env = buy_env().await;
+    env.chain.lock().unwrap().has_access = true;
     crate::protected_content_runtime::persist_runtime_custody_purchase(
         env._dir.path(),
         &completed_listing_purchase(&env.authority.principal_id, &env.buyer_address),
@@ -2575,4 +2577,81 @@ async fn buy_offer_refuses_zero_gas_erc20_buyer_before_any_wallet_request() {
         answer["buy_progress"]["stage"], "allowance_approval",
         "{answer}"
     );
+}
+
+/// Former-owner repurchase (#788): a historical completed purchase is distinct
+/// from current on-chain ownership. Active owners still get duplicate-payment
+/// protection, chain errors fail closed, pending attempts resume unchanged, and
+/// former owners whose access transferred archive their prior record and buy
+/// again with a fresh attempt_id and fresh explicit Wallet consent.
+#[tokio::test]
+async fn buy_offer_distinguishes_former_owner_from_active_owner_and_preserves_history() {
+    let env = buy_env().await;
+    let body = native_buy_body();
+
+    // 1) Initial purchase completes with on-chain access granted.
+    let (_, ask1) = env.buy_offer(body.clone()).await;
+    assert_eq!(ask1["buy_progress"]["stage"], "purchase_approval", "{ask1}");
+    let first = env.market_purchase().expect("first attempt recorded");
+    // While Pending and has_access == false, pressing Buy again resumes without duplicating.
+    let (_, resume_pending) = env.buy_offer(body.clone()).await;
+    assert_eq!(resume_pending["buy_progress"]["stage"], "purchase_approval");
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+    assert_eq!(env.market_purchase().unwrap().attempt_id, first.attempt_id);
+
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().has_access = true;
+    let (_, done1) = env.buy_offer(body.clone()).await;
+    assert_eq!(done1["status"], "ok", "{done1}");
+
+    // 2) Active owner (Complete + has_access == true): duplicate-payment protected.
+    let (_, owned_again) = env.buy_offer(body.clone()).await;
+    assert_eq!(owned_again["status"], "ok", "{owned_again}");
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+
+    // 3) Chain error on completed record fails closed (0 new Wallet tx, record kept).
+    env.chain.lock().unwrap().has_access = false;
+    env.chain.lock().unwrap().access_unanswered = true;
+    let (_, err_answer) = env.buy_offer(body.clone()).await;
+    assert_eq!(err_answer["code"], "library_error", "{err_answer}");
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+    assert_eq!(env.market_purchase().unwrap().attempt_id, first.attempt_id);
+
+    // 4) Former owner (Complete + has_access == false): old record archived in
+    // history/, fresh attempt_id created, fresh explicit Wallet approval raised.
+    env.chain.lock().unwrap().access_unanswered = false;
+    let (_, rebuy_ask) = env.buy_offer(body.clone()).await;
+    assert_eq!(rebuy_ask["buy_progress"]["stage"], "purchase_approval", "{rebuy_ask}");
+    assert_eq!(env.wallet_transaction_requests().await, 2);
+    let second = env.market_purchase().expect("second attempt recorded");
+    assert_ne!(second.attempt_id, first.attempt_id);
+
+    let history_root = env._dir.path().join("protected-content/market-purchases");
+    let mut archived_found = false;
+    for entry in std::fs::read_dir(&history_root).unwrap().flatten() {
+        let hist_dir = entry.path().join("history");
+        if hist_dir.is_dir() {
+            for h in std::fs::read_dir(&hist_dir).unwrap().flatten() {
+                let raw: Value =
+                    serde_json::from_slice(&std::fs::read(h.path()).unwrap()).unwrap();
+                if raw["attempt_id"] == json!(first.attempt_id) {
+                    archived_found = true;
+                }
+            }
+        }
+    }
+    assert!(archived_found, "previous completed purchase must remain archived in history/");
+
+    // 5) Listing-package completed purchase with has_access == false also archives cleanly.
+    let env2 = buy_env().await;
+    let prior_listing = completed_listing_purchase(&env2.authority.principal_id, &env2.buyer_address);
+    crate::protected_content_runtime::persist_runtime_custody_purchase(
+        env2._dir.path(),
+        &prior_listing,
+    )
+    .unwrap();
+    let (_, rebuy_listing) = env2.buy_offer(native_buy_body()).await;
+    assert_eq!(rebuy_listing["buy_progress"]["stage"], "purchase_approval", "{rebuy_listing}");
+    assert_eq!(env2.wallet_transaction_requests().await, 1);
+    assert!(env2._dir.path().join("protected-content/purchases-history").is_dir());
 }

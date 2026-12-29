@@ -2298,6 +2298,76 @@ fn remove_runtime_custody_purchase_if(
     }
 }
 
+/// Archive a completed or granted listing-package purchase record into the
+/// sibling `protected-content/purchases-history/<principal_hash>/` directory
+/// and remove the active slot when on-chain access is no longer held.
+///
+/// Only runs under the purchase lock and ONLY when the on-disk record matches
+/// `record` and is `Complete` or `Granted`. Never touches `Pending`.
+pub(crate) fn archive_completed_runtime_custody_purchase(
+    data_dir: &Path,
+    record: &RuntimeCustodyPurchaseRecord,
+) -> anyhow::Result<bool> {
+    let mint_id = parse_mint_id_hex(&record.mint_id)?;
+    let lock_path = runtime_purchase_lock_path(data_dir, &record.principal_id);
+    #[cfg(unix)]
+    if let Some(parent) = lock_path.parent() {
+        ensure_owner_only_runtime_storage_parent(parent)?;
+    }
+    #[cfg(not(unix))]
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _lock = ExclusiveFileLock::acquire(&lock_path)?;
+    #[cfg(test)]
+    let _lock_test_probe = RuntimePurchaseLockTestProbe::enter(lock_path.clone());
+    let Some(current) = load_runtime_custody_purchase(data_dir, &record.principal_id, mint_id)?
+    else {
+        return Ok(false);
+    };
+    let is_terminal_owned = matches!(
+        current.progress,
+        RuntimeCustodyPurchaseProgress::Complete { .. }
+            | RuntimeCustodyPurchaseProgress::Granted { .. }
+    );
+    if !is_terminal_owned
+        || current.created_at != record.created_at
+        || current.acquisition_stage.effect_id != record.acquisition_stage.effect_id
+        || current.attempt_id != record.attempt_id
+    {
+        return Ok(false);
+    }
+    let path = runtime_purchase_path(data_dir, &record.principal_id, mint_id);
+    let mut file = open_owner_only_runtime_record_file(&path)?;
+    let mut raw_bytes = Vec::new();
+    file.read_to_end(&mut raw_bytes)?;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(record.principal_id.as_bytes());
+    let principal_hash = hex::encode(hasher.finalize());
+    let history_dir = data_dir
+        .join("protected-content/purchases-history")
+        .join(principal_hash);
+    #[cfg(unix)]
+    ensure_owner_only_runtime_storage_parent(&history_dir)?;
+    #[cfg(not(unix))]
+    fs::create_dir_all(&history_dir)?;
+    let archive_name = if let Some(attempt_id) = current.attempt_id.as_deref() {
+        format!("{}-{attempt_id}.json", current.mint_id)
+    } else {
+        format!("{}-{}.json", current.mint_id, current.created_at)
+    };
+    let archive_path = history_dir.join(archive_name);
+    if archive_path.parent() != Some(history_dir.as_path()) {
+        anyhow::bail!("Runtime custody purchase history path is invalid");
+    }
+    write_owner_only_bytes(&archive_path, &raw_bytes)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn parse_mint_id_hex(value: &str) -> anyhow::Result<Digest32> {
     let bytes = decode_hex_bytes(value)
         .map_err(|_| anyhow::anyhow!("Runtime custody mint identity is invalid"))?;

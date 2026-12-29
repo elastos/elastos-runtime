@@ -423,3 +423,138 @@ fn runtime_market_buy_unavailable_for_reconcile(line: u32) -> anyhow::Error {
     anyhow::anyhow!("{}:{line}", file!())
         .context(crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE)
 }
+
+/// Checks current on-chain access for `buyer_account` against `item` (by proven
+/// KID when present, else by item key), failing closed if the chain cannot
+/// answer so historical completed records never trigger an accidental re-buy.
+pub(super) async fn buyer_currently_has_chain_access(
+    state: &GatewayState,
+    item: &crate::protected_content_market::RuntimeMarketItem,
+    buyer_account: &RuntimeCustodyCreatorAccount,
+    request_id: &str,
+) -> anyhow::Result<bool> {
+    let access = match item.kid.as_deref() {
+        Some(kid) => {
+            resolve_runtime_custody_item_access(
+                state,
+                &item.chain_namespace,
+                &item.network,
+                kid,
+                buyer_account,
+                request_id,
+            )
+            .await
+        }
+        None => resolve_runtime_market_item_access(state, item, buyer_account, request_id).await,
+    }
+    .map_err(|_| runtime_market_buy_unavailable_for_reconcile(line!()))?;
+    Ok(access.is_some())
+}
+
+/// Archives any completed/granted listing-package purchase for `item` when the
+/// caller has already proven `buyer_account` no longer holds on-chain access.
+pub(super) fn archive_terminal_listing_purchase_for_item(
+    data_dir: &std::path::Path,
+    principal_id: &str,
+    item: &crate::protected_content_market::RuntimeMarketItem,
+) -> anyhow::Result<()> {
+    if let Some(listing_purchase) =
+        crate::protected_content_runtime::load_runtime_custody_purchase_for_chain_item(
+            data_dir,
+            principal_id,
+            &item.chain_namespace,
+            &item.ledger,
+            &item.token_id,
+        )?
+    {
+        if matches!(
+            listing_purchase.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+                | crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Granted { .. }
+        ) {
+            let _ = crate::protected_content_runtime::archive_completed_runtime_custody_purchase(
+                data_dir,
+                &listing_purchase,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks whether a terminal listing-package purchase still reflects live
+/// on-chain ownership. If not, archives both the listing record and any
+/// completed market record for the same chain item, returning `Ok(false)` so
+/// the caller can proceed with a fresh purchase and fresh explicit consent.
+pub(super) async fn terminal_listing_purchase_still_owned(
+    state: &GatewayState,
+    principal_id: &str,
+    item: &crate::protected_content_market::RuntimeMarketItem,
+    existing: &crate::protected_content_runtime::RuntimeCustodyPurchaseRecord,
+    buyer_account: &RuntimeCustodyCreatorAccount,
+) -> anyhow::Result<bool> {
+    let check_id = format!("listing-purchase-recheck:{}", existing.mint_id);
+    if buyer_currently_has_chain_access(state, item, buyer_account, &check_id).await? {
+        return Ok(true);
+    }
+    let _ = crate::protected_content_runtime::archive_completed_runtime_custody_purchase(
+        &state.data_dir,
+        existing,
+    )
+    .map_err(|_| runtime_market_buy_unavailable_for_reconcile(line!()))?;
+    if let Some(market_purchase) =
+        crate::protected_content_market::load_runtime_market_purchase_by_key(
+            &state.data_dir,
+            principal_id,
+            &item.chain_namespace,
+            &item.ledger,
+            &item.token_id,
+        )
+        .map_err(|_| runtime_market_buy_unavailable_for_reconcile(line!()))?
+    {
+        if matches!(
+            market_purchase.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+        ) {
+            let _ = crate::protected_content_market::archive_completed_runtime_market_purchase(
+                &state.data_dir,
+                principal_id,
+                &market_purchase.item,
+                &market_purchase.attempt_id,
+            )
+            .map_err(|_| runtime_market_buy_unavailable_for_reconcile(line!()))?;
+        }
+    }
+    Ok(false)
+}
+
+/// Checks whether a cross-path market purchase record blocks a listing-package
+/// `buy`. Pending attempts always block; completed ones block only while the
+/// buyer still holds live on-chain access (otherwise archived for history).
+pub(super) async fn listing_buy_market_record_blocks(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    principal_id: &str,
+    item: &crate::protected_content_market::RuntimeMarketItem,
+    market_purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
+) -> anyhow::Result<bool> {
+    if !matches!(
+        market_purchase.progress,
+        crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+    ) {
+        return Ok(true);
+    }
+    let buyer_account =
+        resolve_runtime_custody_buyer_account(state, authority, &item.chain_namespace).await?;
+    let check_id = format!("listing-market-recheck:{}", market_purchase.attempt_id);
+    if buyer_currently_has_chain_access(state, item, &buyer_account, &check_id).await? {
+        return Ok(true);
+    }
+    let _ = crate::protected_content_market::archive_completed_runtime_market_purchase(
+        &state.data_dir,
+        principal_id,
+        &market_purchase.item,
+        &market_purchase.attempt_id,
+    )
+    .map_err(|_| runtime_market_buy_unavailable_for_reconcile(line!()))?;
+    Ok(false)
+}

@@ -1370,9 +1370,33 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
     .ok_or_else(purchase_denied_missing!())?;
     let profile_did = profile.document().profile_did.clone();
     let now = crate::auth::now_ts();
+    let mut persisted_purchase = persisted_purchase;
     let existing_buyer_account = if let Some(existing) = persisted_purchase.as_ref() {
-        // A copy the chain granted is already held: nothing is bought.
-        if matches!(
+        let is_terminal = matches!(
+            existing.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Granted { .. }
+                | crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+        );
+        validate_wallet_evm_address(&existing.address, "buyer").map_err(purchase_denied!())?;
+        let buyer_account = RuntimeCustodyCreatorAccount {
+            account_id: existing.account_id.clone(),
+            address: existing.address.clone(),
+            external_signer: false,
+            connector_id: None,
+        };
+        if is_terminal
+            && !super::gateway_marketplace_buy_reconcile::terminal_listing_purchase_still_owned(
+                state,
+                &input.principal_id,
+                &item,
+                existing,
+                &buyer_account,
+            )
+            .await?
+        {
+            persisted_purchase = None;
+            None
+        } else if matches!(
             existing.progress,
             crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Granted { .. }
         ) {
@@ -1380,39 +1404,24 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
                 RuntimeMarketBuyRefusal::AlreadyOwned,
                 line!(),
             ));
+        } else {
+            let expected_identity = RuntimeCustodyExpectedPurchaseIdentity {
+                principal_id: &input.principal_id,
+                profile_did: &profile_did,
+                mint_id_hex: &input.mint_id,
+                content_id: &listing.content_id,
+                content_cid: &listing.content_cid,
+                listing_sha256: &listing_sha256,
+                listing,
+                buyer_account: &buyer_account,
+            };
+            validate_runtime_custody_purchase_record_identity(existing, &expected_identity)?;
+            if is_terminal {
+                return Ok(runtime_custody_buy_terminal_response(existing));
+            }
+            Some(buyer_account)
         }
-        validate_wallet_evm_address(&existing.address, "buyer").map_err(purchase_denied!())?;
-        let buyer_account = RuntimeCustodyCreatorAccount {
-            account_id: existing.account_id.clone(),
-            address: existing.address.clone(),
-            // Rebuilt from the recorded purchase, which stores the identity and
-            // not the wallet surface it came from. Nothing downstream of here
-            // raises a pending answer for this account, so the signer fields
-            // stay at the value that claims the least.
-            external_signer: false,
-            connector_id: None,
-        };
-        let expected_identity = RuntimeCustodyExpectedPurchaseIdentity {
-            principal_id: &input.principal_id,
-            profile_did: &profile_did,
-            mint_id_hex: &input.mint_id,
-            content_id: &listing.content_id,
-            content_cid: &listing.content_cid,
-            listing_sha256: &listing_sha256,
-            listing,
-            buyer_account: &buyer_account,
-        };
-        validate_runtime_custody_purchase_record_identity(existing, &expected_identity)?;
-        if matches!(
-            existing.progress,
-            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
-        ) {
-            return Ok(runtime_custody_buy_terminal_response(existing));
-        }
-        Some(buyer_account)
     } else {
-        // R29, early: a market purchase already holds this item. Checked again,
-        // under the lock, when the purchase is recorded below.
         if let Some(market_purchase) =
             crate::protected_content_market::load_runtime_market_purchase_by_key(
                 &state.data_dir,
@@ -1423,10 +1432,20 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
             )
             .map_err(purchase_unavailable!())?
         {
-            return Err(runtime_listing_market_purchase_refusal(
+            if super::gateway_marketplace_buy_reconcile::listing_buy_market_record_blocks(
+                state,
+                authority,
+                &input.principal_id,
+                &item,
                 &market_purchase,
-                line!(),
-            ));
+            )
+            .await?
+            {
+                return Err(runtime_listing_market_purchase_refusal(
+                    &market_purchase,
+                    line!(),
+                ));
+            }
         }
         None
     };

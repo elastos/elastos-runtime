@@ -755,6 +755,57 @@ pub(crate) fn retire_runtime_market_purchase(
     })
 }
 
+/// Archive a completed market purchase record to `<principal_dir>/history/`
+/// and remove the active slot so a former owner whose on-chain access ended
+/// can make a fresh purchase without losing historical payment evidence.
+///
+/// Only runs under the principal's exclusive lock and ONLY when the on-disk
+/// record is `expected_attempt_id` and `Complete`. Never touches `Pending`.
+pub(crate) fn archive_completed_runtime_market_purchase(
+    data_dir: &Path,
+    principal_id: &str,
+    item: &RuntimeMarketItem,
+    expected_attempt_id: &str,
+) -> anyhow::Result<bool> {
+    item.validate()?;
+    with_runtime_market_purchase_lock(data_dir, principal_id, || {
+        let Some(current) = load_runtime_market_purchase(data_dir, principal_id, item)? else {
+            return Ok(false);
+        };
+        if current.attempt_id != expected_attempt_id
+            || !matches!(
+                current.progress,
+                RuntimeCustodyPurchaseProgress::Complete { .. }
+            )
+        {
+            return Ok(false);
+        }
+        let path = runtime_market_purchase_path(data_dir, principal_id, item)?;
+        let mut file = open_owner_only_runtime_record_file(&path)?;
+        let mut raw_bytes = Vec::new();
+        file.read_to_end(&mut raw_bytes)?;
+        let stem = item.record_stem()?;
+        let history_dir = data_dir
+            .join(RUNTIME_MARKET_PURCHASE_ROOT)
+            .join(runtime_market_purchase_principal_hash(principal_id))
+            .join("history");
+        #[cfg(unix)]
+        ensure_owner_only_runtime_storage_parent(&history_dir)?;
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&history_dir)?;
+        let archive_path = history_dir.join(format!("{stem}-{expected_attempt_id}.json"));
+        if archive_path.parent() != Some(history_dir.as_path()) {
+            anyhow::bail!("Runtime market purchase history path is invalid");
+        }
+        write_owner_only_bytes(&archive_path, &raw_bytes)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    })
+}
+
 /// What adoption achieved for a completed market purchase. Never a purchase
 /// failure: every arm leaves the purchase exactly as complete as it was.
 #[derive(Debug, Clone, PartialEq, Eq)]

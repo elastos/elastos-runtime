@@ -1827,8 +1827,7 @@ async fn market_listing_access_state(
 ) -> (&'static str, bool) {
     let principal_id = authority.verified_context().principal_id();
     let mut unknown = false;
-    // This person's own listing of the item: minted here, or bought through
-    // the existing listing path.
+    let mut local_purchased = false;
     match crate::protected_content_runtime::runtime_custody_listing_chain_index(
         &state.data_dir,
         principal_id,
@@ -1841,7 +1840,7 @@ async fn market_listing_access_state(
             }) {
                 match local.access_state.as_str() {
                     "creator" => return ("creator", false),
-                    "purchased" => return ("purchased", false),
+                    "purchased" => local_purchased = true,
                     _ => {}
                 }
             }
@@ -1851,35 +1850,37 @@ async fn market_listing_access_state(
             unknown = true;
         }
     }
-    // A market purchase this person completed.
-    match crate::protected_content_market::load_runtime_market_purchase(
-        &state.data_dir,
-        principal_id,
-        item,
-    ) {
-        Ok(Some(record))
-            if matches!(
-                record.progress,
-                crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
-            ) =>
-        {
-            return ("purchased", false);
-        }
-        Ok(_) => {}
-        Err(error) => {
-            tracing::warn!(%error, "market listing could not read the market purchase");
-            unknown = true;
+    if !local_purchased {
+        match crate::protected_content_market::load_runtime_market_purchase(
+            &state.data_dir,
+            principal_id,
+            item,
+        ) {
+            Ok(Some(record))
+                if matches!(
+                    record.progress,
+                    crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+                ) =>
+            {
+                local_purchased = true;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "market listing could not read the market purchase");
+                unknown = true;
+            }
         }
     }
-    // The chain's own answer for this Home's buyer account.
+    // Verify current on-chain access for buyer purchases (distinguishes former
+    // owners after resale transfer from current owners).
     let Some(account) = account else {
-        return ("available", true);
+        return if local_purchased {
+            ("purchased", true)
+        } else {
+            ("available", true)
+        };
     };
     let request_id = format!("market-listing:{}:{}", item.ledger, item.token_id);
-    // By the proven KID, or -- when the KID is unproven (R46) -- by the item
-    // itself (R50), which needs no document (D4, STAB-23). `Ok(None)` is the
-    // chain saying no; a chain that could not answer is an error, and the
-    // object says it does not know rather than "available".
     let access = match item.kid.as_deref() {
         Some(kid) => {
             resolve_runtime_custody_item_access(
@@ -1899,7 +1900,11 @@ async fn market_listing_access_state(
         Ok(None) => ("available", unknown),
         Err(error) => {
             tracing::debug!(%error, "market listing purchase access unavailable");
-            ("available", true)
+            if local_purchased {
+                ("purchased", true)
+            } else {
+                ("available", true)
+            }
         }
     }
 }
