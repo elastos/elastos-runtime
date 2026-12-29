@@ -66,7 +66,7 @@ function startServer() {
     }
     if (url.pathname === "/") {
       response.writeHead(200, { "content-type": "text/html" });
-      response.end('<!doctype html><html><head><link rel="stylesheet" href="/marketplace.css"><link rel="stylesheet" href="/media-studio.css"></head><body><div id="card"></div><main class="media-studio"><div class="grid videos" id="videos" style="width:640px"></div></main></body></html>');
+      response.end('<!doctype html><html><head><link rel="stylesheet" href="/elastos-ui.css"><link rel="stylesheet" href="/marketplace.css"><link rel="stylesheet" href="/media-studio.css"></head><body><div id="card"></div><main class="media-studio"><div class="grid videos" id="videos" style="width:640px"></div></main></body></html>');
       return;
     }
     const path = join(browserRoot, url.pathname);
@@ -362,6 +362,50 @@ async function run() {
     assert(coverless.glyph !== "rgb(58, 62, 74)" && coverless.glyph !== coverless.surface,
       "The placeholder glyph is drawn in the theme's secondary text colour", coverless);
     assert(coverless.badge === "VIDEO", "A wildcard MIME's badge names its kind", coverless);
+    await page.evaluate(() => document.querySelector("#card").replaceChildren());
+    // A state's text and button stay inside the card, beside or under the
+    // price, on the narrowest shelf cards (marketplace.js SHELF_CARD_WIDTH).
+    for (const [kind, width, formFactor] of [
+      ["video", 300, "desktop"], ["doc", 196, "desktop"], ["video", 300, "phone"], ["doc", 196, "phone"],
+    ]) {
+      for (const entry of cases) {
+        const fit = await page.evaluate(async ({ entry, ledger, kind, width, formFactor }) => {
+          const { catalogCardControl, catalogSecondaryActions, cardMenuMarkup } = await import("/src/market-card.js");
+          const { effectiveCardAction } = await import("/src/card-overrides.js");
+          const listing = { ledger, tokenId: "0x3e", ...entry.row };
+          const override = entry.ctx.override || "";
+          const action = effectiveCardAction(listing, override);
+          const size = kind === "doc" ? "btn-sm" : "";
+          document.documentElement.dataset.elFormFactor = formFactor;
+          const grid = document.querySelector("#videos");
+          grid.className = `grid shelf ${kind}s`;
+          grid.style.width = `${width}px`;
+          grid.innerHTML = `<article class="card ${kind} store-row-media">
+            <div class="card-foot">
+              <div><div class="price">0.1654 <small>USDC</small></div>${kind === "doc" ? "" : '<div class="stock">10 available</div>'}</div>
+              <div class="card-actions">${cardMenuMarkup(catalogSecondaryActions({ action, override }), { trigger: "", size })}${
+                catalogCardControl(listing, { ...entry.ctx, size, override, action })}</div>
+            </div>
+          </article>`;
+          await document.fonts.ready;
+          const card = grid.querySelector(".card").getBoundingClientRect();
+          const parts = [...grid.querySelectorAll(".card-foot .price, .card-actions > *")].map((node) => {
+            const box = node.getBoundingClientRect();
+            return {
+              text: node.textContent.trim().slice(0, 40),
+              left: Math.round(box.left - card.left),
+              right: Math.round(card.right - box.right),
+              clipped: node.scrollWidth > node.clientWidth + 1 || node.scrollHeight > node.clientHeight + 1,
+            };
+          });
+          return { width: card.width, parts };
+        }, { entry, ledger: LEDGER, kind, width, formFactor });
+        assert(fit.width === width, `${entry.name}: the ${kind} card is ${width}px wide`, fit);
+        assert(fit.parts.every((part) => part.left >= 0 && part.right >= 0 && !part.clipped),
+          `${entry.name}: nothing is cut off on a ${formFactor} ${kind} card`, fit);
+      }
+    }
+    await page.evaluate(() => delete document.documentElement.dataset.elFormFactor);
     assert(pageErrors.length === 0, "The card module must render without page errors.", pageErrors);
   } finally {
     await browser.close();
