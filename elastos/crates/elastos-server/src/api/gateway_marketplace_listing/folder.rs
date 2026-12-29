@@ -30,7 +30,7 @@ impl MarketFolderFileError {
     fn of(error: &anyhow::Error) -> Self {
         let text = format!("{error:#}");
         let availability_code = |code: &str| text.contains(&format!("({code})"));
-        if availability_code(crate::carrier::CARRIER_FETCH_IN_TRANSIT_CODE) {
+        if Self::in_transit(error) {
             return Self::Unreadable(text);
         }
         if availability_code(crate::carrier::CARRIER_FETCH_NO_HOLDER_CODE) {
@@ -57,6 +57,14 @@ impl MarketFolderFileError {
         } else {
             Self::Unreadable(text)
         }
+    }
+
+    /// Whether the holders failed on the way (Carrier's in-transit code).
+    fn in_transit(error: &anyhow::Error) -> bool {
+        format!("{error:#}").contains(&format!(
+            "({})",
+            crate::carrier::CARRIER_FETCH_IN_TRANSIT_CODE
+        ))
     }
 }
 
@@ -160,8 +168,15 @@ async fn fetch_market_folder_file_with_options(
             .await
         }
         Ok(Ok(bytes)) => Ok(bytes),
+        // No holder, or holders that failed on the way: the public store may
+        // still serve the folder. Its miss keeps the original answer.
         Ok(Err(error)) => match MarketFolderFileError::of(&error) {
             miss @ MarketFolderFileError::NoHolder(_) => fallback(miss).await,
+            miss @ MarketFolderFileError::Unreadable(_)
+                if MarketFolderFileError::in_transit(&error) =>
+            {
+                fallback(miss).await
+            }
             other => Err(other),
         },
     };
